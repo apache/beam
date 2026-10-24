@@ -18,6 +18,8 @@
 package org.apache.beam.sdk.coders;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -35,13 +37,17 @@ import org.apache.beam.sdk.coders.Coder.NonDeterministicException;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
+import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType.Value;
+import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.testing.CoderProperties;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
+import org.joda.time.ReadableInstant;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -644,5 +650,51 @@ public class RowCoderTest {
     assertEquals(14, bos.toByteArray().length);
 
     CoderProperties.coderDecodeEncodeEqual(RowCoder.of(schema), row);
+  }
+
+  private static class DateTimePassThroughLogicalType
+      extends PassThroughLogicalType<ReadableInstant> {
+    DateTimePassThroughLogicalType(FieldType baseType) {
+      super("datetime_passthrough", FieldType.STRING, "", baseType);
+    }
+  }
+
+  @Test
+  public void testDateTimeLogicalTypeCoderMethods() throws Exception {
+    Coder<ReadableInstant> coder =
+        SchemaCoder.coderForFieldType(
+            FieldType.logicalType(new DateTimePassThroughLogicalType(FieldType.DATETIME)));
+
+    DateTime utc = new DateTime(123456789L, DateTimeZone.UTC);
+    DateTime plusTwo = new DateTime(123456789L, DateTimeZone.forOffsetHours(2));
+
+    // Encoding/decoding and structuralValue consistency across different DateTimeZones for the
+    // same instant (DateTime.equals is false across zones, but Instant encoding is identical).
+    CoderProperties.coderDecodeEncodeEqual(coder, utc);
+    assertEquals(coder.structuralValue(utc), coder.structuralValue(plusTwo));
+    assertThrows(IllegalArgumentException.class, () -> coder.structuralValue(null));
+
+    // Byte size observation must convert ReadableInstant -> Instant without ClassCastException.
+    assertTrue(coder.isRegisterByteSizeObserverCheap(utc));
+    long[] observedBytes = new long[1];
+    ElementByteSizeObserver observer =
+        new ElementByteSizeObserver() {
+          @Override
+          protected void reportElementSize(long elementByteSize) {
+            observedBytes[0] += elementByteSize;
+          }
+        };
+    coder.registerByteSizeObserver(utc, observer);
+    observer.advance();
+    assertTrue(observedBytes[0] > 0);
+
+    // Nullable DATETIME base type should also convert ReadableInstant -> Instant.
+    Coder<ReadableInstant> nullableCoder =
+        SchemaCoder.coderForFieldType(
+            FieldType.logicalType(
+                new DateTimePassThroughLogicalType(FieldType.DATETIME.withNullable(true))));
+    CoderProperties.coderDecodeEncodeEqual(nullableCoder, utc);
+    assertEquals(nullableCoder.structuralValue(utc), nullableCoder.structuralValue(plusTwo));
+    assertTrue(nullableCoder.isRegisterByteSizeObserverCheap(utc));
   }
 }
