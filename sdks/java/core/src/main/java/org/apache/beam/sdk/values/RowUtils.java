@@ -173,11 +173,7 @@ class RowUtils {
           processedValue = cases.processByte(rowPosition, (Byte) value, this);
           break;
         case BYTES:
-          processedValue =
-              cases.processBytes(
-                  rowPosition,
-                  (byte[]) (value instanceof ByteBuffer ? ((ByteBuffer) value).array() : value),
-                  this);
+          processedValue = cases.processBytes(rowPosition, toByteArray(value), this);
           break;
         case INT16:
           processedValue = cases.processInt16(rowPosition, (Short) value, this);
@@ -605,7 +601,31 @@ class RowUtils {
     @Override
     public byte[] processBytes(RowPosition rowPosition, byte[] value, RowFieldMatcher matcher) {
       Object retValue = overrideOrReturn(rowPosition, value);
-      return (retValue instanceof ByteBuffer) ? ((ByteBuffer) retValue).array() : (byte[]) retValue;
+      return toByteArray(retValue);
     }
+  }
+
+  static byte @Nullable [] toByteArray(@Nullable Object value) {
+    if (value == null) {
+      return null;
+    }
+    if (value instanceof ByteBuffer) {
+      ByteBuffer buf = (ByteBuffer) value;
+      if (buf.hasArray()) {
+        int offset = buf.arrayOffset() + buf.position();
+        int len = buf.remaining();
+        byte[] array = buf.array();
+        if (offset == 0 && len == array.length) {
+          return array;
+        }
+        byte[] bytes = new byte[len];
+        System.arraycopy(array, offset, bytes, 0, len);
+        return bytes;
+      }
+      byte[] bytes = new byte[buf.remaining()];
+      buf.duplicate().get(bytes);
+      return bytes;
+    }
+    return (byte[]) value;
   }
 }
