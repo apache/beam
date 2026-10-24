@@ -42,11 +42,8 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.SchemaUtils;
-import org.apache.beam.sdk.values.RowUtils.CapturingRowCases;
 import org.apache.beam.sdk.values.RowUtils.FieldOverride;
 import org.apache.beam.sdk.values.RowUtils.FieldOverrides;
-import org.apache.beam.sdk.values.RowUtils.RowFieldMatcher;
-import org.apache.beam.sdk.values.RowUtils.RowPosition;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
@@ -771,25 +768,18 @@ public abstract class Row implements Serializable {
     }
 
     public Row build() {
-      Row row =
-          (Row)
-              new RowFieldMatcher()
-                  .match(
-                      new CapturingRowCases(getSchema(), this.fieldOverrides),
-                      FieldType.row(getSchema()),
-                      new RowPosition(FieldAccessDescriptor.create()),
-                      sourceRow);
-      return row;
+      return this.fieldOverrides.apply(sourceRow);
     }
   }
 
   /** Builder for {@link Row}. */
   public static class Builder {
-    private List<Object> values = Lists.newArrayList();
+    private final List<@Nullable Object> values;
     private final Schema schema;
 
     Builder(Schema schema) {
       this.schema = schema;
+      this.values = new ArrayList<>(schema.getFieldCount());
     }
 
     /** Return the schema for the row being built. */
@@ -844,8 +834,9 @@ public abstract class Row implements Serializable {
       return this;
     }
 
-    public Builder addValues(Object... values) {
-      return addValues(Arrays.asList(values));
+    public Builder addValues(@Nullable Object... values) {
+      Collections.addAll(this.values, values);
+      return this;
     }
 
     public <T> Builder addArray(Collection<T> values) {
@@ -909,16 +900,7 @@ public abstract class Row implements Serializable {
       }
 
       if (!values.isEmpty()) {
-        FieldOverrides fieldOverrides = new FieldOverrides(schema, this.values);
-        if (!fieldOverrides.isEmpty()) {
-          return (Row)
-              new RowFieldMatcher()
-                  .match(
-                      new CapturingRowCases(schema, fieldOverrides),
-                      FieldType.row(schema),
-                      new RowPosition(FieldAccessDescriptor.create()),
-                      null);
-        }
+        return RowUtils.captureRow(schema, this.values);
       }
       return new RowWithStorage(schema, Collections.emptyList());
     }
@@ -985,9 +967,15 @@ public abstract class Row implements Serializable {
 
   /** Creates a new record filled with nulls. */
   public static Row nullRow(Schema schema) {
-    return Row.withSchema(schema)
-        .addValues(Collections.nCopies(schema.getFieldCount(), null))
-        .build();
+    int fieldCount = schema.getFieldCount();
+    for (int i = 0; i < fieldCount; i++) {
+      Schema.Field field = schema.getField(i);
+      if (!field.getType().getNullable()) {
+        throw new IllegalArgumentException(
+            String.format("%s is not nullable in field %s", field.getType(), field.getName()));
+      }
+    }
+    return new RowWithStorage(schema, Collections.nCopies(fieldCount, null));
   }
 
   /** Returns an equivalent {@link Row} with fields lexicographically sorted by their name. */
