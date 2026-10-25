@@ -34,6 +34,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.checkerframework.checker.nullness.qual.PolyNull;
 import org.joda.time.base.AbstractInstant;
 
 @SuppressWarnings({
@@ -52,8 +53,8 @@ class RowUtils {
   }
 
   @SuppressWarnings("unchecked")
-  static @Nullable Object captureValue(
-      FieldType fieldType, @Nullable Object value, String fieldName) {
+  static @PolyNull Object captureValue(
+      FieldType fieldType, @PolyNull Object value, String fieldName) {
     if (value == null) {
       if (!fieldType.getNullable()) {
         throw new IllegalArgumentException(
