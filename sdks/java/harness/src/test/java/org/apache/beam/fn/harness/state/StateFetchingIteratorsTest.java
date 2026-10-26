@@ -261,6 +261,20 @@ public class StateFetchingIteratorsTest {
     }
 
     @Test
+    public void testIsReadyBecomesTrueAfterPrefetch() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      // Chunk size 4 means 1 integer per chunk
+      CachingStateIterable<Integer> iterable = create(4, expected);
+      PrefetchableIterator<Integer> iterator = iterable.iterator();
+      assertFalse(iterator.isReady());
+      iterator.prefetch();
+      // After prefetch completes, isReady() must return true according to PrefetchableIterator
+      // contract
+      assertTrue(iterator.isReady());
+      assertEquals(0, (int) iterator.next());
+    }
+
+    @Test
     public void testBlocksPrefixShrinkage() throws Exception {
       List<Block<String>> originalBlocks =
           Arrays.asList(
