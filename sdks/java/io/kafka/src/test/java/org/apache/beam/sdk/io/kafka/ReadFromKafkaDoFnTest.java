@@ -197,6 +197,7 @@ public class ReadFromKafkaDoFnTest {
 
     private final TopicPartition topicPartition;
     private boolean isRemoved = false;
+    private boolean currentLagUnknown = false;
     private long currentPos = 0L;
     private long startOffset = 0L;
     private KV<Long, Instant> startOffsetForTime = KV.of(0L, Instant.now());
@@ -213,6 +214,7 @@ public class ReadFromKafkaDoFnTest {
 
     public void reset() {
       this.isRemoved = false;
+      this.currentLagUnknown = false;
       this.currentPos = 0L;
       this.startOffset = 0L;
       this.startOffsetForTime = KV.of(0L, Instant.now());
@@ -224,6 +226,10 @@ public class ReadFromKafkaDoFnTest {
 
     public void setRemoved() {
       this.isRemoved = true;
+    }
+
+    public void setCurrentLagUnknown(boolean currentLagUnknown) {
+      this.currentLagUnknown = currentLagUnknown;
     }
 
     public void setNumOfRecordsPerPoll(long num) {
@@ -322,6 +328,14 @@ public class ReadFromKafkaDoFnTest {
     public synchronized long position(TopicPartition partition) {
       assertTrue(partition.equals(this.topicPartition));
       return this.currentPos;
+    }
+
+    @Override
+    public synchronized java.util.OptionalLong currentLag(TopicPartition topicPartition) {
+      if (this.currentLagUnknown) {
+        return java.util.OptionalLong.empty();
+      }
+      return super.currentLag(topicPartition);
     }
   }
 
@@ -677,6 +691,72 @@ public class ReadFromKafkaDoFnTest {
 
     Assert.assertEquals("OutputRecordSize", 0, receiver.getGoodRecords().size());
     Assert.assertEquals("OutputErrorSize", 1, receiver.getBadRecords().size());
+  }
+
+  @Test
+  public void testProcessElementWatermarkAndBacklog() throws Exception {
+    List<Long> observedBacklogs = new ArrayList<>();
+    ReadSourceDescriptors<String, String> descriptors =
+        makeReadSourceDescriptor(consumer)
+            .withTimestampPolicyFactory(
+                (tp, previousWatermark) ->
+                    new TimestampPolicy<String, String>() {
+                      private Instant lastTimestamp =
+                          previousWatermark.orElse(
+                              org.apache.beam.sdk.transforms.windowing.BoundedWindow
+                                  .TIMESTAMP_MIN_VALUE);
+
+                      @Override
+                      public Instant getTimestampForRecord(
+                          PartitionContext ctx, KafkaRecord<String, String> record) {
+                        lastTimestamp = Instant.ofEpochMilli((record.getOffset() + 1) * 1000L);
+                        return lastTimestamp;
+                      }
+
+                      @Override
+                      public Instant getWatermark(PartitionContext ctx) {
+                        observedBacklogs.add(ctx.getMessageBacklog());
+                        return lastTimestamp;
+                      }
+                    });
+
+    ReadFromKafkaDoFn<String, String> dofn = ReadFromKafkaDoFn.create(descriptors, RECORDS);
+    dofn.setup();
+
+    KafkaSourceDescriptor descriptor =
+        KafkaSourceDescriptor.of(topicPartition, null, null, null, null, null);
+    org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimator<Instant> watermarkEstimator =
+        dofn.newWatermarkEstimator(
+            org.apache.beam.sdk.transforms.windowing.BoundedWindow.TIMESTAMP_MIN_VALUE);
+
+    // 1. Empty poll when end offset is unknown (Long.MIN_VALUE): backlog must be BACKLOG_UNKNOWN
+    consumer.setNumOfRecordsPerPoll(-1L);
+    consumer.setCurrentLagUnknown(true);
+    ProcessContinuation result =
+        dofn.processElement(
+            descriptor,
+            new OffsetRangeTracker(new OffsetRange(0L, Long.MAX_VALUE)),
+            watermarkEstimator,
+            new MockMultiOutputReceiver());
+    assertEquals(ProcessContinuation.resume(), result);
+    assertEquals(
+        ImmutableList.of(org.apache.beam.sdk.io.UnboundedSource.UnboundedReader.BACKLOG_UNKNOWN),
+        observedBacklogs);
+
+    // 2. Poll reading records [0, 1, 2] up to end offset 3: watermark must reflect record 2's
+    // timestamp (3000ms) and observed backlog after the batch must be 0L (not 1L).
+    observedBacklogs.clear();
+    consumer.setCurrentLagUnknown(false);
+    consumer.setNumOfRecordsPerPoll(3L);
+    consumer.setCurrentPos(3L);
+    consumer.updateEndOffsets(ImmutableMap.of(topicPartition, 3L));
+    MockMultiOutputReceiver receiver = new MockMultiOutputReceiver();
+    OffsetRangeTracker tracker = new OffsetRangeTracker(new OffsetRange(0L, 3L));
+    result = dofn.processElement(descriptor, tracker, watermarkEstimator, receiver);
+    assertEquals(ProcessContinuation.stop(), result);
+    assertEquals(3, receiver.getGoodRecords().size());
+    assertEquals(Instant.ofEpochMilli(3000L), watermarkEstimator.currentWatermark());
+    assertEquals(ImmutableList.of(0L), observedBacklogs);
   }
 
   private static final TypeDescriptor<KafkaSourceDescriptor>
