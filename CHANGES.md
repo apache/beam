@@ -201,6 +201,7 @@
 * (Python) Fixed the DataFrame API `idxmin()` and `idxmax()` failing with `ValueError` when a partition is empty, for example after a filter, or when a datetime column has only `NaT` in a partition ([#41662](https://github.com/apache/beam/issues/41662)).
 * (Python) Fixed local file patterns that use `/`, such as `data/*.txt`, matching no files on Windows: `ReadFromText` raised "No files found", and `ReadAllFromText` and `fileio.MatchFiles` returned nothing ([#41618](https://github.com/apache/beam/issues/41618)).
 * (Python) Fixed `WriteToCsv` and `WriteToJson` ignoring `num_shards` when the input arrives as a single DataFrame batch, so they wrote one file instead of `num_shards` ([#41702](https://github.com/apache/beam/issues/41702)).
+* (Java) IcebergIO now accepts more timestamp string formats: `timestamptz` strings may end with a zone ID such as `UTC` or `America/New_York` (e.g. `2024-10-08 13:18:20.053 UTC`) or have no offset or zone ID (read as UTC), and `timestamp` and `timestamptz` strings may separate the date and time by a `T`, a space, both, or neither ([#41024](https://github.com/apache/beam/issues/41024)).
 
 ## Security Fixes
 
