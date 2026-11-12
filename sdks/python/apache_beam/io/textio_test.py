@@ -1640,6 +1640,39 @@ class TextSinkTest(unittest.TestCase):
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
 
+  def test_write_pipeline_outputs_final_file_paths(self):
+    # assert_that groups the output, which failed the job on Prism while it was
+    # timestamped past the end of the global window (#41245).
+    expected = [self.path + '-%05d-of-00003' % i for i in range(3)]
+    with TestPipeline() as pipeline:
+      file_paths = (
+          pipeline
+          | beam.core.Create(self.lines)
+          | 'Write' >> WriteToText(self.path, num_shards=3))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(self.path + '*')), expected)
+
+  def test_write_pipeline_output_timestamps_in_global_window(self):
+    # Output timestamped past the end of the global window is dropped, or fails
+    # the job, when it is grouped downstream (#41245).
+    def output_timestamp(unused_path, ts=beam.DoFn.TimestampParam):
+      # Emit the timestamp as a value, so assert_that can group it either way.
+      return beam.window.TimestampedValue(ts, 0)
+
+    for num_shards in (0, 3):
+      with TestPipeline() as pipeline:
+        timestamps = (
+            pipeline
+            | beam.core.Create(self.lines)
+            | 'Write' >> WriteToText(
+                self.path + '-%d' % num_shards, num_shards=num_shards)
+            | beam.Map(output_timestamp))
+        assert_that(
+            timestamps,
+            equal_to([beam.window.GlobalWindow().max_timestamp()] *
+                     max(num_shards, 1)))
+
   def test_write_pipeline_auto_compression(self):
     with TestPipeline() as pipeline:
       pcoll = pipeline | beam.core.Create(self.lines)
