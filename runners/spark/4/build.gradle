@@ -45,8 +45,6 @@ tasks.withType(Test).configureEach {
 
 tasks.register("validatesStructuredStreamingRunnerStreaming", Test) {
   applyStructuredStreamingValidatesRunnerSetup(it, ["--streaming": "true", "--streamingStopAfterIdleBatches": "5"], [
-    // Side inputs
-    'org.apache.beam.sdk.testing.UsesSideInputs',
     // Unbounded
     'org.apache.beam.sdk.testing.UsesTestStreamWithProcessingTime',
     // State and Timers
@@ -71,13 +69,23 @@ tasks.register("validatesStructuredStreamingRunnerStreaming", Test) {
     excludeTestsMatching 'org.apache.beam.sdk.transforms.ReshuffleTest.testReshuffleAfterSessionsAndGroupByKey'
     excludeTestsMatching 'org.apache.beam.sdk.transforms.windowing.WindowingTest.testMergingWindowing'
 
-    // TODO(https://github.com/apache/beam/issues/36841): side inputs and Combine.globally with defaults
-    excludeTestsMatching 'org.apache.beam.sdk.io.CountingSourceTest.testBoundedSourceSplits'
-    excludeTestsMatching 'org.apache.beam.sdk.io.CountingSourceTest.testUnboundedSourceSplits'
-
     // TODO(https://github.com/apache/beam/issues/41199): hot key fanout computes a wrong result
     excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$BasicTests.testHotKeyCombining'
     excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$BasicTests.testHotKeyCombiningWithAccumulationMode'
+
+    // TODO(https://github.com/apache/beam/issues/36841): CombineWithContext not implemented
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineFnsTest.testComposedCombineWithContext'
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$CombineWithContextTests.testSimpleCombineWithContext'
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$CombineWithContextTests.testSimpleCombineWithContextEmpty'
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$WindowingTests.testFixedWindowsCombineWithContext'
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$WindowingTests.testSessionsCombineWithContext'
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$WindowingTests.testSlidingWindowsCombineWithContext'
+
+    // TODO(https://github.com/apache/beam/issues/29972): CombineWithContext with hot key fanout
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$CombineWithContextTests.testHotKeyCombineWithSideInputs'
+
+    // TODO(https://github.com/apache/beam/issues/36841): custom triggers and accumulating fired panes
+    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$WindowingTests.testGlobalCombineWithDefaultsAndTriggers'
 
     // TODO(https://github.com/apache/beam/issues/36841): PeriodicImpulse uses a splittable DoFn
     excludeTestsMatching 'org.apache.beam.sdk.transforms.PerKeyOrderingTest.testMultipleStatefulOrderingWithShuffle'
