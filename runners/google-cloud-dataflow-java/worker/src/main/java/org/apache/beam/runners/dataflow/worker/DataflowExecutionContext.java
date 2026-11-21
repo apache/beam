@@ -49,6 +49,7 @@ import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingHandler;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingInitializer;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementExecutionTracker;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.metrics.MetricsContainer;
@@ -78,6 +79,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
   private final MetricsContainerRegistry<?> metricsContainerRegistry;
   private final ExecutionStateTracker executionStateTracker;
   protected final DataflowExecutionStateRegistry executionStateRegistry;
+  private final ScopedProfiler scopedProfiler;
   // Desired limit on amount of data sinked. Cumulative
   // across all the sinks, when there are more than one sinks.
   private final long sinkByteLimit;
@@ -94,6 +96,10 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
     this.executionStateTracker = executionStateTracker;
     this.executionStateRegistry = executionStateRegistry;
     this.sinkByteLimit = sinkByteLimit;
+    this.scopedProfiler =
+        executionStateTracker != null
+            ? executionStateTracker.getScopedProfiler()
+            : ScopedProfiler.disabled();
   }
 
   // Created step contexts, keyed by step name
@@ -244,7 +250,8 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         nameContext,
         metricsContainer,
         executionStateTracker,
-        executionStateRegistry);
+        executionStateRegistry,
+        scopedProfiler);
   }
 
   protected MetricsContainerRegistry<?> getMetricsContainerRegistry() {
@@ -266,6 +273,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
   public static class DataflowExecutionStateTracker extends ExecutionStateTracker {
 
     private final ElementExecutionTracker elementExecutionTracker;
+    private final ScopedProfiler scopedProfiler;
     private final DataflowOperationContext.DataflowExecutionState otherState;
     private final ContextActivationObserverRegistry contextActivationObserverRegistry;
     private final String workItemId;
@@ -322,6 +330,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       super(sampler);
       this.elementExecutionTracker =
           DataflowElementExecutionTracker.create(counterFactory, options);
+      this.scopedProfiler = ScopedProfiler.fromOptions(options);
       this.otherState = otherState;
       this.workItemId = workItemId;
       this.contextActivationObserverRegistry = ContextActivationObserverRegistry.createDefault();
@@ -332,6 +341,10 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       } else {
         this.isStreaming = false;
       }
+    }
+
+    ScopedProfiler getScopedProfiler() {
+      return scopedProfiler;
     }
 
     @Override

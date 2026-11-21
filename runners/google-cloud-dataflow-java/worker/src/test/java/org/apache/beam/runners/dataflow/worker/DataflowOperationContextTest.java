@@ -46,6 +46,7 @@ import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingInitializer;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.testing.RestoreSystemProperties;
@@ -174,6 +175,43 @@ public class DataflowOperationContextTest {
       assertThat(stateTracker.getCurrentState(), sameInstance(processState));
       verify(profileScope, times(6)).activate(); // start, process, finish, abort, finish, process
     }
+
+    @Test
+    public void defaultConstructorUsesNoopProfileScope() {
+      DataflowExecutionStateRegistry freshRegistry = new BatchModeExecutionStateRegistry();
+      DataflowOperationContext freshContext =
+          new DataflowOperationContext(
+              counterFactory,
+              NameContextsForTests.nameContextForTest(),
+              metricsContainer,
+              stateTracker,
+              freshRegistry);
+
+      DataflowExecutionState state =
+          (DataflowExecutionState) freshContext.newExecutionState(PROCESS_STATE_NAME);
+      assertThat(state.getProfileScope(), sameInstance(NoopProfileScope.NOOP));
+    }
+
+    @Test
+    public void explicitScopedProfilerRegistersScope() {
+      DataflowExecutionStateRegistry freshRegistry = new BatchModeExecutionStateRegistry();
+      ScopedProfiler mockProfiler = mock(ScopedProfiler.class);
+      ProfileScope customScope = mock(ProfileScope.class);
+      when(mockProfiler.registerScope(NameContextsForTests.nameContextForTest().originalName()))
+          .thenReturn(customScope);
+
+      DataflowOperationContext freshContext =
+          new DataflowOperationContext(
+              counterFactory,
+              NameContextsForTests.nameContextForTest(),
+              metricsContainer,
+              stateTracker,
+              freshRegistry,
+              mockProfiler);
+
+      freshContext.enterProcess();
+      verify(customScope).activate();
+    }
   }
 
   /** Tests for the lull logging in {@link DataflowOperationContext}. */
@@ -215,7 +253,7 @@ public class DataflowOperationContextTest {
               null /* requestingStepName */,
               null /* inputIndex */,
               null /* metricsContainer */,
-              ScopedProfiler.INSTANCE.emptyScope(),
+              NoopProfileScope.NOOP,
               clock) {
             @Override
             public @Nullable CounterUpdate extractUpdate(boolean isFinalUpdate) {

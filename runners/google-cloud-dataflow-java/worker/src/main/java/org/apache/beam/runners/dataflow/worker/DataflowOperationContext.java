@@ -83,10 +83,9 @@ public class DataflowOperationContext implements OperationContext {
         metricsContainer,
         executionStateTracker,
         executionStateRegistry,
-        ScopedProfiler.INSTANCE);
+        ScopedProfiler.disabled());
   }
 
-  @VisibleForTesting
   DataflowOperationContext(
       CounterFactory counterFactory,
       NameContext nameContext,

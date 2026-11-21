@@ -18,12 +18,17 @@
 package org.apache.beam.runners.dataflow.worker.profiler;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.Assert.assertEquals;
 
 import java.util.HashMap;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfilerWrapper;
+import org.apache.beam.sdk.options.PipelineOptions;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matchers;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -88,6 +93,85 @@ public class ScopedProfilerTest {
         profiler.currentState, Matchers.equalTo(profiler.registeredAttributes.get("attribute1")));
     original.activate();
     assertThat(profiler.currentState, Matchers.equalTo(0));
+  }
+
+  @Test
+  public void testDisabledByDefaultWithNullOptions() {
+    assertDisabled(null);
+  }
+
+  @Test
+  public void testDisabledByDefaultWithoutExperiment() {
+    assertDisabled(PipelineOptionsFactory.create());
+  }
+
+  @Test
+  public void testDisabledWithUnrelatedExperiment() {
+    assertDisabled(
+        PipelineOptionsFactory.fromArgs("--experiments=enable_google_cloud_profiler").create());
+  }
+
+  private static void assertDisabled(@Nullable PipelineOptions options) {
+    MockProfiler profiler = new MockProfiler(true);
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+
+    assertThat(underTest, sameInstance(ScopedProfiler.disabled()));
+    assertThat(ScopedProfiler.fromOptions(options), sameInstance(ScopedProfiler.disabled()));
+
+    ProfileScope scope = underTest.registerScope("attribute");
+    assertThat(scope, sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
+    scope.activate();
+    underTest.emptyScope().activate();
+    underTest.currentScope().activate();
+    assertThat(profiler.interactions, Matchers.equalTo(0));
+  }
+
+  @Test
+  public void testEnabledWithExperimentAndProfilerPresent() {
+    MockProfiler profiler = new MockProfiler(true);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments=" + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT)
+            .create();
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+
+    ProfileScope original = underTest.currentScope();
+    underTest.registerScope("attribute").activate();
+    assertThat(
+        profiler.currentState, Matchers.equalTo(profiler.registeredAttributes.get("attribute")));
+    original.activate();
+    assertThat(profiler.currentState, Matchers.equalTo(0));
+  }
+
+  @Test
+  public void testEnabledWithinMultipleExperiments() {
+    MockProfiler profiler = new MockProfiler(true);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments=foo," + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT + ",bar")
+            .create();
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+
+    underTest.registerScope("attribute").activate();
+    assertThat(
+        profiler.currentState, Matchers.equalTo(profiler.registeredAttributes.get("attribute")));
+  }
+
+  @Test
+  public void testEnabledWithExperimentAndNoProfiler() {
+    MockProfiler profiler = new MockProfiler(false);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments=" + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT)
+            .create();
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+
+    assertThat(underTest.registerScope("attribute"), sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
+    assertThat(profiler.interactions, Matchers.equalTo(1));
   }
 
   private static class MockProfiler extends ProfilerWrapper {
