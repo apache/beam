@@ -128,6 +128,7 @@
 ## Bugfixes
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
+* (Java) Fixed `FixedWindows`, `SlidingWindows` and `CalendarWindows` assigning a timestamp before their start (more than one window before the epoch, or before the starting day, month or year of `CalendarWindows`) to a later window that does not contain it ([#41601](https://github.com/apache/beam/issues/41601)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
