@@ -31,14 +31,9 @@ import org.apache.beam.runners.dataflow.worker.streaming.config.FixedGlobalConfi
 import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalConfig;
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingCounters;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcherFactory;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.NativeReader.NativeReaderIterator;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.OutputObjectAndByteCounter;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.ShuffleEntryReader;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.StreamingEngineFailureTracker;
-import org.apache.beam.sdk.util.common.Reiterable;
-import org.apache.beam.sdk.values.KV;
-import org.apache.beam.sdk.values.WindowedValue;
 import org.joda.time.Duration;
 
 /**
@@ -109,12 +104,5 @@ public final class WorkerJmhAccess {
       counter.update(warmElem);
     }
     return counter;
-  }
-
-  /** Creates a {@link GroupingShuffleReader} iterator backed by a custom entry reader. */
-  public static <K, V>
-      NativeReaderIterator<WindowedValue<KV<K, Reiterable<V>>>> createGroupingShuffleReaderIterator(
-          GroupingShuffleReader<K, V> reader, ShuffleEntryReader entryReader) {
-    return reader.iterator(entryReader);
   }
 }
