@@ -345,6 +345,20 @@ public class ExecutionStateTracker implements Comparable<ExecutionStateTracker> 
     return () -> exitStateDirect(previous);
   }
 
+  /**
+   * Enters {@code newState} and returns the previous {@link ExecutionState} token to pass to {@link
+   * #exitState(ExecutionState)} in a {@code finally} block, avoiding per-element {@link Closeable}
+   * lambda allocation.
+   */
+  public @Nullable ExecutionState enterStateUnscoped(ExecutionState newState) {
+    return enterStateDirect(newState);
+  }
+
+  /** Restores the previous {@link ExecutionState} returned by {@link #enterStateUnscoped}. */
+  public void exitState(@Nullable ExecutionState previous) {
+    exitStateDirect(previous);
+  }
+
   /** Return the number of transitions that have been observed by this state tracker. */
   public long getNumTransitions() {
     return numTransitions;
