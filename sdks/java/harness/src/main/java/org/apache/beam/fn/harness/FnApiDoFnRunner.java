@@ -1660,10 +1660,121 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     private final FinishBundleArgumentProvider.Context context =
         new FinishBundleArgumentProvider.Context();
 
+    private final OutputReceiver<OutputT> mainOutputReceiver =
+        value ->
+            WindowedValues.<OutputT>builder()
+                .setValue(value)
+                .setReceiver(windowedValue -> outputTo(mainOutputConsumer, windowedValue));
+
+    private final OutputReceiver<Row> mainRowOutputReceiver =
+        value -> {
+          checkState(
+              mainOutputSchemaCoder != null,
+              "Output with tag %s must have a schema in order to call getRowReceiver",
+              mainOutputTag);
+          SerializableFunction<Row, OutputT> fromRowFunction =
+              mainOutputSchemaCoder.getFromRowFunction();
+          return WindowedValues.<Row>builder()
+              .setValue(value)
+              .setReceiver(
+                  windowedRow ->
+                      outputTo(
+                          mainOutputConsumer,
+                          windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue()))));
+        };
+
+    private final MultiOutputReceiver taggedOutputReceiver =
+        new MultiOutputReceiver() {
+          private final Map<TupleTag<?>, OutputReceiver<?>> taggedOutputReceivers = new HashMap<>();
+          private final Map<TupleTag<?>, OutputReceiver<Row>> taggedRowReceivers = new HashMap<>();
+
+          private <T> OutputReceiver<T> createTaggedOutputReceiver(TupleTag<T> tag) {
+            if (tag == null || mainOutputTag.equals(tag)) {
+              return (OutputReceiver<T>) mainOutputReceiver;
+            }
+            return value ->
+                WindowedValues.<T>builder()
+                    .setValue(value)
+                    .setReceiver(
+                        windowedValue -> {
+                          FnDataReceiver<WindowedValue<T>> consumer =
+                              (FnDataReceiver) localNameToConsumer.get(tag.getId());
+                          if (consumer == null) {
+                            throw new IllegalArgumentException(
+                                String.format("Unknown output tag %s", tag));
+                          }
+                          outputTo(consumer, windowedValue);
+                        });
+          }
+
+          private <T> OutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
+            if (tag == null || mainOutputTag.equals(tag)) {
+              checkState(
+                  mainOutputSchemaCoder != null,
+                  "Output with tag %s must have a schema in order to call getRowReceiver",
+                  mainOutputTag);
+              return mainRowOutputReceiver;
+            }
+            Coder<T> outputCoder = (Coder<T>) outputCoders.get(tag);
+            checkState(outputCoder != null, "No output tag for %s", tag);
+            checkState(
+                outputCoder instanceof SchemaCoder,
+                "Output with tag %s must have a schema in order to call getRowReceiver",
+                tag);
+            SerializableFunction<Row, T> fromRowFunction =
+                ((SchemaCoder<T>) outputCoder).getFromRowFunction();
+            return value ->
+                WindowedValues.<Row>builder()
+                    .setValue(value)
+                    .setReceiver(
+                        windowedRow -> {
+                          FnDataReceiver<WindowedValue<T>> consumer =
+                              (FnDataReceiver) localNameToConsumer.get(tag.getId());
+                          if (consumer == null) {
+                            throw new IllegalArgumentException(
+                                String.format("Unknown output tag %s", tag));
+                          }
+                          outputTo(
+                              consumer,
+                              windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue())));
+                        });
+          }
+
+          @Override
+          public <T> OutputReceiver<T> get(TupleTag<T> tag) {
+            return (OutputReceiver<T>)
+                taggedOutputReceivers.computeIfAbsent(tag, this::createTaggedOutputReceiver);
+          }
+
+          @Override
+          public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+            return taggedRowReceivers.computeIfAbsent(tag, this::createTaggedRowReceiver);
+          }
+        };
+
     @Override
     public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
         DoFn<InputT, OutputT> doFn) {
       return context;
+    }
+
+    @Override
+    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+      return mainOutputReceiver;
+    }
+
+    @Override
+    public OutputReceiver<Row> outputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      checkState(
+          mainOutputSchemaCoder != null,
+          "Output with tag %s must have a schema in order to call getRowReceiver",
+          mainOutputTag);
+      return mainRowOutputReceiver;
+    }
+
+    @Override
+    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return taggedOutputReceiver;
     }
 
     @Override

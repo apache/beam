@@ -465,9 +465,11 @@ public class DoFnSignaturesTest {
               public void finishBundle(
                   FinishBundleContext context,
                   BundleFinalizer bundleFinalizer,
-                  PipelineOptions pipelineOptions) {}
+                  PipelineOptions pipelineOptions,
+                  OutputReceiver<String> outputReceiver,
+                  MultiOutputReceiver multiOutputReceiver) {}
             }.getClass());
-    assertThat(sig.finishBundle().extraParameters().size(), equalTo(3));
+    assertThat(sig.finishBundle().extraParameters().size(), equalTo(5));
     assertThat(
         sig.finishBundle().extraParameters().get(0),
         instanceOf(FinishBundleContextParameter.class));
@@ -475,6 +477,47 @@ public class DoFnSignaturesTest {
         sig.finishBundle().extraParameters().get(1), instanceOf(BundleFinalizerParameter.class));
     assertThat(
         sig.finishBundle().extraParameters().get(2), instanceOf(PipelineOptionsParameter.class));
+    assertThat(
+        sig.finishBundle().extraParameters().get(3), instanceOf(OutputReceiverParameter.class));
+    assertThat(
+        ((OutputReceiverParameter) sig.finishBundle().extraParameters().get(3)).isRowReceiver(),
+        is(false));
+    assertThat(
+        sig.finishBundle().extraParameters().get(4),
+        instanceOf(TaggedOutputReceiverParameter.class));
+  }
+
+  @Test
+  public void testFinishBundleWithRowOutputReceiver() {
+    DoFnSignature sig =
+        DoFnSignatures.getSignature(
+            new DoFn<String, String>() {
+              @ProcessElement
+              public void processElement() {}
+
+              @FinishBundle
+              public void finishBundle(OutputReceiver<Row> rowReceiver) {}
+            }.getClass());
+    assertThat(sig.finishBundle().extraParameters().size(), equalTo(1));
+    assertThat(
+        sig.finishBundle().extraParameters().get(0), instanceOf(OutputReceiverParameter.class));
+    assertThat(
+        ((OutputReceiverParameter) sig.finishBundle().extraParameters().get(0)).isRowReceiver(),
+        is(true));
+  }
+
+  @Test
+  public void testFinishBundleWithBadOutputReceiverType() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("OutputReceiver should be parameterized by");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(OutputReceiver<Integer> outputReceiver) {}
+        }.getClass());
   }
 
   @Test

@@ -417,6 +417,17 @@ public class AsyncWrapper<K, InputT, OutputT> extends DoFn<KV<K, InputT>, Output
     }
 
     @Override
+    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+      return receiver;
+    }
+
+    @Override
+    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          "Tagged output not supported in FinishBundle for AsyncWrapper");
+    }
+
+    @Override
     public String getErrorContext() {
       return "AsyncWrapper/Bundle";
     }
