@@ -993,8 +993,12 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
    *       commits the output of this bundle. See <a
    *       href="https://s.apache.org/beam-finalizing-bundles">Apache Beam Portability API: How to
    *       Finalize Bundles</a> for further details.
-   *   <li>TODO(https://github.com/apache/beam/issues/18203): Add support for an {@link
-   *       OutputReceiver} and {@link MultiOutputReceiver} that can output to a window.
+   *   <li>If one of the parameters is of type {@link OutputReceiver} (parameterized with {@code
+   *       OutputT} or {@link Row} when the output has a schema) or {@link MultiOutputReceiver},
+   *       then it can be used to emit elements from {@link FinishBundle @FinishBundle}. Because
+   *       {@link FinishBundle @FinishBundle} is not associated with a single input element, callers
+   *       must explicitly provide the timestamp, window(s), and {@link PaneInfo} (for example, via
+   *       {@link OutputReceiver#outputWindowedValue} or {@link OutputReceiver#builder}).
    * </ul>
    *
    * <p>Note that {@link FinishBundle @FinishBundle} is invoked before the runner commits the output

@@ -184,7 +184,9 @@ public class DoFnSignatures {
       ImmutableList.of(
           Parameter.PipelineOptionsParameter.class,
           Parameter.FinishBundleContextParameter.class,
-          Parameter.BundleFinalizerParameter.class);
+          Parameter.BundleFinalizerParameter.class,
+          Parameter.OutputReceiverParameter.class,
+          Parameter.TaggedOutputReceiverParameter.class);
 
   private static final ImmutableList<Class<? extends Parameter>> ALLOWED_ON_TIMER_PARAMETERS =
       ImmutableList.of(
