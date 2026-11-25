@@ -53,6 +53,7 @@ import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.PCollectionView;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
@@ -533,6 +534,29 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
   }
 
   private class TestFinishBundleContext extends BaseArgumentProvider<InputT, OutputT> {
+    private <T> OutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
+      return value ->
+          WindowedValues.<T>builder()
+              .setValue(value)
+              .setReceiver(
+                  windowedValue -> {
+                    for (BoundedWindow w : windowedValue.getWindows()) {
+                      getMutableOutput(tag)
+                          .add(
+                              ValueInSingleWindow.of(
+                                  windowedValue.getValue(),
+                                  windowedValue.getTimestamp(),
+                                  w,
+                                  windowedValue.getPaneInfo(),
+                                  windowedValue.getRecordId(),
+                                  windowedValue.getRecordOffset(),
+                                  windowedValue.causedByDrain(),
+                                  windowedValue.getOpenTelemetryContext(),
+                                  windowedValue.getValueKind()));
+                    }
+                  });
+    }
+
     @Override
     public FinishBundleContext finishBundleContext(DoFn doFn) {
       return fn.new FinishBundleContext() {
@@ -560,6 +584,27 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
                       CausedByDrain.NORMAL,
                       null,
                       ValueKind.INSERT));
+        }
+      };
+    }
+
+    @Override
+    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+      return finishBundleOutputReceiver(mainOutputTag);
+    }
+
+    @Override
+    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return new MultiOutputReceiver() {
+        @Override
+        public <T> OutputReceiver<T> get(TupleTag<T> tag) {
+          return finishBundleOutputReceiver(tag);
+        }
+
+        @Override
+        public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+          throw new UnsupportedOperationException(
+              "Row output receiver not supported in DoFnTester");
         }
       };
     }

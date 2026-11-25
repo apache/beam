@@ -365,6 +365,27 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     private final DoFnFinishBundleArgumentProvider.Context context =
         new DoFnFinishBundleArgumentProvider.Context();
 
+    private <T> OutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
+      return value ->
+          WindowedValues.<T>builder()
+              .setValue(value)
+              .setReceiver(
+                  windowedValue -> SimpleDoFnRunner.this.outputWindowedValue(tag, windowedValue));
+    }
+
+    private <T> OutputReceiver<Row> finishBundleRowOutputReceiver(
+        TupleTag<T> tag, SchemaCoder<T> schemaCoder) {
+      SerializableFunction<Row, T> fromRowFunction = schemaCoder.getFromRowFunction();
+      return value ->
+          WindowedValues.<Row>builder()
+              .setValue(value)
+              .setReceiver(
+                  windowedRow ->
+                      SimpleDoFnRunner.this.outputWindowedValue(
+                          tag,
+                          windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue()))));
+    }
+
     @Override
     public PipelineOptions pipelineOptions() {
       return options;
@@ -374,6 +395,41 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
         DoFn<InputT, OutputT> doFn) {
       return context;
+    }
+
+    @Override
+    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+      return finishBundleOutputReceiver(mainOutputTag);
+    }
+
+    @Override
+    public OutputReceiver<Row> outputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      SchemaCoder<OutputT> schemaCoder =
+          checkStateNotNull(
+              mainOutputSchemaCoder, "cannot provide row receiver without schema coder");
+      return finishBundleRowOutputReceiver(mainOutputTag, schemaCoder);
+    }
+
+    @Override
+    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return new MultiOutputReceiver() {
+        @Override
+        public <T> OutputReceiver<T> get(TupleTag<T> tag) {
+          return finishBundleOutputReceiver(tag);
+        }
+
+        @Override
+        public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+          @SuppressWarnings("unchecked")
+          Coder<T> outputCoder = (Coder<T>) checkNotNull(outputCoders).get(tag);
+          checkStateNotNull(outputCoder, "No output tag for %s ", tag);
+          Preconditions.checkState(
+              outputCoder instanceof SchemaCoder,
+              "Output with tag %s must have a schema in order to call getRowReceiver",
+              tag);
+          return finishBundleRowOutputReceiver(tag, (SchemaCoder<T>) outputCoder);
+        }
+      };
     }
 
     @Override
