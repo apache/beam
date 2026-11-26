@@ -16,6 +16,7 @@
 #
 
 import logging
+import re
 from abc import ABC
 from abc import abstractmethod
 from typing import Callable
@@ -109,7 +110,8 @@ class _MySQLQueryBuilder:
       raise ValueError(f"Duplicate column names found: {duplicates}")
 
     fields = [(col.column_name, col.python_type) for col in self.column_specs]
-    type_name = f"VectorRecord_{table_name}"
+    safe_table_name = re.sub(r"\W+", "_", table_name)
+    type_name = f"VectorRecord_{safe_table_name}"
     self.record_type = NamedTuple(type_name, fields)  # type: ignore
 
     registry.register_coder(self.record_type, RowCoder)
@@ -149,8 +151,7 @@ class MySQLVectorWriterConfig(VectorDatabaseWriteConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(
-      ),
+      column_specs: Optional[list[ColumnSpec]] = None,
       conflict_resolution: Optional[ConflictResolution] = None):
     """Configuration for writing vectors to MySQL using jdbc.
     
@@ -230,6 +231,8 @@ class MySQLVectorWriterConfig(VectorDatabaseWriteConfig):
     """
     self.connection_config = connection_config
     self.write_config = write_config
+    if column_specs is None:
+      column_specs = ColumnSpecsBuilder.with_defaults().build()
     # NamedTuple is created and registered here during pipeline construction
     self.query_builder = _MySQLQueryBuilder(
         table_name,
