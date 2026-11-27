@@ -40,6 +40,7 @@ import static org.hamcrest.collection.IsIterableContainingInAnyOrder.containsInA
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -149,6 +150,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.SlidingWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
@@ -7511,6 +7513,65 @@ public class ParDoTest implements Serializable {
       assertTrue(
           fieldAccessDescriptor.toString(),
           fieldAccessDescriptor.getNestedFieldsAccessed().isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testElementConvertersSerializeAndEvaluateDirectPaths() {
+      Schema innerSchema = Schema.builder().addInt32Field("x").build();
+      Schema nestedSchema = Schema.builder().addRowField("inner", innerSchema).build();
+      Row innerRow = Row.withSchema(innerSchema).addValue(42).build();
+      Row nonNullRow = Row.withSchema(nestedSchema).addValue(innerRow).build();
+      Row nullInnerRow = Row.attachValues(nestedSchema, (Object) null);
+
+      DoFn<Row, Integer> nestedUnboxFn =
+          new DoFn<Row, Integer>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("inner.x") Integer value, OutputReceiver<Integer> r) {
+              r.output(value);
+            }
+          };
+      PCollection<Row> nestedInput =
+          pipeline.apply("nested", Create.of(nonNullRow).withRowSchema(nestedSchema));
+      DoFnSchemaInformation nestedInfo =
+          SerializableUtils.clone(ParDo.getDoFnSchemaInformation(nestedUnboxFn, nestedInput));
+      SerializableFunction<Row, Integer> nestedConverter =
+          (SerializableFunction<Row, Integer>) nestedInfo.getElementConverters().get(0);
+      assertEquals(Integer.valueOf(42), nestedConverter.apply(nonNullRow));
+      assertNull(nestedConverter.apply(nullInnerRow));
+
+      DoFn<Row, Integer> allFieldsSinglePrimitiveFn =
+          new DoFn<Row, Integer>() {
+            @ProcessElement
+            public void processElement(@Element Integer value, OutputReceiver<Integer> r) {
+              r.output(value);
+            }
+          };
+      PCollection<Row> singleFieldInput =
+          pipeline.apply("single", Create.of(innerRow).withRowSchema(innerSchema));
+      DoFnSchemaInformation singleInfo =
+          SerializableUtils.clone(
+              ParDo.getDoFnSchemaInformation(allFieldsSinglePrimitiveFn, singleFieldInput));
+      SerializableFunction<Row, Integer> singleConverter =
+          (SerializableFunction<Row, Integer>) singleInfo.getElementConverters().get(0);
+      assertEquals(Integer.valueOf(42), singleConverter.apply(innerRow));
+
+      DoFn<Row, Row> selectAllFn =
+          new DoFn<Row, Row>() {
+            @FieldAccess("all")
+            final FieldAccessDescriptor allFields = FieldAccessDescriptor.withAllFields();
+
+            @ProcessElement
+            public void processElement(@FieldAccess("all") Row row, OutputReceiver<Row> r) {
+              r.output(row);
+            }
+          };
+      DoFnSchemaInformation selectAllInfo =
+          SerializableUtils.clone(ParDo.getDoFnSchemaInformation(selectAllFn, nestedInput));
+      SerializableFunction<Row, Row> selectAllConverter =
+          (SerializableFunction<Row, Row>) selectAllInfo.getElementConverters().get(0);
+      assertEquals(nonNullRow, selectAllConverter.apply(nonNullRow));
     }
   }
 

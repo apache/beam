@@ -1380,6 +1380,22 @@ public class DoFnInvokersTest {
     assertThat(fn.window, equalTo(testWindow));
   }
 
+  @Test
+  public void testInvokeUnregisteredTimerWithoutTimersThrows() {
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement(ProcessContext c) {}
+        };
+    DoFnInvoker<String, String> invoker = DoFnInvokers.invokerFor(fn);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> invoker.invokeOnTimer("missingTimer", "", mockArgumentProvider));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> invoker.invokeOnTimer("missingTimer", "missingFamily", mockArgumentProvider));
+  }
+
   static class StableNameTestDoFn extends DoFn<Void, Void> {
     @ProcessElement
     public void process() {}
