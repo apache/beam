@@ -1090,9 +1090,9 @@ class Write(ptransform.PTransform):
 
   For an ``iobase.Sink``, this returns a ``PCollection`` of the values yielded
   by the sink's ``finalize_write()`` (or ``finalize_windowed_write()`` for
-  windowed writes). For file-based sinks, such as the ones behind
-  ``WriteToText`` and ``WriteToAvro``, these are the final paths of the files
-  written.
+  windowed writes). For a :class:`~apache_beam.io.filebasedsink.FileBasedSink`,
+  such as the ones behind ``WriteToText`` and ``WriteToAvro``, these are the
+  final paths of the files written, as described there.
 
   The sink argument may also be a full PTransform, in which case it will be
   applied directly.  This allows composite sink-like transforms (e.g. a sink

@@ -502,12 +502,8 @@ _create_parquet_source = _ParquetSource
 class WriteToParquet(PTransform):
   """A ``PTransform`` for writing parquet files.
 
-  The output is a ``PCollection`` of ``str`` holding the final path of each file
-  written, one per shard, emitted once that file is in place. For windowed
-  writes, such as streaming writes with **triggering_frequency**, the paths of
-  each window's files are emitted after that window is finalized. If a runner
-  retries the finalization step after some files were already renamed, those
-  files are not emitted again, so the output may not list every file.
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
   """
   def __init__(
       self,
@@ -672,13 +668,8 @@ class WriteToParquetBatched(PTransform):
     This ``PTransform`` is currently experimental. No backward-compatibility
     guarantees.
 
-    The output is a ``PCollection`` of ``str`` holding the final path of each
-    file written, one per shard, emitted once that file is in place. For
-    windowed writes, such as streaming writes with **triggering_frequency**, the
-    paths of each window's files are emitted after that window is finalized. If
-    a runner retries the finalization step after some files were already
-    renamed, those files are not emitted again, so the output may not list every
-    file.
+    The output is a ``PCollection`` of the final paths of the files written, as
+    described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
   """
   def __init__(
       self,
