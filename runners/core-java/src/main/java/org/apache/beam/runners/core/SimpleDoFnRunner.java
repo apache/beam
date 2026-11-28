@@ -227,24 +227,18 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
   @Override
   public void processElement(WindowedValue<InputT> compressedElem) {
     @Nullable Context desired = compressedElem.getOpenTelemetryContext();
-    @Nullable Context current = ContextStorage.get().current();
-    if (desired == current) {
-      // Fast path covers both (null, null) and identical active contexts with zero Scope
-      // allocation.
+    if (desired == null) {
       processElementInternal(compressedElem);
     } else {
-      processElementWithContextChange(compressedElem, desired, current);
+      processElementWithContext(compressedElem, desired);
     }
   }
 
-  private void processElementWithContextChange(
-      WindowedValue<InputT> compressedElem, @Nullable Context desired, @Nullable Context current) {
-    Context root = Context.root();
-    Context target = desired != null ? desired : root;
-    if (current == target || (current == null && target == root)) {
+  private void processElementWithContext(WindowedValue<InputT> compressedElem, Context desired) {
+    if (desired == ContextStorage.get().current()) {
       processElementInternal(compressedElem);
     } else {
-      try (Scope ignore = target.makeCurrent()) {
+      try (Scope ignore = desired.makeCurrent()) {
         processElementInternal(compressedElem);
       }
     }
@@ -606,7 +600,7 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     @Override
     public void output(OutputT output) {
       checkNotNull(mainOutputTag, "Tag passed to output cannot be null");
-      outputManager.output(mainOutputTag, outputValueWithCurrentContext(currentElem(), output));
+      outputManager.output(mainOutputTag, currentElem().withValue(output));
     }
 
     @Override
@@ -626,8 +620,7 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     @Override
     public <T> void output(TupleTag<T> tag, T output) {
       checkNotNull(tag, "Tag passed to output cannot be null");
-      SimpleDoFnRunner.this.outputWindowedValue(
-          tag, outputValueWithCurrentContext(currentElem(), output));
+      SimpleDoFnRunner.this.outputWindowedValue(tag, currentElem().withValue(output));
     }
 
     @Override

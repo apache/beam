@@ -674,7 +674,7 @@ public class SimpleDoFnRunnerTest {
   }
 
   @Test
-  public void testProcessElementIsolatesOpenTelemetryContext() {
+  public void testProcessElementPropagatesOpenTelemetryContext() {
     ContextKey<String> testKey = ContextKey.named("beam-test-key");
     List<String> observedValues = new ArrayList<>();
     TupleTag<String> mainTag = new TupleTag<>("main");
@@ -703,7 +703,7 @@ public class SimpleDoFnRunnerTest {
             DoFnSchemaInformation.create(),
             Collections.emptyMap());
 
-    // Build an untraced element under Context.root() -> normalized openTelemetryContext is null.
+    // Untraced element built under Context.root() normalizes openTelemetryContext to null.
     WindowedValue<String> untraced;
     try (Scope ignored = Context.root().makeCurrent()) {
       untraced =
@@ -724,66 +724,49 @@ public class SimpleDoFnRunnerTest {
             CausedByDrain.NORMAL,
             elemCtx,
             ValueKind.INSERT);
-    WindowedValue<String> explicitRoot =
-        WindowedValues.of(
-            "root",
-            BoundedWindow.TIMESTAMP_MIN_VALUE,
-            GlobalWindow.INSTANCE,
-            PaneInfo.NO_FIRING,
-            null,
-            null,
-            CausedByDrain.NORMAL,
-            Context.root(),
-            ValueKind.INSERT);
 
-    // Executing an untraced element while ambientCtx is active must NOT leak ambientCtx.
+    // Explicit element context activates during @ProcessElement and restores ambientCtx afterward.
     try (Scope ignored = ambientCtx.makeCurrent()) {
-      runner.processElement(untraced);
-      assertSame(ambientCtx, Context.current());
-
       runner.processElement(traced);
-      assertSame(ambientCtx, Context.current());
-
-      runner.processElement(explicitRoot);
       assertSame(ambientCtx, Context.current());
     }
 
-    // Running explicit Context.root() with no attached thread context should also work cleanly.
-    runner.processElement(explicitRoot);
+    // Untraced element under normal root thread context emits null openTelemetryContext.
+    runner.processElement(untraced);
     assertSame(Context.root(), Context.current());
 
-    assertEquals(4, observedValues.size());
-    assertNull(observedValues.get(0));
-    assertEquals("element", observedValues.get(1));
-    assertNull(observedValues.get(2));
-    assertNull(observedValues.get(3));
+    // Already-active elemCtx hits the desired == current fast path without altering scope.
+    try (Scope ignored = elemCtx.makeCurrent()) {
+      runner.processElement(traced);
+      assertSame(elemCtx, Context.current());
+    }
+
+    assertEquals(3, observedValues.size());
+    assertEquals("element", observedValues.get(0));
+    assertNull(observedValues.get(1));
+    assertEquals("element", observedValues.get(2));
 
     List<WindowedValue<?>> emitted = outputManager.outputs.get(mainTag);
-    assertEquals(4, emitted.size());
-    assertNull(emitted.get(0).getOpenTelemetryContext());
-    assertSame(elemCtx, emitted.get(1).getOpenTelemetryContext());
-    assertNull(emitted.get(2).getOpenTelemetryContext());
-    assertNull(emitted.get(3).getOpenTelemetryContext());
+    assertEquals(3, emitted.size());
+    assertSame(elemCtx, emitted.get(0).getOpenTelemetryContext());
+    assertNull(emitted.get(1).getOpenTelemetryContext());
+    assertSame(elemCtx, emitted.get(2).getOpenTelemetryContext());
 
-    // ProcessContext.output() must capture a span started inside @ProcessElement even when
-    // the input element had null openTelemetryContext (consistent with OutputReceiver.output).
-    Context childCtx = Context.root().with(testKey, "in-dofn-span");
-    ListOutputManager legacyOut = new ListOutputManager();
-    DoFn<String, String> spanCreatingFn =
+    // ProcessContext.output() preserves the input element's openTelemetryContext via withValue().
+    ListOutputManager pcOut = new ListOutputManager();
+    DoFn<String, String> pcFn =
         new DoFn<String, String>() {
           @ProcessElement
           public void processElement(ProcessContext c) {
-            try (Scope ignored = childCtx.makeCurrent()) {
-              c.output("tagged-" + c.element());
-            }
+            c.output("pc-" + c.element());
           }
         };
-    DoFnRunner<String, String> legacyRunner =
+    DoFnRunner<String, String> pcRunner =
         new SimpleDoFnRunner<>(
             null,
-            spanCreatingFn,
+            pcFn,
             NullSideInputReader.empty(),
-            legacyOut,
+            pcOut,
             mainTag,
             Collections.emptyList(),
             mockStepContext,
@@ -792,8 +775,10 @@ public class SimpleDoFnRunnerTest {
             WindowingStrategy.of(new GlobalWindows()),
             DoFnSchemaInformation.create(),
             Collections.emptyMap());
-    legacyRunner.processElement(untraced);
-    assertSame(childCtx, legacyOut.outputs.get(mainTag).get(0).getOpenTelemetryContext());
+    pcRunner.processElement(traced);
+    pcRunner.processElement(untraced);
+    assertSame(elemCtx, pcOut.outputs.get(mainTag).get(0).getOpenTelemetryContext());
+    assertNull(pcOut.outputs.get(mainTag).get(1).getOpenTelemetryContext());
   }
 
   @Test
