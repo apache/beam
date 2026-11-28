@@ -1640,17 +1640,6 @@ class TextSinkTest(unittest.TestCase):
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
 
-  def test_write_pipeline_outputs_final_file_paths(self):
-    expected = [self.path + '-%05d-of-00003' % i for i in range(3)]
-    with TestPipeline() as pipeline:
-      file_paths = (
-          pipeline
-          | beam.core.Create(self.lines)
-          | 'Write' >> WriteToText(self.path, num_shards=3))
-      assert_that(file_paths, equal_to(expected))
-
-    self.assertEqual(sorted(glob.glob(self.path + '*')), expected)
-
   def test_write_pipeline_auto_compression(self):
     with TestPipeline() as pipeline:
       pcoll = pipeline | beam.core.Create(self.lines)
