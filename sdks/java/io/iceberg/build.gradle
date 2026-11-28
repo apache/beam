@@ -109,6 +109,7 @@ dependencies {
     testImplementation library.java.google_auth_library_oauth2_http
     testRuntimeOnly library.java.slf4j_jdk14
     testImplementation project(path: ":runners:direct-java", configuration: "shadow")
+    testImplementation project(":runners:core-java")
     testRuntimeOnly project(path: ":runners:google-cloud-dataflow-java")
     testRuntimeOnly project(path: ":sdks:java:harness")
     testImplementation(project(path: ":sdks:java:io:delta", configuration: "testRuntimeMigration")) {

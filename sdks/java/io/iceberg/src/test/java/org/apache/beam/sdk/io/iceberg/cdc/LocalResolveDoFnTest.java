@@ -30,12 +30,11 @@ import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
-import org.apache.beam.sdk.transforms.DoFnTester;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueKind;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
@@ -98,7 +97,7 @@ public class LocalResolveDoFnTest {
             table.schema(),
             ImmutableList.of(record(1L, "shown", "same-hidden")));
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             scanConfig,
             descriptor(tableId, 1L, 1L),
@@ -127,7 +126,7 @@ public class LocalResolveDoFnTest {
             ImmutableList.of(record(1L, "shown", "new-hidden")));
     Instant timestamp = new Instant(1234L);
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             scanConfig,
             descriptor(tableId, 1L, 1L),
@@ -141,7 +140,7 @@ public class LocalResolveDoFnTest {
         contains("UPDATE_BEFORE:1:shown:2", "UPDATE_AFTER:1:shown:2"));
     assertEquals(
         ImmutableList.of(timestamp, timestamp),
-        output.stream().map(ValueInSingleWindow::getTimestamp).collect(Collectors.toList()));
+        output.stream().map(WindowedValue::getTimestamp).collect(Collectors.toList()));
   }
 
   @Test
@@ -163,7 +162,7 @@ public class LocalResolveDoFnTest {
             table.schema(),
             ImmutableList.of(fixedRecord(1L, "shown", new byte[] {1, 2, 3, 4})));
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             scanConfig,
             descriptor(tableId, 1L, 1L),
@@ -193,7 +192,7 @@ public class LocalResolveDoFnTest {
             table.schema(),
             ImmutableList.of(fixedRecord(1L, "shown", new byte[] {5, 6, 7, 8})));
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             scanConfig,
             descriptor(tableId, 1L, 1L),
@@ -223,7 +222,7 @@ public class LocalResolveDoFnTest {
             table.schema(),
             ImmutableList.of(record(1L, "shown", "new"), record(2L, "shown", "new")));
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             scanConfig,
             descriptor(tableId, 1L, 2L),
@@ -241,17 +240,13 @@ public class LocalResolveDoFnTest {
             "UPDATE_AFTER:2:shown:2"));
   }
 
-  private List<ValueInSingleWindow<Row>> process(
+  private List<WindowedValue<Row>> process(
       IcebergScanConfig scanConfig,
       ChangelogDescriptor descriptor,
       List<SerializableChangelogTask> tasks,
-      Instant timestamp)
-      throws Exception {
-    try (DoFnTester<KV<ChangelogDescriptor, List<SerializableChangelogTask>>, Row> tester =
-        DoFnTester.of(new LocalResolveDoFn(scanConfig))) {
-      tester.processTimestampedElement(TimestampedValue.of(KV.of(descriptor, tasks), timestamp));
-      return tester.getMutableOutput(tester.getMainOutputTag());
-    }
+      Instant timestamp) {
+    return InProcessDoFnRunner.process(
+        new LocalResolveDoFn(scanConfig), TimestampedValue.of(KV.of(descriptor, tasks), timestamp));
   }
 
   private TableIdentifier tableId() {
@@ -326,7 +321,7 @@ public class LocalResolveDoFnTest {
     return ImmutableMap.of(TableProperties.FORMAT_VERSION, "2");
   }
 
-  private static String kindAndProjectedRow(ValueInSingleWindow<Row> value) {
+  private static String kindAndProjectedRow(WindowedValue<Row> value) {
     ValueKind kind = value.getValueKind();
     Row row = value.getValue();
     return kind.name()

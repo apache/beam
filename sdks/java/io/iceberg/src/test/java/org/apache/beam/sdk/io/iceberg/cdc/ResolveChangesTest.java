@@ -31,13 +31,12 @@ import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.sdk.transforms.DoFnTester;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueKind;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
@@ -73,7 +72,7 @@ public class ResolveChangesTest {
   public void fullRowDuplicateDeleteInsertEmitsNothing() throws Exception {
     Row duplicate = simpleRow(1, "duplicate");
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             SIMPLE_ICEBERG_SCHEMA,
             pkRow(1),
@@ -91,7 +90,7 @@ public class ResolveChangesTest {
     Row after = simpleRow(1, "after");
     Row extraDelete = simpleRow(1, "deleted-only");
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             SIMPLE_ICEBERG_SCHEMA,
             pkRow(1),
@@ -108,7 +107,7 @@ public class ResolveChangesTest {
         contains("UPDATE_BEFORE:before", "UPDATE_AFTER:after", "DELETE:deleted-only"));
     assertEquals(
         Collections.nCopies(3, timestamp),
-        output.stream().map(ValueInSingleWindow::getTimestamp).collect(Collectors.toList()));
+        output.stream().map(WindowedValue::getTimestamp).collect(Collectors.toList()));
   }
 
   @Test
@@ -155,7 +154,7 @@ public class ResolveChangesTest {
                 null)
             .build();
 
-    List<ValueInSingleWindow<Row>> output =
+    List<WindowedValue<Row>> output =
         process(
             icebergSchema,
             pkRow(1),
@@ -166,29 +165,25 @@ public class ResolveChangesTest {
     assertThat(output, empty());
   }
 
-  private List<ValueInSingleWindow<Row>> process(
+  private List<WindowedValue<Row>> process(
       org.apache.iceberg.Schema icebergSchema,
       Row pk,
       List<Row> deletes,
       List<Row> inserts,
-      Instant timestamp)
-      throws Exception {
+      Instant timestamp) {
     CoGbkResult result =
         CoGbkResult.of(ResolveChanges.DELETES, deletes).and(ResolveChanges.INSERTS, inserts);
-    try (DoFnTester<KV<CdcRowDescriptor, CoGbkResult>, Row> tester =
-        DoFnTester.of(new ResolveChanges(scanConfig(icebergSchema)))) {
-      tester.processTimestampedElement(
-          TimestampedValue.of(
-              KV.of(
-                  CdcRowDescriptor.builder()
-                      .setCommitSnapshotId(123)
-                      .setSnapshotSequenceNumber(456)
-                      .setPrimaryKey(pk)
-                      .build(),
-                  result),
-              timestamp));
-      return tester.getMutableOutput(tester.getMainOutputTag());
-    }
+    return InProcessDoFnRunner.process(
+        new ResolveChanges(scanConfig(icebergSchema)),
+        TimestampedValue.of(
+            KV.of(
+                CdcRowDescriptor.builder()
+                    .setCommitSnapshotId(123)
+                    .setSnapshotSequenceNumber(456)
+                    .setPrimaryKey(pk)
+                    .build(),
+                result),
+            timestamp));
   }
 
   private IcebergScanConfig scanConfig(org.apache.iceberg.Schema icebergSchema) {
@@ -215,7 +210,7 @@ public class ResolveChangesTest {
     return Row.withSchema(PK_SCHEMA).addValue(id).build();
   }
 
-  private static String kindAndData(ValueInSingleWindow<Row> value) {
+  private static String kindAndData(WindowedValue<Row> value) {
     ValueKind kind = value.getValueKind();
     return kind.name() + ":" + value.getValue().getString("data");
   }
