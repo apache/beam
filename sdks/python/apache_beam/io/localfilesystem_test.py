@@ -707,8 +707,10 @@ class LocalFileSystemTest(unittest.TestCase):
       os.symlink(destination, destination, target_is_directory=True)
     except (OSError, NotImplementedError) as error:
       self.skipTest('Directory symlinks unavailable: %s' % error)
-    with self.assertRaises(BeamIOError):
+    with self.assertRaises(BeamIOError) as error:
       self.fs.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
     with open(data) as original:
       self.assertEqual(original.read(), 'source data')
     self.assertTrue(os.path.lexists(destination))
@@ -743,6 +745,47 @@ class LocalFileSystemTest(unittest.TestCase):
     self.fs.copy([source], [destination])
     with open(os.path.join(outside, 'neighbor', 'alias', 'data')) as copied:
       self.assertEqual(copied.read(), 'target data')
+
+  def test_copy_to_broken_link_inside_source_preserves_entries(self):
+    source = os.path.join(self.tmpdir, 'source')
+    os.mkdir(source)
+    data = os.path.join(source, 'data')
+    with open(data, 'w') as output:
+      output.write('source data')
+    child = os.path.join(source, 'missing')
+    destination = os.path.join(self.tmpdir, 'alias')
+    try:
+      os.symlink(child, destination, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Directory symlinks unavailable: %s' % error)
+    with self.assertRaises(BeamIOError) as error:
+      self.fs.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
+    self.assertTrue(os.path.lexists(destination))
+    self.assertFalse(os.path.exists(child))
+    with open(data) as original:
+      self.assertEqual(original.read(), 'source data')
+
+  def test_copy_with_cyclic_destination_parent_preserves_io_error(self):
+    source = os.path.join(self.tmpdir, 'source')
+    os.mkdir(source)
+    data = os.path.join(source, 'data')
+    with open(data, 'w') as output:
+      output.write('source data')
+    cycle = os.path.join(self.tmpdir, 'cycle')
+    try:
+      os.symlink(cycle, cycle, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Directory symlinks unavailable: %s' % error)
+    destination = os.path.join(cycle, 'child')
+    with self.assertRaises(BeamIOError) as error:
+      self.fs.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
+    with open(data) as original:
+      self.assertEqual(original.read(), 'source data')
+    self.assertTrue(os.path.lexists(cycle))
 
   def test_copy_overlap_failure_does_not_skip_other_pairs(self):
     root = os.path.join(self.tmpdir, 'tree')

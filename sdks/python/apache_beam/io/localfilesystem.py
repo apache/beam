@@ -233,6 +233,13 @@ class LocalFileSystem(FileSystem):
         path = Path(os.path.abspath(path.drive + '.'), *path.parts[1:])
       return path.absolute()
 
+    def _resolve_path(path):
+      try:
+        return path.resolve()
+      except RuntimeError as error:
+        # Before Python 3.13 pathlib reports symlink loops as RuntimeError.
+        raise OSError(errno.ELOOP, str(error)) from error
+
     def _ancestors(path):
       pending = [_absolute_path(path)]
       seen_links = set()
@@ -248,7 +255,7 @@ class LocalFileSystem(FileSystem):
                 getattr(error, 'winerror', None) == 4390):
               continue
             raise
-          link = (str(entry.parent.resolve()), entry.name)
+          link = (str(_resolve_path(entry.parent)), entry.name)
           if link not in seen_links:
             seen_links.add(link)
             pending.append(_absolute_path(entry.parent / target))
@@ -271,11 +278,13 @@ class LocalFileSystem(FileSystem):
           # Normalize the output location so harmless sibling paths using .. work.
           destination_path = _absolute_path(destination)
           destination_entry = (
-              destination_path.parent.resolve() / destination_path.name)
+              _resolve_path(destination_path.parent) / destination_path.name)
+          outputs = [destination_entry]
+          if destination_exists:
+            outputs.append(_resolve_path(destination_path))
           destination_in_source = source_is_directory and any(
               parent.exists() and os.path.samefile(parent, source)
-              for output in (destination_entry, destination_path.resolve())
-              for parent in output.parents)
+              for output in outputs for parent in output.parents)
           if source_in_destination or destination_in_source:
             raise IOError(
                 'Cannot copy between ancestor and descendant paths: %r, %r' %
