@@ -200,6 +200,7 @@
 * (Python/YAML) Fixed Beam YAML `Combine` instantiating zero-arg `CombineFn` classes when `config` is omitted and inferring concrete output schema types for builtin (`count`, `mean`, `group`, `concat`) and custom `CombineFn`s instead of `Any` (preserving `Any` when `--update_compatibility_version` is prior to `2.79.0`) ([#41350](https://github.com/apache/beam/issues/41350)).
 * (Python) Fixed the DataFrame API `idxmin()` and `idxmax()` failing with `ValueError` when a partition is empty, for example after a filter, or when a datetime column has only `NaT` in a partition ([#41662](https://github.com/apache/beam/issues/41662)).
 * (Python) Fixed local file patterns that use `/`, such as `data/*.txt`, matching no files on Windows: `ReadFromText` raised "No files found", and `ReadAllFromText` and `fileio.MatchFiles` returned nothing ([#41618](https://github.com/apache/beam/issues/41618)).
+* (Go) Fixed `window.NewFixedWindows` and `window.NewSlidingWindows` assigning a timestamp before the epoch to a later window that does not contain it: more than one window before the epoch for fixed windows, and any timestamp before the epoch that is not a multiple of the period for sliding windows ([#41725](https://github.com/apache/beam/issues/41725)).
 
 ## Security Fixes
 
