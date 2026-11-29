@@ -1699,6 +1699,37 @@ class UtilTest(unittest.TestCase):
 
     warning.assert_not_called()
 
+  def test_no_warning_when_rule_only_deletes_noncurrent_versions(self):
+    condition = {'age': 7, 'isLive': False}
+    rule = {'action': {'type': 'Delete'}, 'condition': condition}
+    client = self._client_with_staging_bucket([rule])
+
+    with mock.patch.object(apiclient._LOGGER, 'warning') as warning:
+      client._warn_if_staging_bucket_has_ttl('gs://test-location/staging')
+
+    warning.assert_not_called()
+
+  def test_no_warning_when_delete_rule_matches_other_prefixes(self):
+    condition = {'age': 7, 'matchesPrefix': ['temp/', 'tmp/']}
+    rule = {'action': {'type': 'Delete'}, 'condition': condition}
+    client = self._client_with_staging_bucket([rule])
+
+    with mock.patch.object(apiclient._LOGGER, 'warning') as warning:
+      client._warn_if_staging_bucket_has_ttl('gs://test-location/staging')
+
+    warning.assert_not_called()
+
+  def test_warns_when_delete_rule_matches_staging_prefix(self):
+    condition = {'age': 7, 'matchesPrefix': ['other/', 'staging/']}
+    rule = {'action': {'type': 'Delete'}, 'condition': condition}
+    client = self._client_with_staging_bucket([rule])
+
+    with self.assertLogs(apiclient._LOGGER, level='WARNING') as logs:
+      client._warn_if_staging_bucket_has_ttl(
+          'gs://test-location/staging/job.123')
+
+    self.assertIn('7 days', logs.output[0])
+
   def test_no_warning_when_staging_bucket_has_no_lifecycle_rules(self):
     client = self._client_with_staging_bucket([])
 

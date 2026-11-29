@@ -878,7 +878,8 @@ class DataflowApplicationClient(object):
     """Warns when the staging bucket deletes objects by age."""
     if not staging_location or not staging_location.startswith('gs://'):
       return
-    bucket_name = staging_location[len('gs://'):].split('/', 1)[0]
+    bucket_name, _, staging_prefix = staging_location[len('gs://'):].partition(
+        '/')
     try:
       bucket = self._storage_client.get_bucket(bucket_name)
     except Exception as e:  # pylint: disable=broad-except
@@ -891,7 +892,7 @@ class DataflowApplicationClient(object):
       return
     for rule in bucket.lifecycle_rules or []:
       condition = rule.get('condition', {})
-      if rule.get('action', {}).get('type') == 'Delete' and 'age' in condition:
+      if self._delete_rule_matches_staged_objects(rule, staging_prefix):
         _LOGGER.warning(
             'The staging bucket %s deletes objects after %s days. '
             'Long-running and streaming pipelines may fail because staged '
@@ -899,6 +900,23 @@ class DataflowApplicationClient(object):
             bucket_name,
             condition['age'])
         return
+
+  @staticmethod
+  def _delete_rule_matches_staged_objects(rule, staging_prefix):
+    """Returns whether a lifecycle rule can delete staged objects."""
+    if rule.get('action', {}).get('type') != 'Delete':
+      return False
+    condition = rule.get('condition', {})
+    if condition.get('age') is None:
+      return False
+    if condition.get('isLive') is False:
+      return False
+    prefixes = condition.get('matchesPrefix')
+    if not prefixes:
+      return True
+    return any(
+        staging_prefix.startswith(prefix) or prefix.startswith(staging_prefix)
+        for prefix in prefixes)
 
   @retry.with_exponential_backoff(num_retries=3, initial_delay_secs=3)
   def get_job_metrics(self, job_id) -> dataflow.JobMetrics:
