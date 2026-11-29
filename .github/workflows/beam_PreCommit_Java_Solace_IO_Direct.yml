@@ -54,9 +54,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-  GRADLE_ENTERPRISE_CACHE_USERNAME: ${{ secrets.GE_CACHE_USERNAME }}
-  GRADLE_ENTERPRISE_CACHE_PASSWORD: ${{ secrets.GE_CACHE_PASSWORD }}
+  DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
 
 jobs:
   beam_PreCommit_Java_Solace_IO_Direct:
@@ -79,6 +77,12 @@ jobs:
       uses: ./.github/actions/setup-action
     - name: Setup environment
       uses: ./.github/actions/setup-environment-action
+      with:
+        java-version: default
+    - name: Remove default github maven configuration
+      # This is a workaround for a decryption issue between Beam's
+      # net.linguica.gradle.maven.settings plugin and GitHub's Maven settings.
+      run: rm ~/.m2/settings.xml || true
     - name: run Solace IO build script
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:

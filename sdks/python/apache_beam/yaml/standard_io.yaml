@@ -656,6 +656,33 @@
       config:
         gradle_target: 'sdks:java:io:google-cloud-platform:expansion-service:shadowJar'
 
+# Bigtable CDC
+- type: renaming
+  transforms:
+    'ReadFromBigtableCDC': 'ReadFromBigtableCDC'
+  config:
+    mappings:
+      'ReadFromBigtableCDC':
+        project: 'project_id'
+        instance: 'instance_id'
+        table: 'table_id'
+        app_profile: 'app_profile_id'
+        start_at: 'start_at_timestamp'
+        change_stream: 'change_stream_name'
+        existing_pipeline_options: 'existing_pipeline_options'
+        metadata_table_project: 'metadata_table_project_id'
+        metadata_table_instance: 'metadata_table_instance_id'
+        metadata_table: 'metadata_table_table_id'
+        metadata_table_app_profile: 'metadata_table_app_profile_id'
+        create_or_update_metadata_table: 'create_or_update_metadata_table'
+        flatten: 'flatten'
+    underlying_provider:
+      type: beamJar
+      transforms:
+        'ReadFromBigtableCDC': 'beam:schematransform:org.apache.beam:bigtable_cdc_read:v1'
+      config:
+        gradle_target: 'sdks:java:io:google-cloud-platform:expansion-service:shadowJar'
+
 #IcebergCDC
 - type: renaming
   transforms:
@@ -671,6 +698,7 @@
         filter: 'filter'
         from_snapshot: 'from_snapshot'
         from_timestamp: 'from_timestamp'
+        include_metadata_columns: 'include_metadata_columns'
         keep: 'keep'
         poll_interval_seconds: 'poll_interval_seconds'
         starting_strategy: 'starting_strategy'
@@ -692,6 +720,7 @@
     mappings:
       'IcebergAddFiles':
         table: 'table'
+        path_pattern: 'path_pattern'
         catalog_properties: 'catalog_properties'
         config_properties: 'config_properties'
         triggering_frequency_seconds: 'triggering_frequency_seconds'
@@ -712,6 +741,11 @@
         'IcebergAddFiles': 'beam:schematransform:iceberg_add_files:v1'
       config:
         gradle_target: 'sdks:java:io:expansion-service:shadowJar'
+        managed_replacement:
+          # Following transforms may be replaced with equivalent managed transforms,
+          # if the pipelines 'updateCompatibilityBeamVersion' match the provided
+          # version.
+          'IcebergAddFiles': '2.78.0'
 
 #Datadog
 - type: renaming
@@ -731,6 +765,29 @@
       type: beamJar
       transforms:
         'WriteToDatadog': 'beam:schematransform:org.apache.beam:datadog_write:v1'
+      config:
+        gradle_target: 'sdks:java:io:expansion-service:shadowJar'
+
+#Splunk
+- type: renaming
+  transforms:
+    'WriteToSplunk': 'WriteToSplunk'
+  config:
+    mappings:
+      'WriteToSplunk':
+        'url': 'url'
+        'token': 'token'
+        'batch_count': 'batch_count'
+        'parallelism': 'parallelism'
+        'disable_certificate_validation': 'disable_certificate_validation'
+        'root_ca_certificate_path': 'root_ca_certificate_path'
+        'enable_batch_logs': 'enable_batch_logs'
+        'enable_gzip_http_compression': 'enable_gzip_http_compression'
+        'error_handling': 'error_handling'
+    underlying_provider:
+      type: beamJar
+      transforms:
+        'WriteToSplunk': 'beam:schematransform:org.apache.beam:splunk_write:v1'
       config:
         gradle_target: 'sdks:java:io:expansion-service:shadowJar'
 

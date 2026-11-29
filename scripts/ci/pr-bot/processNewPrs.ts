@@ -28,6 +28,7 @@ const {
   PATH_TO_CONFIG_FILE,
   REVIEWERS_ACTION,
   AWAITING_TRIAGE_LABEL,
+  NO_MATCHING_LABEL,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
 
@@ -251,8 +252,8 @@ export async function processPull(
 
       // If the approver is a GitHub assigned reviewer but not in our label map,
       // we can try to guess a label from the PR to assign a committer to.
-      if (!labelOfReviewer) {
-        let isGithubReviewer = false;
+      if (!labelOfReviewer || labelOfReviewer === NO_MATCHING_LABEL) {
+        let isGithubReviewer = labelOfReviewer === NO_MATCHING_LABEL;
         if (
           pull.requested_reviewers &&
           pull.requested_reviewers.some((r: any) => r.login === approver)
@@ -344,8 +345,11 @@ export async function processPull(
 
   // Pick reviewers to assign. Store them in reviewerStateToUpdate and update the prState object with those reviewers (and their associated labels)
   let reviewerStateToUpdate: { [key: string]: typeof ReviewersForLabel } = {};
+  let backupReviewersForLabels: { [key: string]: string } = {};
+  const exclusionList = [pull.user.login];
   const reviewersForLabels: { [key: string]: string[] } =
-    reviewerConfig.getReviewersForLabels(pull.labels, [pull.user.login]);
+    reviewerConfig.getReviewersForLabels(pull.labels, exclusionList);
+  const fallbackReviewers = reviewerConfig.getFallbackReviewers(exclusionList);
   var labels = Object.keys(reviewersForLabels);
   if (!labels || labels.length === 0) {
     return;
@@ -354,8 +358,16 @@ export async function processPull(
     let availableReviewers = reviewersForLabels[label];
     let reviewersState = await stateClient.getReviewersForLabelState(label);
     let chosenReviewer = reviewersState.assignNextReviewer(availableReviewers);
+    let backupReviewer = reviewersState.getBackupReviewer(
+      availableReviewers,
+      chosenReviewer,
+      fallbackReviewers
+    );
     reviewerStateToUpdate[label] = reviewersState;
     prState.reviewersAssignedForLabels[label] = chosenReviewer;
+    if (backupReviewer) {
+      backupReviewersForLabels[label] = backupReviewer;
+    }
   }
 
   console.log(`Assigning reviewers for PR ${pull.number}`);
@@ -363,6 +375,7 @@ export async function processPull(
     pull.number,
     commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
       labels: pull.labels,
+      backupReviewers: backupReviewersForLabels,
     })
   );
   await github.requestPrReviewers(

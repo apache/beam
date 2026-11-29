@@ -955,19 +955,15 @@ public class BigQueryUtils {
           long nanos = (micros % 1_000_000) * 1_000;
           return java.time.Instant.ofEpochSecond(seconds, nanos);
         } catch (NumberFormatException e) {
-          try {
-            return java.time.Instant.parse(jsonBQString);
-          } catch (DateTimeParseException e2) {
-            try {
-              return BIGQUERY_TIMESTAMP_MICROS_FORMATTER.parse(
-                  jsonBQString, java.time.Instant::from);
-            } catch (DateTimeParseException e3) {
-              // Keep accepting the historical Storage Write API rendering (for example,
-              // "1970-01-01 T00:00:00.000043") even though new output is canonical UTC.
-              return HISTORICAL_STORAGE_API_TIMESTAMP_FORMATTER.parse(
-                  jsonBQString, java.time.Instant::from);
-            }
+          // Keep accepting historical Storage Write API values alongside canonical UTC output.
+          if (jsonBQString.contains(" T")) {
+            return HISTORICAL_STORAGE_API_TIMESTAMP_FORMATTER.parse(
+                jsonBQString, java.time.Instant::from);
           }
+          if (jsonBQString.contains(" ")) {
+            return BIGQUERY_TIMESTAMP_MICROS_FORMATTER.parse(jsonBQString, java.time.Instant::from);
+          }
+          return java.time.Instant.parse(jsonBQString);
         }
       } else if (fieldType.isLogicalType(Timestamp.IDENTIFIER)) {
         if (!jsonBQString.contains("UTC")) {

@@ -33,7 +33,13 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.TimeDomain;
@@ -43,9 +49,12 @@ import org.apache.beam.sdk.state.TimerSpecs;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.After;
@@ -69,12 +78,18 @@ public class StatefulParDoStreamingTest implements Serializable {
   private static final String TAG_BATCHES = "stateful-batches";
   private static final String TAG_RESTART = "stateful-restart";
   private static final String TAG_CHAINED = "stateful-chained";
+  private static final String TAG_NULL_KEY = "stateful-null-key";
+  private static final String TAG_EXPIRY = "stateful-expiry";
+  private static final String TAG_MULTI_LEAF = "stateful-multi-leaf";
 
   @After
   public void tearDown() {
     TestUnboundedSource.forget(TAG_BATCHES);
     TestUnboundedSource.forget(TAG_RESTART);
     TestUnboundedSource.forget(TAG_CHAINED);
+    TestUnboundedSource.forget(TAG_NULL_KEY);
+    TestUnboundedSource.forget(TAG_EXPIRY);
+    TestUnboundedSource.forget(TAG_MULTI_LEAF);
   }
 
   private static Pipeline pipeline(
@@ -119,11 +134,12 @@ public class StatefulParDoStreamingTest implements Serializable {
     String c1 = StreamingTestUtils.newCollectorId("r1");
     String c2 = StreamingTestUtils.newCollectorId("r2");
 
+    TestUnboundedSource.extend(TAG_RESTART, 3);
     Pipeline p1 =
         pipeline(
             StreamingTestUtils.streamingOptions(checkpoint),
             TAG_RESTART,
-            3,
+            10,
             new RestartTestFn(),
             c1);
     assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(p1).getState());
@@ -165,6 +181,85 @@ public class StatefulParDoStreamingTest implements Serializable {
     assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(pipeline).getState());
     Set<String> collected = StreamingTestUtils.collected(collectorId);
     assertTrue(collected.contains("timer-output"));
+  }
+
+  @Test
+  public void testNullKey() throws Exception {
+    String collectorId = StreamingTestUtils.newCollectorId(TAG_NULL_KEY);
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(tempFolder);
+    options.setMaxRecordsPerBatch(1L);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("Read", Read.from(new TestUnboundedSource(TAG_NULL_KEY, 1, 5)))
+        .apply("WithKeys", WithKeys.of((Void) null))
+        .setCoder(KvCoder.of(VoidCoder.of(), StringUtf8Coder.of()))
+        .apply("StatefulParDo", ParDo.of(new NullKeyCountFn()))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(pipeline).getState());
+    Set<Integer> collected = StreamingTestUtils.collected(collectorId);
+    assertTrue(collected.contains(5));
+  }
+
+  @Test
+  public void testExpiredKeyLeavesNoState() throws Exception {
+    String checkpoint = tempFolder.newFolder("cp").getAbsolutePath();
+    String collectorId = StreamingTestUtils.newCollectorId(TAG_EXPIRY);
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(checkpoint);
+    options.setMaxRecordsPerBatch(1L);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("Read", Read.from(new TestUnboundedSource(TAG_EXPIRY, 1, 8)))
+        .apply("KeySelector", ParDo.of(new ExpiryKeySelectorFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+        .apply("Window", Window.into(FixedWindows.of(Duration.millis(1000))))
+        .apply("StatefulParDo", ParDo.of(new DownstreamFn()))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(pipeline).getState());
+    Set<String> collected = StreamingTestUtils.collected(collectorId);
+    assertTrue(collected.contains(TestUnboundedSource.element(TAG_EXPIRY, 0, 0)));
+    for (String stateVarName : Arrays.asList("beamState", "beamTimers", "beamWatermark")) {
+      assertEquals(stateVarName, 0L, StreamingTestUtils.stateRows(checkpoint, stateVarName));
+    }
+  }
+
+  @Test
+  public void testStatefulParDoSharedAcrossMultipleLeaves() throws Exception {
+    String c0 = StreamingTestUtils.newCollectorId(TAG_MULTI_LEAF + "-0");
+    String c1 = StreamingTestUtils.newCollectorId(TAG_MULTI_LEAF + "-1");
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(tempFolder);
+    options.setMaxRecordsPerBatch(1L);
+    Pipeline pipeline = Pipeline.create(options);
+    PCollection<Integer> counts =
+        pipeline
+            .apply("Read", Read.from(new TestUnboundedSource(TAG_MULTI_LEAF, 1, 5)))
+            .apply("WithKeys", WithKeys.of((Void) null))
+            .setCoder(KvCoder.of(VoidCoder.of(), StringUtf8Coder.of()))
+            .apply("StatefulParDo", ParDo.of(new NullKeyCountFn()));
+    counts.apply("Collect0", ParDo.of(new StreamingTestUtils.CollectDoFn<>(c0)));
+    counts.apply("Collect1", ParDo.of(new StreamingTestUtils.CollectDoFn<>(c1)));
+
+    PipelineResult result = StreamingTestUtils.run(pipeline);
+    assertEquals(PipelineResult.State.DONE, result.getState());
+    for (String collectorId : Arrays.asList(c0, c1)) {
+      assertTrue(
+          StreamingTestUtils.collected(collectorId).containsAll(Arrays.asList(1, 2, 3, 4, 5)));
+    }
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(MetricNameFilter.named(NullKeyCountFn.class, "processed"))
+                    .build());
+    // TODO(https://github.com/apache/beam/issues/41198): Each leaf query currently executes the
+    // upstream stateful ParDo independently (5 elements per leaf = 10 total); update to 5L once
+    // #41198 is resolved.
+    assertEquals(10L, (long) Iterables.getOnlyElement(metrics.getCounters()).getAttempted());
   }
 
   private static final class KeySelectorFn extends DoFn<String, KV<String, String>> {
@@ -288,6 +383,16 @@ public class StatefulParDoStreamingTest implements Serializable {
     }
   }
 
+  private static final class ExpiryKeySelectorFn extends DoFn<String, KV<String, String>> {
+    @ProcessElement
+    public void process(@Element String element, OutputReceiver<KV<String, String>> out) {
+      int i = TestUnboundedSource.indexOf(element);
+      if (i == 0) {
+        out.output(KV.of("k1", element));
+      }
+    }
+  }
+
   private static final class DownstreamFn extends DoFn<KV<String, String>, String> {
     @StateId("state")
     private final StateSpec<ValueState<Integer>> stateSpec = StateSpecs.value();
@@ -299,6 +404,22 @@ public class StatefulParDoStreamingTest implements Serializable {
         OutputReceiver<String> out) {
       state.write(1);
       out.output(element.getValue());
+    }
+  }
+
+  private static final class NullKeyCountFn extends DoFn<KV<Void, String>, Integer> {
+    private final Counter processed = Metrics.counter(NullKeyCountFn.class, "processed");
+
+    @StateId("count")
+    private final StateSpec<ValueState<Integer>> countSpec = StateSpecs.value();
+
+    @ProcessElement
+    public void process(
+        @StateId("count") ValueState<Integer> countState, OutputReceiver<Integer> out) {
+      processed.inc();
+      int count = (countState.read() == null ? 0 : countState.read()) + 1;
+      countState.write(count);
+      out.output(count);
     }
   }
 }

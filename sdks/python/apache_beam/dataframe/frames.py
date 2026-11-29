@@ -1484,6 +1484,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           f"got {op!r}.")
 
     def compute_idx(s):
+      # pandas raises on an empty partition, and on an all-NA one for some
+      # dtypes (e.g. datetime). One NA row is enough for the final step to
+      # give the same result, for skipna=True and skipna=False.
+      if s.isna().all():
+        return s.iloc[:1]
       index = func(s, **kwargs)
       if pd.isna(index):
         return s
@@ -1589,7 +1594,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(pd.Series)
   @frame_base.populate_defaults(pd.Series)
-  def nunique(self, **kwargs):
+  def nunique(self, dropna, **kwargs):
+    if dropna:
+      self = self.dropna()  # pylint: disable=self-cls-assignment
     return self.drop_duplicates(keep="any").size
 
   @frame_base.with_docs_from(pd.Series)
@@ -1639,7 +1646,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   def var(self, axis, skipna, level, ddof, **kwargs):
     if skipna is None or skipna:
       self = self.dropna()  # pylint: disable=self-cls-assignment
+    return self._var(ddof)
 
+  def _var(self, ddof=1, min_periods=None):
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
     # and
@@ -1648,22 +1657,30 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       n = len(x)
       m = x.std(ddof=0)**2 * n
       s = x.sum()
-      return pd.DataFrame(dict(m=[m], s=[s], n=[n]))
+      return pd.DataFrame(
+          dict(m=[m], s=[s], n=[n], min=[x.min()], max=[x.max()]))
 
     def combine_moments(data):
       m = s = n = 0.0
+      lo = hi = None
       for datum in data.itertuples():
         if datum.n == 0:
           continue
         elif n == 0:
           m, s, n = datum.m, datum.s, datum.n
+          lo, hi = datum.min, datum.max
         else:
           delta = s / n - datum.s / datum.n
           m += datum.m + delta**2 * n * datum.n / (n + datum.n)
           s += datum.s
           n += datum.n
-      if n <= ddof:
+          lo, hi = min(lo, datum.min), max(hi, datum.max)
+      if n <= ddof or n < (min_periods or 0):
         return float('nan')
+      elif lo == hi:
+        # Combining partitions can leave rounding error in m for a constant
+        # series, e.g. one of 0.1s, so return exactly 0.
+        return 0.0
       else:
         return m / (n - ddof)
 
@@ -1751,9 +1768,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       elif m2 == 0:
         return float(0)
       else:
-        return combined_n * math.sqrt(combined_n - 1) / (combined_n -
-                                                         2) * m3 / (
-                                                             m2**(3 / 2))
+        return n * math.sqrt(n - 1) / (n - 2) * m3 / (m2**(3 / 2))
 
     moments = expressions.ComputedExpression(
         'compute_moments',
@@ -1825,12 +1840,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       elif m2 == 0:
         return float(0)
       else:
-        return (((combined_n + 1) * (combined_n) * (combined_n - 1)) /
-                ((combined_n - 2) *
-                 (combined_n - 3))) * (m4 /
-                                       (m2)**2) - ((3 * (combined_n - 1)**2) /
-                                                   ((combined_n - 2) *
-                                                    (combined_n - 3)))
+        return (((n + 1) * (n) * (n - 1)) /
+                ((n - 2) * (n - 3))) * (m4 / (m2)**2) - ((3 * (n - 1)**2) /
+                                                         ((n - 2) * (n - 3)))
 
     moments = expressions.ComputedExpression(
         'compute_moments',
@@ -1852,8 +1864,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     std_x = self.std()
     std_y = other.std()
     cov = self._cov_aligned(other, min_periods)
+    # Like pandas, a series with no variance has a NaN correlation.
     return cov.apply(
-        lambda cov, std_x, std_y: cov / (std_x * std_y), args=[std_x, std_y])
+        lambda cov, std_x, std_y: cov / (std_x * std_y)
+        if std_x and std_y else float('nan'),
+        args=[std_x, std_y])
 
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(pd.Series)
@@ -1889,7 +1904,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           sx += datum.sx
           sy += datum.sy
           n += datum.n
-      if n < max(2, ddof, min_periods or 0):
+      if n <= ddof or n < (min_periods or 0):
         return float('nan')
       else:
         return c / (n - ddof)
@@ -1964,10 +1979,12 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     a Beam-specific option that guarantees only one duplicate will be kept, but
     unlike ``"first"`` and ``"last"`` it makes no guarantees about _which_
     duplicate element is kept."""
-    # Re-use the DataFrame based duplcated, extract the series back out
+    # Re-use the DataFrame based duplicated
     df = self._wrap_in_df()
-
-    return df.duplicated(keep=keep)[df.columns[0]]
+    result = df.duplicated(keep=keep)
+    if self.name is not None:
+      return result.rename(self.name)
+    return result
 
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(pd.Series)
@@ -1981,8 +1998,10 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     duplicate element is kept."""
     # Re-use the DataFrame based drop_duplicates, extract the series back out
     df = self._wrap_in_df()
-
-    return df.drop_duplicates(keep=keep)[df.columns[0]]
+    result = df.drop_duplicates(keep=keep)[df.columns[0]]
+    if self.name is None:
+      return result.rename(None)
+    return result
 
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(pd.Series)
@@ -2057,11 +2076,13 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       if base_func in HAND_IMPLEMENTED_GLOBAL_AGGREGATIONS:
         result = getattr(self, base_func)(*args, **kwargs)
         if isinstance(func, list):
+          name = self._expr.proxy().name
           with expressions.allow_non_parallel_operations(True):
             return frame_base.DeferredFrame.wrap(
                 expressions.ComputedExpression(
                     f'wrap_aggregate_{base_func}',
-                    lambda x: pd.Series(x, index=[base_func]), [result._expr],
+                    lambda x: pd.Series(x, index=[base_func], name=name),
+                    [result._expr],
                     requires_partition_by=partitionings.Singleton(),
                     preserves_partition_by=partitionings.Singleton()))
         else:
@@ -2345,11 +2366,18 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           reason="order-sensitive")
 
     if bins is not None:
+      # pandas can't compute bins for the empty proxy, so make the proxy from
+      # a single element of the same type.
+      proxy = self._expr.proxy()
+      proxy = pd.Series([0], dtype=proxy.dtype, name=proxy.name).value_counts(
+          normalize=normalize, bins=bins, dropna=dropna)[:0]
       return frame_base.DeferredFrame.wrap(
           expressions.ComputedExpression(
               'value_counts',
               lambda s: s.value_counts(
-                  normalize=normalize, bins=bins, dropna=dropna)[self._expr],
+                  normalize=normalize, bins=bins, dropna=dropna),
+              [self._expr],
+              proxy=proxy,
               requires_partition_by=partitionings.Singleton(
                   reason=(
                       "value_counts with bin specified requires collecting "
@@ -2834,11 +2862,12 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
           "keep=\"any\" are supported.",
           reason="order-sensitive")
 
-    by = subset or list(self.columns)
-
-    return self.groupby(by).apply(
-        lambda df: pd.DataFrame(df.duplicated(keep=keep, subset=subset),
-                                columns=[None]))[None].droplevel(by)
+    return self._apply_with_duplicates_colocated(
+        'duplicated',
+        # set_axis keeps the index when df is empty (e.g. for the proxy),
+        # pandas returns a default index in that case.
+        lambda df: df.duplicated(keep=keep, subset=subset).set_axis(df.index),
+        subset)
 
   @frame_base.with_docs_from(pd.DataFrame)
   @frame_base.args_to_kwargs(pd.DataFrame)
@@ -2867,10 +2896,42 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
           "the data.",
           reason="order-sensitive")
 
-    by = subset or list(self.columns)
+    return self._apply_with_duplicates_colocated(
+        'drop_duplicates',
+        lambda df: df.drop_duplicates(keep=keep, subset=subset),
+        subset)
 
-    return self.groupby(by).apply(
-        lambda df: df.drop_duplicates(keep=keep, subset=subset)).droplevel(by)
+  def _apply_with_duplicates_colocated(self, name, func, subset):
+    """Applies ``func`` to partitions in which all duplicate rows (considering
+    only the columns in ``subset``) are colocated.
+
+    Rows are colocated by a hash of their values instead of with groupby,
+    which drops rows with NaN values and fails on unobserved categories."""
+    by = subset or list(self.columns)
+    hash_level = '__apache_beam_duplicates_hash'
+
+    def add_hash_level(df):
+      key = df[by].copy()
+      for col in key.columns:
+        if key[col].dtype.kind in 'fc':
+          # -0.0 and 0.0 hash differently but are duplicates in pandas
+          key[col] = key[col] + 0
+      hashes = pd.util.hash_pandas_object(key, index=False)
+      return df.set_index(
+          pd.Index(hashes.to_numpy(), name=hash_level), append=True)
+
+    with_hash = expressions.ComputedExpression(
+        'add_hash_level',
+        add_hash_level, [self._expr],
+        requires_partition_by=partitionings.Arbitrary(),
+        preserves_partition_by=partitionings.Singleton())
+
+    return frame_base.DeferredFrame.wrap(
+        expressions.ComputedExpression(
+            name,
+            lambda df: func(df.droplevel(hash_level)), [with_hash],
+            requires_partition_by=partitionings.Index([hash_level]),
+            preserves_partition_by=partitionings.Singleton()))
 
   @frame_base.with_docs_from(pd.DataFrame)
   @frame_base.args_to_kwargs(pd.DataFrame)
@@ -3034,16 +3095,22 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
       columns = list(proxy.columns)
       args = []
       arg_indices = []
+      for col in columns:
+        arg_indices.append((col, col))
+        args.append(self[col].dropna()._var(min_periods=min_periods))
       for col1, col2 in itertools.combinations(columns, 2):
         arg_indices.append((col1, col2))
         args.append(self[col1].corr(self[col2], method=method,
                                     min_periods=min_periods))
       def fill_matrix(*args):
         data = collections.defaultdict(dict)
-        for col in columns:
-          data[col][col] = 1.0
         for ix, (col1, col2) in enumerate(arg_indices):
-          data[col1][col2] = data[col2][col1] = args[ix]
+          if col1 == col2:
+            # The diagonal is NaN for a column with fewer than min_periods
+            # values or no variance, as in pandas.
+            data[col1][col1] = 1.0 if args[ix] > 0 else float('nan')
+          else:
+            data[col1][col2] = data[col2][col1] = args[ix]
         return pd.DataFrame(data, columns=columns, index=columns)
       with expressions.allow_non_parallel_operations(True):
         return frame_base.DeferredFrame.wrap(
@@ -3075,8 +3142,7 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     arg_indices = []
     for col in columns:
       arg_indices.append((col, col))
-      std = self[col].std(ddof)
-      args.append(std.apply(lambda x: x*x, 'square'))
+      args.append(self[col].dropna()._var(ddof, min_periods))
     for ix, col1 in enumerate(columns):
       for col2 in columns[ix+1:]:
         arg_indices.append((col1, col2))
@@ -4099,7 +4165,20 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     columns_dtype = self._expr.proxy().columns.dtype
 
     def compute_idx(df):
-      indexes = func(df, **kwargs).unique()
+      # pandas raises on an empty partition, and on an all-NA column for some
+      # dtypes (e.g. datetime). Reduce only the other columns. Each row passed
+      # on holds an NA for every all-NA column, which is enough for the final
+      # step to give the same result, for skipna=True and skipna=False.
+      all_na = df.isna().all()
+      if all_na.all():
+        return df.iloc[:1]
+      if all_na.any():
+        indexes = func(df.loc[:, ~all_na.to_numpy()], **kwargs).unique()
+      else:
+        indexes = func(df, **kwargs).unique()
+      if len(indexes) == 0:
+        # e.g. numeric_only=True and every numeric column is all-NA here.
+        return df.iloc[:1]
       if pd.isna(indexes).any():
         return df
       else:
@@ -4658,14 +4737,36 @@ def _unliftable_agg(meth):
 
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)
+
+    def grouped(df):
+      return project(
+          df.groupby(
+              level=list(range(df.index.nlevels)),
+              group_keys=group_keys,
+              **groupby_kwargs))
+
+    grouped_proxy = grouped(self._ungrouped.proxy())
+    proxy = getattr(grouped_proxy, agg_name)(**kwargs)
+    if agg_name == 'skew':
+      # pandas keeps the integer/bool dtype of an empty input, but the skew of
+      # integer/bool data is computed as float64.
+      if isinstance(proxy, pd.DataFrame):
+        proxy = proxy.astype({
+            col: 'float64'
+            for col, dtype in proxy.dtypes.items() if dtype.kind in 'iub'
+        })
+      elif proxy.dtype.kind in 'iub':
+        proxy = proxy.astype('float64')
+    elif agg_name == 'describe':
+      # pandas drops the names (and levels) of the group keys when describing
+      # an empty input.
+      proxy.index = grouped_proxy.size().index[:0]
+
     post_agg = expressions.ComputedExpression(
         agg_name,
-        lambda df: getattr(project(
-            df.groupby(level=list(range(df.index.nlevels)),
-                       group_keys=group_keys,
-                       **groupby_kwargs),
-        ), agg_name)(**kwargs),
+        lambda df: getattr(grouped(df), agg_name)(**kwargs),
         [self._ungrouped],
+        proxy=proxy,
         requires_partition_by=(partitionings.Singleton(reason=(
             "Aggregations grouped by a categorical column are not currently "
             "parallelizable (https://github.com/apache/beam/issues/21827)."
