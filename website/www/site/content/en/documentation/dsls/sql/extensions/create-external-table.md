@@ -71,6 +71,7 @@ tableElement: columnName fieldType [ NOT NULL ]
     *   `pubsub`
     *   `kafka`
     *   `parquet`
+    *   `avro`
     *   `text`
 *   `location`: The I/O specific location of the underlying table, specified as
     a [String
@@ -538,13 +539,25 @@ The specified schema is used to read and write Parquet files. The schema is conv
    </td>
   </tr>
   <tr>
-   <td>TINYINT, SMALLINT, INTEGER, BIGINT &nbsp;
+   <td>TINYINT, SMALLINT, INTEGER
+   </td>
+   <td>int
+   </td>
+  </tr>
+  <tr>
+   <td>BIGINT
    </td>
    <td>long
    </td>
   </tr>
   <tr>
-   <td>FLOAT, DOUBLE
+   <td>FLOAT
+   </td>
+   <td>float
+   </td>
+  </tr>
+  <tr>
+   <td>DOUBLE
    </td>
    <td>double
    </td>
@@ -552,7 +565,7 @@ The specified schema is used to read and write Parquet files. The schema is conv
   <tr>
    <td>DECIMAL
    </td>
-   <td>bytes (with logical type)
+   <td>bytes (<code>decimal</code> logical type)
    </td>
   </tr>
   <tr>
@@ -562,9 +575,21 @@ The specified schema is used to read and write Parquet files. The schema is conv
    </td>
   </tr>
   <tr>
-   <td>DATE, TIME, TIMESTAMP
+   <td>DATE
    </td>
-   <td>long (with logical type)
+   <td>int (<code>date</code> logical type)
+   </td>
+  </tr>
+  <tr>
+   <td>TIME
+   </td>
+   <td>Not supported yet (<a href="https://github.com/apache/beam/issues/40994">#40994</a>)
+   </td>
+  </tr>
+  <tr>
+   <td>TIMESTAMP
+   </td>
+   <td>long (<code>timestamp-millis</code> logical type)
    </td>
   </tr>
   <tr>
@@ -574,9 +599,21 @@ The specified schema is used to read and write Parquet files. The schema is conv
    </td>
   </tr>
   <tr>
+   <td>BINARY, VARBINARY
+   </td>
+   <td>bytes
+   </td>
+  </tr>
+  <tr>
    <td>ARRAY
    </td>
    <td>array
+   </td>
+  </tr>
+  <tr>
+   <td>MAP
+   </td>
+   <td>map (keys must be CHAR or VARCHAR, because Avro maps only support string keys)
    </td>
   </tr>
   <tr>
@@ -597,6 +634,59 @@ CREATE EXTERNAL TABLE daily_orders (
 )
 TYPE parquet
 LOCATION '/gcs/my-data/orders/2025-07-14/*';
+```
+
+---
+
+## Avro
+
+### Syntax
+
+```
+CREATE EXTERNAL TABLE [ IF NOT EXISTS ] tableName (tableElement [, tableElement ]*)
+TYPE avro
+LOCATION '/path/to/file.avro'
+[TBLPROPERTIES '{"writeWindowSizeSeconds": 60}']
+```
+
+*   `LOCATION`: For Read Mode, the Avro file or file pattern to read, for example
+    `'gs://my-bucket/people/*.avro'`. For Write Mode, the file to write, or the
+    filename prefix when writing windowed files (see Write Mode).
+*   `TBLPROPERTIES`:
+    *   `writeWindowSizeSeconds`: Optional. The size, in seconds, of the fixed
+        windows used for windowed writes. Setting it turns on windowed writes
+        for bounded input too. For unbounded input, the default is 60 seconds.
+
+### Read Mode
+
+Read Mode reads every Avro file that matches `LOCATION`.
+
+### Write Mode
+
+For bounded input, Write Mode writes a single file at `LOCATION`.
+
+For unbounded input, or when `writeWindowSizeSeconds` is set, Write Mode
+assigns rows to fixed windows and writes one file per window, using `LOCATION`
+as the filename prefix. To read those files back, use a pattern such as
+`'/path/to/prefix*'` as the `LOCATION` of the table you read from.
+
+### Schema
+
+Beam SQL converts the table schema to an Avro record schema. It writes files
+with that schema, and reads files with it as the reader schema, so files
+written by other tools can be read as long as their schema is compatible
+under Avro's schema resolution rules, which match fields by name.
+
+### Example
+
+```
+CREATE EXTERNAL TABLE person_info (
+  name VARCHAR,
+  age BIGINT,
+  country VARCHAR
+)
+TYPE avro
+LOCATION '/tmp/person-info.avro';
 ```
 
 ---
