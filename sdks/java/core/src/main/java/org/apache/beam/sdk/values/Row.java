@@ -947,8 +947,8 @@ public abstract class Row implements Serializable {
   }
 
   /**
-   * Direct internal factory that attaches a backing {@link List} to a {@link RowWithStorage}
-   * without creating a throwaway {@link Builder}. Values are NOT validated or converted.
+   * Direct internal factory that creates a {@link RowWithStorage} from a {@link List} without
+   * creating a throwaway {@link Builder}. Values are NOT validated or converted.
    */
   @Internal
   public static Row attachValues(Schema schema, List<@Nullable Object> values) {

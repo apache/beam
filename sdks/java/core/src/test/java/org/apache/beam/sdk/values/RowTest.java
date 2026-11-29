@@ -37,6 +37,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
@@ -1017,5 +1018,29 @@ public class RowTest {
     assertEquals(gettersRow1, gettersRow2);
     assertEquals(storageRow.hashCode(), gettersRow1.hashCode());
     assertEquals(gettersRow1.hashCode(), gettersRow2.hashCode());
+  }
+
+  @Test
+  public void testRowWithStorageArrayAndListSerialization() {
+    Schema schema = Schema.builder().addInt32Field("id").addNullableStringField("name").build();
+
+    Row fromArray = Row.attachValues(schema, 7, null);
+    Row fromList = Row.attachValues(schema, Arrays.asList(7, null));
+
+    assertEquals(fromArray, fromList);
+    assertEquals(Arrays.asList(7, null), fromArray.getValues());
+    assertEquals(Arrays.asList(7, null), fromList.getValues());
+    assertEquals(2, fromArray.getFieldCount());
+    assertEquals(Integer.valueOf(7), fromArray.getInt32(0));
+    assertNull(fromArray.getString(1));
+
+    Row cloned = SerializableUtils.clone(fromArray);
+    assertEquals(fromArray, cloned);
+    assertEquals(Arrays.asList(7, null), cloned.getValues());
+
+    Schema emptySchema = Schema.builder().build();
+    Row emptyRow = Row.withSchema(emptySchema).build();
+    assertEquals(0, emptyRow.getFieldCount());
+    assertTrue(emptyRow.getValues().isEmpty());
   }
 }

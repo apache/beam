@@ -17,8 +17,6 @@
  */
 package org.apache.beam.sdk.values;
 
-import java.io.IOException;
-import java.io.ObjectOutputStream;
 import java.util.Arrays;
 import java.util.List;
 import org.apache.beam.sdk.annotations.Internal;
@@ -27,75 +25,48 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Concrete subclass of {@link Row} that explicitly stores all fields of the row. */
 public class RowWithStorage extends Row {
-  private @Nullable List<@Nullable Object> values;
-  private final @Nullable Object @Nullable [] arrayValues;
+  private static final @Nullable Object[] EMPTY_VALUES = new Object[0];
+
+  private final @Nullable Object[] values;
+  // Lazily created List view for getValues(); transient so Java serialization only writes values.
+  private transient volatile @Nullable List<@Nullable Object> valuesList;
 
   RowWithStorage(Schema schema, List<@Nullable Object> values) {
-    super(schema);
-    this.values = values;
-    this.arrayValues = null;
+    this(schema, values.isEmpty() ? EMPTY_VALUES : values.toArray());
   }
 
-  RowWithStorage(Schema schema, @Nullable Object[] arrayValues) {
+  RowWithStorage(Schema schema, @Nullable Object[] values) {
     super(schema);
-    this.values = null;
-    this.arrayValues = arrayValues;
+    this.values = values;
   }
 
   @Override
   @SuppressWarnings({"TypeParameterUnusedInFormals", "unchecked"})
   public <T extends @Nullable Object> T getValue(int fieldIdx) {
-    @Nullable Object @Nullable [] arr = arrayValues;
-    if (arr != null) {
-      if (fieldIdx >= 0 && fieldIdx < arr.length) {
-        return (T) arr[fieldIdx];
-      }
-      throw new IllegalArgumentException("No field at index " + fieldIdx);
-    }
-    List<@Nullable Object> list = values;
-    if (list != null && fieldIdx >= 0 && fieldIdx < list.size()) {
-      return (T) list.get(fieldIdx);
+    if (fieldIdx >= 0 && fieldIdx < values.length) {
+      return (T) values[fieldIdx];
     }
     throw new IllegalArgumentException("No field at index " + fieldIdx);
   }
 
-  /**
-   * Returns the backing array directly when this row was created from an array, or {@code null} if
-   * backed by a {@link List}. Callers MUST NOT mutate the returned array.
-   */
+  /** Returns the backing array directly. Callers MUST NOT mutate the returned array. */
   @Internal
-  public @Nullable Object @Nullable [] getRawArray() {
-    return arrayValues;
+  public @Nullable Object[] getRawArray() {
+    return values;
   }
 
   @Override
   public List<@Nullable Object> getValues() {
-    List<@Nullable Object> list = values;
+    List<@Nullable Object> list = valuesList;
     if (list == null) {
-      @Nullable Object @Nullable [] arr = arrayValues;
-      if (arr == null) {
-        throw new IllegalStateException("RowWithStorage has neither values list nor array");
-      }
-      list = Arrays.asList(arr);
-      values = list;
+      list = Arrays.asList(values);
+      valuesList = list;
     }
     return list;
   }
 
   @Override
   public int getFieldCount() {
-    @Nullable Object @Nullable [] arr = arrayValues;
-    if (arr != null) {
-      return arr.length;
-    }
-    List<@Nullable Object> list = values;
-    return list != null ? list.size() : 0;
-  }
-
-  private void writeObject(ObjectOutputStream out) throws IOException {
-    ObjectOutputStream.PutField fields = out.putFields();
-    fields.put("values", arrayValues != null ? null : values);
-    fields.put("arrayValues", arrayValues);
-    out.writeFields();
+    return values.length;
   }
 }
