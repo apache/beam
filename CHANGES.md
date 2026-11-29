@@ -115,6 +115,7 @@
 * (Go) Added pass-through registration for fixed and variable length string and bytes logical types ([#39684](https://github.com/apache/beam/issues/39684)).
 * (Java) Added `LogElements.stdout()`, which prints elements with `System.out.println` instead of logging them through SLF4J, so they still show up when no SLF4J provider is on the classpath ([#41573](https://github.com/apache/beam/pull/41573)).
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
+* (Python) The DirectRunner's bundle-based runner now honors `ProfilingOptions` (`--profile_cpu`, `--profile_memory`, `--profile_location`, `--profile_sample_rate`), writing profiles for the work executed on its worker thread ([#18011](https://github.com/apache/beam/issues/18011)).
 
 ### Performance
 
