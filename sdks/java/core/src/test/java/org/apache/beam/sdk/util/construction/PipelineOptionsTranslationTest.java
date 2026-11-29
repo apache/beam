@@ -184,4 +184,32 @@ public class PipelineOptionsTranslationTest {
 
     void setExample(int example);
   }
+
+  public interface TestDbOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  public interface TestNetOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  @Test
+  public void testQualifiedOptionsRoundTrip() {
+    PipelineOptionsFactory.register(TestDbOptions.class);
+    PipelineOptionsFactory.register(TestNetOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--TestDbOptions.timeout=100", "--TestNetOptions.timeout=200")
+            .as(PipelineOptions.class);
+
+    Struct proto = PipelineOptionsTranslation.toProto(options);
+    PipelineOptions translated = PipelineOptionsTranslation.fromProto(proto);
+
+    assertThat(translated.as(TestDbOptions.class).getTimeout(), equalTo(100));
+    assertThat(translated.as(TestNetOptions.class).getTimeout(), equalTo(200));
+  }
 }

@@ -24,6 +24,7 @@ import difflib
 import json
 import logging
 import os
+import re
 import sys
 from typing import Any
 from typing import Callable
@@ -143,6 +144,11 @@ def _has_separate_value(
   return not all_flags[position + 1].startswith('-')
 
 
+def _camel_to_snake(name: str) -> str:
+  s1 = re.sub('(.)([A-Z][a-z]+)', r'\1_\2', name)
+  return re.sub('([a-z0-9])([A-Z])', r'\1_\2', s1).lower()
+
+
 class _BeamArgumentParser(argparse.ArgumentParser):
   """An ArgumentParser that supports ValueProvider options.
 
@@ -157,6 +163,39 @@ class _BeamArgumentParser(argparse.ArgumentParser):
         parser.add_argument('--non_vp_arg')
 
   """
+  def add_argument(self, *args, **kwargs):
+    current_cls = getattr(self, '_current_class', None)
+    long_options = [
+        arg for arg in args if isinstance(arg, str) and arg.startswith('--')
+    ]
+    has_conflict = any(
+        opt in self._option_string_actions
+        for opt in args
+        if isinstance(opt, str))
+
+    if not has_conflict:
+      action = super().add_argument(*args, **kwargs)
+    else:
+      action = self._option_string_actions.get(
+          long_options[0]) if long_options else None
+
+    if current_cls and current_cls != PipelineOptions and long_options:
+      cls_name = current_cls.__name__
+      snake_name = _camel_to_snake(cls_name)
+      for opt in long_options:
+        flag_name = opt[2:]
+        qualified_flags = [
+            f'--{cls_name}.{flag_name}', f'--{snake_name}.{flag_name}'
+        ]
+        if not any(qf in self._option_string_actions for qf in qualified_flags):
+          dest = kwargs.get('dest') or flag_name.replace('-', '_')
+          q_kwargs = kwargs.copy()
+          q_kwargs['dest'] = f'{cls_name}.{dest}'
+          q_kwargs['default'] = None
+          if 'help' in q_kwargs:
+            q_kwargs['help'] = argparse.SUPPRESS
+          super().add_argument(*qualified_flags, **q_kwargs)
+    return action
   def add_value_provider_argument(self, *args, **kwargs):
     """ValueProvider arguments can be either of type keyword or positional.
     At runtime, even positional arguments will need to be supplied in the
@@ -430,6 +469,7 @@ class PipelineOptions(HasDisplayData):
       if cls == PipelineOptions:
         break
       elif '_add_argparse_args' in cls.__dict__:
+        parser._current_class = cls
         cls._add_argparse_args(parser)  # type: ignore
 
     # The _visible_options attribute will contain options that were recognized
@@ -570,6 +610,7 @@ class PipelineOptions(HasDisplayData):
       for cls in PipelineOptions.__subclasses__():
         subset.setdefault(str(cls), cls)
     for cls in subset.values():
+      parser._current_class = cls
       cls._add_argparse_args(parser)  # pylint: disable=protected-access
     if add_extra_args_fn:
       add_extra_args_fn(parser)
@@ -759,7 +800,20 @@ class PipelineOptions(HasDisplayData):
     if name[:2] == name[-2:] == '__':
       return object.__getattribute__(self, name)
     elif name in self._visible_option_list():
-      return self._all_options[name]
+      for cls in type(self).mro():
+        if cls == PipelineOptions:
+          break
+        cls_name = cls.__name__
+        snake_name = _camel_to_snake(cls_name)
+        qualified_key = f"{cls_name}.{name}"
+        if (qualified_key in self._all_options
+            and self._all_options[qualified_key] is not None):
+          return self._all_options[qualified_key]
+        snake_qualified_key = f"{snake_name}.{name}"
+        if (snake_qualified_key in self._all_options
+            and self._all_options[snake_qualified_key] is not None):
+          return self._all_options[snake_qualified_key]
+      return self._all_options.get(name, getattr(self._visible_options, name))
     else:
       raise AttributeError(
           "'%s' object has no attribute '%s'" % (type(self).__name__, name))
@@ -768,6 +822,9 @@ class PipelineOptions(HasDisplayData):
     if name in ('_flags', '_all_options', '_visible_options'):
       super().__setattr__(name, value)
     elif name in self._visible_option_list():
+      cls_name = type(self).__name__
+      if cls_name != 'PipelineOptions':
+        self._all_options[f"{cls_name}.{name}"] = value
       self._all_options[name] = value
     else:
       raise AttributeError(

@@ -1438,4 +1438,31 @@ public class ProxyInvocationHandlerTest {
       assertEquals("test-" + i, methodNode.asText());
     }
   }
+
+  public interface QualifiedDbOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  public interface QualifiedNetOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  @Test
+  public void testQualifiedOptionsJacksonSerializationRoundTrip() throws Exception {
+    PipelineOptionsFactory.register(QualifiedDbOptions.class);
+    PipelineOptionsFactory.register(QualifiedNetOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--QualifiedDbOptions.timeout=100", "--QualifiedNetOptions.timeout=200")
+            .as(PipelineOptions.class);
+
+    PipelineOptions deserialized = serializeDeserialize(PipelineOptions.class, options);
+
+    assertEquals(100, deserialized.as(QualifiedDbOptions.class).getTimeout());
+    assertEquals(200, deserialized.as(QualifiedNetOptions.class).getTimeout());
+  }
 }
