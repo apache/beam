@@ -38,6 +38,7 @@ import java.util.stream.Collectors;
 import javax.annotation.concurrent.Immutable;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithGettersCachePlan;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.BiMap;
@@ -45,7 +46,6 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashBi
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableBiMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -120,30 +120,24 @@ public class Schema implements Serializable {
   private static final int FLAG_STATIC_ENCODING = 1 << 2;
   private static final String OPTION_STATIC_ENCODING = "beam:option:row:static_encoding";
 
+  /** Precomputed summary flags and nullability bitmask for fast coder and row access checks. */
   private static final class SchemaMetadata {
     final int flags;
+    // Bit i is set iff top-level field i (0 <= i < 64) is nullable.
     final long nullableFieldMask;
-    final long cacheableContainerMask;
-    final int cacheableContainerCount;
-    // Compact cache slots for fields >= 64; null unless a container field exists at index >= 64.
-    final int @Nullable [] highContainerCacheSlots;
 
-    SchemaMetadata(
-        int flags,
-        long nullableFieldMask,
-        long cacheableContainerMask,
-        int cacheableContainerCount,
-        int @Nullable [] highContainerCacheSlots) {
+    SchemaMetadata(int flags, long nullableFieldMask) {
       this.flags = flags;
       this.nullableFieldMask = nullableFieldMask;
-      this.cacheableContainerMask = cacheableContainerMask;
-      this.cacheableContainerCount = cacheableContainerCount;
-      this.highContainerCacheSlots = highContainerCacheSlots;
     }
   }
 
   private transient volatile @Nullable SchemaMetadata metadata;
   private transient volatile @Nullable List<@NonNull String> cachedFieldNames;
+
+  // Lazily computed container-field cache layout for RowWithGetters, cached on this immutable
+  // Schema so all RowWithGetters instances sharing the schema reuse one plan.
+  private transient volatile @Nullable RowWithGettersCachePlan rowWithGettersCachePlan;
 
   private SchemaMetadata ensureMetadata() {
     SchemaMetadata md = metadata;
@@ -152,9 +146,6 @@ public class Schema implements Serializable {
     }
     int computed = 0;
     long nullableMask = 0L;
-    long cacheableMask = 0L;
-    int containerCount = 0;
-    int @Nullable [] highContainerSlots = null;
     List<Field> localFields = this.fields;
     int count = localFields.size();
     for (int i = 0; i < count; i++) {
@@ -165,29 +156,15 @@ public class Schema implements Serializable {
           nullableMask |= (1L << i);
         }
       }
-      TypeName tn = type.getTypeName();
-      if (tn == TypeName.LOGICAL_TYPE) {
+      if (type.getTypeName() == TypeName.LOGICAL_TYPE) {
         computed |= FLAG_HAS_LOGICAL_TYPES;
-      } else if (tn == TypeName.MAP || tn == TypeName.ARRAY || tn == TypeName.ITERABLE) {
-        if (i < 64) {
-          cacheableMask |= (1L << i);
-        } else {
-          if (highContainerSlots == null) {
-            highContainerSlots = new int[count - 64];
-            Arrays.fill(highContainerSlots, -1);
-          }
-          highContainerSlots[i - 64] = containerCount;
-        }
-        containerCount++;
       }
     }
     if (options.hasOptions()
         && Boolean.TRUE.equals(options.getValueOrDefault(OPTION_STATIC_ENCODING, false))) {
       computed |= FLAG_STATIC_ENCODING;
     }
-    md =
-        new SchemaMetadata(
-            computed, nullableMask, cacheableMask, containerCount, highContainerSlots);
+    md = new SchemaMetadata(computed, nullableMask);
     this.metadata = md;
     return md;
   }
@@ -223,31 +200,20 @@ public class Schema implements Serializable {
   }
 
   /**
-   * Returns the compact cache slot index {@code [0, getCacheableContainerCount())} if field {@code
-   * index} is a cacheable container type (ARRAY, ITERABLE, or MAP), or {@code -1} otherwise.
+   * Returns the precomputed container-field cache plan used by {@link
+   * org.apache.beam.sdk.values.RowWithGetters}.
    *
-   * <p>For {@code index < 64}, computes the slot directly from the 64-bit bitmask via {@link
-   * Long#bitCount} with zero array allocation or indirection.
+   * <p>Cached lazily on {@link Schema} so {@code RowWithGetters} instances share a single immutable
+   * slot layout without per-row map overhead or per-read field-type scans.
    */
   @Internal
-  public int getContainerCacheSlot(int index) {
-    if (index < 0 || index >= fields.size()) {
-      throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + fields.size());
+  public RowWithGettersCachePlan getRowWithGettersCachePlan() {
+    RowWithGettersCachePlan plan = rowWithGettersCachePlan;
+    if (plan == null) {
+      plan = RowWithGettersCachePlan.forSchema(this);
+      rowWithGettersCachePlan = plan;
     }
-    SchemaMetadata md = ensureMetadata();
-    if (index < 64) {
-      long mask = md.cacheableContainerMask;
-      long bit = 1L << index;
-      return (mask & bit) == 0L ? -1 : Long.bitCount(mask & (bit - 1L));
-    }
-    int @Nullable [] highSlots = md.highContainerCacheSlots;
-    return highSlots == null ? -1 : highSlots[index - 64];
-  }
-
-  /** Returns the number of top-level cacheable container fields (ARRAY, ITERABLE, or MAP). */
-  @Internal
-  public int getCacheableContainerCount() {
-    return ensureMetadata().cacheableContainerCount;
+    return plan;
   }
 
   /** Builder class for building {@link Schema} objects. */
@@ -700,25 +666,8 @@ public class Schema implements Serializable {
     ROW, // The field is itself a nested row.
     LOGICAL_TYPE;
 
-    public static final Set<TypeName> NUMERIC_TYPES =
-        ImmutableSet.of(BYTE, INT16, INT32, INT64, DECIMAL, FLOAT, DOUBLE);
-    public static final Set<TypeName> STRING_TYPES = ImmutableSet.of(STRING);
-    public static final Set<TypeName> DATE_TYPES = ImmutableSet.of(DATETIME);
-    public static final Set<TypeName> COLLECTION_TYPES = ImmutableSet.of(ARRAY, ITERABLE);
-    public static final Set<TypeName> MAP_TYPES = ImmutableSet.of(MAP);
-    public static final Set<TypeName> COMPOSITE_TYPES = ImmutableSet.of(ROW);
-
     public boolean isPrimitiveType() {
-      switch (this) {
-        case ARRAY:
-        case ITERABLE:
-        case MAP:
-        case ROW:
-        case LOGICAL_TYPE:
-          return false;
-        default:
-          return true;
-      }
+      return !isCollectionType() && !isMapType() && !isCompositeType() && !isLogicalType();
     }
 
     public boolean isNumericType() {
@@ -984,19 +933,6 @@ public class Schema implements Serializable {
     /** The type of datetime fields. */
     public static final FieldType DATETIME = FieldType.of(TypeName.DATETIME);
 
-    private static final FieldType NULLABLE_STRING = STRING.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_BYTE = BYTE.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_BYTES = BYTES.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_INT16 = INT16.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_INT32 = INT32.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_INT64 = INT64.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_FLOAT = FLOAT.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_DOUBLE = DOUBLE.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_DECIMAL = DECIMAL.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_BOOLEAN = BOOLEAN.toBuilder().setNullable(true).build();
-    private static final FieldType NULLABLE_DATETIME =
-        DATETIME.toBuilder().setNullable(true).build();
-
     private transient int cachedHashCode;
 
     /** Create an array type for the given field type. */
@@ -1126,38 +1062,6 @@ public class Schema implements Serializable {
     }
 
     public FieldType withNullable(boolean nullable) {
-      if (getNullable() == nullable) {
-        return this;
-      }
-      TypeName typeName = getTypeName();
-      if (typeName.isPrimitiveType() && getMetadata().isEmpty()) {
-        switch (typeName) {
-          case STRING:
-            return nullable ? NULLABLE_STRING : STRING;
-          case BYTE:
-            return nullable ? NULLABLE_BYTE : BYTE;
-          case BYTES:
-            return nullable ? NULLABLE_BYTES : BYTES;
-          case INT16:
-            return nullable ? NULLABLE_INT16 : INT16;
-          case INT32:
-            return nullable ? NULLABLE_INT32 : INT32;
-          case INT64:
-            return nullable ? NULLABLE_INT64 : INT64;
-          case FLOAT:
-            return nullable ? NULLABLE_FLOAT : FLOAT;
-          case DOUBLE:
-            return nullable ? NULLABLE_DOUBLE : DOUBLE;
-          case DECIMAL:
-            return nullable ? NULLABLE_DECIMAL : DECIMAL;
-          case BOOLEAN:
-            return nullable ? NULLABLE_BOOLEAN : BOOLEAN;
-          case DATETIME:
-            return nullable ? NULLABLE_DATETIME : DATETIME;
-          default:
-            break;
-        }
-      }
       return toBuilder().setNullable(nullable).build();
     }
 

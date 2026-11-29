@@ -355,7 +355,8 @@ public class SchemaTest {
             "FLAG_STATIC_ENCODING",
             "OPTION_STATIC_ENCODING",
             "metadata",
-            "cachedFieldNames");
+            "cachedFieldNames",
+            "rowWithGettersCachePlan");
 
     // Current attributes in Schema object.
     List<String> currentAttributes =

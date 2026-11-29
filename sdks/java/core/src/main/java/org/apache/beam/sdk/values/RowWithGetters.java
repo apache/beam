@@ -41,8 +41,10 @@ public class RowWithGetters<T extends @NonNull Object> extends Row {
   private final T getterTarget;
   private final TypeDescriptor<?> getterTargetType;
   private final List<FieldValueGetter<T, Object>> getters;
-  // Null slot means uncached; NULL_SENTINEL means cached null. AtomicReferenceArray ensures
-  // safe JMM publication of cached collections across concurrent readers.
+  // Lazily allocated cache for container fields (ARRAY, ITERABLE, MAP), indexed by
+  // RowWithGettersCachePlan slots. Null slot means uncached; NULL_SENTINEL means cached null.
+  // AtomicReferenceArray ensures safe JMM publication of cached collections across concurrent
+  // readers.
   private transient volatile @Nullable AtomicReferenceArray<@Nullable Object> cache = null;
 
   RowWithGetters(
@@ -69,11 +71,12 @@ public class RowWithGetters<T extends @NonNull Object> extends Row {
   public <W> W getValue(int fieldIdx) {
     Schema schema = getSchema();
     @Nullable Object fieldValue;
-    int cacheSlot = schema.getContainerCacheSlot(fieldIdx);
+    RowWithGettersCachePlan cachePlan = schema.getRowWithGettersCachePlan();
+    int cacheSlot = cachePlan.getCacheSlot(fieldIdx);
     if (cacheSlot >= 0) {
       AtomicReferenceArray<@Nullable Object> localCache = cache;
       if (localCache == null) {
-        localCache = new AtomicReferenceArray<>(schema.getCacheableContainerCount());
+        localCache = new AtomicReferenceArray<>(cachePlan.getCacheSlotCount());
         cache = localCache;
       }
       @Nullable Object cached = localCache.get(cacheSlot);
