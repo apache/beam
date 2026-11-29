@@ -160,6 +160,27 @@ class LoadCountingModelHandler(base.ModelHandler[int, int, FakeModel]):
     return [model.predict(x) for x in batch]
 
 
+class BlockingLoadModelHandler(base.ModelHandler[int, int, FakeModel]):
+  """load_model() waits until finish_load is set, to test in-flight loads."""
+  def __init__(self):
+    self.load_count = 0
+    self.load_started = threading.Event()
+    self.finish_load = threading.Event()
+
+  def load_model(self):
+    self.load_count += 1
+    self.load_started.set()
+    if not self.finish_load.wait(timeout=60):
+      raise TimeoutError('finish_load was never set')
+    return FakeModel()
+
+  def run_inference(self, batch, model, inference_args=None):
+    return [model.predict(x) for x in batch]
+
+  def update_model_path(self, model_path: Optional[str] = None):
+    pass
+
+
 class FakeModelHandler(base.ModelHandler[int, int, FakeModel]):
   def __init__(
       self,
@@ -389,6 +410,12 @@ class FakeModelHandlerExpectedInferenceArgs(FakeModelHandler):
 
 
 class RunInferenceBaseTest(unittest.TestCase):
+  def tearDown(self):
+    for p in multiprocessing.active_children():
+      if p.is_alive():
+        p.terminate()
+        p.join(timeout=2)
+
   def test_run_inference_impl_simple_examples(self):
     with TestPipeline() as pipeline:
       examples = [1, 5, 3, 10]
@@ -405,6 +432,21 @@ class RunInferenceBaseTest(unittest.TestCase):
       actual = pcoll | base.RunInference(
           FakeModelHandler(multi_process_shared=True))
       assert_that(actual, equal_to(expected), label='assert:inferences')
+
+  def test_run_inference_multi_process_shared_spawns_dedicated_processes(self):
+    worker_pid = os.getpid()
+    dofn = base._RunInferenceDoFn(
+        _PidModelHandler(model_copies=2),
+        FakeClock(),
+        metrics_namespace=None,
+        model_tag='pid_test_' + uuid.uuid4().hex)
+    dofn.setup()
+    results = [dofn.process([i], None, None)[0] for i in range(4)]
+    model_pids = {load_pid for load_pid, _ in results}
+    self.assertEqual(len(model_pids), 2)
+    self.assertNotIn(worker_pid, model_pids)
+    for load_pid, infer_pid in results:
+      self.assertEqual(load_pid, infer_pid)
 
   def test_run_inference_unpicklable_data_multi_process_shared(self):
     with self.assertRaisesRegex(Exception, 'Pickling error encountered'):
@@ -744,6 +786,7 @@ class RunInferenceBaseTest(unittest.TestCase):
         super().__init__(multi_process_shared=True)
         self.metrics_namespace = None
         self.model_paths = None
+        self.env_vars_set = False
 
       def override_metrics(self, metrics_namespace=''):
         self.metrics_namespace = metrics_namespace
@@ -755,6 +798,10 @@ class RunInferenceBaseTest(unittest.TestCase):
       def update_model_paths(self, model, model_paths=None):
         self.model_paths = model_paths
 
+      def set_environment_vars(self):
+        super().set_environment_vars()
+        self.env_vars_set = True
+
     wrappers = {
         'maybe_keyed': base.MaybeKeyedModelHandler,
         'preprocess': lambda mh: mh.with_preprocess_fn(lambda x: x),
@@ -765,11 +812,14 @@ class RunInferenceBaseTest(unittest.TestCase):
       with self.subTest(wrapper=name):
         inner = HookRecordingModelHandler()
         wrapped = wrap(inner)
+        self.assertIsInstance(wrapped, base._DelegatingModelHandler)
         self.assertTrue(wrapped.override_metrics('test_namespace'))
         self.assertEqual(inner.metrics_namespace, 'test_namespace')
         self.assertFalse(wrapped.should_garbage_collect_on_timeout())
         wrapped.update_model_paths(None, 'new/path')
         self.assertEqual(inner.model_paths, 'new/path')
+        wrapped.set_environment_vars()
+        self.assertTrue(inner.env_vars_set)
 
   def test_wrapper_model_handlers_override_all_model_handler_methods(self):
     # Wrappers must forward every ModelHandler hook to the handler they wrap,
@@ -778,14 +828,14 @@ class RunInferenceBaseTest(unittest.TestCase):
         'with_preprocess_fn',
         'with_postprocess_fn',
         'with_no_batching',
-        'set_environment_vars',  # Wrappers copy _env_vars instead.
     }
     methods = [
         name for name, _ in inspect.getmembers(
             base.ModelHandler, inspect.isfunction)
         if not name.startswith('_') and name not in not_forwarded
     ]
-    for cls in (base.MaybeKeyedModelHandler,
+    for cls in (base._DelegatingModelHandler,
+                base.MaybeKeyedModelHandler,
                 base._PrebatchedModelHandler,
                 base._PreProcessingModelHandler,
                 base._PostProcessingModelHandler):
@@ -1179,6 +1229,7 @@ class RunInferenceBaseTest(unittest.TestCase):
       assert_that(
           bad_without_error, equal_to(expected_bad), label='assert:failures')
 
+  @pytest.mark.no_xdist
   @unittest.skipIf(
       sys.platform == "win32" or sys.version_info < (3, 11),
       "This test relies on the __del__ lifecycle method, but __del__ does " +
@@ -1193,13 +1244,13 @@ class RunInferenceBaseTest(unittest.TestCase):
       with TestPipeline() as pipeline:
         # Start with bad example which gets timed out.
         # Then provide plenty of time for GC to happen.
-        examples = [20] + [1] * 15
-        expected_good = [1] * 15
+        examples = [20] + [1] * 20
+        expected_good = [1] * 20
         expected_bad = [20]
         pcoll = pipeline | 'start' >> beam.Create(examples)
         main, other = pcoll | base.RunInference(
             FakeSlowModelHandler(
-              0, True, tmp_path)).with_exception_handling(timeout=5)
+              0, True, tmp_path)).with_exception_handling(timeout=9)
 
         assert_that(main, equal_to(expected_good), label='assert:inferences')
 
@@ -1339,6 +1390,24 @@ class RunInferenceBaseTest(unittest.TestCase):
     load_model_latency = metric_results['distributions'][0]
     self.assertEqual(load_model_latency.result.count, 1)
     self.assertEqual(load_model_latency.result.mean, 500)
+
+  @unittest.skipIf(
+      sys.platform == 'win32',
+      'The resource module is not available on Windows.')
+  def test_no_resource_warning_when_model_manager_unavailable(self):
+    # ModelManager needs optional dependencies (e.g. torch). RunInference should
+    # still measure model memory with `resource` when ModelManager is missing.
+    with unittest.mock.patch.object(base, 'ModelManager', None), \
+        unittest.mock.patch.object(base.logging, 'warning') as mock_warning:
+      with TestPipeline() as pipeline:
+        _ = (
+            pipeline
+            | beam.Create([1, 5, 3, 10])
+            | base.RunInference(FakeModelHandler()))
+    messages = [str(call) for call in mock_warning.call_args_list]
+    self.assertFalse(
+        any('Resource module is not available' in m for m in messages),
+        messages)
 
   def test_forwards_batch_args(self):
     examples = list(range(100))
@@ -2141,6 +2210,125 @@ class RunInferenceBaseTest(unittest.TestCase):
     mm.load('key1')
     self.assertEqual(['key3', 'key1'], list(mm._tag_map.keys()))
 
+  def test_model_handler_manager_retries_failed_load(self):
+    # state=100 makes FakeStatefulModel raise when the model is loaded.
+    mh1 = FakeModelHandler(state=100)
+    mh2 = FakeModelHandler(state=2)
+    mm = base._ModelHandlerManager(mh_map={'key1': mh1, 'key2': mh2})
+    mm.increment_max_models(1)
+    with self.assertRaisesRegex(Exception, 'Oh no'):
+      mm.load('key1')
+    self.assertEqual([], list(mm._tag_map.keys()))
+
+    # The next load of key1 loads the model again and keeps it.
+    mh1._state = 1
+    stats = mm.load('key1')
+    self.assertIsNotNone(stats.load_latency)
+    # Use bad_mh's load function to make sure the model is already stored.
+    bad_mh = FakeModelHandler(state=100)
+    model1 = multi_process_shared.MultiProcessShared(
+        bad_mh.load_model, tag=stats.model_tag).acquire()
+    self.assertEqual(1, model1.predict(10))
+    self.assertIsNone(mm.load('key1').load_latency)
+
+    # Evicting key1 to load key2 works.
+    mm.load('key2')
+    self.assertEqual(['key2'], list(mm._tag_map.keys()))
+
+  def test_model_handler_manager_unknown_key_leaves_no_tag(self):
+    mm = base._ModelHandlerManager(mh_map={'key1': FakeModelHandler(state=1)})
+    with self.assertRaises(KeyError):
+      mm.load('missing')
+    self.assertEqual([], list(mm._tag_map.keys()))
+
+  def test_model_handler_manager_with_max_models_zero_keeps_new_model(self):
+    mm = base._ModelHandlerManager(
+        mh_map={
+            'key1': FakeModelHandler(state=1),
+            'key2': FakeModelHandler(state=2)
+        })
+    mm.increment_max_models(0)
+    tag1 = mm.load('key1').model_tag
+    self.assertEqual({'key1': tag1}, dict(mm._tag_map))
+    self.assertEqual([tag1], list(mm._proxy_map.keys()))
+    tag2 = mm.load('key2').model_tag
+    self.assertEqual({'key2': tag2}, dict(mm._tag_map))
+    self.assertEqual([tag2], list(mm._proxy_map.keys()))
+
+  def _start_blocking_load(self, mm, key):
+    """Starts mm.load(key) on a thread and waits until load_model runs."""
+    mh = mm._mh_map[key]
+    results = []
+    thread = threading.Thread(target=lambda: results.append(mm.load(key)))
+    # Unblock the load even if the test fails, so the thread doesn't wait for
+    # the full timeout.
+    self.addCleanup(mh.finish_load.set)
+    thread.start()
+    self.assertTrue(mh.load_started.wait(timeout=60))
+    return thread, results
+
+  def test_model_handler_manager_concurrent_loads_share_model(self):
+    mh = BlockingLoadModelHandler()
+    mm = base._ModelHandlerManager(mh_map={'key1': mh})
+    thread, results = self._start_blocking_load(mm, 'key1')
+
+    # A second load of the same key while the first one is still loading
+    # returns the same tag instead of loading another copy of the model.
+    tag = mm.load('key1').model_tag
+
+    mh.finish_load.set()
+    thread.join(timeout=60)
+    self.assertEqual(tag, results[0].model_tag)
+    self.assertEqual(1, mh.load_count)
+    self.assertEqual([tag], list(mm._proxy_map.keys()))
+
+  def test_model_handler_manager_evicts_model_that_is_loading(self):
+    mh1 = BlockingLoadModelHandler()
+    mm = base._ModelHandlerManager(
+        mh_map={
+            'key1': mh1, 'key2': FakeModelHandler(state=2)
+        })
+    mm.increment_max_models(1)
+    thread1, results1 = self._start_blocking_load(mm, 'key1')
+
+    # Loading key2 evicts key1 while key1's model is still loading. key2's own
+    # load then waits for key1's load, since models are created one at a time.
+    results2 = []
+    thread2 = threading.Thread(target=lambda: results2.append(mm.load('key2')))
+    thread2.start()
+    deadline = time.time() + 60
+    while 'key1' in mm._tag_map and time.time() < deadline:
+      time.sleep(0.01)
+    self.assertNotIn('key1', mm._tag_map)
+
+    mh1.finish_load.set()
+    thread1.join(timeout=60)
+    thread2.join(timeout=60)
+    self.assertEqual(1, len(results1))
+    self.assertEqual(1, len(results2))
+    tag2 = results2[0].model_tag
+    # key1's model is released when its load finishes, instead of being kept
+    # without an entry in _tag_map.
+    self.assertEqual({'key2': tag2}, dict(mm._tag_map))
+    self.assertEqual([tag2], list(mm._proxy_map.keys()))
+
+  def test_model_handler_manager_updates_model_that_is_loading(self):
+    mh1 = BlockingLoadModelHandler()
+    mm = base._ModelHandlerManager(mh_map={'key1': mh1})
+    thread, _ = self._start_blocking_load(mm, 'key1')
+
+    mm.update_model_handler('key1', 'new/path', 'key1')
+    self.assertEqual({}, dict(mm._tag_map))
+
+    mh1.finish_load.set()
+    thread.join(timeout=60)
+    self.assertEqual({}, dict(mm._tag_map))
+    self.assertEqual({}, mm._proxy_map)
+
+    # The next load uses the updated model handler.
+    mm.load('key1')
+    self.assertEqual(2, mh1.load_count)
+
   def test_keyed_model_handler_max_models_hint_with_handler_copies(self):
     mhs = [
         base.KeyModelMapping([k],
@@ -2200,7 +2388,7 @@ class RunInferenceBaseTest(unittest.TestCase):
   def test_run_inference_watch_file_pattern_side_input_label(self):
     pipeline = TestPipeline()
     # label of the WatchPattern transform.
-    side_input_str = 'WatchFilePattern/ApplyGlobalWindow'
+    side_input_str = 'WatchFilePattern/SelectLatestModel/EmitLatestModel'
     from apache_beam.ml.inference.utils import WatchFilePattern
     file_pattern_side_input = (
         pipeline
@@ -2212,7 +2400,7 @@ class RunInferenceBaseTest(unittest.TestCase):
 
   def test_run_inference_watch_file_pattern_keyword_arg_side_input_label(self):
     # label of the WatchPattern transform.
-    side_input_str = 'WatchFilePattern/ApplyGlobalWindow'
+    side_input_str = 'WatchFilePattern/SelectLatestModel/EmitLatestModel'
     pipeline = TestPipeline()
     pcoll = pipeline | 'start' >> beam.Create([1, 2, 3])
     result_pcoll = pcoll | base.RunInference(
@@ -2415,7 +2603,7 @@ class FakeAlwaysFailsRemoteModelHandler(base.RemoteModelHandler[int,
     return FakeModel()
 
   def request(self, batch, model, inference_args=None) -> Iterable[int]:
-    raise Exception
+    raise RuntimeError('fake remote inference request failed')
 
   def batch_elements_kwargs(self):
     return {
@@ -2475,22 +2663,29 @@ class RunInferenceRemoteTest(unittest.TestCase):
       actual = pcoll | base.RunInference(FakeRemoteModelHandler())
       assert_that(actual, equal_to(expected), label='assert:inferences')
 
-  def test_repeated_requests_fail(self):
+  @unittest.mock.patch.object(base.ReactiveThrottler, 'throttle')
+  @unittest.mock.patch.object(base.retry.Clock, 'sleep')
+  def test_repeated_requests_fail(self, sleep, unused_throttle):
     test_pipeline = TestPipeline()
-    with self.assertRaises(Exception):
+    with self.assertRaisesRegex(RuntimeError,
+                                'fake remote inference request failed'):
       _ = (
           test_pipeline
           | beam.Create([1, 2, 3, 4])
           | base.RunInference(FakeAlwaysFailsRemoteModelHandler()))
       test_pipeline.run()
+    self.assertEqual(sleep.call_count, 2)
 
-  def test_works_on_retry(self):
+  @unittest.mock.patch.object(base.ReactiveThrottler, 'throttle')
+  @unittest.mock.patch.object(base.retry.Clock, 'sleep')
+  def test_works_on_retry(self, sleep, unused_throttle):
     with TestPipeline() as pipeline:
       examples = [1, 5, 3, 10]
       expected = [example + 1 for example in examples]
       pcoll = pipeline | 'start' >> beam.Create(examples)
       actual = pcoll | base.RunInference(FakeFailsOnceRemoteModelHandler())
       assert_that(actual, equal_to(expected), label='assert:inferences')
+    sleep.assert_called()
 
   def test_exception_on_load_model_override(self):
     with self.assertRaises(Exception):
@@ -2799,6 +2994,45 @@ class ModelHandlerBatchingArgsTest(unittest.TestCase):
     self.assertNotIn('bucket_boundaries', kwargs)
     self.assertEqual(kwargs['min_batch_size'], 5)
 
+  def test_batch_key_fn_and_num_shards_passed_to_kwargs(self):
+    key_fn = lambda s: s[:4]
+    handler = FakeModelHandlerForBatching(
+        batch_key_fn=key_fn, batch_key_num_shards=4)
+    kwargs = handler.batch_elements_kwargs()
+    self.assertIs(kwargs['key_fn'], key_fn)
+    self.assertEqual(kwargs['num_shards'], 4)
+
+  def test_batch_key_num_shards_mapping_passed_to_kwargs(self):
+    shard_map = {'hot_prefix': 8}
+    handler = FakeModelHandlerForBatching(
+        batch_key_fn=lambda s: s, batch_key_num_shards=shard_map)
+    self.assertEqual(handler.batch_elements_kwargs()['num_shards'], shard_map)
+
+  def test_batch_key_args_validated_at_construction(self):
+    with self.assertRaisesRegex(ValueError, 'callable'):
+      FakeModelHandlerForBatching(batch_key_fn='not callable')
+    with self.assertRaisesRegex(ValueError, 'requires batch_key_fn'):
+      FakeModelHandlerForBatching(batch_key_num_shards=2)
+    with self.assertRaisesRegex(ValueError, 'length-based'):
+      FakeModelHandlerForBatching(batch_key_fn=len, batch_length_fn=len)
+    for bad_shards in (0, '4', {'a': 0}):
+      with self.assertRaises(ValueError):
+        FakeModelHandlerForBatching(
+            batch_key_fn=len, batch_key_num_shards=bad_shards)
+    # Weighted keyed batching is supported.
+    FakeModelHandlerForBatching(
+        batch_key_fn=len, element_size_fn=len, max_batch_weight=10)
+
+  def test_keyed_handler_batch_key_fn_receives_example(self):
+    key_fn = lambda prompt: prompt.split(':', 1)[0]
+    unkeyed = FakeModelHandlerForBatching(batch_key_fn=key_fn)
+    keyed_fn = base.KeyedModelHandler(unkeyed).batch_elements_kwargs()['key_fn']
+    self.assertEqual(keyed_fn(('k', 'fin:1')), 'fin')
+    maybe_keyed_fn = base.MaybeKeyedModelHandler(
+        unkeyed).batch_elements_kwargs()['key_fn']
+    self.assertEqual(maybe_keyed_fn(('k', 'fin:1')), 'fin')
+    self.assertEqual(maybe_keyed_fn('med:1'), 'med')
+
 
 class PaddingReportingStringModelHandler(base.ModelHandler[str, str,
                                                            FakeModel]):
@@ -2809,6 +3043,99 @@ class PaddingReportingStringModelHandler(base.ModelHandler[str, str,
   def run_inference(self, batch, model, inference_args=None):
     max_len = max(len(s) for s in batch)
     return [f'{s}:{max_len}' for s in batch]
+
+
+class IdentifierReportingModelHandler(base.ModelHandler[int, str, FakeModel]):
+  """Emits the identifier RunInference reported, as seen at load_model time.
+
+  The DoFn works on a pickled copy of the handler, so the only way to observe
+  the hook is through the pipeline output.
+  """
+  def __init__(self):
+    super().__init__()
+    self._identifier_at_load = None
+
+  def load_model(self):
+    # Relies on the default ModelHandler.set_model_identifier, which stores
+    # the identifier in self._model_identifier before load_model runs.
+    self._identifier_at_load = self._model_identifier
+    return FakeModel()
+
+  def run_inference(self, batch, model, inference_args=None):
+    return [f'{x}:{self._identifier_at_load}' for x in batch]
+
+
+class RunInferenceModelIdentifierTest(unittest.TestCase):
+  """RunInference hands handlers the identifier the autoscaler looks up."""
+  def test_default_model_identifier_is_none(self):
+    self.assertIsNone(IdentifierReportingModelHandler()._model_identifier)
+
+  def test_identifier_forwarded_through_wrappers(self):
+    inner = IdentifierReportingModelHandler()
+    keyed = base.KeyedModelHandler(inner)
+    handler = keyed.with_preprocess_fn(lambda kv: kv).with_postprocess_fn(
+        lambda kv: kv)
+    handler.set_model_identifier('wrapped-id')
+    for mh in (handler, keyed, inner):
+      self.assertEqual(mh._model_identifier, 'wrapped-id')
+
+  def test_identifier_forwarded_to_every_per_key_handler(self):
+    mh1 = IdentifierReportingModelHandler()
+    mh2 = IdentifierReportingModelHandler()
+    keyed = base.KeyedModelHandler([
+        base.KeyModelMapping(['k1'], mh1),
+        base.KeyModelMapping(['k2'], mh2),
+    ])
+    keyed.set_model_identifier('multi-id')
+    self.assertEqual(mh1._model_identifier, 'multi-id')
+    self.assertEqual(mh2._model_identifier, 'multi-id')
+
+  def test_explicit_model_identifier_is_reported_before_load(self):
+    with TestPipeline('FnApiRunner') as p:
+      out = (
+          p | beam.Create([1, 2], reshuffle=False)
+          | base.RunInference(
+              IdentifierReportingModelHandler(),
+              model_identifier='my-step-model'))
+      assert_that(out, equal_to(['1:my-step-model', '2:my-step-model']))
+
+  def test_generated_uuid_identifier_matches_annotation(self):
+    # No model_identifier given: RunInference generates a uuid hex, annotates
+    # the inference step with it, and reports that same value to the handler.
+    with TestPipeline('FnApiRunner') as p:
+      out = (
+          p | beam.Create([1], reshuffle=False)
+          | base.RunInference(IdentifierReportingModelHandler()))
+      annotated = [
+          t.annotations['model_identifier'].decode()
+          for t in p.to_runner_api().components.transforms.values()
+          if t.unique_name == 'RunInference/BeamML_RunInference'
+      ]
+      self.assertEqual(len(annotated), 1)
+      self.assertRegex(annotated[0], r'^[0-9a-f]{32}$')
+      assert_that(out, equal_to([f'1:{annotated[0]}']))
+
+  def test_identifier_forwarded_through_wrappers_in_pipeline(self):
+    handler = base.KeyedModelHandler(
+        IdentifierReportingModelHandler()).with_preprocess_fn(
+            lambda kv: kv).with_postprocess_fn(lambda kv: kv)
+    with TestPipeline('FnApiRunner') as p:
+      out = (
+          p | beam.Create([('k', 1)], reshuffle=False)
+          | base.RunInference(handler, model_identifier='wrapped-id'))
+      assert_that(out, equal_to([('k', '1:wrapped-id')]))
+
+
+class PrefixPeerReportingStringModelHandler(base.ModelHandler[str,
+                                                              str,
+                                                              FakeModel]):
+  """Reports each element with the sorted prefix set of the batch it ran in."""
+  def load_model(self):
+    return FakeModel()
+
+  def run_inference(self, batch, model, inference_args=None):
+    prefixes = ','.join(sorted({s.split(':', 1)[0] for s in batch}))
+    return [f'{s}|batch_prefixes={prefixes}|size={len(batch)}' for s in batch]
 
 
 class RunInferenceLengthAwareBatchingTest(unittest.TestCase):
@@ -2828,6 +3155,69 @@ class RunInferenceLengthAwareBatchingTest(unittest.TestCase):
           | beam.Create(examples, reshuffle=False)
           | base.RunInference(handler))
       assert_that(results, equal_to(['a:2', 'bb:2', 'cccccc:7', 'ddddddd:7']))
+
+  def test_run_inference_with_batch_key_fn_and_preprocess_fn(self):
+    # batch_key_fn receives the element *after* preprocessing (the prompt
+    # string here), not the raw input record.
+    handler = PrefixPeerReportingStringModelHandler(
+        min_batch_size=2,
+        max_batch_size=2,
+        max_batch_duration_secs=1.0,
+        batch_key_fn=lambda prompt: prompt.split(':', 1)[0]).with_preprocess_fn(
+            lambda rec: f"{rec['sector']}:{rec['id']}")
+
+    records = [
+        {
+            'sector': 'fin', 'id': '1'
+        },
+        {
+            'sector': 'med', 'id': '1'
+        },
+        {
+            'sector': 'fin', 'id': '2'
+        },
+        {
+            'sector': 'med', 'id': '2'
+        },
+    ]
+    with TestPipeline('FnApiRunner') as p:
+      results = (
+          p
+          | beam.Create(records, reshuffle=False)
+          | base.RunInference(handler))
+      assert_that(
+          results,
+          equal_to([
+              'fin:1|batch_prefixes=fin|size=2',
+              'fin:2|batch_prefixes=fin|size=2',
+              'med:1|batch_prefixes=med|size=2',
+              'med:2|batch_prefixes=med|size=2',
+          ]))
+
+  def test_run_inference_with_batch_key_fn_and_keyed_model_handler(self):
+    # A keyed handler passes the example, not the (key, example) pair, to
+    # batch_key_fn.
+    handler = base.KeyedModelHandler(
+        PrefixPeerReportingStringModelHandler(
+            min_batch_size=2,
+            max_batch_size=2,
+            max_batch_duration_secs=1.0,
+            batch_key_fn=lambda prompt: prompt.split(':', 1)[0]))
+    examples = [('k1', 'fin:1'), ('k2', 'med:1'), ('k3', 'fin:2'),
+                ('k4', 'med:2')]
+    with TestPipeline('FnApiRunner') as p:
+      results = (
+          p
+          | beam.Create(examples, reshuffle=False)
+          | base.RunInference(handler))
+      assert_that(
+          results,
+          equal_to([
+              ('k1', 'fin:1|batch_prefixes=fin|size=2'),
+              ('k3', 'fin:2|batch_prefixes=fin|size=2'),
+              ('k2', 'med:1|batch_prefixes=med|size=2'),
+              ('k4', 'med:2|batch_prefixes=med|size=2'),
+          ]))
 
 
 class BatchLengthsModelHandler(base.ModelHandler[str, tuple, FakeModel]):
@@ -3151,6 +3541,31 @@ class ModelManagerTest(unittest.TestCase):
           len(dofn._model.all_models()), 1, 'Expected 1 model for model_v2')
     finally:
       dofn._model.force_reset()
+
+
+class _PidModel:
+  def __init__(self):
+    self.load_pid = os.getpid()
+
+  def predict(self, example: int) -> tuple[int, int]:
+    return (self.load_pid, os.getpid())
+
+
+class _PidModelHandler(base.ModelHandler[int, tuple[int, int], _PidModel]):
+  def __init__(self, model_copies: int = 1):
+    self._model_copies = model_copies
+
+  def load_model(self) -> _PidModel:
+    return _PidModel()
+
+  def run_inference(self, batch, model, inference_args=None):
+    return [model.predict(el) for el in batch]
+
+  def share_model_across_processes(self) -> bool:
+    return True
+
+  def model_copies(self) -> int:
+    return self._model_copies
 
 
 if __name__ == '__main__':
