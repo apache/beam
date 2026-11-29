@@ -23,6 +23,7 @@ import tempfile
 import typing
 import unittest
 from datetime import datetime
+from datetime import timezone
 from io import BytesIO
 from io import StringIO
 
@@ -461,6 +462,11 @@ X     , c1, c2
       file_name = fileio.default_file_naming('out.csv')(*args)
       return file_name.replace(':', '_')
 
+    def window_timestamp(seconds):
+      return datetime.fromtimestamp(
+          seconds,
+          timezone.utc).replace(tzinfo=None).isoformat().replace(':', '_')
+
     with beam.Pipeline() as p:
       pc = (
           p | beam.Create([MyRow(timestamp=i, value=i % 3) for i in range(20)])
@@ -472,16 +478,12 @@ X     , c1, c2
       deferred_df = convert.to_dataframe(pc)
       deferred_df.to_csv(output, file_naming=no_colon_file_naming, index=False)
 
-    first_window_files = (
-        f'{output}out.csv-'
-        f'{datetime.utcfromtimestamp(0).isoformat().replace(":", "_")}*')
+    first_window_files = f'{output}out.csv-{window_timestamp(0)}*'
     self.assertCountEqual(
         ['timestamp,value'] + [f'{i},{i % 3}' for i in range(10)],
         set(self.read_all_lines(first_window_files, delete=True)))
 
-    second_window_files = (
-        f'{output}out.csv-'
-        f'{datetime.utcfromtimestamp(10).isoformat().replace(":", "_")}*')
+    second_window_files = f'{output}out.csv-{window_timestamp(10)}*'
     self.assertCountEqual(
         ['timestamp,value'] + [f'{i},{i%3}' for i in range(10, 20)],
         set(self.read_all_lines(second_window_files, delete=True)))

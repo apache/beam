@@ -1547,9 +1547,7 @@ class JdbcTimeType(LogicalType[datetime.time, MillisInstant, str]):
   def to_representation_type(self, value: datetime.time) -> Timestamp:
     return Timestamp.from_utc_datetime(
         datetime.datetime.combine(
-            datetime.datetime.utcfromtimestamp(0),
-            value,
-            tzinfo=datetime.timezone.utc))
+            datetime.datetime(1970, 1, 1), value, tzinfo=datetime.timezone.utc))
 
   def to_language_type(self, value: Timestamp) -> datetime.time:
     return value.to_utc_datetime().time()
