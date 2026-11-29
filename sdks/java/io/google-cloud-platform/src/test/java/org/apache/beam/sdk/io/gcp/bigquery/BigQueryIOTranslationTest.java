@@ -297,7 +297,7 @@ public class BigQueryIOTranslationTest {
     Row row = translator.toConfigRow(writeTransform);
 
     PipelineOptions options = PipelineOptionsFactory.create();
-    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.79.0");
     BigQueryIO.Write<?> writeTransformFromRow =
         (BigQueryIO.Write<?>) translator.fromConfigRow(row, options);
     assertNotNull(writeTransformFromRow.getJsonRangePartitioning());
@@ -306,7 +306,7 @@ public class BigQueryIOTranslationTest {
         writeTransformFromRow.getJsonRangePartitioning().get());
 
     // Range partitioning is not translated when upgrading from a Beam version that predates it.
-    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.77.0");
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
     writeTransformFromRow = (BigQueryIO.Write<?>) translator.fromConfigRow(row, options);
     assertNull(writeTransformFromRow.getJsonRangePartitioning());
   }

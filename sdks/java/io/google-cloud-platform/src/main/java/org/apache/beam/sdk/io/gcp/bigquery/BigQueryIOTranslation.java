@@ -757,8 +757,8 @@ public class BigQueryIOTranslation {
             builder = builder.setJsonClustering(StaticValueProvider.of(jsonClustering));
           }
         }
-        if (TransformUpgrader.compareVersions(updateCompatibilityBeamVersion, "2.78.0") >= 0) {
-          // This property was added for Beam 2.78.0 hence not available when
+        if (TransformUpgrader.compareVersions(updateCompatibilityBeamVersion, "2.79.0") >= 0) {
+          // This property was added for Beam 2.79.0 hence not available when
           // upgrading the transform from previous Beam versions.
           String jsonRangePartitioning = configRow.getString("json_range_partitioning");
           if (jsonRangePartitioning != null) {
