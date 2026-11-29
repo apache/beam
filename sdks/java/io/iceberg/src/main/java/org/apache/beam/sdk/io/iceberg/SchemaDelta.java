@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Set;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.types.Type;
@@ -57,10 +58,17 @@ final class SchemaDelta {
   /**
    * What registering a file with {@code fileSchema} would need from the table, as changes ordered
    * by column path; the table itself is never modified. File column names no table can absorb
-   * (dotted, empty, case-colliding) come back as conflicts without attempting the union.
+   * (dotted, empty, case-colliding) come back as conflicts without attempting the union. So does a
+   * union the table's format version cannot hold, such as a v3-only column on a v2 table: AddFiles
+   * never upgrades a table.
    */
   static SchemaDelta classify(Table table, Schema fileSchema) {
-    return classify(table, table.schema(), fileSchema);
+    return classify(table, table.schema(), fileSchema, Collections.emptySet());
+  }
+
+  /** As {@link #classify(Table, Schema, Schema, Set)}, against the table's current schema. */
+  static SchemaDelta classify(Table table, Schema fileSchema, Set<Integer> filledOutsideFile) {
+    return classify(table, table.schema(), fileSchema, filledOutsideFile);
   }
 
   /**
@@ -68,6 +76,17 @@ final class SchemaDelta {
    * is applied to the table's current metadata, which the caller keeps equal to the snapshot.
    */
   static SchemaDelta classify(Table table, Schema before, Schema fileSchema) {
+    return classify(table, before, fileSchema, Collections.emptySet());
+  }
+
+  /**
+   * {@code filledOutsideFile}: ids of required table columns whose values come from somewhere other
+   * than the file and are never null, so the file may lack them without the column becoming
+   * optional. For example {@code dt} for a file under {@code dt=2024-01-15/} in a table partitioned
+   * by {@code dt}.
+   */
+  static SchemaDelta classify(
+      Table table, Schema before, Schema fileSchema, Set<Integer> filledOutsideFile) {
     if (before.sameSchema(fileSchema)) {
       return new SchemaDelta(Collections.emptyList());
     }
@@ -81,7 +100,7 @@ final class SchemaDelta {
     }
 
     List<SchemaChange> absent = new ArrayList<>();
-    findAbsentRequired(before.asStruct(), fileSchema.asStruct(), "", absent);
+    findAbsentRequired(before.asStruct(), fileSchema.asStruct(), "", filledOutsideFile, absent);
     Schema merged;
     try {
       // The absent-path relaxations are applied here too, so anything Iceberg refuses (an
@@ -95,6 +114,17 @@ final class SchemaDelta {
     } catch (ValidationException | IllegalArgumentException e) {
       // SchemaUpdate reports type conflicts through both exception types
       return conflict(e.getClass().getSimpleName() + ": " + AddFiles.errorMessage(e));
+    }
+    // Iceberg checks a schema against the format version only when commit builds the metadata
+    int formatVersion = TableUtil.formatVersion(table);
+    try {
+      Schema.checkCompatibility(merged, formatVersion);
+    } catch (IllegalStateException e) {
+      return conflict(
+          "table format-version "
+              + formatVersion
+              + " cannot hold the file's columns, and AddFiles never upgrades a table: "
+              + AddFiles.errorMessage(e).replace('\n', ' '));
     }
     Map<String, SchemaChange> absentByPath = new HashMap<>();
     for (SchemaChange change : absent) {
@@ -114,12 +144,13 @@ final class SchemaDelta {
       Types.StructType tableStruct,
       Types.StructType fileStruct,
       String prefix,
+      Set<Integer> filledOutsideFile,
       List<SchemaChange> changes) {
     for (Types.NestedField field : tableStruct.fields()) {
       String rawPath = prefix + field.name();
       Types.NestedField fileField = fileStruct.field(field.name());
       if (fileField == null) {
-        if (field.isRequired()) {
+        if (field.isRequired() && !filledOutsideFile.contains(field.fieldId())) {
           changes.add(
               new SchemaChange(
                   SchemaChange.Kind.FIELD_RELAXATION,
@@ -132,25 +163,36 @@ final class SchemaDelta {
         }
         continue;
       }
-      findAbsentRequiredInType(field.type(), fileField.type(), rawPath, changes);
+      findAbsentRequiredInType(field.type(), fileField.type(), rawPath, filledOutsideFile, changes);
     }
   }
 
   private static void findAbsentRequiredInType(
-      Type tableType, Type fileType, String rawPath, List<SchemaChange> changes) {
+      Type tableType,
+      Type fileType,
+      String rawPath,
+      Set<Integer> filledOutsideFile,
+      List<SchemaChange> changes) {
     if (tableType.isStructType() && fileType.isStructType()) {
-      findAbsentRequired(tableType.asStructType(), fileType.asStructType(), rawPath + ".", changes);
+      findAbsentRequired(
+          tableType.asStructType(),
+          fileType.asStructType(),
+          rawPath + ".",
+          filledOutsideFile,
+          changes);
     } else if (tableType.isListType() && fileType.isListType()) {
       findAbsentRequiredInType(
           tableType.asListType().elementType(),
           fileType.asListType().elementType(),
           rawPath + ".element",
+          filledOutsideFile,
           changes);
     } else if (tableType.isMapType() && fileType.isMapType()) {
       findAbsentRequiredInType(
           tableType.asMapType().valueType(),
           fileType.asMapType().valueType(),
           rawPath + ".value",
+          filledOutsideFile,
           changes);
     }
   }

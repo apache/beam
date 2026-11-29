@@ -80,9 +80,7 @@ from apache_beam.transforms.external import SchemaAwareExternalTransform
 from apache_beam.transforms.ptransform import PTransform
 
 ICEBERG = "iceberg"
-# TODO(https://github.com/apache/beam/issues/34212): keep ICEBERG_CDC private
-#  until we vet it with integration tests
-_ICEBERG_CDC = "iceberg_cdc"
+ICEBERG_CDC = "iceberg_cdc"
 KAFKA = "kafka"
 BIGQUERY = "bigquery"
 POSTGRES = "postgres"
@@ -90,13 +88,16 @@ MYSQL = "mysql"
 SQL_SERVER = "sqlserver"
 DELTA = "delta"
 DELTA_CDC = "delta_cdc"
+ICEBERG_ADD_FILES = "iceberg_add_files"
 
 __all__ = [
     "ICEBERG",
+    "ICEBERG_CDC",
     "KAFKA",
     "BIGQUERY",
     "DELTA",
     "DELTA_CDC",
+    "ICEBERG_ADD_FILES",
     "Read",
     "Write",
 ]
@@ -106,7 +107,7 @@ class Read(PTransform):
   """Read using Managed Transforms"""
   _READ_TRANSFORMS = {
       ICEBERG: ManagedTransforms.Urns.ICEBERG_READ.urn,
-      _ICEBERG_CDC: ManagedTransforms.Urns.ICEBERG_CDC_READ.urn,
+      ICEBERG_CDC: ManagedTransforms.Urns.ICEBERG_CDC_READ.urn,
       KAFKA: ManagedTransforms.Urns.KAFKA_READ.urn,
       BIGQUERY: ManagedTransforms.Urns.BIGQUERY_READ.urn,
       POSTGRES: ManagedTransforms.Urns.POSTGRES_READ.urn,
@@ -165,7 +166,8 @@ class Write(PTransform):
       BIGQUERY: ManagedTransforms.Urns.BIGQUERY_WRITE.urn,
       POSTGRES: ManagedTransforms.Urns.POSTGRES_WRITE.urn,
       MYSQL: ManagedTransforms.Urns.MYSQL_WRITE.urn,
-      SQL_SERVER: ManagedTransforms.Urns.SQL_SERVER_WRITE.urn
+      SQL_SERVER: ManagedTransforms.Urns.SQL_SERVER_WRITE.urn,
+      ICEBERG_ADD_FILES: ManagedTransforms.Urns.ICEBERG_ADD_FILES.urn,
   }
 
   def __init__(

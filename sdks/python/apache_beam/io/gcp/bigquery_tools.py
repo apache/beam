@@ -33,6 +33,7 @@ import decimal
 import io
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -60,7 +61,7 @@ from apache_beam.io.gcp.internal.clients import bigquery
 from apache_beam.metrics import monitoring_infos
 from apache_beam.metrics.metric import Metrics
 from apache_beam.options import value_provider
-from apache_beam.options.pipeline_options import GoogleCloudOptions
+from apache_beam.options.pipeline_options import BigQueryOptions
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.transforms import DoFn
 from apache_beam.typehints.row_type import RowTypeConstraint
@@ -120,8 +121,90 @@ _TABLE_PATTERN = r'[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}$]{1,1024}'
 # A single segment of a project id (no dots or colons).
 _PROJECT_NAME_SEGMENT_PATTERN = r'[-a-z0-9]*[a-z0-9]'
 
+try:
+  _COMPILED_TABLE_SPEC_RE = regex.compile(
+      f'((?P<project>{_PROJECT_PATTERN})[:\\.])?'
+      f'(?P<dataset>{_DATASET_PATTERN})\\.(?P<table>{_TABLE_PATTERN})')
+  _COMPILED_PROJECT_RE = regex.compile(_PROJECT_PATTERN)
+  _COMPILED_PROJECT_SEGMENT_RE = regex.compile(_PROJECT_NAME_SEGMENT_PATTERN)
+except NameError:
+  _COMPILED_TABLE_SPEC_RE = None
+  _COMPILED_PROJECT_RE = None
+  _COMPILED_PROJECT_SEGMENT_RE = None
+
 # For CI: temp dataset of this name are automatically deleted
 _TEMP_DATASET_PREFIX = 'beam_temp_dataset_'
+
+_DEFAULT_UNIVERSE_DOMAIN = 'googleapis.com'
+_UNIVERSE_DOMAIN_ENV = 'GOOGLE_CLOUD_UNIVERSE_DOMAIN'
+_BIGQUERY_SERVICE_PATH = '/bigquery/v2'
+
+
+def _get_bigquery_endpoint(
+    pipeline_options: Optional[PipelineOptions] = None) -> Optional[str]:
+  """Returns the BigQuery root URL set via ``--bigquery_endpoint``, or None.
+
+  The given pipeline options are checked first. If they do not set the
+  endpoint, the options of the running pipeline are checked; these are
+  available on workers, where BigQuery clients are often created without
+  access to the pipeline options.
+
+  The returned URL always has a scheme and never has a trailing slash or the
+  ``/bigquery/v2`` service path.
+  """
+  endpoint = None
+  if pipeline_options is not None:
+    endpoint = pipeline_options.view_as(BigQueryOptions).big_query_endpoint
+  if not endpoint:
+    endpoint = value_provider.RuntimeValueProvider.get_value(
+        'big_query_endpoint', str, None)
+  if not endpoint:
+    return None
+  endpoint = endpoint.strip().rstrip('/')
+  if endpoint.endswith(_BIGQUERY_SERVICE_PATH):
+    endpoint = endpoint[:-len(_BIGQUERY_SERVICE_PATH)]
+  if '://' not in endpoint:
+    endpoint = 'https://' + endpoint
+  return endpoint
+
+
+def get_bigquery_api_url(
+    pipeline_options: Optional[PipelineOptions] = None) -> str:
+  """Returns the base URL of the BigQuery v2 REST API.
+
+  The URL is resolved in the following order:
+
+  1. ``--bigquery_endpoint``, if set.
+  2. ``https://bigquery.<domain>``, if the ``GOOGLE_CLOUD_UNIVERSE_DOMAIN``
+     environment variable is set to a non-default universe domain. This
+     matches how the google-cloud-bigquery client library resolves its
+     endpoint.
+  3. The default public URL.
+  """
+  endpoint = _get_bigquery_endpoint(pipeline_options)
+  if endpoint is None:
+    universe_domain = (
+        os.environ.get(_UNIVERSE_DOMAIN_ENV, '').strip() or
+        _DEFAULT_UNIVERSE_DOMAIN)
+    if universe_domain == _DEFAULT_UNIVERSE_DOMAIN:
+      return bigquery.BigqueryV2.BASE_URL
+    endpoint = 'https://bigquery.%s' % universe_domain
+  return endpoint + _BIGQUERY_SERVICE_PATH + '/'
+
+
+def get_bigquery_client_options(
+    pipeline_options: Optional[PipelineOptions] = None) -> Optional[dict]:
+  """Returns ``client_options`` for a ``google.cloud.bigquery.Client``.
+
+  Returns None when ``--bigquery_endpoint`` is not set, so that the client
+  library resolves the endpoint itself (it honors
+  ``GOOGLE_CLOUD_UNIVERSE_DOMAIN``).
+  """
+  endpoint = _get_bigquery_endpoint(pipeline_options)
+  if endpoint is None:
+    return None
+  return {'api_endpoint': endpoint}
+
 
 # TODO(https://github.com/apache/beam/issues/25946): Add support for
 # more Beam portable schema types as Python types
@@ -332,10 +415,7 @@ def _split_table_spec(table_spec):
   and domain-scoped project ids ('example.com:proj') are both handled. This
   mirrors BigQueryHelpers.parseTableSpec in the Java SDK.
   """
-  pattern = (
-      f'((?P<project>{_PROJECT_PATTERN})[:\\.])?'
-      f'(?P<dataset>{_DATASET_PATTERN})\\.(?P<table>{_TABLE_PATTERN})')
-  if not regex.fullmatch(pattern, table_spec):
+  if not _COMPILED_TABLE_SPEC_RE.fullmatch(table_spec):
     raise _invalid_table_spec(table_spec)
 
   # Table ids cannot contain '.', so the table is always the last segment.
@@ -354,7 +434,7 @@ def _split_table_spec(table_spec):
       return None, prefix, table
     project = prefix[:first_dot]
     dataset = prefix[first_dot + 1:]
-    if not regex.fullmatch(_PROJECT_PATTERN, project) or not dataset:
+    if not _COMPILED_PROJECT_RE.fullmatch(project) or not dataset:
       raise _invalid_table_spec(table_spec)
     return project, dataset, table
 
@@ -368,7 +448,7 @@ def _split_table_spec(table_spec):
     dataset = prefix[colon + 1:]
     first_dot = dataset.find('.')
     if (first_dot >= 0 and first_dot < len(dataset) - 1 and '.' in project and
-        regex.fullmatch(_PROJECT_NAME_SEGMENT_PATTERN, dataset[:first_dot])):
+        _COMPILED_PROJECT_SEGMENT_RE.fullmatch(dataset[:first_dot])):
       project = project + ':' + dataset[:first_dot]
       dataset = dataset[first_dot + 1:]
     return project, dataset, table
@@ -427,10 +507,10 @@ def _build_dataset_encryption_config(kms_key):
 
 
 def _quota_project_id_from_options(pipeline_options):
-  """Returns --quota_project_id from pipeline options, if any."""
+  """Returns --bigquery_quota_project_id from pipeline options, if any."""
   if pipeline_options is None:
     return None
-  return pipeline_options.view_as(GoogleCloudOptions).quota_project_id
+  return pipeline_options.view_as(BigQueryOptions).bigquery_quota_project_id
 
 
 def create_bq_storage_client(quota_project_id=None):
@@ -510,6 +590,7 @@ class BigQueryWrapper(object):
       pipeline_options=None):
     self.quota_project_id = (
         quota_project_id or _quota_project_id_from_options(pipeline_options))
+    self._pipeline_options = pipeline_options
     self.client = client or BigQueryWrapper._bigquery_client(
         pipeline_options or PipelineOptions(),
         quota_project_id=self.quota_project_id)
@@ -556,7 +637,8 @@ class BigQueryWrapper(object):
     """
     if self._gcp_bq_client is None:
       self._gcp_bq_client = BigQueryWrapper._gcp_bigquery_client(
-          quota_project_id=self.quota_project_id)
+          quota_project_id=self.quota_project_id,
+          pipeline_options=self._pipeline_options)
     return self._gcp_bq_client
 
   @property
@@ -1579,7 +1661,7 @@ class BigQueryWrapper(object):
 
     Args:
       pipeline_options: Pipeline options containing GCP configuration.
-        The quota_project_id is read from GoogleCloudOptions if set.
+        The quota project is read from --bigquery_quota_project_id if set.
     """
     return BigQueryWrapper(pipeline_options=pipeline_options)
 
@@ -1597,6 +1679,7 @@ class BigQueryWrapper(object):
     # Use explicit quota_project_id if provided, otherwise get from options
     quota_project_id = quota_project_id or _quota_project_id_from_options(
         pipeline_options)
+    url = get_bigquery_api_url(pipeline_options)
     http = get_new_http()
     if quota_project_id:
       if credentials is None:
@@ -1612,11 +1695,12 @@ class BigQueryWrapper(object):
       http = _HttpWithHeaders(
           http, {'x-goog-user-project': quota_project_id},
           hosts=[
-              urllib.parse.urlsplit(url).hostname for url in (
-                  bigquery.BigqueryV2.BASE_URL,
+              urllib.parse.urlsplit(u).hostname for u in (
+                  url, bigquery.BigqueryV2.BASE_URL,
                   bigquery.BigqueryV2.MTLS_BASE_URL)
           ])
     return bigquery.BigqueryV2(
+        url=url,
         http=http,
         credentials=credentials,
         response_encoding='utf8',
@@ -1625,17 +1709,21 @@ class BigQueryWrapper(object):
         })
 
   @staticmethod
-  def _gcp_bigquery_client(quota_project_id: str = None):
+  def _gcp_bigquery_client(
+      quota_project_id: str = None,
+      pipeline_options: Optional[PipelineOptions] = None):
     """Create a google-cloud-bigquery Client with optional quota project.
 
     The client applies the quota project to the credentials it resolves
-    itself, so no credentials are derived here.
+    itself, so no credentials are derived here. If ``--bigquery_endpoint`` is
+    set, it is used as the API endpoint; otherwise the client library resolves
+    the endpoint itself, honoring ``GOOGLE_CLOUD_UNIVERSE_DOMAIN``.
     """
-    client_options = None
+    client_options = get_bigquery_client_options(pipeline_options) or {}
     if quota_project_id:
-      client_options = {'quota_project_id': quota_project_id}
+      client_options['quota_project_id'] = quota_project_id
     return gcp_bigquery.Client(
-        client_options=client_options,
+        client_options=client_options or None,
         client_info=ClientInfo(
             user_agent="apache-beam-%s" % apache_beam.__version__))
 
@@ -1748,8 +1836,11 @@ class AvroRowWriter(io.IOBase):
     raise io.UnsupportedOperation("AvroRowWriter is not readable")
 
   def tell(self):
-    # Flush the fastavro Writer to the underlying stream, otherwise there isn't
-    # a reliable way to determine how many bytes have been written.
+    # Include both bytes already flushed to the underlying stream and bytes
+    # currently buffered in the fastavro Writer, avoiding a costly block flush
+    # (and 16-byte sync marker) after every single row.
+    if hasattr(self._avro_writer, 'io'):
+      return self._file_handle.tell() + self._avro_writer.io.tell()
     self._avro_writer.flush()
     return self._file_handle.tell()
 
@@ -1900,7 +1991,7 @@ bigquery_v2_messages.TableSchema` format.
   table_schema = bigquery.TableSchema()
   schema_list = [s.strip() for s in schema.split(',')]
   for field_and_type in schema_list:
-    field_name, field_type = field_and_type.split(':')
+    field_name, field_type = (s.strip() for s in field_and_type.split(':'))
     field_schema = bigquery.TableFieldSchema()
     field_schema.name = field_name
     field_schema.type = field_type
