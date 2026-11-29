@@ -28,7 +28,6 @@ import static org.junit.Assert.assertNotNull;
 
 import java.math.BigDecimal;
 import java.util.Set;
-
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
@@ -43,10 +42,9 @@ public class BigDecimalConverterTest {
 
   @Test
   public void testReturnsConverterForNumericTypes() {
-    final Set<TypeName> NUMERIC_TYPES =
-      ImmutableSet.of(
-        BYTE, INT16, INT32, INT64, DECIMAL, FLOAT, DOUBLE);
-    for (TypeName numericType : NUMERIC_TYPES) {
+    final Set<TypeName> numericTypes =
+        ImmutableSet.of(BYTE, INT16, INT32, INT64, DECIMAL, FLOAT, DOUBLE);
+    for (TypeName numericType : numericTypes) {
       SerializableFunction<BigDecimal, ? extends Number> converter =
           BigDecimalConverter.forSqlType(numericType);
 
