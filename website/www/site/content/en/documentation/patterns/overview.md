@@ -22,6 +22,7 @@ Pipeline patterns demonstrate common Beam use cases. Pipeline patterns are based
 **File processing patterns** - Patterns for reading from and writing to files
 * [Processing files as they arrive](/documentation/patterns/file-processing/#processing-files-as-they-arrive)
 * [Accessing filenames](/documentation/patterns/file-processing/#accessing-filenames)
+* [Writing files to dynamic destinations](/documentation/patterns/file-processing/#writing-files-to-dynamic-destinations)
 
 **Side input patterns** - Patterns for processing supplementary data
 * [Slowly updating global window side inputs](/documentation/patterns/side-inputs/#slowly-updating-global-window-side-inputs)

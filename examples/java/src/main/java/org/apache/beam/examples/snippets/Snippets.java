@@ -48,7 +48,9 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.DefaultCoder;
 import org.apache.beam.sdk.coders.DoubleCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.extensions.avro.coders.AvroCoder;
+import org.apache.beam.sdk.extensions.avro.io.AvroIO;
 import org.apache.beam.sdk.extensions.ml.AnnotateText;
 import org.apache.beam.sdk.io.Compression;
 import org.apache.beam.sdk.io.FileIO;
@@ -599,6 +601,22 @@ public class Snippets {
                 }));
     // [END FileProcessPatternAccessMetadataSnip1]
 
+  }
+
+  public static void fileWriteDynamicPattern(
+      PCollection<GenericRecord> records, org.apache.avro.Schema schema) {
+    // [START FileProcessPatternWriteDynamicSnip1]
+    records.apply(
+        FileIO.<String, GenericRecord>writeDynamic()
+            // The destination is the value of the "country" field.
+            .by(record -> record.get("country").toString())
+            // Write the records of each destination as Avro files.
+            .via(AvroIO.sink(schema))
+            .to("<path-to-output>")
+            .withNaming(country -> FileIO.Write.defaultNaming("events-" + country, ".avro"))
+            // The lambda's return type is erased, so Beam cannot infer the destination coder.
+            .withDestinationCoder(StringUtf8Coder.of()));
+    // [END FileProcessPatternWriteDynamicSnip1]
   }
 
   private static final Logger LOG = LoggerFactory.getLogger(Snippets.class);
