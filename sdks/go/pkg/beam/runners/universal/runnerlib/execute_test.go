@@ -18,6 +18,8 @@ package runnerlib
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -106,6 +108,10 @@ func TestExecute_customDialNotClosed(t *testing.T) {
 	}
 	t.Cleanup(func() { cc.Close() })
 
+	worker := filepath.Join(t.TempDir(), "worker")
+	if err := os.WriteFile(worker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	p := &pipepb.Pipeline{
 		Components: &pipepb.Components{
 			Environments: map[string]*pipepb.Environment{
@@ -119,7 +125,7 @@ func TestExecute_customDialNotClosed(t *testing.T) {
 	}
 	var n int
 	_, _ = Execute(context.Background(), p, lis.Addr().String(), &JobOptions{
-		Loopback: true,
+		Worker: worker,
 		Dial: func(ctx context.Context, endpoint string, timeout time.Duration) (*grpc.ClientConn, error) {
 			n++
 			return cc, nil
@@ -130,6 +136,42 @@ func TestExecute_customDialNotClosed(t *testing.T) {
 	}
 	if cc.GetState() == connectivity.Shutdown {
 		t.Fatal("Execute closed a connection Dial returned")
+	}
+}
+
+func TestStage_customDialNotClosed(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := grpc.NewServer()
+	go gs.Serve(lis)
+	t.Cleanup(func() {
+		gs.Stop()
+		lis.Close()
+	})
+
+	cc, err := grpc.Dial(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cc.Close() })
+
+	worker := filepath.Join(t.TempDir(), "worker")
+	if err := os.WriteFile(worker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var n int
+	_, _ = stage(context.Background(), "id", lis.Addr().String(), worker, "token", func(ctx context.Context, endpoint string, timeout time.Duration) (*grpc.ClientConn, error) {
+		n++
+		return cc, nil
+	})
+	if n != 1 {
+		t.Fatalf("stage Dial called %d times, want 1", n)
+	}
+	if cc.GetState() == connectivity.Shutdown {
+		t.Fatal("stage closed a connection Dial returned")
 	}
 }
 
