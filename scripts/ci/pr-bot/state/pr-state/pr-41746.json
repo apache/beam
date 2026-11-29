@@ -1,6 +1,8 @@
 {
   "commentedAboutFailingChecks": true,
-  "reviewersAssignedForLabels": {},
+  "reviewersAssignedForLabels": {
+    "java": "ahmedabu98"
+  },
   "nextAction": "Author",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
