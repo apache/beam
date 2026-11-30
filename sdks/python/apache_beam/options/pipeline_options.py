@@ -144,9 +144,20 @@ def _has_separate_value(
   return not all_flags[position + 1].startswith('-')
 
 
+_UNSET = object()
+
+
 def _camel_to_snake(name: str) -> str:
   s1 = re.sub('(.)([A-Z][a-z]+)', r'\1_\2', name)
   return re.sub('([a-z0-9])([A-Z])', r'\1_\2', s1).lower()
+
+
+def _is_action_specified(action, flags_list):
+  for opt in action.option_strings:
+    for arg in flags_list:
+      if arg == opt or arg.startswith(opt + '='):
+        return True
+  return False
 
 
 class _BeamArgumentParser(argparse.ArgumentParser):
@@ -191,7 +202,7 @@ class _BeamArgumentParser(argparse.ArgumentParser):
           dest = kwargs.get('dest') or flag_name.replace('-', '_')
           q_kwargs = kwargs.copy()
           q_kwargs['dest'] = f'{cls_name}.{dest}'
-          q_kwargs['default'] = None
+          q_kwargs['default'] = _UNSET
           if 'help' in q_kwargs:
             q_kwargs['help'] = argparse.SUPPRESS
           super().add_argument(*qualified_flags, **q_kwargs)
@@ -485,12 +496,21 @@ class PipelineOptions(HasDisplayData):
     # Users access this dictionary store via __getattr__ / __setattr__ methods.
     self._all_options = kwargs
 
+    flags_list = sys.argv[1:] if flags is None else list(flags)
+    dest_to_action = {action.dest: action for action in parser._actions}
+
     # Initialize values of keys defined by this class.
     for option_name in self._visible_option_list():
       # Note that options specified in kwargs will not be overwritten.
       if option_name not in self._all_options:
-        self._all_options[option_name] = getattr(
-            self._visible_options, option_name)
+        val = getattr(self._visible_options, option_name, _UNSET)
+        if '.' in option_name:
+          if val is not _UNSET:
+            self._all_options[option_name] = val
+        else:
+          action = dest_to_action.get(option_name)
+          if action and _is_action_specified(action, flags_list):
+            self._all_options[option_name] = val
 
   def __getstate__(self):
     # The impersonate_service_account option must be used only at submission of
@@ -675,18 +695,22 @@ class PipelineOptions(HasDisplayData):
     overrides = self._all_options.copy()
     # Apply the overrides if any
     for k in list(result):
+      if result[k] is _UNSET:
+        del result[k]
+        continue
       overrides.pop(k, None)
-      if k in self._all_options:
+      if k in self._all_options and self._all_options[k] is not _UNSET:
         result[k] = self._all_options[k]
       if (drop_default and parser.get_default(k) == result[k] and
           not isinstance(parser.get_default(k), ValueProvider)):
         del result[k]
 
     if overrides:
+      valid_overrides = {k: v for k, v in overrides.items() if v is not _UNSET}
       if retain_unknown_options:
-        result.update(overrides)
-      elif not current_only:
-        _LOGGER.warning("Discarding invalid overrides: %s", overrides)
+        result.update(valid_overrides)
+      elif not current_only and valid_overrides:
+        _LOGGER.warning("Discarding invalid overrides: %s", valid_overrides)
 
     return result
 
@@ -751,19 +775,9 @@ class PipelineOptions(HasDisplayData):
 
     """
     view = cls(self._flags)
-
-    for option_name in view._visible_option_list():
-      # Initialize values of keys defined by a cls.
-      #
-      # Note that we do initialization only once per key to make sure that
-      # values in _all_options dict are not-recreated with each new view.
-      # This is important to make sure that values of multi-options keys are
-      # backed by the same list across multiple views, and that any overrides of
-      # pipeline options already stored in _all_options are preserved.
-      if option_name not in self._all_options:
-        self._all_options[option_name] = getattr(
-            view._visible_options, option_name)
-    # Note that views will still store _all_options of the source object.
+    for k, v in view._all_options.items():
+      if k not in self._all_options:
+        self._all_options[k] = v
     view._all_options = self._all_options
     return view
 
@@ -807,13 +821,15 @@ class PipelineOptions(HasDisplayData):
         snake_name = _camel_to_snake(cls_name)
         qualified_key = f"{cls_name}.{name}"
         if (qualified_key in self._all_options
-            and self._all_options[qualified_key] is not None):
+            and self._all_options[qualified_key] is not _UNSET):
           return self._all_options[qualified_key]
         snake_qualified_key = f"{snake_name}.{name}"
         if (snake_qualified_key in self._all_options
-            and self._all_options[snake_qualified_key] is not None):
+            and self._all_options[snake_qualified_key] is not _UNSET):
           return self._all_options[snake_qualified_key]
-      return self._all_options.get(name, getattr(self._visible_options, name))
+      if name in self._all_options and self._all_options[name] is not _UNSET:
+        return self._all_options[name]
+      return getattr(self._visible_options, name)
     else:
       raise AttributeError(
           "'%s' object has no attribute '%s'" % (type(self).__name__, name))
@@ -823,9 +839,14 @@ class PipelineOptions(HasDisplayData):
       super().__setattr__(name, value)
     elif name in self._visible_option_list():
       cls_name = type(self).__name__
-      if cls_name != 'PipelineOptions':
-        self._all_options[f"{cls_name}.{name}"] = value
-      self._all_options[name] = value
+      qualified_key = f"{cls_name}.{name}"
+      snake_qualified_key = f"{_camel_to_snake(cls_name)}.{name}"
+      if qualified_key in self._all_options:
+        self._all_options[qualified_key] = value
+      elif snake_qualified_key in self._all_options:
+        self._all_options[snake_qualified_key] = value
+      else:
+        self._all_options[name] = value
     else:
       raise AttributeError(
           "'%s' object has no attribute '%s'" % (type(self).__name__, name))

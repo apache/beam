@@ -1971,10 +1971,12 @@ public class PipelineOptionsFactory {
       Class<? extends PipelineOptions> iface = spec.getDefiningInterface();
       String simpleName = iface.getSimpleName();
       String decapSimpleName = Introspector.decapitalize(simpleName);
+      String snakeSimpleName = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simpleName);
       String fullName = iface.getName();
 
       propertyNamesToGetters.put(simpleName + "." + propName, getter);
       propertyNamesToGetters.put(decapSimpleName + "." + propName, getter);
+      propertyNamesToGetters.put(snakeSimpleName + "." + propName, getter);
       propertyNamesToGetters.put(fullName + "." + propName, getter);
     }
     Map<String, Object> convertedOptions = Maps.newHashMap();

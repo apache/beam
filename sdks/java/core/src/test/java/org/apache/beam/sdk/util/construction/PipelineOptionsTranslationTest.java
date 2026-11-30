@@ -19,6 +19,7 @@ package org.apache.beam.sdk.util.construction;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -211,5 +212,40 @@ public class PipelineOptionsTranslationTest {
 
     assertThat(translated.as(TestDbOptions.class).getTimeout(), equalTo(100));
     assertThat(translated.as(TestNetOptions.class).getTimeout(), equalTo(200));
+  }
+
+  public interface DatabaseAcronymOptions extends PipelineOptions {
+    int getConnectionTimeout();
+
+    void setConnectionTimeout(int timeout);
+  }
+
+  @Test
+  public void testQualifiedOptionsAcronymRoundTrip() {
+    PipelineOptionsFactory.register(DatabaseAcronymOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs("--DatabaseAcronymOptions.connectionTimeout=123")
+            .as(PipelineOptions.class);
+
+    Struct proto = PipelineOptionsTranslation.toProto(options);
+    assertThat(
+        proto.getFieldsMap().keySet(),
+        hasItem("beam:option:DatabaseAcronymOptions.connection_timeout:v1"));
+
+    PipelineOptions translated = PipelineOptionsTranslation.fromProto(proto);
+    assertThat(translated.as(DatabaseAcronymOptions.class).getConnectionTimeout(), equalTo(123));
+  }
+
+  @Test
+  public void testQualifiedOptionsSnakeCaseNamespaceTranslation() {
+    Struct proto =
+        Struct.newBuilder()
+            .putFields(
+                "beam:option:test_db_options.timeout:v1",
+                Value.newBuilder().setNumberValue(456).build())
+            .build();
+    PipelineOptions translated = PipelineOptionsTranslation.fromProto(proto);
+    PipelineOptionsFactory.register(TestDbOptions.class);
+    assertThat(translated.as(TestDbOptions.class).getTimeout(), equalTo(456));
   }
 }

@@ -1522,6 +1522,34 @@ class QualifiedPipelineOptionsTest(unittest.TestCase):
     self.assertEqual(roundtripped.view_as(TestDbOptions).timeout, 100)
     self.assertEqual(roundtripped.view_as(TestNetOptions).timeout, 200)
 
+  def test_unsupplied_options_preserve_individual_defaults(self):
+    options = PipelineOptions([])
+    self.assertEqual(options.view_as(TestDbOptions).timeout, 10)
+    self.assertEqual(options.view_as(TestNetOptions).timeout, 20)
+    # Reverse order check to ensure no registration order leak
+    options2 = PipelineOptions([])
+    self.assertEqual(options2.view_as(TestNetOptions).timeout, 20)
+    self.assertEqual(options2.view_as(TestDbOptions).timeout, 10)
+
+  def test_explicit_none_assignment_honored(self):
+    options = PipelineOptions([])
+    db_view = options.view_as(TestDbOptions)
+    db_view.timeout = None
+    self.assertIsNone(db_view.timeout)
+
+  def test_disjoint_siblings_share_setter_when_not_qualified(self):
+    options = PipelineOptions([])
+    options.view_as(TestDbOptions).timeout = 77
+    self.assertEqual(options.view_as(TestDbOptions).timeout, 77)
+    self.assertEqual(options.view_as(TestNetOptions).timeout, 77)
+
+  def test_explicit_none_with_qualified_override(self):
+    options = PipelineOptions(['--TestDbOptions.timeout=100'])
+    db_view = options.view_as(TestDbOptions)
+    db_view.timeout = None
+    self.assertIsNone(db_view.timeout)
+    self.assertEqual(options.view_as(TestNetOptions).timeout, 20)
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)

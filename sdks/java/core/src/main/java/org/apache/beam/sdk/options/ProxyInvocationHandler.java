@@ -68,6 +68,7 @@ import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.HasDisplayData;
 import org.apache.beam.sdk.util.InstanceBuilder;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Defaults;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashMultimap;
@@ -255,12 +256,31 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
       List<String> candidates = getCandidateKeys(proxy, method, propertyName);
 
       // Check options map first
+      // Pass 1: explicit options (qualified first, then unqualified)
       for (String candidate : candidates) {
         BoundValue bound = options.get(candidate);
-        if (bound != null) {
+        if (bound != null && !bound.isDefault()) {
           if (bound.getValue() == null
               || isCompatibleType(method.getReturnType(), bound.getValue().getClass())) {
             return bound.getValue();
+          }
+        }
+      }
+
+      // Pass 2: default options
+      for (String candidate : candidates) {
+        BoundValue bound = options.get(candidate);
+        if (bound != null && bound.isDefault()) {
+          if (bound.getValue() == null
+              || isCompatibleType(method.getReturnType(), bound.getValue().getClass())) {
+            if (candidate.equals(propertyName)) {
+              Object myDefault = getDefault((PipelineOptions) proxy, method);
+              if (Objects.equals(bound.getValue(), myDefault)) {
+                return bound.getValue();
+              }
+            } else {
+              return bound.getValue();
+            }
           }
         }
       }
@@ -280,26 +300,36 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
 
       // Lazy bind default
       Object value = getDefault((PipelineOptions) proxy, method);
-      String keyToBind = propertyName;
-      options.put(keyToBind, BoundValue.fromDefault(value));
+      BoundValue existingUnqualified = options.get(propertyName);
+      if (existingUnqualified == null) {
+        options.put(propertyName, BoundValue.fromDefault(value));
+      } else if (existingUnqualified.isDefault()
+          && Objects.equals(existingUnqualified.getValue(), value)) {
+        // Same default already bound
+      } else {
+        Class<?> declaringClass = method.getDeclaringClass();
+        if (declaringClass != PipelineOptions.class) {
+          String qualifiedKey = declaringClass.getSimpleName() + "." + propertyName;
+          options.put(qualifiedKey, BoundValue.fromDefault(value));
+        }
+      }
       return value;
     } else if (properties.settersToPropertyNames.containsKey(methodName)) {
       String propertyName = properties.settersToPropertyNames.get(methodName);
       List<String> candidates = getCandidateKeys(proxy, method, propertyName);
       String targetKey = propertyName;
       for (String candidate : candidates) {
-        if (!candidate.equals(propertyName)
-            && (options.containsKey(candidate) || jsonOptions.containsKey(candidate))) {
+        if (!candidate.equals(propertyName) && isExplicitlySet(candidate)) {
           targetKey = candidate;
           break;
         }
       }
       BoundValue existingUnqualified = options.get(propertyName);
+      Class<?> paramType = method.getParameterTypes()[0];
       if (targetKey.equals(propertyName)
           && existingUnqualified != null
           && existingUnqualified.getValue() != null
-          && args[0] != null
-          && !isCompatibleType(existingUnqualified.getValue().getClass(), args[0].getClass())) {
+          && !isCompatibleType(paramType, existingUnqualified.getValue().getClass())) {
         targetKey = candidates.get(0);
       }
 
@@ -318,6 +348,20 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
     return computedProperties.gettersToPropertyNames.get(method.getName());
   }
 
+  private static void addInterfaceCandidates(
+      List<String> candidates, Class<?> iface, String propertyName) {
+    String simple = iface.getSimpleName();
+    String decap = Introspector.decapitalize(simple);
+    String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
+    String full = iface.getName();
+    for (String prefix : Arrays.asList(simple, decap, snake, full)) {
+      String key = prefix + "." + propertyName;
+      if (!candidates.contains(key)) {
+        candidates.add(key);
+      }
+    }
+  }
+
   private static List<String> getCandidateKeys(
       @Nullable Object proxy, Method method, String propertyName) {
     List<String> candidates = new ArrayList<>();
@@ -328,34 +372,24 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
     }
     if (proxy != null && Proxy.isProxyClass(proxy.getClass())) {
       for (Class<?> iface : proxy.getClass().getInterfaces()) {
-        if (PipelineOptions.class.isAssignableFrom(iface) && iface != PipelineOptions.class) {
-          String simple = iface.getSimpleName();
-          String decap = Introspector.decapitalize(simple);
-          String full = iface.getName();
-          if (!candidates.contains(simple + "." + propertyName)) {
-            candidates.add(simple + "." + propertyName);
-          }
-          if (!candidates.contains(decap + "." + propertyName)) {
-            candidates.add(decap + "." + propertyName);
-          }
-          if (!candidates.contains(full + "." + propertyName)) {
-            candidates.add(full + "." + propertyName);
-          }
+        if (PipelineOptions.class.isAssignableFrom(iface)
+            && iface != declaringClass
+            && declaringClass.isAssignableFrom(iface)) {
+          addInterfaceCandidates(candidates, iface, propertyName);
         }
       }
     }
     if (PipelineOptions.class.isAssignableFrom(declaringClass)) {
-      String simple = declaringClass.getSimpleName();
-      String decap = Introspector.decapitalize(simple);
-      String full = declaringClass.getName();
-      if (!candidates.contains(simple + "." + propertyName)) {
-        candidates.add(simple + "." + propertyName);
-      }
-      if (!candidates.contains(decap + "." + propertyName)) {
-        candidates.add(decap + "." + propertyName);
-      }
-      if (!candidates.contains(full + "." + propertyName)) {
-        candidates.add(full + "." + propertyName);
+      addInterfaceCandidates(candidates, declaringClass, propertyName);
+    }
+    if (proxy != null && Proxy.isProxyClass(proxy.getClass())) {
+      for (Class<?> iface : proxy.getClass().getInterfaces()) {
+        if (PipelineOptions.class.isAssignableFrom(iface)
+            && iface != declaringClass
+            && iface != PipelineOptions.class
+            && iface.isAssignableFrom(declaringClass)) {
+          addInterfaceCandidates(candidates, iface, propertyName);
+        }
       }
     }
     if (!candidates.contains(propertyName)) {
@@ -667,6 +701,14 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
     Multimap<String, PipelineOptionSpec> optionsMap = HashMultimap.create();
     for (PipelineOptionSpec prop : props) {
       optionsMap.put(prop.getName(), prop);
+      Class<?> iface = prop.getDefiningInterface();
+      String simple = iface.getSimpleName();
+      String decap = Introspector.decapitalize(simple);
+      String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
+      String full = iface.getName();
+      for (String prefix : Arrays.asList(simple, decap, snake, full)) {
+        optionsMap.put(prefix + "." + prop.getName(), prop);
+      }
     }
 
     // Filter out overridden options
@@ -991,9 +1033,11 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
         if (maybeSerializer != null) {
           String simple = spec.getDefiningInterface().getSimpleName();
           String decap = Introspector.decapitalize(simple);
+          String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
           String full = spec.getDefiningInterface().getName();
           propertyToSerializer.put(simple + "." + spec.getName(), maybeSerializer);
           propertyToSerializer.put(decap + "." + spec.getName(), maybeSerializer);
+          propertyToSerializer.put(snake + "." + spec.getName(), maybeSerializer);
           propertyToSerializer.put(full + "." + spec.getName(), maybeSerializer);
         }
       }
@@ -1026,10 +1070,12 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
         if (jsonIgnoreMethodNames.contains(spec.getGetterMethod().getName())) {
           String simple = spec.getDefiningInterface().getSimpleName();
           String decap = Introspector.decapitalize(simple);
+          String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
           String full = spec.getDefiningInterface().getName();
           options.remove(spec.getName());
           options.remove(simple + "." + spec.getName());
           options.remove(decap + "." + spec.getName());
+          options.remove(snake + "." + spec.getName());
           options.remove(full + "." + spec.getName());
         }
       }
@@ -1055,9 +1101,11 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
       for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces)) {
         String simple = spec.getDefiningInterface().getSimpleName();
         String decap = Introspector.decapitalize(simple);
+        String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
         String full = spec.getDefiningInterface().getName();
         propertyToReadMethod.put(simple + "." + spec.getName(), spec.getGetterMethod());
         propertyToReadMethod.put(decap + "." + spec.getName(), spec.getGetterMethod());
+        propertyToReadMethod.put(snake + "." + spec.getName(), spec.getGetterMethod());
         propertyToReadMethod.put(full + "." + spec.getName(), spec.getGetterMethod());
       }
 
