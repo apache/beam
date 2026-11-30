@@ -196,8 +196,14 @@ func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, c
 	unsplit := true
 	baseTick := s.baseProgTick.Load().(time.Duration)
 	ticked := false
-	progTick := time.NewTicker(baseTick)
-	defer progTick.Stop()
+	var progTick *time.Ticker
+	var progTickC <-chan time.Time
+	// Runner-executed stages (wk == nil) already completed synchronously and have no SDK worker to poll.
+	if wk != nil {
+		progTick = time.NewTicker(baseTick)
+		defer progTick.Stop()
+		progTickC = progTick.C
+	}
 	var dataFinished, bundleFinished bool
 	// If we have no data outputs and timers, we still need to have progress & splits
 	// while waiting for bundle completion.
@@ -224,7 +230,7 @@ progress:
 			if dataFinished && bundleFinished {
 				break progress // exit progress loop on close.
 			}
-		case <-progTick.C:
+		case <-progTickC:
 			ticked = true
 			resp, err := b.Progress(ctx, wk)
 			if err != nil {
@@ -304,7 +310,7 @@ progress:
 		}
 	}
 	// If we never received any progress ticks, we may have too long a time, shrink it for new runs instead.
-	if !ticked {
+	if wk != nil && !ticked {
 		newTick := clampTick(baseTick - minimumProgTick)
 		// If it's otherwise unchanged, apply the new duration.
 		s.baseProgTick.CompareAndSwap(baseTick, newTick)
