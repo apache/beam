@@ -20,3 +20,4 @@ name: "Apache Beam CodeQL Config"
 paths-ignore:
   - 'it/**'
   - '**/test_utils.py'
+  - '**/*_test*.py'
