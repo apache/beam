@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker.jmh;
 
 import static org.apache.beam.runners.dataflow.util.Structs.addString;
+import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.services.dataflow.model.InstructionInput;
 import com.google.api.services.dataflow.model.InstructionOutput;
@@ -197,6 +198,10 @@ public class ParDoDispatchBenchmark {
     private final long[] outputCounter;
 
     CountingSinkFactory(long[] outputCounter) {
+      checkArgument(
+          outputCounter.length == 1,
+          "outputCounter must have length 1, got %s",
+          outputCounter.length);
       this.outputCounter = outputCounter;
     }
 

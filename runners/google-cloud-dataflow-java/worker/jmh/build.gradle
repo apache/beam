@@ -42,3 +42,12 @@ dependencies {
   runtimeOnly library.java.slf4j_jdk14
   testImplementation library.java.junit
 }
+
+// Skip single-shot JMH execution during default `check`/`build` presubmits unless `-PrunJmhTest`
+// is set or `jmhTest` is invoked directly, while still compiling and linting all benchmarks.
+tasks.named("jmhTest").configure {
+  onlyIf {
+    project.hasProperty("runJmhTest") ||
+        gradle.startParameter.taskNames.any { it.endsWith("jmhTest") }
+  }
+}

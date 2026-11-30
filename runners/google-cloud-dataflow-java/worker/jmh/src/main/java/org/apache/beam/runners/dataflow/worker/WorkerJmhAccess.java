@@ -79,7 +79,6 @@ public final class WorkerJmhAccess {
         /* systemName= */ stageName,
         StreamingCounters.create(),
         StreamingEngineFailureTracker.create(10, 10),
-        "sourceBytesProcessCounterName",
         MultiKeyBundleOptions.fromOptions(options),
         SideInputStateFetcherFactory.fromOptions(options));
   }
