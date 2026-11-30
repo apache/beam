@@ -22,7 +22,7 @@ MAINTAINER "Apache Beam <dev@beam.apache.org>"
 # Retry apt-get update/install with backoff to tolerate transient Ubuntu mirror outages.
 RUN for attempt in 1 2 3 4 5; do \
       if apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-        && DEBIAN_FRONTEND=noninteractive apt-get install -y libltdl7; then \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 -o Acquire::http::Timeout=30 libltdl7; then \
         break; \
       fi; \
       if [ "${attempt}" -eq 5 ]; then \
