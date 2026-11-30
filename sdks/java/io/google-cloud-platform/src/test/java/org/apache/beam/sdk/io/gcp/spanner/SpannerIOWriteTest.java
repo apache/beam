@@ -301,6 +301,42 @@ public class SpannerIOWriteTest implements Serializable {
   }
 
   @Test
+  public void withWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES).withWriteResults();
+  }
+
+  @Test
+  public void groupedWithWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write()
+        .withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES)
+        .grouped()
+        .withWriteResults();
+  }
+
+  @Test
+  public void writeWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(buildUpsertMutation(1L)));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    mutations.apply(new SpannerIO.WriteWithResults(spec));
+  }
+
+  @Test
+  public void writeGroupedWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<MutationGroup> groups =
+        pipeline.apply(Create.<MutationGroup>of(buildMutationGroup(buildUpsertMutation(1L))));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    groups.apply(new SpannerIO.WriteGroupedWithResults(spec));
+  }
+
+  @Test
   public void runBatchQueryTestWithMaxCommitDelay() {
     SpannerIO.Write write =
         SpannerIO.write()

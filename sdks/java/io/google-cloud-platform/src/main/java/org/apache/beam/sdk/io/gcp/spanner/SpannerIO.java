@@ -1741,6 +1741,7 @@ public class SpannerIO {
      * emits a {@link WriteResults} for each batch of mutations written to Cloud Spanner.
      */
     public WriteWithResults withWriteResults() {
+      checkWriteResultsFailureMode(this);
       return new WriteWithResults(toBuilder().setCommitStats(true).build());
     }
 
@@ -1783,6 +1784,20 @@ public class SpannerIO {
   }
 
   /**
+   * Rejects a combination that cannot report failures: {@link WriteWithResults} exposes only a
+   * {@link PCollection} of {@link WriteResults}, so mutations routed to the failed-mutations tag by
+   * {@link FailureMode#REPORT_FAILURES} would be silently dropped.
+   */
+  private static void checkWriteResultsFailureMode(Write spec) {
+    checkArgument(
+        spec.getFailureMode() != FailureMode.REPORT_FAILURES,
+        "FailureMode.REPORT_FAILURES is not supported with withWriteResults(), because failed "
+            + "mutations cannot be exposed through PCollection<WriteResults>. Use "
+            + "FailureMode.FAIL_FAST, or use SpannerIO.write() without withWriteResults() and "
+            + "read failed mutations from SpannerWriteResult.getFailedMutations().");
+  }
+
+  /**
    * A {@link PTransform} that writes {@link Mutation} objects to Google Cloud Spanner with {@link
    * Options#commitStats()} enabled and emits a {@link WriteResults} for each committed batch.
    */
@@ -1802,6 +1817,7 @@ public class SpannerIO {
 
     @Override
     public PCollection<WriteResults> expand(PCollection<Mutation> input) {
+      checkWriteResultsFailureMode(spec);
       spec.getSpannerConfig().validate();
 
       return input
@@ -1828,6 +1844,7 @@ public class SpannerIO {
 
     @Override
     public PCollection<WriteResults> expand(PCollection<MutationGroup> input) {
+      checkWriteResultsFailureMode(spec);
       SpannerWriteResult result = input.apply(new WriteGrouped(spec));
       return checkStateNotNull(
           result.getWriteResults(),
@@ -1896,6 +1913,7 @@ public class SpannerIO {
      * to Cloud Spanner.
      */
     public WriteGroupedWithResults withWriteResults() {
+      checkWriteResultsFailureMode(spec);
       return new WriteGroupedWithResults(spec.toBuilder().setCommitStats(true).build());
     }
 
