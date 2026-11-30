@@ -445,7 +445,7 @@ class BatchElementsTest(unittest.TestCase):
     p = TestPipeline()
     output = (
         p
-        | beam.Create(range(35))
+        | beam.Create(range(35), reshuffle=False)
         | util.BatchElements(min_batch_size=10, max_batch_size=10)
         | beam.Map(len))
     assert_that(output, equal_to([10, 10, 10, 5]))
@@ -456,10 +456,11 @@ class BatchElementsTest(unittest.TestCase):
     self.assertEqual(len(results["distributions"]), 1)
 
   def test_constant_batch_no_metrics(self):
+    # Assumes a single bundle...
     p = TestPipeline()
     output = (
         p
-        | beam.Create(range(35))
+        | beam.Create(range(35), reshuffle=False)
         | util.BatchElements(
             min_batch_size=10, max_batch_size=10, record_metrics=False)
         | beam.Map(len))
