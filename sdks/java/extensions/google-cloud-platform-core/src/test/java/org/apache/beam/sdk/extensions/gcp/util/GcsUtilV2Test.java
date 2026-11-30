@@ -1134,8 +1134,8 @@ public class GcsUtilV2Test {
   @Test
   public void testV2GetObjectsSinglePathBypassesBatch() throws IOException {
     Storage storage = Mockito.mock(Storage.class);
-    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("single"), any()))
-        .thenReturn(mockBlob("testbucket", "single", 42L));
+    Blob singleBlob = mockBlob("testbucket", "single", 42L);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("single"), any())).thenReturn(singleBlob);
     GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
 
     List<StorageObjectOrIOException> results =
@@ -1155,8 +1155,8 @@ public class GcsUtilV2Test {
     StorageBatch retryableBatch = Mockito.mock(StorageBatch.class);
     when(storage.batch()).thenReturn(retryableBatch);
     Mockito.doThrow(new StorageException(503, "Service Unavailable")).when(retryableBatch).submit();
-    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("first"), any()))
-        .thenReturn(mockBlob("testbucket", "first", 10L));
+    Blob firstBlob = mockBlob("testbucket", "first", 10L);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("first"), any())).thenReturn(firstBlob);
     when(storage.get(Mockito.eq("testbucket"), Mockito.eq("missing"), any())).thenReturn(null);
     GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
 
