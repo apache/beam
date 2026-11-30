@@ -64,7 +64,7 @@ func setupTestContainer(ctx context.Context, t *testing.T, dbname, username, pas
 		cleanPort := port.Port()
 		return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", username, password, host, cleanPort, dbname)
 	}
-	waitStrategy := wait.ForSQL(postgresPort, "postgres", dbURL).WithStartupTimeout(time.Second * 5)
+	waitStrategy := wait.ForSQL(postgresPort, "postgres", dbURL).WithStartupTimeout(time.Second * 60)
 
 	container := containers.NewContainer(
 		ctx,
