@@ -55,6 +55,7 @@ from apache_beam.testing.util import equal_to
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.util import LogElements
+from apache_beam.utils.timestamp import Timestamp
 
 try:
   import pyarrow as pa
@@ -420,6 +421,54 @@ class TestParquet(unittest.TestCase):
             | ReadFromParquet(path + '*', as_rows=True)
             | Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
+  def test_schema_read_timestamp_and_date_columns(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      pq.write_table(
+          pa.table({
+              'naive_ms': pa.array(
+                  [datetime(2024, 3, 1, 10, 0, 0, 123000), None],
+                  pa.timestamp('ms')),
+              'ny_us': pa.array([0, None],
+                                pa.timestamp('us', tz='America/New_York')),
+              'pandas_ns': pa.array([1_700_000_000_123_456_000, None],
+                                    pa.timestamp('ns')),
+              'day': pa.array([datetime(2024, 3, 1).date(), None], pa.date32()),
+          }),
+          path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | ReadFromParquet(path, as_rows=True)
+            | Map(lambda row: tuple(row)))
+        assert_that(
+            readback,
+            equal_to([
+                (
+                    Timestamp(micros=1709287200123000),
+                    Timestamp(0),
+                    Timestamp(micros=1700000000123456),
+                    datetime(2024, 3, 1).date()),
+                (None, None, None, None),
+            ]))
+
+  def test_schema_read_write_timestamp_and_date(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(
+              t=Timestamp(micros=1700000000123456),
+              d=datetime(2023, 11, 14).date()),
+      ]
+      with TestPipeline() as p:
+        _ = p | Create(rows) | WriteToParquet(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | ReadFromParquet(path + '*', as_rows=True)
+            | Map(lambda row: tuple(row)))
+        assert_that(readback, equal_to([tuple(r) for r in rows]))
 
   def test_write_with_nullable_fields_missing_data(self):
     """Test WriteToParquet with nullable fields where some fields are missing.

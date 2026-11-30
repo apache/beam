@@ -21,6 +21,7 @@ For internal use only, no backward compatibility guarantees.
 """
 
 # ruff: noqa: UP006
+import datetime
 from functools import partial
 from typing import Dict
 from typing import List
@@ -33,9 +34,13 @@ import pyarrow as pa
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.row_type import RowTypeConstraint
+from apache_beam.typehints.schemas import Date
+from apache_beam.typehints.schemas import MicrosInstant
+from apache_beam.typehints.schemas import MillisInstant
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import proto_utils
+from apache_beam.utils.timestamp import Timestamp
 
 __all__ = []
 
@@ -122,6 +127,12 @@ def _beam_fieldtype_from_arrow_type(
                 arrow_type.value_field)))
   elif isinstance(arrow_type, pa.MapType):
     return schema_pb2.FieldType(map_type=_arrow_map_to_beam_map(arrow_type))
+  elif pa.types.is_timestamp(arrow_type):
+    # Like Java's ArrowConversion: any timestamp is read as an instant, and a
+    # timestamp without a time zone is taken to be UTC.
+    return typing_to_runner_api(Timestamp)
+  elif pa.types.is_date(arrow_type):
+    return typing_to_runner_api(datetime.date)
   elif isinstance(arrow_type, pa.StructType):
     return schema_pb2.FieldType(
         row_type=schema_pb2.RowType(
@@ -283,9 +294,15 @@ def _arrow_type_from_beam_fieldtype(
     # added at field-level metadata.
     output_arrow_type = pa.struct(
         [_arrow_field_from_beam_field(field) for field in schema.fields])
+  elif type_info == "logical_type" and beam_fieldtype.logical_type.urn in (
+      MicrosInstant.urn(), MillisInstant.urn()):
+    output_arrow_type = _ARROW_TIMESTAMP
+  elif (type_info == "logical_type" and
+        beam_fieldtype.logical_type.urn == Date.urn()):
+    output_arrow_type = pa.date32()
   elif type_info == "logical_type":
-    # TODO(https://github.com/apache/beam/issues/23817): Add support for logical
-    # types.
+    # TODO(https://github.com/apache/beam/issues/23817): Add support for the
+    # other logical types.
     raise NotImplementedError(
         "Beam logical types are not currently supported "
         "in arrow_type_compatibility.")
@@ -295,6 +312,25 @@ def _arrow_type_from_beam_fieldtype(
   return output_arrow_type
 
 
+_ARROW_TIMESTAMP = pa.timestamp('us', tz='UTC')
+
+
+def _is_timestamp_field(field: pa.Field) -> bool:
+  return pa.types.is_timestamp(field.type)
+
+
+def _timestamps_from_arrow(column) -> List[Optional[Timestamp]]:
+  # A safe cast, so nanoseconds that do not fit in microseconds raise rather
+  # than being dropped.
+  micros = column.cast(pa.timestamp('us', column.type.tz)).cast(pa.int64())
+  return [
+      None if value is None else Timestamp(micros=value)
+      for value in micros.to_pylist()
+  ]
+
+
+# shortcut: only top-level Timestamp fields are converted; Timestamps nested in
+# rows, arrays or maps still fail, convert them too if users need it.
 class PyarrowBatchConverter(BatchConverter):
   def __init__(self, element_type: RowTypeConstraint):
     super().__init__(pa.Table, element_type)
@@ -319,21 +355,25 @@ class PyarrowBatchConverter(BatchConverter):
     return PyarrowBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    arrays = [
-        pa.array([getattr(el, name) for el in elements],
-                 type=self._arrow_schema.field(name).type)
-        for name, _ in self._element_type._fields
-    ]
+    arrays = []
+    for name, _ in self._element_type._fields:
+      field = self._arrow_schema.field(name)
+      values = [getattr(el, name) for el in elements]
+      if _is_timestamp_field(field):
+        values = [None if v is None else v.micros for v in values]
+      arrays.append(pa.array(values, type=field.type))
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
     """Convert an instance of B to Generator[E]."""
-    for row_values in zip(*batch.columns):
+    columns = [
+        _timestamps_from_arrow(column)
+        if pa.types.is_timestamp(column.type) else column.to_pylist()
+        for column in batch.columns
+    ]
+    for row_values in zip(*columns):
       yield self._element_type.user_type(
-          **{
-              name: val.as_py()
-              for name, val in zip(self._arrow_schema.names, row_values)
-          })
+          **dict(zip(self._arrow_schema.names, row_values)))
 
   def combine_batches(self, batches: List[pa.Table]):
     return pa.concat_tables(batches)
