@@ -415,15 +415,18 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
 
     @Override
     public @Nullable V read() {
-      try (Closeable scope = scopedReadState()) {
-        if (localRemovals.contains(key) || negativeCache.contains(key)) {
-          return null;
-        }
-        @Nullable V cachedValue = cachedValues.get(key);
-        if (cachedValue != null || complete) {
-          return cachedValue;
-        }
+      if (localRemovals.contains(key) || negativeCache.contains(key)) {
+        return defaultValue;
+      }
+      @Nullable V cachedValue = cachedValues.get(key);
+      if (cachedValue != null) {
+        return cachedValue;
+      }
+      if (complete) {
+        return defaultValue;
+      }
 
+      try (Closeable scope = scopedReadState()) {
         V persistedValue = getFutureForKey(key).get();
         if (persistedValue == null) {
           negativeCache.add(key);
