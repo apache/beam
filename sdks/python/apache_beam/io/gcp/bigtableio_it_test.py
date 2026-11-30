@@ -50,7 +50,6 @@ except ImportError as e:
   client = None
   GoogleAPICallError = None
 
-
 _BIGTABLE_TEST_ZONES = (
     'us-central1-a',
     'us-central1-b',
