@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.Duration.ZERO;
 import static org.joda.time.Duration.millis;
-import static org.joda.time.Duration.standardSeconds;
+import static org.joda.time.Duration.standardMinutes;
 import static org.mockito.AdditionalMatchers.and;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -316,7 +316,10 @@ public class KinesisIOWriteTest extends PutRecordsHelpers {
             kinesisWrite()
                 .withPartitioner(row -> "a")
                 .withRecordAggregation(
-                    b -> b.maxBytes(expectedBytes).maxBufferedTime(standardSeconds(5))));
+                    b ->
+                        b.maxBytes(expectedBytes)
+                            .maxBufferedTime(standardMinutes(5))
+                            .maxBufferedTimeJitter(0)));
 
     pipeline.run().waitUntilFinish();
 
@@ -339,7 +342,10 @@ public class KinesisIOWriteTest extends PutRecordsHelpers {
                 .withPartitioner(row -> "a")
                 .withBatchMaxBytes(expectedBytes + 1) // limit to aggregated data + key of 1 byte
                 .withRecordAggregation(
-                    b -> b.maxBytes(expectedBytes).maxBufferedTime(standardSeconds(5))));
+                    b ->
+                        b.maxBytes(expectedBytes)
+                            .maxBufferedTime(standardMinutes(5))
+                            .maxBufferedTimeJitter(0)));
 
     pipeline.run().waitUntilFinish();
 
@@ -363,7 +369,10 @@ public class KinesisIOWriteTest extends PutRecordsHelpers {
                 .withPartitioner(row -> "a")
                 .withBatchMaxRecords(1) // 1 aggregated record per request
                 .withRecordAggregation(
-                    b -> b.maxBytes(expectedBytes).maxBufferedTime(standardSeconds(5))));
+                    b ->
+                        b.maxBytes(expectedBytes)
+                            .maxBufferedTime(standardMinutes(5))
+                            .maxBufferedTimeJitter(0)));
 
     pipeline.run().waitUntilFinish();
 
