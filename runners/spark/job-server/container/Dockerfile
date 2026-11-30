@@ -19,7 +19,18 @@
 FROM eclipse-temurin:11
 MAINTAINER "Apache Beam <dev@beam.apache.org>"
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y libltdl7 \
+# Retry apt-get update/install with backoff to tolerate transient Ubuntu mirror outages.
+RUN for attempt in 1 2 3 4 5; do \
+      if apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y libltdl7; then \
+        break; \
+      fi; \
+      if [ "${attempt}" -eq 5 ]; then \
+        exit 1; \
+      fi; \
+      echo "apt-get failed (attempt ${attempt}/5); retrying in $((attempt * 15))s..." >&2; \
+      sleep $((attempt * 15)); \
+    done \
     && (keytool -list -keystore "${JAVA_HOME}/lib/security/cacerts" -storepass changeit \
       | grep -iE "emsign|emudhra" \
       | awk -F', ' '{print $1}' \
