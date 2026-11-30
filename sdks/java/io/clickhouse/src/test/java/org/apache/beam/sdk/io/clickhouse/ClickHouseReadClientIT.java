@@ -119,13 +119,6 @@ public class ClickHouseReadClientIT extends BaseClickHouseTest {
           assertEquals(typeCase[2].getClass(), value.getClass());
           assertEquals(type, typeCase[2], value);
           assertEquals(type, value, present);
-          System.out.println(
-              "READ_SPIKE "
-                  + type
-                  + " -> "
-                  + value.getClass().getName()
-                  + " value="
-                  + (value instanceof byte[] ? Arrays.toString((byte[]) value) : value));
           assertFalse(reader.hasNext());
         }
       }
