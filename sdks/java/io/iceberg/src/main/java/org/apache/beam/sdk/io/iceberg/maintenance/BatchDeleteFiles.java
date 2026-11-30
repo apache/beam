@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import java.util.ArrayList;
@@ -110,7 +111,7 @@ public class BatchDeleteFiles
 
   private BatchDeleteFiles(
       IcebergCatalogConfig catalogConfig, int batchSize, boolean deleteEnabled) {
-    checkNonNull(catalogConfig, "catalogConfig");
+    checkArgumentNotNull(catalogConfig, "catalogConfig must not be null");
     this.catalogConfig = catalogConfig;
     this.batchSize = batchSize;
     this.deleteEnabled = deleteEnabled;
@@ -229,8 +230,9 @@ public class BatchDeleteFiles
    * <p>Only the first {@code MAX_LOGGED_FAILURES} failures are logged individually, followed by a
    * summary.
    *
-   * @throws RuntimeException if the thread is interrupted, rather than reporting the remaining
-   *     files as failed
+   * @throws RuntimeException if the thread is interrupted during or after any delete call,
+   *     including the last one or a successful bulk call, rather than reporting files as deleted or
+   *     failed
    */
   static Set<String> deletePaths(FileIO io, List<String> paths) {
     if (paths.isEmpty()) {
@@ -240,6 +242,7 @@ public class BatchDeleteFiles
     if (io instanceof SupportsBulkOperations) {
       try {
         ((SupportsBulkOperations) io).deleteFiles(paths);
+        throwIfInterrupted();
         return Collections.emptySet();
       } catch (BulkDeletionFailureException e) {
         rethrowIfInterrupted(e);
@@ -256,11 +259,6 @@ public class BatchDeleteFiles
 
     Set<String> failed = new HashSet<>();
     for (String path : paths) {
-      // Some FileIOs swallow errors, so an interrupt may not surface as an exception.
-      if (Thread.currentThread().isInterrupted()) {
-        throw new RuntimeException(
-            "Interrupted while deleting files individually", new InterruptedException());
-      }
       try {
         io.deleteFile(path);
       } catch (NotFoundException e) {
@@ -271,6 +269,9 @@ public class BatchDeleteFiles
           LOG.warn("Failed to delete file {}", path, e);
         }
       }
+      // Checked after every delete, including the last one. Some FileIOs log errors instead of
+      // throwing them, so an interrupt may only be visible through the thread's interrupt status.
+      throwIfInterrupted();
     }
     if (failed.size() > MAX_LOGGED_FAILURES) {
       LOG.warn(
@@ -280,6 +281,16 @@ public class BatchDeleteFiles
           MAX_LOGGED_FAILURES);
     }
     return failed;
+  }
+
+  /**
+   * Throws if the current thread has been interrupted, leaving its interrupt status set, so that an
+   * interrupted batch fails (and is retried or cancelled) instead of emitting counts.
+   */
+  private static void throwIfInterrupted() {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new RuntimeException("Interrupted while deleting files", new InterruptedException());
+    }
   }
 
   /**
