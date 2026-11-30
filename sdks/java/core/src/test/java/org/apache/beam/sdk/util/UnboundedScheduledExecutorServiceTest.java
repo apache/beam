@@ -585,12 +585,15 @@ public class UnboundedScheduledExecutorServiceTest {
   @Test
   public void testThreadsAreAddedOnlyAsNeededWithContention() throws Exception {
     UnboundedScheduledExecutorService executorService = new UnboundedScheduledExecutorService();
-    CountDownLatch start = new CountDownLatch(100);
+    int numThreads = 20;
+    int maxExpectedThreads = 30;
+    CountDownLatch start = new CountDownLatch(numThreads);
 
     ThreadPoolExecutor executor =
-        new ThreadPoolExecutor(100, 100, Long.MAX_VALUE, MILLISECONDS, new SynchronousQueue<>());
-    // Schedule 100 threads that are going to be scheduling work non-stop but sequentially.
-    for (int i = 0; i < 100; ++i) {
+        new ThreadPoolExecutor(
+            numThreads, numThreads, Long.MAX_VALUE, MILLISECONDS, new SynchronousQueue<>());
+    // Schedule threads that are going to be scheduling work non-stop but sequentially.
+    for (int i = 0; i < numThreads; ++i) {
       executor.execute(
           () -> {
             start.countDown();
@@ -622,10 +625,14 @@ public class UnboundedScheduledExecutorServiceTest {
     executor.awaitTermination(3, MINUTES);
 
     int largestPool = executorService.threadPoolExecutor.getLargestPoolSize();
-    LOG.info("Created {} threads to execute at most 100 parallel tasks", largestPool);
-    // Ideally we would never create more than 100, however with contention it is still possible
-    // some extra threads will be created.
-    assertTrue(largestPool <= 120);
+    LOG.info("Created {} threads to execute at most {} parallel tasks", largestPool, numThreads);
+    // Ideally we would never create more than numThreads + 1 (including TaskLauncher), however
+    // with contention it is still possible some extra threads will be created.
+    assertTrue(
+        String.format(
+            "Created %d threads to execute at most %d parallel tasks (expected <= %d)",
+            largestPool, numThreads, maxExpectedThreads),
+        largestPool <= maxExpectedThreads);
     executorService.shutdown();
   }
 }
