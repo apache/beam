@@ -129,25 +129,11 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
   private final PipelineOptions options;
   private final SizeEstimator sizer;
   private final Cache<Key, PrecombineGroupingTable<K, InputT, AccumT>> cache;
-  private final LinkedHashMap<Object, GroupingTableEntry<K, InputT, AccumT>> lruMap;
+  private final Groups<?> groups;
   private final AtomicLong maxWeight;
   private long weight;
   private final boolean isGloballyWindowed;
   private long lastWeightForFlush;
-  // Reusable mutable lookup key for non-globally-windowed puts to avoid allocating a key wrapper
-  // on cache hits. Safe because put() and flush() are strictly single-threaded (@NotThreadSafe).
-  private final WindowedGroupingTableKey lookupKey;
-  private @Nullable Collection<? extends BoundedWindow> lastWindows;
-  private int lastWindowsHash;
-  // Reusable state and BiFunction for globally-windowed single-lookup compute() without per-put
-  // lambda allocation. Safe because put() and flush() are strictly single-threaded
-  // (@NotThreadSafe).
-  private @Nullable K pendingUserKey;
-  private @Nullable InputT pendingInputValue;
-  private @Nullable Instant pendingTimestamp;
-  private final BiFunction<
-          Object, GroupingTableEntry<K, InputT, AccumT>, GroupingTableEntry<K, InputT, AccumT>>
-      globallyWindowedCombiner;
 
   // Prevent hashmap growing too large. Improves performance for too many Unique Keys cases.
   // Keep it less than (2^14)*loadFactor=(2^14)*0.75=12288
@@ -182,33 +168,7 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     this.combineFn = combineFn;
     this.sizer = sizer;
     this.isGloballyWindowed = isGloballyWindowed;
-    this.lruMap = new LinkedHashMap<>(16, 0.75f, true);
-    this.lookupKey = isGloballyWindowed ? null : new WindowedGroupingTableKey();
-    this.globallyWindowedCombiner =
-        isGloballyWindowed
-            ? (structuralKey, tableEntry) -> {
-              if (tableEntry != null) {
-                long oldAccumulatorSize = tableEntry.accumulatorSize;
-                tableEntry.add(pendingInputValue, combineFn, options, sizer);
-                weight += tableEntry.accumulatorSize - oldAccumulatorSize;
-                return tableEntry;
-              }
-              long groupingKeyWeight = sizer.estimateSize(structuralKey);
-              GroupingTableEntry<K, InputT, AccumT> newEntry =
-                  new GroupingTableEntry<>(
-                      GLOBAL_WINDOWS,
-                      groupingKeyWeight,
-                      structuralKey,
-                      pendingTimestamp,
-                      pendingUserKey,
-                      pendingInputValue,
-                      combineFn,
-                      options,
-                      sizer);
-              weight += newEntry.getWeight();
-              return newEntry;
-            }
-            : null;
+    this.groups = isGloballyWindowed ? new GloballyWindowedGroups() : new WindowedGroups();
     this.maxWeight = new AtomicLong();
     this.weight = 0L;
     this.cache.put(Key.INSTANCE, this);
@@ -413,32 +373,83 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     }
   }
 
-  /**
-   * Adds the key and value to this table, possibly flushing some entries to output if the table is
-   * full.
-   */
-  @VisibleForTesting
-  public void put(
-      WindowedValue<KV<K, InputT>> value, FnDataReceiver<WindowedValue<KV<K, AccumT>>> receiver)
-      throws Exception {
-    // Ignore timestamp for grouping purposes.
-    // The Pre-combine output will inherit the timestamp of one of its inputs.
-    KV<K, InputT> kv = value.getValue();
-    K userKey = kv.getKey();
-    Object structuralKey = keyCoder.structuralValue(userKey);
+  private abstract class Groups<GroupKeyT> {
+    final LinkedHashMap<GroupKeyT, GroupingTableEntry<K, InputT, AccumT>> lruMap =
+        new LinkedHashMap<>(16, 0.75f, true);
 
-    if (isGloballyWindowed) {
-      pendingUserKey = userKey;
-      pendingInputValue = kv.getValue();
-      pendingTimestamp = value.getTimestamp();
+    abstract void put(WindowedValue<KV<K, InputT>> value);
+
+    void clear() {
+      lruMap.clear();
+    }
+
+    void addToEntry(GroupingTableEntry<K, InputT, AccumT> entry, InputT input) {
+      long oldAccumulatorSize = entry.accumulatorSize;
+      entry.add(input, combineFn, options, sizer);
+      weight += entry.accumulatorSize - oldAccumulatorSize;
+    }
+
+    GroupingTableEntry<K, InputT, AccumT> createEntry(
+        GroupKeyT groupingKey,
+        Object structuralKey,
+        Collection<? extends BoundedWindow> windows,
+        WindowedValue<KV<K, InputT>> value) {
+      KV<K, InputT> kv = value.getValue();
+      GroupingTableEntry<K, InputT, AccumT> entry =
+          new GroupingTableEntry<>(
+              windows,
+              sizer.estimateSize(groupingKey),
+              structuralKey,
+              value.getTimestamp(),
+              kv.getKey(),
+              kv.getValue(),
+              combineFn,
+              options,
+              sizer);
+      weight += entry.getWeight();
+      return entry;
+    }
+  }
+
+  // Coder.structuralValue returns Object and can differ in type from the user key K.
+  private final class GloballyWindowedGroups extends Groups<Object>
+      implements BiFunction<
+          Object, GroupingTableEntry<K, InputT, AccumT>, GroupingTableEntry<K, InputT, AccumT>> {
+    // Supply the current input to compute without allocating a function per put.
+    private @Nullable WindowedValue<KV<K, InputT>> pendingValue;
+
+    @Override
+    void put(WindowedValue<KV<K, InputT>> value) {
+      Object structuralKey = keyCoder.structuralValue(value.getValue().getKey());
+      pendingValue = value;
       try {
-        lruMap.compute(structuralKey, globallyWindowedCombiner);
+        lruMap.compute(structuralKey, this);
       } finally {
-        pendingUserKey = null;
-        pendingInputValue = null;
-        pendingTimestamp = null;
+        pendingValue = null;
       }
-    } else {
+    }
+
+    @Override
+    public GroupingTableEntry<K, InputT, AccumT> apply(
+        Object structuralKey, @Nullable GroupingTableEntry<K, InputT, AccumT> entry) {
+      if (entry == null) {
+        return createEntry(structuralKey, structuralKey, GLOBAL_WINDOWS, pendingValue);
+      }
+      addToEntry(entry, pendingValue.getValue().getValue());
+      return entry;
+    }
+  }
+
+  private final class WindowedGroups extends Groups<WindowedGroupingTableKey> {
+    // Only used for lookups on the bundle processing thread. Never insert this mutable key.
+    private final WindowedGroupingTableKey lookupKey = new WindowedGroupingTableKey();
+    private @Nullable Collection<? extends BoundedWindow> lastWindows;
+    private int lastWindowsHash;
+
+    @Override
+    void put(WindowedValue<KV<K, InputT>> value) {
+      KV<K, InputT> kv = value.getValue();
+      Object structuralKey = keyCoder.structuralValue(kv.getKey());
       Collection<? extends BoundedWindow> windows = value.getWindows();
       int windowsHash;
       if (windows == lastWindows) {
@@ -457,30 +468,31 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
         lookupKey.clear();
       }
       if (tableEntry != null) {
-        long oldAccumulatorSize = tableEntry.accumulatorSize;
-        tableEntry.add(kv.getValue(), combineFn, options, sizer);
-        weight += tableEntry.accumulatorSize - oldAccumulatorSize;
+        addToEntry(tableEntry, kv.getValue());
       } else {
         WindowedGroupingTableKey groupingKey =
             new WindowedGroupingTableKey(structuralKey, windows, hash);
-        long groupingKeyWeight = sizer.estimateSize(groupingKey);
-        tableEntry =
-            new GroupingTableEntry<>(
-                windows,
-                groupingKeyWeight,
-                structuralKey,
-                value.getTimestamp(),
-                userKey,
-                kv.getValue(),
-                combineFn,
-                options,
-                sizer);
-        weight += tableEntry.getWeight();
-        lruMap.put(groupingKey, tableEntry);
+        lruMap.put(groupingKey, createEntry(groupingKey, structuralKey, windows, value));
       }
     }
 
-    if (lruMap.size() >= DEFAULT_MAX_GROUPING_TABLE_SIZE) {
+    @Override
+    void clear() {
+      super.clear();
+      lastWindows = null;
+    }
+  }
+
+  /**
+   * Adds the key and value to this table, possibly flushing some entries to output if the table is
+   * full.
+   */
+  @VisibleForTesting
+  public void put(
+      WindowedValue<KV<K, InputT>> value, FnDataReceiver<WindowedValue<KV<K, AccumT>>> receiver)
+      throws Exception {
+    groups.put(value);
+    if (groups.lruMap.size() >= DEFAULT_MAX_GROUPING_TABLE_SIZE) {
       flush(receiver);
       lastWeightForFlush = weight;
     } else if (Caches.shouldUpdateOnSizeChange(lastWeightForFlush, weight)) {
@@ -507,14 +519,15 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     if (weight > currentMax) {
       // Try to compact as many the values as possible and only flush values if compaction wasn't
       // enough.
-      for (GroupingTableEntry<K, InputT, AccumT> valueToCompact : lruMap.values()) {
+      for (GroupingTableEntry<K, InputT, AccumT> valueToCompact : groups.lruMap.values()) {
         long currentWeight = valueToCompact.getWeight();
         valueToCompact.compact(combineFn, options, sizer);
         weight += valueToCompact.getWeight() - currentWeight;
       }
 
       if (weight > currentMax) {
-        Iterator<GroupingTableEntry<K, InputT, AccumT>> iterator = lruMap.values().iterator();
+        Iterator<GroupingTableEntry<K, InputT, AccumT>> iterator =
+            groups.lruMap.values().iterator();
         while (iterator.hasNext()) {
           GroupingTableEntry<K, InputT, AccumT> valueToFlush = iterator.next();
           weight -= valueToFlush.getWeight();
@@ -550,11 +563,10 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
   /** Flushes all entries in this table to output. */
   public void flush(FnDataReceiver<WindowedValue<KV<K, AccumT>>> receiver) throws Exception {
     cache.remove(Key.INSTANCE);
-    for (GroupingTableEntry<K, InputT, AccumT> valueToFlush : lruMap.values()) {
+    for (GroupingTableEntry<K, InputT, AccumT> valueToFlush : groups.lruMap.values()) {
       output(valueToFlush, receiver);
     }
-    lruMap.clear();
-    lastWindows = null;
+    groups.clear();
     weight = 0;
   }
 

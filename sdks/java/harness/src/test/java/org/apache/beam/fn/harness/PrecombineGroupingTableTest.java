@@ -42,6 +42,7 @@ import org.apache.beam.fn.harness.PrecombineGroupingTable.SamplingSizeEstimator;
 import org.apache.beam.fn.harness.PrecombineGroupingTable.SizeEstimator;
 import org.apache.beam.runners.core.GlobalCombineFnRunner;
 import org.apache.beam.runners.core.GlobalCombineFnRunners;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
@@ -446,6 +447,25 @@ public class PrecombineGroupingTableTest {
                 new Instant(1),
                 new LinkedHashSet<>(Arrays.asList(w1, w2)),
                 PaneInfo.NO_FIRING)));
+  }
+
+  @Test
+  public void testGroupingByStructuralValueWhenItDiffersFromUserKey() throws Exception {
+    for (boolean globallyWindowed : new boolean[] {true, false}) {
+      PrecombineGroupingTable<byte[], Integer, Long> table =
+          PrecombineGroupingTable.combining(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(100_000L),
+              COMBINE_FN,
+              ByteArrayCoder.of(),
+              globallyWindowed);
+      TestOutputReceiver<WindowedValue<KV<byte[], Long>>> receiver = new TestOutputReceiver<>();
+      byte[] key = {1, 2};
+      table.put(valueInGlobalWindow(KV.of(key, 1)), receiver);
+      table.put(valueInGlobalWindow(KV.of(key.clone(), 2)), receiver);
+      table.flush(receiver);
+      assertThat(receiver.outputElems, containsInAnyOrder(valueInGlobalWindow(KV.of(key, 3L))));
+    }
   }
 
   @Test
