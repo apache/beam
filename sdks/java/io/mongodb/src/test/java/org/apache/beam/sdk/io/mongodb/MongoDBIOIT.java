@@ -21,6 +21,8 @@ import static org.apache.beam.sdk.io.common.IOITHelper.executeWithRetry;
 import static org.apache.beam.sdk.io.common.IOITHelper.getHashForRecordCount;
 import static org.junit.Assert.assertNotEquals;
 
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import java.time.Instant;
@@ -28,6 +30,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.apache.beam.repackaged.core.org.apache.commons.lang3.StringUtils;
 import org.apache.beam.sdk.PipelineResult;
@@ -158,7 +161,14 @@ public class MongoDBIOIT {
               options.getMongoDBHostName(),
               options.getMongoDBPort());
     }
-    mongoClient = MongoClients.create(mongoUrl);
+    mongoClient =
+        MongoClients.create(
+            MongoClientSettings.builder()
+                .applyConnectionString(new ConnectionString(mongoUrl))
+                // Evict idle pooled sockets before GKE's 600s TCP load-balancer idle timeout.
+                .applyToConnectionPoolSettings(
+                    builder -> builder.maxConnectionIdleTime(5, TimeUnit.MINUTES))
+                .build());
     settings =
         InfluxDBSettings.builder()
             .withHost(options.getInfluxHost())
@@ -183,7 +193,7 @@ public class MongoDBIOIT {
   }
 
   @Test
-  public void testWriteAndRead() {
+  public void testWriteAndRead() throws Exception {
     initialCollectionSize = getCollectionSizeInBytes(collection);
 
     writePipeline
@@ -225,16 +235,22 @@ public class MongoDBIOIT {
     assertNotEquals(readState, PipelineResult.State.FAILED);
   }
 
-  private double getCollectionSizeInBytes(final String collectionName) {
-    return mongoClient
-        .getDatabase(options.getMongoDBDatabaseName())
-        .runCommand(new Document("collStats", collectionName))
-        .entrySet()
-        .stream()
-        .filter(entry -> entry.getKey().equals("size"))
-        .map(entry -> Double.parseDouble(String.valueOf(entry.getValue())))
-        .findFirst()
-        .orElseThrow(() -> new IllegalStateException("Unable to retrieve collection stats"));
+  private double getCollectionSizeInBytes(final String collectionName) throws Exception {
+    double[] size = new double[1];
+    executeWithRetry(
+        () ->
+            size[0] =
+                mongoClient
+                    .getDatabase(options.getMongoDBDatabaseName())
+                    .runCommand(new Document("collStats", collectionName))
+                    .entrySet()
+                    .stream()
+                    .filter(entry -> entry.getKey().equals("size"))
+                    .map(entry -> Double.parseDouble(String.valueOf(entry.getValue())))
+                    .findFirst()
+                    .orElseThrow(
+                        () -> new IllegalStateException("Unable to retrieve collection stats")));
+    return size[0];
   }
 
   private void collectAndPublishMetrics(PipelineResult writeResult, PipelineResult readResult) {
