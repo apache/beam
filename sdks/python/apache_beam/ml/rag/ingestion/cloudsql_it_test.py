@@ -221,7 +221,8 @@ class DatabaseTestHelper:
                         content TEXT,
                         embedding {vector_type_small},
                         PRIMARY KEY (id),
-                        UNIQUE (source, timestamp)
+                        CONSTRAINT uq_meta_conf_{self.table_suffix}
+                            UNIQUE (source, timestamp)
                     )
                 """
       elif self.db_config.database_type == "mysql":
