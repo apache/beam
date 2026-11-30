@@ -366,6 +366,9 @@ task transformersInferenceTest {
 task testcontainersTest {
   dependsOn 'installGcpTest'
   dependsOn ':sdks:python:sdist'
+  // Avoid overlapping 8-worker testcontainer runs with portable Docker ITs, which
+  // exhausts the DinD sidecar /run tmpfs (containerd no space left on device).
+  mustRunAfter ":sdks:python:test-suites:portable:py${pythonVersionSuffix}:postCommitPy${pythonVersionSuffix}IT"
   def requirementsFile = "${rootDir}/sdks/python/apache_beam/transforms/enrichment_tests_requirements.txt"
   doFirst {
       exec {
@@ -374,7 +377,7 @@ task testcontainersTest {
       }
     }
   doLast {
-      def testOpts = basicTestOpts
+      def testOpts = basicTestOpts.collect { it == "--numprocesses=8" ? "--numprocesses=2" : it }
       def argMap = [
           "test_opts": testOpts,
           "suite": "testcontainersTest-direct-py${pythonVersionSuffix}",
