@@ -28,6 +28,10 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,10 +43,17 @@ import java.util.function.Supplier;
 import org.apache.beam.fn.harness.Cache.Shrinkable;
 import org.apache.beam.fn.harness.Caches.ClearableCache;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.util.WeightedValue;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
+import org.joda.time.DateTime;
+import org.joda.time.DateTimeZone;
+import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -474,6 +485,11 @@ public class CachesTest {
     assertEquals(16L + 8L, Caches.weigh(new byte[5]));
     assertEquals(16L + 16L, Caches.weigh(new int[4]));
     assertEquals(16L + 24L, Caches.weigh(new long[3]));
+    assertEquals(16L + 24L, Caches.weigh(new double[3]));
+    assertEquals(16L + 16L, Caches.weigh(new float[4]));
+    assertEquals(16L + 8L, Caches.weigh(new char[3]));
+    assertEquals(16L + 8L, Caches.weigh(new short[3]));
+    assertEquals(16L + 8L, Caches.weigh(new boolean[5]));
     assertEquals(40L, Caches.weigh(""));
     assertEquals(40L + 8L, Caches.weigh("beam"));
 
@@ -503,12 +519,89 @@ public class CachesTest {
     assertEquals(16L, Caches.weigh((byte) 1));
     assertEquals(16L, Caches.weigh((short) 2));
     assertEquals(16L, Caches.weigh('x'));
+    assertEquals(24L, Caches.weigh(Instant.ofEpochMilli(123456L)));
+    assertEquals(32L, Caches.weigh(new DateTime(123456L, DateTimeZone.UTC)));
     assertEquals(Caches.REFERENCE_SIZE, Caches.weigh(TimeUnit.SECONDS));
 
     // Weighted takes precedence over Enum<?> and saturates at Long.MAX_VALUE.
     assertEquals(1234L + Caches.REFERENCE_SIZE + 8L, Caches.weigh(WeightedEnum.BIG));
     assertEquals(Long.MAX_VALUE, Caches.weigh((Weighted) () -> Long.MAX_VALUE));
     assertTrue(Caches.weigh(new Object()) > 0);
+  }
+
+  @Test
+  public void testWeighStructuredBeamValues() {
+    // KV with non-null, null, and nested values.
+    assertEquals(24L + Caches.weigh("k") + Caches.weigh(42L), Caches.weigh(KV.of("k", 42L)));
+    assertEquals(24L, Caches.weigh(KV.of(null, null)));
+    assertEquals(24L + Caches.weigh("k"), Caches.weigh(KV.of("k", null)));
+    assertEquals(Long.MAX_VALUE, Caches.weigh(KV.of("k", (Weighted) () -> Long.MAX_VALUE)));
+
+    // Lists: ArrayList, Arrays.asList, ImmutableList, emptyList, singletonList.
+    assertEquals(Caches.REFERENCE_SIZE, Caches.weigh(Collections.emptyList()));
+    assertEquals(24L, Caches.weigh(Collections.singletonList(null)));
+    assertEquals(24L + Caches.weigh("only"), Caches.weigh(Collections.singletonList("only")));
+
+    ArrayList<Object> arrayList = new ArrayList<>();
+    arrayList.add("a");
+    arrayList.add(null);
+    arrayList.add(100L);
+    long expectedListWeight = 40L + 16L + Caches.weigh("a") + Caches.weigh(100L);
+    assertEquals(expectedListWeight, Caches.weigh(arrayList));
+    assertEquals(expectedListWeight, Caches.weigh(Arrays.asList("a", null, 100L)));
+    assertEquals(
+        40L + 8L + Caches.weigh("x") + Caches.weigh("y"), Caches.weigh(ImmutableList.of("x", "y")));
+
+    // RowWithStorage weighs its fields without double-counting the shared immutable Schema.
+    Schema nestedSchema = Schema.builder().addStringField("tag").addInt64Field("num").build();
+    Schema rowSchema =
+        Schema.builder()
+            .addStringField("id")
+            .addNullableField("opt", Schema.FieldType.STRING)
+            .addDateTimeField("ts")
+            .addByteArrayField("payload")
+            .addArrayField("items", Schema.FieldType.STRING)
+            .addRowField("nested", nestedSchema)
+            .build();
+    Row nestedRow = Row.withSchema(nestedSchema).addValues("t1", 7L).build();
+    Instant ts = Instant.ofEpochMilli(999_999L);
+    byte[] payload = new byte[16];
+    List<String> items = Arrays.asList("p1", "p2");
+    Row row =
+        Row.withSchema(rowSchema).addValues("row-1", null, ts, payload, items, nestedRow).build();
+    long expectedNestedWeight = 64L + 8L + Caches.weigh("t1") + Caches.weigh(7L);
+    assertEquals(expectedNestedWeight, Caches.weigh(nestedRow));
+    long expectedRowWeight =
+        64L
+            + 24L
+            + Caches.weigh("row-1")
+            + Caches.weigh(ts)
+            + Caches.weigh(payload)
+            + Caches.weigh(items)
+            + expectedNestedWeight;
+    assertEquals(expectedRowWeight, Caches.weigh(row));
+
+    // A row whose Schema carries large field descriptions must weigh the same as one without.
+    Schema verboseSchema =
+        Schema.builder()
+            .addField(
+                Schema.Field.of("id", Schema.FieldType.STRING).withDescription("x".repeat(4096)))
+            .build();
+    Schema compactSchema = Schema.builder().addStringField("id").build();
+    Row verboseRow = Row.withSchema(verboseSchema).addValues("abc").build();
+    Row compactRow = Row.withSchema(compactSchema).addValues("abc").build();
+    assertEquals(Caches.weigh(compactRow), Caches.weigh(verboseRow));
+
+    // Self-referential / deeply nested containers hit MAX_WEIGH_DEPTH and fall back safely to jamm.
+    ArrayList<Object> cyclic = new ArrayList<>();
+    cyclic.add(cyclic);
+    assertTrue(Caches.weigh(cyclic) > 0);
+
+    Object deeplyNested = "leaf";
+    for (int i = 0; i < 16; i++) {
+      deeplyNested = KV.of(i, deeplyNested);
+    }
+    assertTrue(Caches.weigh(deeplyNested) > 0);
   }
 
   private void testCache(Cache<String, String> cache) {

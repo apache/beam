@@ -22,6 +22,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,6 +37,8 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.util.WeightedValue;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
@@ -43,8 +46,11 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheSta
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalListener;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalNotification;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Weigher;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 import org.github.jamm.MemoryMeter;
+import org.joda.time.DateTime;
+import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -81,6 +87,15 @@ public final class Caches {
    */
   private static final Class<?> LITERAL_BYTE_STRING_CLASS = ByteString.EMPTY.getClass();
 
+  private static final Class<?> ARRAYS_AS_LIST_CLASS = Arrays.asList().getClass();
+  private static final Class<?> EMPTY_LIST_CLASS = Collections.emptyList().getClass();
+  private static final Class<?> SINGLETON_LIST_CLASS = Collections.singletonList(null).getClass();
+
+  /**
+   * Maximum recursion depth for container fast paths before falling back to {@link MemoryMeter}.
+   */
+  private static final int MAX_WEIGH_DEPTH = 8;
+
   private static final AtomicBoolean LOGGED_JAMM_WARNING = new AtomicBoolean(false);
 
   /** The size of a reference. */
@@ -95,14 +110,22 @@ public final class Caches {
    *
    * <p>Uses heuristic fast paths (assuming 64-bit compressed OOPs, 8-byte alignment) for common
    * immutable/primitive types ({@link String}, {@code byte[]}, literal {@link ByteString}, boxed
-   * primitives, primitive arrays, and {@link Enum}) and delegates other objects (including sliced
-   * {@link ByteString} subclasses) to {@link MemoryMeter#measureDeep}. Objects implementing {@link
-   * Weighted} return their reported weight plus reference/header overhead.
+   * primitives, primitive arrays, {@link Instant}, {@link DateTime}, and {@link Enum}) and
+   * bounded-depth structural containers ({@link RowWithStorage} excluding its shared immutable
+   * {@link org.apache.beam.sdk.schemas.Schema}, {@link KV}, {@link ArrayList}, {@link
+   * ImmutableList}, and {@link Arrays#asList}). Delegates other objects (including sliced {@link
+   * ByteString} subclasses, lazy {@link org.apache.beam.sdk.values.RowWithGetters}, and containers
+   * exceeding the recursion depth cap) to {@link MemoryMeter#measureDeep}. Objects implementing
+   * {@link Weighted} return their reported weight plus reference/header overhead.
    */
   public static long weigh(@Nullable Object o) {
     if (o == null) {
       return REFERENCE_SIZE;
     }
+    return weighNonNull(o, 0);
+  }
+
+  private static long weighNonNull(Object o, int depth) {
     // Check common final/array types via exact class equality before the `instanceof Weighted`
     // interface check to avoid secondary-super table scans on non-Weighted objects.
     Class<?> cls = o.getClass();
@@ -128,10 +151,10 @@ public final class Caches {
     if (o instanceof Weighted) {
       return LongMath.saturatedAdd(Math.max(0L, ((Weighted) o).getWeight()), REFERENCE_SIZE + 8);
     }
-    return weighSlow(o, cls);
+    return weighSlow(o, cls, depth);
   }
 
-  private static long weighSlow(Object o, Class<?> cls) {
+  private static long weighSlow(Object o, Class<?> cls, int depth) {
     if (cls == Float.class
         || cls == Boolean.class
         || cls == Byte.class
@@ -139,15 +162,102 @@ public final class Caches {
         || cls == Character.class) {
       return 16L;
     }
+    if (cls == Instant.class) {
+      return 24L;
+    }
+    if (cls == DateTime.class) {
+      // Excludes shared immutable Chronology singleton referenced by DateTime.
+      return 32L;
+    }
     if (cls == int[].class) {
       return 16L + alignObjectSize(4L * ((int[]) o).length);
     }
     if (cls == long[].class) {
       return 16L + 8L * ((long[]) o).length;
     }
+    if (cls == double[].class) {
+      return 16L + 8L * ((double[]) o).length;
+    }
+    if (cls == float[].class) {
+      return 16L + alignObjectSize(4L * ((float[]) o).length);
+    }
+    if (cls == char[].class) {
+      return 16L + alignObjectSize(2L * ((char[]) o).length);
+    }
+    if (cls == short[].class) {
+      return 16L + alignObjectSize(2L * ((short[]) o).length);
+    }
+    if (cls == boolean[].class) {
+      return 16L + alignObjectSize(((boolean[]) o).length);
+    }
     if (o instanceof Enum<?>) {
       return REFERENCE_SIZE;
     }
+    if (depth < MAX_WEIGH_DEPTH) {
+      if (cls == RowWithStorage.class) {
+        return weighRowWithStorage((RowWithStorage) o, depth);
+      }
+      if (cls == KV.class) {
+        return weighKv((KV<?, ?>) o, depth);
+      }
+      if (cls == ArrayList.class || cls == ARRAYS_AS_LIST_CLASS || o instanceof ImmutableList<?>) {
+        return weighRandomAccessList((List<?>) o, depth);
+      }
+      if (cls == EMPTY_LIST_CLASS) {
+        return REFERENCE_SIZE;
+      }
+      if (cls == SINGLETON_LIST_CLASS) {
+        Object elem = ((List<?>) o).get(0);
+        return elem == null ? 24L : LongMath.saturatedAdd(24L, weighNonNull(elem, depth + 1));
+      }
+    }
+    return measureDeepWithFallback(o);
+  }
+
+  private static long weighRowWithStorage(RowWithStorage row, int depth) {
+    // 24B RowWithStorage (excluding shared immutable Schema) + 40B backing list/array headers +
+    // 4B compressed OOP slot per field.
+    int count = row.getFieldCount();
+    long weight = 64L + alignObjectSize(4L * count);
+    int nextDepth = depth + 1;
+    for (int i = 0; i < count; i++) {
+      @Nullable Object value = row.getValue(i);
+      if (value != null) {
+        weight = LongMath.saturatedAdd(weight, weighNonNull(value, nextDepth));
+      }
+    }
+    return weight;
+  }
+
+  private static long weighKv(KV<?, ?> kv, int depth) {
+    long weight = 24L;
+    int nextDepth = depth + 1;
+    @Nullable Object key = kv.getKey();
+    if (key != null) {
+      weight = LongMath.saturatedAdd(weight, weighNonNull(key, nextDepth));
+    }
+    @Nullable Object value = kv.getValue();
+    if (value != null) {
+      weight = LongMath.saturatedAdd(weight, weighNonNull(value, nextDepth));
+    }
+    return weight;
+  }
+
+  private static long weighRandomAccessList(List<?> list, int depth) {
+    // 24B list shell + 16B Object[] header + 4B compressed OOP slot per element.
+    int size = list.size();
+    long weight = 40L + alignObjectSize(4L * size);
+    int nextDepth = depth + 1;
+    for (int i = 0; i < size; i++) {
+      @Nullable Object elem = list.get(i);
+      if (elem != null) {
+        weight = LongMath.saturatedAdd(weight, weighNonNull(elem, nextDepth));
+      }
+    }
+    return weight;
+  }
+
+  private static long measureDeepWithFallback(Object o) {
     try {
       return MEMORY_METER.measureDeep(o);
     } catch (RuntimeException e) {
@@ -466,8 +576,10 @@ public final class Caches {
                     // is subject to docker CPU shares issues
                     // (https://bugs.openjdk.org/browse/JDK-8281181).
                     //
-                    // We could revisit the caffeine cache library based upon reinvestigating
-                    // recursive computeIfAbsent calls since it doesn't have this limit.
+                    // TODO: Remove single-segment lock contention once the per-segment
+                    // max-entry-size limit is resolved (e.g. by migrating to Caffeine after
+                    // verifying recursive computeIfAbsent semantics, since Caffeine has no
+                    // per-segment weight cap).
                     .concurrencyLevel(1)
                     .recordStats(),
                 weightInBytes)

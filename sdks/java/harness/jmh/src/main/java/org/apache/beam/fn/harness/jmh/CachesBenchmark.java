@@ -18,6 +18,7 @@
 package org.apache.beam.fn.harness.jmh;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Caches;
@@ -26,9 +27,13 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
+import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.WeightedValue;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.joda.time.Instant;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Level;
@@ -59,6 +64,8 @@ public class CachesBenchmark {
     Object sampleBoundedByteString;
     Object sampleByteArray;
     Object sampleLong;
+    Object sampleRow;
+    Object sampleKv;
     Object[] mixedWeighObjects;
     ByteString samplePrefixByteString;
     String[] multiKeys;
@@ -92,6 +99,33 @@ public class CachesBenchmark {
       sampleLong = 123456789L;
       churnPayload = new byte[32 * 1024];
 
+      Schema nestedSchema = Schema.builder().addStringField("region").addInt64Field("seq").build();
+      Schema rowSchema =
+          Schema.builder()
+              .addStringField("event_id")
+              .addStringField("topic")
+              .addInt64Field("offset")
+              .addDoubleField("amount")
+              .addDateTimeField("event_time")
+              .addByteArrayField("payload")
+              .addArrayField("tags", Schema.FieldType.STRING)
+              .addRowField("meta", nestedSchema)
+              .build();
+      Row nested = Row.withSchema(nestedSchema).addValues("us-central1", 42L).build();
+      sampleRow =
+          Row.withSchema(rowSchema)
+              .addValues(
+                  "evt-0123456789-abcdef",
+                  "orders-events",
+                  987654321L,
+                  199.95d,
+                  Instant.ofEpochMilli(1_700_000_000_000L),
+                  new byte[256],
+                  Arrays.asList("priority", "verified", "v2"),
+                  nested)
+              .build();
+      sampleKv = KV.of("user-key-0123456789", sampleRow);
+
       bagStateKey =
           StateKey.newBuilder()
               .setBagUserState(
@@ -115,12 +149,12 @@ public class CachesBenchmark {
             WeightedValue.of("w", 64L),
             TimeUnit.SECONDS,
             null,
+            sampleRow,
+            sampleKv,
+            Instant.ofEpochMilli(1_700_000_000_000L),
             sampleBoundedByteString,
             bagStateKey,
-            Boolean.TRUE,
-            "short",
-            new byte[32],
-            ByteString.copyFromUtf8("key")
+            Boolean.TRUE
           };
 
       PipelineOptions opts64 = PipelineOptionsFactory.create();
@@ -210,6 +244,16 @@ public class CachesBenchmark {
   }
 
   @Benchmark
+  public long weighRow(HarnessCacheState s) {
+    return Caches.weigh(s.sampleRow);
+  }
+
+  @Benchmark
+  public long weighKv(HarnessCacheState s) {
+    return Caches.weigh(s.sampleKv);
+  }
+
+  @Benchmark
   public long weighMixed(HarnessCacheState s) {
     int idx = s.weighIdx++ & 15;
     return Caches.weigh(s.mixedWeighObjects[idx]);
@@ -227,6 +271,7 @@ public class CachesBenchmark {
     return Caches.subCache(s.sideInputCache, "ValuesForKey", s.samplePrefixByteString).peek(key);
   }
 
+  /** Contended read benchmark against the single-segment ({@code concurrencyLevel(1)}) cache. */
   @Benchmark
   @Threads(4)
   public Object sharedSubCacheLookupContended(SharedCacheState shared, CursorState cursor) {
@@ -234,6 +279,9 @@ public class CachesBenchmark {
     return shared.sharedSubCache.peek(key);
   }
 
+  /**
+   * Contended put/clear benchmark against the single-segment ({@code concurrencyLevel(1)}) cache.
+   */
   @Benchmark
   @Threads(4)
   public Object sharedClearablePutClearContended(SharedCacheState shared, CursorState cursor) {

@@ -41,6 +41,8 @@ public class CachesBenchmarkTest {
     assertTrue(benchmark.weighByteString(state) > 0);
     assertTrue(benchmark.weighByteArray(state) > 0);
     assertTrue(benchmark.weighLong(state) > 0);
+    assertTrue(benchmark.weighRow(state) > 0);
+    assertTrue(benchmark.weighKv(state) > benchmark.weighRow(state));
     for (int i = 0; i < 16; i++) {
       assertTrue(benchmark.weighMixed(state) > 0);
     }
