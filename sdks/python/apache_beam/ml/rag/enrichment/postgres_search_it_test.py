@@ -24,6 +24,7 @@ from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
 from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.test_utils import require_linux_docker
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 
@@ -81,6 +82,9 @@ def _ids_and_distances(item):
 class TestPostgresVectorSearchEnrichment(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
+    # Skip where Docker can't run Linux containers, such as the macOS and
+    # Windows CI runners.
+    require_linux_docker()
     cls._container = PostgresContainer(
         image='pgvector/pgvector:pg16',
         username='test',
