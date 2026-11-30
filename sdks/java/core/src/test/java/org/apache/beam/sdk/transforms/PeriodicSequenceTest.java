@@ -77,14 +77,23 @@ public class PeriodicSequenceTest {
     UsesUnboundedSplittableParDo.class
   })
   public void testOutputsProperElements() {
-    Instant startTime = Instant.now().plus(Duration.standardSeconds(2));
-    Duration interval = Duration.millis(250);
+    Instant testStartTime = Instant.now();
+    Duration interval = Duration.millis(500);
     long intervalMillis = interval.getMillis();
     long duration = 3 * intervalMillis;
-    Instant stopTime = startTime.plus(Duration.millis(duration));
 
     PCollection<TimestampedValue<KV<Instant, Instant>>> result =
-        p.apply(Create.of(new PeriodicSequence.SequenceDefinition(startTime, stopTime, interval)))
+        p.apply(Create.of(0))
+            .apply(
+                MapElements.into(TypeDescriptor.of(PeriodicSequence.SequenceDefinition.class))
+                    .via(
+                        ignored -> {
+                          // Compute startTime after pipeline startup so runner initialization lag
+                          // does not make the entire sequence overdue before PeriodicSequence runs.
+                          Instant startTime = Instant.now().plus(Duration.standardSeconds(1));
+                          return new PeriodicSequence.SequenceDefinition(
+                              startTime, startTime.plus(Duration.millis(duration)), interval);
+                        }))
             .apply(PeriodicSequence.create())
             .apply(
                 Window.<Instant>into(FixedWindows.of(interval))
@@ -96,12 +105,6 @@ public class PeriodicSequenceTest {
                     .via(e -> Iterables.getOnlyElement(e.getValue())))
             .apply(ParDo.of(new ExtractTsDoFn<>())); // validate timestamps
 
-    ArrayList<Instant> expectedResults = new ArrayList<>();
-    for (long i = 0; i <= duration; i += intervalMillis) {
-      Instant el = startTime.plus(Duration.millis(i));
-      expectedResults.add(el);
-    }
-
     PAssert.that(result)
         .satisfies(
             values -> {
@@ -110,6 +113,24 @@ public class PeriodicSequenceTest {
                       .sorted(Comparator.comparing(e -> e.getValue().getValue()))
                       .collect(Collectors.toList());
 
+              assertEquals(4, sortedValues.size());
+              Instant firstElement = sortedValues.get(0).getValue().getValue();
+              assertTrue(
+                  String.format(
+                      "Expected first element %s at or after test start %s",
+                      firstElement, testStartTime),
+                  !firstElement.isBefore(testStartTime));
+              ArrayList<Instant> expectedResults = new ArrayList<>();
+              for (long i = 0; i <= duration; i += intervalMillis) {
+                Instant el = firstElement.plus(Duration.millis(i));
+                expectedResults.add(el);
+              }
+
+              assertEquals(
+                  expectedResults,
+                  sortedValues.stream()
+                      .map(e -> e.getValue().getKey())
+                      .collect(Collectors.toList()));
               assertEquals(
                   expectedResults,
                   sortedValues.stream()
