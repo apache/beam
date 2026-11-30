@@ -230,6 +230,50 @@ public class BatchDeleteFilesTest {
   }
 
   @Test
+  public void testDeletePathsThrowsWhenOnlyDeleteSwallowedInterrupt() {
+    // The interrupt is swallowed by the last (here, only) delete, so there is no later iteration
+    // that could notice it.
+    FakeFileIO io =
+        new FakeFileIO() {
+          @Override
+          public void deleteFile(String path) {
+            super.deleteFile(path);
+            Thread.currentThread().interrupt();
+          }
+        };
+    try {
+      RuntimeException e =
+          assertThrows(
+              RuntimeException.class,
+              () -> BatchDeleteFiles.deletePaths(io, ImmutableList.of("only")));
+      assertTrue(e.getCause() instanceof InterruptedException);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted(); // Clear the interrupt status for later tests.
+    }
+  }
+
+  @Test
+  public void testDeletePathsThrowsWhenBulkDeleteSwallowedInterrupt() {
+    FakeBulkFileIO io =
+        new FakeBulkFileIO() {
+          @Override
+          public void deleteFiles(Iterable<String> paths) {
+            super.deleteFiles(paths);
+            Thread.currentThread().interrupt();
+          }
+        };
+    try {
+      RuntimeException e =
+          assertThrows(RuntimeException.class, () -> BatchDeleteFiles.deletePaths(io, PATHS));
+      assertTrue(e.getCause() instanceof InterruptedException);
+      assertTrue(io.deleted.isEmpty()); // No per-file fallback.
+    } finally {
+      Thread.interrupted(); // Clear the interrupt status for later tests.
+    }
+  }
+
+  @Test
   public void testDeletePathsReturnsAllFailuresBeyondLoggingLimit() {
     FakeFileIO io = new FakeFileIO();
     List<String> paths = new ArrayList<>();
