@@ -2086,6 +2086,30 @@ class WriteStreamingTest(unittest.TestCase):
     if os.path.exists(self.tempdir):
       shutil.rmtree(self.tempdir)
 
+  def test_write_streaming_outputs_final_file_paths(self):
+    prefix = os.path.join(self.tempdir, 'output')
+    expected = [
+        prefix + '-[0.0, 10.0)-00000-of-00001.txt',
+        prefix + '-[10.0, 20.0)-00000-of-00001.txt',
+    ]
+    with TestPipeline() as p:
+      file_paths = (
+          p
+          | TestStream().advance_watermark_to(0).add_elements([
+              beam.window.TimestampedValue('a', 1),
+              beam.window.TimestampedValue('b', 2)
+          ]).advance_watermark_to(15).add_elements([
+              beam.window.TimestampedValue('c', 16)
+          ]).advance_watermark_to_infinity()
+          | WriteToText(
+              prefix,
+              file_name_suffix='.txt',
+              num_shards=1,
+              triggering_frequency=10))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(glob.escape(prefix) + '*')), expected)
+
   def test_write_streaming_2_shards_default_shard_name_template(
       self, num_shards=2):
     with TestPipeline() as p:
