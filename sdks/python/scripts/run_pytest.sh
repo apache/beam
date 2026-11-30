@@ -129,10 +129,12 @@ if [[ -n "$test_paths" ]]; then
 fi
 pytest_command_args="$options $pyargs_section"
 
-# Run tests in parallel.
-echo "Running parallel tests with: pytest -m \"$marker_for_parallel_tests\" $pytest_command_args"
+# Run tests in parallel. Allow tox envs with heavy dependencies (e.g. TF/TFT)
+# to lower worker concurrency without affecting the sequential no_xdist pass.
+xdist_workers=${PYTEST_XDIST_WORKERS:-6}
+echo "Running parallel tests with: pytest -m \"$marker_for_parallel_tests\" -n $xdist_workers $pytest_command_args"
 pytest -v -rs -o junit_suite_name=${envname} \
-  --junitxml=pytest_${envname}.xml -m "$marker_for_parallel_tests" -n 6 --import-mode=importlib ${pytest_args} ${pytest_command_args}
+  --junitxml=pytest_${envname}.xml -m "$marker_for_parallel_tests" -n "$xdist_workers" --import-mode=importlib ${pytest_args} ${pytest_command_args}
 status1=$?
 
 # Run tests sequentially.
