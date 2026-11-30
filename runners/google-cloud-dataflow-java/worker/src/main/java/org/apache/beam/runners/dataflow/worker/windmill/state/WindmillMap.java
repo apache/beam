@@ -205,25 +205,31 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     negativeCache.remove(key);
   }
 
+  private ReadableState<V> computeAndPut(K key, Function<? super K, ? extends V> mappingFunction) {
+    V computed = mappingFunction.apply(key);
+    put(key, computed);
+    return ReadableStates.immediate(null);
+  }
+
   @Override
   public @UnknownKeyFor @NonNull @Initialized ReadableState<V> computeIfAbsent(
       K key, Function<? super K, ? extends V> mappingFunction) {
-    try (Closeable scope = scopedReadState()) {
-      if (localRemovals.contains(key) || negativeCache.contains(key)) {
-        return ReadableStates.immediate(null);
-      }
-      @Nullable V cachedValue = cachedValues.get(key);
-      if (cachedValue != null || complete) {
-        return ReadableStates.immediate(cachedValue);
-      }
+    if (localRemovals.contains(key) || negativeCache.contains(key)) {
+      return computeAndPut(key, mappingFunction);
+    }
+    @Nullable V cachedValue = cachedValues.get(key);
+    if (cachedValue != null) {
+      return ReadableStates.immediate(cachedValue);
+    }
+    if (complete) {
+      return computeAndPut(key, mappingFunction);
+    }
 
+    try (Closeable scope = scopedReadState()) {
       V persistedValue = getFutureForKey(key).get();
       if (persistedValue == null) {
-        // This is a new value. Add it to the map and return null.
-        put(key, mappingFunction.apply(key));
-        return ReadableStates.immediate(null);
+        return computeAndPut(key, mappingFunction);
       }
-      // TODO: Don't do this if it was already in cache.
       cachedValues.put(key, persistedValue);
       return ReadableStates.immediate(persistedValue);
     } catch (InterruptedException | ExecutionException | IOException e) {
