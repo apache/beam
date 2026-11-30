@@ -20,7 +20,6 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.metrics.Counter;
@@ -48,15 +47,15 @@ import org.apache.iceberg.io.FileIO;
  * Reads Iceberg manifests in parallel and emits a {@link FileInfo} for every live file they
  * reference.
  *
- * <p>This is an internal building block of the table maintenance operations, and is not intended to
- * be applied directly by users. Its input is produced by the maintenance pipeline's metadata
- * planning step. That step runs once per table: it loads current table metadata, selects the
- * snapshots relevant to the operation (for example, the expired or the retained snapshots), and
- * reads their manifest lists. Each manifest becomes one {@link ManifestDescriptor}, created with
- * {@link ManifestDescriptor#from}, which records whether the files it references are reachable.
- * When a manifest's partition spec may no longer be in table metadata by the time it is read, the
- * planning step attaches the spec with {@link ManifestDescriptor#withPartitionSpec}. The output
- * {@link FileInfo}s are then compared against other file sets to find files that can be deleted.
+ * <p>This is a package-private building block of the table maintenance operations. Its input is
+ * produced by the maintenance pipeline's metadata planning step. That step runs once per table: it
+ * loads current table metadata, selects the snapshots relevant to the operation (for example, the
+ * expired or the retained snapshots), and reads their manifest lists. Each manifest becomes one
+ * {@link ManifestDescriptor}, created with {@link ManifestDescriptor#from}, which records whether
+ * the files it references are reachable. When a manifest's partition spec may no longer be in table
+ * metadata by the time it is read, the planning step attaches the spec with {@link
+ * ManifestDescriptor#withPartitionSpec}. The output {@link FileInfo}s are then compared against
+ * other file sets to find files that can be deleted.
  *
  * <p>Input manifests are redistributed before they are read. Planning produces all of a table's
  * manifests from a single element, and redistributing spreads their reads across workers.
@@ -73,9 +72,7 @@ import org.apache.iceberg.io.FileIO;
  * other manifests, which this transform does not follow. The check uses the worker's cached table
  * metadata, so the planning step must also reject such tables using current metadata.
  */
-@Internal
-public class ReadManifests
-    extends PTransform<PCollection<ManifestDescriptor>, PCollection<FileInfo>> {
+class ReadManifests extends PTransform<PCollection<ManifestDescriptor>, PCollection<FileInfo>> {
 
   static final String MANIFESTS_READ = "manifestsRead";
   static final String MANIFEST_ENTRIES_READ = "manifestEntriesRead";
@@ -94,7 +91,7 @@ public class ReadManifests
   }
 
   /** Creates a transform that loads tables from {@code catalogConfig}. */
-  public static ReadManifests of(IcebergCatalogConfig catalogConfig) {
+  static ReadManifests of(IcebergCatalogConfig catalogConfig) {
     return new ReadManifests(catalogConfig);
   }
 
