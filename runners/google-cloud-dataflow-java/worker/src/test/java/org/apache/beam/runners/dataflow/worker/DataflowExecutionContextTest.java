@@ -41,7 +41,6 @@ import org.apache.beam.runners.dataflow.worker.StreamingModeExecutionContext.Str
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -151,7 +150,7 @@ public class DataflowExecutionContextTest {
     // After entering a process state, we should have an active message tracked.
     ActiveMessageMetadata expectedMetadata =
         ActiveMessageMetadata.create(
-            NameContextsForTests.nameContextForTest().userName(), Stopwatch.createStarted());
+            NameContextsForTests.nameContextForTest().userName(), System.nanoTime());
     assertTrue(tracker.getActiveMessageMetadata().isPresent());
     Assert.assertEquals(
         expectedMetadata.userStepName(), tracker.getActiveMessageMetadata().get().userStepName());
@@ -199,7 +198,7 @@ public class DataflowExecutionContextTest {
         gotProcessingTimes.keySet());
     ActiveMessageMetadata expectedMetadata =
         ActiveMessageMetadata.create(
-            NameContextsForTests.nameContextForTest().userName(), Stopwatch.createStarted());
+            NameContextsForTests.nameContextForTest().userName(), System.nanoTime());
     assertTrue(tracker.getActiveMessageMetadata().isPresent());
     Assert.assertEquals(
         expectedMetadata.userStepName(), tracker.getActiveMessageMetadata().get().userStepName());
@@ -269,7 +268,7 @@ public class DataflowExecutionContextTest {
       Assert.assertEquals("UserStep1", active1.get().userStepName());
 
       Thread.sleep(5);
-      assertTrue(active1.get().stopwatch().elapsed(TimeUnit.MILLISECONDS) >= 1);
+      assertTrue(active1.get().elapsedMillis() >= 1);
 
       try (Closeable c2 = op2.enterProcess()) {
         // Entering op2 completed op1 and switched active metadata to op2.
@@ -432,7 +431,7 @@ public class DataflowExecutionContextTest {
                               "Unexpected active step: " + active.get().userStepName()));
                       return;
                     }
-                    long elapsedNanos = active.get().stopwatch().elapsed(TimeUnit.NANOSECONDS);
+                    long elapsedNanos = System.nanoTime() - active.get().startTimeNanos();
                     if (elapsedNanos < 0L || elapsedNanos > maxReasonableElapsedNanos) {
                       readerError.set(
                           new IllegalStateException(

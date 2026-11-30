@@ -116,20 +116,18 @@ public class DataflowOperationContext implements OperationContext {
         DataflowExecutionStateTracker dfTracker =
             (DataflowExecutionStateTracker) executionStateTracker;
         if (dfTracker.supportsFastProcessElementTransition()) {
+          StepProcessingStats stepStats = null;
           if (dfTracker.isStreaming()
               && processElementState instanceof DataflowExecutionState
               && processElementState.isProcessElementState) {
             NameContext stepName = ((DataflowExecutionState) processElementState).getStepName();
             String userName = stepName != null ? stepName.userName() : null;
-            StepProcessingStats stepStats =
-                userName != null ? dfTracker.getOrCreateStepStats(userName) : null;
-            resolvedScope = new StreamingProcessScope(dfTracker, processElementState, stepStats);
-          } else {
-            resolvedScope = new DirectProcessScope(dfTracker, processElementState);
+            stepStats = userName != null ? dfTracker.getOrCreateStepStats(userName) : null;
           }
+          resolvedScope = new ProcessScope(dfTracker, processElementState, stepStats);
         }
       } else if (executionStateTracker.supportsDirectTransition()) {
-        resolvedScope = new DirectProcessScope(executionStateTracker, processElementState);
+        resolvedScope = new ProcessScope(executionStateTracker, processElementState, null);
       }
     }
     this.processScope = resolvedScope;
@@ -147,10 +145,10 @@ public class DataflowOperationContext implements OperationContext {
   /**
    * Enters the {@code process} execution state.
    *
-   * <p>For allocation-free execution, the returned {@link Closeable} may be reused across
-   * sequential calls on the execution thread. Callers must always pair it via {@code
-   * try-with-resources} (do not abandon an unclosed handle across bundle resets, and do not retain
-   * or re-close a handle after a subsequent {@code enterProcess()} call).
+   * <p>To avoid per-element allocations, this context may return the same internal {@link
+   * Closeable} instance across sequential {@code enterProcess()} calls on the execution thread.
+   * Callers must close each returned handle once before calling {@code enterProcess()} again (e.g.
+   * via {@code try-with-resources}), and must not retain or close a handle more than once.
    */
   @Override
   public Closeable enterProcess() {
@@ -193,58 +191,16 @@ public class DataflowOperationContext implements OperationContext {
     return executionStateTracker.enterState(state);
   }
 
-  private interface ProcessScope extends Closeable {
-    Closeable enter();
-  }
-
-  private static final class DirectProcessScope implements ProcessScope {
+  private static final class ProcessScope implements Closeable {
     private final ExecutionStateTracker tracker;
     private final ExecutionState processElementState;
-    private boolean inUse;
-    private @Nullable ExecutionState previous;
-
-    DirectProcessScope(ExecutionStateTracker tracker, ExecutionState processElementState) {
-      this.tracker = tracker;
-      this.processElementState = processElementState;
-    }
-
-    @Override
-    public Closeable enter() {
-      if (!inUse) {
-        inUse = true;
-        try {
-          previous = tracker.enterStateDirect(processElementState);
-          return this;
-        } catch (Throwable t) {
-          inUse = false;
-          previous = null;
-          throw t;
-        }
-      }
-      return tracker.enterState(processElementState);
-    }
-
-    @Override
-    public void close() {
-      if (!inUse) {
-        return;
-      }
-      ExecutionState prev = previous;
-      previous = null;
-      inUse = false;
-      tracker.exitStateDirect(prev);
-    }
-  }
-
-  private static final class StreamingProcessScope implements ProcessScope {
-    private final DataflowExecutionStateTracker tracker;
-    private final ExecutionState processElementState;
+    // Non-null only for streaming DataflowExecutionStateTracker with a non-null user step name.
     private final @Nullable StepProcessingStats stepStats;
     private boolean inUse;
     private @Nullable ExecutionState previous;
 
-    StreamingProcessScope(
-        DataflowExecutionStateTracker tracker,
+    ProcessScope(
+        ExecutionStateTracker tracker,
         ExecutionState processElementState,
         @Nullable StepProcessingStats stepStats) {
       this.tracker = tracker;
@@ -252,14 +208,14 @@ public class DataflowOperationContext implements OperationContext {
       this.stepStats = stepStats;
     }
 
-    @Override
-    public Closeable enter() {
+    Closeable enter() {
       if (!inUse) {
         inUse = true;
         try {
           previous =
               stepStats != null
-                  ? tracker.enterStreamingProcessDirect(processElementState, stepStats)
+                  ? ((DataflowExecutionStateTracker) tracker)
+                      .enterStreamingProcessDirect(processElementState, stepStats)
                   : tracker.enterStateDirect(processElementState);
           return this;
         } catch (Throwable t) {
@@ -273,13 +229,15 @@ public class DataflowOperationContext implements OperationContext {
 
     @Override
     public void close() {
-      if (!inUse) {
-        return;
-      }
+      Preconditions.checkState(inUse, "ProcessScope closed without a matching enterProcess() call");
       ExecutionState prev = previous;
       previous = null;
       inUse = false;
-      tracker.exitStreamingProcessDirect(prev);
+      if (stepStats != null) {
+        ((DataflowExecutionStateTracker) tracker).exitStreamingProcessDirect(prev);
+      } else {
+        tracker.exitStateDirect(prev);
+      }
     }
   }
 

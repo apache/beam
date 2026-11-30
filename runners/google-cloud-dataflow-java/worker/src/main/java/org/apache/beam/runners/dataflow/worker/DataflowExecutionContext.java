@@ -25,7 +25,6 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -34,7 +33,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -60,8 +58,6 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Ticker;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Closer;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -268,10 +264,10 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
    * using the current state to locate the {@link MetricsEnvironment}, and tracks streaming
    * active-element latency and per-step processing-time distributions on the hot execution path.
    *
-   * <p>To avoid locks and per-element object allocations (such as {@link Stopwatch} / {@link
-   * ActiveMessageMetadata} instances), this tracker exposes mutable streaming state to concurrent
-   * heartbeat, lull-reporting, and work-completion reader threads using two single-writer,
-   * multi-reader sequence locks (seqlocks) implemented with {@link VarHandle}:
+   * <p>To avoid locks and per-element object allocations (such as {@link ActiveMessageMetadata}
+   * instances), this tracker exposes mutable streaming state to concurrent heartbeat,
+   * lull-reporting, and work-completion reader threads using two single-writer, multi-reader
+   * sequence locks (seqlocks) implemented with {@link VarHandle}:
    *
    * <ul>
    *   <li>{@code activeSeq} guards the currently executing {@code (activeStepName,
@@ -280,9 +276,6 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
    *       statistics read by {@link #getProcessingTimesByStepCopy()}.
    * </ul>
    *
-   * <p>Registered {@code StepProcessingStats} instances are also published without locks via a
-   * monotonically growing {@code stepStatsBuffer} + volatile {@code stepStatsCount} pair.
-   *
    * <p>All mutations on the hot path are performed by the single tracked execution thread; cold
    * lifecycle transitions ({@link #activate()}, {@link #deactivate()}, {@link #reset()}) hold the
    * tracker's monitor lock, establishing happens-before across thread handoffs between bundles.
@@ -290,7 +283,6 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
   public static class DataflowExecutionStateTracker extends ExecutionStateTracker {
 
     private static final long NANOS_PER_MILLI = 1_000_000L;
-    private static final StepProcessingStats[] EMPTY_STEP_STATS = new StepProcessingStats[0];
     private static final int MAX_ACTIVE_METADATA_ATTEMPTS = 64;
     private static final long SEQLOCK_PARK_NANOS = 10_000L;
 
@@ -562,21 +554,9 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
     private @Nullable String lastLookupStepName = null;
     private @Nullable StepProcessingStats lastLookupStepStats = null;
 
-    /** Clock used to either provide real system time or mocked to virtualize time for testing. */
-    private final Clock clock;
-
-    // Registered step stats (append-only across a worker tracker's lifetime):
-    //   - Registrations synchronize in getOrCreateStepStats().
-    //   - ConcurrentHashMap provides lock-free O(1) lookup by name on enterState().
-    //   - stepStatsBuffer grows geometrically via Arrays.copyOf (existing indices [0, count) are
-    //     never mutated or removed) and is published BEFORE incrementing volatile stepStatsCount.
-    //     Readers in getProcessingTimesByStepCopy() read stepStatsCount FIRST, then
-    //     stepStatsBuffer, so the volatile happens-before guarantees statsBuf.length >= count and
-    //     every slot in [0, count) is non-null.
+    // Registered step stats keyed by user step name (append-only across a tracker's lifetime).
     private final ConcurrentHashMap<String, StepProcessingStats> stepStatsByName =
         new ConcurrentHashMap<>();
-    private volatile StepProcessingStats[] stepStatsBuffer = EMPTY_STEP_STATS;
-    private volatile int stepStatsCount = 0;
 
     private static final Logger LOG = LoggerFactory.getLogger(DataflowExecutionStateTracker.class);
 
@@ -617,7 +597,6 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       this.otherState = otherState;
       this.workItemId = workItemId;
       this.contextActivationObserverRegistry = ContextActivationObserverRegistry.createDefault();
-      this.clock = clock;
       DataflowWorkerLoggingInitializer.initialize();
       if (options instanceof DataflowPipelineOptions) {
         this.isStreaming = ((DataflowPipelineOptions) options).isStreaming();
@@ -657,10 +636,8 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       ACTIVE_SEQ.setVolatile(this, odd + 1L);
       lastLookupStepName = null;
       lastLookupStepStats = null;
-      int count = this.stepStatsCount;
-      StepProcessingStats[] statsBuf = this.stepStatsBuffer;
-      for (int i = 0; i < count; i++) {
-        statsBuf[i].reset();
+      for (StepProcessingStats stats : stepStatsByName.values()) {
+        stats.reset();
       }
     }
 
@@ -674,26 +651,8 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       ACTIVE_SEQ.setVolatile(this, seq);
     }
 
-    synchronized StepProcessingStats getOrCreateStepStats(String userStepName) {
-      StepProcessingStats existing = stepStatsByName.get(userStepName);
-      if (existing != null) {
-        return existing;
-      }
-      StepProcessingStats created = new StepProcessingStats(userStepName);
-      int idx = this.stepStatsCount;
-      StepProcessingStats[] buf = this.stepStatsBuffer;
-      if (idx == buf.length) {
-        buf = Arrays.copyOf(buf, Math.max(4, buf.length << 1));
-        buf[idx] = created;
-        this.stepStatsBuffer = buf;
-      } else {
-        buf[idx] = created;
-      }
-      // Publish count after populating slot (and replacing buffer when resizing) so lock-free
-      // readers observing i < stepStatsCount always see a non-null entry in stepStatsBuffer.
-      this.stepStatsCount = idx + 1;
-      stepStatsByName.put(userStepName, created);
-      return created;
+    StepProcessingStats getOrCreateStepStats(String userStepName) {
+      return stepStatsByName.computeIfAbsent(userStepName, StepProcessingStats::new);
     }
 
     @SuppressWarnings("ReferenceEquality")
@@ -821,9 +780,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
             .append("\n");
         message
             .append("Time spent in this step(millis): ")
-            .append(
-                clock.currentTimeMillis()
-                    - activeMetadata.get().stopwatch().elapsed(TimeUnit.MILLISECONDS))
+            .append(activeMetadata.get().elapsedMillis())
             .append("\n");
       }
       message.append("Processing times in each step(millis)\n");
@@ -919,8 +876,9 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         throw t;
       }
 
+      final boolean clearStreamingOnClose = activatedStreaming;
       return () -> {
-        if (isStreaming) {
+        if (clearStreamingOnClose) {
           StepProcessingStats active = localActiveStepStats;
           if (active != null) {
             recordElapsedNanos(active, System.nanoTime() - (long) ACTIVE_START_NANOS.get(this));
@@ -938,27 +896,10 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       return this.workItemId;
     }
 
-    private static Stopwatch createStopwatchStartedAt(long startNanos) {
-      Ticker ticker =
-          new Ticker() {
-            private boolean firstRead = true;
-
-            @Override
-            public long read() {
-              if (firstRead) {
-                firstRead = false;
-                return startNanos;
-              }
-              return System.nanoTime();
-            }
-          };
-      return Stopwatch.createStarted(ticker);
-    }
-
     /**
      * Reads a consistent snapshot of the currently active streaming step and its start time using
-     * the {@code activeSeq} seqlock (allocating a {@link Stopwatch} only here on the cold reader
-     * path, never on the hot execution path).
+     * the {@code activeSeq} seqlock (allocating an {@link ActiveMessageMetadata} only here on the
+     * cold reader path, never on the hot execution path).
      *
      * <p>Retries are bounded to {@code MAX_ACTIVE_METADATA_ATTEMPTS} (64) so a fast-transitioning
      * stage or preempted writer cannot starve Windmill heartbeat threads; if {@code activeSeq}
@@ -991,8 +932,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         long startNanos = (long) ACTIVE_START_NANOS.getOpaque(this);
         VarHandle.loadLoadFence();
         if ((long) ACTIVE_SEQ.getOpaque(this) == s1) {
-          return Optional.of(
-              ActiveMessageMetadata.create(stepName, createStopwatchStartedAt(startNanos)));
+          return Optional.of(ActiveMessageMetadata.create(stepName, startNanos));
         }
         seqlockBackoff(attempt);
       }
@@ -1004,17 +944,11 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
      * least one element since the last {@link #reset()}.
      */
     public Map<String, IntSummaryStatistics> getProcessingTimesByStepCopy() {
-      // Load volatile stepStatsCount BEFORE volatile stepStatsBuffer to pair with
-      // getOrCreateStepStats(), which writes the slot (and publishes any resized buffer) BEFORE
-      // incrementing stepStatsCount. This guarantees statsBuf.length >= count and non-null slots.
-      int count = this.stepStatsCount;
-      if (count == 0) {
+      if (stepStatsByName.isEmpty()) {
         return new HashMap<>();
       }
-      StepProcessingStats[] statsBuf = this.stepStatsBuffer;
-      Map<String, IntSummaryStatistics> processingTimesCopy = new HashMap<>(Math.max(4, count * 2));
-      for (int i = 0; i < count; i++) {
-        StepProcessingStats stats = statsBuf[i];
+      Map<String, IntSummaryStatistics> processingTimesCopy = new HashMap<>();
+      for (StepProcessingStats stats : stepStatsByName.values()) {
         IntSummaryStatistics snapshot = stats.snapshot();
         if (snapshot != null) {
           processingTimesCopy.put(stats.stepName, snapshot);

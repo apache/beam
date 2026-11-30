@@ -214,7 +214,7 @@ public class DataflowOperationContextTest {
     }
 
     @Test
-    public void enterProcessDoubleCloseIsIdempotent() throws IOException {
+    public void enterProcessDoubleCloseThrowsIllegalStateException() throws IOException {
       Closeable start = operationContext.enterStart();
       Closeable process = operationContext.enterProcess();
       assertThat(stateTracker.getCurrentState(), sameInstance(processState));
@@ -223,8 +223,13 @@ public class DataflowOperationContextTest {
       assertThat(stateTracker.getCurrentState(), sameInstance(startState));
       long transitionsAfterFirstClose = stateTracker.getNumTransitions();
 
-      // Second close must not wipe currentState to null or record an extra transition.
-      process.close();
+      // Second close must fail fast without corrupting currentState or recording a transition.
+      try {
+        process.close();
+        fail("Expected IllegalStateException on double close");
+      } catch (IllegalStateException expected) {
+        // expected
+      }
       assertThat(stateTracker.getCurrentState(), sameInstance(startState));
       assertThat(stateTracker.getNumTransitions(), equalTo(transitionsAfterFirstClose));
 
@@ -287,8 +292,13 @@ public class DataflowOperationContextTest {
               .getCount(),
           equalTo(1L));
 
-      // Double close must be a no-op.
-      process.close();
+      // Double close must fail fast without corrupting state or stats.
+      try {
+        process.close();
+        fail("Expected IllegalStateException on double close");
+      } catch (IllegalStateException expected) {
+        // expected
+      }
       assertThat(streamingTracker.getCurrentState(), sameInstance(startState));
       assertThat(streamingTracker.getNumTransitions(), equalTo(transitions));
       assertThat(
@@ -384,8 +394,8 @@ public class DataflowOperationContextTest {
       }
       assertTrue(streamingTracker.getProcessingTimesByStepCopy().isEmpty());
 
-      // Nested inside a named step: entering the unnamed step preserves the outer active step, and
-      // closing it records and clears the outer active step (matching enterState() semantics).
+      // Nested inside a named step: entering and closing the unnamed step preserves the outer
+      // active step until the outer scope closes.
       try (Closeable outer = namedOp.enterProcess()) {
         assertTrue(streamingTracker.getActiveMessageMetadata().isPresent());
         assertThat(
@@ -398,11 +408,13 @@ public class DataflowOperationContextTest {
               streamingTracker.getActiveMessageMetadata().get().userStepName(),
               equalTo("OuterUserStep"));
         }
-        assertFalse(streamingTracker.getActiveMessageMetadata().isPresent());
+        assertTrue(streamingTracker.getActiveMessageMetadata().isPresent());
         assertThat(
-            streamingTracker.getProcessingTimesByStepCopy().get("OuterUserStep").getCount(),
-            equalTo(1L));
+            streamingTracker.getActiveMessageMetadata().get().userStepName(),
+            equalTo("OuterUserStep"));
+        assertTrue(streamingTracker.getProcessingTimesByStepCopy().isEmpty());
       }
+      assertFalse(streamingTracker.getActiveMessageMetadata().isPresent());
       assertThat(
           streamingTracker.getProcessingTimesByStepCopy().get("OuterUserStep").getCount(),
           equalTo(1L));
