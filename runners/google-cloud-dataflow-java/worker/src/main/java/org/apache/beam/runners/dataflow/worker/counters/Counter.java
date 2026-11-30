@@ -52,6 +52,11 @@ public class Counter<InputT, AccumT> {
   public interface AtomicCounterValue<InputT, AccumT> {
     void addValue(InputT value);
 
+    default void addValue(InputT sum, long count) {
+      throw new UnsupportedOperationException(
+          getClass().getSimpleName() + " does not support weighted addValue(sum, count)");
+    }
+
     AccumT getAggregate();
 
     AccumT getAndReset();
@@ -122,6 +127,19 @@ public class Counter<InputT, AccumT> {
   public Counter<InputT, AccumT> addValue(InputT value) {
     try {
       internal.addValue(value);
+    } finally {
+      setDirty();
+    }
+    return this;
+  }
+
+  /**
+   * Adds a new value with the given count/weight to the aggregation stream (for mean counters).
+   * Returns this (to allow method chaining).
+   */
+  public Counter<InputT, AccumT> addValue(InputT sum, long count) {
+    try {
+      internal.addValue(sum, count);
     } finally {
       setDirty();
     }

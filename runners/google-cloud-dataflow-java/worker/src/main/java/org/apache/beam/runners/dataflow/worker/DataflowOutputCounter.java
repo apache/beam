@@ -112,26 +112,27 @@ public class DataflowOutputCounter implements ElementCounter {
 
   @Override
   public void update(Object elem) throws Exception {
-    objectAndByteCounter.update(elem);
     if (isKnownSingleWindowedValue(elem)) {
+      objectAndByteCounter.update(elem);
       elementCount.addValue(1L);
     } else {
       updateNonSingleWindow(elem);
     }
   }
 
-  private void updateNonSingleWindow(Object elem) {
+  private void updateNonSingleWindow(Object elem) throws Exception {
     WindowedValue<?> windowedValue = (WindowedValue<?>) elem;
     long windowsSize = windowedValue.getWindows().size();
     if (windowsSize == 0) {
       updateEmptyWindows(windowedValue);
     } else {
       // Standard WindowedValue.
+      objectAndByteCounter.update(elem);
       elementCount.addValue(windowsSize);
     }
   }
 
-  private void updateEmptyWindows(WindowedValue<?> elem) {
+  private void updateEmptyWindows(WindowedValue<?> elem) throws Exception {
     if (isStreaming) {
       Object value = elem.getValue();
       if (value instanceof KeyedWorkItem<?, ?>) {
@@ -150,16 +151,23 @@ public class DataflowOutputCounter implements ElementCounter {
             totalElementCount += (elementWindowsSize == 0 ? 1L : elementWindowsSize);
           }
         }
-        elementCount.addValue(totalElementCount);
+        if (totalElementCount > 0) {
+          // Weight meanByteCount by totalElementCount so MeanByteCount stays per-element rather
+          // than per-WorkItem (matching elementCount). Skip timer-only WorkItems.
+          objectAndByteCounter.update(elem, totalElementCount);
+          elementCount.addValue(totalElementCount);
+        }
       } else {
         // NOTE: in streaming mode, this should not normally happen.
         // Counting as 1 element serves as a fallback to maintain counter behavior without failing
         // execution.
+        objectAndByteCounter.update(elem);
         elementCount.addValue(1L);
       }
     } else {
       // Non-KeyedWorkItem wrapped in ValueInEmptyWindows
       // (e.g. GroupingShuffleReader KV output for Batch GBK)
+      objectAndByteCounter.update(elem);
       elementCount.addValue(1L);
     }
   }
