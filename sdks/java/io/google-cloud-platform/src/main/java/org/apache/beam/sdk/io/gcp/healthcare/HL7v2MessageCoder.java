@@ -45,7 +45,7 @@ public class HL7v2MessageCoder extends CustomCoder<HL7v2Message> {
   private static final NullableCoder<String> STRING_CODER = NullableCoder.of(StringUtf8Coder.of());
   private static final NullableCoder<Map<String, String>> MAP_CODER =
       NullableCoder.of(MapCoder.of(STRING_CODER, STRING_CODER));
-  private static final JsonFactory JSON_FACTORY = new GsonFactory();
+  private static final JsonFactory JSON_FACTORY = GsonFactory.getDefaultInstance();
 
   @Override
   public void encode(HL7v2Message value, OutputStream outStream)
