@@ -133,12 +133,6 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       ByteString keyBytes = keyStream.toByteString();
       // Leaving data blank means that we delete the tag.
       commitBuilder.addValueUpdatesBuilder().setTag(keyBytes).setStateFamily(stateFamily);
-
-      V cachedValue = cachedValues.remove(key);
-      if (cachedValue != null) {
-        ByteStringOutputStream valueStream = new ByteStringOutputStream();
-        valueCoder.encode(cachedValues.get(key), valueStream, Coder.Context.OUTER);
-      }
     }
     negativeCache.addAll(localRemovals);
     localRemovals.clear();
