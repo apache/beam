@@ -40,6 +40,9 @@ try:
   from apache_beam.io.gcp.datastore.v1new.types import Key
   from apache_beam.metrics import monitoring_infos
   from apache_beam.metrics.execution import MetricsEnvironment
+  from apache_beam.options.value_provider import RuntimeValueProvider
+  from apache_beam.options.value_provider import StaticValueProvider
+  from apache_beam.transforms.display import DisplayData
   from google.cloud.datastore import client
   from google.cloud.datastore import entity
   from google.cloud.datastore import helpers
@@ -517,6 +520,86 @@ class DatastoreioTest(unittest.TestCase):
         datastore_delete_fn.finish_bundle()
 
       self.assertListEqual(all_batch_keys, expected_keys)
+
+
+  def test_DatastoreWriteFn_display_data_with_value_provider(self):
+    runtime_vp = RuntimeValueProvider(
+        option_name='project', value_type=str, default_value=None)
+    static_vp = StaticValueProvider(str, self._PROJECT)
+
+    for vp in (runtime_vp, static_vp):
+      write_fn = WriteToDatastore._DatastoreWriteFn(vp)
+      dd = DisplayData.create_from(write_fn)
+      expected = {'mutation': 'Write (upsert)', 'project': str(vp)}
+      self.assertEqual({item.key: item.value for item in dd.items}, expected)
+
+  def test_DatastoreDeleteFn_display_data_with_value_provider(self):
+    runtime_vp = RuntimeValueProvider(
+        option_name='project', value_type=str, default_value=None)
+    static_vp = StaticValueProvider(str, self._PROJECT)
+
+    for vp in (runtime_vp, static_vp):
+      delete_fn = DeleteFromDatastore._DatastoreDeleteFn(vp)
+      dd = DisplayData.create_from(delete_fn)
+      expected = {'mutation': 'Delete', 'project': str(vp)}
+      self.assertEqual({item.key: item.value for item in dd.items}, expected)
+
+  def test_DatastoreWriteFn_with_value_provider(self):
+    runtime_vp = RuntimeValueProvider(
+        option_name='project', value_type=str, default_value=None)
+    static_vp = StaticValueProvider(str, self._PROJECT)
+
+    try:
+      RuntimeValueProvider.set_runtime_options({'project': self._PROJECT})
+      for vp in (runtime_vp, static_vp):
+        with patch.object(
+            helper, 'get_client', return_value=self._mock_client) as mock_get:
+          entity = helper.create_entities(1)[0]
+          entity.key.project = self._PROJECT
+          expected_entity = entity.to_client_entity()
+          entity.key.project = None
+
+          all_batch_entities = []
+          self._mock_client.batch.side_effect = (
+              lambda: FakeBatch(all_batch_items=all_batch_entities))
+
+          write_fn = WriteToDatastore._DatastoreWriteFn(vp)
+          write_fn.start_bundle()
+          write_fn.process(entity)
+          write_fn.finish_bundle()
+
+          mock_get.assert_called_once_with(self._PROJECT, namespace=None)
+          self.assertListEqual(all_batch_entities, [expected_entity])
+    finally:
+      RuntimeValueProvider.set_runtime_options(None)
+
+  def test_DatastoreDeleteFn_with_value_provider(self):
+    runtime_vp = RuntimeValueProvider(
+        option_name='project', value_type=str, default_value=None)
+    static_vp = StaticValueProvider(str, self._PROJECT)
+
+    try:
+      RuntimeValueProvider.set_runtime_options({'project': self._PROJECT})
+      for vp in (runtime_vp, static_vp):
+        with patch.object(
+            helper, 'get_client', return_value=self._mock_client) as mock_get:
+          key = Key(['k1', 1234], project=self._PROJECT)
+          expected_key = key.to_client_key()
+          key.project = None
+
+          all_batch_keys = []
+          self._mock_client.batch.side_effect = (
+              lambda: FakeBatch(all_batch_items=all_batch_keys))
+
+          delete_fn = DeleteFromDatastore._DatastoreDeleteFn(vp)
+          delete_fn.start_bundle()
+          delete_fn.process(key)
+          delete_fn.finish_bundle()
+
+          mock_get.assert_called_once_with(self._PROJECT, namespace=None)
+          self.assertListEqual(all_batch_keys, [expected_key])
+    finally:
+      RuntimeValueProvider.set_runtime_options(None)
 
 
 if __name__ == '__main__':

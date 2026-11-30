@@ -43,6 +43,7 @@ from apache_beam.io.gcp.datastore.v1new import util
 from apache_beam.io.gcp.datastore.v1new.rampup_throttling_fn import RampupThrottlingFn
 from apache_beam.metrics import monitoring_infos
 from apache_beam.metrics.metric import Metrics
+from apache_beam.options.value_provider import ValueProvider
 from apache_beam.transforms import Create
 from apache_beam.transforms import DoFn
 from apache_beam.transforms import ParDo
@@ -359,7 +360,7 @@ class _Mutate(PTransform):
     def __init__(self, project):
       """
       Args:
-        project: (str) cloud project id
+        project: (str or ValueProvider) cloud project id
       """
       self._project = project
       self._client = None
@@ -377,8 +378,13 @@ class _Mutate(PTransform):
       self._rpc_errors.inc(errors)
       self._throttled_secs.inc(throttled_secs)
 
+    def _get_project(self):
+      if isinstance(self._project, ValueProvider):
+        return self._project.get()
+      return self._project
+
     def start_bundle(self):
-      self._client = helper.get_client(self._project, namespace=None)
+      self._client = helper.get_client(self._get_project(), namespace=None)
       self._init_batch()
 
       self._batch_sizer = util.DynamicBatchSizer()
@@ -435,13 +441,14 @@ class _Mutate(PTransform):
           self.add_to_batch(element)
 
       # Create request count metric
-      resource = resource_identifiers.DatastoreNamespace(self._project, "")
+      project = self._get_project()
+      resource = resource_identifiers.DatastoreNamespace(project, "")
       labels = {
           monitoring_infos.SERVICE_LABEL: 'Datastore',
           monitoring_infos.METHOD_LABEL: 'BatchDatastoreWrite',
           monitoring_infos.RESOURCE_LABEL: resource,
           monitoring_infos.DATASTORE_NAMESPACE_LABEL: "",
-          monitoring_infos.DATASTORE_PROJECT_ID_LABEL: self._project,
+          monitoring_infos.DATASTORE_PROJECT_ID_LABEL: project,
           monitoring_infos.STATUS_LABEL: 'ok'
       }
 
@@ -524,7 +531,9 @@ class WriteToDatastore(_Mutate):
     """Initialize the `WriteToDatastore` transform.
 
     Args:
-      project: (:class:`str`) The ID of the project to write entities to.
+      project: (:class:`str` or
+        :class:`~apache_beam.options.value_provider.ValueProvider`) The ID of
+        the project to write entities to.
       throttle_rampup: Whether to enforce a gradual ramp-up.
       hint_num_workers: A hint for the expected number of workers, used to
                         estimate appropriate limits during ramp-up throttling.
@@ -539,7 +548,7 @@ class WriteToDatastore(_Mutate):
             'apache_beam.io.gcp.datastore.v1new.datastoreio.Entity'
             ' expected, got: %s' % type(element))
       if not element.key.project:
-        element.key.project = self._project
+        element.key.project = self._get_project()
       client_entity = element.to_client_entity()
       if client_entity.key.is_partial:
         raise ValueError(
@@ -553,7 +562,9 @@ class WriteToDatastore(_Mutate):
     def display_data(self):
       return {
           'mutation': 'Write (upsert)',
-          'project': self._project,
+          'project': (
+              str(self._project)
+              if isinstance(self._project, ValueProvider) else self._project),
       }
 
 
@@ -576,8 +587,9 @@ class DeleteFromDatastore(_Mutate):
     """Initialize the `DeleteFromDatastore` transform.
 
     Args:
-      project: (:class:`str`) The ID of the project from which the entities will
-        be deleted.
+      project: (:class:`str` or
+        :class:`~apache_beam.options.value_provider.ValueProvider`) The ID of
+        the project from which the entities will be deleted.
       throttle_rampup: Whether to enforce a gradual ramp-up.
       hint_num_workers: A hint for the expected number of workers, used to
                         estimate appropriate limits during ramp-up throttling.
@@ -592,7 +604,7 @@ class DeleteFromDatastore(_Mutate):
             'apache_beam.io.gcp.datastore.v1new.datastoreio.Key'
             ' expected, got: %s' % type(element))
       if not element.project:
-        element.project = self._project
+        element.project = self._get_project()
       client_key = element.to_client_key()
       if client_key.is_partial:
         raise ValueError(
@@ -606,5 +618,7 @@ class DeleteFromDatastore(_Mutate):
     def display_data(self):
       return {
           'mutation': 'Delete',
-          'project': self._project,
+          'project': (
+              str(self._project)
+              if isinstance(self._project, ValueProvider) else self._project),
       }
