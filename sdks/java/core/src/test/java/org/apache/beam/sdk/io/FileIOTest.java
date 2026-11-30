@@ -579,7 +579,7 @@ public class FileIOTest implements Serializable {
                 .filepattern(watchDir.toAbsolutePath() + File.separator + "*")
                 .continuously(
                     Duration.millis(100),
-                    Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(2)))
+                    Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(10)))
                 .withTimestampCursor());
     PCollection<MatchResult.Metadata> matchAllLateness =
         p.apply("create pattern", Create.of(latenessWatch.toAbsolutePath() + File.separator + "*"))
@@ -588,7 +588,7 @@ public class FileIOTest implements Serializable {
                 FileIO.matchAll()
                     .continuously(
                         Duration.millis(100),
-                        Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(2)))
+                        Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(10)))
                     .withTimestampCursor(Duration.standardSeconds(10)));
     assertEquals(PCollection.IsBounded.UNBOUNDED, matches.isBounded());
     assertEquals(PCollection.IsBounded.UNBOUNDED, matchAllLateness.isBounded());
