@@ -1133,7 +1133,7 @@ func TestAggregateBuildProcessingTimeBundle_GarbageCollectedWindow(t *testing.T)
 	em := NewElementManager(Config{})
 	ss := makeStageState("agg", nil, nil, nil)
 	ss.kind = &aggregateStageKind{}
-	ss.strat = WinStrat{}
+	ss.strat = WinStrat{Trigger: &TriggerAfterEndOfWindow{}}
 	ss.input = mtime.EndOfGlobalWindowTime + 1
 
 	win := window.GlobalWindow{}
