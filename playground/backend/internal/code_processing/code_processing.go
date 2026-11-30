@@ -434,8 +434,7 @@ func runCmdWithOutput(cmd *exec.Cmd, stdOutput io.Writer, stdError io.Writer, su
 //
 //	during step processing - returns false.
 func reconcileBackgroundTask(pipelineLifeCycleCtx context.Context, pipelineId uuid.UUID, cacheService cache.Cache, successChannel chan bool) (bool, error) {
-	select {
-	case <-pipelineLifeCycleCtx.Done():
+	handleContextDone := func() (bool, error) {
 		contextErr := pipelineLifeCycleCtx.Err()
 		switch contextErr {
 		case context.DeadlineExceeded:
@@ -451,7 +450,21 @@ func reconcileBackgroundTask(pipelineLifeCycleCtx context.Context, pipelineId uu
 		default:
 			return false, fmt.Errorf("code processing cancelled due to unexpected reason: %s", contextErr.Error())
 		}
+	}
+
+	// Prioritize context timeout/cancellation over a concurrent command failure on successChannel,
+	// since Go's select chooses uniformly at random when both cases are ready.
+	if pipelineLifeCycleCtx.Err() != nil {
+		return handleContextDone()
+	}
+
+	select {
+	case <-pipelineLifeCycleCtx.Done():
+		return handleContextDone()
 	case ok := <-successChannel:
+		if !ok && pipelineLifeCycleCtx.Err() != nil {
+			return handleContextDone()
+		}
 		return ok, nil
 	}
 }
