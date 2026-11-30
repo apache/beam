@@ -17,8 +17,6 @@
 
 """A library of basic combiner PTransform subclasses."""
 
-# pytype: skip-file
-
 import copy
 import heapq
 import itertools
@@ -192,7 +190,6 @@ class CountCombineFn(core.CombineFn):
 
 class Top(object):
   """Combiners for obtaining extremal elements."""
-
   @with_input_types(T)
   @with_output_types(list[T])
   class Of(CombinerWithoutDefaults):
@@ -564,9 +561,6 @@ class Smallest(TopCombineFn):
 
 class Sample(object):
   """Combiners for sampling n elements without replacement."""
-
-  # pylint: disable=no-self-argument
-
   @with_input_types(T)
   @with_output_types(list[T])
   class FixedSizeGlobally(CombinerWithoutDefaults):
