@@ -110,6 +110,7 @@ public class BatchDeleteFiles
 
   private BatchDeleteFiles(
       IcebergCatalogConfig catalogConfig, int batchSize, boolean deleteEnabled) {
+    checkNonNull(catalogConfig, "catalogConfig");
     this.catalogConfig = catalogConfig;
     this.batchSize = batchSize;
     this.deleteEnabled = deleteEnabled;
@@ -193,7 +194,7 @@ public class BatchDeleteFiles
         return;
       }
 
-      FileIO io = TableCache.get(catalogConfig, batch.getKey().getKey()).io();
+      FileIO io = TableCache.getAndRefreshIfStale(catalogConfig, batch.getKey().getKey()).io();
       Set<String> failed = deletePaths(io, paths);
       FileCategoryCounts counts = tally(files, failed);
       deletedFiles.inc(counts.total());
