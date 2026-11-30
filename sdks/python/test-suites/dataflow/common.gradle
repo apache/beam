@@ -387,7 +387,7 @@ task validatesDistrolessContainer() {
       def cmdArgs = mapToArgString(argMap)
       workingDir = "${rootDir}/sdks/python"
       executable 'sh'
-      args '-c', ". ${envdir}/bin/activate && pytest ${testTarget} --test-pipeline-options=\"${cmdArgs}\""
+      args '-c', ". ${envdir}/bin/activate && pytest ${testTarget} --test-pipeline-options=\"${cmdArgs}\" --timeout=3600"
     }
   }
 }
