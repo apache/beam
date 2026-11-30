@@ -288,6 +288,10 @@ class MilvusTestHelpers:
     insertion_err = f'failed to insert the {result["insert_count"]} data points'
     assert result["insert_count"] == len(data_ready_to_index), insertion_err
 
+    # Flush inserted data to sealed segments before releasing so subsequent
+    # lazy loads observe all documents immediately.
+    client.flush(collection_name)
+
     # Release the collection from memory. It will be loaded lazily when the
     # enrichment handler is invoked.
     client.release_collection(collection_name)
