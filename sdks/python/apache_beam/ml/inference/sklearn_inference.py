@@ -229,6 +229,8 @@ def _default_pandas_inference_fn(
   vectorized_batch = pandas.concat(batch, axis=0)
   predictions = model.predict(vectorized_batch, **inference_args)
   _check_single_output(predictions)
+  if len(batch) == vectorized_batch.shape[0]:
+    return predictions, batch
   splits = [
       vectorized_batch.iloc[[i]] for i in range(vectorized_batch.shape[0])
   ]
