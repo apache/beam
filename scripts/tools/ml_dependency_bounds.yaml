@@ -26,10 +26,14 @@
 #   pypi           Project name used for https://pypi.org/pypi/<pypi>/json.
 #   pattern        Regex (multiline) that matches the requirement. The named
 #                  group "req" is the text that the script may rewrite.
-#   occurrence     Which match of the pattern in the file is this site
-#                  (1-based, in file order). Default 1.
+#   occurrence     Which match of the pattern (inside section, if set) is this
+#                  site (1-based). Default 1.
+#   section        Optional regex selecting a file substring. pattern and
+#                  occurrence then apply only inside that substring.
 #   role           "high" sites are updated. "low" sites are never edited.
 #   max_exclusive  Optional ceiling. The upper bound is never raised past it.
+#   allow_major    If true, a minor-capped bound may move into a newer major.
+#                  Default false.
 #   hold_reason    Reported when the site cannot move.
 #   follow         The id of an earlier site. The requirement becomes the
 #                  newest minor window that fits inside that site's upper bound.
@@ -57,13 +61,14 @@ renames:
 
 sites:
   # --- torch ---
-  # setup.py order: ml_base_core, torch extra, transformers extra, onnx extra.
+  # Matched inside each setup.py / tox section so adding unrelated torch lines
+  # elsewhere does not shift sites.
   - id: setup_torch_ml_base_core
     file: sdks/python/setup.py
     package: torch
     pypi: torch
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>torch>=[0-9.]+,<[0-9.]+)'
-    occurrence: 1
     role: high
     max_exclusive: '2.12.0'
     hold_reason: >-
@@ -74,16 +79,16 @@ sites:
     file: sdks/python/setup.py
     package: torch
     pypi: torch
+    section: "'torch':\\s*\\[[^\\]]*\\]"
     pattern: '(?<![\w-])(?P<req>torch>=[0-9.]+,<[0-9.]+)'
-    occurrence: 2
     role: high
 
   - id: setup_torch_transformers_extra
     file: sdks/python/setup.py
     package: torch
     pypi: torch
+    section: "(?s)'transformers':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>torch>=[0-9.]+,<[0-9.]+)'
-    occurrence: 3
     role: high
     max_exclusive: '2.12.0'
     hold_reason: >-
@@ -94,19 +99,19 @@ sites:
     file: sdks/python/setup.py
     package: torch
     pypi: torch
+    section: "(?s)'onnx':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>torch>=[0-9.]+,<[0-9.]+)'
-    occurrence: 4
     role: high
     max_exclusive: '2.12.0'
     hold_reason: >-
       torch 2.12 requires triton 3.7, which aborts when imported after
       tensorflow, and the onnx extra installs tensorflow.
 
-  # tox.ini order of "<factor>: torch" lines: pytorch 23, pytorch 214, onnx 119.
   - id: tox_torch_low
     file: sdks/python/tox.ini
     package: torch
     pypi: torch
+    section: '(?ms)^\[testenv:py\d+-pytorch-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>torch>=[0-9.]+,<[0-9.]+)'
     occurrence: 1
     role: low
@@ -115,6 +120,7 @@ sites:
     file: sdks/python/tox.ini
     package: torch
     pypi: torch
+    section: '(?ms)^\[testenv:py\d+-pytorch-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>torch>=[0-9.]+,<[0-9.]+)'
     occurrence: 2
     role: high
@@ -125,35 +131,35 @@ sites:
     file: sdks/python/tox.ini
     package: torch
     pypi: torch
+    section: '(?ms)^\[testenv:py\d+-pytorch-\d+\](?:(?!^\[).)*'
     pattern: '^[ \t]+(?P<req>torch>=[0-9.]+,<[0-9.]+)(?=\s*$)'
     role: high
     follow: setup_torch_torch_extra
     rename: pytorch
 
   # --- tensorflow ---
-  # setup.py order: ml_base_core, tensorflow extra, onnx extra.
   - id: setup_tensorflow_ml_base_core
     file: sdks/python/setup.py
     package: tensorflow
     pypi: tensorflow
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>tensorflow>=[0-9.]+,<[0-9.]+)'
-    occurrence: 1
     role: high
 
   - id: setup_tensorflow_extra
     file: sdks/python/setup.py
     package: tensorflow
     pypi: tensorflow
+    section: "(?s)'tensorflow':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>tensorflow>=[0-9.]+,<[0-9.]+)'
-    occurrence: 2
     role: high
 
   - id: setup_tensorflow_onnx_extra
     file: sdks/python/setup.py
     package: tensorflow
     pypi: tensorflow
+    section: "(?s)'onnx':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>tensorflow>=[0-9.]+,<[0-9.]+)'
-    occurrence: 3
     role: high
 
   - id: tox_tensorflow_common_deps
@@ -163,12 +169,11 @@ sites:
     pattern: "COMMON_DEPS = '(?P<req>tensorflow>=[0-9.]+,<[0-9.]+)"
     role: high
 
-  # tox.ini order of "<factor>: tensorflow" lines: 216, 221 (the onnx env line
-  # has no factor prefix and is not a site).
   - id: tox_tensorflow_low
     file: sdks/python/tox.ini
     package: tensorflow
     pypi: tensorflow
+    section: '(?ms)^\[testenv:py\d+-tensorflow-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>tensorflow>=[0-9.]+,<[0-9.]+)'
     occurrence: 1
     role: low
@@ -177,6 +182,7 @@ sites:
     file: sdks/python/tox.ini
     package: tensorflow
     pypi: tensorflow
+    section: '(?ms)^\[testenv:py\d+-tensorflow-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>tensorflow>=[0-9.]+,<[0-9.]+)'
     occurrence: 2
     role: high
@@ -187,6 +193,7 @@ sites:
     file: sdks/python/tox.ini
     package: tf-keras
     pypi: tensorflow
+    section: '(?ms)^\[testenv:py\d+-tensorflow-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>tf-keras>=[0-9.]+,<[0-9.]+)'
     occurrence: 2
     role: high
@@ -194,21 +201,22 @@ sites:
     rename: tensorflow
 
   # --- transformers ---
-  # setup.py order: ml_base_core, ml_cpu (not a site).
   - id: setup_transformers_ml_base_core
     file: sdks/python/setup.py
     package: transformers
     pypi: transformers
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>transformers>=[0-9.]+,<[0-9.]+)'
-    occurrence: 1
     role: high
 
   - id: setup_transformers_extra
     file: sdks/python/setup.py
     package: transformers
     pypi: transformers
+    section: "(?s)'transformers':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>transformers>=[0-9.]+,!=[0-9.*]+,<[0-9.]+)'
     role: high
+    allow_major: true
 
   - id: tox_transformers_latest
     file: sdks/python/tox.ini
@@ -223,6 +231,7 @@ sites:
     file: sdks/python/setup.py
     package: tokenizers
     pypi: tokenizers
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>tokenizers<[0-9.]+)'
     role: high
     max_exclusive: '0.23'
@@ -234,35 +243,36 @@ sites:
     file: sdks/python/setup.py
     package: tokenizers
     pypi: tokenizers
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>tokenizers>=[0-9.]+,<[0-9.]+)'
     role: high
     max_exclusive: '0.22.0'
     hold_reason: >-
-      tokenizers stays below 0.22 next to the transformers range in
-      ml_base_core, and the two can conflict.
+      tokenizers is capped below 0.22 next to transformers in ml_base_core
+      because the CLIP tokenizer still passes cls=.
 
   # --- onnx family: major cap in setup.py, floor raised in tox.ini ---
-  # setup.py order of onnx lines: ml_base_core, onnx extra.
   - id: setup_onnx_ml_base_core
     file: sdks/python/setup.py
     package: onnx
     pypi: onnx
+    section: '(?s)ml_base_core = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>onnx>=[0-9.]+,<[0-9.]+)'
-    occurrence: 1
     role: high
 
   - id: setup_onnx_extra
     file: sdks/python/setup.py
     package: onnx
     pypi: onnx
+    section: "(?s)'onnx':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>onnx>=[0-9.]+,<[0-9.]+)'
-    occurrence: 2
     role: high
 
   - id: setup_onnxruntime_extra
     file: sdks/python/setup.py
     package: onnxruntime
     pypi: onnxruntime
+    section: "(?s)'onnx':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>onnxruntime>=[0-9.]+,<[0-9.]+)'
     role: high
 
@@ -270,6 +280,7 @@ sites:
     file: sdks/python/setup.py
     package: skl2onnx
     pypi: skl2onnx
+    section: "(?s)'onnx':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>skl2onnx>=[0-9.]+,<[0-9.]+)'
     role: high
 
@@ -302,6 +313,7 @@ sites:
     file: sdks/python/setup.py
     package: xgboost
     pypi: xgboost
+    section: '(?s)xgboost_dependency = \[.*?\]'
     pattern: '(?<![\w-])(?P<req>xgboost>=[0-9.]+,<[0-9.]+)'
     role: high
 
@@ -312,11 +324,11 @@ sites:
     pattern: '^(?P<req>xgboost>=[0-9.]+,<[0-9.]+)'
     role: high
 
-  # tox.ini order of "<factor>: xgboost" lines: 200, 300.
   - id: tox_xgboost_low
     file: sdks/python/tox.ini
     package: xgboost
     pypi: xgboost
+    section: '(?ms)^\[testenv:py\d+-xgboost-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>xgboost>=[0-9.]+,<[0-9.]+)'
     occurrence: 1
     role: low
@@ -325,33 +337,33 @@ sites:
     file: sdks/python/tox.ini
     package: xgboost
     pypi: xgboost
+    section: '(?ms)^\[testenv:py\d+-xgboost-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>xgboost>=[0-9.]+,<[0-9.]+)'
     occurrence: 2
     role: high
 
   # --- tensorflow-transform ---
-  # setup.py spells the requirement tensorflow_transform. Order: ml_test, tft
-  # extra.
   - id: setup_tft_ml_test
     file: sdks/python/setup.py
     package: tensorflow-transform
     pypi: tensorflow-transform
+    section: "(?s)'ml_test':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>tensorflow_transform>=[0-9.]+,<[0-9.]+)'
-    occurrence: 1
     role: high
 
   - id: setup_tft_extra
     file: sdks/python/setup.py
     package: tensorflow-transform
     pypi: tensorflow-transform
+    section: "(?s)'tft':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>tensorflow_transform>=[0-9.]+,<[0-9.]+)'
-    occurrence: 2
     role: high
 
   - id: tox_tft_high
     file: sdks/python/tox.ini
     package: tensorflow-transform
     pypi: tensorflow-transform
+    section: '(?ms)^\[testenv:py\d+-tft-\d+\](?:(?!^\[).)*'
     pattern: '^[ \t]+(?P<req>tensorflow_transform>=[0-9.]+,<[0-9.]+)'
     role: high
     follow: setup_tft_extra
