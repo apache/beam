@@ -193,7 +193,6 @@ class CountCombineFn(core.CombineFn):
 class Top(object):
   """Combiners for obtaining extremal elements."""
 
-  # pylint: disable=no-self-argument
   @with_input_types(T)
   @with_output_types(list[T])
   class Of(CombinerWithoutDefaults):
