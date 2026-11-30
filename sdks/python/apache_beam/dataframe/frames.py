@@ -2089,6 +2089,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           return result
 
       agg_kwargs = kwargs.copy()
+      final_proxy = None
       if ((_is_associative(base_func) or _is_liftable_with_sum(base_func)) and
           singleton_reason is None):
 
@@ -2119,6 +2120,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           # pre_aggregate gives an empty Series for the (empty) proxy, keep
           # the proxy that to_series gives instead.
           intermediate_proxy = to_series(self._expr.proxy())
+          # min and max of the empty proxy give NaN, so compute the final
+          # proxy from a non-empty sample of the same dtype instead.
+          sample = _proxy_sample(self._expr.proxy())
+          if sample is not None:
+            final_proxy = sample.agg(func, *args, **kwargs)
         else:
           pre_aggregate = to_series
           intermediate_proxy = None
@@ -2151,6 +2157,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
             expressions.ComputedExpression(
                 f'post_aggregate_{base_func}',
                 lambda s: s.agg(agg_func, *args, **agg_kwargs), [intermediate],
+                proxy=final_proxy,
                 preserves_partition_by=partitionings.Singleton(),
                 requires_partition_by=partitionings.Singleton(
                     reason=singleton_reason)))
@@ -4826,6 +4833,17 @@ def _check_str_or_np_builtin(agg_func, func_list):
   return agg_func in func_list or (
       getattr(agg_func, '__name__', None) in func_list
       and agg_func.__module__ in ('numpy', 'builtins'))
+
+def _proxy_sample(proxy):
+  """Returns a one row Series with the dtype and name of the given Series
+  proxy, or None if the dtype has no obvious sample value (object and
+  categorical dtypes)."""
+  if proxy.dtype == object or isinstance(proxy.dtype, pd.CategoricalDtype):
+    return None
+  try:
+    return pd.Series([0], name=proxy.name).astype(proxy.dtype)
+  except (TypeError, ValueError):
+    return None
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """

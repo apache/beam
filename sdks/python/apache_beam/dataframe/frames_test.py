@@ -2227,15 +2227,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda s: s.agg(agg_method),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda s: s.agg(agg_method), s, nonparallel=nonparallel)
 
   # corr, cov on Series require an other argument
   # Series.size is a property
@@ -2246,15 +2238,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda s: getattr(s, agg_method)(),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda s: getattr(s, agg_method)(), s, nonparallel=nonparallel)
 
   @parameterized.expand(frames.ALL_AGGREGATIONS)
   def test_dataframe_agg(self, agg_method):
@@ -2262,15 +2247,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda df: df.agg(agg_method),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda df: df.agg(agg_method), df, nonparallel=nonparallel)
 
   # DataFrame.size is a property
   @parameterized.expand(sorted(set(frames.ALL_AGGREGATIONS) - set(['size'])))
@@ -2279,15 +2256,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda df: getattr(df, agg_method)(),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda df: getattr(df, agg_method)(), df, nonparallel=nonparallel)
 
   def test_series_agg_modes(self):
     s = pd.Series(list(range(16)))
@@ -2330,21 +2300,18 @@ class AggregationTest(_AbstractFrameTest):
         'int': pd.array([None, 5, None, 2], dtype='Int64'),
         'str': pd.array([None, 'b', None, 'a'], dtype='string'),
     })
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
     for column in df.columns:
       with self.subTest(column=column):
         s = df[column]
-        self._run_test(lambda s: s.min(), s, check_proxy=False)
-        self._run_test(lambda s: s.max(), s, check_proxy=False)
-        self._run_test(lambda s: s.agg(['min', 'max']), s, check_proxy=False)
+        self._run_test(lambda s: s.min(), s)
+        self._run_test(lambda s: s.max(), s)
+        self._run_test(lambda s: s.agg(['min', 'max']), s)
+        # Both results are NA here, and pandas infers the dtype of the
+        # result from those NA values, which the proxy can't know.
         self._run_test(
             lambda s: s.agg(['min', 'max'], skipna=False), s, check_proxy=False)
-    self._run_test(lambda df: df.min(numeric_only=False), df, check_proxy=False)
-    self._run_test(
-        lambda df: df.max(skipna=False, numeric_only=False),
-        df,
-        check_proxy=False)
+    self._run_test(lambda df: df.min(numeric_only=False), df)
+    self._run_test(lambda df: df.max(skipna=False, numeric_only=False), df)
 
   @unittest.skipIf(PD_VERSION >= (2, 0), "level argument removed in Pandas 2")
   def test_series_agg_level(self):
