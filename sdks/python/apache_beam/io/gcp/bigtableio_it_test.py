@@ -51,11 +51,50 @@ except ImportError as e:
   GoogleAPICallError = None
 
 
+_BIGTABLE_TEST_ZONES = (
+    'us-central1-a',
+    'us-central1-b',
+    'us-central1-c',
+    'us-central1-f',
+    'us-east1-b',
+)
+
+
 def instance_prefix(instance):
   datestr = "".join(filter(str.isdigit, str(datetime.now(timezone.utc).date())))
   instance_id = '%s-%s-%s' % (instance, datestr, secrets.token_hex(4))
   assert len(instance_id) < 34, "instance id length needs to be within [6, 33]"
   return instance_id
+
+
+def _create_instance_with_zone_fallback(admin_client, display_name, project):
+  """Creates a development Bigtable instance, falling back across zones."""
+  for i, zone in enumerate(_BIGTABLE_TEST_ZONES):
+    instance_id = instance_prefix(display_name)
+    bt_instance = admin_client.instance(
+        instance_id,
+        display_name=display_name,
+        instance_type=instance.Instance.Type.DEVELOPMENT)
+    cluster = bt_instance.cluster("test-cluster", zone)
+    try:
+      operation = bt_instance.create(clusters=[cluster])
+      operation.result(timeout=500)
+      _LOGGER.info(
+          "Created instance [%s] in project [%s] (zone %s)",
+          bt_instance.instance_id,
+          project,
+          zone)
+      return bt_instance
+    except Exception as exn:
+      msg = str(exn).lower()
+      if i < len(_BIGTABLE_TEST_ZONES) - 1 and (
+          'sold out' in msg or 'not enough servers' in msg or
+          'zone_resource_pool_exhausted' in msg):
+        _LOGGER.warning(
+            "Bigtable zone %s unavailable (%s); trying next zone.", zone, exn)
+        continue
+      raise
+  raise RuntimeError("No Bigtable test zones configured.")
 
 
 @pytest.mark.uses_gcp_java_expansion_service
@@ -75,21 +114,10 @@ class TestReadFromBigtableIT(unittest.TestCase):
     self.args = self.test_pipeline.get_full_options_as_args()
     self.project = self.test_pipeline.get_option('project')
 
-    instance_id = instance_prefix(self.INSTANCE)
-
     self.client = client.Client(admin=True, project=self.project)
-    # create cluster and instance
-    self.instance = self.client.instance(
-        instance_id,
-        display_name=self.INSTANCE,
-        instance_type=instance.Instance.Type.DEVELOPMENT)
-    cluster = self.instance.cluster("test-cluster", "us-central1-a")
-    operation = self.instance.create(clusters=[cluster])
-    operation.result(timeout=500)
-    _LOGGER.info(
-        "Created instance [%s] in project [%s]",
-        self.instance.instance_id,
-        self.project)
+    # create cluster and instance, falling back across zones on stockout
+    self.instance = _create_instance_with_zone_fallback(
+        self.client, self.INSTANCE, self.project)
 
     # create table inside instance
     self.table = self.instance.table(self.TABLE_ID)
@@ -179,21 +207,10 @@ class TestWriteToBigtableXlangIT(unittest.TestCase):
     cls.project = cls.test_pipeline.get_option('project')
     cls.args = cls.test_pipeline.get_full_options_as_args()
 
-    instance_id = instance_prefix(cls.INSTANCE)
-
     cls.client = client.Client(admin=True, project=cls.project)
-    # create cluster and instance
-    cls.instance = cls.client.instance(
-        instance_id,
-        display_name=cls.INSTANCE,
-        instance_type=instance.Instance.Type.DEVELOPMENT)
-    cluster = cls.instance.cluster("test-cluster", "us-central1-a")
-    operation = cls.instance.create(clusters=[cluster])
-    operation.result(timeout=500)
-    _LOGGER.warning(
-        "Created instance [%s] in project [%s]",
-        cls.instance.instance_id,
-        cls.project)
+    # create cluster and instance, falling back across zones on stockout
+    cls.instance = _create_instance_with_zone_fallback(
+        cls.client, cls.INSTANCE, cls.project)
 
   def setUp(self):
     # create table inside instance
