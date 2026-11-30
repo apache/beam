@@ -1054,6 +1054,8 @@ class PerWindowInvoker(DoFnInvoker):
         args_for_process[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process = kwargs_for_process or {}
 
@@ -1146,6 +1148,8 @@ class PerWindowInvoker(DoFnInvoker):
         args_for_process_batch[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process_batch[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process_batch = kwargs_for_process_batch or {}
 
