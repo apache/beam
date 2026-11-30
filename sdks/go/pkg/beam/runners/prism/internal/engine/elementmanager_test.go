@@ -1128,3 +1128,34 @@ func TestElementManager_ClearProcessingTimeTimer(t *testing.T) {
 		}
 	})
 }
+
+func TestAggregateBuildProcessingTimeBundle_GarbageCollectedWindow(t *testing.T) {
+	em := NewElementManager(Config{})
+	ss := makeStageState("agg", nil, nil, nil)
+	ss.kind = &aggregateStageKind{}
+	ss.strat = WinStrat{}
+	ss.input = mtime.EndOfGlobalWindowTime + 1
+
+	win := window.GlobalWindow{}
+	timer := element{
+		window:        win,
+		timestamp:     mtime.FromMilliseconds(10),
+		holdTimestamp: mtime.FromMilliseconds(10),
+		keyBytes:      []byte("k"),
+		family:        "trigger",
+		tag:           "pt",
+	}
+	ss.processingTimeTimers.Persist(mtime.FromMilliseconds(100), timer, map[mtime.Time]int{})
+
+	// Leave ss.state[LinkID{}][win] absent (as after watermark-driven window GC).
+	toProcess, _, _, _, panes, _, pendingAdj := ss.kind.buildProcessingTimeBundle(ss, em, mtime.FromMilliseconds(200))
+	if len(toProcess) != 0 {
+		t.Errorf("toProcess len = %d, want 0", len(toProcess))
+	}
+	if len(panes) != 0 {
+		t.Errorf("panes len = %d, want 0", len(panes))
+	}
+	if pendingAdj != 0 {
+		t.Errorf("pendingAdj = %d, want 0", pendingAdj)
+	}
+}

@@ -2311,7 +2311,12 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 		// triggers don't hold back the watermark, so no holds are in the triggered bundle.
 		var pendingAdjustment int
 		var elems []element
-		state := ss.state[LinkID{}][e.window][string(e.keyBytes)]
+		winState, ok := ss.state[LinkID{}][e.window]
+		if !ok {
+			// Window state was already garbage-collected after watermark completion; ignore stale timer.
+			return toProcess, panesInBundle, 0
+		}
+		state := winState[string(e.keyBytes)]
 		endOfWindowReached := e.window.MaxTimestamp() < ss.input
 		ready := ss.strat.IsTriggerReady(triggerInput{
 			newElementCount:    0,
@@ -2326,7 +2331,7 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 			elems, pendingAdjustment = ss.buildTriggeredBundle(em, string(e.keyBytes), e.window)
 			toProcess = append(toProcess, elems...)
 
-			ss.state[LinkID{}][e.window][string(e.keyBytes)] = state
+			winState[string(e.keyBytes)] = state
 
 			panesInBundle = append(panesInBundle, bundlePane{})
 		}
