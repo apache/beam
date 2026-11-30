@@ -35,6 +35,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -328,26 +329,16 @@ public class StreamingEngineWorkCommitterTest {
 
               @Override
               public RequestBatcher batcher() {
-                return new RequestBatcher() {
-                  @Override
-                  public boolean commitWorkItem(
-                      String computation,
-                      WorkItemCommitRequest request,
-                      Consumer<Windmill.CommitStatus> onDone) {
-                    return false;
-                  }
-
-                  @Override
-                  public boolean commitMultiKeyWorkItem(
-                      String computation,
-                      Windmill.MultiKeyWorkItemCommitRequest request,
-                      Consumer<Windmill.CommitStatus> onDone) {
-                    return false;
-                  }
-
-                  @Override
-                  public void flush() {}
-                };
+                // Block until workCommitter.stop() sets isRunning=false and interrupts the sender
+                // thread, avoiding an AssertionError from commitWorkItem() returning false while
+                // isRunning is still true.
+                try {
+                  new CountDownLatch(1).await();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException("Interrupted during shutdown", e);
+                }
+                throw new AssertionError("Unreachable");
               }
 
               @Override
