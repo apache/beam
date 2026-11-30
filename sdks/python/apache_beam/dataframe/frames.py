@@ -1484,6 +1484,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           f"got {op!r}.")
 
     def compute_idx(s):
+      # pandas raises on an empty partition, and on an all-NA one for some
+      # dtypes (e.g. datetime). One NA row is enough for the final step to
+      # give the same result, for skipna=True and skipna=False.
+      if s.isna().all():
+        return s.iloc[:1]
       index = func(s, **kwargs)
       if pd.isna(index):
         return s
@@ -4160,7 +4165,20 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     columns_dtype = self._expr.proxy().columns.dtype
 
     def compute_idx(df):
-      indexes = func(df, **kwargs).unique()
+      # pandas raises on an empty partition, and on an all-NA column for some
+      # dtypes (e.g. datetime). Reduce only the other columns. Each row passed
+      # on holds an NA for every all-NA column, which is enough for the final
+      # step to give the same result, for skipna=True and skipna=False.
+      all_na = df.isna().all()
+      if all_na.all():
+        return df.iloc[:1]
+      if all_na.any():
+        indexes = func(df.loc[:, ~all_na.to_numpy()], **kwargs).unique()
+      else:
+        indexes = func(df, **kwargs).unique()
+      if len(indexes) == 0:
+        # e.g. numeric_only=True and every numeric column is all-NA here.
+        return df.iloc[:1]
       if pd.isna(indexes).any():
         return df
       else:
@@ -4719,14 +4737,36 @@ def _unliftable_agg(meth):
 
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)
+
+    def grouped(df):
+      return project(
+          df.groupby(
+              level=list(range(df.index.nlevels)),
+              group_keys=group_keys,
+              **groupby_kwargs))
+
+    grouped_proxy = grouped(self._ungrouped.proxy())
+    proxy = getattr(grouped_proxy, agg_name)(**kwargs)
+    if agg_name == 'skew':
+      # pandas keeps the integer/bool dtype of an empty input, but the skew of
+      # integer/bool data is computed as float64.
+      if isinstance(proxy, pd.DataFrame):
+        proxy = proxy.astype({
+            col: 'float64'
+            for col, dtype in proxy.dtypes.items() if dtype.kind in 'iub'
+        })
+      elif proxy.dtype.kind in 'iub':
+        proxy = proxy.astype('float64')
+    elif agg_name == 'describe':
+      # pandas drops the names (and levels) of the group keys when describing
+      # an empty input.
+      proxy.index = grouped_proxy.size().index[:0]
+
     post_agg = expressions.ComputedExpression(
         agg_name,
-        lambda df: getattr(project(
-            df.groupby(level=list(range(df.index.nlevels)),
-                       group_keys=group_keys,
-                       **groupby_kwargs),
-        ), agg_name)(**kwargs),
+        lambda df: getattr(grouped(df), agg_name)(**kwargs),
         [self._ungrouped],
+        proxy=proxy,
         requires_partition_by=(partitionings.Singleton(reason=(
             "Aggregations grouped by a categorical column are not currently "
             "parallelizable (https://github.com/apache/beam/issues/21827)."

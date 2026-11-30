@@ -139,6 +139,22 @@ A     B
           file_naming=fileio.single_file_naming('out.csv'))
     self.assertEqual(glob.glob(output + '*'), [output + 'out.csv'])
 
+  def test_num_shards_with_one_batch(self):
+    data = pd.DataFrame({
+        'label': [str(i) for i in range(10)], 'rank': range(10)
+    })
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_csv(output + 'out', num_shards=3, index=False)
+    files = sorted(glob.glob(output + 'out*'))
+    self.assertEqual([os.path.basename(f) for f in files],
+                     ['out-0000%d-of-00003' % i for i in range(3)])
+    shards = [pd.read_csv(f, dtype={'label': str}) for f in files]
+    self.assertTrue(all(len(shard) for shard in shards))
+    pd.testing.assert_frame_equal(
+        pd.concat(shards).sort_values('rank').reset_index(drop=True), data)
+
   @pytest.mark.uses_pyarrow
   @unittest.skipIf(
       PD_VERSION >= (1, 4) and PYARROW_VERSION < (1, 0),
@@ -425,6 +441,29 @@ X     , c1, c2
             read_truncated_csv(split, len(contents)),
         ])
         assert_frame_equal(expected, split_at_header)
+
+      first_record_end = contents.index('b2') + 3
+      for split in range(header_end + 1, first_record_end):
+        mid = read_truncated_csv(split, first_record_end)
+        self.assertTrue(mid.empty)
+        split_at_record_boundary = pd.concat([
+            read_truncated_csv(0, split),
+            mid,
+            read_truncated_csv(first_record_end, len(contents)),
+        ])
+        assert_frame_equal(expected, split_at_record_boundary)
+
+      second_record_end = contents.index('c2') + 3
+      left = read_truncated_csv(0, second_record_end)
+      right = read_truncated_csv(second_record_end, len(contents))
+      self.assertNotIn('    e0', left.index)
+      self.assertEqual(right.index[0], '    e0')
+      assert_frame_equal(expected, pd.concat([left, right]))
+      for split in range(contents.index('X') + 1, second_record_end):
+        mid = read_truncated_csv(split, second_record_end)
+        self.assertTrue(mid.empty)
+        assert_frame_equal(
+            expected, pd.concat([read_truncated_csv(0, split), mid, right]))
 
   def test_file_not_found(self):
     with self.assertRaisesRegex(FileNotFoundError, r'/tmp/fake_dir/\*\*'):
