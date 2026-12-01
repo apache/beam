@@ -691,7 +691,8 @@ def beam_schema_to_avro_schema(
 
 
 def unnest_primitive_type(
-    beam_type: schema_pb2.FieldType, defined_names: Optional[set] = None):
+    beam_type: schema_pb2.FieldType,
+    defined_names: Optional[set] = None) -> _AvroSchemaType:
   """unnests beam types that map to avro primitives or unions.
       
       if mapping to a avro primitive or a union, don't nest the field type

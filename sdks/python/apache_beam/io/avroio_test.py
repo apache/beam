@@ -27,11 +27,11 @@ import re
 import shutil
 import tempfile
 import unittest
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
-from typing import Mapping
 from typing import NamedTuple
 from typing import Optional
-from typing import Sequence
 
 import fastavro
 import hamcrest as hc
