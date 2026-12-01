@@ -219,6 +219,22 @@ with beam.Pipeline(options) as p:
     ...
 {{< /highlight >}}
 
+{{< paragraph class="language-java" >}}To run a Java pipeline on the portable Spark runner, first start the JobService with `docker run --net=host apache/beam_spark_job_server:latest` (or `./gradlew :runners:spark:3:job-server:runShadow` from Beam source code). Then pass these pipeline options to your pipeline: `--runner=PortableRunner`, `--jobEndpoint=localhost:8099` (the address the JobService listens on by default), and `--defaultEnvironmentType=LOOPBACK`. For example:{{< /paragraph >}}
+
+{{< highlight java >}}
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.options.PipelineOptions;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
+
+// Run with: --runner=PortableRunner --jobEndpoint=localhost:8099 --defaultEnvironmentType=LOOPBACK
+PipelineOptions options = PipelineOptionsFactory.fromArgs(args).create();
+Pipeline p = Pipeline.create(options);
+// ... apply transforms ...
+p.run().waitUntilFinish();
+{{< /highlight >}}
+
+{{< paragraph class="language-java" >}}As with Python, `LOOPBACK` is only intended for local testing.{{< /paragraph >}}
+
 ### Running on a pre-deployed Spark cluster
 
 Deploying your Beam pipeline on a cluster that already has a Spark deployment (Spark classes are available in container classpath) does not require any additional dependencies.
