@@ -517,17 +517,22 @@ public class LogicalTypesTest {
   public void testDateTimePrecision() {
     LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
     assertEquals(nanos, DateTime.NANOS.toInputType(DateTime.NANOS.toBaseType(nanos)));
-    // SqlTypes.DATETIME is micros, so it refuses finer digits, as Timestamp does.
-    assertEquals(6, (int) SqlTypes.DATETIME.getArgument());
-    assertThrows(IllegalStateException.class, () -> SqlTypes.DATETIME.toBaseType(nanos));
-    Row micros = SqlTypes.DATETIME.toBaseType(nanos.withNano(123_456_000));
+    // SqlTypes.DATETIME has no precision, so it keeps every digit.
+    assertEquals("", SqlTypes.DATETIME.getArgument());
+    assertEquals(nanos, SqlTypes.DATETIME.toInputType(SqlTypes.DATETIME.toBaseType(nanos)));
+    // A precision refuses finer digits, as Timestamp does.
+    assertEquals(6, (int) DateTime.MICROS.getArgument());
+    assertThrows(IllegalStateException.class, () -> DateTime.MICROS.toBaseType(nanos));
+    Row micros = DateTime.MICROS.toBaseType(nanos.withNano(123_456_000));
     assertEquals(51_254_123_456_000L, (long) micros.getInt64(DateTime.TIME_FIELD_NAME));
     // Finer digits arriving to decode mean corrupt data.
     Row corrupt =
         Row.withSchema(DateTime.DATETIME_SCHEMA).addValues(18487L, 51_254_123_456_001L).build();
-    assertThrows(IllegalArgumentException.class, () -> SqlTypes.DATETIME.toInputType(corrupt));
+    assertThrows(IllegalArgumentException.class, () -> DateTime.MICROS.toInputType(corrupt));
     assertThrows(IllegalArgumentException.class, () -> DateTime.of(10));
     assertThrows(IllegalArgumentException.class, () -> DateTime.of(-1));
+    assertEquals("", DateTime.of("").getArgument());
+    assertThrows(IllegalArgumentException.class, () -> DateTime.of("6"));
   }
 
   @Test
@@ -543,8 +548,8 @@ public class LogicalTypesTest {
     try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(serialized))) {
       dateTime = (DateTime) in.readObject();
     }
-    assertEquals(6, (int) dateTime.getArgument());
-    LocalDateTime micros = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_000);
-    assertEquals(micros, dateTime.toInputType(dateTime.toBaseType(micros)));
+    assertEquals("", dateTime.getArgument());
+    LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
+    assertEquals(nanos, dateTime.toInputType(dateTime.toBaseType(nanos)));
   }
 }

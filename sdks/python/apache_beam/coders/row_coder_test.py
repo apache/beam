@@ -262,8 +262,9 @@ class RowCoderTest(unittest.TestCase):
 
   def test_java_datetime_bytes(self):
     # Bytes from the Java SDK's RowCoder for a SqlTypes.DATETIME field, read
-    # with the schema older SDKs send, minus the Java-serialized payload. Their
-    # STRING "" argument means micros.
+    # with the schema that older SDKs send, minus the Java-serialized payload.
+    # Its STRING "" argument means no precision, so digits finer than a
+    # microsecond are kept.
     schema = schema_pb2.Schema(
         id="java_datetime",
         fields=[
@@ -297,6 +298,9 @@ class RowCoderTest(unittest.TestCase):
         # 2020-08-13T14:14:14.123456
         (b'\x01\x00\x02\x00\xb7\x90\x01\x80\xcc\xc9\xbe\xd8\xd3\x0b',
          DateTime(18487, 51254123456, 6)),
+        # 2020-08-13T14:14:14.123456789
+        (b'\x01\x00\x02\x00\xb7\x90\x01\x95\xd2\xc9\xbe\xd8\xd3\x0b',
+         DateTime(18487, 51254123456789, 9)),
         # 1969-12-31T23:59:59.999999
         (
             b'\x01\x00\x02\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01'

@@ -55,6 +55,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UnknownLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
@@ -444,6 +445,44 @@ public class SchemaTranslationTest {
     }
   }
 
+  /** Tests exchanging a DateTime with SDKs from before it was standard, up to Beam 2.78. */
+  @RunWith(JUnit4.class)
+  public static class LegacyDateTimeTest {
+
+    @Test
+    public void readsArgument() {
+      // Those SDKs send this argument.
+      FieldType type = FieldType.logicalType(SqlTypes.DATETIME);
+      SchemaApi.FieldType proto =
+          SchemaApi.FieldType.newBuilder()
+              .setLogicalType(
+                  LogicalType.newBuilder()
+                      .setUrn(type.getLogicalType().getIdentifier())
+                      .setRepresentation(
+                          SchemaTranslation.fieldTypeToProto(
+                              type.getLogicalType().getBaseType(), false, false))
+                      .setArgumentType(
+                          SchemaTranslation.fieldTypeToProto(FieldType.STRING, false, false))
+                      .setArgument(SchemaTranslation.fieldValueToProto(FieldType.STRING, "")))
+              .build();
+
+      assertThat(SchemaTranslation.fieldTypeFromProto(proto), equalTo(type));
+    }
+
+    @Test
+    public void writesPayload() {
+      // Those SDKs rebuild the type from its payload.
+      SchemaApi.FieldType proto =
+          SchemaTranslation.fieldTypeToProto(FieldType.logicalType(SqlTypes.DATETIME), true, false);
+
+      DateTime payload =
+          (DateTime)
+              SerializableUtils.deserializeFromByteArray(
+                  proto.getLogicalType().getPayload().toByteArray(), "DateTime");
+      assertThat(payload.getArgument(), equalTo((Object) ""));
+    }
+  }
+
   /** Test schema translation of logical types. */
   @RunWith(Parameterized.class)
   public static class LogicalTypesTest {
@@ -468,6 +507,7 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(Timestamp.of(4)))
           .add(FieldType.logicalType(Timestamp.of(5)))
           .add(FieldType.logicalType(DateTime.MILLIS))
+          .add(FieldType.logicalType(DateTime.MICROS))
           .add(FieldType.logicalType(DateTime.NANOS))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))

@@ -26,6 +26,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.values.Row;
 
@@ -41,8 +42,9 @@ import org.apache.beam.sdk.values.Row;
  * same as the base type of {@link Time}, which is a Long that represents a count of time in
  * nanoseconds.
  *
- * <p>The precision is the number of digits in the fraction of a second, from 0 to 9, and defaults
- * to 6. {@link #toBaseType} refuses a value with finer digits.
+ * <p>The precision is the number of digits in the fraction of a second, from 0 to 9. A DateTime
+ * with a precision refuses values with finer digits. A DateTime without one, like {@link
+ * SqlTypes#DATETIME}, keeps every digit.
  */
 public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
   // The UID from before DateTime had a precision, so instances that earlier versions serialized
@@ -60,18 +62,19 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
       Schema.builder().addInt64Field(DATE_FIELD_NAME).addInt64Field(TIME_FIELD_NAME).build();
 
   static final int MAX_PRECISION = 9;
-  static final int DEFAULT_PRECISION = 6;
 
   public static final DateTime MILLIS = DateTime.of(3);
   public static final DateTime MICROS = DateTime.of(6);
   public static final DateTime NANOS = DateTime.of(9);
 
+  // Both are 0 without a precision. Instances serialized before DateTime had one also read as 0.
   private final int precision;
   private final int scalingFactor;
 
-  /** A DateTime with the default precision, 6. */
+  /** A DateTime without a precision, which keeps every digit. */
   public DateTime() {
-    this(DEFAULT_PRECISION);
+    this.precision = 0;
+    this.scalingFactor = 0;
   }
 
   private DateTime(int precision) {
@@ -88,9 +91,19 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
     return new DateTime(precision);
   }
 
-  // Instances that earlier versions serialized have neither field set, and they meant micros.
-  private Object readResolve() {
-    return scalingFactor == 0 ? MICROS : this;
+  /**
+   * Reads the STRING argument that a DateTime without a precision has. It's always empty, and Beam
+   * 2.78 and earlier send it too.
+   */
+  @Internal
+  public static DateTime of(String argument) {
+    checkArgument(
+        argument.isEmpty(), "DateTime's STRING argument must be empty, but was %s.", argument);
+    return new DateTime();
+  }
+
+  private boolean hasPrecision() {
+    return scalingFactor != 0;
   }
 
   @Override
@@ -100,12 +113,12 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
 
   @Override
   public Schema.FieldType getArgumentType() {
-    return Schema.FieldType.INT32;
+    return hasPrecision() ? Schema.FieldType.INT32 : Schema.FieldType.STRING;
   }
 
   @Override
-  public Integer getArgument() {
-    return precision;
+  public Object getArgument() {
+    return hasPrecision() ? precision : "";
   }
 
   @Override
@@ -117,7 +130,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
   public Row toBaseType(LocalDateTime input) {
     long nanoOfDay = input.toLocalTime().toNanoOfDay();
     checkState(
-        nanoOfDay % scalingFactor == 0,
+        !hasPrecision() || nanoOfDay % scalingFactor == 0,
         "DateTime logical type was configured with precision %s, but encountered %s, which has "
             + "finer digits.",
         precision,
@@ -134,7 +147,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
             base.getInt64(TIME_FIELD_NAME),
             "While trying to convert to LocalDateTime: Row missing time field");
     checkArgument(
-        nanoOfDay % scalingFactor == 0,
+        !hasPrecision() || nanoOfDay % scalingFactor == 0,
         "While trying to convert to LocalDateTime: time field %s has digits finer than precision "
             + "%s. This likely indicates data corruption or a precision mismatch.",
         nanoOfDay,

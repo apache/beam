@@ -240,8 +240,10 @@ public class SchemaTranslation {
                         fieldValueToProto(
                             logicalType.getArgumentType(), logicalType.getArgument()));
           }
-          // No need to embed serialized bytes to payload for standard (known) logical type
-          if (!isStandard && serializeLogicalType) {
+          // No need to embed serialized bytes to payload for standard (known) logical type, except
+          // DateTime. SDKs up to Beam 2.78, for which it isn't standard, rebuild it from the
+          // payload.
+          if ((!isStandard || identifier.equals(DateTime.IDENTIFIER)) && serializeLogicalType) {
             logicalTypeBuilder =
                 logicalTypeBuilder.setPayload(
                     ByteString.copyFrom(SerializableUtils.serializeToByteArray(logicalType)));

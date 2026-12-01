@@ -907,9 +907,10 @@ class DateTimeLogicalTypeTest(unittest.TestCase):
   def test_typehints(self):
     logical_type = typing_to_runner_api(DateTime).logical_type
     self.assertEqual(logical_type.urn, 'beam:logical_type:datetime:v1')
-    # Precision 6, the same type as Java's SqlTypes.DATETIME.
-    self.assertEqual(logical_type.argument_type.atomic_type, schema_pb2.INT32)
-    self.assertEqual(logical_type.argument.atomic_value.int32, 6)
+    # No precision, the same type as Java's SqlTypes.DATETIME.
+    self.assertEqual(logical_type.argument_type.atomic_type, schema_pb2.STRING)
+    self.assertTrue(logical_type.HasField('argument'))
+    self.assertEqual(logical_type.argument.atomic_value.string, '')
     self.assertEqual(
         [(f.name, f.type.atomic_type)
          for f in logical_type.representation.row_type.schema.fields],
@@ -930,12 +931,23 @@ class DateTimeLogicalTypeTest(unittest.TestCase):
         proto.argument.CopyFrom(schema_pb2.FieldValue(atomic_value=argument))
       return schemas.LogicalType.from_runner_api(proto)
 
-    # Older SDKs send a STRING "" argument, or none, and both mean micros.
-    self.assertEqual(from_proto().argument(), 6)
-    self.assertEqual(
-        from_proto(schema_pb2.STRING,
-                   schema_pb2.AtomicTypeValue(string='')).argument(),
-        6)
+    # A STRING "" argument, or none, means no precision, which keeps every
+    # digit. A value without digits finer than a microsecond reads as micros.
+    for unused in [
+        from_proto(),
+        from_proto(schema_pb2.STRING, schema_pb2.AtomicTypeValue(string='')),
+    ]:
+      self.assertEqual(unused.argument(), '')
+      self.assertEqual(unused.argument_type(), str)
+      for time, expected in [
+          (51_254_123_456_000, DateTime(18487, 51_254_123_456, 6)),
+          (51_254_123_456_789, DateTime(18487, 51_254_123_456_789, 9)),
+      ]:
+        value = unused.to_language_type(
+            schemas.DateTimeRepresentation(np.int64(18487), np.int64(time)))
+        self.assertEqual(value, expected)
+        self.assertEqual(value.precision(), expected.precision())
+        self.assertEqual(unused.to_representation_type(value), (18487, time))
     nanos = from_proto(schema_pb2.INT32, schema_pb2.AtomicTypeValue(int32=9))
     self.assertIsInstance(nanos, schemas.DateTimeLogicalType)
     self.assertEqual(nanos.argument(), 9)

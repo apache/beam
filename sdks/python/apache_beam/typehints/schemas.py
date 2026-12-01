@@ -1256,14 +1256,17 @@ class DateTimeLogicalType(LogicalType[DateTime,
   ``Date`` counts days since 1970-01-01. ``Time`` counts nanoseconds since
   midnight, whatever the precision.
 
-  The argument is a precision from 0 to 9 and defaults to 6, like Java's
-  ``SqlTypes.DATETIME``.
+  The argument is an optional precision from 0 to 9. With one, a value with
+  finer digits is refused. Without one, like Java's ``SqlTypes.DATETIME``, every
+  digit is kept, and a value reads as nanos only if it has digits finer than a
+  microsecond.
   """
   def __init__(
       self, precision: Optional[Union[int, np.integer, str]] = None) -> None:
-    # Older SDKs send a STRING "" argument, or none, and both mean micros.
+    self._precision: Optional[int] = None
+    # A STRING "" argument, or none, means no precision.
     if precision is None or precision == '':
-      precision = DateTime.MICROS_PRECISION
+      return
     # The argument arrives as np.int32 when decoded from a schema proto.
     if not isinstance(precision, (int, np.integer)):
       raise ValueError(
@@ -1287,12 +1290,13 @@ class DateTimeLogicalType(LogicalType[DateTime,
   def representation_type(cls):
     return DateTimeRepresentation
 
-  @classmethod
-  def argument_type(cls):
-    return np.int32
+  # An instance method, because the argument's type depends on whether there is
+  # a precision. Without one, it stays the unused STRING that Java always sent.
+  def argument_type(self):
+    return str if self._precision is None else np.int32
 
   def argument(self):
-    return self._precision
+    return '' if self._precision is None else self._precision
 
   @classmethod
   def _from_typing(cls, typ):
@@ -1303,7 +1307,8 @@ class DateTimeLogicalType(LogicalType[DateTime,
       raise TypeError(
           'Expected a DateTime, but got %r. Use DateTime.from_datetime to '
           'convert a datetime.datetime.' % (value, ))
-    value = value.to_precision(self._precision)
+    if self._precision is not None:
+      value = value.to_precision(self._precision)
     return DateTimeRepresentation(
         value.epoch_day(),
         value.to_precision(DateTime.NANOS_PRECISION).time_of_day())
@@ -1314,12 +1319,18 @@ class DateTimeLogicalType(LogicalType[DateTime,
       raise ValueError(
           'Invalid Time %d for DateTime: it must count nanoseconds within a '
           'day.' % nanos)
-    scale = 10**(DateTime.NANOS_PRECISION - self._precision)
+    precision = self._precision
+    if precision is None:
+      # Micros hold the value unless it has finer digits.
+      precision = DateTime.MICROS_PRECISION
+      if nanos % 1000:
+        precision = DateTime.NANOS_PRECISION
+    scale = 10**(DateTime.NANOS_PRECISION - precision)
     if nanos % scale:
       raise ValueError(
           'Invalid Time %d for DateTime with precision %d.' %
-          (nanos, self._precision))
-    return DateTime(int(value.Date), nanos // scale, self._precision)
+          (nanos, precision))
+    return DateTime(int(value.Date), nanos // scale, precision)
 
 
 @LogicalType._register_internal
