@@ -30,6 +30,24 @@ pluginManagement {
         if (useMirror) {
             maven { url = uri(mavenCentralMirrorUrl!!) }
         }
+        if (isCi) {
+            // com.github.jk1:gradle-license-report:1.16 includes the Gradle metadata marker in
+            // its POM, but its .module file is missing on plugins.gradle.org/m2 and 303-redirects
+            // to repo.maven.apache.org (which returns HTTP 429 on shared GitHub-hosted runner NAT
+            // IPs). Resolve its POM and JAR directly from plugins.gradle.org without .module probes.
+            maven {
+                url = uri("https://plugins.gradle.org/m2/")
+                metadataSources {
+                    mavenPom()
+                    artifact()
+                    ignoreGradleMetadataRedirection()
+                }
+                content {
+                    includeGroup("com.github.jk1")
+                    includeGroup("com.github.jk1.dependency-license-report")
+                }
+            }
+        }
         gradlePluginPortal()
     }
     plugins {
