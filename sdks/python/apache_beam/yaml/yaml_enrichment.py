@@ -126,16 +126,16 @@ def enrichment_transform(
     raise ValueError(f"Unknown enrichment source: {enrichment_handler}")
 
   if handler_map[enrichment_handler] is None:
+    if enrichment_handler == 'File':
+      raise ValueError(
+          "File enrichment handler is not available in this Beam version.")
     raise ValueError(
         f"gcp dependencies not installed. Cannot use {enrichment_handler} "
         f"handler. Please install using 'pip install apache-beam[gcp]'.")
 
   handler = handler_map[enrichment_handler](**handler_config)
-  # on_miss/prefix land in a follow-up to #41451. Build kwargs dynamically so
-  # type checkers against current master Enrichment stay clean, and raise if
-  # the YAML asks for those options before that API is available.
-  # error_handling uses Enrichment.with_exception_handling from #41451 via
-  # maybe_with_exception_handling_transform_fn / _PValueWithErrors.
+  # Pass on_miss/prefix only when Enrichment.__init__ supports them so this
+  # transform remains compatible before that follow-up lands.
   enrich_kwargs: dict[str, Any] = {
       'source_handler': handler,
       'timeout': timeout,
@@ -145,12 +145,10 @@ def enrichment_transform(
     enrich_kwargs['on_miss'] = on_miss
   elif on_miss not in (None, 'null'):
     raise ValueError(
-        "Enrichment does not support on_miss yet. That API is staged on "
-        "feat-enrichment-on-miss-prefix-followup-41356 after #41451.")
+        "Enrichment does not support on_miss yet (tracked in #41356).")
   if 'prefix' in enrich_params:
     enrich_kwargs['prefix'] = prefix
   elif prefix:
     raise ValueError(
-        "Enrichment does not support prefix yet. That API is staged on "
-        "feat-enrichment-on-miss-prefix-followup-41356 after #41451.")
+        "Enrichment does not support prefix yet (tracked in #41356).")
   return pcoll | Enrichment(**enrich_kwargs)
