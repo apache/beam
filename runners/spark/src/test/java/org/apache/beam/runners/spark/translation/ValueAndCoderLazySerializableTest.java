@@ -25,13 +25,17 @@ import com.esotericsoftware.kryo.io.Output;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.util.Arrays;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
+import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
@@ -149,6 +153,50 @@ public class ValueAndCoderLazySerializableTest {
     input.close();
 
     assertEquals(val, materialized.getOrDecode(coder));
+  }
+
+  @Test
+  public void computeBufferSizeTest() {
+    assertEquals(4, ValueAndCoderLazySerializable.computeBufferSize(42, BigEndianIntegerCoder.of()));
+
+    CustomCoder<Integer> nonCheapCoder =
+        new CustomCoder<Integer>() {
+          @Override
+          public void encode(Integer value, OutputStream outStream) {}
+
+          @Override
+          public Integer decode(InputStream inStream) {
+            return 0;
+          }
+
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Integer value) {
+            return false;
+          }
+        };
+    assertEquals(1024, ValueAndCoderLazySerializable.computeBufferSize(42, nonCheapCoder));
+
+    CustomCoder<Integer> lazyCoder =
+        new CustomCoder<Integer>() {
+          @Override
+          public void encode(Integer value, OutputStream outStream) {}
+
+          @Override
+          public Integer decode(InputStream inStream) {
+            return 0;
+          }
+
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Integer value) {
+            return true;
+          }
+
+          @Override
+          public void registerByteSizeObserver(Integer value, ElementByteSizeObserver observer) {
+            observer.setLazy();
+          }
+        };
+    assertEquals(1024, ValueAndCoderLazySerializable.computeBufferSize(42, lazyCoder));
   }
 
   private <T> WindowedValue<T> winVal(T val) {
