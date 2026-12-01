@@ -871,8 +871,7 @@ class ShmFallbackSerializationTest(unittest.TestCase):
 
     self._register_fake_torch_reducer(fake_reduce)
     with self.assertRaisesRegex(RuntimeError, 'Cannot pickle CUDA storage'):
-      multi_process_shared._ShmFallbackForkingPickler.dumps(
-          _FakeShmTensor('x'))
+      multi_process_shared._ShmFallbackForkingPickler.dumps(_FakeShmTensor('x'))
 
   def test_end_to_end_proxy_rpc_recovers_from_shm_exhaustion(self):
     def fake_reduce(obj):
@@ -881,8 +880,8 @@ class ShmFallbackSerializationTest(unittest.TestCase):
           'Success (0)')
 
     self._register_fake_torch_reducer(fake_reduce)
-    with patch.dict(
-        sys.modules, {'torch.multiprocessing.reductions': object()}):
+    with patch.dict(sys.modules,
+                    {'torch.multiprocessing.reductions': object()}):
       with tempfile.TemporaryDirectory() as tmp_dir:
         handle = multi_process_shared.MultiProcessShared(
             _FakeShmModel,

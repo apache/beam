@@ -246,9 +246,9 @@ class _ShmFallbackForkingPickler(multiprocessing.reduction.ForkingPickler):
     self._shm_exhausted = False
     self.dispatch_table = {
         cls: (
-            self._wrap_shm_reducer(reducer) if (
-                getattr(reducer, '__module__', None) or
-                '').startswith('torch.multiprocessing') else reducer)
+            self._wrap_shm_reducer(reducer) if
+            (getattr(reducer, '__module__', None) or
+             '').startswith('torch.multiprocessing') else reducer)
         for cls, reducer in self.dispatch_table.items()
     }
 
