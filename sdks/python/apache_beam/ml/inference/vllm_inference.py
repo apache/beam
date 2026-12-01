@@ -68,6 +68,28 @@ __all__ = [
 _VLLM_COMPLETED_REQUESTS_METRIC = 'vllm:request_success_total'
 _VLLM_RUNNING_REQUESTS_METRIC = 'vllm:num_requests_running'
 
+# Cap in-flight requests per batch to match openai's default keep-alive pool
+# (100 connections). Submitting an unbounded BatchElements batch (default
+# max_batch_size=10000) to asyncio.gather at once triggers quadratic scanning in
+# httpcore.AsyncConnectionPool._assign_requests_to_connections(), stalling the
+# asyncio event loop past openai's 5s TCP connect timeout (APITimeoutError).
+_MAX_CONCURRENT_REQUESTS = 100
+
+
+async def _gather_bounded(
+    items: Sequence[Any],
+    request_fn: Callable[[Any], Any],
+    max_concurrency: Optional[int] = None) -> list[Any]:
+  limit = (
+      _MAX_CONCURRENT_REQUESTS if max_concurrency is None else max_concurrency)
+  semaphore = asyncio.Semaphore(limit)
+
+  async def _run_one(item: Any) -> Any:
+    async with semaphore:
+      return await request_fn(item)
+
+  return await asyncio.gather(*(_run_one(item) for item in items))
+
 
 @dataclass(frozen=True)
 class OpenAIChatMessage():
@@ -517,12 +539,10 @@ class VLLMCompletionsModelHandler(ModelHandler[str,
 
     async with getAsyncVLLMClient(model.get_server_port()) as client:
       try:
-        async_predictions = [
-            client.completions.create(
-                model=self._model_name, prompt=prompt, **inference_args)
-            for prompt in batch
-        ]
-        responses = await asyncio.gather(*async_predictions)
+        responses = await _gather_bounded(
+            batch,
+            lambda prompt: client.completions.create(
+                model=self._model_name, prompt=prompt, **inference_args))
       except Exception as e:
         model.check_connectivity()
         raise e
@@ -697,15 +717,14 @@ class VLLMChatModelHandler(ModelHandler[Sequence[OpenAIChatMessage],
 
     async with getAsyncVLLMClient(model.get_server_port()) as client:
       try:
-        async_predictions = [
-            client.chat.completions.create(
+        predictions = await _gather_bounded(
+            batch,
+            lambda messages: client.chat.completions.create(
                 model=self._model_name,
                 messages=[{
                     "role": message.role, "content": message.content
                 } for message in messages],
-                **inference_args) for messages in batch
-        ]
-        predictions = await asyncio.gather(*async_predictions)
+                **inference_args))
       except Exception as e:
         model.check_connectivity()
         raise e

@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import asyncio
 import gc
 import os
 import sys
@@ -470,6 +471,95 @@ class VLLMInferenceTest(unittest.TestCase):
       alpha = ['system:SYS_ALPHA/user:q1', 'system:SYS_ALPHA/user:q3']
       beta = ['system:SYS_BETA_/user:q2', 'system:SYS_BETA_/user:q4']
       assert_that(grouped_batches, equal_to([alpha, alpha, beta, beta]))
+
+  def test_completions_run_inference_bounds_concurrency(self):
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def fake_create(model, prompt, **kwargs):
+      nonlocal in_flight, peak_in_flight
+      in_flight += 1
+      peak_in_flight = max(peak_in_flight, in_flight)
+      await asyncio.sleep(0.01)
+      in_flight -= 1
+      return f'{model}:{prompt}:{kwargs.get("max_tokens")}'
+
+    fake_client = mock.MagicMock()
+    fake_client.__aenter__ = mock.AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = mock.AsyncMock(return_value=False)
+    fake_client.completions.create = fake_create
+
+    fake_model = mock.MagicMock()
+    fake_model.get_server_port.return_value = 8000
+    prompts = [f'p{i}' for i in range(20)]
+    handler = vllm_inference.VLLMCompletionsModelHandler(
+        model_name='test-model')
+
+    with mock.patch.object(
+        vllm_inference, '_MAX_CONCURRENT_REQUESTS', 4), mock.patch.object(
+            vllm_inference, 'getAsyncVLLMClient', return_value=fake_client):
+      results = list(
+          handler.run_inference(prompts, fake_model, {'max_tokens': 8}))
+
+    self.assertEqual(peak_in_flight, 4)
+    self.assertEqual([r.example for r in results], prompts)
+    self.assertEqual([r.inference for r in results],
+                     [f'test-model:{p}:8' for p in prompts])
+
+  def test_chat_run_inference_bounds_concurrency(self):
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def fake_create(model, messages, **kwargs):
+      nonlocal in_flight, peak_in_flight
+      in_flight += 1
+      peak_in_flight = max(peak_in_flight, in_flight)
+      await asyncio.sleep(0.01)
+      in_flight -= 1
+      return f'{model}:{messages[0]["content"]}:{kwargs.get("temperature")}'
+
+    fake_client = mock.MagicMock()
+    fake_client.__aenter__ = mock.AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = mock.AsyncMock(return_value=False)
+    fake_client.chat.completions.create = fake_create
+
+    fake_model = mock.MagicMock()
+    fake_model.get_server_port.return_value = 8000
+    msg = vllm_inference.OpenAIChatMessage
+    convos = [[msg('user', f'm{i}')] for i in range(20)]
+    handler = vllm_inference.VLLMChatModelHandler(model_name='test-model')
+
+    with mock.patch.object(
+        vllm_inference, '_MAX_CONCURRENT_REQUESTS', 4), mock.patch.object(
+            vllm_inference, 'getAsyncVLLMClient', return_value=fake_client):
+      results = list(
+          handler.run_inference(convos, fake_model, {'temperature': 0.5}))
+
+    self.assertEqual(peak_in_flight, 4)
+    self.assertEqual([r.example for r in results], convos)
+    self.assertEqual([r.inference for r in results],
+                     [f'test-model:m{i}:0.5' for i in range(20)])
+
+  def test_completions_run_inference_checks_connectivity_on_error(self):
+    async def fake_create(model, prompt, **kwargs):
+      raise RuntimeError('boom')
+
+    fake_client = mock.MagicMock()
+    fake_client.__aenter__ = mock.AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = mock.AsyncMock(return_value=False)
+    fake_client.completions.create = fake_create
+
+    fake_model = mock.MagicMock()
+    fake_model.get_server_port.return_value = 8000
+    handler = vllm_inference.VLLMCompletionsModelHandler(
+        model_name='test-model')
+
+    with mock.patch.object(
+        vllm_inference, 'getAsyncVLLMClient', return_value=fake_client):
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        handler.run_inference(['p0', 'p1'], fake_model)
+
+    fake_model.check_connectivity.assert_called_once_with()
 
 
 if __name__ == '__main__':
