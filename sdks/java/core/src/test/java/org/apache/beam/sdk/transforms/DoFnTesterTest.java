@@ -444,7 +444,8 @@ public class DoFnTesterTest {
 
     @FinishBundle
     public void finishBundle(
-        OutputReceiver<String> outputReceiver, MultiOutputReceiver multiOutputReceiver) {
+        WindowedOutputReceiver<String> outputReceiver,
+        WindowedMultiOutputReceiver multiOutputReceiver) {
       IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
       PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
       PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
@@ -452,10 +453,7 @@ public class DoFnTesterTest {
           "main-out", new Instant(42), Collections.singletonList(window), earlyPane);
       multiOutputReceiver
           .get(sideTag)
-          .builder("side-out")
-          .setTimestamp(new Instant(77))
-          .setWindow(window)
-          .setPaneInfo(onTimePane)
+          .builder("side-out", new Instant(77), Collections.singletonList(window), onTimePane)
           .setRecordId("rec-1")
           .setRecordOffset(9L)
           .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
@@ -465,22 +463,27 @@ public class DoFnTesterTest {
   }
 
   @Test
-  public void testFinishBundleOutputReceiverRequiresMetadata() throws Exception {
+  public void testFinishBundleOutputReceiverRejectsNullMetadata() throws Exception {
     for (DoFnTester.CloningBehavior cloning : DoFnTester.CloningBehavior.values()) {
-      DoFnTester<String, String> tester = DoFnTester.of(new FinishBundleMissingMetadataDoFn());
+      DoFnTester<String, String> tester = DoFnTester.of(new FinishBundleNullMetadataDoFn());
       tester.setCloningBehavior(cloning);
       tester.startBundle();
-      assertThrows(IllegalStateException.class, tester::finishBundle);
+      assertThrows(NullPointerException.class, tester::finishBundle);
     }
   }
 
-  private static class FinishBundleMissingMetadataDoFn extends DoFn<String, String> {
+  private static class FinishBundleNullMetadataDoFn extends DoFn<String, String> {
     @ProcessElement
     public void processElement() {}
 
     @FinishBundle
-    public void finishBundle(OutputReceiver<String> outputReceiver) {
-      outputReceiver.output("missing-metadata");
+    @SuppressWarnings("nullness")
+    public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+      outputReceiver.outputWindowedValue(
+          "null-timestamp",
+          null,
+          Collections.singletonList(GlobalWindow.INSTANCE),
+          PaneInfo.NO_FIRING);
     }
   }
 

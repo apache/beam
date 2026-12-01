@@ -239,10 +239,9 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
     }
 
     @FinishBundle
-    public void finishBundle(MultiOutputReceiver receiver) {
+    public void finishBundle(FinishBundleContext context) {
       Map<WindowedKey, KeyBuffer<T>> buffers =
           checkStateNotNull(this.buffers, "Buffers should be set by setup.");
-      OutputReceiver<T> small = receiver.get(smallBatchTag);
       Iterator<KeyBuffer<T>> it = buffers.values().iterator();
       while (it.hasNext()) {
         KeyBuffer<T> buffer = it.next();
@@ -252,7 +251,10 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
             buffer.elements.size(),
             buffer.sizeBytes,
             smallBatchTag.getId());
-        emit(buffer, small);
+        // FinishBundleContext.output has no PaneInfo/WindowedValue overload yet.
+        for (BufferedElement<T> e : buffer.elements) {
+          context.output(smallBatchTag, e.value, e.timestamp, e.window);
+        }
         buffer.elements.clear();
       }
       checkStateNotNull(this.liftedKeys).clear();

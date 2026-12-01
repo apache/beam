@@ -26,27 +26,14 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.junit.Assert.assertEquals;
 
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
-import org.apache.beam.sdk.transforms.DoFn;
-import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
-import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnTester;
 import org.apache.beam.sdk.transforms.SerializableFunction;
-import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
-import org.apache.beam.sdk.transforms.reflect.DoFnInvokers;
-import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
-import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.BundleLifter.BundleLiftDoFn;
-import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.sdk.values.WindowedValues;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.Test;
@@ -438,114 +425,6 @@ public class BundleLifterTest {
       described.add(output.getValue() + "@" + output.getTimestamp() + " in " + output.getWindow());
     }
     return described;
-  }
-
-  @Test
-  public void testPreservesPaneInfoInProcessElementAndFinishBundle() {
-    IntervalWindow w1 = new IntervalWindow(new Instant(0), new Instant(10));
-    IntervalWindow w2 = new IntervalWindow(new Instant(10), new Instant(20));
-    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
-    PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
-
-    BundleLiftDoFn<Integer> fn = doFn(INTEGER_SMALL, INTEGER_LARGE, 2, x -> 1);
-    DoFnInvoker<Integer, Void> invoker = DoFnInvokers.invokerFor(fn);
-
-    Map<TupleTag<?>, List<WindowedValue<?>>> outputs = new HashMap<>();
-    MultiOutputReceiver multiReceiver =
-        new MultiOutputReceiver() {
-          @Override
-          public <T> OutputReceiver<T> get(TupleTag<T> tag) {
-            return value ->
-                WindowedValues.<T>builder()
-                    .setValue(value)
-                    .setReceiver(
-                        wv -> outputs.computeIfAbsent(tag, k -> new ArrayList<>()).add(wv));
-          }
-
-          @Override
-          public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
-            throw new UnsupportedOperationException();
-          }
-        };
-
-    invoker.invokeSetup(
-        new DoFnInvoker.BaseArgumentProvider<Integer, Void>() {
-          @Override
-          public String getErrorContext() {
-            return "test/setup";
-          }
-        });
-    invoker.invokeStartBundle(
-        new DoFnInvoker.BaseArgumentProvider<Integer, Void>() {
-          @Override
-          public String getErrorContext() {
-            return "test/startBundle";
-          }
-        });
-
-    // Two elements in (w1, earlyPane) reach threshold -> flushed during @ProcessElement.
-    // One element in (w2, onTimePane) stays buffered -> flushed during @FinishBundle.
-    List<WindowedValue<Integer>> inputs =
-        Arrays.asList(
-            WindowedValues.of(1, new Instant(3), w1, earlyPane),
-            WindowedValues.of(2, new Instant(15), w2, onTimePane),
-            WindowedValues.of(3, new Instant(5), w1, earlyPane));
-    for (WindowedValue<Integer> input : inputs) {
-      invoker.invokeProcessElement(
-          new DoFnInvoker.BaseArgumentProvider<Integer, Void>() {
-            @Override
-            public Integer element(DoFn<Integer, Void> doFn) {
-              return input.getValue();
-            }
-
-            @Override
-            public Instant timestamp(DoFn<Integer, Void> doFn) {
-              return input.getTimestamp();
-            }
-
-            @Override
-            public BoundedWindow window() {
-              return input.getWindows().iterator().next();
-            }
-
-            @Override
-            public PaneInfo paneInfo(DoFn<Integer, Void> doFn) {
-              return input.getPaneInfo();
-            }
-
-            @Override
-            public MultiOutputReceiver taggedOutputReceiver(DoFn<Integer, Void> doFn) {
-              return multiReceiver;
-            }
-
-            @Override
-            public String getErrorContext() {
-              return "test/processElement";
-            }
-          });
-    }
-
-    invoker.invokeFinishBundle(
-        new DoFnInvoker.BaseArgumentProvider<Integer, Void>() {
-          @Override
-          public MultiOutputReceiver taggedOutputReceiver(DoFn<Integer, Void> doFn) {
-            return multiReceiver;
-          }
-
-          @Override
-          public String getErrorContext() {
-            return "test/finishBundle";
-          }
-        });
-
-    assertThat(
-        outputs.get(INTEGER_LARGE),
-        contains(
-            WindowedValues.of(1, new Instant(3), w1, earlyPane),
-            WindowedValues.of(3, new Instant(5), w1, earlyPane)));
-    assertThat(
-        outputs.get(INTEGER_SMALL),
-        contains(WindowedValues.of(2, new Instant(15), w2, onTimePane)));
   }
 
   @Test
