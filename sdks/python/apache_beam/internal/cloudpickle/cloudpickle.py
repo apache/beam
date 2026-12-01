@@ -1369,6 +1369,11 @@ class Pickler(pickle.Pickler):
     code_object_params = self.config.get_code_object_params
     if code_object_params is None:
       return self._dynamic_function_reduce(func)
+    if (
+      getattr(func, "__module__", None) == "__main__"
+      and not self.config.pickle_main_by_ref
+    ):
+      return self._dynamic_function_reduce(func)
     code_path = code_object_params.get_code_object_identifier(func)
     if not code_path:
       return self._dynamic_function_reduce(func)
