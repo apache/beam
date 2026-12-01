@@ -1,9 +1,10 @@
-# Licensed to the Apache Software Foundation (ASF) under one or more
-# contributor license agreements.  See the NOTICE file distributed with
-# this work for additional information regarding copyright ownership.
-# The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance with
-# the License.  You may obtain a copy of the License at
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
@@ -30,7 +31,7 @@ on:
 permissions: read-all
 
 concurrency:
-  group: gemini-code-review-${{ github.event_name }}-${{ github.actor }}-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+  group: gemini-code-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +41,15 @@ jobs:
       github.repository == 'apache/beam' &&
       (
         (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
-        (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/gemini review')) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          contains(github.event.comment.body, '/gemini review') &&
+          (
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR","CONTRIBUTOR"]'), github.event.comment.author_association) ||
+            github.event.issue.user.login == github.event.comment.user.login
+          )
+        ) ||
         github.event_name == 'workflow_dispatch'
       )
     runs-on: [self-hosted, ubuntu-24.04, main]
@@ -57,6 +66,7 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         with:
+          retries: 3
           script: |
             const prNumber = Number(process.env.PR_NUMBER);
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
@@ -76,6 +86,314 @@ jobs:
               core.info(`PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`);
             }
             core.setOutput('reviewed_in_draft', reviewedInDraft ? 'true' : 'false');
+
+      # Check out only the trusted default branch (master), never untrusted PR code.
+      - name: Checkout trusted base branch
+        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
+        uses: actions/checkout@v7
+        with:
+          path: repo
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Prepare read-only PR context
+        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+        with:
+          retries: 3
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+
+            const ctxDir = path.resolve('pr_context');
+            const headFilesDir = path.join(ctxDir, 'head_files');
+            fs.rmSync(ctxDir, { recursive: true, force: true });
+            fs.mkdirSync(headFilesDir, { recursive: true });
+
+            function parseDiffHunks(patch) {
+              const right = [];
+              const left = [];
+              if (!patch) return { right, left };
+              let rCur = null;
+              let lCur = null;
+              let rHunk = null;
+              let lHunk = null;
+              const flush = () => {
+                if (rHunk && rHunk.length > 0) {
+                  right.push([rHunk[0], rHunk[rHunk.length - 1]]);
+                }
+                if (lHunk && lHunk.length > 0) {
+                  left.push([lHunk[0], lHunk[lHunk.length - 1]]);
+                }
+                rHunk = null;
+                lHunk = null;
+              };
+              for (const line of patch.split('\n')) {
+                const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+                if (match) {
+                  flush();
+                  lCur = Number(match[1]);
+                  rCur = Number(match[2]);
+                  rHunk = [];
+                  lHunk = [];
+                  continue;
+                }
+                if (rCur === null) continue;
+                if (line.startsWith('+')) {
+                  rHunk.push(rCur++);
+                } else if (line.startsWith('-')) {
+                  lHunk.push(lCur++);
+                } else if (line.startsWith(' ')) {
+                  rHunk.push(rCur++);
+                  lHunk.push(lCur++);
+                }
+              }
+              flush();
+              return { right, left };
+            }
+
+            function truncateText(text, maxBytes, label) {
+              const buf = Buffer.from(text, 'utf8');
+              if (buf.length <= maxBytes) return text;
+              return (
+                buf.subarray(0, maxBytes).toString('utf8') +
+                `\n\n[... ${label} truncated at ${maxBytes} bytes (total ${buf.length} bytes) ...]\n`
+              );
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber,
+            });
+            const headSha = pr.head.sha;
+            fs.writeFileSync(path.join(ctxDir, 'head_sha.txt'), headSha, 'utf8');
+
+            const [commits, files] = await Promise.all([
+              github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              }),
+              github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              }),
+            ]);
+
+            const validLines = {};
+            const longJavaLines = [];
+            for (const f of files) {
+              validLines[f.filename] = parseDiffHunks(f.patch);
+              if (f.filename.endsWith('.java') && f.patch) {
+                let rCur = null;
+                for (const line of f.patch.split('\n')) {
+                  const match = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+                  if (match) {
+                    rCur = Number(match[1]);
+                    continue;
+                  }
+                  if (rCur === null) continue;
+                  if (line.startsWith('+')) {
+                    const content = line.slice(1).replace(/\r$/, '');
+                    const trimmed = content.trim();
+                    if (
+                      content.length > 100 &&
+                      !trimmed.startsWith('import ') &&
+                      !trimmed.startsWith('package ') &&
+                      !content.includes('http://') &&
+                      !content.includes('https://')
+                    ) {
+                      longJavaLines.push(`${f.filename}:${rCur} (${content.length} chars): ${content}`);
+                    }
+                    rCur++;
+                  } else if (line.startsWith(' ')) {
+                    rCur++;
+                  }
+                }
+              }
+            }
+            fs.writeFileSync(
+              path.join(ctxDir, 'valid_lines.json'),
+              JSON.stringify(validLines, null, 2),
+              'utf8'
+            );
+            fs.writeFileSync(
+              path.join(ctxDir, 'java_line_length.txt'),
+              longJavaLines.length ? longJavaLines.join('\n') + '\n' : '',
+              'utf8'
+            );
+
+            function addDiffLineNumbers(diffText) {
+              let lCur = null;
+              let rCur = null;
+              const out = [];
+              for (const line of diffText.split('\n')) {
+                if (line.startsWith('diff --git ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
+                  lCur = null;
+                  rCur = null;
+                  out.push(line);
+                  continue;
+                }
+                const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+                if (match) {
+                  lCur = Number(match[1]);
+                  rCur = Number(match[2]);
+                  out.push(line);
+                  continue;
+                }
+                if (lCur === null || rCur === null) {
+                  out.push(line);
+                } else if (line.startsWith('+')) {
+                  out.push(`[L    |R${String(rCur++).padStart(4)}] ${line}`);
+                } else if (line.startsWith('-')) {
+                  out.push(`[L${String(lCur++).padStart(4)}|R    ] ${line}`);
+                } else if (line.startsWith(' ')) {
+                  out.push(`[L${String(lCur++).padStart(4)}|R${String(rCur++).padStart(4)}] ${line}`);
+                } else {
+                  out.push(line);
+                }
+              }
+              return out.join('\n');
+            }
+
+            // Unified PR diff (with fallback to assembling per-file patches when GitHub returns 406).
+            let fullDiff = '';
+            try {
+              const diffResp = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: prNumber,
+                mediaType: { format: 'diff' },
+              });
+              fullDiff = typeof diffResp.data === 'string' ? diffResp.data : '';
+            } catch (err) {
+              core.info(`Could not fetch unified PR diff (${err.message}); falling back to file patches.`);
+              fullDiff = files
+                .filter(f => f.patch)
+                .map(f => `diff --git a/${f.filename} b/${f.filename}\n${f.patch}`)
+                .join('\n\n');
+            }
+            fs.writeFileSync(
+              path.join(ctxDir, 'pr.diff'),
+              truncateText(fullDiff, 500_000, 'pr.diff'),
+              'utf8'
+            );
+            fs.writeFileSync(
+              path.join(ctxDir, 'pr.numbered.diff'),
+              truncateText(addDiffLineNumbers(fullDiff), 600_000, 'pr.numbered.diff'),
+              'utf8'
+            );
+
+            // Copy full head-SHA contents of modified/added non-binary files for surrounding context.
+            const MAX_HEAD_FILES = 40;
+            const MAX_FILE_BYTES = 250_000;
+            const fetchedHeadFiles = [];
+            const skippedHeadFiles = [];
+            const headOwner = pr.head.repo ? pr.head.repo.owner.login : owner;
+            const headRepo = pr.head.repo ? pr.head.repo.name : repo;
+
+            for (const f of files) {
+              if (f.status === 'removed') continue;
+              if (fetchedHeadFiles.length >= MAX_HEAD_FILES) {
+                skippedHeadFiles.push({ filename: f.filename, reason: 'max_files_cap' });
+                continue;
+              }
+              if (!f.patch) {
+                skippedHeadFiles.push({ filename: f.filename, reason: 'binary_or_large_patch' });
+                continue;
+              }
+              const destPath = path.resolve(headFilesDir, f.filename);
+              if (!destPath.startsWith(headFilesDir + path.sep)) {
+                skippedHeadFiles.push({ filename: f.filename, reason: 'invalid_path' });
+                continue;
+              }
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: headOwner,
+                  repo: headRepo,
+                  path: f.filename,
+                  ref: headSha,
+                });
+                if (!Array.isArray(data) && data.type === 'file' && data.encoding === 'base64' && typeof data.content === 'string') {
+                  if (data.size > MAX_FILE_BYTES) {
+                    skippedHeadFiles.push({ filename: f.filename, reason: `size_${data.size}` });
+                    continue;
+                  }
+                  const decoded = Buffer.from(data.content, 'base64');
+                  if (decoded.includes(0)) {
+                    skippedHeadFiles.push({ filename: f.filename, reason: 'binary_content' });
+                    continue;
+                  }
+                  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+                  fs.writeFileSync(destPath, decoded);
+                  fetchedHeadFiles.push(f.filename);
+                } else {
+                  skippedHeadFiles.push({ filename: f.filename, reason: 'non_file_entry' });
+                }
+              } catch (err) {
+                skippedHeadFiles.push({ filename: f.filename, reason: `fetch_error: ${err.message}` });
+              }
+            }
+
+            const safeChangedFiles = files
+              .map(f => f.filename)
+              .filter(name => path.resolve(headFilesDir, name).startsWith(headFilesDir + path.sep));
+            fs.writeFileSync(
+              path.join(ctxDir, 'changed_files.txt'),
+              safeChangedFiles.join('\n') + (safeChangedFiles.length ? '\n' : ''),
+              'utf8'
+            );
+
+            const metadata = {
+              number: pr.number,
+              url: pr.html_url,
+              title: pr.title,
+              author: pr.user?.login || null,
+              author_association: pr.author_association,
+              draft: pr.draft,
+              base_ref: pr.base.ref,
+              base_sha: pr.base.sha,
+              head_sha: headSha,
+              mergeable: pr.mergeable,
+              mergeable_state: pr.mergeable_state,
+              additions: pr.additions,
+              deletions: pr.deletions,
+              changed_files_count: pr.changed_files,
+              fetched_head_files: fetchedHeadFiles,
+              skipped_head_files: skippedHeadFiles,
+              changed_files: files.map(f => ({
+                filename: f.filename,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                previous_filename: f.previous_filename || undefined,
+              })),
+              commits: commits.map(c => ({
+                sha: c.sha,
+                date: c.commit.committer?.date || c.commit.author?.date || null,
+                message: truncateText(String(c.commit.message || ''), 500, 'commit message'),
+              })),
+              body: truncateText(String(pr.body || ''), 12_000, 'PR body'),
+            };
+            fs.writeFileSync(
+              path.join(ctxDir, 'metadata.json'),
+              JSON.stringify(metadata, null, 2),
+              'utf8'
+            );
+
+            core.info(
+              `Prepared PR #${prNumber} context: ${files.length} file(s), ${fetchedHeadFiles.length} full head file(s).`
+            );
 
       - name: Setup Node.js
         if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
@@ -246,3 +564,8 @@ jobs:
                 body: fallbackBody,
               });
             }
+
+      - name: Clean up temporary review files
+        if: always()
+        shell: bash
+        run: rm -rf pr_context .gemini prompt_template.txt prompt.txt gemini_raw_output.json gemini_response.txt
