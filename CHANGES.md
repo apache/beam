@@ -115,6 +115,7 @@
 * (Go) Added pass-through registration for fixed and variable length string and bytes logical types ([#39684](https://github.com/apache/beam/issues/39684)).
 * (Java) Added `LogElements.stdout()`, which prints elements with `System.out.println` instead of logging them through SLF4J, so they still show up when no SLF4J provider is on the classpath ([#41573](https://github.com/apache/beam/pull/41573)).
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
+* (Python/YAML) Added the provisional `Expect` data-quality transform (`apache_beam.transforms.expect.Expect` and built-in Beam YAML `Expect`), evaluating restricted SQL-style Boolean rules with `good` and configurable dead-letter outputs (`dlq`, `drop`, `fail`) and per-rule/routing counters ([#41223](https://github.com/apache/beam/issues/41223)).
 
 ### Performance
 
