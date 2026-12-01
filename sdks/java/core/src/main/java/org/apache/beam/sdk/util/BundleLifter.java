@@ -73,7 +73,7 @@ import org.slf4j.LoggerFactory;
  * is reached, the remaining buffered elements are emitted to the small tag, and for the rest of the
  * bundle elements of keys that are not lifted are emitted to the small tag immediately.
  *
- * <p>Every element keeps its own timestamp and window.
+ * <p>Every element keeps its own timestamp, window, and pane.
  *
  * <p>For internal use only; no backwards-compatibility guarantees.
  *
@@ -239,9 +239,10 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
     }
 
     @FinishBundle
-    public void finishBundle(FinishBundleContext context) {
+    public void finishBundle(WindowedMultiOutputReceiver receiver) {
       Map<WindowedKey, KeyBuffer<T>> buffers =
           checkStateNotNull(this.buffers, "Buffers should be set by setup.");
+      WindowedOutputReceiver<T> small = receiver.get(smallBatchTag);
       Iterator<KeyBuffer<T>> it = buffers.values().iterator();
       while (it.hasNext()) {
         KeyBuffer<T> buffer = it.next();
@@ -251,10 +252,7 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
             buffer.elements.size(),
             buffer.sizeBytes,
             smallBatchTag.getId());
-        // FinishBundleContext.output has no PaneInfo/WindowedValue overload yet.
-        for (BufferedElement<T> e : buffer.elements) {
-          context.output(smallBatchTag, e.value, e.timestamp, e.window);
-        }
+        emit(buffer, small);
         buffer.elements.clear();
       }
       checkStateNotNull(this.liftedKeys).clear();
@@ -294,10 +292,11 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
       }
     }
 
-    private static <T> void emit(KeyBuffer<T> buffer, OutputReceiver<T> receiver) {
+    private static <T> void emit(KeyBuffer<T> buffer, WindowedOutputReceiver<T> receiver) {
       for (BufferedElement<T> e : buffer.elements) {
-        receiver.outputWindowedValue(
-            e.value, e.timestamp, Collections.singletonList(e.window), e.pane);
+        receiver
+            .builder(e.value, e.timestamp, Collections.singletonList(e.window), e.pane)
+            .output();
       }
     }
   }
