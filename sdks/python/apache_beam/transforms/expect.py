@@ -77,7 +77,7 @@ def _validate_config(
   """Validates configuration and snapshots it without retaining caller mappings.
 
   Rule names and output tags are deliberately restricted in this prototype to
-  keep metric names and YAML output references unambiguous. Expressions remain
+  keep metric names and output references unambiguous. Expressions remain
   opaque strings here; a schema-bound compiler must validate them before use.
 
   Raises:
@@ -277,11 +277,11 @@ class Expect(PTransform):
   Valid records are emitted unchanged on `good`. Outputs (`good` and, if any
   rule uses `dlq`, the configured `dlq_output`) are present even when empty, and
   inherit timestamps and windows from each input occurrence. Unexpected
-  evaluation errors (such as runtime type mismatches, non-nullable `NULL`
-  values, non-finite floats or oversized scalars in scalar operations, or
-  complexity limits) fail processing instead of being routed to the DLQ. `IS NULL`
-  and `IS NOT NULL` inspect whether a schema-compatible field is `None` without
-  requiring finite numbers or scalar size limits.
+  evaluation errors (such as missing runtime fields, runtime type mismatches,
+  non-nullable `NULL` values, non-finite floats or oversized scalars in scalar
+  operations, or complexity limits) fail processing instead of being routed to
+  the DLQ. `IS NULL` and `IS NOT NULL` inspect whether a schema-compatible field
+  is `None` without requiring finite numbers or scalar size limits.
 
   Supported expressions are a restricted SQL-style Boolean predicate subset over
   scalar integer, floating-point, Boolean, and string fields (including nullable
@@ -292,6 +292,10 @@ class Expect(PTransform):
   single quotes (`''` escaping). Arbitrary Python, arithmetic, function calls,
   nested fields, and full SQL queries are unsupported. This is a provisional
   prototype, not a finalized API.
+
+  Parsing and evaluation limits apply per expression, as documented in
+  `apache_beam.transforms._expect_expression`. There is no aggregate limit on
+  rule count or total evaluation work across rules.
 
   Metrics are emitted as standard Beam user counters under namespace
   `apache_beam.transforms.expect` (provisional counter layout):
@@ -315,17 +319,6 @@ class Expect(PTransform):
   Counters follow runner retry semantics and do not provide exactly-once
   accounting or guaranteed failed-bundle metrics.
 
-  Example YAML configuration::
-
-      type: Expect
-      input: SomeInput
-      config:
-        rules:
-          - name: positive_amount
-            expression: "amount > 0.0"
-            on_violation: dlq
-        dlq_output: InvalidRecords
-
   In Python, apply `Expect(rules, dlq_output='InvalidRecords')` to a
   schema-aware PCollection to obtain a dictionary with `'good'` and
   `'InvalidRecords'` PCollections.
@@ -336,9 +329,8 @@ class Expect(PTransform):
       ASCII identifiers.
     dlq_output: Optional DLQ output tag (defaults to `'errors'`); must be an
       ASCII identifier other than `'good'` or `'output'` (provisional restriction
-      pending maintainer confirmation, reserving `Expect`'s main output tag
-      `'good'` and Beam YAML's main-output key `'output'`). Only emitted when at
-      least one rule uses `on_violation='dlq'`.
+      pending maintainer confirmation). Only emitted when at least one rule
+      uses `on_violation='dlq'`.
 
   Returns:
     A dictionary containing `'good'` and, if any rule uses `'dlq'`, the

@@ -191,7 +191,6 @@ class Scope(LightweightScope):
     self._seen_names: set[str] = set()
     self.input_providers = input_providers
     self._all_followers = None
-    self._native_expect_main_outputs = {}
 
   def __reduce__(self):
     # Scope is construction-only, but closures attached in create_ptransform
@@ -234,10 +233,6 @@ class Scope(LightweightScope):
       if len(outputs) == 1:
         return only_element(outputs.values())
       else:
-        main_output = self._native_expect_main_outputs.get(
-            self.get_transform_id(name))
-        if main_output is not None and main_output in outputs:
-          return outputs[main_output]
         error_output = self._transforms_by_uuid[self.get_transform_id(
             name)]['config'].get('error_handling', {}).get('output')
         if error_output and error_output in outputs and len(outputs) == 2:
@@ -420,11 +415,6 @@ class Scope(LightweightScope):
               config,
               lambda config, input_pcolls=input_pcolls: self.create_ptransform(
                   config, input_pcolls)))
-      # Identify the instance after provider selection and framework config
-      # normalization. A custom provider called Expect retains its own semantics.
-      from apache_beam.transforms.expect import Expect
-      if isinstance(ptransform, Expect) and '__uuid__' in spec:
-        self._native_expect_main_outputs[spec['__uuid__']] = 'good'
       # TODO(robertwb): Should we have a better API for adding annotations
       # than this?
       annotations = {
