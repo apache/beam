@@ -55,6 +55,7 @@ jobs:
     runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 15
     permissions:
+      checks: read
       contents: read
       pull-requests: write
 
@@ -175,7 +176,7 @@ jobs:
             const headSha = pr.head.sha;
             fs.writeFileSync(path.join(ctxDir, 'head_sha.txt'), headSha, 'utf8');
 
-            const [commits, files] = await Promise.all([
+            const [commits, files, reviews, reviewComments, issueComments] = await Promise.all([
               github.paginate(github.rest.pulls.listCommits, {
                 owner,
                 repo,
@@ -186,6 +187,24 @@ jobs:
                 owner,
                 repo,
                 pull_number: prNumber,
+                per_page: 100,
+              }),
+              github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              }),
+              github.paginate(github.rest.pulls.listReviewComments, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              }),
+              github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNumber,
                 per_page: 100,
               }),
             ]);
@@ -294,6 +313,43 @@ jobs:
               'utf8'
             );
 
+            // Incremental diff since the most recent Gemini review, if any.
+            const priorGeminiReviews = reviews
+              .filter(
+                r =>
+                  r.user &&
+                  r.user.login === 'github-actions[bot]' &&
+                  typeof r.body === 'string' &&
+                  r.body.includes('/gemini review') &&
+                  r.commit_id
+              )
+              .sort((a, b) => String(a.submitted_at || '').localeCompare(String(b.submitted_at || '')));
+            const lastGeminiReview = priorGeminiReviews.length > 0
+              ? priorGeminiReviews[priorGeminiReviews.length - 1]
+              : null;
+            const lastGeminiSha = lastGeminiReview ? lastGeminiReview.commit_id : null;
+
+            if (lastGeminiSha && lastGeminiSha !== headSha) {
+              try {
+                const incResp = await github.rest.repos.compareCommitsWithBasehead({
+                  owner,
+                  repo,
+                  basehead: `${lastGeminiSha}...${headSha}`,
+                  mediaType: { format: 'diff' },
+                });
+                const incDiff = typeof incResp.data === 'string' ? incResp.data : '';
+                if (incDiff) {
+                  fs.writeFileSync(
+                    path.join(ctxDir, 'incremental.diff'),
+                    truncateText(incDiff, 250_000, 'incremental.diff'),
+                    'utf8'
+                  );
+                }
+              } catch (err) {
+                core.info(`Could not compute incremental diff ${lastGeminiSha}...${headSha}: ${err.message}`);
+              }
+            }
+
             // Copy full head-SHA contents of modified/added non-binary files for surrounding context.
             const MAX_HEAD_FILES = 40;
             const MAX_FILE_BYTES = 250_000;
@@ -354,6 +410,161 @@ jobs:
               'utf8'
             );
 
+            // Fetch review thread resolution metadata via GraphQL when available.
+            const threadStateByCommentId = {};
+            try {
+              const gql = await github.graphql(
+                `query($owner: String!, $repo: String!, $prNumber: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $prNumber) {
+                      reviewThreads(first: 100) {
+                        nodes {
+                          isResolved
+                          isOutdated
+                          comments(first: 50) {
+                            nodes {
+                              databaseId
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, prNumber }
+              );
+              const nodes = gql?.repository?.pullRequest?.reviewThreads?.nodes || [];
+              for (const t of nodes) {
+                for (const c of (t.comments?.nodes || [])) {
+                  if (c && c.databaseId) {
+                    threadStateByCommentId[c.databaseId] = {
+                      isResolved: Boolean(t.isResolved),
+                      isOutdated: Boolean(t.isOutdated),
+                    };
+                  }
+                }
+              }
+            } catch (err) {
+              core.info(`GraphQL reviewThreads query unavailable: ${err.message}`);
+            }
+
+            const threadsPayload = {
+              reviews: reviews.map(r => {
+                const isPriorGeminiBot =
+                  r.user?.login === 'github-actions[bot]' &&
+                  typeof r.body === 'string' &&
+                  r.body.includes('/gemini review');
+                return {
+                  id: r.id,
+                  user: r.user?.login || null,
+                  state: r.state,
+                  commit_id: r.commit_id,
+                  submitted_at: r.submitted_at,
+                  // Omit prior bot summary prose so re-reviews analyze independently without parroting.
+                  body: isPriorGeminiBot ? null : truncateText(String(r.body || ''), 4000, 'review body'),
+                };
+              }),
+              inline_comments: reviewComments.map(c => ({
+                id: c.id,
+                in_reply_to_id: c.in_reply_to_id || null,
+                user: c.user?.login || null,
+                path: c.path,
+                line: c.line || c.original_line || null,
+                side: c.side || null,
+                commit_id: c.commit_id,
+                created_at: c.created_at,
+                ...(threadStateByCommentId[c.id] || {}),
+                body: truncateText(String(c.body || ''), 4000, 'inline comment'),
+              })),
+              issue_comments: issueComments.slice(-30).map(c => ({
+                id: c.id,
+                user: c.user?.login || null,
+                created_at: c.created_at,
+                body: truncateText(String(c.body || ''), 4000, 'issue comment'),
+              })),
+            };
+            // Stage threads.json outside the workspace during Pass 1 (Hunter) so prior
+            // human/bot threads cannot physically be read or anchor the blind bug hunt.
+            const threadsOutPath = process.env.RUNNER_TEMP
+              ? path.join(process.env.RUNNER_TEMP, 'gemini_review_threads.json')
+              : path.resolve('verifier_only', 'threads.json');
+            fs.mkdirSync(path.dirname(threadsOutPath), { recursive: true });
+            fs.writeFileSync(
+              threadsOutPath,
+              JSON.stringify(threadsPayload, null, 2),
+              'utf8'
+            );
+
+            // Check runs & annotations on headSha (pure metadata API, no artifact extraction).
+            const checksSummary = { head_sha: headSha, totals: {}, failed: [] };
+            try {
+              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: headSha,
+                per_page: 100,
+              });
+              for (const cr of checkRuns) {
+                const key = cr.status === 'completed' ? (cr.conclusion || 'unknown') : cr.status;
+                checksSummary.totals[key] = (checksSummary.totals[key] || 0) + 1;
+                if (cr.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(cr.conclusion)) {
+                  const entry = {
+                    name: cr.name,
+                    conclusion: cr.conclusion,
+                    html_url: cr.html_url,
+                    title: cr.output?.title || null,
+                    summary: truncateText(String(cr.output?.summary || ''), 2000, 'check summary'),
+                    annotations: [],
+                  };
+                  if (checksSummary.failed.length < 5 && (cr.output?.annotations_count || 0) > 0) {
+                    try {
+                      const { data: anns } = await github.rest.checks.listAnnotations({
+                        owner,
+                        repo,
+                        check_run_id: cr.id,
+                        per_page: 20,
+                      });
+                      entry.annotations = anns.map(a => ({
+                        path: a.path,
+                        start_line: a.start_line,
+                        end_line: a.end_line,
+                        annotation_level: a.annotation_level,
+                        message: truncateText(String(a.message || ''), 500, 'annotation'),
+                      }));
+                    } catch (annErr) {
+                      core.info(`Could not fetch annotations for check ${cr.id}: ${annErr.message}`);
+                    }
+                  }
+                  checksSummary.failed.push(entry);
+                }
+              }
+            } catch (err) {
+              core.info(`Could not fetch check runs for ${headSha}: ${err.message}`);
+            }
+            fs.writeFileSync(
+              path.join(ctxDir, 'checks.json'),
+              JSON.stringify(checksSummary, null, 2),
+              'utf8'
+            );
+
+            // GitHub computes PR mergeability lazily on the first pulls.get request.
+            // Re-fetch once now that the other API calls have completed if it was unknown.
+            let mergeable = pr.mergeable;
+            let mergeableState = pr.mergeable_state;
+            if (mergeable === null && mergeableState === 'unknown') {
+              try {
+                const { data: refreshedPr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: prNumber,
+                });
+                mergeable = refreshedPr.mergeable;
+                mergeableState = refreshedPr.mergeable_state;
+              } catch (err) {
+                core.info(`Could not refresh PR mergeability state: ${err.message}`);
+              }
+            }
+
             const metadata = {
               number: pr.number,
               url: pr.html_url,
@@ -364,11 +575,13 @@ jobs:
               base_ref: pr.base.ref,
               base_sha: pr.base.sha,
               head_sha: headSha,
-              mergeable: pr.mergeable,
-              mergeable_state: pr.mergeable_state,
+              mergeable,
+              mergeable_state: mergeableState,
               additions: pr.additions,
               deletions: pr.deletions,
               changed_files_count: pr.changed_files,
+              last_gemini_review_sha: lastGeminiSha,
+              last_gemini_review_at: lastGeminiReview ? lastGeminiReview.submitted_at : null,
               fetched_head_files: fetchedHeadFiles,
               skipped_head_files: skippedHeadFiles,
               changed_files: files.map(f => ({
@@ -392,8 +605,92 @@ jobs:
             );
 
             core.info(
-              `Prepared PR #${prNumber} context: ${files.length} file(s), ${fetchedHeadFiles.length} full head file(s).`
+              `Prepared PR #${prNumber} context: ${files.length} file(s), ${fetchedHeadFiles.length} full head file(s), ` +
+              `lastGeminiSha=${lastGeminiSha || 'none'}.`
             );
+
+      # Pure read-only git log + non-executing formatters/linters on copied head files (never imports or runs PR code).
+      - name: Collect recent history and non-executing static checks
+        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Write to temporary files first so truncation never triggers SIGPIPE under pipefail.
+          {
+            echo "# Recent master commits for touched files/directories"
+            while IFS= read -r relpath; do
+              [ -z "${relpath}" ] && continue
+              if [ -e "repo/${relpath}" ]; then
+                target="${relpath}"
+              else
+                target="$(dirname "${relpath}")"
+              fi
+              if [ -e "repo/${target}" ]; then
+                echo ""
+                echo "## ${relpath} (history of ${target})"
+                git -C repo -c core.hooksPath=/dev/null log -n 10 --oneline -- "${target}" || true
+              fi
+            done < pr_context/changed_files.txt
+          } > pr_context/recent_history.tmp
+          head -c 40000 pr_context/recent_history.tmp > pr_context/recent_history.txt
+          rm -f pr_context/recent_history.tmp
+
+          {
+            echo "# Non-executing formatter / static lint checks on pr_context/head_files/"
+            mapfile -t py_files < <(find pr_context/head_files -type f -name '*.py' 2>/dev/null | sort)
+            mapfile -t go_files < <(find pr_context/head_files -type f -name '*.go' 2>/dev/null | sort)
+            mapfile -t java_files < <(find pr_context/head_files -type f -name '*.java' 2>/dev/null | sort)
+
+            if [ "${#py_files[@]}" -gt 0 ]; then
+              if command -v yapf >/dev/null 2>&1; then
+                echo ""
+                echo "## yapf ($(yapf --version 2>&1 || true))"
+                yapf --diff --style repo/sdks/python/setup.cfg "${py_files[@]}" || true
+              else
+                echo ""
+                echo "## yapf: not installed on runner (skipped)"
+              fi
+              if command -v ruff >/dev/null 2>&1; then
+                echo ""
+                echo "## ruff ($(ruff --version 2>&1 || true))"
+                ruff check --no-fix --config repo/sdks/python/pyproject.toml "${py_files[@]}" || true
+              else
+                echo ""
+                echo "## ruff: not installed on runner (skipped)"
+              fi
+            fi
+
+            if [ "${#go_files[@]}" -gt 0 ]; then
+              if command -v gofmt >/dev/null 2>&1; then
+                echo ""
+                echo "## gofmt -d"
+                gofmt -d "${go_files[@]}" || true
+              else
+                echo ""
+                echo "## gofmt: not installed on runner (skipped)"
+              fi
+            fi
+
+            if [ "${#java_files[@]}" -gt 0 ]; then
+              if command -v google-java-format >/dev/null 2>&1; then
+                echo ""
+                echo "## google-java-format --dry-run"
+                google-java-format --dry-run --set-exit-if-changed "${java_files[@]}" || true
+              else
+                echo ""
+                echo "## google-java-format: not installed on runner (skipped)"
+                if [ -s pr_context/java_line_length.txt ]; then
+                  echo ""
+                  echo "## Java added lines > 100 columns (spotlessJavaCheck heuristic)"
+                  cat pr_context/java_line_length.txt
+                fi
+              fi
+            fi
+          } > pr_context/static_checks.tmp
+          head -c 40000 pr_context/static_checks.tmp > pr_context/static_checks.txt
+          rm -f pr_context/static_checks.tmp
+          grep '^## ' pr_context/static_checks.txt || true
 
       - name: Setup Node.js
         if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
@@ -568,4 +865,8 @@ jobs:
       - name: Clean up temporary review files
         if: always()
         shell: bash
-        run: rm -rf pr_context .gemini prompt_template.txt prompt.txt gemini_raw_output.json gemini_response.txt
+        run: |
+          rm -rf pr_context verifier_only .gemini prompt_template.txt prompt.txt gemini_raw_output.json gemini_response.txt
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "${RUNNER_TEMP}/gemini_review_threads.json"
+          fi
