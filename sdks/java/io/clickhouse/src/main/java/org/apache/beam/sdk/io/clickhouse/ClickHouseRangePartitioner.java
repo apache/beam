@@ -19,8 +19,8 @@ package org.apache.beam.sdk.io.clickhouse;
 
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 
 /** Generates non-overlapping ranges covering an inclusive numeric interval. */
 final class ClickHouseRangePartitioner {
@@ -36,36 +36,43 @@ final class ClickHouseRangePartitioner {
     }
   }
 
-  static final int MAX_PARTITIONS = 10_000;
-
   static int effectivePartitionCount(long cardinality, int requestedPartitions) {
     checkArgument(requestedPartitions >= 1, "Partition count must be at least 1");
-    int count = (int) Math.min(requestedPartitions, cardinality);
-    checkArgument(
-        count <= MAX_PARTITIONS,
-        "Effective partition count must not exceed %s; partitions are materialized in the pipeline graph",
-        MAX_PARTITIONS);
-    return count;
+    return (int) Math.min(requestedPartitions, cardinality);
   }
 
   /** Distributes remainder values to the final partitions without computing upper + 1. */
-  static List<ClickHouseReadRange> partition(long lower, long upper, int requestedPartitions) {
+  static Iterable<ClickHouseReadRange> partition(long lower, long upper, int requestedPartitions) {
     long cardinality = inclusiveCardinality(lower, upper);
     int count = effectivePartitionCount(cardinality, requestedPartitions);
     long baseSize = cardinality / count;
     long remainder = cardinality % count;
-    List<ClickHouseReadRange> result = new ArrayList<>(count);
-    long nextLower = lower;
-    for (int index = 0; index < count; index++) {
-      if (index == count - 1) {
-        result.add(ClickHouseReadRange.of(nextLower, upper, true));
-      } else {
-        long size = Math.addExact(baseSize, index >= count - remainder ? 1L : 0L);
-        long nextBoundary = Math.addExact(nextLower, size);
-        result.add(ClickHouseReadRange.of(nextLower, nextBoundary, false));
-        nextLower = nextBoundary;
-      }
-    }
-    return result;
+    return () ->
+        new Iterator<ClickHouseReadRange>() {
+          private int index;
+          private long nextLower = lower;
+
+          @Override
+          public boolean hasNext() {
+            return index < count;
+          }
+
+          @Override
+          public ClickHouseReadRange next() {
+            if (!hasNext()) {
+              throw new NoSuchElementException();
+            }
+            if (index == count - 1) {
+              index++;
+              return ClickHouseReadRange.of(nextLower, upper, true);
+            }
+            long size = Math.addExact(baseSize, index >= count - remainder ? 1L : 0L);
+            long boundary = Math.addExact(nextLower, size);
+            ClickHouseReadRange range = ClickHouseReadRange.of(nextLower, boundary, false);
+            nextLower = boundary;
+            index++;
+            return range;
+          }
+        };
   }
 }

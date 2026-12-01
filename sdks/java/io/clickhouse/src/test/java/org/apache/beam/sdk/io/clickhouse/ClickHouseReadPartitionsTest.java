@@ -18,84 +18,46 @@
 package org.apache.beam.sdk.io.clickhouse;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.sdk.testing.PAssert;
-import org.apache.beam.sdk.testing.TestPipeline;
-import org.apache.beam.sdk.transforms.DoFn;
-import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
-import org.junit.Rule;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 
-/** Local runner tests for work-item distribution, without a database connection. */
-@RunWith(JUnit4.class)
+/** Runtime planning keeps graph size independent of partition count. */
 public class ClickHouseReadPartitionsTest {
-  private static final Schema SCHEMA = Schema.builder().addStringField("event_type").build();
-  @Rule public TestPipeline pipeline = TestPipeline.create();
-
-  private static ClickHouseIO.Read read() {
-    return ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default").withSchema(SCHEMA);
-  }
-
-  private static ClickHouseIO.Read tableRead(long lower, long upper, int count) {
-    return read()
-        .withTable("events")
-        .withPartitionColumn("id")
-        .withLowerBound(lower)
-        .withUpperBound(upper)
-        .withNumPartitions(count);
-  }
-
-  private static ClickHouseReadPartition range(long lower, long upper, boolean inclusive) {
-    return ClickHouseReadPartition.forRange(ClickHouseReadRange.of(lower, upper, inclusive));
-  }
-
-  @Test
-  public void queryProducesOneExplicitlyCodedWorkItem() {
-    PCollection<ClickHouseReadPartition> work =
-        pipeline.apply(
-            new ClickHouseReadPartitions(read().withQuery("SELECT event_type FROM events")));
+  private static List<String> graph(int count) {
+    Pipeline pipeline = Pipeline.create();
+    ClickHouseIO.Read read =
+        ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
+            .withTable("events")
+            .withSchema(Schema.builder().addInt64Field("id").build())
+            .withPartitioning(
+                ClickHouseIO.PartitionStrategy.longRange("id", 1, Long.MAX_VALUE)
+                    .withNumPartitions(count));
+    PCollection<ClickHouseReadPartition> work = pipeline.apply(new ClickHouseReadPartitions(read));
     assertEquals(ClickHouseReadPartitionCoder.of(), work.getCoder());
-    PAssert.that(work).containsInAnyOrder(ClickHouseReadPartition.singleQuery());
-    pipeline.run().waitUntilFinish();
+    List<String> nodes = new ArrayList<>();
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            nodes.add(node.getFullName());
+          }
+        });
+    return nodes;
   }
 
   @Test
-  public void rangesSurviveShuffleAndBecomeIndependentDoFnInputs() {
-    PCollection<ClickHouseReadPartition> work =
-        pipeline.apply(new ClickHouseReadPartitions(tableRead(0, 100, 4)));
-    assertEquals(ClickHouseReadPartitionCoder.of(), work.getCoder());
-    PAssert.that(work)
-        .containsInAnyOrder(
-            range(0, 25, false), range(25, 50, false), range(50, 75, false), range(75, 100, true));
-    PCollection<Long> lowerBounds = work.apply(ParDo.of(new LowerBoundFn()));
-    PAssert.that(lowerBounds).containsInAnyOrder(0L, 25L, 50L, 75L);
-    pipeline.run().waitUntilFinish();
-  }
-
-  @Test
-  public void cappedRangesRetainInclusiveExtremeUpperBoundAfterShuffle() {
-    PCollection<ClickHouseReadPartition> work =
-        pipeline.apply(
-            new ClickHouseReadPartitions(tableRead(Long.MAX_VALUE - 1, Long.MAX_VALUE, 10)));
-    PAssert.that(work)
-        .containsInAnyOrder(
-            range(Long.MAX_VALUE - 1, Long.MAX_VALUE, false),
-            range(Long.MAX_VALUE, Long.MAX_VALUE, true));
-    pipeline.run().waitUntilFinish();
-  }
-
-  private static final class LowerBoundFn extends DoFn<ClickHouseReadPartition, Long> {
-    @ProcessElement
-    public void process(@Element ClickHouseReadPartition partition, OutputReceiver<Long> output) {
-      ClickHouseReadRange range = partition.range();
-      if (range == null) {
-        throw new IllegalStateException("Expected a range partition");
-      }
-      output.output(range.lowerBound());
-    }
+  public void largeAndSmallPartitionCountsHaveTheSameGraph() {
+    List<String> small = graph(1);
+    assertEquals(small, graph(Integer.MAX_VALUE));
+    assertTrue(small.stream().anyMatch(name -> name.contains("PlanAndValidate")));
+    assertTrue(small.stream().anyMatch(name -> name.contains("DistributePartitions")));
   }
 }

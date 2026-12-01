@@ -26,6 +26,7 @@ import com.clickhouse.data.ClickHouseColumn;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
+import java.util.Properties;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.values.Row;
@@ -158,7 +159,7 @@ public class ClickHouseRowReaderTest {
       assertThrows(
           IllegalArgumentException.class,
           () ->
-              ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default")
+              ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
                   .withQuery("SELECT value")
                   .withSchema(schema)
                   .validateConfiguration());

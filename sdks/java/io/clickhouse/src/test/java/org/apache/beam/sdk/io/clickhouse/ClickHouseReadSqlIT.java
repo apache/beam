@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -89,13 +90,11 @@ public class ClickHouseReadSqlIT extends BaseClickHouseTest {
 
   private static ClickHouseIO.Read configuration(
       String table, String key, Schema schema, long lower, long upper, int count) {
-    return ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default")
+    return ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
         .withTable(table)
         .withSchema(schema)
-        .withPartitionColumn(key)
-        .withLowerBound(lower)
-        .withUpperBound(upper)
-        .withNumPartitions(count);
+        .withPartitioning(
+            ClickHouseIO.PartitionStrategy.longRange(key, lower, upper).withNumPartitions(count));
   }
 
   private static List<Row> partitionedRows(

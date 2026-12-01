@@ -31,382 +31,211 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.SerializableUtils;
-import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Configuration tests for the read API; no ClickHouse endpoint is required. */
+/** Public API validation and serialization, without a database connection. */
 @RunWith(JUnit4.class)
 public class ClickHouseReadTest {
-  private static final String URL = "jdbc:clickhouse://unreachable.invalid:8123/events";
+  private static final String URL = "http://unreachable.invalid:8123";
   private static final Schema SCHEMA = Schema.builder().addStringField("event_type").build();
 
-  @Test
-  public void queryConfigurationDoesNotConnect() {
-    ClickHouseIO.Read read =
-        ClickHouseIO.read(URL).withQuery("SELECT event_type FROM events").withSchema(SCHEMA);
-    read.validateConfiguration();
-    assertEquals("http://unreachable.invalid:8123", read.clickHouseUrl());
-    assertEquals("events", read.database());
-    assertEquals("SELECT event_type FROM events", read.query());
-    assertEquals(SCHEMA, read.schema());
-    assertNull(read.table());
-    assertNull(read.partitionColumn());
-    assertNull(read.lowerBound());
-    assertNull(read.upperBound());
-    assertNull(read.numPartitions());
-  }
-
-  @Test
-  public void tableConfigurationAllowsPartitionKeyOutsideOutputSchema() {
-    ClickHouseIO.Read read =
-        ClickHouseIO.read(URL)
-            .withTable("events")
-            .withSchema(SCHEMA)
-            .withPartitionColumn("id")
-            .withLowerBound(0L)
-            .withUpperBound(100L)
-            .withNumPartitions(4);
-    read.validateConfiguration();
-    assertEquals("events", read.table());
-    assertNull(read.query());
-    assertEquals(SCHEMA, read.schema());
-    assertEquals("id", read.partitionColumn());
-    assertEquals(Long.valueOf(0), read.lowerBound());
-    assertEquals(Long.valueOf(100), read.upperBound());
-    assertEquals(Integer.valueOf(4), read.numPartitions());
-  }
-
-  @Test
-  public void configurationMethodsDoNotMutateEarlierTransforms() {
-    ClickHouseIO.Read base = ClickHouseIO.read(URL);
-    ClickHouseIO.Read query = base.withQuery("SELECT 1").withSchema(SCHEMA);
-    ClickHouseIO.Read table = base.withTable("events");
-    assertNull(base.query());
-    assertNull(base.table());
-    assertNull(base.schema());
-    assertNull(query.table());
-    assertNull(table.query());
-  }
-
-  @Test
-  public void conflictingModesArePreservedForValidationRatherThanSilentlyOverridden() {
-    ClickHouseIO.Read read = ClickHouseIO.read(URL).withQuery("SELECT 1").withTable("events");
-    assertEquals("SELECT 1", read.query());
-    assertEquals("events", read.table());
-  }
-
-  @Test
-  public void propertyMergingCopiesInputsAndIncludesDefaults() {
-    Properties defaults = new Properties();
-    defaults.setProperty("socket_timeout", "1000");
-    Properties supplied = new Properties(defaults);
-    supplied.setProperty("user", "url_user");
-    ClickHouseIO.Read base = ClickHouseIO.read(URL + "?user=url_user&password=url_password");
-    ClickHouseIO.Read first = base.withProperties(supplied);
-    supplied.setProperty("user", "mutated");
-    defaults.setProperty("socket_timeout", "2000");
-    assertEquals("url_user", base.properties().getProperty("user"));
-    assertEquals("url_user", first.properties().getProperty("user"));
-    assertEquals("1000", first.properties().getProperty("socket_timeout"));
-    assertEquals("url_password", first.properties().getProperty("password"));
-    Properties later = new Properties();
-    later.setProperty("user", "last");
-    assertThrows(IllegalArgumentException.class, () -> first.withProperties(later));
-    assertEquals("url_user", first.properties().getProperty("user"));
-    Properties returned = first.properties();
-    returned.setProperty("user", "changed through getter");
-    assertEquals("url_user", first.properties().getProperty("user"));
-  }
-
-  @Test
-  public void propertyConflictsOmitBothCredentialValues() {
-    Properties supplied = new Properties();
-    supplied.setProperty("password", "new-secret");
-    IllegalArgumentException error =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> ClickHouseIO.read(URL + "?password=old-secret").withProperties(supplied));
-    assertFalse(error.getMessage().contains("new-secret"));
-    assertFalse(error.getMessage().contains("old-secret"));
-    assertTrue(error.getMessage().contains("password"));
-  }
-
-  @Test
-  public void excessiveEffectivePartitionCountsFailBeforeExpansion() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            tableRead()
-                .withLowerBound(0)
-                .withUpperBound(Long.MAX_VALUE - 1)
-                .withNumPartitions(Integer.MAX_VALUE)
-                .validateConfiguration());
-    tableRead()
-        .withLowerBound(0)
-        .withUpperBound(9999)
-        .withNumPartitions(10000)
-        .validateConfiguration();
-  }
-
-  @Test
-  public void displayDataContainsSafeReadSettingsButNotCredentialsOrSql() {
-    ClickHouseIO.Read read = tableRead().withProperties(secretProperties());
-    DisplayData data = DisplayData.from(read);
-    Map<String, Object> values = new HashMap<>();
-    data.items().forEach(item -> values.put(item.getKey(), item.getValue()));
-    assertEquals("http://unreachable.invalid:8123", values.get("url"));
-    assertEquals("events", values.get("table"));
-    assertEquals("id", values.get("partitionColumn"));
-    assertEquals(0L, values.get("lowerBound"));
-    assertEquals(100L, values.get("upperBound"));
-    assertEquals(4L, values.get("numPartitions"));
-    assertFalse(data.toString().contains("private-password"));
-    assertFalse(data.toString().contains("password"));
-    String queryData =
-        DisplayData.from(
-                ClickHouseIO.read(URL)
-                    .withQuery("SELECT 'private-password'")
-                    .withProperties(secretProperties())
-                    .withSchema(SCHEMA))
-            .toString();
-    assertFalse(queryData.contains("SELECT"));
-    assertFalse(queryData.contains("private-password"));
-  }
-
-  @Test
-  public void shortPasswordsDoNotAlterDisplayIdentifiers() {
-    Properties properties = new Properties();
-    properties.setProperty("password", "a");
-    DisplayData data = DisplayData.from(tableRead().withProperties(properties));
-    Map<String, Object> values = new HashMap<>();
-    data.items().forEach(item -> values.put(item.getKey(), item.getValue()));
-    assertEquals("http://unreachable.invalid:8123", values.get("url"));
-    assertEquals("events", values.get("database"));
-    assertEquals("events", values.get("table"));
-    assertEquals("id", values.get("partitionColumn"));
-    assertFalse(values.containsKey("password"));
-  }
-
-  @Test
-  public void allMalformedUrlErrorsOmitTheSuppliedUrlAndCauses() {
-    for (String url :
-        Arrays.asList(
-            "not-a-jdbc-url?password=private-password",
-            "jdbc:clickhouse://:8123/default?password=private-password",
-            "jdbc:clickhouse:ftp://localhost/default?password=private-password",
-            "jdbc:clickhouse://localhost/default?password=private-password%GG")) {
-      IllegalArgumentException error =
-          assertThrows(IllegalArgumentException.class, () -> ClickHouseIO.read(url));
-      assertFalse(error.toString().contains("private-password"));
-      assertFalse(error.toString().contains(url));
-      assertNull(error.getCause());
-    }
-  }
-
-  private static Properties secretProperties() {
-    Properties properties = new Properties();
-    properties.setProperty("password", "private-password");
-    return properties;
-  }
-
-  @Test
-  public void configurationSurvivesSerialization() {
-    ClickHouseIO.Read read =
-        ClickHouseIO.read(URL)
-            .withTable("events")
-            .withSchema(SCHEMA)
-            .withPartitionColumn("id")
-            .withLowerBound(Long.MAX_VALUE)
-            .withUpperBound(Long.MAX_VALUE)
-            .withNumPartitions(1);
-    ClickHouseIO.Read copy = SerializableUtils.clone(read);
-    assertEquals(read, copy);
-  }
-
-  @Test
-  public void diagnosticsDoNotExposeCredentialsOrQueryText() {
-    ClickHouseIO.Read read =
-        ClickHouseIO.read(URL + "?password=secret_password")
-            .withQuery("SELECT 'private_query_text'")
-            .withSchema(SCHEMA);
-    String diagnostics = read.toString() + DisplayData.from(read);
-    assertFalse(diagnostics.contains("secret_password"));
-    assertFalse(diagnostics.contains("private_query_text"));
-  }
-
-  @Test
-  public void malformedUrlErrorsDoNotExposeCredentials() {
-    IllegalArgumentException error =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> ClickHouseIO.read("jdbc:clickhouse://bad host/events?password=secret_password"));
-    assertTrue(error.getMessage().startsWith("Invalid ClickHouse connection URL: "));
-    assertTrue(error.getMessage().contains("authority"));
-    assertFalse(error.getMessage().contains("secret_password"));
-    assertNull(error.getCause());
+  private static ClickHouseIO.Read read() {
+    return ClickHouseIO.read(URL, "events", new Properties());
   }
 
   private static ClickHouseIO.Read queryRead() {
-    return ClickHouseIO.read(URL).withQuery("SELECT event_type FROM events").withSchema(SCHEMA);
+    return read().withQuery("SELECT event_type FROM events").withSchema(SCHEMA);
   }
 
-  private static ClickHouseIO.Read tableRead() {
-    return ClickHouseIO.read(URL)
+  private static ClickHouseIO.Read tableRead(long lower, long upper, int count) {
+    return read()
         .withTable("events")
         .withSchema(SCHEMA)
-        .withPartitionColumn("id")
-        .withLowerBound(0)
-        .withUpperBound(100)
-        .withNumPartitions(4);
+        .withPartitioning(
+            ClickHouseIO.PartitionStrategy.longRange("id", lower, upper).withNumPartitions(count));
   }
 
   private static void assertInvalid(ClickHouseIO.Read read, String message) {
-    // Exercise expansion so invalid configurations cannot reach reader execution.
     IllegalArgumentException error =
-        assertThrows(
-            IllegalArgumentException.class, () -> read.expand(PBegin.in(Pipeline.create())));
+        assertThrows(IllegalArgumentException.class, () -> Pipeline.create().apply(read));
     assertTrue(error.getMessage(), error.getMessage().contains(message));
   }
 
   @Test
-  public void schemaIsRequiredInBothModes() {
-    assertInvalid(ClickHouseIO.read(URL).withQuery("SELECT 1"), "schema is required");
-    assertInvalid(ClickHouseIO.read(URL).withTable("events"), "schema is required");
-    assertInvalid(queryRead().withSchema(Schema.builder().build()), "at least one field");
+  public void queryConfigurationDoesNotConnect() {
+    ClickHouseIO.Read read = queryRead();
+    read.validateConfiguration();
+    assertEquals(URL, read.clickHouseUrl());
+    assertEquals("events", read.database());
+    assertNull(read.partitioning());
+    assertNull(read.table());
   }
 
   @Test
-  public void exactlyOneModeIsRequired() {
-    assertInvalid(ClickHouseIO.read(URL).withSchema(SCHEMA), "Exactly one");
-    assertInvalid(queryRead().withTable("events"), "Exactly one");
-    assertInvalid(tableRead().withQuery("SELECT 1"), "Exactly one");
+  public void tableConfigurationAllowsPartitionKeyOutsideOutputSchema() {
+    ClickHouseIO.Read read = tableRead(0, 100, 4);
+    read.validateConfiguration();
+    assertEquals("id", read.partitioning().column());
+    assertEquals(4, read.partitioning().numPartitions());
+    assertEquals(SCHEMA, read.schema());
   }
 
   @Test
-  public void everyPartitionOptionIsRejectedInQueryMode() {
-    assertInvalid(queryRead().withPartitionColumn("id"), "only with withTable()");
-    assertInvalid(queryRead().withLowerBound(0), "only with withTable()");
-    assertInvalid(queryRead().withUpperBound(100), "only with withTable()");
-    assertInvalid(queryRead().withNumPartitions(4), "only with withTable()");
+  public void strategyAndTransformsAreImmutableAndSerializable() {
+    ClickHouseIO.PartitionStrategy original =
+        ClickHouseIO.PartitionStrategy.longRange("id", 0, 100);
+    ClickHouseIO.PartitionStrategy changed = original.withNumPartitions(4);
+    assertEquals(1, original.numPartitions());
+    assertEquals(4, changed.numPartitions());
+    assertEquals(changed, SerializableUtils.clone(changed));
+    ClickHouseIO.Read base = read();
+    ClickHouseIO.Read configured =
+        base.withTable("events").withSchema(SCHEMA).withPartitioning(changed);
+    assertNull(base.table());
+    assertNull(base.schema());
+    assertNull(base.partitioning());
+    assertEquals(configured, SerializableUtils.clone(configured));
   }
 
   @Test
-  public void everyIncompleteTablePartitionConfigurationIsRejected() {
-    for (int mask = 0; mask < 15; mask++) {
-      ClickHouseIO.Read read = ClickHouseIO.read(URL).withSchema(SCHEMA).withTable("events");
-      if ((mask & 1) != 0) {
-        read = read.withPartitionColumn("id");
-      }
-      if ((mask & 2) != 0) {
-        read = read.withLowerBound(0);
-      }
-      if ((mask & 4) != 0) {
-        read = read.withUpperBound(100);
-      }
-      if ((mask & 8) != 0) {
-        read = read.withNumPartitions(4);
-      }
-      assertInvalid(read, "Table reads require");
-    }
+  public void propertiesAreCopiedIncludingDefaults() {
+    Properties defaults = new Properties();
+    defaults.setProperty("socket_timeout", "1000");
+    Properties supplied = new Properties(defaults);
+    supplied.setProperty("password", "private-password");
+    ClickHouseIO.Read read = ClickHouseIO.read(URL, "events", supplied);
+    supplied.setProperty("password", "changed");
+    defaults.setProperty("socket_timeout", "2000");
+    assertEquals("private-password", read.properties().getProperty("password"));
+    assertEquals("1000", read.properties().getProperty("socket_timeout"));
+    Properties returned = read.properties();
+    returned.setProperty("password", "another");
+    assertEquals("private-password", read.properties().getProperty("password"));
   }
 
   @Test
-  public void blankSqlAndInvalidNamesAreRejectedWithoutEchoingValues() {
-    assertInvalid(queryRead().withQuery(" \n\t"), "Read query must not be blank");
-    assertInvalid(tableRead().withTable(" "), "Table name must not be blank");
-    assertInvalid(tableRead().withPartitionColumn(""), "Partition column name must not be blank");
-    assertInvalid(tableRead().withTable("sensitive\0name"), "must not contain a NUL");
-    assertInvalid(
-        queryRead().withSchema(Schema.builder().addStringField(" ").build()),
-        "Output field name must not be blank");
-    // Quoting, rather than an alphanumeric allowlist, handles punctuation in real identifiers.
-    tableRead().withTable("event-log").withPartitionColumn("event id").validateConfiguration();
-  }
-
-  @Test
-  public void reversedBoundsAndNonPositivePartitionCountsAreRejected() {
-    assertInvalid(tableRead().withLowerBound(101), "Lower bound must be less than or equal");
-    assertInvalid(tableRead().withNumPartitions(0), "Partition count must be at least 1");
-    assertInvalid(tableRead().withNumPartitions(-1), "Partition count must be at least 1");
-  }
-
-  @Test
-  public void equalBoundsAtBothLongExtremesAreValidWithoutConnecting() {
-    for (long endpoint : new long[] {Long.MIN_VALUE, 0, Long.MAX_VALUE}) {
-      ClickHouseIO.Read read = tableRead().withLowerBound(endpoint).withUpperBound(endpoint);
-      read.validateConfiguration();
-      assertEquals(1, read.inclusiveRangeCardinality());
-    }
-  }
-
-  @Test
-  public void inclusiveCardinalityHandlesNearExtremeBounds() {
-    ClickHouseIO.Read lower =
-        tableRead().withLowerBound(Long.MIN_VALUE).withUpperBound(Long.MIN_VALUE + 1);
-    lower.validateConfiguration();
-    assertEquals(2, lower.inclusiveRangeCardinality());
-    ClickHouseIO.Read upper =
-        tableRead()
-            .withLowerBound(Long.MAX_VALUE - 1)
-            .withUpperBound(Long.MAX_VALUE)
-            .withNumPartitions(1);
-    upper.validateConfiguration();
-    assertEquals(2, upper.inclusiveRangeCardinality());
-    ClickHouseIO.Read largest = tableRead().withLowerBound(1).withUpperBound(Long.MAX_VALUE);
-    largest.validateConfiguration();
-    assertEquals(Long.MAX_VALUE, largest.inclusiveRangeCardinality());
-  }
-
-  @Test
-  public void subtractionAndInclusiveAdditionOverflowAreRejected() {
-    assertInvalid(
-        tableRead().withLowerBound(Long.MIN_VALUE).withUpperBound(Long.MAX_VALUE),
-        "v1 implementation restriction");
-    assertInvalid(
-        tableRead().withLowerBound(0).withUpperBound(Long.MAX_VALUE),
-        "v1 implementation restriction");
-    assertInvalid(
-        tableRead().withLowerBound(Long.MIN_VALUE).withUpperBound(-1),
-        "v1 implementation restriction");
-  }
-
-  @Test
-  public void morePartitionsThanValuesIsValidForLaterCapping() {
-    tableRead()
-        .withLowerBound(0)
-        .withUpperBound(1)
-        .withNumPartitions(Integer.MAX_VALUE)
-        .validateConfiguration();
-  }
-
-  @Test
-  public void nullPropertiesFailWithoutLeakingExistingCredentials() {
+  public void propertyConflictsOmitValuesAndMatchingValuesAreAllowed() {
+    Properties first = new Properties();
+    first.setProperty("password", "private-first");
+    ClickHouseIO.Read read = ClickHouseIO.read(URL, "events", first);
+    read.withProperties(first);
+    Properties second = new Properties();
+    second.setProperty("password", "private-second");
     IllegalArgumentException error =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> ClickHouseIO.read(URL + "?password=private_password").withProperties(null));
-    assertFalse(error.toString().contains("private_password"));
+        assertThrows(IllegalArgumentException.class, () -> read.withProperties(second));
+    assertFalse(error.toString().contains("private-first"));
+    assertFalse(error.toString().contains("private-second"));
+    assertThrows(IllegalArgumentException.class, () -> read.withProperties(null));
+    assertThrows(IllegalArgumentException.class, () -> ClickHouseIO.read(URL, "events", null));
   }
 
   @Test
-  public void queryExpansionAttachesSchemaWithoutContactingDatabase() {
-    Pipeline pipeline = Pipeline.create();
-    PCollection<Row> rows = pipeline.apply(queryRead());
-    assertTrue(rows.hasSchema());
-    assertEquals(SCHEMA, rows.getSchema());
-    assertEquals(PCollection.IsBounded.BOUNDED, rows.isBounded());
+  public void invalidEndpointsRejectCredentialsAndJdbcSyntaxWithoutLeakingValues() {
+    for (String endpoint :
+        Arrays.asList(
+            "jdbc:clickhouse://localhost/events?password=private-password",
+            "http://user:private-password@localhost",
+            "ftp://localhost",
+            "http://bad host?password=private-password",
+            "http://localhost/events",
+            "http://localhost?password=private-password",
+            "http://localhost/#private-password",
+            "http://localhost:99999")) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> ClickHouseIO.read(endpoint, "events", new Properties()));
+      assertFalse(error.toString().contains("private-password"));
+      assertNull(error.getCause());
+    }
+    assertThrows(
+        IllegalArgumentException.class, () -> ClickHouseIO.read(null, "events", new Properties()));
+    assertThrows(
+        IllegalArgumentException.class, () -> ClickHouseIO.read(URL, " ", new Properties()));
+    ClickHouseIO.read("https://localhost:8443/", "events", new Properties());
   }
 
   @Test
-  public void tableExpansionAttachesSchemaWithoutContactingDatabase() {
-    Pipeline pipeline = Pipeline.create();
-    PCollection<Row> rows = pipeline.apply(tableRead());
-    assertTrue(rows.hasSchema());
-    assertEquals(SCHEMA, rows.getSchema());
-    assertEquals(PCollection.IsBounded.BOUNDED, rows.isBounded());
+  public void displayDataAndToStringOmitCredentialsAndSql() {
+    Properties properties = new Properties();
+    properties.setProperty("password", "a");
+    ClickHouseIO.Read read = tableRead(0, 100, 4).withProperties(properties);
+    DisplayData data = DisplayData.from(read);
+    Map<String, Object> values = new HashMap<>();
+    data.items().forEach(item -> values.put(item.getKey(), item.getValue()));
+    assertEquals(URL, values.get("url"));
+    assertEquals("events", values.get("database"));
+    assertEquals("id", values.get("partitionColumn"));
+    assertEquals(0L, values.get("lowerBound"));
+    assertEquals(100L, values.get("upperBound"));
+    assertEquals(4L, values.get("numPartitions"));
+    assertFalse(values.containsKey("password"));
+    properties.setProperty("password", "private-password");
+    ClickHouseIO.Read query =
+        queryRead().withProperties(properties).withQuery("SELECT 'private-sql'");
+    String diagnostic = query.toString() + DisplayData.from(query);
+    assertFalse(diagnostic.contains("private-password"));
+    assertFalse(diagnostic.contains("private-sql"));
+  }
+
+  @Test
+  public void schemaAndExactlyOneModeAreRequired() {
+    assertInvalid(read().withQuery("SELECT 1"), "schema is required");
+    assertInvalid(read().withTable("events"), "schema is required");
+    assertInvalid(queryRead().withSchema(Schema.builder().build()), "at least one field");
+    assertInvalid(read().withSchema(SCHEMA), "Exactly one");
+    assertInvalid(queryRead().withTable("events"), "Exactly one");
+    assertInvalid(tableRead(0, 100, 4).withQuery("SELECT 1"), "Exactly one");
+    assertInvalid(queryRead().withQuery(" "), "must not be blank");
+  }
+
+  @Test
+  public void partitioningIsRequiredOnlyInTableMode() {
+    assertInvalid(read().withSchema(SCHEMA).withTable("events"), "partition strategy");
+    assertInvalid(
+        queryRead().withPartitioning(ClickHouseIO.PartitionStrategy.longRange("id", 0, 1)),
+        "only with withTable()");
+  }
+
+  @Test
+  public void invalidNamesBoundsAndCountsFailLocally() {
+    assertInvalid(tableRead(0, 1, 1).withTable(" "), "Table name");
+    assertInvalid(tableRead(0, 1, 1).withTable("sensitive\0name"), "NUL");
+    assertInvalid(
+        tableRead(0, 1, 1).withPartitioning(ClickHouseIO.PartitionStrategy.longRange("", 0, 1)),
+        "Partition column name");
+    assertInvalid(
+        queryRead().withSchema(Schema.builder().addStringField(" ").build()), "Output field name");
+    assertInvalid(tableRead(101, 100, 4), "Lower bound");
+    assertInvalid(tableRead(0, 100, 0), "Partition count");
+    assertInvalid(tableRead(0, 100, -1), "Partition count");
+  }
+
+  @Test
+  public void cardinalityOverflowIsRejectedAndExtremeEqualBoundsAreAccepted() {
+    for (long[] bounds :
+        new long[][] {
+          {Long.MIN_VALUE, Long.MAX_VALUE}, {0, Long.MAX_VALUE}, {Long.MIN_VALUE, -1}
+        }) {
+      assertInvalid(tableRead(bounds[0], bounds[1], 1), "v1 implementation restriction");
+    }
+    for (long endpoint : new long[] {Long.MIN_VALUE, 0, Long.MAX_VALUE}) {
+      tableRead(endpoint, endpoint, Integer.MAX_VALUE).validateConfiguration();
+    }
+    tableRead(1, Long.MAX_VALUE, Integer.MAX_VALUE).validateConfiguration();
+  }
+
+  @Test
+  public void expansionAttachesSchemaWithoutContactingDatabase() {
+    for (ClickHouseIO.Read read :
+        Arrays.asList(queryRead(), tableRead(1, Long.MAX_VALUE, Integer.MAX_VALUE))) {
+      PCollection<Row> rows = Pipeline.create().apply(read);
+      assertEquals(SCHEMA, rows.getSchema());
+      assertEquals(PCollection.IsBounded.BOUNDED, rows.isBounded());
+    }
   }
 }

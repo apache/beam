@@ -21,14 +21,17 @@ import static org.apache.beam.sdk.io.clickhouse.ClickHouseReadValidationExceptio
 
 import com.clickhouse.client.api.Client;
 import com.clickhouse.client.api.data_formats.ClickHouseBinaryFormatReader;
+import com.clickhouse.client.api.metadata.TableSchema;
 import com.clickhouse.client.api.query.QueryResponse;
 import com.clickhouse.client.api.query.QuerySettings;
 import com.clickhouse.data.ClickHouseColumn;
 import com.clickhouse.data.ClickHouseDataType;
 import com.clickhouse.data.ClickHouseFormat;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
-/** Worker-side validation of the actual database partition column, independent of output schema. */
+/** Runtime validation of table output columns and the independently configured partition column. */
 final class ClickHousePartitionValidator {
   private ClickHousePartitionValidator() {}
 
@@ -49,6 +52,8 @@ final class ClickHousePartitionValidator {
                   client.query(ClickHouseReadSql.describeTable(table), settings));
           ClickHouseBinaryFormatReader reader = client.newBinaryFormatReader(response)) {
         boolean found = false;
+        // Read the full table metadata once: selected columns may follow the partition column.
+        List<ClickHouseColumn> columns = new ArrayList<>();
         while (true) {
           ClickHouseReadResources.checkInterrupted();
           if (!reader.hasNext()) {
@@ -56,17 +61,18 @@ final class ClickHousePartitionValidator {
           }
           reader.next();
           String name = reader.getString("name");
+          ClickHouseColumn actual = ClickHouseColumn.of(name, reader.getString("type"));
+          columns.add(actual);
           if (partitionColumn.equals(name)) {
-            ClickHouseColumn actual = ClickHouseColumn.of(name, reader.getString("type"));
             validateColumn(actual);
             found = true;
-            break;
           }
         }
         if (!found) {
           throw new ClickHouseReadValidationException(
               "Partition column '" + partitionColumn + "' is missing from ClickHouse table");
         }
+        ClickHouseRowReader.bind(configuration.schema(), new TableSchema(columns));
       }
     } catch (ClickHouseReadValidationException e) {
       throw e;

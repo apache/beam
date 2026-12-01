@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import java.io.Serializable;
 import java.util.Properties;
+import org.apache.beam.sdk.io.clickhouse.ClickHouseIO.PartitionStrategy;
 import org.apache.beam.sdk.schemas.Schema;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -32,7 +33,7 @@ final class ClickHouseReadConfiguration implements Serializable {
   private final @Nullable String query;
   private final @Nullable String table;
   private final Schema schema;
-  private final @Nullable String partitionColumn;
+  private final @Nullable PartitionStrategy partitioning;
 
   ClickHouseReadConfiguration(ClickHouseIO.Read read) {
     url = read.clickHouseUrl();
@@ -41,7 +42,7 @@ final class ClickHouseReadConfiguration implements Serializable {
     query = read.query();
     table = read.table();
     schema = checkStateNotNull(read.schema());
-    partitionColumn = read.partitionColumn();
+    partitioning = read.partitioning();
   }
 
   String clickHouseUrl() {
@@ -71,7 +72,11 @@ final class ClickHouseReadConfiguration implements Serializable {
   }
 
   @Nullable String partitionColumn() {
-    return partitionColumn;
+    return partitioning == null ? null : partitioning.column();
+  }
+
+  @Nullable PartitionStrategy partitioning() {
+    return partitioning;
   }
 
   @Override

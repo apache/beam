@@ -141,11 +141,12 @@ public class ClickHouseRangePartitionerTest {
   }
 
   @Test(timeout = 5000)
-  public void excessivePartitionCountsAreRejectedBeforeAllocatingDescriptors() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> ClickHouseRangePartitioner.partition(1, Long.MAX_VALUE, Integer.MAX_VALUE));
-    assertEquals(10000, ClickHouseRangePartitioner.partition(0, 9999, 10000).size());
+  public void largePartitionCountsAreLazyWithoutAllocatingAllDescriptors() {
+    Iterator<ClickHouseReadRange> ranges =
+        ClickHouseRangePartitioner.partition(1, Long.MAX_VALUE, Integer.MAX_VALUE).iterator();
+    assertEquals(1L, ranges.next().lowerBound());
+    assertTrue(ranges.hasNext());
+    assertEquals(10001, ranges(0, 10000, 10001).size());
   }
 
   @Test

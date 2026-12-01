@@ -17,10 +17,9 @@
  */
 package org.apache.beam.sdk.io.clickhouse;
 
-import java.util.List;
-import java.util.stream.Collectors;
-import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
@@ -36,25 +35,10 @@ final class ClickHouseReadPartitions
 
   @Override
   public PCollection<ClickHouseReadPartition> expand(PBegin input) {
-    if (configuration.query() != null) {
-      return input.apply(
-          "QueryWorkItem",
-          Create.of(ClickHouseReadPartition.singleQuery())
-              .withCoder(ClickHouseReadPartitionCoder.of()));
-    }
-    Long lower = configuration.lowerBound();
-    Long upper = configuration.upperBound();
-    Integer count = configuration.numPartitions();
-    if (lower == null || upper == null || count == null) {
-      throw new IllegalArgumentException("Missing partition bounds or count");
-    }
-    List<ClickHouseReadPartition> partitions =
-        ClickHouseRangePartitioner.partition(lower, upper, count).stream()
-            .map(ClickHouseReadPartition::forRange)
-            .collect(Collectors.toList());
-    // Create materializes work items in the graph. Scheduling/concurrency remain runner-dependent.
     return input
-        .apply("RangeWorkItems", Create.of(partitions).withCoder(ClickHouseReadPartitionCoder.of()))
-        .apply("DistributeRanges", Reshuffle.viaRandomKey());
+        .apply("StartPlanning", Impulse.create())
+        .apply("PlanAndValidate", ParDo.of(new ClickHousePlanAndValidateFn(configuration)))
+        .setCoder(ClickHouseReadPartitionCoder.of())
+        .apply("DistributePartitions", Reshuffle.viaRandomKey());
   }
 }

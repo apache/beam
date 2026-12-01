@@ -71,8 +71,7 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
     properties.setProperty("max_open_connections", "1");
     properties.setProperty("connection_request_timeout", "2000");
     properties.setProperty("compress", "true");
-    return ClickHouseIO.read("jdbc:clickhouse:" + clickHouseUrl + "/" + databaseName)
-        .withProperties(properties);
+    return ClickHouseIO.read(clickHouseUrl, databaseName, properties).withProperties(properties);
   }
 
   private static ClickHouseIO.Read tableRead(
@@ -80,10 +79,8 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
     return read(database)
         .withTable(table)
         .withSchema(schema)
-        .withPartitionColumn("id")
-        .withLowerBound(lower)
-        .withUpperBound(upper)
-        .withNumPartitions(count);
+        .withPartitioning(
+            ClickHouseIO.PartitionStrategy.longRange("id", lower, upper).withNumPartitions(count));
   }
 
   private static Throwable rootCause(Throwable failure) {
@@ -275,7 +272,7 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
   }
 
   @Test
-  public void setupRejectsMissingNullableAndUnsupportedDatabaseKeysDespiteSuppliedSchema()
+  public void planningRejectsMissingNullableAndUnsupportedDatabaseKeysDespiteSuppliedSchema()
       throws Exception {
     Schema schema = Schema.builder().addInt64Field("id").addStringField("label").build();
     try (Client client = newClient()) {
@@ -287,52 +284,47 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
         execute(client, "CREATE TABLE " + table + " (id " + type + ", label String) ENGINE=Memory");
         ClickHouseIO.Read configuration = tableRead(table, schema, 0, 1, 2);
         if (type.equals("Int64")) {
-          configuration = configuration.withPartitionColumn("missing");
+          configuration =
+              configuration.withPartitioning(
+                  ClickHouseIO.PartitionStrategy.longRange("missing", 0, 1).withNumPartitions(2));
         }
-        ClickHouseReadFn fn = new ClickHouseReadFn(configuration);
-        try {
-          ClickHouseReadValidationException error =
-              assertThrows(ClickHouseReadValidationException.class, fn::setup);
-          assertNull(error.getCause());
-          assertTrue(
-              rootCause(error).getMessage(),
-              rootCause(error).getMessage().contains("Partition column"));
-          // Failed setup must not publish a usable client or permit any range query.
-          assertThrows(
-              IllegalStateException.class,
-              () ->
-                  fn.process(
-                      ClickHouseReadPartition.forRange(ClickHouseReadRange.of(0, 1, true)),
-                      value ->
-                          WindowedValues.builder(WindowedValues.valueInGlobalWindow(value))
-                              .setReceiver(
-                                  row -> {
-                                    throw new AssertionError("Unexpected row");
-                                  })));
-        } finally {
-          fn.tearDown();
-        }
+        ClickHousePlanAndValidateFn planner = new ClickHousePlanAndValidateFn(configuration);
+        List<ClickHouseReadPartition> emitted = new ArrayList<>();
+        ClickHouseReadValidationException error =
+            assertThrows(
+                ClickHouseReadValidationException.class,
+                () ->
+                    planner.process(
+                        partition ->
+                            WindowedValues.builder(WindowedValues.valueInGlobalWindow(partition))
+                                .setReceiver(row -> emitted.add(row.getValue()))));
+        assertNull(error.getCause());
+        assertTrue(error.getMessage(), error.getMessage().contains("Partition column"));
+        assertTrue(emitted.isEmpty());
       }
     }
   }
 
   @Test
-  public void setupPreservesMetadataIOExceptionWithoutAnotherWrapper() throws Exception {
+  public void planningPreservesMetadataIOExceptionWithoutAnotherWrapper() throws Exception {
     Schema schema = Schema.builder().addInt64Field("id").build();
-    ClickHouseReadFn fn =
-        new ClickHouseReadFn(tableRead("beam_missing_metadata_table", schema, 0, 1, 2));
-    try {
-      IOException error = assertThrows(IOException.class, fn::setup);
-      assertEquals("Unable to read ClickHouse partition metadata", error.getMessage());
-      assertFalse(error.getCause() instanceof IOException);
-      assertTrue(error.getCause() != null);
-    } finally {
-      fn.tearDown();
-    }
+    ClickHousePlanAndValidateFn planner =
+        new ClickHousePlanAndValidateFn(tableRead("beam_missing_metadata_table", schema, 0, 1, 2));
+    IOException error =
+        assertThrows(
+            IOException.class,
+            () ->
+                planner.process(
+                    partition -> {
+                      throw new AssertionError("Unexpected partition");
+                    }));
+    assertEquals("Unable to read ClickHouse partition metadata", error.getMessage());
+    assertFalse(error.getCause() instanceof IOException);
+    assertTrue(error.getCause() != null);
   }
 
   @Test
-  public void nullableKeyHiddenFromOutputStillFailsInWorkerSetup() throws Exception {
+  public void nullableKeyHiddenFromOutputStillFailsDuringPlanning() throws Exception {
     try (Client client = newClient()) {
       execute(
           client,
@@ -374,11 +366,9 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
         pipeline.apply(
             read("beam_metadata_db")
                 .withTable(table)
-                .withPartitionColumn(key)
                 .withSchema(schema)
-                .withLowerBound(0)
-                .withUpperBound(1)
-                .withNumPartitions(2));
+                .withPartitioning(
+                    ClickHouseIO.PartitionStrategy.longRange(key, 0, 1).withNumPartitions(2)));
     PAssert.that(rows)
         .containsInAnyOrder(
             Row.withSchema(schema).addValue("zero").build(),

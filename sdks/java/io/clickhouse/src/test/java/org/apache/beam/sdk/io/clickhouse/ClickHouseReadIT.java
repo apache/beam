@@ -18,12 +18,11 @@
 package org.apache.beam.sdk.io.clickhouse;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.clickhouse.client.api.ServerException;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -52,7 +51,7 @@ public class ClickHouseReadIT extends BaseClickHouseTest {
     properties.setProperty("password", clickHouse.getPassword());
     properties.setProperty("max_open_connections", "1");
     properties.setProperty("connection_request_timeout", "2000");
-    return ClickHouseIO.read("jdbc:clickhouse:" + clickHouseUrl + "/" + database)
+    return ClickHouseIO.read(clickHouseUrl, database, properties)
         .withProperties(properties)
         .withQuery(query)
         .withSchema(schema);
@@ -163,13 +162,12 @@ public class ClickHouseReadIT extends BaseClickHouseTest {
     List<Row> rows = new ArrayList<>();
     try {
       for (int i = 0; i < 2; i++) {
-        IOException error =
+        ClickHouseReadValidationException error =
             assertThrows(
-                IOException.class,
+                ClickHouseReadValidationException.class,
                 () -> fn.process(ClickHouseReadPartition.singleQuery(), receiver(rows::add)));
         assertTrue(rootCause(error).getMessage().contains("missing"));
-        assertTrue(error.getCause() instanceof ClickHouseReadValidationException);
-        assertNotNull(error.getCause());
+        assertNull(error.getCause());
       }
       assertTrue(rows.isEmpty());
     } finally {
@@ -184,9 +182,9 @@ public class ClickHouseReadIT extends BaseClickHouseTest {
         new ClickHouseReadFn(read("SELECT private_query_marker(1) AS id", schema));
     fn.setup();
     try {
-      IOException error =
+      ServerException error =
           assertThrows(
-              IOException.class,
+              ServerException.class,
               () ->
                   fn.process(
                       ClickHouseReadPartition.singleQuery(),
@@ -194,11 +192,8 @@ public class ClickHouseReadIT extends BaseClickHouseTest {
                           row -> {
                             throw new AssertionError("Unexpected row");
                           })));
-      assertTrue(rootCause(error) instanceof ServerException);
-      ServerException serverError = (ServerException) rootCause(error);
-      assertEquals(46, serverError.getCode());
-      assertTrue(serverError.getMessage().contains("private_query_marker"));
-      assertNotNull(error.getCause());
+      assertEquals(46, error.getCode());
+      assertTrue(error.getMessage().contains("private_query_marker"));
       assertEquals(0, error.getSuppressed().length);
     } finally {
       fn.tearDown();
@@ -214,9 +209,9 @@ public class ClickHouseReadIT extends BaseClickHouseTest {
     fn.setup();
     AtomicInteger emitted = new AtomicInteger();
     try {
-      IOException error =
+      InterruptedException error =
           assertThrows(
-              IOException.class,
+              InterruptedException.class,
               () ->
                   fn.process(
                       ClickHouseReadPartition.singleQuery(),

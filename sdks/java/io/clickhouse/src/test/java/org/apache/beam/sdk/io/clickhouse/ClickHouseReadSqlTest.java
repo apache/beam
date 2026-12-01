@@ -24,6 +24,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 import org.apache.beam.sdk.schemas.Schema;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -36,13 +37,11 @@ public class ClickHouseReadSqlTest {
       Schema.builder().addStringField("event_type").addStringField("label").build();
 
   private static ClickHouseIO.Read tableRead() {
-    return ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default")
+    return ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
         .withTable("events")
         .withSchema(SCHEMA)
-        .withPartitionColumn("id")
-        .withLowerBound(0)
-        .withUpperBound(100)
-        .withNumPartitions(4);
+        .withPartitioning(
+            ClickHouseIO.PartitionStrategy.longRange("id", 0, 100).withNumPartitions(4));
   }
 
   private static ClickHouseReadPartition range(long lower, long upper, boolean inclusive) {
@@ -80,7 +79,9 @@ public class ClickHouseReadSqlTest {
   public void equalExtremeBoundsAreBoundWithoutIncrementingOrInterpolating() {
     for (long key : new long[] {Long.MIN_VALUE, Long.MAX_VALUE}) {
       ClickHouseIO.Read read =
-          tableRead().withLowerBound(key).withUpperBound(key).withNumPartitions(1);
+          tableRead()
+              .withPartitioning(
+                  ClickHouseIO.PartitionStrategy.longRange("id", key, key).withNumPartitions(1));
       ClickHouseReadSql sql =
           ClickHouseReadSql.forPartition(
               new ClickHouseReadConfiguration(read), range(key, key, true));
@@ -97,7 +98,12 @@ public class ClickHouseReadSqlTest {
     ClickHouseReadSql sql =
         ClickHouseReadSql.forPartition(
             new ClickHouseReadConfiguration(
-                tableRead().withTable("events\\").withSchema(schema).withPartitionColumn("order")),
+                tableRead()
+                    .withTable("events\\")
+                    .withSchema(schema)
+                    .withPartitioning(
+                        ClickHouseIO.PartitionStrategy.longRange("order", 0, 100)
+                            .withNumPartitions(4))),
             range(0, 100, true));
     assertEquals(
         "SELECT \"a\\\"b\\\\c\" FROM \"events\\\\\" "
@@ -118,7 +124,7 @@ public class ClickHouseReadSqlTest {
   public void querySqlIsPreservedExactlyWithoutInjectedPredicates() {
     String query = "SELECT 'private text' AS event_type, 'x' AS label WHERE 1\nLIMIT 2";
     ClickHouseIO.Read read =
-        ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default")
+        ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
             .withQuery(query)
             .withSchema(SCHEMA);
     ClickHouseReadSql sql =
@@ -138,7 +144,7 @@ public class ClickHouseReadSqlTest {
                 new ClickHouseReadConfiguration(tableRead()),
                 ClickHouseReadPartition.singleQuery()));
     ClickHouseIO.Read query =
-        ClickHouseIO.read("jdbc:clickhouse://unreachable.invalid/default")
+        ClickHouseIO.read("http://unreachable.invalid", "default", new Properties())
             .withSchema(SCHEMA)
             .withQuery("SELECT event_type, label FROM events");
     assertThrows(

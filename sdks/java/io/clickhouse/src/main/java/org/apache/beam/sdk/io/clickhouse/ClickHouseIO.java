@@ -26,6 +26,8 @@ import com.clickhouse.client.api.query.Records;
 import com.clickhouse.data.ClickHouseFormat;
 import com.google.auto.value.AutoValue;
 import java.io.ByteArrayOutputStream;
+import java.io.Serializable;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -68,7 +70,7 @@ import org.slf4j.LoggerFactory;
 /**
  * An IO for bounded reads from and writes to ClickHouse.
  *
- * <p>See {@link #read(String)} for reads producing schema-aware {@link Row}s.
+ * <p>See {@link #read(String, String, Properties)} for reads producing schema-aware {@link Row}s.
  *
  * <h3>Writing to ClickHouse</h3>
  *
@@ -242,32 +244,117 @@ public class ClickHouseIO {
   }
 
   /**
-   * Creates a bounded read configured with a JDBC URL.
-   *
-   * <p>Call {@link Read#withSchema(Schema)} and exactly one of {@link Read#withQuery(String)} or
-   * {@link Read#withTable(String)}. Additional connection properties can be supplied using {@link
-   * Read#withProperties(Properties)}. This method does not connect to ClickHouse.
+   * Creates a bounded read with an HTTP(S) endpoint, database, and connection properties.
+   * Credentials and client options belong in properties, not in the endpoint URL. This method does
+   * not connect to ClickHouse.
    */
-  public static Read read(String jdbcUrl) {
-    ClickHouseJdbcUrlParser.ParsedJdbcUrl parsed;
+  public static Read read(String clickHouseUrl, String database, Properties properties) {
+    checkArgument(clickHouseUrl != null, "ClickHouse endpoint must not be null");
     try {
-      parsed = ClickHouseJdbcUrlParser.parse(jdbcUrl);
-    } catch (IllegalArgumentException e) {
-      // The existing parser includes the URL in some errors. It may contain credentials.
-      String detail =
-          "expected a ClickHouse JDBC URL with a valid HTTP(S) host and parameter encoding";
-      Throwable cause = e.getCause();
-      if (cause instanceof URISyntaxException) {
-        // getReason() describes the syntax violation without including the original URL.
-        detail = ((URISyntaxException) cause).getReason();
-      }
-      throw new IllegalArgumentException("Invalid ClickHouse connection URL: " + detail);
+      URI endpoint = new URI(clickHouseUrl);
+      checkArgument(
+          ("http".equals(endpoint.getScheme()) || "https".equals(endpoint.getScheme()))
+              && endpoint.getHost() != null
+              && endpoint.getRawUserInfo() == null
+              && endpoint.getRawQuery() == null
+              && endpoint.getRawFragment() == null
+              && (endpoint.getPath().isEmpty() || "/".equals(endpoint.getPath()))
+              && endpoint.getPort() >= -1
+              && endpoint.getPort() <= 65535,
+          "ClickHouse endpoint must be an HTTP(S) host with optional port, without credentials, database path, query, or fragment");
+    } catch (URISyntaxException e) {
+      throw new IllegalArgumentException("Invalid ClickHouse endpoint syntax");
     }
+    checkArgument(database != null && !database.trim().isEmpty(), "Database must not be blank");
+    checkArgument(properties != null, "Connection properties must not be null");
     return new AutoValue_ClickHouseIO_Read.Builder()
-        .clickHouseUrl(parsed.getClickHouseUrl())
-        .database(parsed.getDatabase())
-        .connectionProperties(copyReadProperties(parsed.getProperties()))
+        .clickHouseUrl(clickHouseUrl)
+        .database(database)
+        .connectionProperties(copyReadProperties(properties))
         .build();
+  }
+
+  /**
+   * Immutable partition configuration; factories can support additional key types in the future.
+   */
+  public abstract static class PartitionStrategy implements Serializable {
+    PartitionStrategy() {}
+
+    /** Creates inclusive integer ranges for a non-nullable Int32 or Int64 partition column. */
+    public static PartitionStrategy longRange(String column, long lowerBound, long upperBound) {
+      return new AutoValue_ClickHouseIO_LongRange.Builder()
+          .column(column)
+          .lowerBound(lowerBound)
+          .upperBound(upperBound)
+          .numPartitions(1)
+          .build();
+    }
+
+    /** Sets the requested number of partitions, capped at the number of integer values. */
+    public abstract PartitionStrategy withNumPartitions(int count);
+
+    abstract String column();
+
+    abstract int numPartitions();
+
+    abstract void validate();
+
+    abstract Iterable<ClickHouseReadRange> ranges();
+
+    abstract void populateDisplayData(DisplayData.Builder builder);
+  }
+
+  @AutoValue
+  abstract static class LongRange extends PartitionStrategy {
+    abstract long lowerBound();
+
+    abstract long upperBound();
+
+    abstract Builder toBuilder();
+
+    @Override
+    public PartitionStrategy withNumPartitions(int count) {
+      return toBuilder().numPartitions(count).build();
+    }
+
+    @Override
+    void validate() {
+      Read.requireReadName(column(), "Partition column name");
+      ClickHouseRangePartitioner.effectivePartitionCount(
+          ClickHouseRangePartitioner.inclusiveCardinality(lowerBound(), upperBound()),
+          numPartitions());
+    }
+
+    @Override
+    Iterable<ClickHouseReadRange> ranges() {
+      return ClickHouseRangePartitioner.partition(lowerBound(), upperBound(), numPartitions());
+    }
+
+    @Override
+    void populateDisplayData(DisplayData.Builder builder) {
+      builder.add(DisplayData.item("partitionColumn", column()));
+      builder.add(DisplayData.item("lowerBound", lowerBound()));
+      builder.add(DisplayData.item("upperBound", upperBound()));
+      builder.add(DisplayData.item("numPartitions", (long) numPartitions()));
+    }
+
+    @Override
+    public final String toString() {
+      return "ClickHouseIO.PartitionStrategy.longRange";
+    }
+
+    @AutoValue.Builder
+    abstract static class Builder {
+      abstract Builder column(String column);
+
+      abstract Builder lowerBound(long lower);
+
+      abstract Builder upperBound(long upper);
+
+      abstract Builder numPartitions(int count);
+
+      abstract LongRange build();
+    }
   }
 
   private static Properties copyReadProperties(Properties source) {
@@ -285,7 +372,8 @@ public class ClickHouseIO {
    * fields in schema order and partitions the configured inclusive interval. The partition column
    * need not appear in the output schema. A schema is required in both modes; pipeline construction
    * does not connect to ClickHouse. Result metadata and values are validated when workers read
-   * them. Table mode also validates the partition column against database metadata on workers.
+   * them. Table metadata and the partition column are validated in a runtime planning step before
+   * partition descriptors are emitted; the runner may retry this step.
    *
    * <h3>Single-query reads</h3>
    *
@@ -302,8 +390,7 @@ public class ClickHouseIO {
    * properties.setProperty("user", "beam_reader");
    *
    * PCollection<Row> events = pipeline.apply(
-   *     ClickHouseIO.read("jdbc:clickhouse://localhost:8123/default")
-   *         .withProperties(properties)
+   *     ClickHouseIO.read("http://localhost:8123", "default", properties)
    *         .withQuery("SELECT id, event_type FROM events WHERE id >= 0 AND id <= 100")
    *         .withSchema(eventSchema));
    * }</pre>
@@ -318,14 +405,11 @@ public class ClickHouseIO {
    * <pre>{@code
    * Schema projectedSchema = Schema.builder().addStringField("event_type").build();
    * PCollection<Row> events = pipeline.apply(
-   *     ClickHouseIO.read("jdbc:clickhouse://localhost:8123/default")
-   *         .withProperties(properties)
+   *     ClickHouseIO.read("http://localhost:8123", "default", properties)
    *         .withTable("events")
    *         .withSchema(projectedSchema)
-   *         .withPartitionColumn("id")
-   *         .withLowerBound(0L)
-   *         .withUpperBound(100L)
-   *         .withNumPartitions(4));
+   *         .withPartitioning(PartitionStrategy.longRange("id", 0L, 100L)
+   *             .withNumPartitions(4)));
    * }</pre>
    *
    * <p>Only non-nullable ClickHouse {@code Int32} and {@code Int64} partition columns are
@@ -337,11 +421,10 @@ public class ClickHouseIO {
    *
    * <p>Partition count must be positive and is capped at the interval's integer cardinality. As a
    * v1 implementation restriction, inclusive cardinality must fit in a signed Java {@code long}.
-   * The effective partition count is limited to 10,000 because descriptors are materialized in the
-   * pipeline graph. Automatic bounds discovery and dynamic splitting are not supported. Partitions
-   * use equal-width key ranges, which may contain uneven numbers of rows. Concurrent execution
-   * depends on the runner, and database scan efficiency depends on the table's sorting key and
-   * query planning.
+   * Partitions are generated at runtime without materializing them in the pipeline graph. Automatic
+   * bounds discovery and dynamic splitting are not supported. Partitions use equal-width key
+   * ranges, which may contain uneven numbers of rows. Concurrent execution depends on the runner,
+   * and database scan efficiency depends on the table's sorting key and query planning.
    *
    * <h3>Supported output types</h3>
    *
@@ -378,8 +461,8 @@ public class ClickHouseIO {
    * <p>Directly supplied credentials may be serialized into the pipeline graph. Display data omits
    * raw SQL and connection properties. Worker failures preserve original client/server causes,
    * which may contain SQL or configuration values; avoid embedding secrets in SQL literals and
-   * restrict access to pipeline graphs and error logs. URL parsing and property-conflict errors
-   * omit supplied values.
+   * restrict access to pipeline graphs and error logs. Endpoint validation and property-conflict
+   * errors omit supplied values.
    *
    * <p>The connector does not restart queries internally. Client request retries, if configured,
    * occur before a query response is returned. Failures after row emission propagate to Beam's
@@ -399,20 +482,14 @@ public class ClickHouseIO {
 
     abstract @Nullable Schema schema();
 
-    abstract @Nullable String partitionColumn();
-
-    abstract @Nullable Long lowerBound();
-
-    abstract @Nullable Long upperBound();
-
-    abstract @Nullable Integer numPartitions();
+    abstract @Nullable PartitionStrategy partitioning();
 
     abstract Builder toBuilder();
 
     /**
      * Adds connection properties, retaining a defensive copy including inherited string properties.
-     * Conflicting values for an existing key (including a URL property) are rejected, following the
-     * write API's convention. Repeating the same value is allowed. Error messages omit values.
+     * Conflicting values for an existing key are rejected, following the write API's convention.
+     * Repeating the same value is allowed. Error messages omit values.
      */
     public Read withProperties(Properties properties) {
       checkArgument(properties != null, "Connection properties must not be null");
@@ -445,8 +522,8 @@ public class ClickHouseIO {
     }
 
     /**
-     * Sets an unqualified table name; the database comes from the connection URL. All partition
-     * options must be supplied together in table mode.
+     * Sets an unqualified table name in the configured database. A partition strategy is required
+     * in table mode.
      */
     public Read withTable(String table) {
       return toBuilder().table(table).build();
@@ -462,31 +539,9 @@ public class ClickHouseIO {
       return toBuilder().schema(schema).build();
     }
 
-    /** Sets a non-nullable Int32 or Int64 partition column, independently of the output schema. */
-    public Read withPartitionColumn(String column) {
-      return toBuilder().partitionColumn(column).build();
-    }
-
-    /**
-     * Sets the inclusive lower read bound; valid only in table mode. Equal bounds select one key.
-     * Inclusive range cardinality must fit in a signed long in v1.
-     */
-    public Read withLowerBound(long lowerBound) {
-      return toBuilder().lowerBound(lowerBound).build();
-    }
-
-    /** Sets the inclusive upper read bound, including when only one partition is requested. */
-    public Read withUpperBound(long upperBound) {
-      return toBuilder().upperBound(upperBound).build();
-    }
-
-    /**
-     * Sets a positive requested partition count, capped at the inclusive range cardinality. Actual
-     * concurrent execution depends on the runner; equal-width ranges need not have equal row
-     * counts.
-     */
-    public Read withNumPartitions(int numPartitions) {
-      return toBuilder().numPartitions(numPartitions).build();
+    /** Sets table-mode partitioning independently of the selected output columns. */
+    public Read withPartitioning(PartitionStrategy partitioning) {
+      return toBuilder().partitioning(partitioning).build();
     }
 
     /** Validates locally available settings without contacting ClickHouse. */
@@ -501,34 +556,14 @@ public class ClickHouseIO {
       checkArgument(
           (query() != null) != (table() != null),
           "Exactly one of withQuery() or withTable() must be specified");
-      boolean hasPartitionOptions =
-          partitionColumn() != null
-              || lowerBound() != null
-              || upperBound() != null
-              || numPartitions() != null;
       if (query() != null) {
         checkArgument(!query().trim().isEmpty(), "Read query must not be blank");
-        checkArgument(!hasPartitionOptions, "Partition options are valid only with withTable()");
+        checkArgument(partitioning() == null, "Partition options are valid only with withTable()");
         return;
       }
       requireReadName(table(), "Table name");
-      checkArgument(
-          partitionColumn() != null
-              && lowerBound() != null
-              && upperBound() != null
-              && numPartitions() != null,
-          "Table reads require a partition column, lower bound, upper bound, and partition count");
-      requireReadName(partitionColumn(), "Partition column name");
-      checkArgument(
-          lowerBound() <= upperBound(), "Lower bound must be less than or equal to upper bound");
-      checkArgument(numPartitions() >= 1, "Partition count must be at least 1");
-      ClickHouseRangePartitioner.effectivePartitionCount(
-          inclusiveRangeCardinality(), numPartitions());
-    }
-
-    // Called only after table-mode configuration has been validated. Never compute upperBound + 1.
-    long inclusiveRangeCardinality() {
-      return ClickHouseRangePartitioner.inclusiveCardinality(lowerBound(), upperBound());
+      checkArgument(partitioning() != null, "Table reads require a partition strategy");
+      partitioning().validate();
     }
 
     private static void requireReadName(@Nullable String name, String description) {
@@ -555,17 +590,8 @@ public class ClickHouseIO {
       if (table() != null) {
         builder.add(DisplayData.item("table", table()));
       }
-      if (partitionColumn() != null) {
-        builder.add(DisplayData.item("partitionColumn", partitionColumn()));
-      }
-      if (lowerBound() != null) {
-        builder.add(DisplayData.item("lowerBound", lowerBound()));
-      }
-      if (upperBound() != null) {
-        builder.add(DisplayData.item("upperBound", upperBound()));
-      }
-      if (numPartitions() != null) {
-        builder.add(DisplayData.item("numPartitions", numPartitions().longValue()));
+      if (partitioning() != null) {
+        partitioning().populateDisplayData(builder);
       }
     }
 
@@ -588,13 +614,7 @@ public class ClickHouseIO {
 
       abstract Builder schema(Schema schema);
 
-      abstract Builder partitionColumn(String column);
-
-      abstract Builder lowerBound(Long lowerBound);
-
-      abstract Builder upperBound(Long upperBound);
-
-      abstract Builder numPartitions(Integer numPartitions);
+      abstract Builder partitioning(PartitionStrategy partitioning);
 
       abstract Read build();
     }

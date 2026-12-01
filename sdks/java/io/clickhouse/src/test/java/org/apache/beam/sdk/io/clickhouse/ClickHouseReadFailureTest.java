@@ -22,7 +22,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import com.clickhouse.client.api.ClickHouseException;
+import com.clickhouse.client.api.ClientException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayOutputStream;
@@ -62,7 +62,7 @@ public class ClickHouseReadFailureTest {
     properties.setProperty("connection_request_timeout", "2000");
     properties.setProperty("socket_timeout", "2000");
     return new ClickHouseReadFn(
-        ClickHouseIO.read("jdbc:clickhouse://127.0.0.1:" + port + "/default")
+        ClickHouseIO.read("http://127.0.0.1:" + port, "default", new Properties())
             .withProperties(properties)
             .withQuery("SELECT private_query_text")
             .withSchema(SCHEMA));
@@ -175,14 +175,13 @@ public class ClickHouseReadFailureTest {
     try {
       fn.setup();
       List<Row> partial = new ArrayList<>();
-      IOException error =
+      ClientException error =
           assertThrows(
-              IOException.class,
+              ClientException.class,
               () -> fn.process(ClickHouseReadPartition.singleQuery(), receiver(partial::add)));
       assertTrue(partial.size() > 0);
       assertEquals(1, requests.get());
       assertFalse(error.toString().contains("private_query_text"));
-      assertTrue(error.getCause() instanceof ClickHouseException);
       List<Row> retryBundle = new ArrayList<>();
       fn.process(ClickHouseReadPartition.singleQuery(), receiver(retryBundle::add));
       assertEquals(2, requests.get());
@@ -241,7 +240,7 @@ public class ClickHouseReadFailureTest {
     properties.setProperty("max_open_connections", "private_option_value");
     ClickHouseReadFn fn =
         new ClickHouseReadFn(
-            ClickHouseIO.read("jdbc:clickhouse://127.0.0.1:1/default")
+            ClickHouseIO.read("http://127.0.0.1:1", "default", new Properties())
                 .withProperties(properties)
                 .withQuery("SELECT private_query_text")
                 .withSchema(SCHEMA));
