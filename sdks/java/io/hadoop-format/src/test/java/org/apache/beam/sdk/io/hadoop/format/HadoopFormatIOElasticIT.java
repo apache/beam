@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.hadoop.format;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.io.common.HashingFn;
@@ -244,6 +245,7 @@ public class HadoopFormatIOElasticIT implements Serializable {
         new ElasticsearchContainer(
             DockerImageName.parse("docker.elastic.co/elasticsearch/elasticsearch")
                 .withTag("7.9.2"));
+    elasticsearch.withStartupTimeout(Duration.ofMinutes(3));
     elasticsearch.start();
     options.setElasticUserName("");
     options.setElasticPassword("");
