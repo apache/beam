@@ -61,7 +61,7 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
       writer.append(serializedRequest);
     } catch (DataFileWriter.AppendWriteException e) {
       org.apache.avro.UnresolvedUnionException unionError = findUnresolvedUnion(e);
-      if (unionError != null) {
+      if (unionError != null && isNestedRecordMismatch(unionError)) {
         throw new BigQueryRowSerializationException(namespaceMismatchMessage(unionError), e);
       }
       throw e;
@@ -76,6 +76,21 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
       }
     }
     return null;
+  }
+
+  private static boolean isNestedRecordMismatch(org.apache.avro.UnresolvedUnionException error) {
+    Object datum = error.getUnresolvedDatum();
+    if (!(datum instanceof org.apache.avro.generic.GenericContainer)
+        || ((org.apache.avro.generic.GenericContainer) datum).getSchema().getType()
+            != Schema.Type.RECORD) {
+      return false;
+    }
+    for (Schema branch : error.getUnionSchema().getTypes()) {
+      if (branch.getType() == Schema.Type.RECORD) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String namespaceMismatchMessage(org.apache.avro.UnresolvedUnionException error) {
