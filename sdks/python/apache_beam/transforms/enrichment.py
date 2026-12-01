@@ -33,6 +33,8 @@ from apache_beam.io.requestresponse import PreCallThrottler
 from apache_beam.io.requestresponse import RedisCache
 from apache_beam.io.requestresponse import Repeater
 from apache_beam.io.requestresponse import RequestResponseIO
+from apache_beam.io.requestresponse import _build_do_outputs_tuple
+from apache_beam.io.requestresponse import _check_exception_threshold
 
 __all__ = [
     "EnrichmentSourceHandler",
@@ -154,13 +156,19 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
     """Enable dead-letter outputs for failed enrichment lookups and joins.
 
     Arguments are forwarded to
-    :meth:`apache_beam.transforms.core.DoFn.with_exception_handling`.
+    :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
     See that method for accepted parameters such as ``main_tag``,
-    ``dead_letter_tag``, ``exc_class``, and ``timeout``.
+    ``dead_letter_tag``, ``exc_class``, ``threshold``, ``error_handler``,
+    and ``timeout``.
 
-    When enabled, ``expand`` returns a dict of tagged
-    :class:`~apache_beam.pvalue.PCollection` objects (good results and
-    failures) instead of a single ``PCollection``.
+    When enabled, ``expand`` returns a
+    :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
+    :class:`~apache_beam.pvalue.PCollection` outputs (supporting tuple
+    unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
+    access ``result.good``), unless ``error_handler`` is provided, in which
+    case failed elements are registered with ``error_handler`` and the main
+    ``PCollection`` is returned directly. ``threshold`` is evaluated once
+    across total input elements and combined lookup and join failures.
     """
     self._exception_handling_args = (args, kwargs)
     return self
@@ -181,14 +189,21 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
         cache=self._cache,
         throttler=self._throttler)
 
+    join_fn = self._join_fn
+    use_custom_types = self._use_custom_types
+
     def _join_element(element):
       request, response = element
-      if self._use_custom_types:
-        return self._join_fn(request, response)
-      return self._join_fn(request._asdict(), response._asdict())
+      if use_custom_types:
+        return join_fn(request, response)
+      return join_fn(request._asdict(), response._asdict())
 
     if self._exception_handling_args is not None:
       eh_args, eh_kwargs = self._exception_handling_args
+      eh_kwargs = dict(eh_kwargs)
+      error_handler = eh_kwargs.pop('error_handler', None)
+      threshold = eh_kwargs.pop('threshold', 1)
+      threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
       main_tag = eh_kwargs.get(
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
@@ -206,12 +221,22 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
           |
           "enrichment_join" >> beam.Map(_join_element).with_exception_handling(
               *eh_args, **eh_kwargs))
-      all_errors = ((rrio_errors, join_result[dead_letter_tag])
+      join_errors = (
+          join_result[dead_letter_tag]
+          | "NormalizeJoinErrors" >> beam.Map(lambda x: (x[0][0], x[1])))
+      all_errors = ((rrio_errors, join_errors)
                     | "FlattenEnrichmentErrors" >> beam.Flatten())
-      return {
-          main_tag: join_result[main_tag],
-          dead_letter_tag: all_errors
-      }  # type: ignore[return-value]
+      _check_exception_threshold(
+          input_row, all_errors, threshold, threshold_windowing)
+      if error_handler is not None:
+        error_handler.add_error_pcollection(all_errors)
+        return join_result[main_tag]
+      return _build_do_outputs_tuple(
+          input_row.pipeline,
+          main_tag,
+          dead_letter_tag,
+          join_result[main_tag],
+          all_errors)  # type: ignore[return-value]
 
     fetched_data = input_row | "Enrichment-RRIO" >> rrio
 

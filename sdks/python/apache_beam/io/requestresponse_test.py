@@ -23,15 +23,22 @@ from tenacity import retry_if_exception_type
 from tenacity import stop_after_attempt
 
 import apache_beam as beam
+from apache_beam.coders import coders
 from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.util import assert_that
+from apache_beam.testing.util import equal_to
+from apache_beam.transforms import error_handling
 
 # pylint: disable=ungrouped-imports
 try:
   from google.api_core.exceptions import TooManyRequests
 
+  from apache_beam.io.requestresponse import Cache
   from apache_beam.io.requestresponse import Caller
   from apache_beam.io.requestresponse import DefaultThrottler
+  from apache_beam.io.requestresponse import NoOpsRepeater
   from apache_beam.io.requestresponse import RequestResponseIO
+  from apache_beam.io.requestresponse import UserCodeExecutionException
   from apache_beam.io.requestresponse import retry_on_exception
 except ImportError:
   raise unittest.SkipTest('RequestResponseIO dependencies are not installed.')
@@ -68,6 +75,56 @@ class CallerWithRuntimeError(AckCaller):
   def __call__(self, request: str, *args, **kwargs):
     if not request:
       raise RuntimeError("Exception expected, not an error.")
+    return f"ACK: {request}"
+
+
+class BatchedAckCaller(AckCaller):
+  """Batched caller that raises RuntimeError if any element in the batch is
+  empty."""
+  def __init__(self, batch_size: int = 2):
+    self._batch_size = batch_size
+
+  def batch_elements_kwargs(self):
+    return {
+        'min_batch_size': self._batch_size,
+        'max_batch_size': self._batch_size,
+    }
+
+  def __call__(self, requests: list[str], *args, **kwargs):
+    if any(not req for req in requests):
+      raise RuntimeError("Batch failed on empty request.")
+    return [f"ACK: {req}" for req in requests]
+
+
+class InMemoryStringCache(Cache):
+  """In-memory Cache for unit testing RequestResponseIO."""
+  def __init__(self, pre_populated: dict[str, str]):
+    self._pre_populated = dict(pre_populated)
+    self._request_coder = coders.StrUtf8Coder()
+    self._source_caller = None
+
+  def get_read(self):
+    pre_populated = self._pre_populated
+    return 'ReadCache' >> beam.Map(lambda req: (req, pre_populated.get(req)))
+
+  def get_write(self):
+    return 'WriteCache' >> beam.Map(lambda elem: elem)
+
+  @property
+  def request_coder(self):
+    return self._request_coder
+
+  @request_coder.setter
+  def request_coder(self, request_coder):
+    self._request_coder = request_coder
+
+  @property
+  def source_caller(self):
+    return self._source_caller
+
+  @source_caller.setter
+  def source_caller(self, caller):
+    self._source_caller = caller
 
 
 class CallerThatRetries(AckCaller):
@@ -177,6 +234,107 @@ class TestCaller(unittest.TestCase):
     metrics = result.metrics().query(
         beam.metrics.MetricsFilter().with_name('responses'))
     self.assertEqual(metrics['counters'][0].committed, 1)
+
+  def test_with_exception_handling_default_tags(self):
+    caller = CallerWithRuntimeError()
+    with TestPipeline() as test_pipeline:
+      res = (
+          test_pipeline
+          | beam.Create(["valid", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling().with_output_types(str))
+      good, bad = res
+      self.assertIs(good, res.good)
+      self.assertIs(bad, res.bad)
+      assert_that(good, equal_to(["ACK: valid"]), label='CheckGood')
+      assert_that(
+          bad | beam.Map(lambda err: err[0]),
+          equal_to([""]),
+          label='CheckBad',
+      )
+
+  def test_with_exception_handling_batched_flatten_batch_errors(self):
+    caller = BatchedAckCaller(batch_size=2)
+    with TestPipeline() as test_pipeline:
+      good, bad = (
+          test_pipeline
+          | beam.Create(["req1", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling())
+      assert_that(good, equal_to([]), label='CheckBatchedGood')
+      assert_that(
+          bad | beam.Map(lambda err: err[0]),
+          equal_to(["req1", ""]),
+          label='CheckBatchedBad',
+      )
+
+  def test_with_exception_handling_batched_error_handler(self):
+    caller = BatchedAckCaller(batch_size=2)
+    with TestPipeline() as test_pipeline:
+      with error_handling.CollectingErrorHandler() as eh:
+        good = (
+            test_pipeline
+            | beam.Create(["req1", ""])
+            | RequestResponseIO(
+                caller=caller,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling(error_handler=eh))
+      errors = eh.output()
+      assert_that(good, equal_to([]), label='CheckBatchedEHGood')
+      assert_that(
+          errors | beam.Map(lambda err: err[0]),
+          equal_to(["req1", ""]),
+          label='CheckBatchedEHBad',
+      )
+
+  def test_with_exception_handling_cache(self):
+    caller = CallerWithRuntimeError()
+    cache = InMemoryStringCache({'cached': 'ACK: cached'})
+    with TestPipeline() as test_pipeline:
+      good, bad = (
+          test_pipeline
+          | beam.Create(["cached", "live", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+              cache=cache,
+          ).with_exception_handling(threshold=0.4))
+      assert_that(
+          good,
+          equal_to([("cached", "ACK: cached"), "ACK: live"]),
+          label='CheckCacheGood',
+      )
+      assert_that(
+          bad | beam.Map(lambda err: err[0]),
+          equal_to([""]),
+          label='CheckCacheBad',
+      )
+
+  def test_with_exception_handling_exc_class_and_error_handler(self):
+    caller = CallerWithRuntimeError()
+    with TestPipeline() as test_pipeline:
+      with error_handling.CollectingErrorHandler() as eh:
+        good = (
+            test_pipeline
+            | beam.Create(["valid", ""])
+            | RequestResponseIO(
+                caller=caller,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling(
+                exc_class=UserCodeExecutionException,
+                error_handler=eh,
+            ))
+      errors = eh.output()
+      assert_that(good, equal_to(["ACK: valid"]), label='CheckEHGood')
+      assert_that(
+          errors | beam.Map(lambda err: err[0]),
+          equal_to([""]),
+          label='CheckEHBad',
+      )
 
 
 if __name__ == '__main__':
