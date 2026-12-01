@@ -63,6 +63,8 @@ import org.apache.beam.sdk.transforms.DoFn.SideInput;
 import org.apache.beam.sdk.transforms.DoFn.StateId;
 import org.apache.beam.sdk.transforms.DoFn.TimerId;
 import org.apache.beam.sdk.transforms.DoFn.TruncateRestriction;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.FieldAccessDeclaration;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.GetInitialRestrictionMethod;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.GetInitialWatermarkEstimatorStateMethod;
@@ -185,8 +187,8 @@ public class DoFnSignatures {
           Parameter.PipelineOptionsParameter.class,
           Parameter.FinishBundleContextParameter.class,
           Parameter.BundleFinalizerParameter.class,
-          Parameter.OutputReceiverParameter.class,
-          Parameter.TaggedOutputReceiverParameter.class);
+          Parameter.WindowedOutputReceiverParameter.class,
+          Parameter.WindowedTaggedOutputReceiverParameter.class);
 
   private static final ImmutableList<Class<? extends Parameter>> ALLOWED_ON_TIMER_PARAMETERS =
       ImmutableList.of(
@@ -1467,6 +1469,20 @@ public class DoFnSignatures {
       return Parameter.outputReceiverParameter(schemaRowReceiver);
     } else if (rawType.equals(MultiOutputReceiver.class)) {
       return Parameter.taggedOutputReceiverParameter();
+    } else if (rawType.equals(WindowedOutputReceiver.class)) {
+      boolean schemaRowReceiver =
+          paramT.equals(windowedOutputReceiverTypeOf(TypeDescriptor.of(Row.class)))
+              && !outputT.equals(TypeDescriptor.of(Row.class));
+      if (!schemaRowReceiver) {
+        TypeDescriptor<?> expectedReceiverT = windowedOutputReceiverTypeOf(outputT);
+        paramErrors.checkArgument(
+            paramT.equals(expectedReceiverT),
+            "WindowedOutputReceiver should be parameterized by %s",
+            outputT);
+      }
+      return Parameter.windowedOutputReceiverParameter(schemaRowReceiver);
+    } else if (rawType.equals(WindowedMultiOutputReceiver.class)) {
+      return Parameter.windowedTaggedOutputReceiverParameter();
     } else if (PipelineOptions.class.equals(rawType)) {
       methodErrors.checkArgument(
           !methodContext.hasParameter(PipelineOptionsParameter.class),
@@ -1846,6 +1862,17 @@ public class DoFnSignatures {
   private static <OutputT> TypeDescriptor<DoFn.OutputReceiver<OutputT>> outputReceiverTypeOf(
       TypeDescriptor<OutputT> outputT) {
     return new TypeDescriptor<DoFn.OutputReceiver<OutputT>>() {}.where(
+        new TypeParameter<OutputT>() {}, outputT);
+  }
+
+  /**
+   * Generates a {@link TypeDescriptor} for {@code DoFn.WindowedOutputReceiver<OutputT>} given
+   * {@code OutputT}.
+   */
+  private static <OutputT>
+      TypeDescriptor<DoFn.WindowedOutputReceiver<OutputT>> windowedOutputReceiverTypeOf(
+          TypeDescriptor<OutputT> outputT) {
+    return new TypeDescriptor<DoFn.WindowedOutputReceiver<OutputT>>() {}.where(
         new TypeParameter<OutputT>() {}, outputT);
   }
 

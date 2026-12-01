@@ -672,15 +672,13 @@ public class SimpleDoFnRunnerTest {
 
           @FinishBundle
           public void finishBundle(
-              OutputReceiver<String> outputReceiver, MultiOutputReceiver multiOutputReceiver) {
+              WindowedOutputReceiver<String> outputReceiver,
+              WindowedMultiOutputReceiver multiOutputReceiver) {
             outputReceiver.outputWindowedValue(
                 "main-out", mainTs, Collections.singletonList(window), earlyPane);
             multiOutputReceiver
                 .get(sideTag)
-                .builder("side-out")
-                .setTimestamp(sideTs)
-                .setWindow(window)
-                .setPaneInfo(onTimePane)
+                .builder("side-out", sideTs, Collections.singletonList(window), onTimePane)
                 .setRecordId("rec-1")
                 .setRecordOffset(9L)
                 .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
@@ -727,7 +725,7 @@ public class SimpleDoFnRunnerTest {
   }
 
   @Test
-  public void testFinishBundleOutputReceiverRequiresMetadata() {
+  public void testFinishBundleOutputReceiverRejectsNullMetadata() {
     TupleTag<String> mainTag = new TupleTag<String>("main") {};
     DoFn<String, String> fn =
         new DoFn<String, String>() {
@@ -735,8 +733,13 @@ public class SimpleDoFnRunnerTest {
           public void processElement() {}
 
           @FinishBundle
-          public void finishBundle(OutputReceiver<String> outputReceiver) {
-            outputReceiver.output("missing-metadata");
+          @SuppressWarnings("nullness")
+          public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+            outputReceiver.outputWindowedValue(
+                "null-timestamp",
+                null,
+                Collections.singletonList(GlobalWindow.INSTANCE),
+                PaneInfo.NO_FIRING);
           }
         };
 
@@ -757,7 +760,21 @@ public class SimpleDoFnRunnerTest {
 
     runner.startBundle();
     UserCodeException exception = assertThrows(UserCodeException.class, runner::finishBundle);
-    assertThat(exception.getCause(), isA(IllegalStateException.class));
+    assertThat(exception.getCause(), isA(NullPointerException.class));
+  }
+
+  @Test
+  public void testOutputReceiverRemainsFunctionalInterfaceAndSubtype() {
+    List<WindowedValue<String>> captured = new ArrayList<>();
+    DoFn.OutputReceiver<String> receiver =
+        value -> WindowedValues.<String>builder().setValue(value).setReceiver(captured::add);
+    DoFn.WindowedOutputReceiver<String> windowedReceiver = receiver;
+    Instant ts = new Instant(12);
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+    windowedReceiver.outputWindowedValue(
+        "hello", ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane);
+    assertThat(
+        captured, contains(WindowedValues.of("hello", ts, GlobalWindow.INSTANCE, earlyPane)));
   }
 
   @Test
@@ -781,7 +798,8 @@ public class SimpleDoFnRunnerTest {
 
           @FinishBundle
           public void finishBundle(
-              OutputReceiver<Row> mainRowReceiver, MultiOutputReceiver multiOutputReceiver) {
+              WindowedOutputReceiver<Row> mainRowReceiver,
+              WindowedMultiOutputReceiver multiOutputReceiver) {
             mainRowReceiver.outputWindowedValue(
                 Row.withSchema(schema).addValue("main-row").build(),
                 ts,

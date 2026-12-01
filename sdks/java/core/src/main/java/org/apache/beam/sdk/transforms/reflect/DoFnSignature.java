@@ -38,6 +38,7 @@ import org.apache.beam.sdk.transforms.DoFn.ProcessContinuation;
 import org.apache.beam.sdk.transforms.DoFn.StateId;
 import org.apache.beam.sdk.transforms.DoFn.TimerId;
 import org.apache.beam.sdk.transforms.DoFn.TruncateRestriction;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.OutputReceiverParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.RestrictionTrackerParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.SchemaElementParameter;
@@ -336,6 +337,10 @@ public abstract class DoFnSignature {
         return cases.dispatch((OutputReceiverParameter) this);
       } else if (this instanceof TaggedOutputReceiverParameter) {
         return cases.dispatch((TaggedOutputReceiverParameter) this);
+      } else if (this instanceof WindowedOutputReceiverParameter) {
+        return cases.dispatch((WindowedOutputReceiverParameter) this);
+      } else if (this instanceof WindowedTaggedOutputReceiverParameter) {
+        return cases.dispatch((WindowedTaggedOutputReceiverParameter) this);
       } else if (this instanceof TimeDomainParameter) {
         return cases.dispatch((TimeDomainParameter) this);
       } else if (this instanceof SideInputParameter) {
@@ -385,6 +390,10 @@ public abstract class DoFnSignature {
       ResultT dispatch(OutputReceiverParameter p);
 
       ResultT dispatch(TaggedOutputReceiverParameter p);
+
+      ResultT dispatch(WindowedOutputReceiverParameter p);
+
+      ResultT dispatch(WindowedTaggedOutputReceiverParameter p);
 
       ResultT dispatch(CurrentRecordIdParameter p);
 
@@ -465,6 +474,16 @@ public abstract class DoFnSignature {
 
         @Override
         public ResultT dispatch(OutputReceiverParameter p) {
+          return dispatchDefault(p);
+        }
+
+        @Override
+        public ResultT dispatch(WindowedTaggedOutputReceiverParameter p) {
+          return dispatchDefault(p);
+        }
+
+        @Override
+        public ResultT dispatch(WindowedOutputReceiverParameter p) {
           return dispatchDefault(p);
         }
 
@@ -604,6 +623,9 @@ public abstract class DoFnSignature {
         new AutoValue_DoFnSignature_Parameter_TimeDomainParameter();
     private static final TaggedOutputReceiverParameter TAGGED_OUTPUT_RECEIVER_PARAMETER =
         new AutoValue_DoFnSignature_Parameter_TaggedOutputReceiverParameter();
+    private static final WindowedTaggedOutputReceiverParameter
+        WINDOWED_TAGGED_OUTPUT_RECEIVER_PARAMETER =
+            new AutoValue_DoFnSignature_Parameter_WindowedTaggedOutputReceiverParameter();
     private static final PipelineOptionsParameter PIPELINE_OPTIONS_PARAMETER =
         new AutoValue_DoFnSignature_Parameter_PipelineOptionsParameter();
     private static final BundleFinalizerParameter BUNDLE_FINALIZER_PARAMETER =
@@ -705,6 +727,15 @@ public abstract class DoFnSignature {
 
     public static TaggedOutputReceiverParameter taggedOutputReceiverParameter() {
       return TAGGED_OUTPUT_RECEIVER_PARAMETER;
+    }
+
+    public static WindowedOutputReceiverParameter windowedOutputReceiverParameter(
+        boolean rowReceiver) {
+      return new AutoValue_DoFnSignature_Parameter_WindowedOutputReceiverParameter(rowReceiver);
+    }
+
+    public static WindowedTaggedOutputReceiverParameter windowedTaggedOutputReceiverParameter() {
+      return WINDOWED_TAGGED_OUTPUT_RECEIVER_PARAMETER;
     }
 
     /** Returns a {@link OnTimerContextParameter}. */
@@ -995,6 +1026,29 @@ public abstract class DoFnSignature {
     @AutoValue
     public abstract static class TaggedOutputReceiverParameter extends Parameter {
       TaggedOutputReceiverParameter() {}
+    }
+
+    /**
+     * Descriptor for a {@link Parameter} of type {@link DoFn.WindowedOutputReceiver}.
+     *
+     * <p>All such descriptors with the same {@link #isRowReceiver()} are equal.
+     */
+    @AutoValue
+    public abstract static class WindowedOutputReceiverParameter extends Parameter {
+      WindowedOutputReceiverParameter() {}
+
+      @Pure
+      public abstract boolean isRowReceiver();
+    }
+
+    /**
+     * Descriptor for a {@link Parameter} of type {@link WindowedMultiOutputReceiver}.
+     *
+     * <p>All such descriptors are equal.
+     */
+    @AutoValue
+    public abstract static class WindowedTaggedOutputReceiverParameter extends Parameter {
+      WindowedTaggedOutputReceiverParameter() {}
     }
 
     /**

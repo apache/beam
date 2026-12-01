@@ -78,6 +78,8 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
@@ -1660,14 +1662,17 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     private final FinishBundleArgumentProvider.Context context =
         new FinishBundleArgumentProvider.Context();
 
-    private final OutputReceiver<OutputT> mainOutputReceiver =
-        value ->
+    private final WindowedOutputReceiver<OutputT> mainOutputReceiver =
+        (value, timestamp, windows, paneInfo) ->
             WindowedValues.<OutputT>builder()
                 .setValue(value)
+                .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+                .setWindows(checkNotNull(windows, "Windows must not be null"))
+                .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
                 .setReceiver(windowedValue -> outputTo(mainOutputConsumer, windowedValue));
 
-    private final OutputReceiver<Row> mainRowOutputReceiver =
-        value -> {
+    private final WindowedOutputReceiver<Row> mainRowOutputReceiver =
+        (value, timestamp, windows, paneInfo) -> {
           checkState(
               mainOutputSchemaCoder != null,
               "Output with tag %s must have a schema in order to call getRowReceiver",
@@ -1676,6 +1681,9 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
               mainOutputSchemaCoder.getFromRowFunction();
           return WindowedValues.<Row>builder()
               .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
               .setReceiver(
                   windowedRow ->
                       outputTo(
@@ -1683,18 +1691,23 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                           windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue()))));
         };
 
-    private final MultiOutputReceiver taggedOutputReceiver =
-        new MultiOutputReceiver() {
-          private final Map<TupleTag<?>, OutputReceiver<?>> taggedOutputReceivers = new HashMap<>();
-          private final Map<TupleTag<?>, OutputReceiver<Row>> taggedRowReceivers = new HashMap<>();
+    private final WindowedMultiOutputReceiver taggedOutputReceiver =
+        new WindowedMultiOutputReceiver() {
+          private final Map<TupleTag<?>, WindowedOutputReceiver<?>> taggedOutputReceivers =
+              new HashMap<>();
+          private final Map<TupleTag<?>, WindowedOutputReceiver<Row>> taggedRowReceivers =
+              new HashMap<>();
 
-          private <T> OutputReceiver<T> createTaggedOutputReceiver(TupleTag<T> tag) {
+          private <T> WindowedOutputReceiver<T> createTaggedOutputReceiver(TupleTag<T> tag) {
             if (tag == null || mainOutputTag.equals(tag)) {
-              return (OutputReceiver<T>) mainOutputReceiver;
+              return (WindowedOutputReceiver<T>) mainOutputReceiver;
             }
-            return value ->
+            return (value, timestamp, windows, paneInfo) ->
                 WindowedValues.<T>builder()
                     .setValue(value)
+                    .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+                    .setWindows(checkNotNull(windows, "Windows must not be null"))
+                    .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
                     .setReceiver(
                         windowedValue -> {
                           FnDataReceiver<WindowedValue<T>> consumer =
@@ -1707,7 +1720,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                         });
           }
 
-          private <T> OutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
+          private <T> WindowedOutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
             if (tag == null || mainOutputTag.equals(tag)) {
               checkState(
                   mainOutputSchemaCoder != null,
@@ -1723,9 +1736,12 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                 tag);
             SerializableFunction<Row, T> fromRowFunction =
                 ((SchemaCoder<T>) outputCoder).getFromRowFunction();
-            return value ->
+            return (value, timestamp, windows, paneInfo) ->
                 WindowedValues.<Row>builder()
                     .setValue(value)
+                    .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+                    .setWindows(checkNotNull(windows, "Windows must not be null"))
+                    .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
                     .setReceiver(
                         windowedRow -> {
                           FnDataReceiver<WindowedValue<T>> consumer =
@@ -1741,13 +1757,13 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           }
 
           @Override
-          public <T> OutputReceiver<T> get(TupleTag<T> tag) {
-            return (OutputReceiver<T>)
+          public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
+            return (WindowedOutputReceiver<T>)
                 taggedOutputReceivers.computeIfAbsent(tag, this::createTaggedOutputReceiver);
           }
 
           @Override
-          public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+          public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
             return taggedRowReceivers.computeIfAbsent(tag, this::createTaggedRowReceiver);
           }
         };
@@ -1759,12 +1775,12 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
 
     @Override
-    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return mainOutputReceiver;
     }
 
     @Override
-    public OutputReceiver<Row> outputRowReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
       checkState(
           mainOutputSchemaCoder != null,
           "Output with tag %s must have a schema in order to call getRowReceiver",
@@ -1773,7 +1789,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
 
     @Override
-    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return taggedOutputReceiver;
     }
 

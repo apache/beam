@@ -3055,7 +3055,8 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       @FinishBundle
       public void finishBundle(
-          OutputReceiver<String> outputReceiver, MultiOutputReceiver multiOutputReceiver) {
+          WindowedOutputReceiver<String> outputReceiver,
+          WindowedMultiOutputReceiver multiOutputReceiver) {
         IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
         PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
@@ -3063,10 +3064,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
             "main-out", new Instant(42), Collections.singletonList(window), earlyPane);
         multiOutputReceiver
             .get(additionalOutput)
-            .builder("side-out")
-            .setTimestamp(new Instant(77))
-            .setWindow(window)
-            .setPaneInfo(onTimePane)
+            .builder("side-out", new Instant(77), Collections.singletonList(window), onTimePane)
             .setRecordId("rec-1")
             .setRecordOffset(9L)
             .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
@@ -3147,23 +3145,28 @@ public class FnApiDoFnRunnerTest implements Serializable {
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
     }
 
-    private static class TestFinishBundleMissingMetadataDoFn extends DoFn<String, String> {
+    private static class TestFinishBundleNullMetadataDoFn extends DoFn<String, String> {
       @ProcessElement
       public void processElement() {}
 
       @FinishBundle
-      public void finishBundle(OutputReceiver<String> outputReceiver) {
-        outputReceiver.output("missing-metadata");
+      @SuppressWarnings("nullness")
+      public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+        outputReceiver.outputWindowedValue(
+            "null-timestamp",
+            null,
+            Collections.singletonList(GlobalWindow.INSTANCE),
+            PaneInfo.NO_FIRING);
       }
     }
 
     @Test
-    public void testFinishBundleOutputReceiverRequiresMetadata() throws Exception {
+    public void testFinishBundleOutputReceiverRejectsNullMetadata() throws Exception {
       Pipeline p = Pipeline.create();
       PCollection<String> valuePCollection = p.apply(Create.of("unused"));
       PCollection<String> outputPCollection =
           valuePCollection.apply(
-              TEST_TRANSFORM_ID, ParDo.of(new TestFinishBundleMissingMetadataDoFn()));
+              TEST_TRANSFORM_ID, ParDo.of(new TestFinishBundleNullMetadataDoFn()));
 
       SdkComponents sdkComponents = SdkComponents.create(p.getOptions());
       RunnerApi.Pipeline pProto = PipelineTranslation.toProto(p, sdkComponents);
@@ -3200,7 +3203,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
           assertThrows(
               UserCodeException.class,
               () -> Iterables.getOnlyElement(context.getFinishBundleFunctions()).run());
-      assertThat(exception.getCause(), instanceOf(IllegalStateException.class));
+      assertThat(exception.getCause(), instanceOf(NullPointerException.class));
     }
 
     private static class TestFinishBundleRowOutputDoFn extends DoFn<String, String> {
@@ -3215,7 +3218,8 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       @FinishBundle
       public void finishBundle(
-          OutputReceiver<Row> mainRowReceiver, MultiOutputReceiver multiOutputReceiver) {
+          WindowedOutputReceiver<Row> mainRowReceiver,
+          WindowedMultiOutputReceiver multiOutputReceiver) {
         Instant ts = new Instant(55);
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
         mainRowReceiver.outputWindowedValue(
