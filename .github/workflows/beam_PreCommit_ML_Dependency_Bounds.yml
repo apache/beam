@@ -32,6 +32,7 @@ on:
       - 'sdks/python/test-suites/tox/py314/build.gradle'
       - 'sdks/python/apache_beam/ml/inference/xgboost_tests_requirements.txt'
       - '.github/workflows/beam_PreCommit_ML_Dependency_Bounds.yml'
+      - 'release/trigger_all_tests.json'
   workflow_dispatch:
 
 permissions:

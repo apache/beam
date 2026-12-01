@@ -127,6 +127,7 @@ jobs:
         if: steps.create_pr.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BRANCH: ${{ steps.create_pr.outputs.branch }}
         run: |
           # Pick up current and future PostCommit workflows whose name mentions
           # Python, so this list does not need hand updates.
@@ -137,7 +138,7 @@ jobs:
             exit 0
           fi
           for wf in "${workflows[@]}"; do
-            echo "Triggering $wf on ${{ steps.create_pr.outputs.branch }}"
-            gh workflow run "$wf" --ref "${{ steps.create_pr.outputs.branch }}" || \
+            echo "Triggering $wf on $PR_BRANCH"
+            gh workflow run "$wf" --ref "$PR_BRANCH" || \
               echo "Failed to trigger $wf (may lack workflow_dispatch)"
           done
