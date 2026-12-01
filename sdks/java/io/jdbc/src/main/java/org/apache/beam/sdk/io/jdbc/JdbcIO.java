@@ -67,6 +67,7 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Filter;
+import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -91,6 +92,7 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
+import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.Row;
@@ -238,6 +240,11 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code SELECT min(column), max(column) from table} when only number of partitions is
  *       provided, but not upper or lower bounds.
  * </ul>
+ *
+ * <p>When the bounds are auto-inferred, rows where the partitioning column is {@code NULL} are read
+ * with one additional query ({@code select * from table where column is null}), so the whole table
+ * is read. When the bounds are provided, only rows with a partitioning column value between the
+ * lower and upper bound (both inclusive) are read, and rows where it is {@code NULL} are not.
  *
  * <p><b>Should I use this transform?</b> Consider using this transform in the following situations:
  *
@@ -1554,10 +1561,19 @@ public class JdbcIO {
       return toBuilder().setUseBeamSchema(true).build();
     }
 
+    /**
+     * The lowest value of the partition column to read, inclusive. Must be provided together with
+     * {@link #withUpperBound}. If neither is provided, the bounds are inferred from the table and
+     * rows where the partition column is {@code NULL} are read as well. If they are provided, rows
+     * outside of the bounds and rows where the partition column is {@code NULL} are not read.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withLowerBound(PartitionColumnT lowerBound) {
       return toBuilder().setLowerBound(lowerBound).build();
     }
 
+    /**
+     * The highest value of the partition column to read, inclusive. See {@link #withLowerBound}.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withUpperBound(PartitionColumnT upperBound) {
       return toBuilder().setUpperBound(upperBound).build();
     }
@@ -1618,15 +1634,19 @@ public class JdbcIO {
 
       PCollection<KV<Long, KV<PartitionColumnT, PartitionColumnT>>> params;
 
-      if (getLowerBound() == null && getUpperBound() == null) {
+      boolean inferBounds = getLowerBound() == null && getUpperBound() == null;
+      if (inferBounds) {
+        // min and max are NULL for an empty or all-NULL column. The HAVING clause skips range
+        // generation in that case, as there is no range to read.
         String query =
             String.format(
-                "SELECT min(%s), max(%s) FROM %s", partitionColumn, partitionColumn, table);
+                "SELECT min(%1$s), max(%1$s) FROM %2$s HAVING min(%1$s) IS NOT NULL",
+                partitionColumn, table);
         if (getNumPartitions() == null) {
           query =
               String.format(
-                  "SELECT min(%s), max(%s), count(*) FROM %s",
-                  partitionColumn, partitionColumn, table);
+                  "SELECT min(%1$s), max(%1$s), count(*) FROM %2$s HAVING min(%1$s) IS NOT NULL",
+                  partitionColumn, table);
         }
         params =
             input
@@ -1710,14 +1730,34 @@ public class JdbcIO {
               .withOutputParallelization(false)
               .withDisableAutoCommit(getDisableAutoCommit());
 
-      if (getUseBeamSchema()) {
-        checkStateNotNull(schema);
-        readAll = readAll.withCoder((Coder<T>) RowCoder.of(schema));
-      } else if (getCoder() != null) {
-        readAll = readAll.withCoder(getCoder());
+      @Nullable Coder<T> coder =
+          getUseBeamSchema() ? (Coder<T>) RowCoder.of(checkStateNotNull(schema)) : getCoder();
+      if (coder != null) {
+        readAll = readAll.withCoder(coder);
       }
 
-      return ranges.apply("Read ranges", readAll);
+      PCollection<T> rangeRows = ranges.apply("Read ranges", readAll);
+      if (!inferBounds) {
+        return rangeRows;
+      }
+
+      // NULL never matches the range condition, so when reading the whole table, rows with a NULL
+      // partition column are read with a separate query.
+      JdbcIO.Read<T> readNulls =
+          JdbcIO.<T>read()
+              .withDataSourceProviderFn(dataSourceProviderFn)
+              .withQuery(
+                  String.format("select * from %1$s where %2$s is null", table, partitionColumn))
+              .withRowMapper(rowMapper)
+              .withFetchSize(getFetchSize())
+              .withDisableAutoCommit(getDisableAutoCommit());
+      if (coder != null) {
+        readNulls = readNulls.withCoder(coder);
+      }
+
+      return PCollectionList.of(rangeRows)
+          .and(input.apply("Read nulls", readNulls))
+          .apply("Flatten ranges and nulls", Flatten.pCollections());
     }
 
     @Override
