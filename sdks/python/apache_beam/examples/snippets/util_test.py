@@ -19,8 +19,7 @@
 # pytype: skip-file
 
 import unittest
-
-from mock import patch
+from unittest.mock import patch
 
 import apache_beam as beam
 from apache_beam.examples.snippets import util

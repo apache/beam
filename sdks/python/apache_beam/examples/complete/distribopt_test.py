@@ -23,11 +23,11 @@ import logging
 import unittest
 import uuid
 from ast import literal_eval as make_tuple
+from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import numpy as np
 import pytest
-from mock import MagicMock
-from mock import patch
 
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_utils import create_file

@@ -34,8 +34,8 @@ import unittest
 import uuid
 import zlib
 from hashlib import blake2b
+from unittest import mock
 
-import mock
 import pytest
 from parameterized import parameterized
 from parameterized import parameterized_class

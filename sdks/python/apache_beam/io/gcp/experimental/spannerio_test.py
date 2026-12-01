@@ -21,8 +21,7 @@ import random
 import string
 import typing
 import unittest
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam.metrics.metric import MetricsFilter

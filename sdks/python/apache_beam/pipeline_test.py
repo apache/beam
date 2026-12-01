@@ -23,8 +23,8 @@ import copy
 import platform
 import unittest
 import uuid
+from unittest import mock
 
-import mock
 import pytest
 
 import apache_beam as beam

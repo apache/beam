@@ -19,8 +19,7 @@ import datetime
 import math
 import sys
 import unittest
-
-from mock import patch
+from unittest.mock import patch
 
 from apache_beam.io.gcp.datastore.v1new.rampup_throttling_fn import RampupThrottlingFn
 

@@ -30,8 +30,8 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest import mock
 
-import mock
 import parameterized
 import pytest
 

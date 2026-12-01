@@ -22,8 +22,7 @@
 import datetime
 import logging
 import unittest
-
-import mock
+from unittest import mock
 
 # Protect against environments where datastore library is not available.
 try:

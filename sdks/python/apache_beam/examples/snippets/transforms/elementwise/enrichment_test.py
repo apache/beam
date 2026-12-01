@@ -26,8 +26,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from io import StringIO
 from typing import Optional
+from unittest import mock
 
-import mock
 import pytest
 from sqlalchemy.engine import Connection as DBAPIConnection
 

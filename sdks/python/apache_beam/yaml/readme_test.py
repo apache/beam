@@ -25,8 +25,8 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-import mock
 import yaml
 from yaml.loader import SafeLoader
 

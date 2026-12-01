@@ -33,8 +33,8 @@ import unittest
 import warnings
 from collections.abc import Mapping
 from datetime import datetime
+from unittest import mock
 
-import mock
 import pytest
 import pytz
 from cryptography.fernet import Fernet

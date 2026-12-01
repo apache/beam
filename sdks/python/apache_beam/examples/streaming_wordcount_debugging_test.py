@@ -20,8 +20,7 @@
 # pytype: skip-file
 
 import unittest
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam.examples import streaming_wordcount_debugging

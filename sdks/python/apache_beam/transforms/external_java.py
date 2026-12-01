@@ -22,9 +22,9 @@ import logging
 import subprocess
 import sys
 from typing import Optional
+from unittest.mock import patch
 
 import grpc
-from mock import patch
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import PipelineOptions

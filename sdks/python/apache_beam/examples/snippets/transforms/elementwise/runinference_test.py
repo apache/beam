@@ -20,8 +20,8 @@
 
 import unittest
 from io import StringIO
+from unittest import mock
 
-import mock
 import pytest
 
 from apache_beam.examples.snippets.util import assert_matches_stdout

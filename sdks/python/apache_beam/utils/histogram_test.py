@@ -18,8 +18,7 @@
 """Unit tests for Histogram."""
 
 import unittest
-
-from mock import patch
+from unittest.mock import patch
 
 from apache_beam.utils.histogram import Histogram
 from apache_beam.utils.histogram import LinearBucket

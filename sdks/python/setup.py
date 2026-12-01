@@ -519,7 +519,6 @@ if __name__ == '__main__':
               'freezegun>=0.3.12',
               'jinja2>=3.0,<3.2',
               'joblib>=1.0.1',
-              'mock>=1.0.1,<6.0.0',
               'pandas<2.6.0',
               'parameterized>=0.7.1,<0.10.0',
               'pydot>=1.2.0,<2',

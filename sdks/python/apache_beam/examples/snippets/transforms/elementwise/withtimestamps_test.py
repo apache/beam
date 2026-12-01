@@ -20,8 +20,7 @@
 # pylint:disable=line-too-long
 
 import unittest
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam.examples.snippets.util import assert_matches_stdout

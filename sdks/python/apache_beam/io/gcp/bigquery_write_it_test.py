@@ -27,9 +27,9 @@ import secrets
 import time
 import unittest
 from decimal import Decimal
+from unittest import mock
 
 import hamcrest as hc
-import mock
 import pytest
 import pytz
 from parameterized import param

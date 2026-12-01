@@ -26,9 +26,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import hamcrest as hc
-import mock
 
 import apache_beam as beam
 from apache_beam.coders import coders

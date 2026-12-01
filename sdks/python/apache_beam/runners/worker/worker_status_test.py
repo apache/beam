@@ -19,9 +19,9 @@ import logging
 import threading
 import time
 import unittest
+from unittest import mock
 
 import grpc
-import mock
 
 from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.portability.api import beam_fn_api_pb2_grpc

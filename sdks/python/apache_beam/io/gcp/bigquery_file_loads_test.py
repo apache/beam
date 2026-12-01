@@ -25,10 +25,10 @@ import os
 import secrets
 import time
 import unittest
+from unittest import mock
 from unittest.mock import Mock
 from unittest.mock import call
 
-import mock
 import pytest
 from hamcrest.core import assert_that as hamcrest_assert
 from hamcrest.core.core.allof import all_of

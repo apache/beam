@@ -17,8 +17,7 @@
 
 import logging
 import unittest
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam import Row

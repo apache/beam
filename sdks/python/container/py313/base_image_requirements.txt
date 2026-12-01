@@ -120,7 +120,6 @@ mdit-py-plugins==0.7.0
 mdurl==0.1.2
 memray==1.19.3
 mmh3==5.3.1
-mock==5.2.0
 more-itertools==11.2.1
 multidict==7.2.1
 nltk==3.10.4

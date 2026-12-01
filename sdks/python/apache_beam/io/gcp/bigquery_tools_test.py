@@ -28,9 +28,9 @@ import re
 import unittest
 from typing import Optional
 from typing import Sequence
+from unittest import mock
 
 import fastavro
-import mock
 import numpy as np
 import pytz
 from parameterized import parameterized

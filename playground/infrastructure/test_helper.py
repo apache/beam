@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from typing import Dict, List, Any, Optional
+from unittest import mock
 from unittest.mock import mock_open
 
-import mock
 import pytest
 import pydantic
 

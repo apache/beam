@@ -21,8 +21,7 @@
 
 import logging
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io.gcp.pubsub import PubsubMessage
 from apache_beam.io.gcp.tests import utils
