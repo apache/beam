@@ -43,7 +43,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.naming.SizeLimitExceededException;
@@ -1812,7 +1811,8 @@ public class PubsubIO {
                   new PubsubBoundedWriter(
                       MoreObjects.firstNonNull(getMaxBatchSize(), MAX_PUBLISH_BATCH_SIZE),
                       MoreObjects.firstNonNull(
-                          getMaxBatchBytesSize(), MAX_PUBLISH_BATCH_BYTE_SIZE_DEFAULT))));
+                          getMaxBatchBytesSize(), MAX_PUBLISH_BATCH_BYTE_SIZE_DEFAULT),
+                      getIdAttribute())));
           return PDone.in(input.getPipeline());
         case UNBOUNDED:
           return pubsubMessages.apply(
@@ -1899,14 +1899,17 @@ public class PubsubIO {
 
       private int maxPublishBatchByteSize;
       private int maxPublishBatchSize;
+      private final @Nullable String idAttribute;
 
-      PubsubBoundedWriter(int maxPublishBatchSize, int maxPublishBatchByteSize) {
+      PubsubBoundedWriter(
+          int maxPublishBatchSize, int maxPublishBatchByteSize, @Nullable String idAttribute) {
         this.maxPublishBatchSize = maxPublishBatchSize;
         this.maxPublishBatchByteSize = maxPublishBatchByteSize;
+        this.idAttribute = idAttribute;
       }
 
       PubsubBoundedWriter() {
-        this(MAX_PUBLISH_BATCH_SIZE, MAX_PUBLISH_BATCH_BYTE_SIZE_DEFAULT);
+        this(MAX_PUBLISH_BATCH_SIZE, MAX_PUBLISH_BATCH_BYTE_SIZE_DEFAULT, null);
       }
 
       @StartBundle
@@ -1917,7 +1920,7 @@ public class PubsubIO {
             getPubsubClientFactory()
                 .newClient(
                     getTimestampAttribute(),
-                    getIdAttribute(),
+                    idAttribute,
                     c.getPipelineOptions().as(PubsubOptions.class),
                     Write.this.getPubsubRootUrl());
       }
@@ -1930,14 +1933,14 @@ public class PubsubIO {
         // - Size validation makes no distinction between JSON and Protobuf encoding
         // - Accounting for HTTP to gRPC transcoding is non-trivial
         PreparePubsubWriteDoFn.validatePubsubMessage(message, maxPublishBatchByteSize);
-        // If an id attribute is configured, use the id the message already
-        // carries, or generate a fresh random id for this element.
+        // Use the id the message already carries under the configured id
+        // attribute. Leave the record id null when it is missing or empty:
+        // a generated id would not be stable across bundle retries.
         @Nullable String recordId = null;
-        @Nullable String idAttribute = getIdAttribute();
         if (idAttribute != null) {
-          recordId = message.getAttribute(idAttribute);
-          if (recordId == null || recordId.isEmpty()) {
-            recordId = UUID.randomUUID().toString();
+          @Nullable String attributeValue = message.getAttribute(idAttribute);
+          if (attributeValue != null && !attributeValue.isEmpty()) {
+            recordId = attributeValue;
           }
         }
         final OutgoingMessage msg =
