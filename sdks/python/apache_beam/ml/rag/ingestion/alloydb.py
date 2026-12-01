@@ -20,6 +20,7 @@ from typing import Optional
 
 from apache_beam.ml.rag.ingestion.jdbc_common import ConnectionConfig
 from apache_beam.ml.rag.ingestion.jdbc_common import WriteConfig
+from apache_beam.ml.rag.ingestion.postgres import ColumnSpecsBuilder
 from apache_beam.ml.rag.ingestion.postgres import PostgresVectorWriterConfig
 from apache_beam.ml.rag.ingestion.postgres_common import ColumnSpec
 from apache_beam.ml.rag.ingestion.postgres_common import ConflictResolution
@@ -129,7 +130,8 @@ class AlloyDBVectorWriterConfig(PostgresVectorWriterConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(),
+      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(
+      ),
       conflict_resolution: Optional[ConflictResolution] = ConflictResolution(
           on_conflict_fields=[], action='IGNORE')):
     """Configuration for writing vectors to AlloyDB.

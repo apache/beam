@@ -151,7 +151,8 @@ class MySQLVectorWriterConfig(VectorDatabaseWriteConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(),
+      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(
+      ),
       conflict_resolution: Optional[ConflictResolution] = None):
     """Configuration for writing vectors to MySQL using jdbc.
     
