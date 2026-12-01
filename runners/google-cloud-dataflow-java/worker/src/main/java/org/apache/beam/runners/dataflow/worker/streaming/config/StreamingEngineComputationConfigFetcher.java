@@ -138,7 +138,7 @@ public final class StreamingEngineComputationConfigFetcher implements Computatio
                   StreamingConfigTask config = workItem.getStreamingConfigTask();
                   Preconditions.checkState(
                       config != null,
-                      "Received invalid WorkItem without StreamingConfigTask. WorkItem={}",
+                      "Received invalid WorkItem without StreamingConfigTask. WorkItem=%s",
                       workItem);
                   return config;
                 });

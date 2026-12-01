@@ -77,19 +77,11 @@ hadoopVersions.each {kv ->
         force "com.google.protobuf:protobuf-java:3.25.5"
         force "com.google.protobuf:protobuf-java-util:3.25.5"
       }
+      if ("$kv.value" == "2.10.2") {
+        // Hadoop 2.10.2 calls Futures.addCallback(ListenableFuture, FutureCallback) removed in Guava 26
+        force "com.google.guava:guava:25.1-jre"
+      }
     }
-  }
-}
-
-// Hadoop dependencies require old version of Guava (BEAM-11626)
-configurations.all (Configuration it) -> {
-  // error-prone requires newer guava, don't override for annotation processing
-  // https://github.com/google/error-prone/issues/2745
-  if (it.name == "annotationProcessor" || it.name =="testAnnotationProcessor" || it.name.startsWith("spotless")) {
-    return
-  }
-  resolutionStrategy {
-    force 'com.google.guava:guava:25.1-jre'
   }
 }
 

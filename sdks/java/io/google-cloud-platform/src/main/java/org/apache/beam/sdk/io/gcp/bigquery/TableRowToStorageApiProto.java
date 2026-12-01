@@ -537,7 +537,7 @@ public class TableRowToStorageApiProto {
     return tableSchemaHash("", tableSchema.getFieldsList()).asBytes();
   }
 
-  public static HashCode tableSchemaHash(String prefix, List<TableFieldSchema> fields) {
+  private static HashCode tableSchemaHash(String prefix, List<TableFieldSchema> fields) {
     List<HashCode> hashCodes = Lists.newArrayList();
     for (TableFieldSchema tableFieldSchema : fields) {
       String name =

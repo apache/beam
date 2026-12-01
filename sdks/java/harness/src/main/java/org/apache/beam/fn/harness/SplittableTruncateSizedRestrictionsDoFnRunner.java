@@ -125,7 +125,7 @@ public class SplittableTruncateSizedRestrictionsDoFnRunner<
       // Main output
       checkArgument(
           context.getPTransform().getOutputsMap().size() == 1,
-          "TruncateSizedRestrictions expects exact one output, but got: ",
+          "TruncateSizedRestrictions expects exact one output, but got: %s",
           context.getPTransform().getOutputsMap().size());
       TupleTag<KV<KV<InputT, KV<RestrictionT, WatermarkEstimatorStateT>>, Double>> mainOutputTag =
           new TupleTag<>(

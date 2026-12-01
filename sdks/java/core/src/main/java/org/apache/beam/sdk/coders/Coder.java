@@ -100,7 +100,7 @@ public abstract class Coder<T> implements Serializable {
       if (!(obj instanceof Context)) {
         return false;
       }
-      return Objects.equal(isWholeStream, ((Context) obj).isWholeStream);
+      return isWholeStream == ((Context) obj).isWholeStream;
     }
 
     @Override

@@ -32,7 +32,7 @@ public class InterceptingUrlClassLoader extends ClassLoader {
   private final Predicate<String> test;
 
   public InterceptingUrlClassLoader(final ClassLoader parent, final String... ownedClasses) {
-    this(parent, Predicates.in(Sets.newHashSet(ownedClasses))::apply);
+    this(parent, Predicates.in(Sets.newHashSet(ownedClasses)));
   }
 
   public InterceptingUrlClassLoader(final ClassLoader parent, final Predicate<String> test) {

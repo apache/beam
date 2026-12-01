@@ -147,7 +147,7 @@ public class SplittablePairWithRestrictionDoFnRunner<
     // Main output
     checkArgument(
         pTransform.getOutputsMap().size() == 1,
-        "PairWithRestriction expects exact one output, but got: ",
+        "PairWithRestriction expects exact one output, but got: %s",
         pTransform.getOutputsMap().size());
     TupleTag<KV<InputT, KV<RestrictionT, WatermarkEstimatorStateT>>> mainOutputTag =
         new TupleTag<>(Iterables.getOnlyElement(pTransform.getOutputsMap().keySet()));

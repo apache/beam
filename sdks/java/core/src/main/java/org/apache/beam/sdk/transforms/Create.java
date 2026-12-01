@@ -549,6 +549,7 @@ public class Create<T> {
        * Use an optional to distinguish between null next element (as Optional.absent()) and no next
        * element (next is null).
        */
+      @SuppressWarnings("NullableOptional")
       private @Nullable Optional<T> next;
 
       public BytesReader(CreateSource<T> source) {

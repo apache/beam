@@ -112,8 +112,7 @@ public class DoFnSignaturesSplittableDoFnTest {
     assertTrue(
         signature.extraParameters().stream()
             .anyMatch(
-                Predicates.instanceOf(DoFnSignature.Parameter.RestrictionTrackerParameter.class)
-                    ::apply));
+                Predicates.instanceOf(DoFnSignature.Parameter.RestrictionTrackerParameter.class)));
     assertEquals(SomeRestrictionTracker.class, signature.trackerT().getRawType());
   }
 

@@ -83,7 +83,7 @@ class PrismLocator {
     checkArgument(
         options.getPrismLocation().startsWith(GITHUB_COMMON_PREFIX),
         "Provided --prismLocation URL is not an Apache Beam Github "
-            + "Release page URL or download URL: ",
+            + "Release page URL or download URL: %s",
         options.getPrismLocation());
 
     from = options.getPrismLocation();
@@ -98,7 +98,7 @@ class PrismLocator {
     }
     checkArgument(
         from.startsWith(GITHUB_DOWNLOAD_PREFIX),
-        "Provided --prismLocation URL could not be resolved to a download URL. ",
+        "Provided --prismLocation URL could not be resolved to a download URL: %s",
         options.getPrismLocation());
     return from;
   }

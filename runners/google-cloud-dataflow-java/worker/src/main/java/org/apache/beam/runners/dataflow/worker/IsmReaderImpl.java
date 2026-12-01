@@ -31,7 +31,6 @@ import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Ordering;
 import com.google.common.io.ByteStreams;
 import com.google.common.primitives.Ints;
-import com.google.common.primitives.Longs;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Closeable;
 import java.io.IOException;
@@ -486,8 +485,8 @@ public class IsmReaderImpl<V> extends IsmReader<V> {
     public int hashCode() {
       int result = resourceId.hashCode();
       result = result * 31 + firstKey.hashCode();
-      result = result * 31 + Longs.hashCode(startOffset);
-      result = result * 31 + Longs.hashCode(endOffset);
+      result = result * 31 + Long.hashCode(startOffset);
+      result = result * 31 + Long.hashCode(endOffset);
       return result;
     }
   }

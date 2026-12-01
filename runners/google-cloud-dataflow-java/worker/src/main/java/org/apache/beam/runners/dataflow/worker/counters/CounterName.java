@@ -120,7 +120,7 @@ public abstract class CounterName {
         origin(),
         stepName(),
         prefix(),
-        checkNotNull(originalName, "Expected original name in string %s", originalName),
+        checkNotNull(originalName, "Expected non-null original name"),
         contextSystemName(),
         originalRequestingStepName(),
         inputIndex());

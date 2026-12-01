@@ -19,6 +19,7 @@ package org.apache.beam.runners.spark.translation;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import org.apache.beam.runners.spark.SparkCommonPipelineOptions;
 import org.apache.beam.runners.spark.SparkContextOptions;
 import org.apache.beam.runners.spark.SparkPipelineOptions;
@@ -67,6 +68,9 @@ public final class SparkContextFactory {
    * during serialization potentially leading to confusing behavior. This is particularly the case
    * when used in tests with {@link org.apache.beam.sdk.testing.TestPipeline}.
    */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_STATIC_REP2",
+      justification = "Intentionally stores externally managed JavaSparkContext.")
   public static synchronized void setProvidedSparkContext(JavaSparkContext providedSparkContext) {
     sparkContext = checkNotNull(providedSparkContext);
     hasProvidedSparkContext = true;

@@ -19,6 +19,7 @@ package org.apache.beam.runners.core;
 
 import com.google.common.base.Equivalence;
 import com.google.common.base.MoreObjects;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.Objects;
@@ -46,18 +47,24 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 })
 public class StateTags {
 
-  public static final Equivalence<StateTag> ID_EQUIVALENCE =
-      new Equivalence<StateTag>() {
-        @Override
-        protected boolean doEquivalent(StateTag a, StateTag b) {
-          return a.getId().equals(b.getId());
-        }
+  @SuppressFBWarnings(
+      value = "HE_INHERITS_EQUALS_USE_HASHCODE",
+      justification =
+          "Guava Equivalence overrides equals() only for annotations and retains Object identity"
+              + " semantics.")
+  private static final class IdEquivalence extends Equivalence<StateTag> {
+    @Override
+    protected boolean doEquivalent(StateTag a, StateTag b) {
+      return a.getId().equals(b.getId());
+    }
 
-        @Override
-        protected int doHash(StateTag stateTag) {
-          return stateTag.getId().hashCode();
-        }
-      };
+    @Override
+    protected int doHash(StateTag stateTag) {
+      return stateTag.getId().hashCode();
+    }
+  }
+
+  public static final Equivalence<StateTag> ID_EQUIVALENCE = new IdEquivalence();
 
   /**
    * @deprecated for migration purposes only

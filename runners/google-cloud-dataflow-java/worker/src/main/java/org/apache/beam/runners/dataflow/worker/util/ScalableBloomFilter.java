@@ -24,7 +24,6 @@ import com.google.common.hash.BloomFilter;
 import com.google.common.hash.Funnel;
 import com.google.common.hash.PrimitiveSink;
 import com.google.common.math.DoubleMath;
-import com.google.common.math.LongMath;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -175,7 +174,7 @@ public class ScalableBloomFilter implements Serializable {
   /** Calculate the number of optimal insertions based upon the number of bytes. */
   private static long optimalNumInsertions(long bytes, double p) {
     checkArgument(p > 0, "Expected false positive probability to be positive.");
-    return LongMath.checkedMultiply(
+    return Math.multiplyExact(
         8,
         DoubleMath.roundToLong(
             -bytes * Math.log(2) * Math.log(2) / Math.log(p), RoundingMode.DOWN));

@@ -621,7 +621,7 @@ public class MongoDbGridFSIO {
 
     public Write<T> withChunkSize(Long chunkSize) {
       Preconditions.checkArgumentNotNull(chunkSize);
-      checkArgument(chunkSize > 1, "Chunk Size must be greater than 1", chunkSize);
+      checkArgument(chunkSize > 1, "Chunk Size must be greater than 1: %s", chunkSize);
       return toBuilder().setChunkSize(chunkSize).build();
     }
 

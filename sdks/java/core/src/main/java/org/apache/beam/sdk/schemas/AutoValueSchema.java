@@ -48,7 +48,7 @@ public class AutoValueSchema extends GetterBasedSchemaProviderV2 {
       TypeDescriptor<?> targetTypeDescriptor =
           Preconditions.checkNotNull(
               AutoValueUtils.getBaseAutoValueClass(typeDescriptor),
-              "unable to determine base AutoValue class for type {}",
+              "unable to determine base AutoValue class for type %s",
               typeDescriptor);
 
       List<Method> methods =

@@ -122,13 +122,8 @@ hadoopVersions.each {kv ->
   }
 }
 
-// Hadoop dependencies require old version of Guava (BEAM-11626)
-configurations.all (Configuration it) -> {
-  // error-prone requires newer guava, don't override for annotation processing
-  // https://github.com/google/error-prone/issues/2745
-  if (it.name == "annotationProcessor" || it.name =="testAnnotationProcessor" || it.name.startsWith("spotless")) {
-    return
-  }
+// Embedded Cassandra 3.11.10 used in HadoopFormatIOCassandraTest relies on CharMatcher.DIGIT removed in Guava 26
+configurations.testRuntimeClasspath {
   resolutionStrategy {
     force 'com.google.guava:guava:25.1-jre'
   }

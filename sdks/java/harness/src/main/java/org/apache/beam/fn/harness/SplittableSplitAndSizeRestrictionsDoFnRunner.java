@@ -184,7 +184,7 @@ public class SplittableSplitAndSizeRestrictionsDoFnRunner<
     // Main output
     checkArgument(
         pTransform.getOutputsMap().size() == 1,
-        "SplitAndSizeRestrictions expects exact one output, but got: ",
+        "SplitAndSizeRestrictions expects exact one output, but got: %s",
         pTransform.getOutputsMap().size());
     TupleTag<KV<KV<InputT, KV<RestrictionT, WatermarkEstimatorStateT>>, Double>> mainOutputTag =
         new TupleTag<>(Iterables.getOnlyElement(pTransform.getOutputsMap().keySet()));

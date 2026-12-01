@@ -531,7 +531,7 @@ public class SqsIO {
             schema.getFieldNames(),
             ignored);
 
-        checkState(invalid.isEmpty(), "Detected incompatible types for input fields: {}", invalid);
+        checkState(invalid.isEmpty(), "Detected incompatible types for input fields: %s", invalid);
 
         if (!ignored.isEmpty()) {
           LOG.warn("Ignoring unmatched input fields: {}", ignored);

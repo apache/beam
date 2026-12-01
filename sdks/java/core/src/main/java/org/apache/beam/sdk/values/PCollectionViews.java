@@ -34,7 +34,6 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.primitives.Ints;
-import com.google.common.primitives.Longs;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.io.InputStream;
@@ -880,11 +879,11 @@ public class PCollectionViews {
 
     @Override
     public int compare(OffsetRange o1, OffsetRange o2) {
-      int fromComparison = Longs.compare(o1.getFrom(), o2.getFrom());
+      int fromComparison = Long.compare(o1.getFrom(), o2.getFrom());
       if (fromComparison != 0) {
         return fromComparison;
       }
-      return Longs.compare(o1.getTo(), o2.getTo());
+      return Long.compare(o1.getTo(), o2.getTo());
     }
   }
 

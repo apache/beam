@@ -23,6 +23,7 @@ import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Equivalence;
 import com.google.common.collect.Maps;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -341,6 +342,25 @@ public abstract class SerializableDataFile {
         && Objects.equals(getFirstRowId(), that.getFirstRowId());
   }
 
+  @SuppressFBWarnings(
+      value = "HE_INHERITS_EQUALS_USE_HASHCODE",
+      justification =
+          "Guava Equivalence overrides equals() only for annotations and retains Object identity"
+              + " semantics.")
+  private static final class ByteArrayEquivalence extends Equivalence<byte[]> {
+    @Override
+    protected boolean doEquivalent(byte[] a, byte[] b) {
+      return Arrays.equals(a, b);
+    }
+
+    @Override
+    protected int doHash(byte[] bytes) {
+      return Arrays.hashCode(bytes);
+    }
+  }
+
+  private static final Equivalence<byte[]> BYTE_ARRAY_EQUIVALENCE = new ByteArrayEquivalence();
+
   static boolean mapEquals(
       @Nullable Map<Integer, byte[]> map1, @Nullable Map<Integer, byte[]> map2) {
     if (map1 == null && map2 == null) {
@@ -348,20 +368,8 @@ public abstract class SerializableDataFile {
     } else if (map1 == null || map2 == null) {
       return false;
     }
-    Equivalence<byte[]> byteArrayEquivalence =
-        new Equivalence<byte[]>() {
-          @Override
-          protected boolean doEquivalent(byte[] a, byte[] b) {
-            return Arrays.equals(a, b);
-          }
 
-          @Override
-          protected int doHash(byte[] bytes) {
-            return Arrays.hashCode(bytes);
-          }
-        };
-
-    return Maps.difference(map1, map2, byteArrayEquivalence).areEqual();
+    return Maps.difference(map1, map2, BYTE_ARRAY_EQUIVALENCE).areEqual();
   }
 
   @Override

@@ -1023,7 +1023,7 @@ public final class KinesisIO {
         int size = partitionKey != null ? partitionKey.length() : 0;
         checkState(
             PARTITION_KEY_MIN_LENGTH <= size && size <= PARTITION_KEY_MAX_LENGTH,
-            "Invalid partition key of length {}",
+            "Invalid partition key of length %s",
             size);
       }
 

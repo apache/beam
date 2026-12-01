@@ -206,7 +206,7 @@ public class RandomAccessData {
     RandomAccessData copy = copy();
     for (int i = copy.size - 1; i >= 0; --i) {
       if (copy.buffer[i] != UnsignedBytes.MAX_VALUE) {
-        copy.buffer[i] = UnsignedBytes.checkedCast(UnsignedBytes.toInt(copy.buffer[i]) + 1L);
+        copy.buffer[i] = UnsignedBytes.checkedCast(Byte.toUnsignedInt(copy.buffer[i]) + 1L);
         return copy;
       }
     }

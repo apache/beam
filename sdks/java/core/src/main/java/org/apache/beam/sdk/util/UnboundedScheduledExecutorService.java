@@ -23,7 +23,6 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.math.LongMath;
-import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -129,7 +128,7 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
       }
       if (other instanceof ScheduledFutureTask) {
         ScheduledFutureTask<?> x = (ScheduledFutureTask<?>) other;
-        int diff = Longs.compare(time, x.time);
+        int diff = Long.compare(time, x.time);
         if (diff != 0) {
           return diff;
         }

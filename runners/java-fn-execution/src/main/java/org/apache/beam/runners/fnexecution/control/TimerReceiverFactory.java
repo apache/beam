@@ -81,9 +81,7 @@ public class TimerReceiverFactory {
         transformAndTimerIdToSpecMap.get(KV.of(transformId, timerFamilyId));
 
     return receivedElement -> {
-      Timer timer =
-          checkNotNull(
-              receivedElement, "Received null Timer from SDK harness: %s", receivedElement);
+      Timer timer = checkNotNull(receivedElement, "Received null Timer from SDK harness");
       LOG.debug("Timer received: {}", timer);
       for (Object window : timer.getWindows()) {
         StateNamespace namespace = StateNamespaces.window(windowCoder, (BoundedWindow) window);

@@ -290,9 +290,7 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
         StreamSupport.stream(files.spliterator(), false)
             .filter(
                 Predicates.and(
-                        com.google.common.io.Files.isFile(),
-                        input -> matcher.matches(input.toPath()))
-                    ::apply)
+                    com.google.common.io.Files.isFile(), input -> matcher.matches(input.toPath())))
             .collect(Collectors.toList());
 
     List<Metadata> result = Lists.newLinkedList();

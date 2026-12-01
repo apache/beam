@@ -272,12 +272,11 @@ public abstract class DoFnSignature {
       return extraParameters().stream()
           .anyMatch(
               Predicates.or(
-                      Predicates.instanceOf(WindowParameter.class),
-                      Predicates.instanceOf(TimerParameter.class),
-                      Predicates.instanceOf(TimerFamilyParameter.class),
-                      Predicates.instanceOf(StateParameter.class),
-                      Predicates.instanceOf(SideInputParameter.class))
-                  ::apply);
+                  Predicates.instanceOf(WindowParameter.class),
+                  Predicates.instanceOf(TimerParameter.class),
+                  Predicates.instanceOf(TimerFamilyParameter.class),
+                  Predicates.instanceOf(StateParameter.class),
+                  Predicates.instanceOf(SideInputParameter.class)));
     }
 
     /** The type of window expected by this method, if any. */
@@ -1207,7 +1206,7 @@ public abstract class DoFnSignature {
     @Pure
     public @Nullable List<SchemaElementParameter> getSchemaElementParameters() {
       return extraParameters().stream()
-          .filter(Predicates.instanceOf(SchemaElementParameter.class)::apply)
+          .filter(Predicates.instanceOf(SchemaElementParameter.class))
           .map(SchemaElementParameter.class::cast)
           .collect(Collectors.toList());
     }
@@ -1215,7 +1214,7 @@ public abstract class DoFnSignature {
     @Pure
     public @Nullable List<SideInputParameter> getSideInputParameters() {
       return extraParameters().stream()
-          .filter(Predicates.instanceOf(SideInputParameter.class)::apply)
+          .filter(Predicates.instanceOf(SideInputParameter.class))
           .map(SideInputParameter.class::cast)
           .collect(Collectors.toList());
     }
@@ -1225,7 +1224,7 @@ public abstract class DoFnSignature {
     public @Nullable OutputReceiverParameter getMainOutputReceiver() {
       Optional<Parameter> parameter =
           extraParameters().stream()
-              .filter(Predicates.instanceOf(OutputReceiverParameter.class)::apply)
+              .filter(Predicates.instanceOf(OutputReceiverParameter.class))
               .findFirst();
       return parameter.isPresent() ? (OutputReceiverParameter) parameter.get() : null;
     }
@@ -1236,7 +1235,7 @@ public abstract class DoFnSignature {
     @Pure
     public boolean isSplittable() {
       return extraParameters().stream()
-          .anyMatch(Predicates.instanceOf(RestrictionTrackerParameter.class)::apply);
+          .anyMatch(Predicates.instanceOf(RestrictionTrackerParameter.class));
     }
   }
 

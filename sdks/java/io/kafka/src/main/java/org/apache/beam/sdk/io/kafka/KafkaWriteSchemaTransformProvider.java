@@ -21,7 +21,7 @@ import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
-import com.google.common.collect.Sets;
+import com.google.common.collect.ImmutableSet;
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
 import java.io.Serializable;
 import java.util.Collections;
@@ -74,7 +74,7 @@ public class KafkaWriteSchemaTransformProvider
 
   public static final String SUPPORTED_FORMATS_STR = "RAW,JSON,AVRO,PROTO";
   public static final Set<String> SUPPORTED_FORMATS =
-      Sets.newHashSet(SUPPORTED_FORMATS_STR.split(","));
+      ImmutableSet.copyOf(SUPPORTED_FORMATS_STR.split(","));
   public static final TupleTag<Row> ERROR_TAG = new TupleTag<Row>() {};
   public static final TupleTag<KV<byte @Nullable [], byte[]>> OUTPUT_TAG =
       new TupleTag<KV<byte @Nullable [], byte[]>>() {};

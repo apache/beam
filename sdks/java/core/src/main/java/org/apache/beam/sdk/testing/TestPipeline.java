@@ -25,7 +25,6 @@ import static org.hamcrest.Matchers.is;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
-import com.google.common.base.Predicate;
 import com.google.common.base.Predicates;
 import com.google.common.base.Strings;
 import com.google.common.collect.FluentIterable;
@@ -182,11 +181,11 @@ public class TestPipeline extends Pipeline implements TestRule {
     // Null until the pipeline has been run
     private @MonotonicNonNull List<TransformHierarchy.Node> runVisitedNodes;
 
-    private final Predicate<TransformHierarchy.Node> isPAssertNode =
-        node ->
-            node.getTransform() instanceof PAssert.GroupThenAssert
-                || node.getTransform() instanceof PAssert.GroupThenAssertForSingleton
-                || node.getTransform() instanceof PAssert.OneSideInputAssert;
+    private static boolean isPAssertNode(TransformHierarchy.Node node) {
+      return node.getTransform() instanceof PAssert.GroupThenAssert
+          || node.getTransform() instanceof PAssert.GroupThenAssertForSingleton
+          || node.getTransform() instanceof PAssert.OneSideInputAssert;
+    }
 
     private static class NodeRecorder extends PipelineVisitor.Defaults {
 
@@ -245,7 +244,7 @@ public class TestPipeline extends Pipeline implements TestRule {
       final boolean hasDanglingPAssert =
           pipelineNodes.stream()
               .filter(Predicates.not(Predicates.in(runVisitedNodes)))
-              .anyMatch(isPAssertNode);
+              .anyMatch(PipelineAbandonedNodeEnforcement::isPAssertNode);
 
       if (hasDanglingPAssert) {
         throw new AbandonedNodeException("The pipeline contains abandoned PAssert(s).");

@@ -19,7 +19,6 @@ package org.apache.beam.runners.dataflow.worker;
 
 import static com.google.common.base.Preconditions.checkState;
 
-import com.google.common.base.Predicate;
 import com.google.common.base.Predicates;
 import com.google.common.collect.FluentIterable;
 import com.google.common.collect.Lists;
@@ -63,8 +62,9 @@ import org.slf4j.LoggerFactory;
  */
 @Internal
 public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> {
-  private static final Predicate<Timer> IS_WATERMARK =
-      input -> input.getType() == Timer.Type.WATERMARK;
+  private static boolean isWatermark(Timer input) {
+    return input.getType() == Timer.Type.WATERMARK;
+  }
 
   private static final Logger LOG = LoggerFactory.getLogger(WindmillKeyedWorkItem.class);
 
@@ -125,8 +125,9 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
   @Override
   public Iterable<TimerData> timersIterable() {
     FluentIterable<Timer> allTimers = FluentIterable.from(workItem.getTimers().getTimersList());
-    FluentIterable<Timer> eventTimers = allTimers.filter(IS_WATERMARK);
-    FluentIterable<Timer> nonEventTimers = allTimers.filter(Predicates.not(IS_WATERMARK));
+    FluentIterable<Timer> eventTimers = allTimers.filter(WindmillKeyedWorkItem::isWatermark);
+    FluentIterable<Timer> nonEventTimers =
+        allTimers.filter(Predicates.not(WindmillKeyedWorkItem::isWatermark));
     return eventTimers
         .append(nonEventTimers)
         .transform(

@@ -195,6 +195,6 @@ public class DatabaseTestHelper {
     }
     // check state outside the try close to enable auto-close resources
     checkState(
-        expectedRowCount == count, "Expected count: %d, actual: %d", expectedRowCount, count);
+        expectedRowCount == count, "Expected count: %s, actual: %s", expectedRowCount, count);
   }
 }

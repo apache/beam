@@ -102,7 +102,7 @@ public final class SingleSourceWorkerHarness implements StreamingWorkerHarness {
   public void start() {
     Preconditions.checkState(
         isRunning.compareAndSet(false, true),
-        "Multiple calls to {}.start() are not allowed.",
+        "Multiple calls to %s.start() are not allowed.",
         getClass());
     workCommitter.start();
     workProviderExecutor.execute(
@@ -130,7 +130,7 @@ public final class SingleSourceWorkerHarness implements StreamingWorkerHarness {
   public void shutdown() {
     Preconditions.checkState(
         isRunning.compareAndSet(true, false),
-        "Multiple calls to {}.shutdown() are not allowed.",
+        "Multiple calls to %s.shutdown() are not allowed.",
         getClass());
     // Interrupt the dispatch loop to start shutting it down.
     workProviderExecutor.shutdownNow();

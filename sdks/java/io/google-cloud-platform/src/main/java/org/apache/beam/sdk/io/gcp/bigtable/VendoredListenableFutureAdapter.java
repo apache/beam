@@ -24,7 +24,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** Adapts {@link ListenableFuture} from bigtable-client-core to vendored guava. */
+/** Adapts {@link ApiFuture} from bigtable-client-core to Guava {@link ListenableFuture}. */
 class VendoredListenableFutureAdapter<V> implements ListenableFuture<V> {
 
   private final ApiFuture<Void> underlying;

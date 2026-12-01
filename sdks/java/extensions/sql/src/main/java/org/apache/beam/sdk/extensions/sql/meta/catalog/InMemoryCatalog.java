@@ -94,7 +94,7 @@ public class InMemoryCatalog implements Catalog {
 
   @Override
   public void useDatabase(String database) {
-    checkArgument(databaseExists(database), "Database '%s' does not exist.");
+    checkArgument(databaseExists(database), "Database '%s' does not exist.", database);
     currentDatabase = database;
   }
 

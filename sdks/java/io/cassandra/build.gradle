@@ -31,11 +31,12 @@ ext.summary = "IO to read and write with Apache Cassandra database"
 def achilles_version = "6.1.0"
 
 configurations.testRuntimeClasspath {
-  // Force use the old version of JAMM that embedded cassandra server relies on
+  // Force use the old version of JAMM and Guava that embedded cassandra server (3.11.10) relies on
   // TODO(yathu) bump to cassandra-5.x which uses newer jamm when
   // * cassandra-5.x released
   // * Beam tests with Java11+ (cassandra 5-beta dropped Java8 release)
   resolutionStrategy.force 'com.github.jbellis:jamm:0.3.0'
+  resolutionStrategy.force 'com.google.guava:guava:25.1-jre'
 }
 
 dependencies {
@@ -55,18 +56,6 @@ dependencies {
   testImplementation library.java.jackson_jaxb_annotations
   testRuntimeOnly library.java.slf4j_jdk14
   testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
-}
-
-// Cassandra dependencies require old version of Guava (BEAM-11626)
-configurations.all (Configuration it) -> {
-  // error-prone requires newer guava, don't override for annotation processing
-  // https://github.com/google/error-prone/issues/2745
-  if (it.name == "annotationProcessor" || it.name =="testAnnotationProcessor" || it.name.startsWith("spotless")) {
-    return
-  }
-  resolutionStrategy {
-    force 'com.google.guava:guava:25.1-jre'
-  }
 }
 
 def testJavaVer = project.findProperty('testJavaVersion') ?: JavaVersion.current().getMajorVersion()

@@ -469,7 +469,7 @@ public class TextIOWriteTest {
                     .toList()));
 
     assertThat(actualElements, containsInAnyOrder(expectedElements.toArray()));
-    assertTrue(actual.stream().allMatch(haveProperHeaderAndFooter(header, footer)::apply));
+    assertTrue(actual.stream().allMatch(haveProperHeaderAndFooter(header, footer)));
   }
 
   private static List<String> readLinesFromFile(File f) throws IOException {

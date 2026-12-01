@@ -21,7 +21,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
-import com.google.common.collect.Sets;
+import com.google.common.collect.ImmutableSet;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -42,11 +42,11 @@ import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
 @AutoValue
 public abstract class KafkaReadSchemaTransformConfiguration {
 
-  public static final Set<String> VALID_START_OFFSET_VALUES = Sets.newHashSet("earliest", "latest");
+  public static final Set<String> VALID_START_OFFSET_VALUES = ImmutableSet.of("earliest", "latest");
 
   public static final String VALID_FORMATS_STR = "RAW,STRING,AVRO,JSON,PROTO";
   public static final Set<String> VALID_DATA_FORMATS =
-      Sets.newHashSet(VALID_FORMATS_STR.split(","));
+      ImmutableSet.copyOf(VALID_FORMATS_STR.split(","));
 
   public void validate() {
     final String startOffset = this.getAutoOffsetResetConfig();

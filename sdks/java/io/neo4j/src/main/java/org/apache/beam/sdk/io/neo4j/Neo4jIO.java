@@ -294,11 +294,9 @@ public class Neo4jIO {
     }
 
     public DriverConfiguration withUrl(ValueProvider<String> url) {
-      checkArgument(url != null, "a neo4j connection URL can not be empty or null", url);
+      checkArgument(url != null, "a neo4j connection URL can not be empty or null");
       checkArgument(
-          StringUtils.isNotEmpty(url.get()),
-          "a neo4j connection URL can not be empty or null",
-          url);
+          StringUtils.isNotEmpty(url.get()), "a neo4j connection URL can not be empty or null");
       return builder().setUrl(url).build();
     }
 
@@ -307,11 +305,10 @@ public class Neo4jIO {
     }
 
     public DriverConfiguration withUrls(ValueProvider<List<String>> urls) {
-      checkArgument(urls != null, "a list of neo4j connection URLs can not be empty or null", urls);
+      checkArgument(urls != null, "a list of neo4j connection URLs can not be empty or null");
       Preconditions.checkArgument(
           urls.get() != null && !urls.get().isEmpty(),
-          "a neo4j connection URL can not be empty or null",
-          urls);
+          "a neo4j connection URL can not be empty or null");
       return builder().setUrls(urls).build();
     }
 
@@ -324,8 +321,8 @@ public class Neo4jIO {
     }
 
     public DriverConfiguration withUsername(ValueProvider<String> username) {
-      checkArgument(username != null, "neo4j username can not be null", username);
-      checkArgument(username.get() != null, "neo4j username can not be null", username);
+      checkArgument(username != null, "neo4j username can not be null");
+      checkArgument(username.get() != null, "neo4j username can not be null");
       return builder().setUsername(username).build();
     }
 
@@ -334,8 +331,8 @@ public class Neo4jIO {
     }
 
     public DriverConfiguration withPassword(ValueProvider<String> password) {
-      checkArgument(password != null, "neo4j password can not be null", password);
-      checkArgument(password.get() != null, "neo4j password can not be null", password);
+      checkArgument(password != null, "neo4j password can not be null");
+      checkArgument(password.get() != null, "neo4j password can not be null");
       return builder().setPassword(password).build();
     }
 
@@ -344,12 +341,9 @@ public class Neo4jIO {
     }
 
     public DriverConfiguration withDefaultConfig(ValueProvider<Boolean> useDefault) {
+      checkArgument(useDefault != null, "withDefaultConfig parameter useDefault can not be null");
       checkArgument(
-          useDefault != null, "withDefaultConfig parameter useDefault can not be null", useDefault);
-      checkArgument(
-          useDefault.get() != null,
-          "withDefaultConfig parameter useDefault can not be null",
-          useDefault);
+          useDefault.get() != null, "withDefaultConfig parameter useDefault can not be null");
       return builder().setHasDefaultConfig(useDefault).build();
     }
 

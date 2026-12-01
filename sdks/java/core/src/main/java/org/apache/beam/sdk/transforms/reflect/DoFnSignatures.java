@@ -425,7 +425,7 @@ public class DoFnSignatures {
 
     /** Indicates whether the specified {@link Parameter} is known in this context. */
     public boolean hasParameter(Class<? extends Parameter> type) {
-      return extraParameters.stream().anyMatch(Predicates.instanceOf(type)::apply);
+      return extraParameters.stream().anyMatch(Predicates.instanceOf(type));
     }
 
     /**
