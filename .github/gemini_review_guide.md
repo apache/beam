@@ -134,13 +134,20 @@ scenario you tested and why the code prevents it:
          table scan; wrapped subqueries re-execute unconditionally; default
          `outputParallelization` adds a shuffle stage);
      (b) missed metadata narrowing or skipping (e.g., `ResultSetMetaData`
-         `columnNoNulls` already fetched at expansion time, or missing RPC
+         `columnNoNulls` already fetched at expansion time — taking care not to
+         conflate `columnNullableUnknown` with `columnNoNulls` — or missing RPC
          field masks such as `BucketField.LIFECYCLE`);
      (c) legacy/alternate delegates behind a facade (e.g., `GcsUtilV1` vs.
          `GcsUtilV2`, checking whether fallback helpers drop fields); and
      (d) upgrade/migration notes when callers may newly receive previously
          excluded values (such as `NULL` partition values passed to existing
          `RowMapper`s or explicit non-nullable `Schema`s).
+   - When a PR replaces a shallow/fast-path row or collection builder (such as
+     `Row.Builder.attachValues(...)`) with a validating builder (such as
+     `Row.Builder.addValues(...).build()`), inspect the callee implementation
+     for per-row deep copying of non-modified `ARRAY`/`ITERABLE`/`MAP` fields
+     and double iteration of single-pass `Iterable`s (`Iterables.size` followed
+     by copying).
    - Trace wrapper coders/types that compose a changed coder, cross-language /
      YAML schema transform providers, `:jmh` benchmarks (`Setup(Level.Trial)`
      vs. `Setup(Level.Iteration)`), and sibling implementations (e.g.,
@@ -153,6 +160,11 @@ scenario you tested and why the code prevents it:
      nested reads silently yield the wrong runtime type (e.g., `datetime`
      instead of Beam `Timestamp`, breaking downstream coders) instead of
      failing fast.
+   - Check multi-member unions (e.g., heterogeneous fixed tuples like
+     `tuple[int, str]` whose `element_type` is `Union[int, str]`, then wrapped
+     with `Optional[...]` into 3-member `Union[None, int, str]`): trace how
+     Beam schema inference / `extract_optional_type` handles `len(args) > 2` so
+     union members are not silently dropped.
    - Check Python/Java subclass traps (e.g., `datetime.datetime` is a subclass
      of `datetime.date`, so `isinstance(v, datetime.date)` silently accepts
      datetimes and drops time-of-day/tz; `typing.runtime_checkable` `Protocol`s
@@ -200,6 +212,11 @@ scenario you tested and why the code prevents it:
      coders, size-0 elements, symlinks / relative paths / trailing slashes /
      case sensitivity / reserved identifiers / SQL or JSON escaping, and
      duplicate or out-of-order signals.
+   - Whenever code inspects a user-supplied list of field/column names (e.g.,
+     branching on `fields.size() > 1` / `len(fields) > 1`), test `null`/`None`,
+     empty `[]`, **duplicate names** (`["a", "a"]`), and **unknown/missing
+     names** (`["a", "typo"]`) for unguarded NPEs, spurious output nullability,
+     or double-processing.
    - Check coder and JSON serialization edge cases: unchecked exceptions (e.g.,
      `IllegalArgumentException` escaping `Coder.decode` instead of
      `CoderException`), JSON libraries dropping `null` map values or decoding
