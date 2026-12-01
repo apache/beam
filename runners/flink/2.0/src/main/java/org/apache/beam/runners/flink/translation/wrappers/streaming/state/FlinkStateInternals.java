@@ -77,6 +77,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashMu
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Range;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeMultiset;
 import org.apache.flink.api.common.state.ListState;
@@ -1400,8 +1401,8 @@ public final class FlinkStateInternals<K> implements StateInternals {
           org.apache.flink.api.common.state.MapState<Object, ValueT> state =
               flinkStateBackend.getPartitionedState(
                   keyAndNamespace.f1, namespaceSerializer, stateDescriptor);
-          Object firstKey = Iterables.getFirst(state.keys(), null);
-          if (firstKey == null || firstKey instanceof StructuralKey) {
+          Iterator<Object> keyIt = state.keys().iterator();
+          if (!keyIt.hasNext() || keyIt.next() instanceof StructuralKey) {
             continue;
           }
           Map<Object, ValueT> migrated = new HashMap<>();
@@ -1437,9 +1438,9 @@ public final class FlinkStateInternals<K> implements StateInternals {
         org.apache.flink.api.common.state.MapState<Object, ValueT> state =
             flinkStateBackend.getPartitionedState(
                 keyAndNamespace.f1, namespaceSerializer, stateDescriptor);
-        Object firstKey = Iterables.getFirst(state.keys(), null);
-        if (firstKey != null) {
-          return !(firstKey instanceof StructuralKey);
+        Iterator<Object> keyIt = state.keys().iterator();
+        if (keyIt.hasNext()) {
+          return !(keyIt.next() instanceof StructuralKey);
         }
       }
       return false;

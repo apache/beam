@@ -61,6 +61,7 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
@@ -3025,6 +3026,11 @@ public class DoFnOperatorTest {
             "legacy-set",
             new CoderTypeSerializer<>(ByteArrayCoder.of(), false),
             BooleanSerializer.INSTANCE);
+    private final MapStateDescriptor<String, Integer> nullableMapDesc =
+        new MapStateDescriptor<>(
+            "legacy-nullable-map",
+            new CoderTypeSerializer<>(NullableCoder.of(StringUtf8Coder.of()), false),
+            new CoderTypeSerializer<>(VarIntCoder.of(), false));
     private final FlinkStateInternals.FlinkStateNamespaceKeySerializer namespaceSerializer =
         new FlinkStateInternals.FlinkStateNamespaceKeySerializer(GlobalWindow.Coder.INSTANCE);
     private final StateNamespace globalWindowNs =
@@ -3040,6 +3046,12 @@ public class DoFnOperatorTest {
       getKeyedStateBackend()
           .getPartitionedState(globalWindowNs, namespaceSerializer, setDesc)
           .put(new byte[] {1, 2}, true);
+      // Put a raw null key (lands in HashMap bucket 0) alongside a non-null key.
+      org.apache.flink.api.common.state.MapState<String, Integer> nullableMap =
+          getKeyedStateBackend()
+              .getPartitionedState(globalWindowNs, namespaceSerializer, nullableMapDesc);
+      nullableMap.put(null, 100);
+      nullableMap.put(entry.getKey(), entry.getValue());
     }
   }
 
@@ -3054,11 +3066,16 @@ public class DoFnOperatorTest {
           @StateId("legacy-set")
           private final StateSpec<SetState<byte[]>> setSpec = StateSpecs.set(ByteArrayCoder.of());
 
+          @StateId("legacy-nullable-map")
+          private final StateSpec<MapState<String, Integer>> nullableMapSpec =
+              StateSpecs.map(NullableCoder.of(StringUtf8Coder.of()), VarIntCoder.of());
+
           @ProcessElement
           public void processElement(
               @Element KV<String, KV<String, Integer>> element,
               @StateId("legacy-map") MapState<String, Integer> mapState,
               @StateId("legacy-set") SetState<byte[]> setState,
+              @StateId("legacy-nullable-map") MapState<String, Integer> nullableMapState,
               OutputReceiver<String> out) {
             String itemKey = element.getValue().getKey();
             int delta = element.getValue().getValue();
@@ -3066,7 +3083,11 @@ public class DoFnOperatorTest {
             int next = (prev == null ? 0 : prev) + delta;
             mapState.put(itemKey, next);
             boolean added = Boolean.TRUE.equals(setState.addIfAbsent(new byte[] {1, 2}).read());
-            out.output(element.getKey() + ":" + itemKey + ":" + next + ":" + added);
+            Integer prevNull = nullableMapState.get(null).read();
+            int nextNull = (prevNull == null ? 0 : prevNull) + delta;
+            nullableMapState.put(null, nextNull);
+            out.output(
+                element.getKey() + ":" + itemKey + ":" + next + ":" + added + ":null=" + nextNull);
           }
         };
 
@@ -3138,7 +3159,7 @@ public class DoFnOperatorTest {
 
       assertThat(
           stripStreamRecordFromWindowedValue(upgraded.getOutput()),
-          contains(WindowedValues.valueInGlobalWindow("touched:k1:15:false")));
+          contains(WindowedValues.valueInGlobalWindow("touched:k1:15:false:null=105")));
 
       upgradedSnapshot = upgraded.snapshot(2L, 2L);
     }
@@ -3160,8 +3181,8 @@ public class DoFnOperatorTest {
       assertThat(
           stripStreamRecordFromWindowedValue(restored.getOutput()),
           contains(
-              WindowedValues.valueInGlobalWindow("touched:k1:22:false"),
-              WindowedValues.valueInGlobalWindow("untouched:k2:25:false")));
+              WindowedValues.valueInGlobalWindow("touched:k1:22:false:null=112"),
+              WindowedValues.valueInGlobalWindow("untouched:k2:25:false:null=105")));
     }
   }
 
