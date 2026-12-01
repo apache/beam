@@ -21,8 +21,11 @@ import logging
 import multiprocessing
 import multiprocessing.connection
 import multiprocessing.managers
+import multiprocessing.reduction
 import os
+import pickle
 import queue
+import sys
 import tempfile
 import threading
 import time
@@ -789,6 +792,110 @@ class MultiProcessSharedSpawnProcessTest(unittest.TestCase):
     finally:
       tasks.put(None)
       worker.join(timeout=5)
+
+
+class _FakeShmTensor:
+  def __init__(self, payload, is_cuda=False):
+    self.payload = payload
+    self.is_cuda = is_cuda
+
+  def __reduce_ex__(self, protocol):
+    if protocol < 0:
+      raise ValueError('pickle protocol must be >= 0')
+    return (_FakeShmTensor, (self.payload, self.is_cuda))
+
+  def __eq__(self, other):
+    return (
+        isinstance(other, _FakeShmTensor) and self.payload == other.payload and
+        self.is_cuda == other.is_cuda)
+
+
+class _FakeShmModel:
+  def predict(self, items):
+    return [_FakeShmTensor(x) for x in items]
+
+
+class ShmFallbackSerializationTest(unittest.TestCase):
+  def _register_fake_torch_reducer(self, reducer_fn):
+    reducer_fn.__module__ = 'torch.multiprocessing.reductions'
+    extra = multiprocessing.reduction.ForkingPickler._extra_reducers
+    had_prev = _FakeShmTensor in extra
+    prev = extra.get(_FakeShmTensor)
+    extra[_FakeShmTensor] = reducer_fn
+
+    def cleanup():
+      if had_prev:
+        extra[_FakeShmTensor] = prev
+      else:
+        extra.pop(_FakeShmTensor, None)
+
+    self.addCleanup(cleanup)
+
+  def test_partial_shm_exhaustion_falls_back_inline_and_preserves_cuda(self):
+    calls = []
+
+    def fake_reduce(obj):
+      calls.append(obj.payload)
+      if obj.is_cuda:
+        return (_FakeShmTensor, (f'cuda:{obj.payload}', True))
+      if obj.payload == 'first':
+        return (_FakeShmTensor, ('shm:first', False))
+      raise RuntimeError(
+          'unable to allocate shared memory(shm) for file </torch_1>: '
+          'Success (0)')
+
+    self._register_fake_torch_reducer(fake_reduce)
+    items = [
+        _FakeShmTensor('first'),
+        _FakeShmTensor('second'),
+        _FakeShmTensor('third'),
+        _FakeShmTensor('fourth', is_cuda=True),
+    ]
+    raw = multi_process_shared._ShmFallbackForkingPickler.dumps(
+        items, protocol=-1)
+    restored = pickle.loads(raw)
+    self.assertEqual(
+        restored,
+        [
+            _FakeShmTensor('shm:first'),
+            _FakeShmTensor('second'),
+            _FakeShmTensor('third'),
+            _FakeShmTensor('cuda:fourth', is_cuda=True),
+        ])
+    # 'third' skips the exhausted shm reducer while CUDA 'fourth' still uses it.
+    self.assertEqual(calls, ['first', 'second', 'fourth'])
+
+  def test_non_shm_runtime_error_is_reraised(self):
+    def fake_reduce(obj):
+      raise RuntimeError('Cannot pickle CUDA storage')
+
+    self._register_fake_torch_reducer(fake_reduce)
+    with self.assertRaisesRegex(RuntimeError, 'Cannot pickle CUDA storage'):
+      multi_process_shared._ShmFallbackForkingPickler.dumps(
+          _FakeShmTensor('x'))
+
+  def test_end_to_end_proxy_rpc_recovers_from_shm_exhaustion(self):
+    def fake_reduce(obj):
+      raise RuntimeError(
+          'unable to allocate shared memory(shm) for file </torch_2>: '
+          'Success (0)')
+
+    self._register_fake_torch_reducer(fake_reduce)
+    with patch.dict(
+        sys.modules, {'torch.multiprocessing.reductions': object()}):
+      with tempfile.TemporaryDirectory() as tmp_dir:
+        handle = multi_process_shared.MultiProcessShared(
+            _FakeShmModel,
+            tag='shm_fallback_rpc',
+            path=tmp_dir,
+            always_proxy=True,
+            spawn_process=False)
+        proxy = handle.acquire()
+        try:
+          result = proxy.predict(['a', 'b'])
+          self.assertEqual(result, [_FakeShmTensor('a'), _FakeShmTensor('b')])
+        finally:
+          handle.release(proxy)
 
 
 if __name__ == '__main__':

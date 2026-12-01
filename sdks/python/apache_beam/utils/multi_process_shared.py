@@ -24,8 +24,12 @@ on it via rpc.
 
 import atexit
 import logging
+import multiprocessing.connection
 import multiprocessing.managers
+import multiprocessing.reduction
 import os
+import pickle
+import sys
 import tempfile
 import threading
 import time
@@ -218,8 +222,109 @@ def _reset_proxy_connection_cache(address):
     address_to_local.pop(address, None)
 
 
+_SERIALIZER_NAME = 'beam_mps_pickle'
+
+
+def _is_shm_allocation_error(exc: BaseException) -> bool:
+  msg = str(exc).lower()
+  return (
+      'unable to allocate shared memory' in msg or
+      'could not allocate shared memory' in msg or 'unable to mmap' in msg)
+
+
+class _ShmFallbackForkingPickler(multiprocessing.reduction.ForkingPickler):
+  """ForkingPickler that falls back to inline socket pickling when PyTorch's
+  shared-memory IPC reducers fail due to /dev/shm exhaustion."""
+  def __init__(self, file, protocol=None):
+    super().__init__(file, protocol)
+    if protocol is None:
+      self._protocol = pickle.DEFAULT_PROTOCOL
+    elif protocol < 0:
+      self._protocol = pickle.HIGHEST_PROTOCOL
+    else:
+      self._protocol = protocol
+    self._shm_exhausted = False
+    self.dispatch_table = {
+        cls: (
+            self._wrap_shm_reducer(reducer) if (
+                getattr(reducer, '__module__', None) or
+                '').startswith('torch.multiprocessing') else reducer)
+        for cls, reducer in self.dispatch_table.items()
+    }
+
+  def _wrap_shm_reducer(self, reducer):
+    def _safe_reducer(obj):
+      if self._shm_exhausted and not getattr(obj, 'is_cuda', False):
+        return obj.__reduce_ex__(self._protocol)
+      try:
+        return reducer(obj)
+      except RuntimeError as e:
+        if not _is_shm_allocation_error(e):
+          raise
+        self._shm_exhausted = True
+        logging.warning(
+            'Shared-memory IPC serialization failed (%s); falling back to '
+            'inline socket serialization for remaining tensors in this '
+            'message.',
+            e)
+        return obj.__reduce_ex__(self._protocol)
+
+    return _safe_reducer
+
+
+class _ShmFallbackConnection:
+  """Connection wrapper that preserves zero-copy shared memory when available
+  and falls back per-object to inline pickling if /dev/shm is exhausted."""
+  def __init__(self, conn):
+    self._conn = conn
+
+  def send(self, obj):
+    if 'torch.multiprocessing.reductions' in sys.modules:
+      return self._conn.send_bytes(_ShmFallbackForkingPickler.dumps(obj))
+    return self._conn.send(obj)
+
+  def __getattr__(self, name):
+    return getattr(self._conn, name)
+
+  def __enter__(self):
+    self._conn.__enter__()
+    return self
+
+  def __exit__(self, *args):
+    return self._conn.__exit__(*args)
+
+
+class _ShmFallbackListener:
+  """Listener wrapper returning _ShmFallbackConnection instances."""
+  def __init__(self, *args, **kwargs):
+    self._listener = multiprocessing.connection.Listener(*args, **kwargs)
+
+  def accept(self):
+    return _ShmFallbackConnection(self._listener.accept())
+
+  def __getattr__(self, name):
+    return getattr(self._listener, name)
+
+  def __enter__(self):
+    self._listener.__enter__()
+    return self
+
+  def __exit__(self, *args):
+    return self._listener.__exit__(*args)
+
+
+def _shm_fallback_client(*args, **kwargs):
+  return _ShmFallbackConnection(
+      multiprocessing.connection.Client(*args, **kwargs))
+
+
+multiprocessing.managers.listener_client[_SERIALIZER_NAME] = (
+    _ShmFallbackListener, _shm_fallback_client)
+
+
 class _SingletonRegistrar(multiprocessing.managers.BaseManager):
-  pass
+  def __init__(self, *args, serializer=_SERIALIZER_NAME, **kwargs):
+    super().__init__(*args, serializer=serializer, **kwargs)
 
 
 _SingletonRegistrar.register(
