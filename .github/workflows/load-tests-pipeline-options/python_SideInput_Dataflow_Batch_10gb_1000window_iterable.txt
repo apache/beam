@@ -18,11 +18,11 @@
 --temp_location=gs://temp-storage-for-perf-tests/loadtests
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_dataflow_batch_sideinput_10
---influx_measurement=python_batch_sideinput_10
+--metrics_table=python_dataflow_batch_sideinput_10_r1
+--influx_measurement=python_batch_sideinput_10_r1
 --num_workers=10
 --autoscaling_algorithm=NONE
---input_options=''{\\"num_records\\":10000000,\\"key_size\\":100,\\"value_size\\":900,\\"algorithm\\":\\"lcg\\"}''
+--input_options=''{\\"num_records\\":2000000,\\"key_size\\":100,\\"value_size\\":900,\\"algorithm\\":\\"lcg\\"}''
 --side_input_type=iter
---window_count=1000
+--window_count=200
 --runner=DataflowRunner
