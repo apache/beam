@@ -320,6 +320,67 @@ public class IcebergUtilsTest {
           "2024-10-08 09:51:20.053Z",
           Types.TimestampType.withZone(),
           offsetDateTime.withOffsetSameInstant(ZoneOffset.UTC));
+
+      // Schema.FieldType.STRING, with a zone ID or an offset after a space
+      for (String zoned :
+          Arrays.asList(
+              "2024-10-08 09:51:20.053 UTC",
+              "2024-10-08T09:51:20.053 UTC",
+              "2024-10-08 05:51:20.053 America/New_York",
+              "2024-10-08 13:18:20.053 +03:27",
+              "2024-10-08 09:51:20.053 Z")) {
+        checkRowValueToRecordValue(
+            Schema.FieldType.STRING,
+            zoned,
+            Types.TimestampType.withZone(),
+            offsetDateTime.withOffsetSameInstant(ZoneOffset.UTC));
+      }
+    }
+
+    @Test
+    public void testTimestampWithZoneStringWithoutExactlyOneOffsetOrZoneId() {
+      for (String val :
+          Arrays.asList(
+              "2024-10-08T09:51:20.053",
+              "2024-10-08 09:51:20.053",
+              "2024-10-08 09:51:20.053Z UTC",
+              "2024-10-08 13:18:20.053+03:27 America/New_York",
+              "2024-10-08T13:18:20.053+03:27 UTC")) {
+        assertThrows(
+            DateTimeParseException.class,
+            () -> toIcebergRecord(Types.TimestampType.withZone(), val));
+      }
+    }
+
+    @Test
+    public void testTimestampWithZoneStringAtDaylightSavingTransition() {
+      // 02:30 does not exist in New York on 2024-03-10 and is shifted forward to 03:30 EDT.
+      checkRowValueToRecordValue(
+          Schema.FieldType.STRING,
+          "2024-03-10 02:30:00 America/New_York",
+          Types.TimestampType.withZone(),
+          OffsetDateTime.of(2024, 3, 10, 7, 30, 0, 0, ZoneOffset.UTC));
+      // 01:30 occurs twice in New York on 2024-11-03 and resolves to the earlier offset, EDT.
+      checkRowValueToRecordValue(
+          Schema.FieldType.STRING,
+          "2024-11-03 01:30:00 America/New_York",
+          Types.TimestampType.withZone(),
+          OffsetDateTime.of(2024, 11, 3, 5, 30, 0, 0, ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testTimestampWithZoneStringWithInvalidZone() {
+      for (String val :
+          Arrays.asList(
+              "2024-10-08 09:51:20.053 ",
+              "2024-10-08 09:51:20.053UTC",
+              "2024-10-08 09:51:20.053 utc",
+              "2024-10-08 09:51:20.053 Mars/Olympus",
+              "2024-10-08 09:51:20.053[UTC]")) {
+        assertThrows(
+            DateTimeParseException.class,
+            () -> toIcebergRecord(Types.TimestampType.withZone(), val));
+      }
     }
 
     @Test
@@ -333,6 +394,9 @@ public class IcebergUtilsTest {
         assertThrows(
             DateTimeParseException.class,
             () -> toIcebergRecord(Types.TimestampType.withZone(), val + "Z"));
+        assertThrows(
+            DateTimeParseException.class,
+            () -> toIcebergRecord(Types.TimestampType.withZone(), val + " UTC"));
       }
     }
 
@@ -538,6 +602,15 @@ public class IcebergUtilsTest {
           Types.DateType.get(),
           Schema.FieldType.logicalType(SqlTypes.DATE),
           DateTimeUtil.dateFromDays(12345));
+
+      // Rows skip Row.Builder's checks, so a value that isn't a date must still fail here.
+      assertThrows(
+          ClassCastException.class,
+          () ->
+              checkRecordValueToRowValue(
+                  Types.ListType.ofRequired(1, Types.DateType.get()),
+                  Schema.FieldType.array(Schema.FieldType.logicalType(SqlTypes.DATE)),
+                  Arrays.asList(true)));
     }
 
     @Test
@@ -551,10 +624,17 @@ public class IcebergUtilsTest {
     @Test
     public void testTimestamp() {
       // SqlTypes.DATETIME
+      LocalDateTime localDateTime = DateTimeUtil.timestampFromMicros(123456789L);
       checkRecordValueToRowValue(
           Types.TimestampType.withoutZone(),
           Schema.FieldType.logicalType(SqlTypes.DATETIME),
-          DateTimeUtil.timestampFromMicros(123456789L));
+          localDateTime);
+
+      // SqlTypes.DATETIME inside a list
+      checkRecordValueToRowValue(
+          Types.ListType.ofRequired(1, Types.TimestampType.withoutZone()),
+          Schema.FieldType.array(Schema.FieldType.logicalType(SqlTypes.DATETIME)),
+          Arrays.asList(localDateTime));
 
       // Schema.FieldType.DATETIME
       DateTime dateTime =
@@ -772,6 +852,15 @@ public class IcebergUtilsTest {
           nullValue,
           Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.BYTES.withNullable(true)),
           nullValue);
+      Map<String, Integer> nullInt = Collections.singletonMap("a", null);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              checkRecordValueToRowValue(
+                  Types.MapType.ofOptional(1, 2, Types.StringType.get(), Types.IntegerType.get()),
+                  nullInt,
+                  Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.INT32),
+                  nullInt));
     }
 
     @Test
@@ -782,6 +871,15 @@ public class IcebergUtilsTest {
           Types.ListType.ofRequired(1, Types.StringType.get()),
           Schema.FieldType.iterable(Schema.FieldType.STRING),
           list);
+
+      // A logical type no Iceberg column maps to still rejects a value it can't hold.
+      assertThrows(
+          ClassCastException.class,
+          () ->
+              checkRecordValueToRowValue(
+                  Types.ListType.ofRequired(1, Types.StringType.get()),
+                  Schema.FieldType.array(Schema.FieldType.logicalType(SqlTypes.UUID)),
+                  list));
 
       // a null element is only fine when the Beam type allows it
       Type nullableList = Types.ListType.ofOptional(1, Types.BinaryType.get());
@@ -796,6 +894,15 @@ public class IcebergUtilsTest {
           IllegalArgumentException.class,
           () ->
               checkRecordValueToRowValue(nullableList, nullElement, requiredElements, nullElement));
+      List<String> nullString = Collections.singletonList(null);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              checkRecordValueToRowValue(
+                  Types.ListType.ofOptional(1, Types.StringType.get()),
+                  nullString,
+                  Schema.FieldType.array(Schema.FieldType.STRING),
+                  nullString));
     }
 
     @Test

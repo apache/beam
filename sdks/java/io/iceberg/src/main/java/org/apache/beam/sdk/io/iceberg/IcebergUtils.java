@@ -18,9 +18,11 @@
 package org.apache.beam.sdk.io.iceberg;
 
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
+import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_TIME;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import java.nio.ByteBuffer;
@@ -29,6 +31,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.chrono.IsoChronology;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -53,6 +56,7 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
@@ -92,6 +96,15 @@ public class IcebergUtils {
           .put(EnumerationType.IDENTIFIER, Types.StringType.get())
           .build();
 
+  /** The Java type a Row holds for each logical type that an Iceberg column maps to. */
+  private static final Map<String, Class<?>> LOGICAL_TYPE_VALUE_CLASSES =
+      ImmutableMap.<String, Class<?>>builder()
+          .put(SqlTypes.DATE.getIdentifier(), LocalDate.class)
+          .put(SqlTypes.TIME.getIdentifier(), LocalTime.class)
+          .put(SqlTypes.DATETIME.getIdentifier(), LocalDateTime.class)
+          .put(Timestamp.IDENTIFIER, java.time.Instant.class)
+          .build();
+
   private static final DateTimeFormatter TIMESTAMP_SPACE_FORMATTER =
       new DateTimeFormatterBuilder()
           .parseCaseInsensitive()
@@ -111,6 +124,25 @@ public class IcebergUtils {
           .toFormatter()
           .withResolverStyle(ResolverStyle.STRICT)
           .withChronology(IsoChronology.INSTANCE);
+
+  // Parse timestamptz strings that end with a space and a zone ID instead of an offset, e.g.
+  // "2024-10-08T13:18:20.053 UTC" and "2024-10-08 13:18:20.053 America/New_York".
+  private static final DateTimeFormatter TIMESTAMPTZ_ZONE_ID_FORMATTER =
+      zoneIdFormatter(ISO_LOCAL_DATE_TIME);
+
+  private static final DateTimeFormatter TIMESTAMPTZ_SPACE_ZONE_ID_FORMATTER =
+      zoneIdFormatter(TIMESTAMP_SPACE_FORMATTER);
+
+  private static DateTimeFormatter zoneIdFormatter(DateTimeFormatter localDateTimeFormatter) {
+    return new DateTimeFormatterBuilder()
+        .append(localDateTimeFormatter)
+        .appendLiteral(' ')
+        .parseCaseSensitive()
+        .appendZoneRegionId()
+        .toFormatter()
+        .withResolverStyle(ResolverStyle.STRICT)
+        .withChronology(IsoChronology.INSTANCE);
+  }
 
   private static Schema.FieldType icebergTypeToBeamFieldType(
       final Type type, @Nullable String updateCompatibilityVersion) {
@@ -547,6 +579,15 @@ public class IcebergUtils {
         return DateTimeUtil.timestamptzFromMicros((Long) beamValue);
       } else if (beamValue instanceof String) { // FieldType.STRING
         String value = (String) beamValue;
+        if (hasZoneId(value)) {
+          return ZonedDateTime.parse(
+                  value,
+                  hasSpaceSeparator(value)
+                      ? TIMESTAMPTZ_SPACE_ZONE_ID_FORMATTER
+                      : TIMESTAMPTZ_ZONE_ID_FORMATTER)
+              .withZoneSameInstant(ZoneOffset.UTC)
+              .toOffsetDateTime();
+        }
         OffsetDateTime offsetDateTime =
             hasSpaceSeparator(value)
                 ? OffsetDateTime.parse(value, TIMESTAMPTZ_SPACE_FORMATTER)
@@ -582,6 +623,11 @@ public class IcebergUtils {
     return timestamp.length() > 10 && timestamp.charAt(10) == ' ';
   }
 
+  // A space after the date and time, as in "2024-10-08 13:18:20.053 UTC", comes before a zone ID.
+  private static boolean hasZoneId(String timestamp) {
+    return timestamp.lastIndexOf(' ') > 10;
+  }
+
   /** Converts a {@link StructLike} to a Beam {@link Row}. */
   public static Row structToRow(Schema schema, StructLike struct) {
     checkState(
@@ -589,37 +635,43 @@ public class IcebergUtils {
         "Struct of size %s does not match expected schema size %s",
         struct.size(),
         schema.getFieldCount());
-    Row.Builder rowBuilder = Row.withSchema(schema);
+    List<@Nullable Object> values = new ArrayList<>(schema.getFieldCount());
     for (int i = 0; i < schema.getFieldCount(); i++) {
       Schema.Field field = schema.getField(i);
       @Nullable Object icebergValue = struct.get(i, Object.class);
-      addIcebergValue(rowBuilder, field, icebergValue);
+      addIcebergValue(values, field, icebergValue);
     }
-    return rowBuilder.build();
+    return Row.withSchema(schema).attachValues(values);
   }
 
   /** Converts an Iceberg {@link Record} to a Beam {@link Row}. */
   public static Row icebergRecordToBeamRow(Schema schema, Record record) {
-    Row.Builder rowBuilder = Row.withSchema(schema);
+    List<@Nullable Object> values = new ArrayList<>(schema.getFieldCount());
     for (Schema.Field field : schema.getFields()) {
       @Nullable Object icebergValue = record.getField(field.getName());
-      addIcebergValue(rowBuilder, field, icebergValue);
+      addIcebergValue(values, field, icebergValue);
     }
-    return rowBuilder.build();
+    return Row.withSchema(schema).attachValues(values);
   }
 
+  /**
+   * Converts an Iceberg value and adds it to {@code values}. The values are attached to a Row
+   * without the checks and conversions in {@link Row.Builder#build()}, so each one must already be
+   * the type Beam stores for its field, such as a {@link org.joda.time.Instant} for {@link
+   * Schema.FieldType#DATETIME}.
+   */
   private static void addIcebergValue(
-      Row.Builder rowBuilder, Schema.Field field, @Nullable Object icebergValue) {
+      List<@Nullable Object> values, Schema.Field field, @Nullable Object icebergValue) {
     boolean isNullable = field.getType().getNullable();
     if (icebergValue == null) {
       if (isNullable) {
-        rowBuilder.addValue(null);
+        values.add(null);
         return;
       }
       throw new RuntimeException(
           String.format("Received null value for required field '%s'.", field.getName()));
     }
-    rowBuilder.addValue(toBeamValue(field.getName(), field.getType(), icebergValue));
+    values.add(toBeamValue(field.getName(), field.getType(), icebergValue));
   }
 
   /** Converts an Iceberg value to the form Beam expects, recursing through lists and maps. */
@@ -630,6 +682,8 @@ public class IcebergUtils {
           !type.getTypeName().isCompositeType(),
           "Null struct elements are not supported in field '%s'.",
           fieldName);
+      checkArgument(
+          type.getNullable(), "Received null value for %s in field '%s'.", type, fieldName);
       return null;
     }
     switch (type.getTypeName()) {
@@ -652,6 +706,11 @@ public class IcebergUtils {
             icebergValue.getClass());
         Schema.FieldType elementType = checkStateNotNull(type.getCollectionElementType());
         if (!needsConversion(elementType)) {
+          checkArgument(
+              elementType.getNullable() || !Iterables.contains((Iterable<?>) icebergValue, null),
+              "Received null value for %s in field '%s'.",
+              elementType,
+              fieldName);
           return icebergValue;
         }
         List<@Nullable Object> beamList = new ArrayList<>();
@@ -668,6 +727,12 @@ public class IcebergUtils {
         Schema.FieldType keyType = checkStateNotNull(type.getMapKeyType());
         Schema.FieldType valueType = checkStateNotNull(type.getMapValueType());
         if (!needsConversion(keyType) && !needsConversion(valueType)) {
+          checkArgument(
+              valueType.getNullable()
+                  || !Iterables.contains(((Map<?, ?>) icebergValue).values(), null),
+              "Received null value for %s in field '%s'.",
+              valueType,
+              fieldName);
           return icebergValue;
         }
         Map<Object, @Nullable Object> beamMap = new HashMap<>();
@@ -679,9 +744,9 @@ public class IcebergUtils {
         return beamMap;
       case DATETIME:
         // Iceberg uses a long for micros.
-        // Beam DATETIME uses joda's DateTime, which only supports millis,
+        // Beam DATETIME uses joda's Instant, which only supports millis,
         // so we do lose some precision here
-        return getBeamDateTimeValue(icebergValue);
+        return getJodaInstant(icebergValue);
       case BYTES:
         // Beam uses byte[]. Iceberg represents `binary` as a ByteBuffer but `fixed` as a byte[].
         if (icebergValue instanceof UUID) {
@@ -708,7 +773,17 @@ public class IcebergUtils {
               "Unsupported row type: " + icebergValue.getClass());
         }
       case LOGICAL_TYPE:
-        return getLogicalTypeValue(icebergValue, type);
+        Object logicalValue = getLogicalTypeValue(icebergValue, type);
+        // For the logical types Iceberg columns map to, a class check catches the values build()
+        // would reject, without its round trip through the base type, which builds a Row for
+        // every timestamp. Any other logical type gets that round trip.
+        @SuppressWarnings("unchecked")
+        Schema.LogicalType<Object, Object> logicalType =
+            (Schema.LogicalType<Object, Object>) checkStateNotNull(type.getLogicalType());
+        @Nullable Class<?> valueClass = LOGICAL_TYPE_VALUE_CLASSES.get(logicalType.getIdentifier());
+        return valueClass != null
+            ? valueClass.cast(logicalValue)
+            : logicalType.toInputType(logicalType.toBaseType(logicalValue));
       default:
         throw new UnsupportedOperationException("Unsupported Beam type: " + type.getTypeName());
     }
@@ -725,7 +800,7 @@ public class IcebergUtils {
         || name == Schema.TypeName.LOGICAL_TYPE;
   }
 
-  private static DateTime getBeamDateTimeValue(Object icebergValue) {
+  private static Instant getJodaInstant(Object icebergValue) {
     long micros;
     if (icebergValue instanceof OffsetDateTime) {
       micros = DateTimeUtil.microsFromTimestamptz((OffsetDateTime) icebergValue);
@@ -734,12 +809,12 @@ public class IcebergUtils {
     } else if (icebergValue instanceof Long) {
       micros = (long) icebergValue;
     } else if (icebergValue instanceof String) {
-      return DateTime.parse((String) icebergValue);
+      return DateTime.parse((String) icebergValue).toInstant();
     } else {
       throw new UnsupportedOperationException(
           "Unsupported Iceberg type for Beam type DATETIME: " + icebergValue.getClass());
     }
-    return new DateTime(micros / 1000L);
+    return new Instant(micros / 1000L);
   }
 
   private static Object getLogicalTypeValue(Object icebergValue, Schema.FieldType type) {
