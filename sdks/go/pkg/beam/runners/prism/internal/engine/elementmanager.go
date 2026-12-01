@@ -221,8 +221,9 @@ type ElementManager struct {
 
 	stages map[string]*stageState // The state for each stage.
 
-	consumers     map[string][]string // Map from pcollectionID to stageIDs that consumes them as primary input.
-	sideConsumers map[string][]LinkID // Map from pcollectionID to the stage+transform+input that consumes them as side input.
+	consumers              map[string][]string // Map from pcollectionID to stageIDs that consumes them as primary input.
+	sideConsumers          map[string][]LinkID // Map from pcollectionID to the stage+transform+input that consumes them as side input.
+	globalWindowSideInputs map[string]bool     // Side-input pcollectionIDs using the global windowing strategy.
 
 	pcolParents map[string]string // Map from pcollectionID to stageIDs that produce the pcollection.
 	pcolInfo    map[string]PColInfo
@@ -255,16 +256,17 @@ type LinkID struct {
 
 func NewElementManager(config Config) *ElementManager {
 	return &ElementManager{
-		config:            config,
-		stages:            map[string]*stageState{},
-		consumers:         map[string][]string{},
-		sideConsumers:     map[string][]LinkID{},
-		pcolParents:       map[string]string{},
-		pcolInfo:          map[string]PColInfo{},
-		changedStages:     set[string]{},
-		inprogressBundles: set[string]{},
-		refreshCond:       sync.Cond{L: &sync.Mutex{}},
-		processTimeEvents: newStageRefreshQueue(),
+		config:                 config,
+		stages:                 map[string]*stageState{},
+		consumers:              map[string][]string{},
+		sideConsumers:          map[string][]LinkID{},
+		globalWindowSideInputs: map[string]bool{},
+		pcolParents:            map[string]string{},
+		pcolInfo:               map[string]PColInfo{},
+		changedStages:          set[string]{},
+		inprogressBundles:      set[string]{},
+		refreshCond:            sync.Cond{L: &sync.Mutex{}},
+		processTimeEvents:      newStageRefreshQueue(),
 	}
 }
 
@@ -341,6 +343,16 @@ func (em *ElementManager) StageProcessingTimeTimers(ID string, ptTimers map[stri
 
 func (em *ElementManager) RegisterPColInfo(pcolID string, info PColInfo) {
 	em.pcolInfo[pcolID] = info
+}
+
+// SetGlobalWindowSideInput marks a side-input PCollection as using the global
+// windowing strategy, so consumers wait until its producer watermark passes
+// EndOfGlobalWindowTime even when their main-input elements are in smaller windows.
+func (em *ElementManager) SetGlobalWindowSideInput(pcolID string) {
+	if em.globalWindowSideInputs == nil {
+		em.globalWindowSideInputs = map[string]bool{}
+	}
+	em.globalWindowSideInputs[pcolID] = true
 }
 
 // AddTestStream provides a builder interface for the execution layer to build the test stream from
@@ -1280,6 +1292,7 @@ type stageState struct {
 	output             mtime.Time // Output watermark for the whole stage
 	estimatedOutput    mtime.Time // Estimated watermark output from DoFns
 	previousInput      mtime.Time // input watermark before the latest watermark refresh
+	sideInputBlocked   bool       // true when the last bundleReady check held execution for a side input
 
 	// Consumers handed data by a bundle, pending delivery to the scheduler.
 	consumersWithNewData set[string]
@@ -2694,7 +2707,7 @@ func (ss *stageState) bundleReady(em *ElementManager, emNow mtime.Time) (mtime.T
 		// watermark is, so data alone makes it ready once something is self
 		// checkpointing. Side input readiness comes from the watermark, so
 		// stages that read one keep waiting.
-	case inputW == upstreamW && previousInputW == inputW:
+	case !ss.sideInputBlocked && inputW == upstreamW && previousInputW == inputW:
 		// Otherwise, use the progression of watermark to determine the bundle readiness.
 		slog.Debug("bundleReady: unchanged upstream watermark",
 			slog.String("stage", ss.ID),
@@ -2704,21 +2717,70 @@ func (ss *stageState) bundleReady(em *ElementManager, emNow mtime.Time) (mtime.T
 	}
 
 	ready := true
-	for _, side := range ss.sides {
-		pID, ok := em.pcolParents[side.Global]
-		if !ok {
-			panic(fmt.Sprintf("stage[%v] no parent ID for side input %v", ss.ID, side))
-		}
-		parent, ok := em.stages[pID]
-		if !ok {
-			panic(fmt.Sprintf("stage[%v] no parent for side input %v, with parent ID %v", ss.ID, side, pID))
-		}
-		ow := parent.OutputWatermark()
-		if upstreamW > ow {
-			ready = false
+	if len(ss.sides) > 0 {
+		maxWinEnd, hasPending := ss.maxPendingWindowEndLocked(upstreamW)
+		for _, side := range ss.sides {
+			pID, ok := em.pcolParents[side.Global]
+			if !ok {
+				panic(fmt.Sprintf("stage[%v] no parent ID for side input %v", ss.ID, side))
+			}
+			parent, ok := em.stages[pID]
+			if !ok {
+				panic(fmt.Sprintf("stage[%v] no parent for side input %v, with parent ID %v", ss.ID, side, pID))
+			}
+			ow := parent.OutputWatermark()
+			requiredEnd := maxWinEnd
+			if em.globalWindowSideInputs[side.Global] && mtime.EndOfGlobalWindowTime > requiredEnd {
+				requiredEnd = mtime.EndOfGlobalWindowTime
+			}
+			// A producer output watermark at window.MaxTimestamp() means elements
+			// at the window boundary (e.g., EndOfGlobalWindowTime for View.AsSingleton)
+			// may still be pending or in-flight; the window is only complete once ow
+			// strictly exceeds requiredEnd (or reaches MaxTimestamp).
+			if upstreamW > ow || (hasPending && ow < mtime.MaxTimestamp && ow <= requiredEnd) {
+				ready = false
+			}
 		}
 	}
+	ss.sideInputBlocked = !ready
 	return upstreamW, ready, ptimeEventsReady, injectedReady
+}
+
+// maxPendingWindowEndLocked returns the maximum window.MaxTimestamp() among
+// pending elements eligible to be included in a bundle at upstreamW, and
+// whether any such element exists. Callers hold ss.mu.
+func (ss *stageState) maxPendingWindowEndLocked(upstreamW mtime.Time) (mtime.Time, bool) {
+	maxWinEnd := mtime.MinTimestamp
+	hasPending := false
+	record := func(w typex.Window) {
+		end := w.MaxTimestamp()
+		if !hasPending || end > maxWinEnd {
+			maxWinEnd = end
+			hasPending = true
+		}
+	}
+	for _, e := range ss.pending {
+		record(e.window)
+	}
+	_, isAggregate := ss.kind.(*aggregateStageKind)
+	for k, dnt := range ss.pendingByKeys {
+		if ss.inprogressKeys.present(k) {
+			continue
+		}
+		for _, e := range dnt.elements {
+			if isAggregate && upstreamW <= e.window.MaxTimestamp() {
+				continue
+			}
+			if e.IsTimer() && e.timestamp > upstreamW {
+				continue
+			}
+			if e.IsData() && !ss.timeSortedDataReadyLocked(e.timestamp, upstreamW) {
+				continue
+			}
+			record(e.window)
+		}
+	}
+	return maxWinEnd, hasPending
 }
 
 // processingTimeNow gives the current processing time for the runner.

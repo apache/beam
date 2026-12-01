@@ -1189,3 +1189,162 @@ func TestAggregateStageKind_buildProcessingTimeBundle_AfterWindowStateCollected(
 		t.Errorf("processingTimeTimers.Peek() = %v, want %v", got, mtime.MaxTimestamp)
 	}
 }
+
+func TestStageState_bundleReady_SideInputWindowCompletion(t *testing.T) {
+	t.Run("globalWindowInFlightAtEndOfWindow", func(t *testing.T) {
+		em := NewElementManager(Config{})
+		em.AddStage("side_parent", nil, []string{"side_col"}, nil)
+		em.AddStage("consumer", []string{"main_col"}, nil, []LinkID{{Transform: "t", Global: "side_col", Local: "side"}})
+
+		sideParent := em.stages["side_parent"]
+		consumer := em.stages["consumer"]
+
+		// Simulate a View.AsSingleton extract stage executing a GlobalWindow bundle
+		// whose output watermark sits at EndOfGlobalWindowTime before PersistBundle.
+		sideParent.output = mtime.EndOfGlobalWindowTime
+
+		consumer.AddPending(em, []element{{window: window.GlobalWindow{}, timestamp: 0, elmBytes: []byte{1}}})
+		consumer.updateUpstreamWatermark("main_col", 0)
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); ready {
+			t.Fatal("bundleReady() = true while side input output watermark is still at EndOfGlobalWindowTime, want false")
+		}
+
+		// Once the side-input producer persists and advances past EndOfGlobalWindowTime,
+		// the consumer must become ready even if its main-input upstream watermark stays at 0.
+		sideParent.output = mtime.MaxTimestamp
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); !ready {
+			t.Fatal("bundleReady() = false after side input output watermark reached MaxTimestamp, want true")
+		}
+	})
+
+	t.Run("intervalWindowBoundary", func(t *testing.T) {
+		em := NewElementManager(Config{})
+		em.AddStage("side_parent", nil, []string{"side_col"}, nil)
+		em.AddStage("consumer", []string{"main_col"}, nil, []LinkID{{Transform: "t", Global: "side_col", Local: "side"}})
+
+		sideParent := em.stages["side_parent"]
+		consumer := em.stages["consumer"]
+		win := window.IntervalWindow{Start: 0, End: 10} // MaxTimestamp() == 9
+
+		sideParent.output = win.MaxTimestamp()
+		consumer.AddPending(em, []element{{window: win, timestamp: 9, elmBytes: []byte{1}}})
+		consumer.updateUpstreamWatermark("main_col", 9)
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); ready {
+			t.Fatalf("bundleReady() = true while side input output watermark equals window MaxTimestamp (%v), want false", win.MaxTimestamp())
+		}
+
+		sideParent.output = 10
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); !ready {
+			t.Fatal("bundleReady() = false after side input output watermark passed window MaxTimestamp, want true")
+		}
+	})
+
+	t.Run("fixedMainWithGlobalSideInput", func(t *testing.T) {
+		em := NewElementManager(Config{})
+		em.AddStage("side_parent", nil, []string{"side_col"}, nil)
+		em.AddStage("consumer", []string{"main_col"}, nil, []LinkID{{Transform: "t", Global: "side_col", Local: "side"}})
+		em.SetGlobalWindowSideInput("side_col")
+
+		sideParent := em.stages["side_parent"]
+		consumer := em.stages["consumer"]
+		win := window.IntervalWindow{Start: 0, End: 10}
+
+		sideParent.output = mtime.EndOfGlobalWindowTime
+		consumer.AddPending(em, []element{{window: win, timestamp: 2, elmBytes: []byte{1}}})
+		consumer.updateUpstreamWatermark("main_col", 10)
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); ready {
+			t.Fatal("bundleReady() = true for global-window side input while output watermark is EndOfGlobalWindowTime, want false")
+		}
+
+		sideParent.output = mtime.MaxTimestamp
+		consumer.updateWatermarks(em)
+
+		if _, ready, _, _ := consumer.bundleReady(em, mtime.ZeroTimestamp); !ready {
+			t.Fatal("bundleReady() = false after global-window side input output watermark reached MaxTimestamp, want true")
+		}
+	})
+
+	t.Run("emptySideInputCompletes", func(t *testing.T) {
+		ctx, cancelFn := context.WithCancelCause(context.Background())
+		defer cancelFn(nil)
+
+		info := PColInfo{
+			WDec: exec.MakeWindowDecoder(coder.NewGlobalWindow()),
+			WEnc: exec.MakeWindowEncoder(coder.NewGlobalWindow()),
+			EDec: func(r io.Reader) []byte {
+				b := make([]byte, 1)
+				_, _ = io.ReadFull(r, b)
+				return b
+			},
+		}
+		coders := map[string]PColInfo{
+			"main_in":  info,
+			"main_col": info,
+			"side_in":  info,
+			"side_col": info,
+		}
+
+		em := NewElementManager(Config{})
+		em.AddStage("imp_main", nil, []string{"main_in"}, nil)
+		em.AddStage("imp_side", nil, []string{"side_in"}, nil)
+		em.AddStage("main_src", []string{"main_in"}, []string{"main_col"}, nil)
+		em.AddStage("side_src", []string{"side_in"}, []string{"side_col"}, nil)
+		em.AddStage("consumer", []string{"main_col"}, nil, []LinkID{{Transform: "t", Global: "side_col", Local: "side"}})
+		em.SetGlobalWindowSideInput("side_col")
+		em.Impulse("imp_main")
+		em.Impulse("imp_side")
+
+		var seq atomic.Int64
+		ch := em.Bundles(ctx, cancelFn, func() string {
+			return fmt.Sprintf("b%d", seq.Add(1))
+		})
+
+		var sidePersisted bool
+		var consumerRan bool
+		for rb := range ch {
+			switch rb.StageID {
+			case "main_src":
+				td := TentativeData{}
+				var buf bytes.Buffer
+				if err := exec.EncodeWindowedValueHeader(info.WEnc, []typex.Window{window.GlobalWindow{}}, 0, typex.NoFiringPane(), &buf); err != nil {
+					t.Fatalf("EncodeWindowedValueHeader failed: %v", err)
+				}
+				buf.WriteByte(42)
+				td.WriteData("main_col", buf.Bytes())
+				em.PersistBundle(rb, coders, td, info, Residuals{})
+			case "side_src":
+				// Persist an empty side input.
+				em.PersistBundle(rb, coders, TentativeData{}, info, Residuals{})
+				sidePersisted = true
+			case "consumer":
+				if !sidePersisted {
+					t.Fatal("consumer scheduled before empty side_src finished persisting")
+				}
+				consumerRan = true
+				em.PersistBundle(rb, coders, TentativeData{}, info, Residuals{})
+			default:
+				t.Fatalf("unexpected stage %q", rb.StageID)
+			}
+		}
+
+		if err := context.Cause(ctx); err != nil {
+			t.Fatalf("pipeline canceled with error: %v", err)
+		}
+		if !consumerRan {
+			t.Fatal("consumer never ran after empty side input completed")
+		}
+		if got := em.livePending.Load(); got != 0 {
+			t.Fatalf("livePending = %d, want 0", got)
+		}
+	})
+}

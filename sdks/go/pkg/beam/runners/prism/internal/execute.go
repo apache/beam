@@ -326,6 +326,13 @@ func executePipeline(ctx context.Context, wks map[string]*worker.W, j *jobservic
 			outputs := maps.Keys(stage.OutputsToCoders)
 			sort.Strings(outputs)
 			em.AddStage(stage.ID, []string{stage.primaryInput}, outputs, stage.sideInputs)
+			for _, si := range stage.sideInputs {
+				pcol := comps.GetPcollections()[si.Global]
+				ws := comps.GetWindowingStrategies()[pcol.GetWindowingStrategyId()]
+				if ws.GetWindowFn().GetUrn() == urns.WindowFnGlobal {
+					em.SetGlobalWindowSideInput(si.Global)
+				}
+			}
 			if stage.stateful {
 				em.StageStateful(stage.ID, stage.stateTypeLen)
 			}
