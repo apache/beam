@@ -27,11 +27,16 @@ on:
         description: 'Pull Request number to review'
         required: true
         type: number
+      dry_run:
+        description: 'Run full review and print formatted comments to logs/summary without posting to the PR'
+        required: false
+        default: false
+        type: boolean
 
 permissions: read-all
 
 concurrency:
-  group: gemini-code-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+  group: gemini-code-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '-dry-run' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -773,6 +778,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
         with:
           script: |
             const fs = require('fs');
@@ -783,6 +789,21 @@ jobs:
             if (!rawResponse) {
               core.warning('Gemini agent returned an empty response; skipping PR review submission.');
               return;
+            }
+
+            const headSha = fs.existsSync('pr_context/head_sha.txt')
+              ? fs.readFileSync('pr_context/head_sha.txt', 'utf8').trim()
+              : '';
+            const validLines = fs.existsSync('pr_context/valid_lines.json')
+              ? JSON.parse(fs.readFileSync('pr_context/valid_lines.json', 'utf8'))
+              : {};
+
+            function findContainingHunk(filePath, side, lineNum) {
+              const entry = validLines[filePath];
+              if (!entry) return null;
+              const hunks = side === 'LEFT' ? entry.left : entry.right;
+              if (!Array.isArray(hunks)) return null;
+              return hunks.find(([start, end]) => lineNum >= start && lineNum <= end) || null;
             }
 
             let parsed;
@@ -796,70 +817,184 @@ jobs:
               if (firstBrace !== -1 && lastBrace > firstBrace) {
                 try {
                   parsed = JSON.parse(rawResponse.slice(firstBrace, lastBrace + 1));
-                } catch {
+                } catch (secondErr) {
+                  core.warning(`Failed to parse Gemini JSON response (${secondErr.message}); falling back to summary-only output.`);
                   parsed = { summary: rawResponse, comments: [] };
                 }
               } else {
+                core.warning(`Failed to parse Gemini JSON response (${firstErr.message}); falling back to summary-only output.`);
                 parsed = { summary: rawResponse, comments: [] };
               }
             }
 
             const inlineComments = [];
+            const unplacedNotes = [];
             if (Array.isArray(parsed.comments)) {
               for (const item of parsed.comments) {
-                if (!item || !item.path || !item.body || !Number.isInteger(Number(item.line)) || Number(item.line) <= 0) {
+                if (!item || !item.path || !item.body) {
                   continue;
                 }
                 const side = item.side === 'LEFT' ? 'LEFT' : 'RIGHT';
                 const line = Number(item.line);
                 const severityPrefix = item.severity ? `**${item.severity}**: ` : '';
-                let commentBody = `${severityPrefix}${item.body.trim()}`;
+                let commentBody = `${severityPrefix}${String(item.body).trim()}`;
 
-                if (item.suggestion && String(item.suggestion).trim() !== '' && item.suggestion !== 'null') {
-                  commentBody += `\n\n\`\`\`suggestion\n${String(item.suggestion).replace(/\r\n/g, '\n')}\n\`\`\``;
+                const hasSuggestion =
+                  item.suggestion !== null &&
+                  item.suggestion !== undefined &&
+                  String(item.suggestion).trim() !== '' &&
+                  String(item.suggestion).trim() !== 'null';
+
+                const isValidLine = Number.isInteger(line) && line > 0;
+                const endHunk = isValidLine ? findContainingHunk(item.path, side, line) : null;
+
+                if (!endHunk) {
+                  const lineLabel = isValidLine ? ` (line ${line})` : '';
+                  unplacedNotes.push(`- **\`${item.path}\`${lineLabel}**: ${commentBody}`);
+                  continue;
                 }
 
-                inlineComments.push({
+                const commentObj = {
                   path: item.path,
                   line,
                   side,
                   body: commentBody,
-                });
+                };
+
+                const hasStartLine =
+                  item.start_line !== null &&
+                  item.start_line !== undefined &&
+                  String(item.start_line).trim() !== '' &&
+                  String(item.start_line).trim() !== 'null';
+
+                let validRange = true;
+                if (hasStartLine) {
+                  const startLine = Number(item.start_line);
+                  const startSide =
+                    item.start_side === 'LEFT' || item.start_side === 'RIGHT'
+                      ? item.start_side
+                      : side;
+                  const sameHunk =
+                    startSide === side &&
+                    Number.isInteger(startLine) &&
+                    startLine > 0 &&
+                    startLine < line &&
+                    startLine >= endHunk[0] &&
+                    startLine <= endHunk[1];
+                  if (sameHunk) {
+                    commentObj.start_line = startLine;
+                    commentObj.start_side = startSide;
+                  } else if (startLine !== line || startSide !== side) {
+                    validRange = false;
+                  }
+                }
+
+                if (hasSuggestion && validRange) {
+                  commentObj.body += `\n\n\`\`\`suggestion\n${String(item.suggestion).replace(/\r\n/g, '\n')}\n\`\`\``;
+                }
+
+                inlineComments.push(commentObj);
               }
             }
 
             const baseSummary = parsed.summary
               ? String(parsed.summary).trim()
               : '## 📋 Review Summary\n\nAutomated code review completed.';
-            const reviewBody = `${baseSummary}\n\n---\n*💡 Tip: Comment \`/gemini review\` on this pull request to trigger a new Gemini code review.*`;
+            const sections = [baseSummary];
+            if (unplacedNotes.length > 0) {
+              sections.push('## 💬 Additional Findings (Outside Diff Hunks)\n\n' + unplacedNotes.join('\n\n'));
+            }
+            sections.push('---\n*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*');
+            const reviewBody = sections.join('\n\n');
+
+            const reviewPayload = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              event: 'COMMENT',
+              body: reviewBody,
+              comments: inlineComments,
+            };
+            if (headSha) {
+              reviewPayload.commit_id = headSha;
+            }
+
+            if (process.env.DRY_RUN === 'true') {
+              const headerLines = [
+                '========== GEMINI CODE REVIEW DRY RUN (NOT POSTED) ==========',
+                `PR: #${prNumber}`,
+                `Commit: ${headSha || 'latest'}`,
+                `Validated inline comments: ${inlineComments.length}`,
+                `Unplaced notes: ${unplacedNotes.length}`,
+                '--- REVIEW BODY ---',
+                reviewBody,
+                '--- INLINE COMMENTS ---',
+              ];
+              if (inlineComments.length === 0) {
+                headerLines.push('(none)');
+              } else {
+                inlineComments.forEach((c, idx) => {
+                  const range = c.start_line ? `${c.start_line}-${c.line}` : `${c.line}`;
+                  headerLines.push(`\n[${idx + 1}/${inlineComments.length}] ${c.path}:${range} (${c.side})\n${c.body}`);
+                });
+              }
+              headerLines.push('========== END GEMINI CODE REVIEW DRY RUN ==========');
+              core.info(headerLines.join('\n'));
+              core.info('::group::Dry-run reviewPayload JSON');
+              core.info(JSON.stringify(reviewPayload, null, 2));
+              core.info('::endgroup::');
+
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                const mdParts = [
+                  `# Gemini Code Review Dry Run — PR #${prNumber}`,
+                  `- **Commit:** \`${headSha || 'latest'}\``,
+                  `- **Validated inline comments:** ${inlineComments.length}`,
+                  `- **Unplaced notes:** ${unplacedNotes.length}`,
+                  '- **Posted to GitHub:** No (`dry_run=true`)',
+                  '',
+                  reviewBody,
+                ];
+                if (inlineComments.length > 0) {
+                  mdParts.push('', '## Validated Inline Comments');
+                  inlineComments.forEach((c, idx) => {
+                    const range = c.start_line ? `lines ${c.start_line}-${c.line}` : `line ${c.line}`;
+                    mdParts.push('', `### ${idx + 1}. \`${c.path}\` (${range}, \`${c.side}\`)`, '', c.body);
+                  });
+                }
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, mdParts.join('\n') + '\n', 'utf8');
+              }
+              return;
+            }
 
             try {
-              await github.rest.pulls.createReview({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber,
-                event: 'COMMENT',
-                body: reviewBody,
-                comments: inlineComments,
-              });
-              core.info(`Posted Gemini review on PR #${prNumber} with ${inlineComments.length} inline comment(s).`);
+              await github.rest.pulls.createReview(reviewPayload);
+              core.info(
+                `Posted Gemini review on PR #${prNumber} (${headSha || 'latest'}) with ` +
+                `${inlineComments.length} inline comment(s) and ${unplacedNotes.length} summary note(s).`
+              );
             } catch (reviewErr) {
               core.warning(`Failed to post inline review comments (${reviewErr.message}); falling back to summary-only review.`);
               const allNotes = inlineComments.map(
-                c => `- **\`${c.path}\` (line ${c.line})**: ${c.body}`
+                c => `- **\`${c.path}\` (${c.start_line ? `lines ${c.start_line}-${c.line}` : `line ${c.line}`})**: ${c.body}`
               );
-              const fallbackBody = [
-                reviewBody,
-                allNotes.length > 0 ? '## 💬 Inline Findings\n\n' + allNotes.join('\n\n') : '',
-              ].filter(Boolean).join('\n\n');
+              const fallbackSections = [baseSummary];
+              const combined = [...allNotes, ...unplacedNotes];
+              if (combined.length > 0) {
+                fallbackSections.push('## 💬 Inline Findings\n\n' + combined.join('\n\n'));
+              }
+              fallbackSections.push('---\n*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*');
 
-              await github.rest.pulls.createReview({
+              const fallbackPayload = {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 pull_number: prNumber,
                 event: 'COMMENT',
-                body: fallbackBody,
-              });
+                body: fallbackSections.join('\n\n'),
+              };
+              if (headSha) {
+                fallbackPayload.commit_id = headSha;
+              }
+              await github.rest.pulls.createReview(fallbackPayload);
             }
 
       - name: Clean up temporary review files
