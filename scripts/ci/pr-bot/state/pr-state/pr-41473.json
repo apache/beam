@@ -1,7 +1,7 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "spanner": "nielm"
+    "java": "damccorm"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
