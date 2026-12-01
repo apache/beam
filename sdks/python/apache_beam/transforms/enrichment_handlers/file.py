@@ -62,15 +62,30 @@ class _LookupTable:
       str_records: dict[str, dict[str, Any]],
       schema: list[tuple[str, Any]],
   ):
-    self.records = records
+    normalized_records: dict[tuple[type, Any], dict[str, Any]] = {}
+    for k, v in records.items():
+      if k is None:
+        continue
+      if (isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], type) and
+          k[1] is not None):
+        normalized_records[k] = v
+      else:
+        normalized_records[(type(k), k)] = v
+    self.records = normalized_records
     self.str_records = str_records
     self.schema = schema
 
   def get(self, key: Any) -> Optional[dict[str, Any]]:
     if key is None:
-      return self.records.get(None)
-    if key in self.records:
-      return self.records[key]
+      return None
+    typed_key = (type(key), key)
+    try:
+      if typed_key in self.records:
+        return self.records[typed_key]
+    except TypeError:
+      return None
+    if isinstance(key, bool):
+      return None
     str_key = str(key)
     if str_key in self.str_records:
       return self.str_records[str_key]
@@ -170,6 +185,16 @@ def _infer_python_column_type(values: list[Any]) -> Any:
     base_type = str
   elif types_seen == {bytes}:
     base_type = bytes
+  elif types_seen == {list}:
+    elem_values = [elem for v in non_null for elem in v]
+    elem_type = (_infer_python_column_type(elem_values) if elem_values else Any)
+    base_type = list[elem_type]  # type: ignore[valid-type]
+  elif types_seen == {dict}:
+    key_values = [k for v in non_null for k in v.keys()]
+    val_values = [val for v in non_null for val in v.values()]
+    key_type = _infer_python_column_type(key_values) if key_values else str
+    val_type = _infer_python_column_type(val_values) if val_values else Any
+    base_type = dict[key_type, val_type]  # type: ignore[valid-type]
   else:
     base_type = Any
 
@@ -263,7 +288,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     try:
       match_results = FileSystems.match([self._path])
       if match_results and match_results[0].metadata_list:
-        return [m.path for m in match_results[0].metadata_list]
+        return sorted(m.path for m in match_results[0].metadata_list)
     except Exception:
       pass
     if FileSystems.exists(self._path):
@@ -298,7 +323,9 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       with FileSystems.open(file_path, 'rb') as f:
         tables.append(pq.read_table(f))
 
-    combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+    combined = (
+        pa.concat_tables(tables, promote_options='default')
+        if len(tables) > 1 else tables[0])
     target_cols = self._determine_target_columns(combined.column_names)
 
     rows = combined.to_pylist()
@@ -311,9 +338,10 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       projected = {c: row.get(c) for c in target_cols}
       for c in target_cols:
         col_values[c].append(projected[c])
-      records[key] = projected
       if key is not None:
-        str_records[str(key)] = projected
+        records[(type(key), key)] = projected
+        if not isinstance(key, bool):
+          str_records[str(key)] = projected
 
     schema: list[tuple[str, Any]] = []
     arrow_schema = combined.schema
@@ -331,6 +359,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     raw_rows: list[dict[str, Optional[str]]] = []
     fieldnames: list[str] = []
     seen_fieldnames: set[str] = set()
+    per_file_cols: list[set[str]] = []
     text_encoding = self._effective_text_encoding()
     for file_path in file_paths:
       with FileSystems.open(file_path, 'rb') as f:
@@ -340,13 +369,17 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       reader = csv.DictReader(io.StringIO(text), delimiter=self._delimiter)
       if reader.fieldnames:
         file_cols = list(reader.fieldnames)
-        self._determine_target_columns(file_cols)
+        per_file_cols.append(set(file_cols))
         for col in file_cols:
           if col not in seen_fieldnames:
             seen_fieldnames.add(col)
             fieldnames.append(col)
       for row in reader:
         raw_rows.append(row)
+
+    if not fieldnames:
+      raise ValueError(
+          f"No CSV header or records found in reference file(s): {self._path}")
 
     target_cols = self._determine_target_columns(fieldnames)
     key_raw = [r.get(self._join_key) for r in raw_rows]
@@ -359,6 +392,8 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       col_raw = [r.get(c) for r in raw_rows]
       converted, col_type = _infer_and_convert_csv_column(
           col_raw, parse_types=self._parse_csv_types)
+      if any(c not in fcols for fcols in per_file_cols):
+        col_type = Optional[col_type]
       typed_cols[c] = converted
       schema.append((c, col_type))
 
@@ -366,12 +401,13 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     str_records: dict[str, dict[str, Any]] = {}
     for idx, key in enumerate(typed_keys):
       projected = {c: typed_cols[c][idx] for c in target_cols}
-      records[key] = projected
       if key is not None:
-        str_records[str(key)] = projected
-      raw_k = key_raw[idx]
-      if raw_k is not None:
-        str_records[raw_k] = projected
+        records[(type(key), key)] = projected
+        if not isinstance(key, bool):
+          str_records[str(key)] = projected
+          raw_k = key_raw[idx]
+          if raw_k is not None and raw_k.strip() != '':
+            str_records[raw_k] = projected
 
     return _LookupTable(records, str_records, schema)
 
@@ -401,6 +437,87 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           json.loads(line) for line in stripped.splitlines() if line.strip()
       ]
 
+  @staticmethod
+  def _sample_json_stream(
+      text_stream: io.TextIOBase,
+      file_path: str,
+      max_rows: int = 100,
+      chunk_size: int = 65536,
+  ) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    buf = text_stream.read(chunk_size)
+    idx = 0
+
+    def _skip_ws(b: str, i: int) -> int:
+      while i < len(b) and b[i].isspace():
+        i += 1
+      return i
+
+    while True:
+      idx = _skip_ws(buf, idx)
+      if idx < len(buf):
+        break
+      more = text_stream.read(chunk_size)
+      if not more:
+        break
+      buf += more
+    if idx >= len(buf):
+      return []
+
+    in_array = False
+    if buf[idx] == '[':
+      in_array = True
+      idx += 1
+
+    rows: list[dict[str, Any]] = []
+    while len(rows) < max_rows:
+      while True:
+        idx = _skip_ws(buf, idx)
+        if idx < len(buf):
+          break
+        more = text_stream.read(chunk_size)
+        if not more:
+          break
+        buf += more
+      if idx >= len(buf):
+        break
+      if in_array and buf[idx] == ']':
+        break
+
+      while True:
+        try:
+          obj, next_idx = decoder.raw_decode(buf, idx)
+          idx = next_idx
+          break
+        except json.JSONDecodeError:
+          more = text_stream.read(chunk_size)
+          if not more:
+            raise
+          buf += more
+
+      if not isinstance(obj, dict):
+        raise ValueError(
+            f"Expected JSON object rows in '{file_path}', got "
+            f"{type(obj).__name__}.")
+      rows.append(obj)
+
+      if idx > chunk_size:
+        buf = buf[idx:]
+        idx = 0
+
+      while True:
+        idx = _skip_ws(buf, idx)
+        if idx < len(buf):
+          break
+        more = text_stream.read(chunk_size)
+        if not more:
+          break
+        buf += more
+      if in_array and idx < len(buf) and buf[idx] == ',':
+        idx += 1
+
+    return rows
+
   def _load_json(self, file_paths: list[str]) -> _LookupTable:
     raw_rows: list[dict[str, Any]] = []
     all_columns: list[str] = []
@@ -422,6 +539,10 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
             all_columns.append(k)
         raw_rows.append(row)
 
+    if not all_columns:
+      raise ValueError(
+          f"No JSON object records found in reference file(s): {self._path}")
+
     target_cols = self._determine_target_columns(all_columns)
     records: dict[Any, dict[str, Any]] = {}
     str_records: dict[str, dict[str, Any]] = {}
@@ -432,9 +553,10 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       projected = {c: row.get(c) for c in target_cols}
       for c in target_cols:
         col_values[c].append(projected[c])
-      records[key] = projected
       if key is not None:
-        str_records[str(key)] = projected
+        records[(type(key), key)] = projected
+        if not isinstance(key, bool):
+          str_records[str(key)] = projected
 
     schema: list[tuple[str,
                        Any]] = [(c, _infer_python_column_type(col_values[c]))
@@ -454,7 +576,6 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
   def _peek_schema(self) -> list[tuple[str, Any]]:
     """Infers output schema from file metadata/sample without loading all rows."""
     file_paths = self._resolve_paths()
-    first_path = file_paths[0]
     text_encoding = self._effective_text_encoding()
 
     if self._format == 'parquet':
@@ -462,49 +583,120 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
         raise ImportError(
             "pyarrow is required to read Parquet files in "
             "FileEnrichmentHandler.")
-      with FileSystems.open(first_path, 'rb') as f:
-        arrow_schema = pq.read_schema(f)
-      target_cols = self._determine_target_columns(list(arrow_schema.names))
-      return [(c, _arrow_type_to_python_type(arrow_schema.field(c).type))
-              for c in target_cols]
+      all_names: list[str] = []
+      seen_names: set[str] = set()
+      field_types: dict[str, Any] = {}
+      null_cols: dict[str, bool] = {}
+      per_file_names: list[set[str]] = []
+
+      for file_path in file_paths:
+        with FileSystems.open(file_path, 'rb') as f:
+          pf = pq.ParquetFile(f)
+          arrow_schema = pf.schema_arrow
+          meta = pf.metadata
+        file_col_set = set(arrow_schema.names)
+        per_file_names.append(file_col_set)
+        for name in arrow_schema.names:
+          if name not in seen_names:
+            seen_names.add(name)
+            all_names.append(name)
+            field_types[name] = arrow_schema.field(name).type
+        if meta is None or meta.num_row_groups == 0:
+          for name in arrow_schema.names:
+            if arrow_schema.field(name).nullable:
+              null_cols[name] = True
+            else:
+              null_cols.setdefault(name, False)
+        else:
+          for rg_idx in range(meta.num_row_groups):
+            rg = meta.row_group(rg_idx)
+            for col_idx in range(rg.num_columns):
+              col = rg.column(col_idx)
+              top_col = col.path_in_schema.split('.')[0]
+              stats = col.statistics
+              if stats is not None and getattr(stats, 'has_null_count', True):
+                if (stats.null_count or 0) > 0:
+                  null_cols[top_col] = True
+                else:
+                  null_cols.setdefault(top_col, False)
+              elif top_col in file_col_set:
+                if arrow_schema.field(top_col).nullable:
+                  null_cols[top_col] = True
+                else:
+                  null_cols.setdefault(top_col, False)
+
+      target_cols = self._determine_target_columns(all_names)
+      parquet_schema: list[tuple[str, Any]] = []
+      for c in target_cols:
+        py_type = _arrow_type_to_python_type(field_types[c])
+        is_nullable = null_cols.get(c, False) or any(
+            c not in fnames for fnames in per_file_names)
+        if is_nullable and py_type is not Any:
+          py_type = Optional[py_type]
+        parquet_schema.append((c, py_type))
+      return parquet_schema
 
     if self._format in ('csv', 'tsv'):
-      with FileSystems.open(first_path, 'rb') as f:
-        text_stream = io.TextIOWrapper(f, encoding=text_encoding)
-        reader = csv.DictReader(text_stream, delimiter=self._delimiter)
-        fieldnames = list(reader.fieldnames or [])
-        sample_rows = list(itertools.islice(reader, 100))
+      fieldnames: list[str] = []
+      seen_fieldnames: set[str] = set()
+      per_file_cols: list[set[str]] = []
+      sample_rows: list[dict[str, Optional[str]]] = []
+      for file_path in file_paths:
+        with FileSystems.open(file_path, 'rb') as f:
+          text_stream = io.TextIOWrapper(f, encoding=text_encoding)
+          reader = csv.DictReader(text_stream, delimiter=self._delimiter)
+          if reader.fieldnames:
+            file_cols = list(reader.fieldnames)
+            per_file_cols.append(set(file_cols))
+            for col in file_cols:
+              if col not in seen_fieldnames:
+                seen_fieldnames.add(col)
+                fieldnames.append(col)
+          remaining = max(0, 100 - len(sample_rows))
+          if remaining > 0:
+            sample_rows.extend(itertools.islice(reader, remaining))
+      if not fieldnames:
+        raise ValueError(
+            f"No CSV header or records found in reference file(s): "
+            f"{self._path}")
       target_cols = self._determine_target_columns(fieldnames)
       schema: list[tuple[str, Any]] = []
       for c in target_cols:
         col_raw = [r.get(c) for r in sample_rows]
         _, col_type = _infer_and_convert_csv_column(
             col_raw, parse_types=self._parse_csv_types)
+        if any(c not in fcols for fcols in per_file_cols):
+          col_type = Optional[col_type]
         schema.append((c, col_type))
       return schema
 
     if self._format in ('json', 'jsonl'):
-      with FileSystems.open(first_path, 'rb') as f:
-        text_stream = io.TextIOWrapper(f, encoding=text_encoding)
-        if self._format == 'jsonl':
-          lines = [
-              line for line in itertools.islice(text_stream, 100)
-              if line.strip()
-          ]
-          sample_rows = self._parse_json_text('\n'.join(lines), first_path)
-        else:
-          sample_rows = self._parse_json_text(text_stream.read(), first_path)
+      json_sample_rows: list[dict[str, Any]] = []
+      for file_path in file_paths:
+        remaining = 100 - len(json_sample_rows)
+        if remaining <= 0:
+          break
+        with FileSystems.open(file_path, 'rb') as f:
+          text_stream = io.TextIOWrapper(f, encoding=text_encoding)
+          json_sample_rows.extend(
+              self._sample_json_stream(
+                  text_stream, file_path, max_rows=remaining))
       all_columns: list[str] = []
       seen: set[str] = set()
-      for row in sample_rows:
+      for row in json_sample_rows:
         if isinstance(row, dict):
           for k in row.keys():
             if k not in seen:
               seen.add(k)
               all_columns.append(k)
+      if not all_columns:
+        raise ValueError(
+            f"No JSON object records found in reference file(s): {self._path}")
       target_cols = self._determine_target_columns(all_columns)
-      return [(c, _infer_python_column_type([r.get(c) for r in sample_rows]))
-              for c in target_cols]
+      return [
+          (c, _infer_python_column_type([r.get(c) for r in json_sample_rows]))
+          for c in target_cols
+      ]
 
     return []
 
@@ -513,8 +705,10 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     if self._cached_schema is not None:
       return list(self._cached_schema)
     try:
-      self._cached_schema = self._peek_schema()
-      return list(self._cached_schema)
+      peeked = self._peek_schema()
+      if peeked:
+        self._cached_schema = peeked
+      return list(peeked)
     except Exception:
       if self._select_fields is not None:
         return [(f, Any) for f in self._select_fields]
@@ -522,8 +716,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
 
   def __enter__(self):
     self._table = self._shared_handle.acquire(self._load_lookup_table)
-    if self._cached_schema is None:
-      self._cached_schema = list(self._table.schema)
+    self._cached_schema = list(self._table.schema)
     return self
 
   def __call__(self, request: beam.Row, *args, **kwargs):
@@ -563,4 +756,9 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     return state
 
   def get_cache_key(self, request: beam.Row) -> str:
-    return "%s: %s" % (self._row_key, request._asdict()[self._row_key])
+    request_dict = request._asdict()
+    if self._row_key not in request_dict:
+      raise KeyError(
+          f"join_key '{self._row_key}' not found in input PCollection row: "
+          f"{request}")
+    return f"{self._row_key}: {request_dict[self._row_key]!r}"

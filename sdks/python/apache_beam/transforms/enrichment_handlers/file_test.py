@@ -215,6 +215,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     self.assertEqual(schema['count'], int)
     self.assertEqual(schema['flag'], bool)
     self.assertEqual(schema['score'], float)
+    self.assertEqual(schema['tags'], list[str])
 
     json_path = self._write_json(
         'single.json',
@@ -246,10 +247,70 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       self.assertEqual(pq_schema['flag'], bool)
       self.assertEqual(pq_schema['raw'], bytes)
       self.assertEqual(pq_schema['items'], list[int])
+      self.assertEqual(pq_schema['opt_val'], Optional[float])
       with pq_handler:
         _, resp = pq_handler(beam.Row(id=1))
         self.assertEqual(resp.flag, True)
         self.assertEqual(pq_handler.get_cache_key(beam.Row(id=1)), 'id: 1')
+        self.assertEqual(pq_handler.get_cache_key(beam.Row(id='1')), "id: '1'")
+        with self.assertRaises(KeyError):
+          pq_handler.get_cache_key(beam.Row(other=1))
+
+  def test_null_and_bool_int_key_isolation_and_multifile_csv(self):
+    jsonl_path = self._write_jsonl(
+        'null_and_bool_keys.jsonl',
+        [
+            {
+                'id': None, 'label': 'null_row'
+            },
+            {
+                'id': 1, 'label': 'int_one'
+            },
+            {
+                'id': 0, 'label': 'int_zero'
+            },
+        ],
+    )
+    handler = FileEnrichmentHandler(path=jsonl_path, join_key='id')
+    with handler:
+      _, null_lookup = handler(beam.Row(id=None))
+      self.assertEqual(null_lookup, beam.Row())
+      _, bool_true_lookup = handler(beam.Row(id=True))
+      self.assertEqual(bool_true_lookup, beam.Row())
+      _, bool_false_lookup = handler(beam.Row(id=False))
+      self.assertEqual(bool_false_lookup, beam.Row())
+      _, int_one_lookup = handler(beam.Row(id=1))
+      self.assertEqual(int_one_lookup, beam.Row(label='int_one'))
+
+    self._write_csv('part1.csv', 'id,col_a\n1,a1\n')
+    self._write_csv('part2.csv', 'id,col_b\n2,b2\n')
+    multi_csv = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'part*.csv'),
+        join_key='id',
+    )
+    self.assertEqual(
+        dict(multi_csv.get_output_schema()),
+        {
+            'col_a': Optional[str], 'col_b': Optional[str]
+        },
+    )
+    with multi_csv:
+      _, r1 = multi_csv(beam.Row(id=1))
+      self.assertEqual(r1, beam.Row(col_a='a1', col_b=None))
+      _, r2 = multi_csv(beam.Row(id=2))
+      self.assertEqual(r2, beam.Row(col_a=None, col_b='b2'))
+
+    empty_csv = self._write_csv('empty_only.csv', '   \n')
+    empty_csv_handler = FileEnrichmentHandler(path=empty_csv, join_key='id')
+    self.assertEqual(empty_csv_handler.get_output_schema(), [])
+    with self.assertRaises(ValueError):
+      empty_csv_handler.__enter__()
+
+    empty_json = self._write_csv('empty_only.json', '[]\n')
+    empty_json_handler = FileEnrichmentHandler(path=empty_json, join_key='id')
+    self.assertEqual(empty_json_handler.get_output_schema(), [])
+    with self.assertRaises(ValueError):
+      empty_json_handler.__enter__()
 
   def test_error_branches_and_warn_level(self):
     with self.assertRaises(ValueError):
