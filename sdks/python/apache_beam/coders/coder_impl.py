@@ -1189,6 +1189,17 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
     for c in coder_impls:
       assert isinstance(c, CoderImpl), c
     self._coder_impls = tuple(coder_impls)
+    self._num_coders = len(self._coder_impls)
+    # Unroll 2-component (KV) coders for performance since this is the most
+    # common usage of AbstractComponentCoderImpl; there is no functional
+    # difference in how components are encoded or decoded.
+    self._is_kv = self._num_coders == 2
+    if self._is_kv:
+      self._coder_0 = self._coder_impls[0]
+      self._coder_1 = self._coder_impls[1]
+    else:
+      self._coder_0 = None
+      self._coder_1 = None
 
   def _extract_components(self, value):
     raise NotImplementedError
@@ -1199,18 +1210,26 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
   def encode_to_stream(self, value, out, nested):
     # type: (Any, create_OutputStream, bool) -> None
     values = self._extract_components(value)
-    if len(self._coder_impls) != len(values):
+    if self._num_coders != len(values):
       raise ValueError('Number of components does not match number of coders.')
-    for i in range(0, len(self._coder_impls)):
+    if self._is_kv:
+      self._coder_0.encode_to_stream(values[0], out, True)
+      self._coder_1.encode_to_stream(values[1], out, nested)
+      return
+    last = self._num_coders - 1
+    for i in range(0, self._num_coders):
       c = self._coder_impls[i]  # type cast
-      c.encode_to_stream(
-          values[i], out, nested or i + 1 < len(self._coder_impls))
+      c.encode_to_stream(values[i], out, nested or i < last)
 
   def decode_from_stream(self, in_stream, nested):
     # type: (create_InputStream, bool) -> Any
+    if self._is_kv:
+      return self._construct_from_components((
+          self._coder_0.decode_from_stream(in_stream, True),
+          self._coder_1.decode_from_stream(in_stream, nested)))
+    last = self._num_coders - 1
     return self._construct_from_components([
-        c.decode_from_stream(
-            in_stream, nested or i + 1 < len(self._coder_impls))
+        c.decode_from_stream(in_stream, nested or i < last)
         for i, c in enumerate(self._coder_impls)
     ])
 
@@ -1830,6 +1849,10 @@ class ShardedKeyCoderImpl(StreamCoderImpl):
     return estimated_size
 
 
+_TIMESTAMP_CODER_IMPL = TimestampCoderImpl()
+_TIMESTAMP_ENCODED_SIZE = _TIMESTAMP_CODER_IMPL.estimate_size(Timestamp(0))
+
+
 class TimestampPrefixingWindowCoderImpl(StreamCoderImpl):
   """For internal use only; no backwards-compatibility guarantees.
 
@@ -1844,16 +1867,17 @@ class TimestampPrefixingWindowCoderImpl(StreamCoderImpl):
     self._window_coder_impl = window_coder_impl
 
   def encode_to_stream(self, value, stream, nested):
-    TimestampCoderImpl().encode_to_stream(value.max_timestamp(), stream, nested)
+    _TIMESTAMP_CODER_IMPL.encode_to_stream(
+        value.max_timestamp(), stream, nested)
     self._window_coder_impl.encode_to_stream(value, stream, nested)
 
   def decode_from_stream(self, stream, nested):
-    TimestampCoderImpl().decode_from_stream(stream, nested)
+    _TIMESTAMP_CODER_IMPL.decode_from_stream(stream, nested)
     return self._window_coder_impl.decode_from_stream(stream, nested)
 
   def estimate_size(self, value: Any, nested: bool = False) -> int:
     return (
-        TimestampCoderImpl().estimate_size(value.max_timestamp()) +
+        _TIMESTAMP_ENCODED_SIZE +
         self._window_coder_impl.estimate_size(value, nested))
 
 
@@ -1899,18 +1923,16 @@ class TimestampPrefixingOpaqueWindowCoderImpl(StreamCoderImpl):
     pass
 
   def encode_to_stream(self, value, stream, nested):
-    TimestampCoderImpl().encode_to_stream(value.max_timestamp(), stream, True)
+    _TIMESTAMP_CODER_IMPL.encode_to_stream(value.max_timestamp(), stream, True)
     stream.write(value.encoded_window, True)
 
   def decode_from_stream(self, stream, nested):
-    max_timestamp = TimestampCoderImpl().decode_from_stream(stream, True)
+    max_timestamp = _TIMESTAMP_CODER_IMPL.decode_from_stream(stream, True)
     return _create_opaque_window(
         max_timestamp.successor(), stream.read_all(True))
 
   def estimate_size(self, value: Any, nested: bool = False) -> int:
-    return (
-        TimestampCoderImpl().estimate_size(value.max_timestamp()) +
-        len(value.encoded_window))
+    return _TIMESTAMP_ENCODED_SIZE + len(value.encoded_window)
 
 
 row_coders_registered = False
@@ -2202,8 +2224,11 @@ class DecimalCoderImpl(StreamCoderImpl):
 
   def encode_to_stream(self, value, out, nested):
     # type: (decimal.Decimal, create_OutputStream, bool) -> None
-    scale = -value.as_tuple().exponent  # type: ignore[operator]
-    int_value = int(value.scaleb(scale))
+    # Built from the digits rather than with scaleb(), which rounds to the
+    # thread's decimal context (28 significant digits by default).
+    sign, digits, exponent = value.as_tuple()
+    scale = -exponent  # type: ignore[operator]
+    int_value = int(decimal.Decimal((sign, digits, 0)))
     out.write_var_int64(scale)
     self.BIG_INT_CODER_IMPL.encode_to_stream(int_value, out, nested)
 
@@ -2211,5 +2236,5 @@ class DecimalCoderImpl(StreamCoderImpl):
     # type: (create_InputStream, bool) -> decimal.Decimal
     scale = in_stream.read_var_int64()
     int_value = self.BIG_INT_CODER_IMPL.decode_from_stream(in_stream, nested)
-    value = decimal.Decimal(int_value).scaleb(-scale)
-    return value
+    sign, digits, _ = decimal.Decimal(int_value).as_tuple()
+    return decimal.Decimal((sign, digits, -scale))
