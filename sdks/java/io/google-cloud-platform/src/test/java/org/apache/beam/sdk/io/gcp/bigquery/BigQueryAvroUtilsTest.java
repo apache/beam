@@ -21,10 +21,12 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 import com.google.api.services.bigquery.model.TableFieldSchema;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -41,9 +43,12 @@ import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
+import org.apache.avro.UnresolvedUnionException;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.GenericRecordBuilder;
+import org.apache.avro.io.EncoderFactory;
 import org.apache.avro.util.Utf8;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
@@ -1238,5 +1243,99 @@ public class BigQueryAvroUtilsTest {
     // To string should be sufficient here as this exercises Avro's conversion feature
     String output = BigQueryAvroUtils.toGenericAvroSchema(schema, false).toString();
     assertThat(output.length(), greaterThan(0));
+  }
+
+  @Test
+  public void testNullableNestedRecordWithDifferentNamespaceFailsToWrite() {
+    TableFieldSchema street = new TableFieldSchema().setName("street").setType("STRING");
+    TableFieldSchema city = new TableFieldSchema().setName("city").setType("STRING");
+    TableFieldSchema address =
+        new TableFieldSchema()
+            .setName("address")
+            .setType("RECORD")
+            .setMode("NULLABLE")
+            .setFields(Lists.newArrayList(street, city));
+    TableSchema table = new TableSchema().setFields(Lists.newArrayList(address));
+
+    Schema beamSchema = BigQueryAvroUtils.toGenericAvroSchema(table);
+
+    Schema userAddressSchema =
+        SchemaBuilder.record("address")
+            .namespace("com.example.events")
+            .fields()
+            .optionalString("street")
+            .optionalString("city")
+            .endRecord();
+
+    GenericRecord userAddress =
+        new GenericRecordBuilder(userAddressSchema)
+            .set("street", "1 Main St")
+            .set("city", "New York")
+            .build();
+
+    GenericRecord event = new GenericRecordBuilder(beamSchema).set("address", userAddress).build();
+
+    GenericDatumWriter<GenericRecord> writer = new GenericDatumWriter<>(beamSchema);
+
+    assertThrows(
+        UnresolvedUnionException.class,
+        () ->
+            writer.write(
+                event, EncoderFactory.get().binaryEncoder(new ByteArrayOutputStream(), null)));
+  }
+
+  @Test
+  public void testAvroRowWriterReportsNamespaceMismatch() throws Exception {
+    org.apache.beam.sdk.io.FileSystems.setDefaultPipelineOptions(
+        org.apache.beam.sdk.options.PipelineOptionsFactory.create());
+
+    TableFieldSchema street = new TableFieldSchema().setName("street").setType("STRING");
+    TableFieldSchema city = new TableFieldSchema().setName("city").setType("STRING");
+    TableFieldSchema address =
+        new TableFieldSchema()
+            .setName("address")
+            .setType("RECORD")
+            .setMode("NULLABLE")
+            .setFields(Lists.newArrayList(street, city));
+    TableSchema table = new TableSchema().setFields(Lists.newArrayList(address));
+    Schema beamSchema = BigQueryAvroUtils.toGenericAvroSchema(table);
+
+    Schema userAddressSchema =
+        SchemaBuilder.record("address")
+            .namespace("com.example.events")
+            .fields()
+            .optionalString("street")
+            .optionalString("city")
+            .endRecord();
+    GenericRecord userAddress =
+        new GenericRecordBuilder(userAddressSchema)
+            .set("street", "1 Main St")
+            .set("city", "New York")
+            .build();
+
+    String basename =
+        java.nio.file.Files.createTempDirectory("bq-avro").toAbsolutePath().toString() + "/out-";
+    AvroRowWriter<GenericRecord, GenericRecord> rowWriter =
+        new AvroRowWriter<>(
+            basename,
+            beamSchema,
+            request -> {
+              GenericRecord row = new GenericData.Record(request.getSchema());
+              row.put("address", userAddress);
+              return row;
+            },
+            schema -> new GenericDatumWriter<>(schema));
+
+    BigQueryRowWriter.BigQueryRowSerializationException error =
+        assertThrows(
+            BigQueryRowWriter.BigQueryRowSerializationException.class,
+            () -> rowWriter.write(userAddress));
+    rowWriter.close();
+
+    assertThat(
+        error.getMessage(), org.hamcrest.Matchers.containsString("com.example.events.address"));
+    assertThat(
+        error.getMessage(),
+        org.hamcrest.Matchers.containsString("org.apache.beam.sdk.io.gcp.bigquery.address"));
   }
 }
