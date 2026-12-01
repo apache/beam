@@ -35,7 +35,9 @@ import com.google.auto.value.AutoValue;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
@@ -139,15 +141,17 @@ import reactor.core.publisher.Mono;
  * }</pre>
  *
  * <p>Documents are written with UPSERT, so a document that already exists is overwritten. If a
- * bundle fails, the runner retries it; documents written by the failed attempt are overwritten with
- * the same content, so retries do not produce duplicates. Writes are not exactly-once: a document
- * may be written more than once, but the end state is the same as writing it once.
+ * bundle fails, the runner retries it. Repeating an upsert with the same ID and content does not
+ * create another document. Writes are not exactly-once; concurrent writes to the same ID can affect
+ * the final content.
  *
  * <p>The user needs the Data Writer role on the target collection.
  *
  * <p>Elements are buffered and written in batches of {@value #DEFAULT_BATCH_SIZE} (see {@link
  * Write#withBatchSize}), with at most {@value #DEFAULT_MAX_CONCURRENCY} upserts in flight per batch
- * (see {@link Write#withMaxConcurrency}).
+ * (see {@link Write#withMaxConcurrency}). Within each batch, only the last encountered value for
+ * each document ID is written. Beam collections are unordered: this is not a latest-event
+ * guarantee, and there is no ordering guarantee across batches or workers.
  *
  * <p>The password is serialized with the pipeline. Read it from a secret manager when building the
  * pipeline rather than hardcoding it.
@@ -549,7 +553,12 @@ public class CouchbaseIO {
     }
   }
 
-  /** A {@link PTransform} that upserts elements into a Couchbase collection. */
+  /**
+   * A {@link PTransform} that upserts elements into a Couchbase collection.
+   *
+   * <p>Within each batch, only the last encountered value for each document ID is written. Writes
+   * across batches or workers have no ordering guarantee.
+   */
   @AutoValue
   public abstract static class Write<T> extends PTransform<PCollection<T>, PDone> {
     abstract @Nullable ConnectionConfiguration connectionConfiguration();
@@ -597,7 +606,10 @@ public class CouchbaseIO {
       return toBuilder().setContentFn(contentFn).build();
     }
 
-    /** Sets the number of documents buffered before they are written. Must be positive. */
+    /**
+     * Sets the number of input elements buffered before they are written, before deduplication by
+     * document ID. Must be positive.
+     */
     public Write<T> withBatchSize(int batchSize) {
       checkArgument(batchSize > 0, "batchSize must be > 0, got %s", batchSize);
       return toBuilder().setBatchSize(batchSize).build();
@@ -696,18 +708,27 @@ public class CouchbaseIO {
       }
     }
 
-    // The first failed upsert fails the bundle and the runner retries it. Upsert makes the
-    // retry idempotent: documents already written are overwritten with the same content.
+    // The first failed upsert fails the bundle and the runner retries it. Repeating the same
+    // ID/content upsert does not add a document; competing writes may still change the final
+    // content.
     private void flush(List<KV<String, JsonObject>> buffer) {
       if (buffer.isEmpty()) {
         return;
       }
       ReactiveCollection target = checkStateNotNull(collection);
-      Flux.fromIterable(buffer)
-          .flatMap(kv -> target.upsert(kv.getKey(), kv.getValue()), maxConcurrency)
+      Flux.fromIterable(deduplicateBatch(buffer).entrySet())
+          .flatMap(entry -> target.upsert(entry.getKey(), entry.getValue()), maxConcurrency)
           .then()
           .block();
       buffer.clear();
+    }
+
+    static Map<String, JsonObject> deduplicateBatch(List<KV<String, JsonObject>> buffer) {
+      Map<String, JsonObject> documents = new LinkedHashMap<>();
+      for (KV<String, JsonObject> document : buffer) {
+        documents.put(document.getKey(), document.getValue());
+      }
+      return documents;
     }
   }
 }

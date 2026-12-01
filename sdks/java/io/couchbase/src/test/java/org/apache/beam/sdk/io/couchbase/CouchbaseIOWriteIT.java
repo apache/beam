@@ -168,6 +168,40 @@ public class CouchbaseIOWriteIT {
     assertWritten(verifyBucket.defaultCollection(), ids);
   }
 
+  /** Invoke the writer directly to control batch order; pipeline input order is not guaranteed. */
+  @Test
+  public void testDuplicateIdsWithinFullAndPartialBatches() {
+    CouchbaseIO.WriteFn<JsonObject> writer =
+        new CouchbaseIO.WriteFn<>(
+            CouchbaseIO.<JsonObject>write()
+                .withConnectionConfiguration(config())
+                .withIdFn(json -> json.getString("id"))
+                .withContentFn(json -> json)
+                .withBatchSize(3)
+                .withMaxConcurrency(2));
+    writer.setup();
+    try {
+      writer.startBundle();
+      writer.processElement(JsonObject.create().put("id", "duplicate-full").put("value", 1));
+      writer.processElement(JsonObject.create().put("id", "duplicate-other").put("value", 2));
+      writer.processElement(JsonObject.create().put("id", "duplicate-full").put("value", 3));
+      Collection collection = verifyBucket.defaultCollection();
+      assertEquals(
+          Integer.valueOf(3), collection.get("duplicate-full").contentAsObject().getInt("value"));
+      assertEquals(
+          Integer.valueOf(2), collection.get("duplicate-other").contentAsObject().getInt("value"));
+
+      writer.processElement(JsonObject.create().put("id", "duplicate-partial").put("value", 4));
+      writer.processElement(JsonObject.create().put("id", "duplicate-partial").put("value", 5));
+      writer.finishBundle();
+      assertEquals(
+          Integer.valueOf(5),
+          collection.get("duplicate-partial").contentAsObject().getInt("value"));
+    } finally {
+      writer.teardown();
+    }
+  }
+
   @Test
   public void testWrongPasswordFailsWithoutLeakingIt() {
     String wrongPassword = "wrong-s3cr3t-do-not-log";

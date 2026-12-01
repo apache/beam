@@ -31,7 +31,10 @@ import static org.junit.Assert.assertTrue;
 import com.couchbase.client.java.json.JsonObject;
 import com.couchbase.client.java.query.QueryScanConsistency;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
@@ -43,6 +46,7 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
@@ -78,6 +82,34 @@ public class CouchbaseIOTest {
 
   private IllegalArgumentException applyAndExpectFailure(CouchbaseIO.Write<String> write) {
     return assertThrows(IllegalArgumentException.class, () -> p.apply(Create.of("a")).apply(write));
+  }
+
+  @Test
+  public void testBatchDeduplicationKeepsLastEncounteredValue() {
+    JsonObject first = JsonObject.create().put("value", "first");
+    JsonObject middle = JsonObject.create().put("value", "middle");
+    JsonObject last = JsonObject.create().put("value", "last");
+    Map<String, JsonObject> documents =
+        CouchbaseIO.WriteFn.deduplicateBatch(
+            Arrays.asList(KV.of("id1", first), KV.of("id2", middle), KV.of("id1", last)));
+
+    assertEquals(2, documents.size());
+    assertEquals(last, documents.get("id1"));
+    assertEquals(middle, documents.get("id2"));
+  }
+
+  @Test
+  public void testBatchDeduplicationPreservesDistinctDocuments() {
+    JsonObject first = JsonObject.create().put("value", "first");
+    JsonObject second = JsonObject.create().put("value", "second");
+    Map<String, JsonObject> documents =
+        CouchbaseIO.WriteFn.deduplicateBatch(
+            Arrays.asList(KV.of("id1", first), KV.of("id2", second)));
+
+    assertEquals(2, documents.size());
+    assertEquals(first, documents.get("id1"));
+    assertEquals(second, documents.get("id2"));
+    assertTrue(CouchbaseIO.WriteFn.deduplicateBatch(Collections.emptyList()).isEmpty());
   }
 
   @Test
