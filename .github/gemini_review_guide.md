@@ -19,6 +19,12 @@
 
 # Apache Beam Automated Code Review Guide
 
+> **Maintenance note:** Keep the Pass 1 / Pass 2 instructions, the exact 8
+> audit bucket titles, the `pr_context/` file layout, and the rule against
+> literal at-sign characters in sync with
+> `infra/gemini_code_review/run_review_agent.sh` (invoked by
+> `.github/workflows/gemini_code_review.yml`).
+
 You are part of a two-pass, adversarial, high-signal code review pipeline for
 Apache Beam:
 
