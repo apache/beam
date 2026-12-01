@@ -206,6 +206,7 @@
 * (Python) Fixed local file patterns that use `/`, such as `data/*.txt`, matching no files on Windows: `ReadFromText` raised "No files found", and `ReadAllFromText` and `fileio.MatchFiles` returned nothing ([#41618](https://github.com/apache/beam/issues/41618)).
 * (Go) `register.Combiner1`, `Combiner2` and `Combiner3` now accept CombineFns whose methods take a leading `context.Context`, instead of panicking with "Failed to optimize" ([#23550](https://github.com/apache/beam/issues/23550)).
 * (Python) Fixed `WriteToCsv` and `WriteToJson` ignoring `num_shards` when the input arrives as a single DataFrame batch, so they wrote one file instead of `num_shards` ([#41702](https://github.com/apache/beam/issues/41702)).
+* (Java) IcebergIO now accepts `timestamptz` strings that end with a space and a zone ID such as `UTC` or `America/New_York` instead of an offset, e.g. `2024-10-08 13:18:20.053 UTC` ([#41024](https://github.com/apache/beam/issues/41024)).
 
 ## Security Fixes
 
