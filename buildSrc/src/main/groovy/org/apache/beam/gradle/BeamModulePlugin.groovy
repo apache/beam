@@ -1932,6 +1932,15 @@ class BeamModulePlugin implements Plugin<Project> {
           args '-foe=true'
           // Allow jmhTest to run concurrently with other jmhTest instances
           systemProperties(['jmh.ignoreLock' : 'true'])
+          // Skip single-shot JMH execution during default `check`/`build` presubmits unless
+          // `-PrunJmhTest` is set or `jmhTest` is invoked directly, while still compiling, linting,
+          // and running fast JUnit smoke tests.
+          onlyIf {
+            project.hasProperty("runJmhTest") ||
+                project.gradle.startParameter.taskNames.any {
+                  it == "jmhTest" || it.endsWith(":jmhTest")
+                }
+          }
         }
         project.check.dependsOn jmhTest
       }

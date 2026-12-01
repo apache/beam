@@ -63,13 +63,6 @@ jmhTest {
         jvmArgs '-javaagent:' + it
     }
     jvmArgs jammAddOpens
-    // Skip single-shot JMH execution during default `check`/`build` presubmits unless
-    // `-PrunJmhTest` is set or `jmhTest` is invoked directly, while still compiling, linting,
-    // and running fast JUnit smoke tests.
-    onlyIf {
-        project.hasProperty("runJmhTest") ||
-            gradle.startParameter.taskNames.any { it.endsWith("jmhTest") }
-    }
 }
 
 test {
