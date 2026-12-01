@@ -52,7 +52,7 @@ import org.testcontainers.couchbase.CouchbaseContainer;
 
 /** Reads from a single-node Couchbase Server started by Testcontainers. */
 @RunWith(JUnit4.class)
-public class CouchbaseIOReadTest {
+public class CouchbaseIOReadIT {
 
   private static final String BUCKET = "beam";
   private static final String SCOPE = "app";

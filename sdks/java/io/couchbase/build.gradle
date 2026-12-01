@@ -26,8 +26,8 @@ dependencies {
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation library.java.couchbase_java_client
   // Same versions as java-client's transitive dependencies; used directly in ReadFn and WriteFn.
-  implementation "io.projectreactor:reactor-core:3.6.9"
-  implementation "org.reactivestreams:reactive-streams:1.0.4"
+  implementation library.java.reactor_core
+  implementation library.java.reactive_streams
   implementation library.java.jackson_databind
   implementation library.java.vendored_guava_32_1_2_jre
   testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
@@ -37,3 +37,5 @@ dependencies {
   testRuntimeOnly library.java.slf4j_jdk14
   testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
 }
+
+enableJavaPerformanceTesting()

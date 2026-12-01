@@ -47,7 +47,7 @@ import org.testcontainers.couchbase.CouchbaseContainer;
 
 /** Writes to a single-node Couchbase Server started by Testcontainers. */
 @RunWith(JUnit4.class)
-public class CouchbaseIOWriteTest {
+public class CouchbaseIOWriteIT {
 
   private static final String BUCKET = "beam";
   private static final String SCOPE = "app";
@@ -105,7 +105,7 @@ public class CouchbaseIOWriteTest {
     return CouchbaseIO.<String>write()
         .withConnectionConfiguration(config)
         .withIdFn((String id) -> id)
-        .withContentFn(CouchbaseIOWriteTest::content);
+        .withContentFn(CouchbaseIOWriteIT::content);
   }
 
   private static void assertWritten(Collection collection, List<String> ids) {
