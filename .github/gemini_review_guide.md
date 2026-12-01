@@ -86,37 +86,52 @@ race, and missing or brittle test. Do **not** output JSON in Pass 1.
 2. Read the full surrounding functions, classes, and helpers for every modified
    file in `pr_context/head_files/<path>` (comparing against `repo/<path>` where
    helpful). Never review 3-line diff hunks in isolation.
+3. For large untouched files in `repo/`, use `grep_search` first to locate
+   exact definitions/callers and pass `start_line` and `end_line` to `read_file`
+   instead of reading multi-thousand-line files repeatedly (preserving context
+   clarity for exact symbol names and line numbers).
 
 ### Step 1.2: Mandatory 8-Bucket Adversarial Audit
 Assume the PR contains subtle bugs or invariant gaps until proven otherwise.
 Actively test concrete failure hypotheses across **all 8 buckets** using
-`grep_search` and `read_file` in `repo/` and `pr_context/head_files/`:
+`grep_search` and `read_file` in `repo/` and `pr_context/head_files/`. Never
+mark a relevant bucket `Verified Clean` without naming the specific failure
+scenario you tested and why the code prevents it:
 
 1. **Claim, comment & changelog audit:**
    - Test every factual claim in added/edited comments, docstrings,
      `CHANGES.md`, and the PR body against the actual code and sibling
      SDKs/modules (e.g., claims that a nested case "still fails", matches
      another SDK's conversion rules, causes "no behavior change" for other
-     backends, or lists all affected public coders/APIs).
+     backends, or enumerates *all* affected public composite/wrapper coders
+     and APIs — not just the inner coder).
 2. **End-to-end pipeline, passthrough & wrapper paths:**
    - Trace beyond the modified helper into full producer-to-consumer pipelines
-     (`Read | Write`, fused stages, vectorized/batch passthrough where
-     converter equality or schema checks may skip casting/conversion and crash
-     downstream writers).
+     (`Read | Write`, fused stages). Specifically check whether vectorized or
+     batch passthrough compares converter equality (e.g., `BatchConverter`
+     equality checking only `(element_type, batch_type)` rather than the
+     underlying Arrow/wire schema) and forwards un-cast producer batches
+     (different timestamp unit/timezone, date width, or nullability) directly
+     into a downstream writer that expects a canonical schema.
    - Trace wrapper coders/types that compose a changed coder, cross-language /
      YAML schema transform providers, `:jmh` benchmarks (`Setup(Level.Trial)`
      vs. `Setup(Level.Iteration)`), and sibling implementations (e.g.,
      `openai_inference.py` / `gemini_inference.py` / `anthropic_inference.py`,
      Flink `1.x` vs. `2.0`, Python vs. Java equivalents).
 3. **Recursive/nested types, subclass traps & global registries:**
-   - Trace nested/container types (`list`/`array`, `map`, `struct`/`Row`) as
-     well as top-level values.
+   - Trace nested/container types (`list`/`array`, `map`, `struct`/`Row`)
+     separately on **both** `produce`/`encode` and `explode`/`decode` — never
+     assume top-level conversion covers nested fields, and verify whether
+     nested reads silently yield the wrong runtime type (e.g., `datetime`
+     instead of Beam `Timestamp`, breaking downstream coders) instead of
+     failing fast.
    - Check Python/Java subclass traps (e.g., `datetime.datetime` is a subclass
      of `datetime.date`, so `isinstance(v, datetime.date)` silently accepts
      datetimes and drops time-of-day/tz; `typing.runtime_checkable` `Protocol`s
      with non-method attributes raise `TypeError` on `issubclass()`).
    - Check global type/coder registry overrides (e.g., parameterized logical
-     types overriding default `typing_to_runner_api` / coder mappings).
+     types overriding default `typing_to_runner_api` / coder mappings when
+     registered globally).
 4. **String, URL & config parsing and option precedence:**
    - Check `.contains()`, `.split()`, prefix/suffix, or regex parsing of URLs,
      connection properties, or flag strings for false positives (repeated or
@@ -131,16 +146,25 @@ Actively test concrete failure hypotheses across **all 8 buckets** using
      `error_handler` + `with_exception_handling`; explicit default vs. unset /
      env fallback).
 5. **Cross-API contract consistency & boundary inputs:**
-   - Compare validation (`validate()`), transform expansion (`expand()`), and
-     underlying builders (`with*`) on boundary inputs: `null`/`None`, `""`,
-     whitespace-only strings/env vars, `0`, `-1`, `Integer.MIN_VALUE`,
-     `NaN`/`Infinity`, non-target database/backend types (`jdbcType`),
-     sub-microsecond or `precision > 6` timestamps, timezone-naive vs.
-     timezone-aware timestamps, precision/unit truncation, `int16`/`int32`/
-     `int64` narrowing or overflow, `null` map keys (`HashMap` bucket 0 vs.
-     `Iterables.getFirst(..., null)`), zero-byte coders, size-0 elements,
-     symlinks / relative paths / trailing slashes / case sensitivity / reserved
-     identifiers / SQL or JSON escaping, and duplicate or out-of-order signals.
+   - Explicitly compare validation (`validate()`), transform expansion
+     (`expand()`), and underlying builders (`with*`) across boundary inputs:
+     `null`/`None`, `""`, whitespace-only strings/env vars, `0`, `-1`,
+     `Integer.MIN_VALUE`, `NaN`/`Infinity`, non-target database/backend types
+     (e.g., accepting a dialect-specific sentinel such as `Integer.MIN_VALUE`
+     for unrelated backends where it changes ignored behavior into a runtime
+     error), `precision > 6` or sub-microsecond timestamps (e.g., accessing
+     `.micros` without rounding/converting whole-microsecond values with higher
+     precision), timezone-naive vs. timezone-aware timestamps, precision/unit
+     truncation, `int16`/`int32`/`int64` narrowing or overflow, `null` map keys
+     (`HashMap` bucket 0 vs. `Iterables.getFirst(..., null)`), zero-byte
+     coders, size-0 elements, symlinks / relative paths / trailing slashes /
+     case sensitivity / reserved identifiers / SQL or JSON escaping, and
+     duplicate or out-of-order signals.
+   - Check coder and JSON serialization edge cases: unchecked exceptions (e.g.,
+     `IllegalArgumentException` escaping `Coder.decode` instead of
+     `CoderException`), JSON libraries dropping `null` map values or decoding
+     untyped numbers as `BigDecimal`, shallow mutable field aliasing, and
+     avoidable throwaway wrapper allocations in hot `decode()` paths.
 6. **Serialization, wire format & silent update compatibility:**
    - Check wire/coder compatibility across Java/Python/Go and streaming updates.
    - Remember that Java's default `serialVersionUID` and
@@ -154,20 +178,26 @@ Actively test concrete failure hypotheses across **all 8 buckets** using
      backends (`ChangelogKeyedStateBackend`), plus Python pickling (closures
      capturing `self`).
 7. **Concurrency, lock ownership, control flow & failure unwinding:**
-   - Use `grep_search` in `repo/` to find *every* caller of modified methods
-     and every reader/writer of touched fields.
-   - Distinguish locked paths (`synchronized (this)`,
-     `RestrictionTrackers.observe`) from unlocked/async callers (`onResponse`,
-     `trySplit`, `getProgress`, async callbacks, background flush/timer
-     threads).
-   - Check ignored return values of `map.remove(k)` / `set.remove(k)` /
-     `future.cancel(...)` when another thread may already have claimed or
-     completed the entry (causing double-completion or double-abort).
-   - In multi-chunk or multi-batch loops, trace what happens if chunk 0
-     succeeds (or receives an early server response) and chunk 1+ throws, and
-     what happens to queued successor batches behind a failed send.
-   - Check resource cleanup on *every* `Throwable` path (`close()` catching
-     `Throwable` and calling `addSuppressed` rather than only catching
+   - Whenever a PR modifies locks, `ConcurrentHashMap`/pending maps, async
+     streams, or retry/batch queues, explicitly trace all three sub-checks:
+     (a) Use `grep_search` in `repo/` to list *every* caller of modified
+         methods and every reader/writer of touched fields, noting which paths
+         hold locks (`synchronized (this)`, `RestrictionTrackers.observe`) vs.
+         which run unlocked (`onResponse`, `onError`, `trySplit`,
+         `getProgress`, async callbacks, background flush/timer threads).
+     (b) Inspect *every* `map.remove(k)` / `set.remove(k)` / `future.cancel()`
+         whose return value is ignored: trace what happens when an unlocked
+         thread (such as `onResponse`) removes/completes `k` mid-flight (for
+         example after chunk 0 of a multi-chunk request is sent and before
+         chunk 1+ throws), and check whether the caller unconditionally calls
+         `abort()` / fails an already-completed request (double-completion or
+         double-abort).
+     (c) In multi-batch queues, trace queued successor batches/waiters behind a
+         failed send when the send fails with a non-shutdown exception (can
+         successor batches be orphaned or receive a misleading shutdown
+         exception?).
+   - Also check resource cleanup on *every* `Throwable` path (`close()`
+     catching `Throwable` and calling `addSuppressed` rather than only catching
      `IOException`), shared mutable objects across retries/bundles (e.g.,
      `inference_args.pop(...)`, reusable `ElementByteSizeObserver`s), and any
      `assert`, `checkState`, state reset, or counter decrement left behind in
@@ -198,19 +228,28 @@ Actively test concrete failure hypotheses across **all 8 buckets** using
      `gcloud storage` instead of deprecated legacy GCS CLI tools.
    - **Tests, formatting & repo state:** Report concrete formatter/linter diffs
      from `pr_context/static_checks.txt`, missing unit tests for core new
-     branches / wrapper types / end-to-end paths, brittle timing/sleep-based or
-     1ms-window concurrency tests, hardcoded shard counts for `num_shards=0`,
-     merge conflicts (`mergeable == false` / `mergeable_state == "dirty"`),
-     failed checks in `pr_context/checks.json`, and overlapping recent commits
-     in `pr_context/recent_history.txt`.
+     branches, wrapper-coder round-trips, two distinct non-null values of a new
+     field, partitioned vs. unpartitioned parity, and end-to-end `Read | Write`
+     paths with non-canonical input schemas; brittle timing/sleep-based or
+     short-window (e.g., 1ms fixed-attempt) concurrency tests; hardcoded shard
+     counts for `num_shards=0`; merge conflicts (`mergeable == false` /
+     `mergeable_state == "dirty"`); failed checks in `pr_context/checks.json`;
+     and overlapping recent commits in `pr_context/recent_history.txt`.
 
 ### Step 1.3: Pass 1 Markdown Output Format
+Before writing your final Markdown output, **re-read the exact lines in
+`pr_context/head_files/`** for every finding you plan to include so every
+helper name, variable name, line number, and quoted snippet is copied verbatim
+(never paraphrase or recall identifiers from memory).
+
 Output **only** structured Markdown with these exact three sections:
 
 1. `## Verified Audit Table` — A Markdown table with columns
    `| Bucket | Status | Files & Symbols Checked | Brief Evidence |` covering all
-   8 buckets (`Status` = `Finding`, `Verified Clean`, or `N/A`). Never skip a
-   bucket without stating what you inspected or why it is `N/A`.
+   8 buckets using their **exact titles** from Step 1.2 (`Status` = `Finding`,
+   `Verified Clean`, or `N/A`). Never invent alternative bucket titles or skip
+   a bucket without stating what concrete scenario you tested or why it is
+   `N/A`.
 2. `## Candidate Findings` — Numbered subsections (`### Finding 1: <title>`)
    sorted from highest to lowest severity. Include every plausible, code-backed
    bug, compatibility hazard, claim mismatch, contract gap, or test issue (do
@@ -246,24 +285,35 @@ Read:
 4. `pr_context/valid_lines.json`
 
 ### Step 2.2: Verification & Filtering Rules
-1. **Re-read exact code for every candidate:** Open the cited files in
-   `pr_context/head_files/` and `repo/` at the exact line numbers. Confirm
-   statement ordering, variable names, lock ownership, types, defaults, and
-   control flow match word-for-word.
-   - **Drop** any candidate that is refuted by the code, purely speculative
-     without a concrete failure path, or a stylistic preference on a valid
-     idiom (e.g., `assert x is not None` used for `mypy` type narrowing in
-     `unittest`).
+1. **Re-read exact code for every candidate (and recover misnamed symbols):**
+   Open the cited files in `pr_context/head_files/` and `repo/` at the exact
+   line numbers. Confirm statement ordering, variable names, lock ownership,
+   types, defaults, and control flow match word-for-word.
+   - **Recover real bugs behind misnamed helpers:** If a Pass 1 candidate cites
+     a misremembered helper name or slightly shifted line number, do **not**
+     dismiss it solely for the symbol mismatch — inspect the actual modified
+     code for that underlying failure mode. If the underlying bug is real,
+     rewrite the finding with the exact verified symbol names, line numbers,
+     and code quotes from `pr_context/head_files/`.
+   - **Drop** any candidate whose *underlying* failure mode is refuted by the
+     code, purely speculative without a concrete failure path, or a stylistic
+     preference on a valid idiom (e.g., `assert x is not None` used for `mypy`
+     type narrowing in `unittest`).
    - If a finding depends on third-party library behavior whose source is not
      in `repo/`, keep it only when that behavior is well-established and state
      the assumption explicitly rather than guessing internal details.
-   - **Keep** every proven bug, silent compatibility break, inaccurate
-     comment/claim, contract mismatch, parsing edge case, concurrency race, and
-     meaningful test gap. Do **not** drop verified `🟡 Medium` or `🟢 Nit`
-     findings simply to produce fewer comments or an empty review.
-   - If Pass 1 marked a clearly relevant audit bucket as unchecked or shallow,
-     do a quick targeted check in `pr_context/head_files/` / `repo/` before
-     finalizing.
+   - **Keep verified `🟡 Medium` and `🟢 Nit` findings:** Keep every proven
+     bug, silent compatibility break, inaccurate or incomplete comment /
+     `CHANGES.md` breaking-change note, cross-API / non-target-dialect contract
+     mismatch, unchecked exception escaping a coder, avoidable allocation in a
+     hot `decode()` path, parsing edge case, concurrency race, and meaningful
+     test gap (e.g., missing wrapper-coder, partitioned-path, or end-to-end
+     tests). Do **not** prune real verified medium/nit findings just to produce
+     fewer comments.
+   - **Independent gap check (up to 5 targeted checks):** If Pass 1 marked a
+     clearly relevant audit bucket `Verified Clean` with thin evidence (or used
+     non-standard bucket titles), check the highest-risk hotspot directly in
+     `pr_context/head_files/` and `repo/` before finalizing.
 2. **Deduplicate against `pr_context/threads.json` without anchoring:**
    - Existing human or bot threads are **not** exhaustive — keep every *new*
      verified finding even when a human reviewer already approved the PR or
