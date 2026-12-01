@@ -200,17 +200,17 @@ func (d *TentativeData) AppendMultimapState(stateID LinkID, wKey, uKey, mapKey, 
 //
 // The stateID has the Transform and Local fields populated, for the Transform and UserStateID respectively.
 func (d *TentativeData) ClearMultimapState(stateID LinkID, wKey, uKey, mapKey []byte) {
-	kMap := d.clearState(stateID, wKey)
-	if kMap == nil {
+	kmap := d.clearState(stateID, wKey)
+	if kmap == nil {
 		return
 	}
-	userMap, ok := kMap[string(uKey)]
+	userMap, ok := kmap[string(uKey)]
 	if !ok || userMap.Multimap == nil {
 		return
 	}
 	delete(userMap.Multimap, string(mapKey))
-	// Keep uKey in kMap so PersistBundle overwrites the stage state.
-	kMap[string(uKey)] = userMap
+	// userMap.Multimap is a map reference, so delete updates kmap in place.
+	// Keep uKey in kmap so PersistBundle overwrites the stage state.
 	slog.Debug("State() Multimap.Clear", slog.Any("StateID", stateID), slog.Any("UserKey", uKey), slog.Any("Window", wKey))
 }
 
