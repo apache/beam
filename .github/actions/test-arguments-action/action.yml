@@ -78,12 +78,39 @@ runs:
         echo arguments=$DEFAULT_ARGUMENTS >> $GITHUB_OUTPUT
     - name: Group arguments
       shell: bash
+      env:
+        TEST_LANGUAGE: ${{ inputs.test-language }}
       run: |
+        UTC_DATE=$(date -u +%Y-%m-%d)
         PATHS=($(echo "${{ inputs.argument-file-paths }}" | tr '\n' ' '))
         for index in "${!PATHS[@]}"; do
           CONFIG=$(grep -v "^#.*" ${PATHS[index]})
           ARGUMENTS=$(echo "${{ steps.default_arguments.outputs.arguments }} ${{ inputs.arguments }} $CONFIG" | tr '\n' ' ')
           ARGUMENTS="${ARGUMENTS% }"
+          # Scope shared Java DataflowRunner staging directories by UTC date (mirroring
+          # TestDataflowRunner in #41258) so cached JARs stay well under the 14-day GCS
+          # lifecycle deletion threshold.
+          if [[ "$TEST_LANGUAGE" == "java" ]]; then
+            read -ra arg_tokens <<< "$ARGUMENTS"
+            is_dataflow=false
+            has_staging=false
+            staging_base=""
+            for tok in "${arg_tokens[@]}"; do
+              case "$tok" in
+                --runner=DataflowRunner) is_dataflow=true ;;
+                --stagingLocation|--stagingLocation=*) has_staging=true ;;
+                --tempLocation=gs://*) staging_base="${tok#--tempLocation=}" ;;
+                --tempRoot=gs://*)
+                  if [[ -z "$staging_base" ]]; then
+                    staging_base="${tok#--tempRoot=}"
+                  fi
+                  ;;
+              esac
+            done
+            if [[ "$is_dataflow" == "true" && "$has_staging" == "false" && -n "$staging_base" ]]; then
+              ARGUMENTS="$ARGUMENTS --stagingLocation=${staging_base%/}/staging-${UTC_DATE}"
+            fi
+          fi
           if ${{ inputs.test-type == 'performance' }}; then
             arguments=""
             read -ra args <<< "$ARGUMENTS"
