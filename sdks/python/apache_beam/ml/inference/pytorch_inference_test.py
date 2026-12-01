@@ -284,14 +284,16 @@ class PytorchRunInferenceTest(unittest.TestCase):
 
     cuda = torch.device('cuda')
     cpu = torch.device('cpu')
-    with mock.patch.object(
-        pytorch_inference, '_cuda_device_is_usable', return_value=False):
+    with mock.patch.object(pytorch_inference,
+                           '_cuda_device_is_usable',
+                           return_value=False):
       self.assertEqual(
           pytorch_inference._resolve_device(stateless_model, cuda), cpu)
       self.assertEqual(
           pytorch_inference._resolve_device(FakeProxy(), cuda), cpu)
-    with mock.patch.object(
-        pytorch_inference, '_cuda_device_is_usable', return_value=True):
+    with mock.patch.object(pytorch_inference,
+                           '_cuda_device_is_usable',
+                           return_value=True):
       self.assertEqual(
           pytorch_inference._resolve_device(stateless_model, cuda), cuda)
       self.assertEqual(
