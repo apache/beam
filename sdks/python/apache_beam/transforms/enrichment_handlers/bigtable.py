@@ -129,8 +129,6 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     try:
       if self._row_key_fn:
         row_key = self._row_key_fn(request)
-        # A custom fn can return None, or bytes whose text is needed when the
-        # Bigtable row is missing. Do not leave row_key_str empty in that case.
         if row_key is None:
           self._handle_empty_row(str(None))
           return request, beam.Row()
@@ -141,15 +139,11 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           row_key = row_key_str.encode(self._encoding)
       else:
         request_dict = request._asdict()
-        # Scope KeyError to field lookup so failures inside a custom
-        # row_key_fn are not rewritten as "row_key not found...".
         try:
           row_key_value = request_dict[self._row_key]
         except KeyError:
           raise KeyError(
               'row_key %s not found in input PCollection.' % self._row_key)
-        # None join keys must not be coerced via str(None) -> 'None', which
-        # would query Bigtable for the literal key b'None'.
         if row_key_value is None:
           self._handle_empty_row(str(None))
           return request, beam.Row()
@@ -189,5 +183,4 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     a request made to `Bigtable`."""
     if self._row_key_fn:
       return "row_key: %s" % str(self._row_key_fn(request))
-    # Use %r so None and the literal string "None" do not collide.
     return "%s: %r" % (self._row_key, request._asdict()[self._row_key])

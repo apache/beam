@@ -106,8 +106,7 @@ class TestBigTableEnrichmentHandler(unittest.TestCase):
     handler._table.read_row.return_value = None
     with self.assertLogs(level='WARNING') as logs:
       _, response = handler(beam.Row(user_id=1))
-    handler._table.read_row.assert_called_once_with(
-        b'user-1', filter_=mock.ANY)
+    handler._table.read_row.assert_called_once_with(b'user-1', filter_=mock.ANY)
     self.assertEqual(response, beam.Row())
     self.assertTrue(any('row_key: user-1' in msg for msg in logs.output))
 
@@ -119,8 +118,8 @@ class TestBigTableEnrichmentHandler(unittest.TestCase):
         row_key_fn=lambda request: None,
         exception_level=ExceptionLevel.RAISE)
     handler._table = mock.MagicMock()
-    with self.assertRaisesRegex(
-        ValueError, 'no matching row found for row_key: None'):
+    with self.assertRaisesRegex(ValueError,
+                                'no matching row found for row_key: None'):
       handler(beam.Row(user_id=1))
     handler._table.read_row.assert_not_called()
 
