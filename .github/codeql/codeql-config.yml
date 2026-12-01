@@ -5,22 +5,19 @@
 # (the "License"); you may not use this file except in compliance with
 # the License.  You may obtain a copy of the License at
 #
-#    http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-    
-# Service Account Keys
-# This file contains the service account for the project, the account id
-# and the users authorized to use it
-# service_accounts:
-# - account_id: account_id
-#   display_name: account_@project_id.iam.gserviceaccount.com
-#   authorized_users:
-#     - email: "user1@google.com"
-#     - email: "user2@google.com"
 
-service_accounts: []
+name: "Apache Beam CodeQL Config"
+
+# Exclude integration-test scaffolding and test-only helper files whose source
+# roots are not automatically recognized as test code by CodeQL.
+paths-ignore:
+  - 'it/**'
+  - '**/test_utils.py'
+  - '**/*_test*.py'
