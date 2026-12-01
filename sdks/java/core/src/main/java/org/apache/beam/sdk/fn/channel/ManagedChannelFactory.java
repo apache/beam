@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.fn.channel;
 
+import com.google.common.collect.ImmutableList;
 import java.net.SocketAddress;
 import java.util.Collections;
 import java.util.List;
@@ -30,7 +31,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.EpollDomainSoc
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.EpollEventLoopGroup;
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.EpollSocketChannel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.unix.DomainSocketAddress;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** A Factory which creates {@link ManagedChannel} instances. */
 public class ManagedChannelFactory {

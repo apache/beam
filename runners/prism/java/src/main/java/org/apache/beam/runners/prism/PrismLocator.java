@@ -17,10 +17,12 @@
  */
 package org.apache.beam.runners.prism;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.Strings;
+import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -35,8 +37,6 @@ import java.util.function.BiConsumer;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.apache.beam.sdk.util.ReleaseInfo;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
 /**
  * Locates a Prism executable based on a user's default operating system and architecture
@@ -205,8 +205,7 @@ class PrismLocator {
   }
 
   private static String getNameWithoutExtension(String path) {
-    return org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Files
-        .getNameWithoutExtension(path);
+    return com.google.common.io.Files.getNameWithoutExtension(path);
   }
 
   private String buildFileName() {

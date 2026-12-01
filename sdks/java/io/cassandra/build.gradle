@@ -18,7 +18,6 @@
 
 plugins { id 'org.apache.beam.module' }
 
-// Do not relocate guava to avoid issues with Cassandra's version.
 applyJavaNature(
   automaticModuleName: 'org.apache.beam.sdk.io.cassandra',
 )
@@ -40,7 +39,7 @@ configurations.testRuntimeClasspath {
 }
 
 dependencies {
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation library.java.slf4j_api
   implementation library.java.cassandra_driver_core
