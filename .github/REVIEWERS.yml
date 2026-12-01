@@ -45,6 +45,14 @@ labels:
       - damccorm
       - kennknowles
     exclusionList: []
+  - name: Rust
+    priority: 2
+    reviewers:
+      - chamikaramj
+      - jrmccluskey
+      - kennknowles
+      - prodriguezdefino
+    exclusionList: []
   - name: spanner
     priority: 1
     reviewers:
