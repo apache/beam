@@ -69,10 +69,12 @@ Read `pr_context/metadata.json`, `pr_context/pr.diff` (and
 
 - If `mergeable` is `false` or `mergeable_state` is `"dirty"`, mention the merge
   conflict briefly in the summary.
-- On re-reviews (`last_gemini_review_sha` is non-null): check whether prior
-  open review threads were actually addressed in the new commits, and **do not
-  re-post duplicates** of active, unresolved inline threads that still apply
-  unchanged (reference them briefly in the summary instead).
+- On re-reviews (`last_gemini_review_sha` is non-null): perform a fresh,
+  independent evaluation of the full PR diff rather than echoing prior bot
+  assessments. Check whether prior open inline threads were actually addressed
+  in the new commits, and **do not re-post duplicates** of active, unresolved
+  inline threads that still apply unchanged (reference them briefly in the
+  summary instead).
 
 ### 2. Inspect Surrounding Code (Never Review Hunks in Isolation)
 - Read the full surrounding functions/classes in `pr_context/head_files/<path>`

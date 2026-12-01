@@ -376,14 +376,21 @@ jobs:
             }
 
             const threadsPayload = {
-              reviews: reviews.map(r => ({
-                id: r.id,
-                user: r.user?.login || null,
-                state: r.state,
-                commit_id: r.commit_id,
-                submitted_at: r.submitted_at,
-                body: truncateText(String(r.body || ''), 4000, 'review body'),
-              })),
+              reviews: reviews.map(r => {
+                const isPriorGeminiBot =
+                  r.user?.login === 'github-actions[bot]' &&
+                  typeof r.body === 'string' &&
+                  r.body.includes('/gemini review');
+                return {
+                  id: r.id,
+                  user: r.user?.login || null,
+                  state: r.state,
+                  commit_id: r.commit_id,
+                  submitted_at: r.submitted_at,
+                  // Omit prior bot summary prose so re-reviews analyze independently without parroting.
+                  body: isPriorGeminiBot ? null : truncateText(String(r.body || ''), 4000, 'review body'),
+                };
+              }),
               inline_comments: reviewComments.map(c => ({
                 id: c.id,
                 in_reply_to_id: c.in_reply_to_id || null,
@@ -581,6 +588,7 @@ jobs:
           } > pr_context/static_checks.tmp
           head -c 40000 pr_context/static_checks.tmp > pr_context/static_checks.txt
           rm -f pr_context/static_checks.tmp
+          grep '^## ' pr_context/static_checks.txt || true
 
       - name: Setup Node.js
         if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
@@ -606,7 +614,7 @@ jobs:
 
           PR_URL="https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
 
-          # Strictly read-only local tools over trusted repo/ and pre-fetched pr_context/.
+          # Strictly read-only local tool allowlist over trusted repo/ and pre-fetched pr_context/.
           # No shell, no file writes, and no network/web_fetch access.
           mkdir -p .gemini
           cat << 'EOF' > .gemini/settings.json
@@ -620,14 +628,6 @@ jobs:
                 "grep_search",
                 "glob",
                 "list_directory"
-              ],
-              "exclude": [
-                "run_shell_command",
-                "write_file",
-                "replace",
-                "web_fetch",
-                "google_web_search",
-                "save_memory"
               ]
             }
           }
@@ -673,6 +673,7 @@ jobs:
 
           if jq -e . gemini_raw_output.json >/dev/null 2>&1; then
             jq -r '.response // ""' gemini_raw_output.json > gemini_response.txt
+            echo "Gemini CLI tool stats: $(jq -c '.stats.tools // {}' gemini_raw_output.json)"
           else
             cp gemini_raw_output.json gemini_response.txt
           fi
