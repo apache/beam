@@ -1070,7 +1070,7 @@ E.g. when expanding a filepattern into files, log what the filepattern was and h
 &lt;/ul>
 &lt;/li>
 &lt;li>Mock out the interactions with third-party systems, or better, use &lt;a href="https://martinfowler.com/articles/mocksArentStubs.html">&amp;ldquo;fake&amp;rdquo;&lt;/a> implementations when available. Make sure that the mocked-out interactions are representative of all interesting cases of the actual behavior of these systems.&lt;/li>
-&lt;li>To unit test &lt;code>DoFn&lt;/code>s, &lt;code>CombineFn&lt;/code>s, and &lt;code>BoundedSource&lt;/code>s, consider using &lt;code>DoFnTester&lt;/code>, &lt;code>CombineFnTester&lt;/code>, and &lt;code>SourceTestUtils&lt;/code> respectively which can exercise the code in non-trivial ways to flesh out potential bugs.&lt;/li>
+&lt;li>To unit test &lt;code>DoFn&lt;/code>s, run them in a &lt;code>TestPipeline&lt;/code> and check their output with &lt;code>PAssert&lt;/code>. For &lt;code>CombineFn&lt;/code>s and &lt;code>BoundedSource&lt;/code>s, consider using &lt;code>CombineFnTester&lt;/code> and &lt;code>SourceTestUtils&lt;/code> respectively, which can exercise the code in non-trivial ways to flesh out potential bugs.&lt;/li>
 &lt;li>For transforms that work over unbounded collections, test their behavior in the presence of late or out-of-order data using &lt;code>TestStream&lt;/code>.&lt;/li>
 &lt;li>Tests must pass 100% of the time, including in hostile, CPU- or network-constrained environments (continuous integration servers). Never put timing-dependent code (e.g. sleeps) into tests. Experience shows that no reasonable amount of sleeping is enough - code can be suspended for more than several seconds.&lt;/li>
 &lt;li>For detailed instructions on test code organization, see the &lt;a href="https://cwiki.apache.org/confluence/display/BEAM/Contribution+Testing+Guide">Beam Testing Guide&lt;/a>.&lt;/li>
@@ -1832,6 +1832,15 @@ the &lt;code>ParDo&lt;/code>s and executed as above.&lt;/p>
 An explanation of how Beam pipelines are represented can be found
 &lt;a href="https://docs.google.com/presentation/d/1atu-QC_mnK2SaeLhc0D78wZYgVOX1fN0H544QmBi3VA">here&lt;/a>
 which compliment the &lt;a href="https://github.com/apache/beam/blob/master/model/pipeline/src/main/proto/org/apache/beam/model/pipeline/v1/beam_runner_api.proto">official proto declarations&lt;/a>.&lt;/p>
+&lt;p>When you walk the transforms of a pipeline proto, do not expect every transform
+to have a URN. A composite transform, such as the &lt;code>PAssert&lt;/code> composites that
+&lt;code>PAssert.thatSingleton&lt;/code> adds to a test pipeline, can have an empty URN in its
+spec and only lists its children in &lt;code>subtransforms&lt;/code>, and an unfused pipeline
+can have such composites among its root transforms. A runner that only wants
+the primitives can read them from the leaves, or fuse the pipeline first: in
+the Java SDK, &lt;code>GreedyPipelineFuser.fuse&lt;/code> returns a &lt;code>FusedPipeline&lt;/code> whose root
+transforms are executable stages and the remaining primitives such as &lt;code>Impulse&lt;/code>,
+&lt;code>Flatten&lt;/code> and &lt;code>GroupByKey&lt;/code>.&lt;/p>
 &lt;h2 id="testing-your-runner">Testing your runner&lt;/h2>
 &lt;p>The Beam Java SDK and Python SDK have suites of runner validation tests. The
 configuration may evolve faster than this document, so check the configuration
