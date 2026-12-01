@@ -130,7 +130,27 @@ fn displays_the_bounds_as_milliseconds() {
 }
 
 #[test]
-fn round_trips_through_its_coder() {
-    let t = Instant::from_millis(-42);
-    assert_eq!(Instant::decode(&t.encode().unwrap()).unwrap(), t);
+fn round_trips_through_its_coder_and_matches_varint_bytes() {
+    let cases: [(Instant, &[u8]); 5] = [
+        (Instant::EPOCH, &[0x00]),
+        (Instant::from_millis(1_000), &[0xE8, 0x07]),
+        (
+            Instant::from_millis(-1),
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+        ),
+        (
+            Instant::MIN,
+            &[0x89, 0xD8, 0xF2, 0xD0, 0xC5, 0xEC, 0xCE, 0xEF, 0xFF, 0x01],
+        ),
+        (
+            Instant::MAX,
+            &[0xF7, 0xA7, 0x8D, 0xAF, 0xBA, 0x93, 0xB1, 0x10],
+        ),
+    ];
+    for (instant, expected) in cases {
+        let encoded = instant.encode().unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(encoded, instant.as_millis().encode().unwrap());
+        assert_eq!(Instant::decode(&encoded).unwrap(), instant);
+    }
 }

@@ -21,16 +21,11 @@
 
 use std::fmt;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::coders::{
-    Coder, CoderError, CoderRegistry, Context, DefaultCoder, FieldMap, StateStreamReader,
-    VarIntCoder,
-};
-use crate::schema::Schema;
+use crate::coders::{Coder, CoderError, CoderRegistry, Context, DefaultCoder, VarIntCoder};
 
 /// A point in event or processing time, with millisecond precision.
 ///
@@ -154,7 +149,11 @@ impl fmt::Debug for Instant {
     }
 }
 
-/// Encodes the milliseconds as a varint.
+/// Encodes standalone `Instant` elements as 64-bit millisecond varints (`beam:coder:varint:v1`).
+///
+/// The Runner API defines no standard coder URN for timestamps, so standalone elements use the
+/// standard varint URN for native runner support. Timestamps inside `WindowedValue`, `Timer`,
+/// `IntervalWindow` and `millis_instant` row fields use the shifted 8-byte big-endian format.
 impl Coder<Instant> for VarIntCoder {
     fn urn(&self) -> &'static str {
         Coder::<i64>::urn(self)
@@ -171,6 +170,8 @@ impl Coder<Instant> for VarIntCoder {
 
 impl DefaultCoder for Instant {
     type Coder = VarIntCoder;
+    const CANONICAL_BYTES: bool = true;
+
     fn coder() -> Self::Coder {
         VarIntCoder
     }
@@ -183,13 +184,8 @@ impl DefaultCoder for Instant {
         i64::decode_element(reader).map(Self)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
+    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
+        i64::skip_nested(reader)
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {

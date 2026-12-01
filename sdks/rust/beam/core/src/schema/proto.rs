@@ -310,7 +310,7 @@ impl From<&SchemaOption> for proto::Option {
 impl TryFrom<proto::Option> for SchemaOption {
     type Error = SchemaError;
 
-    /// Keeps the value as it is. `TypedValue::value` checks it against the type.
+    /// Keeps the raw proto value unchanged so options from other SDKs round-trip losslessly.
     fn try_from(option: proto::Option) -> Result<Self, Self::Error> {
         let field_type = option.r#type.ok_or_else(|| {
             SchemaError::ProtoConversion(format!("Missing type for option {}", option.name))

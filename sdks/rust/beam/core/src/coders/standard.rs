@@ -20,10 +20,8 @@
 //! Standard primitive Beam coders and the wire helpers that the other coders share.
 
 use std::io::Write;
-use std::sync::Arc;
 
-use super::iterable::StateStreamReader;
-use super::traits::{Coder, CoderError, CoderRegistry, Context, DefaultCoder, FieldMap};
+use super::traits::{Coder, CoderError, CoderRegistry, Context, DefaultCoder};
 use super::{URN_BOOL, URN_BYTES, URN_DOUBLE, URN_STRING_UTF8, URN_VARINT};
 
 fn unexpected_eof(wanted: usize, left: usize) -> std::io::Error {
@@ -34,6 +32,7 @@ fn unexpected_eof(wanted: usize, left: usize) -> std::io::Error {
 }
 
 /// Splits the next `len` bytes off `reader` and returns them, borrowed.
+#[doc(hidden)]
 pub fn take_bytes<'a>(reader: &mut &'a [u8], len: usize) -> Result<&'a [u8], std::io::Error> {
     if reader.len() < len {
         return Err(unexpected_eof(len, reader.len()));
@@ -82,7 +81,7 @@ fn read_bytes(reader: &mut &[u8], context: Context) -> Result<Vec<u8>, CoderErro
     }
 }
 
-/// Coder for UTF-8 strings.
+/// Coder for UTF-8 strings (`beam:coder:string_utf8:v1`).
 #[derive(Clone, Debug, Default)]
 pub struct StringUtf8Coder;
 
@@ -121,15 +120,6 @@ impl DefaultCoder for String {
         StringUtf8Coder.decode(reader, Context::Nested)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
-    }
-
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
         let len = read_varint_len(reader)?;
         take_bytes(reader, len)?;
@@ -141,7 +131,7 @@ impl DefaultCoder for String {
     }
 }
 
-/// Coder for raw byte vectors.
+/// Coder for raw byte vectors (`beam:coder:bytes:v1`).
 #[derive(Clone, Debug, Default)]
 pub struct BytesCoder;
 
@@ -179,15 +169,6 @@ impl DefaultCoder for Vec<u8> {
         BytesCoder.decode(reader, Context::Nested)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
-    }
-
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
         let len = read_varint_len(reader)?;
         take_bytes(reader, len)?;
@@ -199,7 +180,8 @@ impl DefaultCoder for Vec<u8> {
     }
 }
 
-/// Coder for booleans, as one byte: 0 is false and 1 is true. Other values are an error.
+/// Coder for booleans (`beam:coder:bool:v1`), as one byte: 0 is false and 1 is true. Other
+/// values are an error.
 #[derive(Clone, Debug, Default)]
 pub struct BoolCoder;
 
@@ -243,15 +225,6 @@ impl DefaultCoder for bool {
         BoolCoder.decode(reader, Context::WholeStream)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
-    }
-
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
         BoolCoder.decode(reader, Context::WholeStream).map(|_| ())
     }
@@ -261,7 +234,7 @@ impl DefaultCoder for bool {
     }
 }
 
-/// Coder for 64-bit IEEE 754 floating-point values, big-endian.
+/// Coder for 64-bit IEEE 754 floating-point values, big-endian (`beam:coder:double:v1`).
 #[derive(Clone, Debug, Default)]
 pub struct DoubleCoder;
 
@@ -297,15 +270,6 @@ impl DefaultCoder for f64 {
 
     fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
         DoubleCoder.decode(reader, Context::WholeStream)
-    }
-
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
@@ -354,21 +318,17 @@ impl DefaultCoder for f32 {
         FloatCoder.decode(reader, Context::WholeStream)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
-    }
-
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
         registry.register_coder(URN_DOUBLE, Vec::new())
     }
 }
 
-/// Coder for 64-bit varints. A negative value encodes as its two's-complement `u64` (10 bytes).
+/// Coder for 64-bit varints (`beam:coder:varint:v1`). A negative value encodes as its
+/// two's-complement `u64` (10 bytes).
+///
+/// For `i32`, this coder encodes standalone `PCollection<i32>` elements under
+/// `beam:coder:varint:v1` (sign-extended to 64 bits). Beam Row `INT32` fields use a separate
+/// 32-bit zero-extended varint format inside `RowCoder`.
 #[derive(Clone, Debug, Default)]
 pub struct VarIntCoder;
 
@@ -387,6 +347,7 @@ impl VarIntCoder {
         }
     }
 
+    /// Writes the 64-bit varint encoding of `value` to `writer`.
     pub fn encode_varint(value: i64, writer: &mut impl Write) -> Result<(), std::io::Error> {
         let mut buf = [0u8; 10];
         let len = Self::encode_varint_bytes(value, &mut buf);
@@ -394,13 +355,14 @@ impl VarIntCoder {
     }
 
     /// Appends the 64-bit varint encoding of `value` to `out`.
+    #[doc(hidden)]
     pub fn encode_varint_to_vec(value: i64, out: &mut Vec<u8>) {
         let mut buf = [0u8; 10];
         let len = Self::encode_varint_bytes(value, &mut buf);
         out.extend_from_slice(&buf[..len]);
     }
 
-    /// Returns an error if the varint is longer than 64 bits.
+    /// Reads a 64-bit varint from `reader`. Returns an error if the varint is longer than 64 bits.
     pub fn decode_varint(reader: &mut &[u8]) -> Result<i64, std::io::Error> {
         let mut result: u64 = 0;
         let mut shift = 0;
@@ -460,15 +422,6 @@ impl DefaultCoder for i64 {
         Coder::<i64>::decode(&VarIntCoder, reader, Context::WholeStream)
     }
 
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
-    }
-
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
         VarIntCoder::decode_varint(reader)?;
         Ok(())
@@ -514,15 +467,6 @@ impl DefaultCoder for i32 {
 
     fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
         Coder::<i32>::decode(&VarIntCoder, reader, Context::WholeStream)
-    }
-
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
     }
 
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
@@ -572,15 +516,6 @@ impl DefaultCoder for () {
 
     fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
         UnitCoder.decode(reader, Context::Nested)
-    }
-
-    fn decode_whole_stream_with_context(
-        reader: &mut &[u8],
-        _schema: Option<&Arc<crate::schema::Schema>>,
-        _field_map: Option<&FieldMap>,
-        _state_reader: Option<&Arc<dyn StateStreamReader>>,
-    ) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::WholeStream)
     }
 
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {

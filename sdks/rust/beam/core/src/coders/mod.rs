@@ -28,8 +28,13 @@ pub use iterable::*;
 pub use standard::*;
 pub use traits::*;
 
+/// Standard Runner API URN for the bytes coder.
 pub const URN_BYTES: &str = "beam:coder:bytes:v1";
+/// Standard Runner API URN for the boolean coder.
 pub const URN_BOOL: &str = "beam:coder:bool:v1";
+/// Standard Runner API URN for the UTF-8 string coder.
 pub const URN_STRING_UTF8: &str = "beam:coder:string_utf8:v1";
+/// Standard Runner API URN for the 64-bit varint coder.
 pub const URN_VARINT: &str = "beam:coder:varint:v1";
+/// Standard Runner API URN for the 64-bit IEEE 754 double coder.
 pub const URN_DOUBLE: &str = "beam:coder:double:v1";
