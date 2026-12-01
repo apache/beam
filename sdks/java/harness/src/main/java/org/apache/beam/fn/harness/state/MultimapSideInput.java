@@ -20,13 +20,9 @@ package org.apache.beam.fn.harness.state;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import java.io.IOException;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
-import java.util.RandomAccess;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
@@ -45,6 +41,10 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 
 /**
  * An implementation of a multimap side input that utilizes the Beam Fn State API to fetch values.
+ *
+ * <p>Thread-safe: all fields except {@link #bulkReadResult} are {@code final}, and {@link
+ * #bulkReadResult} is published via double-checked locking (writes serialized by {@code this},
+ * lock-free {@code volatile} reads in {@link #get(Object)}).
  */
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
@@ -53,7 +53,6 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 public class MultimapSideInput<K, V> implements MultimapView<K, V> {
 
   private static final int BULK_READ_SIZE = 100;
-  private static final int WEIGH_SAMPLE_LIMIT = 64;
 
   private enum BulkReadCacheKey {
     INSTANCE
@@ -95,6 +94,8 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
   private final StateRequest keysRequest;
   private final Coder<K> keyCoder;
   private final Coder<V> valueCoder;
+  // Writes are serialized in synchronized loadOrGetBulkRead(); volatile for lock-free DCL reads in
+  // get(K) (so @GuardedBy("this") cannot be used here without triggering ErrorProne [GuardedBy]).
   private volatile CachedBulkRead<V> bulkReadResult;
   private final boolean useBulkRead;
 
@@ -200,13 +201,27 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
               KvCoder.of(keyCoder, IterableCoder.of(valueCoder)),
               new StateFetchingIterators.LazyBlockingStateFetchingIterator(
                   beamFnStateClient, bulkReadRequest));
+      long entriesWeight = 0L;
       while (bulkRead.size() < BULK_READ_SIZE && entries.hasNext()) {
         KV<K, Iterable<V>> entry = entries.next();
-        bulkRead.put(
-            keyCoder.structuralValue(entry.getKey()), toUnmodifiableIterable(entry.getValue()));
+        Object structuralKey = keyCoder.structuralValue(entry.getKey());
+        Iterable<V> rawValues = entry.getValue();
+        // Weigh rawValues before wrapping with Iterables.unmodifiableIterable so Caches.weigh()
+        // checks Weighted and hits its RandomAccess list fast paths rather than falling back to
+        // jamm. Includes ~32B HashMap.Node + ~16B UnmodifiableIterable wrapper overhead.
+        entriesWeight = LongMath.saturatedAdd(entriesWeight, 48L);
+        entriesWeight = LongMath.saturatedAdd(entriesWeight, Caches.weigh(structuralKey));
+        entriesWeight = LongMath.saturatedAdd(entriesWeight, Caches.weigh(rawValues));
+        bulkRead.put(structuralKey, Iterables.unmodifiableIterable(rawValues));
       }
       boolean complete = !entries.hasNext();
-      reader = new CachedBulkRead<>(bulkRead, complete, weighBulkRead(bulkRead));
+      int size = bulkRead.size();
+      int tableCapacity =
+          size == 0 ? 0 : Integer.highestOneBit(Math.max(16, (size * 4) / 3) * 2 - 1);
+      // CachedBulkRead + HashMap base (~96 B) + Node[] table (next power of 2 >= size / 0.75).
+      long totalWeight =
+          LongMath.saturatedAdd(96L + (long) tableCapacity * Caches.REFERENCE_SIZE, entriesWeight);
+      reader = new CachedBulkRead<>(bulkRead, complete, totalWeight);
       bulkReadCache.put(BulkReadCacheKey.INSTANCE, reader);
     } catch (Exception exn) {
       // Do not publish partial/failed bulk reads to the shared cache.
@@ -214,66 +229,6 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
     }
     this.bulkReadResult = reader;
     return reader;
-  }
-
-  private static <V> Iterable<V> toUnmodifiableIterable(Iterable<V> values) {
-    if (values instanceof List) {
-      return Collections.unmodifiableList((List<V>) values);
-    }
-    if (values instanceof Collection) {
-      return Collections.unmodifiableCollection((Collection<V>) values);
-    }
-    return Iterables.unmodifiableIterable(values);
-  }
-
-  private static <V> long weighBulkRead(Map<Object, Iterable<V>> bulkRead) {
-    // CachedBulkRead + HashMap base (~96 B) + Node[] table (next power of 2 >= size / 0.75).
-    int size = bulkRead.size();
-    int tableCapacity = size == 0 ? 0 : Integer.highestOneBit(Math.max(16, (size * 4) / 3) * 2 - 1);
-    long weight = 96L + (long) tableCapacity * Caches.REFERENCE_SIZE;
-    for (Map.Entry<Object, Iterable<V>> entry : bulkRead.entrySet()) {
-      // HashMap.Node overhead (~32 B) + structural key + unmodifiable values iterable.
-      weight = LongMath.saturatedAdd(weight, 32L);
-      weight = LongMath.saturatedAdd(weight, Caches.weigh(entry.getKey()));
-      weight = LongMath.saturatedAdd(weight, weighIterable(entry.getValue()));
-    }
-    return weight;
-  }
-
-  private static <V> long weighIterable(Iterable<V> iterable) {
-    if (iterable instanceof Collection) {
-      Collection<?> collection = (Collection<?>) iterable;
-      int size = collection.size();
-      if (size == 0) {
-        return 40L;
-      }
-      long shellBytes =
-          LongMath.saturatedAdd(48L, LongMath.saturatedMultiply(size, Caches.REFERENCE_SIZE));
-      if (size > WEIGH_SAMPLE_LIMIT) {
-        long sampleWeight = 0L;
-        if (collection instanceof List && collection instanceof RandomAccess) {
-          List<?> list = (List<?>) collection;
-          for (int i = 0; i < WEIGH_SAMPLE_LIMIT; i++) {
-            int idx = (int) (((long) i * size) / WEIGH_SAMPLE_LIMIT);
-            sampleWeight = LongMath.saturatedAdd(sampleWeight, Caches.weigh(list.get(idx)));
-          }
-        } else {
-          Iterator<?> it = collection.iterator();
-          for (int i = 0; i < WEIGH_SAMPLE_LIMIT && it.hasNext(); i++) {
-            sampleWeight = LongMath.saturatedAdd(sampleWeight, Caches.weigh(it.next()));
-          }
-        }
-        long avgElementWeight = Math.max(1L, sampleWeight / WEIGH_SAMPLE_LIMIT);
-        return LongMath.saturatedAdd(
-            shellBytes, LongMath.saturatedMultiply(avgElementWeight, size));
-      }
-      long elementsWeight = 0L;
-      for (Object element : collection) {
-        elementsWeight = LongMath.saturatedAdd(elementsWeight, Caches.weigh(element));
-      }
-      return LongMath.saturatedAdd(shellBytes, elementsWeight);
-    }
-    return Caches.weigh(iterable);
   }
 
   private ByteString encodeKey(K k) {

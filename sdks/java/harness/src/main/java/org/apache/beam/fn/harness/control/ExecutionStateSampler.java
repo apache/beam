@@ -322,8 +322,10 @@ public class ExecutionStateSampler {
     // If an exception occurs, this will be to state at the time of exception.
     private boolean inErrorState = false;
     // Tracks whether start() registered this tracker with activeStateTrackers.
-    private volatile boolean active = false;
+    // Only accessed on the bundle-owning thread (start/reset are sequenced across bundle handoff).
+    private boolean active = false;
     // Tracks whether monitoring data was reported since the last reset.
+    // Volatile because updateIntermediateMonitoringData can be called from a progress thread.
     private volatile boolean monitoringReported = false;
     // Read and written by the ExecutionStateSampler thread
     private long transitionsAtLastSample;
@@ -653,15 +655,12 @@ public class ExecutionStateSampler {
      */
     @Override
     public void reset() {
-      boolean deactivated = false;
-      if (this.active) {
+      boolean deactivated = this.active;
+      if (deactivated) {
         synchronized (activeStateTrackers) {
-          if (this.active) {
-            activeStateTrackers.remove(this);
-            this.transitionsAtLastSample = 0;
-            this.active = false;
-            deactivated = true;
-          }
+          activeStateTrackers.remove(this);
+          this.transitionsAtLastSample = 0;
+          this.active = false;
         }
       }
       boolean wasReported = this.monitoringReported;
@@ -673,15 +672,13 @@ public class ExecutionStateSampler {
           executionStates.get(i).reset();
         }
       }
-      if (deactivated || this.numTransitions != 0 || this.inErrorState) {
-        this.processBundleId.lazySet(null);
-        this.trackedThread.lazySet(null);
-        this.startTimeMillis.lazySet(0);
-        this.numTransitions = 0;
-        this.numTransitionsLazy.lazySet(0);
-        this.lastTransitionTimeMillis.lazySet(0);
-        this.inErrorState = false;
-      }
+      this.processBundleId.lazySet(null);
+      this.trackedThread.lazySet(null);
+      this.startTimeMillis.lazySet(0);
+      this.numTransitions = 0;
+      this.numTransitionsLazy.lazySet(0);
+      this.lastTransitionTimeMillis.lazySet(0);
+      this.inErrorState = false;
       this.metricsContainerRegistry.reset();
       BeamFnLoggingMDC.setStateTracker(null);
     }

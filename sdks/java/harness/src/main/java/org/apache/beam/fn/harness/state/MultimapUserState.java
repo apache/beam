@@ -59,6 +59,9 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
  *
  * <p>Calling {@link #asyncClose()} schedules any required persistence changes. This object should
  * no longer be used after it is closed.
+ *
+ * <p>This class is not thread-safe and must only be accessed from a single bundle-processing
+ * thread.
  */
 public class MultimapUserState<K, V> {
 
@@ -461,7 +464,7 @@ public class MultimapUserState<K, V> {
     List<K> pendingAddsKeys =
         pendingAdds.isEmpty() ? Collections.emptyList() : new ArrayList<>(pendingAdds.size());
     long pendingAddsKeysBytes = 0;
-    List<PendingCacheUpdate<V>> pendingCacheUpdates = null;
+    @Nullable List<PendingCacheUpdate<V>> pendingCacheUpdates = null;
 
     // Persist pending key-values and record encoded byte sizes for cache weighting.
     if (!pendingAdds.isEmpty()) {
