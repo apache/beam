@@ -60,6 +60,7 @@ final class ClickHousePartitionValidator {
             ClickHouseColumn actual = ClickHouseColumn.of(name, reader.getString("type"));
             validateColumn(actual);
             found = true;
+            break;
           }
         }
         if (!found) {
@@ -67,6 +68,8 @@ final class ClickHousePartitionValidator {
               "Partition column '" + partitionColumn + "' is missing from ClickHouse table");
         }
       }
+    } catch (ClickHouseReadValidationException e) {
+      throw e;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("ClickHouse partition metadata validation interrupted", e);

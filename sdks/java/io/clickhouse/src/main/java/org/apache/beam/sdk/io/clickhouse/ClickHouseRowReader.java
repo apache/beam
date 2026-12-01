@@ -63,7 +63,11 @@ final class ClickHouseRowReader {
     }
   }
 
-  /** Bind before iterating, so metadata errors are also detected for an empty result. */
+  /**
+   * Binds output fields before iterating, so metadata errors are detected even for an empty result.
+   * Duplicate result column names are rejected, including columns not selected by the output
+   * schema.
+   */
   static ClickHouseRowReader bind(
       Schema schema, com.clickhouse.client.api.metadata.TableSchema resultSchema) {
     validateSchema(schema);

@@ -54,7 +54,7 @@ final class ClickHouseReadSql {
     String table = configuration.table();
     String column = configuration.partitionColumn();
     Schema schema = configuration.schema();
-    if (range == null || table == null || column == null || schema == null) {
+    if (range == null || table == null || column == null) {
       throw new IllegalArgumentException("Table mode requires a range work item");
     }
     String fields =

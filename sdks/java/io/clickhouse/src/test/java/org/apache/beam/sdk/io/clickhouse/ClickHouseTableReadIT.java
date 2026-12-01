@@ -18,6 +18,8 @@
 package org.apache.beam.sdk.io.clickhouse;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -289,7 +291,9 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
         }
         ClickHouseReadFn fn = new ClickHouseReadFn(configuration);
         try {
-          IOException error = assertThrows(IOException.class, fn::setup);
+          ClickHouseReadValidationException error =
+              assertThrows(ClickHouseReadValidationException.class, fn::setup);
+          assertNull(error.getCause());
           assertTrue(
               rootCause(error).getMessage(),
               rootCause(error).getMessage().contains("Partition column"));
@@ -309,6 +313,21 @@ public class ClickHouseTableReadIT extends BaseClickHouseTest {
           fn.tearDown();
         }
       }
+    }
+  }
+
+  @Test
+  public void setupPreservesMetadataIOExceptionWithoutAnotherWrapper() throws Exception {
+    Schema schema = Schema.builder().addInt64Field("id").build();
+    ClickHouseReadFn fn =
+        new ClickHouseReadFn(tableRead("beam_missing_metadata_table", schema, 0, 1, 2));
+    try {
+      IOException error = assertThrows(IOException.class, fn::setup);
+      assertEquals("Unable to read ClickHouse partition metadata", error.getMessage());
+      assertFalse(error.getCause() instanceof IOException);
+      assertTrue(error.getCause() != null);
+    } finally {
+      fn.tearDown();
     }
   }
 

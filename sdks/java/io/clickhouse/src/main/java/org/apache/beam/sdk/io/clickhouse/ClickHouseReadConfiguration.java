@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.clickhouse;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+
 import java.io.Serializable;
 import java.util.Properties;
 import org.apache.beam.sdk.schemas.Schema;
@@ -38,11 +40,7 @@ final class ClickHouseReadConfiguration implements Serializable {
     properties = read.properties();
     query = read.query();
     table = read.table();
-    Schema suppliedSchema = read.schema();
-    if (suppliedSchema == null) {
-      throw new IllegalArgumentException("An output schema is required");
-    }
-    schema = suppliedSchema;
+    schema = checkStateNotNull(read.schema());
     partitionColumn = read.partitionColumn();
   }
 

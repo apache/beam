@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.clickhouse;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+
 import com.clickhouse.client.api.Client;
 import com.clickhouse.client.api.data_formats.ClickHouseBinaryFormatReader;
 import com.clickhouse.client.api.query.QueryResponse;
@@ -76,18 +78,22 @@ final class ClickHouseReadFn extends DoFn<ClickHouseReadPartition, Row> {
       } catch (Exception closeFailure) {
         e.addSuppressed(closeFailure);
       }
+      if (e instanceof ClickHouseReadValidationException) {
+        throw (ClickHouseReadValidationException) e;
+      }
+      if (e instanceof IOException) {
+        throw (IOException) e;
+      }
       throw new IOException("Unable to validate ClickHouse partition metadata", e);
     }
   }
 
   @ProcessElement
   public void process(@Element ClickHouseReadPartition partition, OutputReceiver<Row> output)
-      throws IOException {
-    Client activeClient = client;
+      throws Exception {
+    Client activeClient =
+        checkStateNotNull(client, "ClickHouse query reader has not been initialized");
     Schema schema = configuration.schema();
-    if (activeClient == null || schema == null) {
-      throw new IllegalStateException("ClickHouse query reader has not been initialized");
-    }
     ClickHouseReadSql statement = ClickHouseReadSql.forPartition(configuration, partition);
     RuntimeException downstreamFailure = null;
     QuerySettings settings =

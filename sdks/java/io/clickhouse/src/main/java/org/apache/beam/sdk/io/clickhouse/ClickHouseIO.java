@@ -434,7 +434,12 @@ public class ClickHouseIO {
       return copyReadProperties(connectionProperties());
     }
 
-    /** Sets caller-supplied SQL for a single read. Mutually exclusive with table mode. */
+    /**
+     * Sets caller-supplied SQL for a single read. Mutually exclusive with table mode.
+     *
+     * <p>Result column names must be unique, including columns not selected by the output schema.
+     * Use SQL aliases to disambiguate duplicate names.
+     */
     public Read withQuery(String query) {
       return toBuilder().query(query).build();
     }
