@@ -20,6 +20,8 @@
 # pytype: skip-file
 
 import os
+import sys
+import textwrap
 import tempfile
 import threading
 import types
@@ -30,6 +32,7 @@ from apache_beam.coders import proto2_coder_test_messages_pb2
 from apache_beam.internal import cloudpickle_pickler as beam_cloudpickle
 from apache_beam.internal import code_object_pickler
 from apache_beam.internal import module_test
+from apache_beam.internal.cloudpickle import cloudpickle
 from apache_beam.internal.cloudpickle_pickler import dumps
 from apache_beam.internal.cloudpickle_pickler import loads
 from apache_beam.typehints.schemas import LogicalTypeRegistry
@@ -264,6 +267,72 @@ self.assertEqual(DataClass(datum='abc'), loads(dumps(DataClass(datum='abc'))))
     self.assertTrue(isinstance(load_logical_types[0], LogicalTypeRegistry))
     self.assertTrue(isinstance(load_coders[0], list))
 
+
+  def test_stable_identifier_respects_pickle_main_by_ref(self):
+    main_module = sys.modules['__main__']
+    attr_name = '_test_stable_identifier_main_factory'
+    def make_main_factory(return_value):
+      exec_globals = {'__name__': '__main__'}
+      exec(  # pylint: disable=exec-used
+          textwrap.dedent(
+              f"""
+              def {attr_name}():
+                def inner():
+                  return {return_value!r}
+                return inner
+              """),
+          exec_globals,
+      )
+      return exec_globals[attr_name]
+    setattr(main_module, attr_name, make_main_factory('v1'))
+    self.addCleanup(
+        lambda: delattr(main_module, attr_name)
+        if hasattr(main_module, attr_name) else None)
+    main_fn = getattr(main_module, attr_name)()
+    stable_params = (
+        beam_cloudpickle.STABLE_CODE_IDENTIFIER_CONFIG.get_code_object_params)
+    config_no_main_by_ref = cloudpickle.CloudPickleConfig(
+        skip_reset_dynamic_type_state=True,
+        pickle_main_by_ref=False,
+        get_code_object_params=stable_params,
+    )
+    config_with_main_by_ref = cloudpickle.CloudPickleConfig(
+        skip_reset_dynamic_type_state=True,
+        pickle_main_by_ref=True,
+        get_code_object_params=stable_params,
+    )
+    pickled_no_main = beam_cloudpickle.dumps(
+        main_fn, config=config_no_main_by_ref)
+    pickled_with_main = beam_cloudpickle.dumps(
+        main_fn, config=config_with_main_by_ref)
+    # Non-__main__ functions should still use stable identifiers when
+    # pickle_main_by_ref=False.
+    original_mutable_fn = module_test.mutable_test_function
+    self.addCleanup(
+        setattr, module_test, 'mutable_test_function', original_mutable_fn)
+    non_main_fn = module_test.mutable_test_function()
+    pickled_non_main = beam_cloudpickle.dumps(
+        non_main_fn, config=config_no_main_by_ref)
+    # Replace/remove definitions before unpickling to distinguish stable
+    # identifier lookup from dynamic by-value pickling.
+    setattr(main_module, attr_name, make_main_factory('v2'))
+    self.assertEqual('v1', beam_cloudpickle.loads(pickled_no_main)())
+    self.assertEqual('v2', beam_cloudpickle.loads(pickled_with_main)())
+    delattr(main_module, attr_name)
+    self.assertEqual('v1', beam_cloudpickle.loads(pickled_no_main)())
+    ns = {}
+    exec(  # pylint: disable=exec-used
+        textwrap.dedent(
+            """
+            def mutable_test_function():
+              def dynamic_function():
+                return 'version2'
+              return dynamic_function
+            """),
+        ns,
+    )
+    module_test.mutable_test_function = ns['mutable_test_function']
+    self.assertEqual('version2', beam_cloudpickle.loads(pickled_non_main)())
 
 if __name__ == '__main__':
   unittest.main()
