@@ -129,7 +129,7 @@ class AlloyDBVectorWriterConfig(PostgresVectorWriterConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: Optional[list[ColumnSpec]] = None,
+      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(),
       conflict_resolution: Optional[ConflictResolution] = ConflictResolution(
           on_conflict_fields=[], action='IGNORE')):
     """Configuration for writing vectors to AlloyDB.

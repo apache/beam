@@ -151,7 +151,7 @@ class MySQLVectorWriterConfig(VectorDatabaseWriteConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: Optional[list[ColumnSpec]] = None,
+      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(),
       conflict_resolution: Optional[ConflictResolution] = None):
     """Configuration for writing vectors to MySQL using jdbc.
     
@@ -231,8 +231,6 @@ class MySQLVectorWriterConfig(VectorDatabaseWriteConfig):
     """
     self.connection_config = connection_config
     self.write_config = write_config
-    if column_specs is None:
-      column_specs = ColumnSpecsBuilder.with_defaults().build()
     # NamedTuple is created and registered here during pipeline construction
     self.query_builder = _MySQLQueryBuilder(
         table_name,

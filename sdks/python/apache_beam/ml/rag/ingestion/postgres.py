@@ -111,7 +111,7 @@ class PostgresVectorWriterConfig(VectorDatabaseWriteConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: Optional[list[ColumnSpec]] = None,
+      column_specs: list[ColumnSpec] = ColumnSpecsBuilder.with_defaults().build(),
       conflict_resolution: Optional[ConflictResolution] = ConflictResolution(
           on_conflict_fields=[], action='IGNORE')):
     """Configuration for writing vectors to Postgres using jdbc.
@@ -170,8 +170,6 @@ class PostgresVectorWriterConfig(VectorDatabaseWriteConfig):
     """
     self.connection_config = connection_config
     self.write_config = write_config
-    if column_specs is None:
-      column_specs = ColumnSpecsBuilder.with_defaults().build()
     # NamedTuple is created and registered here during pipeline construction
     self.query_builder = _PostgresQueryBuilder(
         table_name,

@@ -144,7 +144,8 @@ class CloudSQLPostgresVectorWriterConfig(postgres.PostgresVectorWriterConfig):
       *,
       # pylint: disable=dangerous-default-value
       write_config: WriteConfig = WriteConfig(),
-      column_specs: Optional[list[postgres_common.ColumnSpec]] = None,
+      # pylint: disable=dangerous-default-value
+      column_specs: list[postgres_common.ColumnSpec] = postgres_common.ColumnSpecsBuilder.with_defaults().build(),
       conflict_resolution: Optional[
           postgres_common.ConflictResolution] = postgres_common.
       ConflictResolution(on_conflict_fields=[], action='IGNORE')):
@@ -246,7 +247,8 @@ class CloudSQLMySQLVectorWriterConfig(mysql.MySQLVectorWriterConfig):
       table_name: str,
       *,
       write_config: WriteConfig = WriteConfig(),
-      column_specs: Optional[list[mysql_common.ColumnSpec]] = None,
+      # pylint: disable=dangerous-default-value
+      column_specs: list[mysql_common.ColumnSpec] = mysql_common.ColumnSpecsBuilder.with_defaults().build(),
       conflict_resolution: Optional[mysql_common.ConflictResolution] = None):
     self.connector_config = _MySQLConnectorConfig.from_base_config(
         connection_config)
