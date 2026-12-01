@@ -127,7 +127,6 @@ class BigQueryVectorSearchParametersTest(unittest.TestCase):
     self.assertIn("distance_type => 'COSINE'", query)
     self.assertRegex(query, r'STRUCT\(distance,\s+base\.content\)')
 
-
   def test_format_query_deduplicates_case_and_backtick_embedding_column(self):
     for cols in (['content', 'Embedding'], ['content', '`embedding`']):
       params = BigQueryVectorSearchParameters(

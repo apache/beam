@@ -189,9 +189,8 @@ class BigQueryVectorSearchParameters:
     select_columns = list(self.columns)
     normalized_embedding_col = (
         self.embedding_column.strip().strip("`").lower())
-    if not any(
-        col.strip().strip("`").lower() == normalized_embedding_col
-        for col in select_columns):
+    if not any(col.strip().strip("`").lower() == normalized_embedding_col
+               for col in select_columns):
       select_columns.append(self.embedding_column)
     select_columns_str = ", ".join(select_columns)
     distance_clause = (
@@ -199,8 +198,8 @@ class BigQueryVectorSearchParameters:
         if self.distance_type else "")
     if self.options:
       escaped_options = (
-          json.dumps(self.options, allow_nan=False).replace(
-              "\\", "\\\\").replace("'", "\\'"))
+          json.dumps(self.options,
+                     allow_nan=False).replace("\\", "\\\\").replace("'", "\\'"))
       options_clause = f", options => '{escaped_options}'"
     else:
       options_clause = ""
