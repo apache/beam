@@ -674,8 +674,9 @@ public class SimpleDoFnRunnerTest {
           public void finishBundle(
               WindowedOutputReceiver<String> outputReceiver,
               WindowedMultiOutputReceiver multiOutputReceiver) {
-            outputReceiver.outputWindowedValue(
-                "main-out", mainTs, Collections.singletonList(window), earlyPane);
+            outputReceiver
+                .builder("main-out", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
             multiOutputReceiver
                 .get(sideTag)
                 .builder("side-out", sideTs, Collections.singletonList(window), onTimePane)
@@ -735,11 +736,13 @@ public class SimpleDoFnRunnerTest {
           @FinishBundle
           @SuppressWarnings("nullness")
           public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
-            outputReceiver.outputWindowedValue(
-                "null-timestamp",
-                null,
-                Collections.singletonList(GlobalWindow.INSTANCE),
-                PaneInfo.NO_FIRING);
+            outputReceiver
+                .builder(
+                    "null-timestamp",
+                    null,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    PaneInfo.NO_FIRING)
+                .output();
           }
         };
 
@@ -771,8 +774,9 @@ public class SimpleDoFnRunnerTest {
     DoFn.WindowedOutputReceiver<String> windowedReceiver = receiver;
     Instant ts = new Instant(12);
     PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
-    windowedReceiver.outputWindowedValue(
-        "hello", ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane);
+    windowedReceiver
+        .builder("hello", ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+        .output();
     assertThat(
         captured, contains(WindowedValues.of("hello", ts, GlobalWindow.INSTANCE, earlyPane)));
   }
@@ -800,18 +804,21 @@ public class SimpleDoFnRunnerTest {
           public void finishBundle(
               WindowedOutputReceiver<Row> mainRowReceiver,
               WindowedMultiOutputReceiver multiOutputReceiver) {
-            mainRowReceiver.outputWindowedValue(
-                Row.withSchema(schema).addValue("main-row").build(),
-                ts,
-                Collections.singletonList(GlobalWindow.INSTANCE),
-                earlyPane);
+            mainRowReceiver
+                .builder(
+                    Row.withSchema(schema).addValue("main-row").build(),
+                    ts,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    earlyPane)
+                .output();
             multiOutputReceiver
                 .getRowReceiver(sideTag)
-                .outputWindowedValue(
+                .builder(
                     Row.withSchema(schema).addValue("side-row").build(),
                     ts,
                     Collections.singletonList(GlobalWindow.INSTANCE),
-                    earlyPane);
+                    earlyPane)
+                .output();
           }
         };
 
