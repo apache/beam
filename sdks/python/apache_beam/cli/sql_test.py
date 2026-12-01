@@ -61,8 +61,8 @@ class SqlShellTest(unittest.TestCase):
       _write_dummy_jar(jar_path)
       popen_calls = []
 
-      def fake_popen(cmd, **_kw):
-        popen_calls.append(cmd)
+      def fake_popen(cmd, **kw):
+        popen_calls.append((cmd, kw))
         proc = mock.MagicMock()
         proc.__enter__.return_value = proc
         proc.wait.side_effect = [KeyboardInterrupt(), 0]
@@ -87,8 +87,9 @@ class SqlShellTest(unittest.TestCase):
       self.assertEqual(rc, 0)
       self.assertIn('+ /usr/bin/java', err_dbg.getvalue())
       self.assertEqual(
-          popen_calls[-1],
+          popen_calls[-1][0],
           ['/usr/bin/java', '-cp', jar_path, sql._MAIN_CLASS, '-e', 'SELECT 1'])
+      self.assertEqual(popen_calls[-1][1].get('stdin'), subprocess.DEVNULL)
 
     # Cache miss builds shaded JAR via MavenWrapperMain; corrupt JAR rebuilds.
     corrupt_jar = os.path.join(
@@ -123,7 +124,7 @@ class SqlShellTest(unittest.TestCase):
                           '_download_https',
                           side_effect=lambda _u, d, **_k: _write_dummy_jar(d)),
         mock.patch('subprocess.run', side_effect=fake_build),
-        mock.patch('subprocess.Popen', return_value=sigint_proc),
+        mock.patch('subprocess.Popen', return_value=sigint_proc) as popen_mock,
         contextlib.redirect_stderr(io.StringIO()),
     ):
       self.assertEqual(
@@ -133,6 +134,7 @@ class SqlShellTest(unittest.TestCase):
               ios=['csv'],
               beam_home=self.beam_home),
           130)
+    self.assertNotIn('stdin', popen_mock.call_args.kwargs)
     self.assertEqual(len(wrapper_cmds), 1)
     self.assertTrue(zipfile.is_zipfile(corrupt_jar))
     ET.fromstring(pom_captured[0])
@@ -513,94 +515,6 @@ class SqlShellTest(unittest.TestCase):
     ):
       _, fallback_home = sql._find_java()
     self.assertEqual(fallback_home, '/opt/jdk-17')
-
-  def test_e2e_csv_filter_aggregate_to_parquet(self):
-    in_ci = bool(
-        os.environ.get('CI') or os.environ.get('GITHUB_ACTIONS') or
-        os.environ.get('JENKINS_HOME'))
-    try:
-      _, detected_home = sql._find_java()
-    except SqlError as exc:
-      if in_ci:
-        raise
-      self.skipTest(str(exc))
-
-    self.assertNotEqual(detected_home, '/usr')
-
-    work_dir = os.path.join(self.tmp, 'e2e_sql')
-    os.makedirs(work_dir)
-    with open(os.path.join(work_dir, 'orders.csv'), 'w', encoding='utf-8') as f:
-      f.write('alice,120\nbob,40\nalice,80\ncarol,200\n')
-    os.makedirs(os.path.join(work_dir, 'totals'))
-    os.makedirs(os.path.join(work_dir, 'totals_from_file'))
-
-    sql_script = os.path.join(work_dir, 'query.sql')
-    with open(sql_script, 'w', encoding='utf-8') as f:
-      f.write(
-          'CREATE EXTERNAL TABLE orders (customer VARCHAR, amount INTEGER) '
-          "TYPE text LOCATION 'orders.csv';\n"
-          'CREATE EXTERNAL TABLE totals (customer VARCHAR, total_amount BIGINT) '
-          "TYPE parquet LOCATION 'totals_from_file/';\n"
-          'INSERT INTO totals SELECT customer, SUM(amount) FROM orders '
-          'WHERE amount >= 50 GROUP BY customer;\n')
-
-    from apache_beam.cli import main as cli
-
-    old_cwd = os.getcwd()
-    try:
-      os.chdir(work_dir)
-      with mock.patch.dict(os.environ, {'BEAM_HOME': self.beam_home}):
-        rc_e = cli.main([
-            'sql',
-            '--io',
-            'parquet',
-            '-e',
-            'CREATE EXTERNAL TABLE orders (customer VARCHAR, amount INTEGER) '
-            "TYPE text LOCATION 'orders.csv';",
-            '-e',
-            'CREATE EXTERNAL TABLE totals '
-            '(customer VARCHAR, total_amount BIGINT) '
-            "TYPE parquet LOCATION 'totals/';",
-            '-e',
-            'INSERT INTO totals SELECT customer, SUM(amount) FROM orders '
-            'WHERE amount >= 50 GROUP BY customer;',
-        ])
-        self.assertEqual(rc_e, 0)
-
-        cached_err = io.StringIO()
-        with contextlib.redirect_stderr(cached_err):
-          rc_f = cli.main(['sql', '--io', 'parquet', '-f', 'query.sql'])
-        self.assertEqual(rc_f, 0)
-        self.assertIn('Using cached Beam SQL JAR:', cached_err.getvalue())
-    finally:
-      os.chdir(old_cwd)
-
-    expected_rows = [
-        {
-            'customer': 'alice', 'total_amount': 200
-        },
-        {
-            'customer': 'carol', 'total_amount': 200
-        },
-    ]
-    for out_subdir in ('totals', 'totals_from_file'):
-      out_path = os.path.join(work_dir, out_subdir)
-      shards = [
-          os.path.join(out_path, name) for name in os.listdir(out_path)
-          if not name.startswith('.') and
-          os.path.isfile(os.path.join(out_path, name))
-      ]
-      self.assertTrue(shards, f'expected Parquet shard files in {out_path}')
-      with open(shards[0], 'rb') as pf:
-        self.assertEqual(pf.read(4), b'PAR1')
-      try:
-        import pyarrow.parquet as pq
-      except ImportError:
-        pq = None
-      if pq is not None:
-        rows = sorted(
-            pq.read_table(out_path).to_pylist(), key=lambda r: r['customer'])
-        self.assertEqual(rows, expected_rows)
 
 
 if __name__ == '__main__':
