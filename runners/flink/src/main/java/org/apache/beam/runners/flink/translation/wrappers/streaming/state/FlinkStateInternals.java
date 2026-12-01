@@ -94,6 +94,7 @@ import org.apache.flink.core.memory.DataInputView;
 import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.runtime.state.JavaSerializer;
 import org.apache.flink.runtime.state.KeyedStateBackend;
+import org.apache.flink.runtime.state.TestableKeyedStateBackend;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
 import org.apache.flink.runtime.state.heap.HeapKeyedStateBackend;
@@ -1357,6 +1358,14 @@ public final class FlinkStateInternals<K> implements StateInternals {
     return new MapStateDescriptor<>(stateId, keySerializer, valueSerializer);
   }
 
+  private static boolean isHeapKeyedStateBackend(KeyedStateBackend<?> backend) {
+    KeyedStateBackend<?> delegated =
+        backend instanceof TestableKeyedStateBackend
+            ? ((TestableKeyedStateBackend<?>) backend).getDelegatedKeyedStateBackend(true)
+            : backend;
+    return delegated instanceof HeapKeyedStateBackend;
+  }
+
   /**
    * Re-wraps raw {@code KeyT} entries restored from a pre-{@link StructuralKey} heap savepoint.
    *
@@ -1372,7 +1381,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
       FlinkStateNamespaceKeySerializer namespaceSerializer,
       MapStateDescriptor<Object, ValueT> stateDescriptor,
       Coder<KeyT> keyCoder) {
-    if (!usesStructuralKey(keyCoder) || !(flinkStateBackend instanceof HeapKeyedStateBackend)) {
+    if (!usesStructuralKey(keyCoder) || !isHeapKeyedStateBackend(flinkStateBackend)) {
       return;
     }
     try {
