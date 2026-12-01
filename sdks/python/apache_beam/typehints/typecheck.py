@@ -139,9 +139,14 @@ class TypeCheckWrapperDoFn(AbstractDoFnWrapper):
     # Runners unwrap TimestampedValue before passing elements downstream, so
     # check the wrapped value unless the declared output hint explicitly accepts
     # TimestampedValue (e.g. `-> TimestampedValue` or `Any`).
-    self._unwrap_timestamped_value = (
-        self._output_type_hint is not None and
-        not is_consistent_with(TimestampedValue, self._output_type_hint))
+    try:
+      self._unwrap_timestamped_value = (
+          self._output_type_hint is not None and
+          not is_consistent_with(TimestampedValue, self._output_type_hint))
+    except TypeError:
+      # e.g. a runtime_checkable Protocol with non-method members, which does
+      # not support issubclass().
+      self._unwrap_timestamped_value = True
 
   def wrapper(self, method, args, kwargs):
     result = method(*args, **kwargs)
@@ -172,8 +177,10 @@ class TypeCheckWrapperDoFn(AbstractDoFnWrapper):
         self.type_check(beam_type, x, is_input=False)
       else:
         # TODO(robertwb): Multi-output.
-        x = o.value if isinstance(o, (TaggedOutput, WindowedValue)) else o
-        if isinstance(x, TimestampedValue) and self._unwrap_timestamped_value:
+        x = o.value if isinstance(o, TaggedOutput) else o
+        if isinstance(x, WindowedValue):
+          x = x.value
+        elif isinstance(x, TimestampedValue) and self._unwrap_timestamped_value:
           x = x.value
 
         self.type_check(self._output_type_hint, x, is_input=False)

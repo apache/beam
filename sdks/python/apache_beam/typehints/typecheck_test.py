@@ -26,6 +26,7 @@ See additional runtime_type_check=True tests in ptransform_test.py.
 # ruff: noqa: UP006
 import os
 import tempfile
+import typing
 import unittest
 from typing import Iterable
 from typing import Tuple
@@ -81,6 +82,21 @@ class MyDoFnBadAnnotation(MyDoFn):
   def process(self, element: int, *args, **kwargs) -> int:
     # Should raise an exception about return type not being iterable.
     return super().process()
+
+
+@typing.runtime_checkable
+class _HasName(typing.Protocol):
+  name: str
+
+
+class _Named:
+  def __init__(self, name):
+    self.name = name
+
+
+class _EmitNamed(beam.DoFn):
+  def process(self, element):
+    yield _Named(element)
 
 
 class RuntimeTypeCheckTest(unittest.TestCase):
@@ -158,6 +174,19 @@ class RuntimeTypeCheckTest(unittest.TestCase):
                                 r'output should be.*int.*received.*str'):
       _ = p | beam.Create(['a']) | beam.FlatMap(timestamped)
       p.run()
+
+  def test_runtime_checkable_protocol_with_attribute_members(self):
+    # issubclass() is not supported for protocols with non-method members, so
+    # an output hint like this must not break the TimestampedValue detection.
+    p = TestPipeline(
+        'FnApiRunner', options=PipelineOptions(runtime_type_check=True))
+    result = (
+        p
+        | beam.Create(['a', 'b'])
+        | beam.ParDo(_EmitNamed()).with_output_types(_HasName)
+        | beam.Map(lambda n: n.name))
+    assert_that(result, equal_to(['a', 'b']))
+    p.run()
 
 
 class PerformanceRuntimeTypeCheckTest(unittest.TestCase):
