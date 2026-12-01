@@ -255,6 +255,7 @@ final class GrpcCommitWorkStream
             continue;
           }
           if (!pending.remove(entry.getKey(), streamAndRequest)) {
+            // Handle concurrent removal by onResponse().
             continue;
           }
           ++removedRequests;

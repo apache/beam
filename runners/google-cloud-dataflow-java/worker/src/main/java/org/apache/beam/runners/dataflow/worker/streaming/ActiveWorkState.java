@@ -223,19 +223,11 @@ public final class ActiveWorkState {
       return Optional.empty();
     }
 
-    if (!removeCompletedWorkFromQueue(workQueue, shardedKey, workId)) {
-      return Optional.empty();
-    }
-    return getNextWork(workQueue, shardedKey);
-  }
-
-  private synchronized boolean removeCompletedWorkFromQueue(
-      LinkedHashMap<WorkId, ExecutableWork> workQueue, ShardedKey shardedKey, WorkId workId) {
     Iterator<Entry<WorkId, ExecutableWork>> completedWorkIterator = workQueue.entrySet().iterator();
     if (!completedWorkIterator.hasNext()) {
       LOG.warn("Active key {} without work, expected token {}", shardedKey, workId);
       activeWork.remove(shardedKey.shardingKey());
-      return false;
+      return Optional.empty();
     }
 
     ExecutableWork completedWork = completedWorkIterator.next().getValue();
@@ -249,12 +241,12 @@ public final class ActiveWorkState {
           shardedKey,
           workId,
           completedWork.id());
-      return false;
+      return Optional.empty();
     }
     // We consumed the matching work item.
     completedWorkIterator.remove();
     decrementActiveWorkBudget(completedWork.work());
-    return true;
+    return getNextWork(workQueue, shardedKey);
   }
 
   @SuppressWarnings("ReferenceEquality")

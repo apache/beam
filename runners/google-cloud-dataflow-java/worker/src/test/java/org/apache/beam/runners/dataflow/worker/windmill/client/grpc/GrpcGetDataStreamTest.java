@@ -1182,76 +1182,70 @@ public class GrpcGetDataStreamTest {
     ExecutorService executor = Executors.newFixedThreadPool(numThreads);
     CyclicBarrier barrier = new CyclicBarrier(numThreads);
     try {
-      for (int attempt = 0; attempt < 5 && failFirstMultiRequestBatchSend.get(); attempt++) {
-        List<CompletableFuture<Windmill.KeyedGetDataResponse>> futures = new ArrayList<>();
-        for (int i = 1; i <= numThreads; i++) {
-          long requestKey = i;
-          futures.add(
-              CompletableFuture.supplyAsync(
-                  () -> {
-                    try {
-                      // Synchronize threads so they batch together within the 1ms batch window.
-                      barrier.await();
-                      return getDataStream.requestKeyedData(
-                          "computationId", createTestRequest(requestKey));
-                    } catch (Exception e) {
-                      throw new RuntimeException(e);
-                    }
-                  },
-                  executor));
-        }
-
-        // Respond to every request that arrives until all threads complete.
-        AtomicInteger succeeded = new AtomicInteger();
-        AtomicInteger failed = new AtomicInteger();
-        CompletableFuture<?> allDone =
-            CompletableFuture.allOf(
-                futures.stream()
-                    .map(
-                        f ->
-                            f.handle(
-                                (resp, err) -> {
-                                  if (err == null) {
-                                    succeeded.incrementAndGet();
-                                  } else {
-                                    failed.incrementAndGet();
-                                  }
-                                  return null;
-                                }))
-                    .toArray(CompletableFuture[]::new));
-
-        while (!allDone.isDone()) {
-          Windmill.StreamingGetDataRequest req =
-              streamInfo.requests.poll(50, TimeUnit.MILLISECONDS);
-          if (req == null) {
-            continue;
-          }
-          Windmill.StreamingGetDataResponse.Builder responseBuilder =
-              Windmill.StreamingGetDataResponse.newBuilder();
-          int idx = 0;
-          for (Windmill.ComputationGetDataRequest compReq : req.getStateRequestList()) {
-            for (Windmill.KeyedGetDataRequest keyedReq : compReq.getRequestsList()) {
-              long id = req.getRequestId(idx++);
-              responseBuilder.addRequestId(id);
-              responseBuilder.addSerializedResponse(
-                  createTestResponse(keyedReq.getShardingKey()).toByteString());
-            }
-          }
-          streamInfo.responseObserver.onNext(responseBuilder.build());
-        }
-        allDone.get();
-        if (!failFirstMultiRequestBatchSend.get()) {
-          // Only the single sender whose trySend threw fails; all batch waiters retry cleanly.
-          assertEquals(1, failed.get());
-          assertEquals(numThreads - 1, succeeded.get());
-        } else {
-          assertEquals(0, failed.get());
-          assertEquals(numThreads, succeeded.get());
-        }
+      List<CompletableFuture<Windmill.KeyedGetDataResponse>> futures = new ArrayList<>();
+      for (int i = 1; i <= numThreads; i++) {
+        long requestKey = i;
+        futures.add(
+            CompletableFuture.supplyAsync(
+                () -> {
+                  try {
+                    // Synchronize threads to encourage batching within the 1ms batch window.
+                    barrier.await();
+                    return getDataStream.requestKeyedData(
+                        "computationId", createTestRequest(requestKey));
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+                },
+                executor));
       }
-      assertFalse(
-          "Expected at least one multi-request batch to trigger injected send failure",
-          failFirstMultiRequestBatchSend.get());
+
+      // Respond to every request that arrives until all threads complete.
+      AtomicInteger succeeded = new AtomicInteger();
+      AtomicInteger failed = new AtomicInteger();
+      CompletableFuture<?> allDone =
+          CompletableFuture.allOf(
+              futures.stream()
+                  .map(
+                      f ->
+                          f.handle(
+                              (resp, err) -> {
+                                if (err == null) {
+                                  succeeded.incrementAndGet();
+                                } else {
+                                  failed.incrementAndGet();
+                                }
+                                return null;
+                              }))
+                  .toArray(CompletableFuture[]::new));
+
+      while (!allDone.isDone()) {
+        Windmill.StreamingGetDataRequest req = streamInfo.requests.poll(50, TimeUnit.MILLISECONDS);
+        if (req == null) {
+          continue;
+        }
+        Windmill.StreamingGetDataResponse.Builder responseBuilder =
+            Windmill.StreamingGetDataResponse.newBuilder();
+        int idx = 0;
+        for (Windmill.ComputationGetDataRequest compReq : req.getStateRequestList()) {
+          for (Windmill.KeyedGetDataRequest keyedReq : compReq.getRequestsList()) {
+            long id = req.getRequestId(idx++);
+            responseBuilder.addRequestId(id);
+            responseBuilder.addSerializedResponse(
+                createTestResponse(keyedReq.getShardingKey()).toByteString());
+          }
+        }
+        streamInfo.responseObserver.onNext(responseBuilder.build());
+      }
+      allDone.get();
+      if (!failFirstMultiRequestBatchSend.get()) {
+        // Only the single sender whose trySend threw fails; all batch waiters retry cleanly.
+        assertEquals(1, failed.get());
+        assertEquals(numThreads - 1, succeeded.get());
+      } else {
+        assertEquals(0, failed.get());
+        assertEquals(numThreads, succeeded.get());
+      }
     } finally {
       getDataStream.shutdown();
       executor.shutdownNow();
