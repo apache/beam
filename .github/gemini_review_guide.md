@@ -54,6 +54,10 @@ Follow ONLY the pass assigned in your prompt.
   `last_gemini_review_sha`).
 - `pr_context/pr.diff` — Unified diff for the PR (may be truncated on very large
   PRs; inspect `pr_context/head_files/` for full file contents).
+- `pr_context/pr.numbered.diff` — Same unified diff with exact 1-based
+  `[L<old>|R<new>]` line numbers prefixed to every hunk line. Always use this
+  file to verify exact `line`, `start_line`, and `suggestion` targets rather
+  than counting lines manually.
 - `pr_context/incremental.diff` — Present on re-reviews when a prior Gemini
   review exists (`last_gemini_review_sha...head_sha`).
 - `pr_context/valid_lines.json` — Per-file valid `RIGHT` and `LEFT` diff hunk
@@ -80,16 +84,17 @@ edge-case regression, inaccurate comment/claim, contract mismatch, concurrency
 race, and missing or brittle test. Do **not** output JSON in Pass 1.
 
 ### Step 1.1: Full-File Context Read
-1. Read `pr_context/metadata.json`, `pr_context/pr.diff` (and
+1. Read `pr_context/metadata.json`, `pr_context/pr.numbered.diff` (and
    `pr_context/incremental.diff` if present), `pr_context/recent_history.txt`,
    `pr_context/checks.json`, and `pr_context/static_checks.txt`.
 2. Read the full surrounding functions, classes, and helpers for every modified
    file in `pr_context/head_files/<path>` (comparing against `repo/<path>` where
    helpful). Never review 3-line diff hunks in isolation.
-3. For large untouched files in `repo/`, use `grep_search` first to locate
-   exact definitions/callers and pass `start_line` and `end_line` to `read_file`
-   instead of reading multi-thousand-line files repeatedly (preserving context
-   clarity for exact symbol names and line numbers).
+3. Batch independent `read_file` and `grep_search` calls in parallel within
+   each turn to stay comfortably inside your turn budget. For large untouched
+   files in `repo/`, use `grep_search` first to locate exact definitions and
+   callers, then pass `start_line` and `end_line` to `read_file` instead of
+   reading multi-thousand-line files repeatedly.
 
 ### Step 1.2: Mandatory 8-Bucket Adversarial Audit
 Assume the PR contains subtle bugs or invariant gaps until proven otherwise.
@@ -103,9 +108,17 @@ scenario you tested and why the code prevents it:
      `CHANGES.md`, and the PR body against the actual code and sibling
      SDKs/modules (e.g., claims that a nested case "still fails", matches
      another SDK's conversion rules, causes "no behavior change" for other
-     backends, or enumerates *all* affected public composite/wrapper coders
-     and APIs — not just the inner coder).
+     backends, closes a multi-scenario linked issue when one scenario still
+     fails, or enumerates *all* affected public composite/wrapper coders and
+     APIs — not just the inner coder).
+   - Inspect adjacent Javadoc/docstring examples immediately above or below the
+     edited lines for stale code or SQL query snippets that no longer match the
+     updated behavior.
 2. **End-to-end pipeline, passthrough & wrapper paths:**
+   - For **every deleted import, class, function, or alias** in a Python module
+     without `__all__` (or Java/Go public package symbol), run `grep_search`
+     across all of `repo/` — including `examples/`, Jupyter notebooks
+     (`.ipynb`), and docs — to catch broken implicit re-exports (`ImportError`).
    - Trace beyond the modified helper into full producer-to-consumer pipelines
      (`Read | Write`, fused stages). Specifically check whether vectorized or
      batch passthrough compares converter equality (e.g., `BatchConverter`
@@ -113,6 +126,21 @@ scenario you tested and why the code prevents it:
      underlying Arrow/wire schema) and forwards un-cast producer batches
      (different timestamp unit/timezone, date width, or nullability) directly
      into a downstream writer that expects a canonical schema.
+   - When a PR adds an extra I/O query, RPC, `Flatten`, or `Reparallelize` /
+     `Reshuffle` branch (e.g., an unconditional `WHERE col IS NULL` query or a
+     bucket-metadata lookup), check:
+     (a) dialect/index cost (e.g., Oracle single-column B-tree indexes do not
+         store all-`NULL` entries, turning `WHERE col IS NULL` into a full
+         table scan; wrapped subqueries re-execute unconditionally; default
+         `outputParallelization` adds a shuffle stage);
+     (b) missed metadata narrowing or skipping (e.g., `ResultSetMetaData`
+         `columnNoNulls` already fetched at expansion time, or missing RPC
+         field masks such as `BucketField.LIFECYCLE`);
+     (c) legacy/alternate delegates behind a facade (e.g., `GcsUtilV1` vs.
+         `GcsUtilV2`, checking whether fallback helpers drop fields); and
+     (d) upgrade/migration notes when callers may newly receive previously
+         excluded values (such as `NULL` partition values passed to existing
+         `RowMapper`s or explicit non-nullable `Schema`s).
    - Trace wrapper coders/types that compose a changed coder, cross-language /
      YAML schema transform providers, `:jmh` benchmarks (`Setup(Level.Trial)`
      vs. `Setup(Level.Iteration)`), and sibling implementations (e.g.,
@@ -139,6 +167,18 @@ scenario you tested and why the code prevents it:
      untrimmed whitespace after delimiters, wrong delimiter `&` vs. `;`,
      substring key collisions) and false negatives (case-insensitive values
      such as `TRUE` or `yes`).
+   - Check regex character classes (`\w`/`\W`, `\d`/`\D`) for Unicode-mode traps
+     — in Python 3, `\w` matches hundreds of non-ASCII code points (such as
+     superscripts/fractions like `²`, `½`) that fail `str.isidentifier()`
+     unless `re.ASCII` is passed. Also check whether sanitizing an identifier
+     only for an internal `NamedTuple`/class name drops prior validation on
+     empty/malformed/injection strings or leaves raw unquoted identifiers that
+     produce invalid SQL (e.g., `INSERT INTO my-schema.my-table` without
+     dialect quoting).
+   - When looping over a list of rules/policies and returning on the **first**
+     match, check whether multiple rules can match simultaneously and whether
+     the strictest/shortest/highest-priority rule (e.g., minimum TTL `age`)
+     should win instead of list order.
    - When `if`/`else if` ordering changes or a new fallback/option is added,
      test *pairs and triples* of mutually interacting options set
      simultaneously (e.g., `experimentalHost` + `emulatorHost` + `credentials`;
@@ -227,14 +267,23 @@ scenario you tested and why the code prevents it:
      minimal `permissions`; version-pinned, ASF-allowlisted actions; use
      `gcloud storage` instead of deprecated legacy GCS CLI tools.
    - **Tests, formatting & repo state:** Report concrete formatter/linter diffs
-     from `pr_context/static_checks.txt`, missing unit tests for core new
-     branches, wrapper-coder round-trips, two distinct non-null values of a new
-     field, partitioned vs. unpartitioned parity, and end-to-end `Read | Write`
-     paths with non-canonical input schemas; brittle timing/sleep-based or
-     short-window (e.g., 1ms fixed-attempt) concurrency tests; hardcoded shard
-     counts for `num_shards=0`; merge conflicts (`mergeable == false` /
-     `mergeable_state == "dirty"`); failed checks in `pr_context/checks.json`;
-     and overlapping recent commits in `pr_context/recent_history.txt`.
+     and >100-column Java lines from `pr_context/static_checks.txt` using exact
+     1-based line numbers from `pr_context/pr.numbered.diff`. Evaluate **test
+     assertion strength**: ask "if I deleted the new production guard/branch,
+     would this test still pass?" Flag vacuous stub/mock tests (e.g., a lazy
+     observer stub that never calls `update(nonZero)` so deleting `!isLazy()`
+     still hits the fallback), count-only assertions (`Count.globally()`) that
+     cannot detect corrupted/duplicated-vs-dropped row values, missing schema
+     preservation assertions after `Flatten`, modified public/package-private
+     classes or entry-point overloads with zero unit tests, constant/identical
+     test values across rows, missing wrapper-coder round-trips, two distinct
+     non-null values of a new field, partitioned vs. unpartitioned parity, and
+     end-to-end `Read | Write` paths with non-canonical input schemas; brittle
+     timing/sleep-based or short-window (e.g., 1ms fixed-attempt) concurrency
+     tests; hardcoded shard counts for `num_shards=0`; merge conflicts
+     (`mergeable == false` / `mergeable_state == "dirty"`); failed checks in
+     `pr_context/checks.json`; and overlapping recent commits in
+     `pr_context/recent_history.txt`.
 
 ### Step 1.3: Pass 1 Markdown Output Format
 Before writing your final Markdown output, **re-read the exact lines in
@@ -279,7 +328,7 @@ zero-false-positive, deduplicated GitHub review JSON payload.
 Read:
 1. `pr_context/hunter_findings.md` (treat every claim as a hypothesis to test,
    never as ground truth)
-2. `pr_context/metadata.json` and `pr_context/pr.diff` (and
+2. `pr_context/metadata.json` and `pr_context/pr.numbered.diff` (and
    `pr_context/incremental.diff` if present)
 3. `pr_context/threads.json`
 4. `pr_context/valid_lines.json`
@@ -328,7 +377,10 @@ Read:
      merge conflict clearly in `summary`.
    - Note relevant failed checks from `pr_context/checks.json` (and concrete
      formatter diffs from `pr_context/static_checks.txt` if any).
-4. **Verify diff hunk placement (`pr_context/valid_lines.json`):**
+4. **Verify diff hunk placement (`pr_context/pr.numbered.diff` & `pr_context/valid_lines.json`):**
+   - Read the exact 1-based `R<n>` (for `"RIGHT"`) or `L<n>` (for `"LEFT"`) line
+     number directly from `pr_context/pr.numbered.diff` — never count lines
+     manually (preventing off-by-one `suggestion` replacements).
    - `line` must fall inside a `[start, end]` hunk range for `path` on `side`
      (`"RIGHT"` or `"LEFT"`).
    - For multi-line comments, `start_line` must be strictly less than `line`,
