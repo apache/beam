@@ -16,7 +16,7 @@
 # under the License.
 
 # This workflow works with the infrastructure policy enforcer to
-# generate a report of IAM and Service Account Policies violations
+# generate a report of IAM policy violations
 
 name: Infrastructure Policy Enforcer
 
@@ -90,21 +90,3 @@ jobs:
             *) echo "::error::Invalid action: ${ENFORCER_ACTION}"; exit 1 ;;
           esac
           python iam.py --action "${ENFORCER_ACTION}"
-
-      - name: Run Account Keys Policy Enforcement
-        working-directory: ./infra/enforcement
-        env:
-          ENFORCER_ACTION: ${{ github.event_name == 'workflow_dispatch' && (inputs.action || 'print') || 'announce' }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          SMTP_SERVER: smtp.gmail.com
-          SMTP_PORT: 465
-          EMAIL_ADDRESS: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_ADDRESS }}
-          EMAIL_PASSWORD: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_PASSWORD }}
-          EMAIL_RECIPIENT: "dev@beam.apache.org"
-        run: |
-          case "${ENFORCER_ACTION}" in
-            print|check|announce) ;;
-            *) echo "::error::Invalid action: ${ENFORCER_ACTION}"; exit 1 ;;
-          esac
-          python account_keys.py --action "${ENFORCER_ACTION}"
