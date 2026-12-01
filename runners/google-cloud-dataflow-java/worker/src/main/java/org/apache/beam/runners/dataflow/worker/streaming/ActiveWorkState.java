@@ -223,17 +223,19 @@ public final class ActiveWorkState {
       return Optional.empty();
     }
 
-    removeCompletedWorkFromQueue(workQueue, shardedKey, workId);
+    if (!removeCompletedWorkFromQueue(workQueue, shardedKey, workId)) {
+      return Optional.empty();
+    }
     return getNextWork(workQueue, shardedKey);
   }
 
-  private synchronized void removeCompletedWorkFromQueue(
+  private synchronized boolean removeCompletedWorkFromQueue(
       LinkedHashMap<WorkId, ExecutableWork> workQueue, ShardedKey shardedKey, WorkId workId) {
     Iterator<Entry<WorkId, ExecutableWork>> completedWorkIterator = workQueue.entrySet().iterator();
     if (!completedWorkIterator.hasNext()) {
-      // Work may have been completed due to clearing of stuck commits.
       LOG.warn("Active key {} without work, expected token {}", shardedKey, workId);
-      return;
+      activeWork.remove(shardedKey.shardingKey());
+      return false;
     }
 
     ExecutableWork completedWork = completedWorkIterator.next().getValue();
@@ -247,11 +249,12 @@ public final class ActiveWorkState {
           shardedKey,
           workId,
           completedWork.id());
-      return;
+      return false;
     }
     // We consumed the matching work item.
     completedWorkIterator.remove();
     decrementActiveWorkBudget(completedWork.work());
+    return true;
   }
 
   @SuppressWarnings("ReferenceEquality")
