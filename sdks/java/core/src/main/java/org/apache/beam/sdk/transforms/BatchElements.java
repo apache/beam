@@ -392,7 +392,10 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         long elapsed = System.currentTimeMillis() - startTime;
         if (ignoreNextTiming) {
           ignoreNextTiming = false;
-          replayLastBatchSize = Math.min(batchSize, config.maxBatchSize);
+          if (batchSize > 0) {
+            replayLastBatchSize =
+                Math.max(config.minBatchSize, Math.min(batchSize, config.maxBatchSize));
+          }
         } else {
           data.add(new long[] {batchSize, elapsed});
           if (data.size() >= MAX_DATA_POINTS) {
@@ -576,12 +579,19 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
 
     @ProcessElement
     public void processElement(@Element T element, OutputReceiver<List<T>> receiver) {
+      // Current element's size (tracked against targetBatchSize)
       int elementSize;
+      // Current element's weight (tracked against maxBatchWeight)
       long elementWeight;
       if (maxBatchWeight == null) {
+        // When maxBatchWeight is not set, elementSizeFn (or 1 if unset) drives the adaptive
+        // batch size, so batches flush solely when reaching targetBatchSize.
         elementSize = measureElementSize(elementSizeFn, element);
         elementWeight = 0L;
       } else {
+        // When both maxBatchWeight and elementSizeFn are set, elementSize counts items and
+        // elementSizeFn measures weight, so batches flush either achieving targetBatchSize or
+        // maxBatchWeight.
         elementSize = 1;
         elementWeight = measureElementSize(elementSizeFn, element);
       }
@@ -672,12 +682,18 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       // get or create batch for this window
       SizedBatch<T> batch = batches.computeIfAbsent(window, w -> new SizedBatch<>());
 
+      // Current element's size (tracked against targetBatchSize)
       int elementSize;
+      // Current element's weight (tracked against maxBatchWeight)
       long elementWeight;
       if (maxBatchWeight == null) {
+        // When maxBatchWeight is not set, elementSizeFn (or 1 if unset) drives the adaptive
+        // batch size, so batches flush solely when reaching targetBatchSize.
         elementSize = measureElementSize(elementSizeFn, element);
         elementWeight = 0L;
       } else {
+        // When both maxBatchWeight and elementSizeFn are set, elementSize counts items and
+        // elementSizeFn measures weight, so batches flush on targetBatchSize or maxBatchWeight.
         elementSize = 1;
         elementWeight = measureElementSize(elementSizeFn, element);
       }

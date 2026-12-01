@@ -130,6 +130,7 @@ public class BatchElementsTest implements Serializable {
 
   @Test(expected = IllegalArgumentException.class)
   public void testMaxBatchWeightRequiresElementSizeFn() {
+    pipeline.enableAbandonedNodeEnforcement(false);
     pipeline
         .apply("Create", Create.of("a", "bb"))
         .apply("Batch", BatchElements.<String>withDefaults().withMaxBatchWeight(10));
@@ -258,6 +259,34 @@ public class BatchElementsTest implements Serializable {
     int replayed = estimator.nextBatchSize();
     assertEquals(
         "Expected replay of batch size " + first + " but got " + replayed, first, replayed);
+  }
+
+  @Test
+  public void testIgnoreNextTimingClampsAndSkipsZeroReplay() {
+    BatchElements.BatchConfig config =
+        BatchElements.BatchConfig.builder()
+            .withMinBatchSize(5)
+            .withMaxBatchSize(20)
+            .withTargetBatchDurationSecs(10.0)
+            .withTargetBatchOverhead(0.05)
+            .withVariance(0.0)
+            .build();
+    BatchElements.BatchSizeEstimator estimator = new BatchElements.BatchSizeEstimator(config);
+
+    // Size 0 warmup batch must not replay 0.
+    assertEquals(5, estimator.nextBatchSize());
+    try (BatchElements.BatchSizeEstimator.Stopwatch sw = estimator.recordTime(0)) {}
+    assertEquals(5, estimator.nextBatchSize());
+
+    // Partial batch below minBatchSize clamps up to minBatchSize.
+    estimator.ignoreNextTiming();
+    try (BatchElements.BatchSizeEstimator.Stopwatch sw = estimator.recordTime(2)) {}
+    assertEquals(5, estimator.nextBatchSize());
+
+    // Oversized batch above maxBatchSize clamps down to maxBatchSize.
+    estimator.ignoreNextTiming();
+    try (BatchElements.BatchSizeEstimator.Stopwatch sw = estimator.recordTime(50)) {}
+    assertEquals(20, estimator.nextBatchSize());
   }
 
   // GlobalWindows pipeline tests
