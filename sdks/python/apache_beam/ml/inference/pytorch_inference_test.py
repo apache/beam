@@ -22,6 +22,7 @@ import shutil
 import tempfile
 import unittest
 from collections import OrderedDict
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -235,6 +236,66 @@ class PytorchRunInferenceTest(unittest.TestCase):
     predictions = inference_runner.run_inference(examples, model)
     for actual, expected in zip(predictions, expected_predictions):
       self.assertEqual(actual, expected)
+
+  def test_run_inference_gpu_handler_with_shared_cpu_model(self):
+    model = PytorchLinearRegression(input_dim=2, output_dim=1)
+    model.load_state_dict(
+        OrderedDict([('linear.weight', torch.Tensor([[2.0, 3]])),
+                     ('linear.bias', torch.Tensor([0.5]))]))
+    model.eval()
+
+    # Simulates a sibling worker thread receiving a cached CPU model from
+    # Shared without having invoked load_model() on this handler instance.
+    inference_runner = TestPytorchModelHandlerForInferenceOnly(
+        torch.device('cuda'))
+    predictions = inference_runner.run_inference(TWO_FEATURES_EXAMPLES, model)
+    self.assertEqual(inference_runner._device, torch.device('cpu'))
+    for actual, expected in zip(predictions, TWO_FEATURES_PREDICTIONS):
+      self.assertEqual(actual, expected)
+
+  def test_run_inference_keyed_gpu_handler_with_shared_cpu_model(self):
+    class PytorchLinearRegressionMultipleArgs(torch.nn.Module):
+      def __init__(self, input_dim, output_dim):
+        super().__init__()
+        self.linear = torch.nn.Linear(input_dim, output_dim)
+
+      def forward(self, k1, k2):
+        return self.linear(k1) + self.linear(k2)
+
+    model = PytorchLinearRegressionMultipleArgs(input_dim=1, output_dim=1)
+    model.load_state_dict(
+        OrderedDict([('linear.weight', torch.Tensor([[2.0]])),
+                     ('linear.bias', torch.Tensor([0.5]))]))
+    model.eval()
+
+    inference_runner = TestPytorchModelHandlerKeyedTensorForInferenceOnly(
+        torch.device('cuda'))
+    predictions = inference_runner.run_inference(KEYED_TORCH_EXAMPLES, model)
+    self.assertEqual(inference_runner._device, torch.device('cpu'))
+    for actual, expected in zip(predictions, KEYED_TORCH_PREDICTIONS):
+      self.assertTrue(_compare_prediction_result(actual, expected))
+
+  def test_resolve_device_stateless_and_proxy_models(self):
+    stateless_model = torch.nn.ReLU()
+
+    class FakeProxy:
+      def parameters(self):
+        raise AssertionError('proxy.parameters() should not be called')
+
+    cuda = torch.device('cuda')
+    cpu = torch.device('cpu')
+    with mock.patch.object(
+        pytorch_inference, '_cuda_device_is_usable', return_value=False):
+      self.assertEqual(
+          pytorch_inference._resolve_device(stateless_model, cuda), cpu)
+      self.assertEqual(
+          pytorch_inference._resolve_device(FakeProxy(), cuda), cpu)
+    with mock.patch.object(
+        pytorch_inference, '_cuda_device_is_usable', return_value=True):
+      self.assertEqual(
+          pytorch_inference._resolve_device(stateless_model, cuda), cuda)
+      self.assertEqual(
+          pytorch_inference._resolve_device(FakeProxy(), cuda), cuda)
 
   def test_run_inference_multiple_tensor_features(self):
     model = PytorchLinearRegression(input_dim=2, output_dim=1)

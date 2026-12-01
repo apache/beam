@@ -70,6 +70,30 @@ def _cuda_device_is_usable() -> bool:
     return False
 
 
+def _resolve_device(
+    model: torch.nn.Module, device: torch.device) -> torch.device:
+  """Returns the effective device for a loaded model.
+
+  When RunInference shares a loaded model across threads via ``Shared`` (or
+  across processes via ``MultiProcessShared``), only the ModelHandler instance
+  that invokes ``load_model()`` updates ``self._device`` on GPU-to-CPU fallback.
+  Sibling unpickled ModelHandler instances still hold ``torch.device('cuda')``
+  even though ``model`` was loaded onto CPU.
+  """
+  if device == torch.device('cuda'):
+    if isinstance(model, torch.nn.Module):
+      first_tensor = next(model.parameters(), None)
+      if first_tensor is None:
+        first_tensor = next(model.buffers(), None)
+      if first_tensor is not None:
+        if first_tensor.device.type != 'cuda':
+          return first_tensor.device
+        return device
+    if not _cuda_device_is_usable():
+      return torch.device('cpu')
+  return device
+
+
 def _validate_constructor_args(
     state_dict_path, model_class, torch_script_model_path):
   message = (
@@ -353,6 +377,7 @@ class PytorchModelHandlerTensor(ModelHandler[torch.Tensor,
       An Iterable of type PredictionResult.
     """
     inference_args = {} if not inference_args else inference_args
+    self._device = _resolve_device(model, self._device)
     model_id = (
         self._state_dict_path
         if not self._torch_script_model_path else self._torch_script_model_path)
@@ -600,6 +625,7 @@ class PytorchModelHandlerKeyedTensor(ModelHandler[dict[str, torch.Tensor],
       An Iterable of type PredictionResult.
     """
     inference_args = {} if not inference_args else inference_args
+    self._device = _resolve_device(model, self._device)
     model_id = (
         self._state_dict_path
         if not self._torch_script_model_path else self._torch_script_model_path)
