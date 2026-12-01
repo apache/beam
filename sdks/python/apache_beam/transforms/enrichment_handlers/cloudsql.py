@@ -373,12 +373,11 @@ class CloudSQLEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     for response in result:
       response_row = beam.Row(**response)  # type: ignore[arg-type]
       response_key = self.create_row_key(response_row)
-      if response_key is not None:
-        response_map.setdefault(response_key, response_row)
+      response_map.setdefault(response_key, response_row)
 
     for req in requests:
       req_key = self.create_row_key(req)
-      if req_key is not None and req_key in response_map:
+      if req_key in response_map:
         responses.append((req, response_map[req_key]))
       else:
         responses.append((req, beam.Row()))
@@ -608,18 +607,18 @@ class CloudSQLEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
 
   def create_row_key(self, row: beam.Row):
     if isinstance(self._query_config, TableFunctionQueryConfig):
-      try:
-        return tuple(self._query_config.where_clause_value_fn(row))
-      except (KeyError, AttributeError, TypeError):
-        return None
+      return tuple(self._query_config.where_clause_value_fn(row))
     if isinstance(self._query_config, TableFieldsQueryConfig):
       row_dict = row._asdict()
       try:
         return tuple(
             row_dict[where_clause_field]
             for where_clause_field in self._query_config.where_clause_fields)
-      except KeyError:
-        return None
+      except KeyError as e:
+        raise KeyError(
+            f"Missing join field {e} in row {row}. Ensure "
+            "`where_clause_fields` are present in input rows and included "
+            "in `column_names`.") from e
     raise ValueError(
         "Either where_clause_fields or where_clause_value_fn must be specified")
 

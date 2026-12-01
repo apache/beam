@@ -19,6 +19,8 @@ from unittest.mock import MagicMock
 
 from parameterized import parameterized
 
+import apache_beam as beam
+
 # pylint: disable=ungrouped-imports
 try:
   from apache_beam.transforms.enrichment_handlers.cloudsql import CloudSQLConnectionConfig
@@ -664,7 +666,6 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     handler = CloudSQLEnrichmentHandler(
         connection_config=connection_config, query_config=config)
 
-    import apache_beam as beam
     req1 = beam.Row(id=1, tag="first")
     req2 = beam.Row(id=2, tag="second")  # DB miss
     req3 = beam.Row(id=3, tag="third")
@@ -705,7 +706,6 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     handler = CloudSQLEnrichmentHandler(
         connection_config=connection_config, query_config=config)
 
-    import apache_beam as beam
     req1 = beam.Row(id=1, tag="first")
     req2 = beam.Row(id=1, tag="second")
     requests = [req1, req2]
@@ -741,7 +741,6 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     handler = CloudSQLEnrichmentHandler(
         connection_config=connection_config, query_config=config)
 
-    import apache_beam as beam
     req1 = beam.Row(id=1, name="Alice")
     req2 = beam.Row(id=2, name="Bob")
 
@@ -753,8 +752,8 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     self.assertEqual(single_key2, "2;Bob")
     self.assertEqual(batch_keys, [single_key1, single_key2])
 
-  def test_create_row_key_missing_field_safe(self):
-    """Test that create_row_key safely returns None if row lacks join fields."""
+  def test_create_row_key_missing_field_raises_key_error(self):
+    """Test that create_row_key raises KeyError if row lacks join fields."""
     connection_config = ExternalSQLDBConnectionConfig(
         db_adapter=DatabaseTypeAdapter.POSTGRESQL,
         host='localhost',
@@ -771,9 +770,9 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     handler = CloudSQLEnrichmentHandler(
         connection_config=connection_config, query_config=config)
 
-    import apache_beam as beam
     row_without_id = beam.Row(name="Alice")
-    self.assertIsNone(handler.create_row_key(row_without_id))
+    with self.assertRaises(KeyError):
+      handler.create_row_key(row_without_id)
 
 
 if __name__ == '__main__':
