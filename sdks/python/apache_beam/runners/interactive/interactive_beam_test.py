@@ -892,24 +892,26 @@ class InteractiveBeamComputeTest(unittest.TestCase):
     self.env.track_user_pipelines()
 
     async_result = ib.compute(pcoll, blocking=False)
-    self.assertIsInstance(async_result, AsyncComputationResult)
+    try:
+      self.assertIsInstance(async_result, AsyncComputationResult)
 
-    # Give it a moment to start
-    time.sleep(0.1)
+      # Give it a moment to start
+      time.sleep(0.1)
 
-    # Mock the pipeline result's cancel method
-    mock_pipeline_result = MagicMock()
-    mock_pipeline_result.state = PipelineState.RUNNING
-    async_result.set_pipeline_result(mock_pipeline_result)
+      # Mock the pipeline result's cancel method
+      mock_pipeline_result = MagicMock()
+      mock_pipeline_result.state = PipelineState.RUNNING
+      async_result.set_pipeline_result(mock_pipeline_result)
 
-    self.assertTrue(async_result.cancel())
-    mock_pipeline_result.cancel.assert_called_once()
+      self.assertTrue(async_result.cancel())
+      mock_pipeline_result.cancel.assert_called_once()
 
-    # The future should be cancelled eventually by the runner
-    # This part is hard to test without deeper runner integration
-    with self.assertRaises(TimeoutError):
-      async_result.result(timeout=1)  # It should not complete successfully
-    async_result.wait_for_completion(timeout=30)
+      # The future should be cancelled eventually by the runner
+      # This part is hard to test without deeper runner integration
+      with self.assertRaises(TimeoutError):
+        async_result.result(timeout=1)  # It should not complete successfully
+    finally:
+      async_result.wait_for_completion(timeout=30)
 
   @patch(
       'apache_beam.runners.interactive.recording_manager.RecordingManager.'
