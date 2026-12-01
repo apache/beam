@@ -1443,16 +1443,26 @@ public final class FlinkStateInternals<K> implements StateInternals {
    * still retaining the original {@code KeyT} for {@code keys()} and {@code entries()}.
    */
   private static final class StructuralKey<K> {
+    private final Coder<K> coder;
     private final @Nullable K key;
-    private final @Nullable Object structuralValue;
+    private @Nullable Object structuralValue;
+    private boolean structuralValueComputed;
 
     StructuralKey(Coder<K> coder, @Nullable K key) {
+      this.coder = coder;
       this.key = key;
-      this.structuralValue = coder.structuralValue(key);
     }
 
     @Nullable K key() {
       return key;
+    }
+
+    private @Nullable Object structuralValue() {
+      if (!structuralValueComputed) {
+        structuralValue = coder.structuralValue(key);
+        structuralValueComputed = true;
+      }
+      return structuralValue;
     }
 
     @Override
@@ -1464,12 +1474,12 @@ public final class FlinkStateInternals<K> implements StateInternals {
         return false;
       }
       StructuralKey<?> that = (StructuralKey<?>) o;
-      return Objects.equals(structuralValue, that.structuralValue);
+      return Objects.equals(structuralValue(), that.structuralValue());
     }
 
     @Override
     public int hashCode() {
-      return Objects.hashCode(structuralValue);
+      return Objects.hashCode(structuralValue());
     }
   }
 
