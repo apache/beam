@@ -134,6 +134,7 @@ import org.apache.beam.sdk.util.InstanceBuilder;
 import org.apache.beam.sdk.util.MimeTypes;
 import org.apache.beam.sdk.util.NameUtils;
 import org.apache.beam.sdk.util.ReleaseInfo;
+import org.apache.beam.sdk.util.ThrowingSupplier;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.DeduplicatedFlattenFactory;
@@ -521,11 +522,29 @@ public class DataflowRunner extends PipelineRunner<DataflowPipelineJob> {
       return;
     }
     String bucketName = stagingLocation.substring("gs://".length()).split("/", 2)[0];
+    warnIfStagingBucketHasTtl(
+        stagingLocation,
+        () -> {
+          Bucket bucket =
+              options.getGcsUtil().getBucketWithOptions(GcsPath.fromComponents(bucketName, ""));
+          return bucket == null ? null : bucket.getLifecycleRules();
+        });
+  }
+
+  @VisibleForTesting
+  static void warnIfStagingBucketHasTtl(
+      String stagingLocation, ThrowingSupplier<List<? extends LifecycleRule>> lifecycleRules) {
+    if (isNullOrEmpty(stagingLocation) || !stagingLocation.startsWith("gs://")) {
+      return;
+    }
+    String bucketName = stagingLocation.substring("gs://".length()).split("/", 2)[0];
     String stagingPrefix = stagingPrefix(stagingLocation, bucketName);
     try {
-      Bucket bucket =
-          options.getGcsUtil().getBucketWithOptions(GcsPath.fromComponents(bucketName, ""));
-      for (LifecycleRule rule : bucket.getLifecycleRules()) {
+      List<? extends LifecycleRule> rules = lifecycleRules.get();
+      if (rules == null) {
+        return;
+      }
+      for (LifecycleRule rule : rules) {
         LifecycleRule.LifecycleAction action = rule.getAction();
         LifecycleRule.LifecycleCondition condition = rule.getCondition();
         if (action == null
@@ -544,7 +563,7 @@ public class DataflowRunner extends PipelineRunner<DataflowPipelineJob> {
             condition.getAge());
         return;
       }
-    } catch (IOException | RuntimeException e) {
+    } catch (Exception e) {
       LOG.debug("Unable to check lifecycle rules of staging bucket {}", bucketName, e);
     }
   }

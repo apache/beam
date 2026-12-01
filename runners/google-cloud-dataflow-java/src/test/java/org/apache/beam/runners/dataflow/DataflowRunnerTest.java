@@ -47,12 +47,8 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonGenerator;
@@ -76,9 +72,10 @@ import com.google.api.services.dataflow.model.ListJobsResponse;
 import com.google.api.services.dataflow.model.SdkHarnessContainerImage;
 import com.google.api.services.storage.model.StorageObject;
 import com.google.auto.service.AutoService;
-import com.google.cloud.storage.Bucket;
-import com.google.cloud.storage.BucketInfo;
 import com.google.cloud.storage.BucketInfo.LifecycleRule;
+import com.google.cloud.storage.BucketInfo.LifecycleRule.LifecycleAction;
+import com.google.cloud.storage.BucketInfo.LifecycleRule.LifecycleCondition;
+import com.google.cloud.storage.StorageClass;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -374,21 +371,23 @@ public class DataflowRunnerTest implements Serializable {
     return mockGcsUtil;
   }
 
-  private static Bucket bucketWithLifecycleRule(
-      String actionType, Integer age, String... prefixes) {
-    BucketInfo.LifecycleRule.LifecycleAction action =
-        mock(BucketInfo.LifecycleRule.LifecycleAction.class);
-    when(action.getActionType()).thenReturn(actionType);
-    BucketInfo.LifecycleRule.LifecycleCondition condition =
-        mock(BucketInfo.LifecycleRule.LifecycleCondition.class);
-    when(condition.getAge()).thenReturn(age);
-    when(condition.getMatchesPrefix()).thenReturn(Arrays.asList(prefixes));
-    LifecycleRule rule = mock(LifecycleRule.class);
-    when(rule.getAction()).thenReturn(action);
-    when(rule.getCondition()).thenReturn(condition);
-    Bucket bucket = mock(Bucket.class);
-    doReturn(ImmutableList.of(rule)).when(bucket).getLifecycleRules();
-    return bucket;
+  private static LifecycleRule deleteRule(Integer age, String... prefixes) {
+    LifecycleCondition.Builder condition = LifecycleCondition.newBuilder();
+    if (age == null) {
+      condition.setIsLive(true);
+    } else {
+      condition.setAge(age);
+    }
+    if (prefixes.length > 0) {
+      condition.setMatchesPrefix(Arrays.asList(prefixes));
+    }
+    return new LifecycleRule(LifecycleAction.newDeleteAction(), condition.build());
+  }
+
+  private static LifecycleRule setStorageClassRule(Integer age) {
+    return new LifecycleRule(
+        LifecycleAction.newSetStorageClassAction(StorageClass.NEARLINE),
+        LifecycleCondition.newBuilder().setAge(age).build());
   }
 
   private DataflowPipelineOptions buildPipelineOptions() throws IOException {
@@ -1067,123 +1066,89 @@ public class DataflowRunnerTest implements Serializable {
   }
 
   @Test
-  public void testWarnIfStagingBucketHasTtl() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    Bucket bucket = bucketWithLifecycleRule("Delete", 7);
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testWarnIfStagingBucketHasTtl() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/temp/staging", () -> ImmutableList.of(deleteRule(7)));
 
     expectedLogs.verifyWarn("deletes objects after 7 days");
   }
 
   @Test
-  public void testWarnIfStagingBucketTtlAppliesToStagingPrefix() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    options.setStagingLocation("gs://valid-bucket/staging/");
-    Bucket bucket = bucketWithLifecycleRule("Delete", 7, "staging/");
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testWarnIfStagingBucketTtlAppliesToStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(7, "staging/")));
 
     expectedLogs.verifyWarn("deletes objects after 7 days");
   }
 
   @Test
-  public void testNoWarningIfStagingBucketTtlDoesNotApplyToStagingPrefix() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    options.setStagingLocation("gs://valid-bucket/staging/");
-    Bucket bucket = bucketWithLifecycleRule("Delete", 7, "other/");
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
+  public void testWarnIfStagingBucketLifecycleRuleDeletesImmediately() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(0)));
 
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+    expectedLogs.verifyWarn("deletes objects after 0 days");
+  }
+
+  @Test
+  public void testNoWarningIfStagingBucketTtlDoesNotApplyToStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(7, "other/")));
 
     expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
-  public void testNoWarningForSimilarStagingPrefix() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    options.setStagingLocation("gs://valid-bucket/staging");
-    Bucket bucket = bucketWithLifecycleRule("Delete", 7, "staging-other/");
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testNoWarningForSimilarStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        VALID_STAGING_BUCKET, () -> ImmutableList.of(deleteRule(7, "staging-other/")));
 
     expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
-  public void testNoWarningIfStagingBucketHasNoLifecycleRules() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    Bucket bucket = mock(Bucket.class);
-    doReturn(ImmutableList.of()).when(bucket).getLifecycleRules();
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testNoWarningIfStagingBucketHasNoLifecycleRules() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of());
 
     expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
-  public void testRunnerConstructionDoesNotCheckStagingBucketLifecycle() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-
-    DataflowRunner.fromOptions(options);
-
-    verify(mockGcsUtil, never()).getBucketWithOptions(any(GcsPath.class));
-  }
-
-  @Test
-  public void testNoWarningIfStagingBucketLifecycleRuleHasNoAge() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    Bucket bucket = bucketWithLifecycleRule("Delete", null);
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testNoWarningIfStagingBucketLifecycleRuleHasNoAge() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(null)));
 
     expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
-  public void testNoWarningIfStagingBucketLifecycleRuleIsNotDelete() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    Bucket bucket = bucketWithLifecycleRule("SetStorageClass", 7);
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenReturn(bucket);
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testNoWarningIfStagingBucketLifecycleRuleIsNotDelete() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(setStorageClassRule(7)));
 
     expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
-  public void testStagingBucketLifecycleCheckFailureDoesNotFailSubmission() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    when(mockGcsUtil.getBucketWithOptions(GcsPath.fromComponents(VALID_BUCKET, "")))
-        .thenThrow(new IOException("access denied"));
-
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
+  public void testStagingBucketLifecycleCheckFailureDoesNotFailSubmission() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/",
+        () -> {
+          throw new IOException("access denied");
+        });
 
     expectedLogs.verifyDebug("Unable to check lifecycle rules of staging bucket");
   }
 
   @Test
-  public void testLocalStagingLocationSkipsLifecycleCheck() throws Exception {
-    DataflowPipelineOptions options = buildPipelineOptions();
-    GcsUtil gcsUtil = mock(GcsUtil.class);
-    options.setGcsUtil(gcsUtil);
-    options.setStagingLocation("/tmp/staging");
+  public void testLocalStagingLocationSkipsLifecycleCheck() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "/tmp/staging",
+        () -> {
+          throw new AssertionError("Lifecycle rules should not be fetched for a local path");
+        });
 
-    DataflowRunner.warnIfStagingBucketHasTtl(options);
-
-    verifyNoInteractions(gcsUtil);
+    expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
