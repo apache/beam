@@ -169,11 +169,12 @@ class YamlMappingTest(unittest.TestCase):
           beam.Row(id=3, tags=[]),
       ])
       elements.element_type = schemas.named_tuple_from_schema(
-          schema_pb2.Schema(fields=[
-              schemas.schema_field('id', int),
-              schemas.schema_field(
-                  'tags', typing.Optional[typing.Sequence[str]]),
-          ]))
+          schema_pb2.Schema(
+              fields=[
+                  schemas.schema_field('id', int),
+                  schemas.schema_field(
+                      'tags', typing.Optional[typing.Sequence[str]]),
+              ]))
       result = elements | YamlTransform(
           '''
           type: Explode
@@ -181,7 +182,9 @@ class YamlMappingTest(unittest.TestCase):
             fields: [tags]
           ''')
       self.assertEqual(
-          dict(result.element_type._fields), {'id': np.int64, 'tags': str})
+          dict(result.element_type._fields), {
+              'id': np.int64, 'tags': str
+          })
       assert_that(
           result,
           equal_to([
@@ -205,8 +208,9 @@ class YamlMappingTest(unittest.TestCase):
             cross_product: true
           ''')
       self.assertEqual(
-          dict(result.element_type._fields),
-          {'count': str, 'values': np.int64, 'items': str})
+          dict(result.element_type._fields), {
+              'count': str, 'values': np.int64, 'items': str
+          })
       assert_that(
           result,
           equal_to([
@@ -242,7 +246,8 @@ class YamlMappingTest(unittest.TestCase):
                       meta: meta
               '''))
       self.assertEqual(
-          dict(result.element_type._fields), {
+          dict(result.element_type._fields),
+          {
               'id': np.int64,
               'tags': beam.typehints.Optional[str],
               'meta': beam.typehints.Optional[np.int64],
@@ -260,14 +265,17 @@ class YamlMappingTest(unittest.TestCase):
   def test_explode_type_inference_preserves_element_types(self):
     explode_single = yaml_mapping._Explode(fields=['tags'])
     input_type = schemas.named_tuple_from_schema(
-        schema_pb2.Schema(fields=[
-            schemas.schema_field('id', int),
-            schemas.schema_field('tags', typing.Optional[typing.Sequence[str]]),
-            schemas.schema_field('scores', typing.Sequence[int]),
-        ]))
+        schema_pb2.Schema(
+            fields=[
+                schemas.schema_field('id', int),
+                schemas.schema_field(
+                    'tags', typing.Optional[typing.Sequence[str]]),
+                schemas.schema_field('scores', typing.Sequence[int]),
+            ]))
     out_single = explode_single.infer_output_type(input_type)
     self.assertEqual(
-        dict(out_single._fields), {
+        dict(out_single._fields),
+        {
             'id': np.int64,
             'tags': str,
             'scores': collections.abc.Sequence[np.int64],
@@ -277,7 +285,8 @@ class YamlMappingTest(unittest.TestCase):
         fields=['tags', 'scores'], cross_product=False)
     out_zip = explode_zip.infer_output_type(input_type)
     self.assertEqual(
-        dict(out_zip._fields), {
+        dict(out_zip._fields),
+        {
             'id': np.int64,
             'tags': beam.typehints.Optional[str],
             'scores': beam.typehints.Optional[np.int64],

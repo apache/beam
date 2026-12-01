@@ -643,8 +643,8 @@ class _Explode(beam.PTransform):
         pcoll
         | beam.FlatMap(
             lambda row:
-            (explode_cross_product if cross_product else explode_zip)(
-                _row_to_dict(row, all_fields), to_explode)))
+            (explode_cross_product if cross_product else explode_zip)
+            (_row_to_dict(row, all_fields), to_explode)))
 
   def _exploded_field_type(self, typ):
     beam_typ = convert_to_beam_type(typ)
@@ -656,10 +656,10 @@ class _Explode(beam.PTransform):
     return elem_type
 
   def infer_output_type(self, input_type):
-    return row_type.RowTypeConstraint.from_fields([(
-        name,
-        self._exploded_field_type(typ) if name in self._fields else
-        typ) for (name, typ) in named_fields_from_element_type(input_type)])
+    return row_type.RowTypeConstraint.from_fields([
+        (name, self._exploded_field_type(typ) if name in self._fields else typ)
+        for (name, typ) in named_fields_from_element_type(input_type)
+    ])
 
   def with_exception_handling(self, **kwargs):
     # It's possible there's an error in iteration...
