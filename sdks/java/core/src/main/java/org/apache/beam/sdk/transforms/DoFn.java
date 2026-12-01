@@ -436,23 +436,6 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
   public interface WindowedOutputReceiver<T> {
     OutputBuilder<T> builder(
         T value, Instant timestamp, Collection<? extends BoundedWindow> windows, PaneInfo paneInfo);
-
-    default void outputWindowedValue(
-        T value,
-        Instant timestamp,
-        Collection<? extends BoundedWindow> windows,
-        PaneInfo paneInfo) {
-      builder(value, timestamp, windows, paneInfo).output();
-    }
-
-    default void outputWindowedValue(
-        T value,
-        Instant timestamp,
-        Collection<? extends BoundedWindow> windows,
-        PaneInfo paneInfo,
-        ValueKind valueKind) {
-      builder(value, timestamp, windows, paneInfo).setValueKind(valueKind).output();
-    }
   }
 
   /** Receives values of the given type. */
@@ -476,24 +459,26 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
       builder(value).setTimestamp(timestamp).output();
     }
 
-    @Override
     default void outputWindowedValue(
         T value,
         Instant timestamp,
         Collection<? extends BoundedWindow> windows,
         PaneInfo paneInfo) {
-      WindowedOutputReceiver.super.outputWindowedValue(value, timestamp, windows, paneInfo);
+      builder(value).setTimestamp(timestamp).setWindows(windows).setPaneInfo(paneInfo).output();
     }
 
-    @Override
     default void outputWindowedValue(
         T value,
         Instant timestamp,
         Collection<? extends BoundedWindow> windows,
         PaneInfo paneInfo,
         ValueKind valueKind) {
-      WindowedOutputReceiver.super.outputWindowedValue(
-          value, timestamp, windows, paneInfo, valueKind);
+      builder(value)
+          .setTimestamp(timestamp)
+          .setWindows(windows)
+          .setPaneInfo(paneInfo)
+          .setValueKind(valueKind)
+          .output();
     }
   }
 

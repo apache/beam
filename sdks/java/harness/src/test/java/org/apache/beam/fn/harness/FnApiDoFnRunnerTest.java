@@ -3060,8 +3060,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
         IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
         PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
-        outputReceiver.outputWindowedValue(
-            "main-out", new Instant(42), Collections.singletonList(window), earlyPane);
+        outputReceiver
+            .builder("main-out", new Instant(42), Collections.singletonList(window), earlyPane)
+            .output();
         multiOutputReceiver
             .get(additionalOutput)
             .builder("side-out", new Instant(77), Collections.singletonList(window), onTimePane)
@@ -3152,11 +3153,13 @@ public class FnApiDoFnRunnerTest implements Serializable {
       @FinishBundle
       @SuppressWarnings("nullness")
       public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
-        outputReceiver.outputWindowedValue(
-            "null-timestamp",
-            null,
-            Collections.singletonList(GlobalWindow.INSTANCE),
-            PaneInfo.NO_FIRING);
+        outputReceiver
+            .builder(
+                "null-timestamp",
+                null,
+                Collections.singletonList(GlobalWindow.INSTANCE),
+                PaneInfo.NO_FIRING)
+            .output();
       }
     }
 
@@ -3222,12 +3225,15 @@ public class FnApiDoFnRunnerTest implements Serializable {
           WindowedMultiOutputReceiver multiOutputReceiver) {
         Instant ts = new Instant(55);
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
-        mainRowReceiver.outputWindowedValue(
-            row("mainRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane);
+        mainRowReceiver
+            .builder(
+                row("mainRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+            .output();
         multiOutputReceiver
             .getRowReceiver(additionalOutput)
-            .outputWindowedValue(
-                row("taggedRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane);
+            .builder(
+                row("taggedRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+            .output();
       }
     }
 
