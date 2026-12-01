@@ -39,6 +39,8 @@ import org.apache.beam.sdk.transforms.DoFn.FinishBundleContext;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.StartBundleContext;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.Materializations.MultimapView;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker.BaseArgumentProvider;
@@ -534,10 +536,13 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
   }
 
   private class TestFinishBundleContext extends BaseArgumentProvider<InputT, OutputT> {
-    private <T> OutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
-      return value ->
+    private <T> WindowedOutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
+      return (value, timestamp, windows, paneInfo) ->
           WindowedValues.<T>builder()
               .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
               .setReceiver(
                   windowedValue -> {
                     for (BoundedWindow w : windowedValue.getWindows()) {
@@ -589,20 +594,20 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
     }
 
     @Override
-    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return finishBundleOutputReceiver(mainOutputTag);
     }
 
     @Override
-    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
-      return new MultiOutputReceiver() {
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return new WindowedMultiOutputReceiver() {
         @Override
-        public <T> OutputReceiver<T> get(TupleTag<T> tag) {
+        public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
           return finishBundleOutputReceiver(tag);
         }
 
         @Override
-        public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+        public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
           throw new UnsupportedOperationException(
               "Row output receiver not supported in DoFnTester");
         }

@@ -47,6 +47,8 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnOutputReceivers;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.SerializableFunction;
@@ -365,20 +367,26 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     private final DoFnFinishBundleArgumentProvider.Context context =
         new DoFnFinishBundleArgumentProvider.Context();
 
-    private <T> OutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
-      return value ->
+    private <T> WindowedOutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
+      return (value, timestamp, windows, paneInfo) ->
           WindowedValues.<T>builder()
               .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
               .setReceiver(
                   windowedValue -> SimpleDoFnRunner.this.outputWindowedValue(tag, windowedValue));
     }
 
-    private <T> OutputReceiver<Row> finishBundleRowOutputReceiver(
+    private <T> WindowedOutputReceiver<Row> finishBundleRowOutputReceiver(
         TupleTag<T> tag, SchemaCoder<T> schemaCoder) {
       SerializableFunction<Row, T> fromRowFunction = schemaCoder.getFromRowFunction();
-      return value ->
+      return (value, timestamp, windows, paneInfo) ->
           WindowedValues.<Row>builder()
               .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
               .setReceiver(
                   windowedRow ->
                       SimpleDoFnRunner.this.outputWindowedValue(
@@ -398,12 +406,12 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     }
 
     @Override
-    public OutputReceiver<OutputT> outputReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return finishBundleOutputReceiver(mainOutputTag);
     }
 
     @Override
-    public OutputReceiver<Row> outputRowReceiver(DoFn<InputT, OutputT> doFn) {
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
       SchemaCoder<OutputT> schemaCoder =
           checkStateNotNull(
               mainOutputSchemaCoder, "cannot provide row receiver without schema coder");
@@ -411,15 +419,15 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     }
 
     @Override
-    public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
-      return new MultiOutputReceiver() {
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return new WindowedMultiOutputReceiver() {
         @Override
-        public <T> OutputReceiver<T> get(TupleTag<T> tag) {
+        public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
           return finishBundleOutputReceiver(tag);
         }
 
         @Override
-        public <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+        public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
           @SuppressWarnings("unchecked")
           Coder<T> outputCoder = (Coder<T>) checkNotNull(outputCoders).get(tag);
           checkStateNotNull(outputCoder, "No output tag for %s ", tag);
