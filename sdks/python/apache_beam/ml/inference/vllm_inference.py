@@ -83,12 +83,28 @@ async def _gather_bounded(
   limit = (
       _MAX_CONCURRENT_REQUESTS if max_concurrency is None else max_concurrency)
   semaphore = asyncio.Semaphore(limit)
+  failed = False
 
   async def _run_one(item: Any) -> Any:
+    nonlocal failed
     async with semaphore:
-      return await request_fn(item)
+      if failed:
+        raise asyncio.CancelledError()
+      try:
+        return await request_fn(item)
+      except BaseException:
+        failed = True
+        raise
 
-  return await asyncio.gather(*(_run_one(item) for item in items))
+  tasks = [asyncio.create_task(_run_one(item)) for item in items]
+  try:
+    return await asyncio.gather(*tasks)
+  except BaseException:
+    for task in tasks:
+      if not task.done():
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    raise
 
 
 @dataclass(frozen=True)
@@ -540,8 +556,7 @@ class VLLMCompletionsModelHandler(ModelHandler[str,
     async with getAsyncVLLMClient(model.get_server_port()) as client:
       try:
         responses = await _gather_bounded(
-            batch,
-            lambda prompt: client.completions.create(
+            batch, lambda prompt: client.completions.create(
                 model=self._model_name, prompt=prompt, **inference_args))
       except Exception as e:
         model.check_connectivity()
@@ -718,13 +733,10 @@ class VLLMChatModelHandler(ModelHandler[Sequence[OpenAIChatMessage],
     async with getAsyncVLLMClient(model.get_server_port()) as client:
       try:
         predictions = await _gather_bounded(
-            batch,
-            lambda messages: client.chat.completions.create(
-                model=self._model_name,
-                messages=[{
+            batch, lambda messages: client.chat.completions.create(
+                model=self._model_name, messages=[{
                     "role": message.role, "content": message.content
-                } for message in messages],
-                **inference_args))
+                } for message in messages], **inference_args))
       except Exception as e:
         model.check_connectivity()
         raise e

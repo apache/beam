@@ -554,11 +554,54 @@ class VLLMInferenceTest(unittest.TestCase):
     handler = vllm_inference.VLLMCompletionsModelHandler(
         model_name='test-model')
 
-    with mock.patch.object(
-        vllm_inference, 'getAsyncVLLMClient', return_value=fake_client):
+    with mock.patch.object(vllm_inference,
+                           'getAsyncVLLMClient',
+                           return_value=fake_client):
       with self.assertRaisesRegex(RuntimeError, 'boom'):
         handler.run_inference(['p0', 'p1'], fake_model)
 
+    fake_model.check_connectivity.assert_called_once_with()
+
+  def test_gather_bounded_cancels_waiting_tasks_on_error(self):
+    started = []
+    client_closed = False
+    used_after_close = False
+
+    async def fake_create(model, prompt, **kwargs):
+      nonlocal used_after_close
+      started.append(prompt)
+      if client_closed:
+        used_after_close = True
+      if prompt == 'p0':
+        raise RuntimeError('boom')
+      await asyncio.sleep(10)
+      return prompt
+
+    async def fake_aexit(*args):
+      nonlocal client_closed
+      client_closed = True
+      await asyncio.sleep(0)
+      return False
+
+    fake_client = mock.MagicMock()
+    fake_client.__aenter__ = mock.AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = fake_aexit
+    fake_client.completions.create = fake_create
+
+    fake_model = mock.MagicMock()
+    fake_model.get_server_port.return_value = 8000
+    prompts = [f'p{i}' for i in range(10)]
+    handler = vllm_inference.VLLMCompletionsModelHandler(
+        model_name='test-model')
+
+    with mock.patch.object(
+        vllm_inference, '_MAX_CONCURRENT_REQUESTS', 2), mock.patch.object(
+            vllm_inference, 'getAsyncVLLMClient', return_value=fake_client):
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        handler.run_inference(prompts, fake_model)
+
+    self.assertFalse(used_after_close)
+    self.assertLessEqual(len(started), 2)
     fake_model.check_connectivity.assert_called_once_with()
 
 
