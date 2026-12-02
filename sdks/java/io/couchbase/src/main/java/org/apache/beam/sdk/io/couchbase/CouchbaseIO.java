@@ -120,7 +120,8 @@ import reactor.core.publisher.Mono;
  *
  * <p>{@link CouchbaseIO#write()} upserts each element of a {@link PCollection} as a JSON document
  * into a collection. You provide a {@link ConnectionConfiguration}, a function that returns the
- * document ID for an element, and a function that returns its content as a {@link JsonObject}:
+ * document ID and operation for an element, and a function that returns its content as a {@link
+ * JsonObject}:
  *
  * <pre>{@code
  * pipeline
@@ -133,7 +134,9 @@ import reactor.core.publisher.Mono;
  *                 .withBucket("travel")
  *                 .withScope("inventory")
  *                 .withCollection("airline"))
- *         .withIdFn(airline -> airline.getId())
+ *         .withRowMutationInformationFn(airline ->
+ *             CouchbaseIO.RowMutationInformation.of(airline.getId(),
+ *                 CouchbaseIO.RowMutationInformation.MutationType.UPSERT))
  *         .withFormatFunction(airline -> JsonObject.create().put("name", airline.getName())));
  * }</pre>
  *
@@ -141,6 +144,9 @@ import reactor.core.publisher.Mono;
  * bundle fails, the runner retries it. Repeating an upsert with the same ID and content does not
  * create another document. Writes are not exactly-once; concurrent writes to the same ID can affect
  * the final content.
+ *
+ * <p>The mutation-information function supplies a document ID and operation. Only UPSERT is
+ * supported; delete operations are not supported in this version.
  *
  * <p>The user needs the Data Writer role on the target collection.
  *
@@ -552,6 +558,31 @@ public class CouchbaseIO {
     }
   }
 
+  /** The document ID and operation to apply for one input element. */
+  @AutoValue
+  public abstract static class RowMutationInformation implements Serializable {
+    RowMutationInformation() {}
+
+    /** Supported document operations. Only UPSERT is supported in this version. */
+    public enum MutationType {
+      /** Creates a document or replaces its existing content. */
+      UPSERT
+    }
+
+    /** Creates mutation information for a non-empty document ID and supported operation. */
+    public static RowMutationInformation of(String documentId, MutationType mutationType) {
+      checkArgument(documentId != null && !documentId.isEmpty(), "Document ID must not be empty");
+      checkArgument(mutationType != null, "Mutation type is required");
+      return new AutoValue_CouchbaseIO_RowMutationInformation(documentId, mutationType);
+    }
+
+    /** Returns the document ID. */
+    public abstract String getDocumentId();
+
+    /** Returns the document operation. */
+    public abstract MutationType getMutationType();
+  }
+
   /**
    * A {@link PTransform} that upserts elements into a Couchbase collection.
    *
@@ -562,7 +593,7 @@ public class CouchbaseIO {
   public abstract static class Write<T> extends PTransform<PCollection<T>, PDone> {
     abstract @Nullable ConnectionConfiguration connectionConfiguration();
 
-    abstract @Nullable SerializableFunction<T, String> idFn();
+    abstract @Nullable SerializableFunction<T, RowMutationInformation> rowMutationInformationFn();
 
     abstract @Nullable SerializableFunction<T, JsonObject> formatFunction();
 
@@ -576,7 +607,8 @@ public class CouchbaseIO {
     abstract static class Builder<T> {
       abstract Builder<T> setConnectionConfiguration(ConnectionConfiguration config);
 
-      abstract Builder<T> setIdFn(SerializableFunction<T, String> idFn);
+      abstract Builder<T> setRowMutationInformationFn(
+          SerializableFunction<T, RowMutationInformation> rowMutationInformationFn);
 
       abstract Builder<T> setFormatFunction(SerializableFunction<T, JsonObject> formatFunction);
 
@@ -592,9 +624,14 @@ public class CouchbaseIO {
       return toBuilder().setConnectionConfiguration(config).build();
     }
 
-    /** Sets the function that returns the document ID for an element. */
-    public Write<T> withIdFn(SerializableFunction<T, String> idFn) {
-      return toBuilder().setIdFn(idFn).build();
+    /**
+     * Sets the function returning the document ID and operation for each input element. Only {@link
+     * RowMutationInformation.MutationType#UPSERT} is currently supported. The function must return
+     * non-null mutation information.
+     */
+    public Write<T> withRowMutationInformationFn(
+        SerializableFunction<T, RowMutationInformation> rowMutationInformationFn) {
+      return toBuilder().setRowMutationInformationFn(rowMutationInformationFn).build();
     }
 
     /**
@@ -625,7 +662,8 @@ public class CouchbaseIO {
       ConnectionConfiguration config =
           checkArgumentNotNull(
               connectionConfiguration(), "withConnectionConfiguration() is required");
-      checkArgument(idFn() != null, "withIdFn() is required");
+      checkArgument(
+          rowMutationInformationFn() != null, "withRowMutationInformationFn() is required");
       checkArgument(formatFunction() != null, "withFormatFunction() is required");
       checkArgument(config.bucket() != null, "ConnectionConfiguration.withBucket() is required");
       checkArgument(
@@ -651,7 +689,7 @@ public class CouchbaseIO {
 
   static class WriteFn<T> extends DoFn<T, Void> {
     private final ConnectionConfiguration config;
-    private final SerializableFunction<T, String> idFn;
+    private final SerializableFunction<T, RowMutationInformation> rowMutationInformationFn;
     private final SerializableFunction<T, JsonObject> formatFunction;
     private final int batchSize;
     private final int maxConcurrency;
@@ -665,7 +703,7 @@ public class CouchbaseIO {
 
     WriteFn(Write<T> spec) {
       this.config = checkStateNotNull(spec.connectionConfiguration());
-      this.idFn = checkStateNotNull(spec.idFn());
+      this.rowMutationInformationFn = checkStateNotNull(spec.rowMutationInformationFn());
       this.formatFunction = checkStateNotNull(spec.formatFunction());
       this.batchSize = spec.batchSize();
       this.maxConcurrency = spec.maxConcurrency();
@@ -691,7 +729,14 @@ public class CouchbaseIO {
     @ProcessElement
     public void processElement(@Element T element) {
       Map<String, JsonObject> buffer = checkStateNotNull(batch);
-      buffer.put(idFn.apply(element), formatFunction.apply(element));
+      RowMutationInformation mutation =
+          checkArgumentNotNull(
+              rowMutationInformationFn.apply(element),
+              "withRowMutationInformationFn() returned null");
+      checkArgument(
+          mutation.getMutationType() == RowMutationInformation.MutationType.UPSERT,
+          "Only UPSERT mutations are supported");
+      buffer.put(mutation.getDocumentId(), formatFunction.apply(element));
       // Count input elements, not distinct IDs, to preserve the configured batch-size threshold.
       if (++bufferedElements >= batchSize) {
         flush(buffer);

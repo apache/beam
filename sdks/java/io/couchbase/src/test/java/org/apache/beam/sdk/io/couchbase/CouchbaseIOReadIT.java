@@ -32,6 +32,8 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.couchbase.CouchbaseIO.ConnectionConfiguration;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation.MutationType;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -211,7 +213,10 @@ public class CouchbaseIOReadIT {
         .apply(
             CouchbaseIO.<JsonObject>write()
                 .withConnectionConfiguration(config())
-                .withIdFn(d -> "roundtrip-" + d.getInt("n"))
+                .withRowMutationInformationFn(
+                    d ->
+                        RowMutationInformation.of(
+                            "roundtrip-" + d.getInt("n"), MutationType.UPSERT))
                 .withFormatFunction(d -> d));
     writePipeline.run().waitUntilFinish();
 

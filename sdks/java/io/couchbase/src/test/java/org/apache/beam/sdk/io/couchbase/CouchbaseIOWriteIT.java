@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.sdk.io.couchbase.CouchbaseIO.ConnectionConfiguration;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation.MutationType;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
@@ -105,7 +107,8 @@ public class CouchbaseIOWriteIT {
   private static CouchbaseIO.Write<String> write(ConnectionConfiguration config) {
     return CouchbaseIO.<String>write()
         .withConnectionConfiguration(config)
-        .withIdFn((String id) -> id)
+        .withRowMutationInformationFn(
+            (String id) -> RowMutationInformation.of(id, MutationType.UPSERT))
         .withFormatFunction(CouchbaseIOWriteIT::content);
   }
 
@@ -176,7 +179,8 @@ public class CouchbaseIOWriteIT {
         new CouchbaseIO.WriteFn<>(
             CouchbaseIO.<JsonObject>write()
                 .withConnectionConfiguration(config())
-                .withIdFn(json -> json.getString("id"))
+                .withRowMutationInformationFn(
+                    json -> RowMutationInformation.of(json.getString("id"), MutationType.UPSERT))
                 .withFormatFunction(json -> json)
                 .withBatchSize(3)
                 .withMaxConcurrency(2));
@@ -210,7 +214,8 @@ public class CouchbaseIOWriteIT {
         new CouchbaseIO.WriteFn<>(
             CouchbaseIO.<JsonObject>write()
                 .withConnectionConfiguration(config())
-                .withIdFn(json -> json.getString("id"))
+                .withRowMutationInformationFn(
+                    json -> RowMutationInformation.of(json.getString("id"), MutationType.UPSERT))
                 .withFormatFunction(json -> json)
                 .withBatchSize(3)
                 .withMaxConcurrency(2));

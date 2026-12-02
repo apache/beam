@@ -36,6 +36,8 @@ import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.couchbase.CouchbaseIO.ConnectionConfiguration;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation;
+import org.apache.beam.sdk.io.couchbase.CouchbaseIO.RowMutationInformation.MutationType;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -72,7 +74,8 @@ public class CouchbaseIOTest {
   private static CouchbaseIO.Write<String> fullWrite() {
     return CouchbaseIO.<String>write()
         .withConnectionConfiguration(fullConfig())
-        .withIdFn((String s) -> s)
+        .withRowMutationInformationFn(
+            (String s) -> RowMutationInformation.of(s, MutationType.UPSERT))
         .withFormatFunction((String s) -> JsonObject.create().put("v", s));
   }
 
@@ -85,6 +88,44 @@ public class CouchbaseIOTest {
     ConnectionConfiguration config = ConnectionConfiguration.create("couchbase://localhost");
     assertEquals("_default", config.scope());
     assertEquals("_default", config.collection());
+  }
+
+  @Test
+  public void testMutationInformationAndFunctionSurviveSerialization() {
+    RowMutationInformation mutation =
+        RowMutationInformation.of("customer-123", MutationType.UPSERT);
+    RowMutationInformation copy = SerializableUtils.clone(mutation);
+    assertEquals(mutation, copy);
+    assertEquals("customer-123", copy.getDocumentId());
+    assertEquals(MutationType.UPSERT, copy.getMutationType());
+    CouchbaseIO.Write<String> write = SerializableUtils.clone(fullWrite());
+    assertEquals(mutation, write.rowMutationInformationFn().apply("customer-123"));
+  }
+
+  @Test
+  public void testMutationInformationRejectsMissingIdAndOperation() {
+    assertThrows(
+        IllegalArgumentException.class, () -> RowMutationInformation.of(null, MutationType.UPSERT));
+    assertThrows(
+        IllegalArgumentException.class, () -> RowMutationInformation.of("", MutationType.UPSERT));
+    assertThrows(
+        IllegalArgumentException.class, () -> RowMutationInformation.of("customer-123", null));
+  }
+
+  @Test
+  public void testNullMutationInformationFailsBeforeFormatting() {
+    CouchbaseIO.WriteFn<String> writer =
+        new CouchbaseIO.WriteFn<>(
+            fullWrite()
+                .withRowMutationInformationFn(element -> null)
+                .withFormatFunction(
+                    element -> {
+                      throw new AssertionError("Unexpected formatting");
+                    }));
+    writer.startBundle();
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> writer.processElement("customer-123"));
+    assertThat(error.getMessage(), containsString("withRowMutationInformationFn() returned null"));
   }
 
   @Test
@@ -123,7 +164,8 @@ public class CouchbaseIOTest {
   public void testMissingConnectionConfiguration() {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
-            .withIdFn((String s) -> s)
+            .withRowMutationInformationFn(
+                (String s) -> RowMutationInformation.of(s, MutationType.UPSERT))
             .withFormatFunction((String s) -> JsonObject.create());
     assertThat(
         applyAndExpectFailure(write).getMessage(),
@@ -131,12 +173,14 @@ public class CouchbaseIOTest {
   }
 
   @Test
-  public void testMissingIdFn() {
+  public void testMissingRowMutationInformationFn() {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
             .withConnectionConfiguration(fullConfig())
             .withFormatFunction((String s) -> JsonObject.create());
-    assertThat(applyAndExpectFailure(write).getMessage(), containsString("withIdFn() is required"));
+    assertThat(
+        applyAndExpectFailure(write).getMessage(),
+        containsString("withRowMutationInformationFn() is required"));
   }
 
   @Test
@@ -144,7 +188,8 @@ public class CouchbaseIOTest {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
             .withConnectionConfiguration(fullConfig())
-            .withIdFn((String s) -> s);
+            .withRowMutationInformationFn(
+                (String s) -> RowMutationInformation.of(s, MutationType.UPSERT));
     assertThat(
         applyAndExpectFailure(write).getMessage(),
         containsString("withFormatFunction() is required"));
