@@ -204,37 +204,29 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     if (matchesMemoizedEncodedByteArray(currentBytes, memoizedByteArrayLength, memoizedResult)) {
       return memoizedResult;
     }
-    if (encodedValuesCache == null) {
-      ByteString encoded = encodeFn.apply(currentArg);
-      Map<Object, ByteString> cache = new HashMap<>();
-      seedPreviousByteArrayEntry(cache);
-      cache.put(new ImmutableByteArrayKey(currentBytes.clone()), encoded);
-      this.encodedValuesCache = cache;
-      if (this.byteArrayLookupProbe == null) {
-        this.byteArrayLookupProbe = new MutableByteArrayLookupKey();
+    if (encodedValuesCache != null && !encodedValuesCache.isEmpty()) {
+      MutableByteArrayLookupKey probe = byteArrayLookupProbe;
+      if (probe == null) {
+        probe = new MutableByteArrayLookupKey();
+        this.byteArrayLookupProbe = probe;
       }
-      this.memoizedByteArrayLength = currentBytes.length;
-      this.memoizedResult = encoded;
-      return encoded;
-    }
-    MutableByteArrayLookupKey probe = byteArrayLookupProbe;
-    if (probe == null) {
-      probe = new MutableByteArrayLookupKey();
-      this.byteArrayLookupProbe = probe;
-    }
-    ByteString cached;
-    probe.set(currentBytes);
-    try {
-      cached = encodedValuesCache.get(probe);
-    } finally {
-      probe.reset();
-    }
-    if (cached != null) {
-      this.memoizedByteArrayLength = currentBytes.length;
-      this.memoizedResult = cached;
-      return cached;
+      ByteString cached;
+      probe.set(currentBytes);
+      try {
+        cached = encodedValuesCache.get(probe);
+      } finally {
+        probe.reset();
+      }
+      if (cached != null) {
+        this.memoizedByteArrayLength = currentBytes.length;
+        this.memoizedResult = cached;
+        return cached;
+      }
     }
     ByteString encoded = encodeFn.apply(currentArg);
+    if (encodedValuesCache == null) {
+      encodedValuesCache = new HashMap<>();
+    }
     if (encodedValuesCache.isEmpty()) {
       seedPreviousByteArrayEntry(encodedValuesCache);
     }
