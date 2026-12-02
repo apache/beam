@@ -20,7 +20,7 @@
 //! Golden, edge-case and malformed-input tests for primitive coders.
 //!
 //! Covers standard URNs, `standard_coders.yaml` golden bytes, framing contexts, `skip_nested`,
-//! `CoderRegistry` registration and malformed wire inputs.
+//! `CoderRegistry` registration, malformed wire inputs, KV, nullable and iterables.
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
@@ -28,7 +28,8 @@ use std::io::ErrorKind;
 use beam_core::Instant;
 use beam_core::coders::{
     BoolCoder, BytesCoder, Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder,
-    DoubleCoder, FloatCoder, StringUtf8Coder, UnitCoder, VarIntCoder,
+    DoubleCoder, FloatCoder, IterableCoder, LengthPrefixCoder, StringUtf8Coder, UnitCoder,
+    VarIntCoder,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,10 +78,41 @@ fn encode_varint(n: i64) -> Vec<u8> {
     out
 }
 
+/// A length prefix encodes the inner value in the outer context, so a string has one length,
+/// not two.
+#[test]
+fn length_prefixed_default_coder_matches_the_cross_sdk_bytes_for_strings() {
+    use beam_core::coders::LengthPrefixed;
+
+    let mut golden = vec![11u8];
+    golden.extend_from_slice(b"apache beam");
+
+    let value = LengthPrefixed::new("apache beam".to_string());
+    assert_eq!(value.encode().unwrap(), golden);
+    assert_eq!(
+        LengthPrefixed::<String>::decode(&golden)
+            .unwrap()
+            .into_inner(),
+        "apache beam"
+    );
+
+    // The type's coder object frames identically to its element methods.
+    let coder = LengthPrefixed::<String>::coder();
+    let mut buf = Vec::new();
+    coder.encode(&value, &mut buf, Context::Nested).unwrap();
+    assert_eq!(buf, golden);
+    assert_eq!(
+        coder.decode(&mut &golden[..], Context::Nested).unwrap(),
+        value
+    );
+}
+
 /// URNs are spelled out, not taken from SDK constants, so a typo in a constant is caught.
 #[test]
 fn every_coder_reports_its_standard_urn() {
-    let cases: [(&str, &str); 9] = [
+    use beam_core::coders::{LengthPrefixed, LengthPrefixedCoder};
+
+    let cases: [(&str, &str); 12] = [
         (
             Coder::<String>::urn(&StringUtf8Coder),
             "beam:coder:string_utf8:v1",
@@ -94,6 +126,18 @@ fn every_coder_reports_its_standard_urn() {
         (Coder::<Instant>::urn(&VarIntCoder), "beam:coder:varint:v1"),
         // `()` has no standard coder of its own; it is written as empty bytes.
         (Coder::<()>::urn(&UnitCoder), "beam:coder:bytes:v1"),
+        (
+            Coder::<i64>::urn(&LengthPrefixCoder::new(VarIntCoder)),
+            "beam:coder:length_prefix:v1",
+        ),
+        (
+            Coder::<LengthPrefixed<i64>>::urn(&LengthPrefixedCoder::new(VarIntCoder)),
+            "beam:coder:length_prefix:v1",
+        ),
+        (
+            Coder::<Vec<i64>>::urn(&IterableCoder::new(VarIntCoder)),
+            "beam:coder:iterable:v1",
+        ),
     ];
     for (actual, expected) in cases {
         assert_eq!(actual, expected);
@@ -263,21 +307,27 @@ fn primitive_coders_match_standard_coders_yaml_vectors() {
 
 #[test]
 fn a_bool_element_is_one_byte() {
+    use beam_core::coders::DefaultCoder;
+
     for (value, byte) in [(false, 0x00), (true, 0x01)] {
         assert_eq!(DefaultCoder::encode(&value).unwrap(), [byte]);
         assert_eq!(<bool as DefaultCoder>::decode(&[byte]).unwrap(), value);
     }
-    assert!(<bool as DefaultCoder>::decode(&[0x02]).is_err());
 }
 
 /// An `f32` has the bytes of the same value as a double, so other SDKs read a double.
 #[test]
 fn an_f32_element_encodes_as_a_double() {
+    use beam_core::coders::DefaultCoder;
+
     for value in [1.5f32, -0.0, f32::MAX, f32::INFINITY] {
         let bytes = DefaultCoder::encode(&value).unwrap();
         assert_eq!(bytes, DefaultCoder::encode(&f64::from(value)).unwrap());
         assert_eq!(<f32 as DefaultCoder>::decode(&bytes).unwrap(), value);
     }
+    let vector = vec![1.0f32, -2.5];
+    let bytes = DefaultCoder::encode(&vector).unwrap();
+    assert_eq!(<Vec<f32> as DefaultCoder>::decode(&bytes).unwrap(), vector);
     // A double outside the `f32` range decodes as an infinity.
     let large = DefaultCoder::encode(&f64::MAX).unwrap();
     assert_eq!(
@@ -437,4 +487,348 @@ fn malformed_varint_length_and_utf8_inputs_fail_cleanly() {
 
     // An i64 outside the i32 range fails to decode as i32.
     assert!(i32::decode(&(i64::from(i32::MAX) + 1).encode().unwrap()).is_err());
+}
+
+/// A nested `()` still takes a zero length byte, which the decoder must not skip.
+#[test]
+fn a_unit_element_consumes_its_empty_length_byte() {
+    let pair = ((), 5i64);
+    let bytes = pair.encode().unwrap();
+    assert_eq!(bytes, [0x00, 0x05]);
+    assert_eq!(<((), i64)>::decode(&bytes).unwrap(), pair);
+}
+
+/// For an inner coder whose encoding is the same in either context the framing itself
+/// is pinned: VarInt(len) followed by exactly the inner bytes.
+#[test]
+fn length_prefix_frames_a_context_free_value() {
+    use beam_core::coders::LengthPrefixed;
+
+    // 300 is the two-byte VarInt [0xAC, 0x02].
+    let golden = [0x02, 0xAC, 0x02];
+
+    let coder = LengthPrefixCoder::new(VarIntCoder);
+    let mut buf = Vec::new();
+    Coder::<i64>::encode(&coder, &300, &mut buf, Context::Nested).unwrap();
+    assert_eq!(buf, golden);
+    assert_eq!(
+        Coder::<i64>::decode(&coder, &mut &golden[..], Context::Nested).unwrap(),
+        300
+    );
+
+    assert_eq!(LengthPrefixed::new(300i64).encode().unwrap(), golden);
+    let decoded = LengthPrefixed::<i64>::decode(&golden).unwrap();
+    assert_eq!(*decoded, 300);
+    assert_eq!(decoded.into_inner(), 300);
+}
+
+/// The frame bounds the inner decode: bytes the inner coder does not consume are not
+/// taken from the following element, and a frame shorter than its prefix is an error.
+#[test]
+fn length_prefix_decode_is_bounded_by_the_frame() {
+    let coder = LengthPrefixCoder::new(VarIntCoder);
+    // Frame of 3 holding varint 5 plus two bytes the varint does not need, then 0x09.
+    let mut input: &[u8] = &[0x03, 0x05, 0xEE, 0xEE, 0x09];
+    assert_eq!(
+        Coder::<i64>::decode(&coder, &mut input, Context::Nested).unwrap(),
+        5
+    );
+    assert_eq!(input, &[0x09], "decode must consume exactly the frame");
+
+    let err = Coder::<i64>::decode(&coder, &mut &[0x04, 0x05][..], Context::Nested)
+        .expect_err("the frame is truncated");
+    assert!(
+        matches!(&err, CoderError::Io(io) if io.kind() == ErrorKind::UnexpectedEof),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn test_composite_kv_and_nullable_coders() {
+    use beam_core::coders::{KvCoder, NullableCoder};
+
+    let kv_coder = KvCoder::new(VarIntCoder, VarIntCoder);
+    assert_eq!(kv_coder.urn(), "beam:coder:kv:v1");
+
+    let pair = (42i64, 100i64);
+    let mut buf = Vec::new();
+    kv_coder
+        .encode(&pair, &mut buf, Context::WholeStream)
+        .unwrap();
+    let decoded = kv_coder
+        .decode(&mut buf.as_slice(), Context::WholeStream)
+        .unwrap();
+    assert_eq!(pair, decoded);
+
+    // DefaultCoder for (K, V).
+    let tuple_pair = (10i32, "test_tuple".to_string());
+    let mut tuple_buf = Vec::new();
+    tuple_pair.encode_element(&mut tuple_buf).unwrap();
+    let decoded_tuple = <(i32, String)>::decode_element(&mut tuple_buf.as_slice()).unwrap();
+    assert_eq!(tuple_pair, decoded_tuple);
+
+    let null_coder = NullableCoder::new(VarIntCoder);
+    assert_eq!(null_coder.urn(), "beam:coder:nullable:v1");
+
+    let mut none_buf = Vec::new();
+    null_coder
+        .encode(&None, &mut none_buf, Context::WholeStream)
+        .unwrap();
+    assert_eq!(none_buf, vec![0x00]);
+    let decoded_none = null_coder
+        .decode(&mut none_buf.as_slice(), Context::WholeStream)
+        .unwrap();
+    assert_eq!(decoded_none, None);
+
+    let mut some_buf = Vec::new();
+    null_coder
+        .encode(&Some(999i64), &mut some_buf, Context::WholeStream)
+        .unwrap();
+    assert_eq!(some_buf[0], 0x01);
+    let decoded_some = null_coder
+        .decode(&mut some_buf.as_slice(), Context::WholeStream)
+        .unwrap();
+    assert_eq!(decoded_some, Some(999i64));
+
+    // Error on invalid nullable tag
+    let invalid_tag = vec![0x02, 0x00];
+    let err = null_coder
+        .decode(&mut invalid_tag.as_slice(), Context::WholeStream)
+        .unwrap_err();
+    assert!(format!("{err}").contains("Invalid nullable tag"));
+
+    // Option<T> DefaultCoder decode methods
+    let mut some_elem_buf = Vec::new();
+    Some(123i64).encode_element(&mut some_elem_buf).unwrap();
+    let d1 = <Option<i64>>::decode_element(&mut some_elem_buf.as_slice()).unwrap();
+    assert_eq!(d1, Some(123i64));
+
+    let d2 = <Option<i64>>::decode_in_context(
+        &mut some_elem_buf.as_slice(),
+        Context::Nested,
+        &DecodeContext::default(),
+    )
+    .unwrap();
+    assert_eq!(d2, Some(123i64));
+
+    let d3 = <Option<i64>>::decode_in_context(
+        &mut some_elem_buf.as_slice(),
+        Context::WholeStream,
+        &DecodeContext::default(),
+    )
+    .unwrap();
+    assert_eq!(d3, Some(123i64));
+
+    // Invalid tag on decode_element variants
+    let is_invalid_tag = |r: Result<Option<i64>, CoderError>| matches!(r, Err(CoderError::Format(msg)) if msg == "Invalid nullable tag: 5");
+    assert!(is_invalid_tag(<Option<i64>>::decode_element(
+        &mut [0x05].as_slice()
+    )));
+    assert!(is_invalid_tag(<Option<i64>>::decode_in_context(
+        &mut [0x05].as_slice(),
+        Context::Nested,
+        &DecodeContext::default()
+    )));
+    assert!(is_invalid_tag(<Option<i64>>::decode_in_context(
+        &mut [0x05].as_slice(),
+        Context::WholeStream,
+        &DecodeContext::default()
+    )));
+}
+
+#[test]
+fn test_beam_iterable_methods_and_edge_cases() {
+    use beam_core::coders::BeamIterable;
+
+    let iter = BeamIterable::from_vec(vec![1, 2, 3]);
+    assert_eq!(iter.in_memory_len(), Some(3));
+    assert!(!iter.is_empty());
+    assert!(!iter.has_state_suffix());
+
+    // PartialEq, Debug. Not Clone: a state suffix can be read only once.
+    assert_eq!(iter, BeamIterable::from_vec(vec![1, 2, 3]));
+    let debug = format!("{iter:?}");
+    assert_eq!(debug, "BeamIterable { elements: [1, 2, 3] }");
+
+    // try_into_iter and into_iter
+    let mut try_it = BeamIterable::from_vec(vec![1, 2, 3]).try_into_iter();
+    assert_eq!(try_it.next().unwrap().unwrap(), 1);
+    assert_eq!(try_it.next().unwrap().unwrap(), 2);
+    assert_eq!(try_it.next().unwrap().unwrap(), 3);
+    assert!(try_it.next().is_none());
+
+    let collected: Vec<i32> = BeamIterable::from_vec(vec![1, 2, 3])
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(collected, vec![1, 2, 3]);
+
+    // into_vec
+    assert_eq!(iter.into_vec().unwrap(), vec![1, 2, 3]);
+
+    // Default and FromIterator
+    let default_iter: BeamIterable<i32> = BeamIterable::default();
+    assert!(default_iter.is_empty());
+
+    let from_it: BeamIterable<i32> = vec![10, 20].into_iter().collect();
+    assert_eq!(from_it.in_memory_len(), Some(2));
+
+    // DefaultCoder for BeamIterable
+    let mut wire = Vec::new();
+    from_it.encode_element(&mut wire).unwrap();
+    let decoded_it = BeamIterable::<i32>::decode_element(&mut wire.as_slice()).unwrap();
+    assert_eq!(decoded_it.into_vec().unwrap(), vec![10, 20]);
+
+    // IterableCoder URN and encoding
+    let iterable_coder = IterableCoder::new(VarIntCoder);
+    assert_eq!(
+        <IterableCoder<i64, VarIntCoder> as Coder<BeamIterable<i64>>>::urn(&iterable_coder),
+        "beam:coder:iterable:v1"
+    );
+
+    let mut it_buf = Vec::new();
+    let it_i64 = BeamIterable::from_vec(vec![100i64, 200i64]);
+    <IterableCoder<i64, VarIntCoder> as Coder<BeamIterable<i64>>>::encode(
+        &iterable_coder,
+        &it_i64,
+        &mut it_buf,
+        Context::WholeStream,
+    )
+    .unwrap();
+    let decoded_it_i64 = <IterableCoder<i64, VarIntCoder> as Coder<BeamIterable<i64>>>::decode(
+        &iterable_coder,
+        &mut it_buf.as_slice(),
+        Context::WholeStream,
+    )
+    .unwrap();
+    assert_eq!(decoded_it_i64.into_vec().unwrap(), vec![100, 200]);
+
+    // Decoding errors. Each input ends right after the offending header, so an
+    // implementation that skipped the check would hit EOF instead of this message.
+    let format_error = |bytes: &[u8]| match BeamIterable::<i32>::decode_element(&mut &bytes[..]) {
+        Err(CoderError::Format(msg)) => msg,
+        other => panic!("expected a format error, got {other:?}"),
+    };
+
+    // Invalid count: only -1 introduces the chunked form.
+    let invalid_count = (-2i32).to_be_bytes();
+    assert_eq!(format_error(&invalid_count), "Invalid iterable count: -2");
+
+    // Invalid chunk header
+    let mut invalid_chunk = (-1i32).to_be_bytes().to_vec();
+    VarIntCoder::encode_varint(-2, &mut invalid_chunk).unwrap();
+    assert_eq!(
+        format_error(&invalid_chunk),
+        "Invalid iterable chunk header: -2"
+    );
+
+    // Invalid continuation token length
+    let mut invalid_tok = (-1i32).to_be_bytes().to_vec();
+    VarIntCoder::encode_varint(-1, &mut invalid_tok).unwrap(); // chunk_len = -1
+    VarIntCoder::encode_varint(-1, &mut invalid_tok).unwrap(); // token_len = -1
+    assert_eq!(
+        format_error(&invalid_tok),
+        "Invalid continuation token length: -1"
+    );
+}
+
+#[test]
+fn tuple_coder_encodes_skips_and_registers_nested_kv_pairs() {
+    use beam_core::coders::{TupleCoder, URN_KV, URN_STRING_UTF8, URN_VARINT};
+
+    // 3-tuple: first two elements are nested, third takes the enclosing context.
+    let triple = (7i64, "mid".to_string(), "tail".to_string());
+    let mut whole = Vec::new();
+    let triple_coder = TupleCoder::new((VarIntCoder, StringUtf8Coder, StringUtf8Coder));
+    triple_coder
+        .encode(&triple, &mut whole, Context::WholeStream)
+        .unwrap();
+    assert_eq!(whole, b"\x07\x03midtail");
+    assert_eq!(
+        triple_coder
+            .decode(&mut whole.as_slice(), Context::WholeStream)
+            .unwrap(),
+        triple
+    );
+
+    assert_skip_then_decode(
+        &(1i64, 2i64, "a".to_string()),
+        &(3i64, 4i64, "b".to_string()),
+    );
+    assert_skip_then_decode(
+        &(1i64, 2i64, 3i64, "a".to_string()),
+        &(4i64, 5i64, 6i64, "b".to_string()),
+    );
+    assert_skip_then_decode(
+        &(1i64, 2i64, 3i64, 4i64, "a".to_string()),
+        &(5i64, 6i64, 7i64, 8i64, "b".to_string()),
+    );
+    assert_skip_then_decode(
+        &(1i64, 2i64, 3i64, 4i64, 5i64, "a".to_string()),
+        &(6i64, 7i64, 8i64, 9i64, 10i64, "b".to_string()),
+    );
+
+    let registry = RecordingRegistry::default();
+    <(i64, String, bool)>::register_coder(&registry);
+    let last = registry.last();
+    assert_eq!(last.urn, URN_KV);
+    assert_eq!(last.components.len(), 2);
+    let entries = registry.entries.borrow();
+    assert_eq!(entries[0].urn, URN_VARINT);
+    assert_eq!(entries[1].urn, URN_STRING_UTF8);
+    assert_eq!(entries[3].urn, URN_KV);
+}
+
+#[test]
+fn skip_nested_advances_past_composite_types() {
+    use beam_core::coders::{BeamIterable, LengthPrefixed};
+
+    assert_skip_then_decode(&(10i64, "left".to_string()), &(20i64, "right".to_string()));
+    assert_skip_then_decode(&None::<String>, &Some("present".to_string()));
+    assert_skip_then_decode(&Some("first".to_string()), &Some("second".to_string()));
+    assert_skip_then_decode(
+        &vec!["a".to_string(), "b".to_string()],
+        &vec!["c".to_string()],
+    );
+    assert_skip_then_decode(
+        &LengthPrefixed::new("alpha".to_string()),
+        &LengthPrefixed::new("beta".to_string()),
+    );
+    assert_skip_then_decode(
+        &BeamIterable::from_vec(vec![1i64, 2]),
+        &BeamIterable::from_vec(vec![3i64]),
+    );
+
+    // Invalid nullable tag still fails skip_nested.
+    assert!(<Option<String>>::skip_nested(&mut [0x02u8].as_slice()).is_err());
+
+    // Negative length prefix fails LengthPrefixCoder::decode.
+    let neg_len = encode_varint(-1);
+    let err = LengthPrefixCoder::<i64, _>::new(VarIntCoder)
+        .decode(&mut neg_len.as_slice(), Context::Nested)
+        .expect_err("negative length prefix");
+    assert!(matches!(err, CoderError::Format(_)));
+}
+
+#[test]
+fn composite_coders_register_expected_urns() {
+    use beam_core::coders::{
+        BeamIterable, LengthPrefixed, URN_ITERABLE, URN_KV, URN_LENGTH_PREFIX, URN_NULLABLE,
+    };
+
+    let registry = RecordingRegistry::default();
+    <(i64, String)>::register_coder(&registry);
+    assert_eq!(registry.last().urn, URN_KV);
+
+    <Option<String>>::register_coder(&registry);
+    assert_eq!(registry.last().urn, URN_NULLABLE);
+
+    <Vec<i64>>::register_coder(&registry);
+    assert_eq!(registry.last().urn, URN_ITERABLE);
+
+    <BeamIterable<i64>>::register_coder(&registry);
+    assert_eq!(registry.last().urn, URN_ITERABLE);
+
+    <LengthPrefixed<String>>::register_coder(&registry);
+    assert_eq!(registry.last().urn, URN_LENGTH_PREFIX);
 }

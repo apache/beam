@@ -75,6 +75,31 @@ pub struct DecodeContext<'a> {
     pub state_reader: Option<&'a Arc<dyn super::iterable::StateStreamReader>>,
 }
 
+impl<'a> DecodeContext<'a> {
+    /// Creates an empty decode context with no schema, field map or state reader.
+    pub const fn new() -> Self {
+        Self {
+            schema: None,
+            field_map: None,
+            state_reader: None,
+        }
+    }
+
+    /// Attaches a runner state stream reader to this decode context.
+    pub const fn with_state_reader(
+        mut self,
+        state_reader: &'a Arc<dyn super::iterable::StateStreamReader>,
+    ) -> Self {
+        self.state_reader = Some(state_reader);
+        self
+    }
+
+    /// Returns a copy for decoding a non-trailing component.
+    pub(crate) const fn nested(self) -> Self {
+        self
+    }
+}
+
 impl fmt::Debug for DecodeContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodeContext")
