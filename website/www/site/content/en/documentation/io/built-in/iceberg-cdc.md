@@ -908,6 +908,7 @@ And for the sink, when `mode` is `merge-on-read`:
 ## Learn more
 
 * [Read an Iceberg table's change stream with Apache Beam](/blog/iceberg-cdc-source/)
+* [Iceberg CDC source design doc](https://s.apache.org/beam-iceberg-incremental-cdc-source)
 * [Iceberg CDC sink design doc](https://s.apache.org/beam-iceberg-cdc-sink)
 * [Apache Iceberg I/O connector](/documentation/io/built-in/iceberg/)
 * [IcebergIO Javadoc](https://beam.apache.org/releases/javadoc/{{< param release_latest >}}/org/apache/beam/sdk/io/iceberg/IcebergIO.html)
