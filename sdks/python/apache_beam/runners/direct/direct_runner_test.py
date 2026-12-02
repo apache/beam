@@ -17,6 +17,9 @@
 
 # pytype: skip-file
 
+import os
+import pstats
+import tempfile
 import threading
 import unittest
 from collections import defaultdict
@@ -31,10 +34,12 @@ from apache_beam.metrics.execution import MetricResult
 from apache_beam.metrics.metric import Metrics
 from apache_beam.metrics.metric import MetricsFilter
 from apache_beam.metrics.metricbase import MetricName
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.pipeline import Pipeline
 from apache_beam.runners import DirectRunner
 from apache_beam.runners import TestDirectRunner
 from apache_beam.runners import create_runner
+from apache_beam.runners.direct.direct_runner import BundleBasedDirectRunner
 from apache_beam.runners.direct.evaluation_context import _ExecutionContext
 from apache_beam.runners.direct.transform_evaluator import _GroupByKeyOnlyEvaluator
 from apache_beam.runners.direct.transform_evaluator import _TransformEvaluator
@@ -152,6 +157,36 @@ class DirectPipelineResultTest(unittest.TestCase):
     self.assertTrue(isinstance(create_runner('DirectRunner'), DirectRunner))
     self.assertTrue(
         isinstance(create_runner('TestDirectRunner'), TestDirectRunner))
+
+
+class BundleBasedDirectRunnerProfilingTest(unittest.TestCase):
+  def _run_pipeline(self, options):
+    with beam.Pipeline(runner=BundleBasedDirectRunner(),
+                       options=options) as pipeline:
+      _ = pipeline | beam.Create([1, 2, 3]) | beam.Map(lambda x: x + 1)
+
+  def test_writes_profile_when_profiling_enabled(self):
+    with tempfile.TemporaryDirectory() as profile_location:
+      options = PipelineOptions(
+          ['--profile_cpu', '--profile_location=%s' % profile_location])
+      self._run_pipeline(options)
+
+      profile_files = [
+          os.path.join(root, name)
+          for root, _, names in os.walk(profile_location) for name in names
+      ]
+      cpu_profiles = [path for path in profile_files if 'cpu_profile' in path]
+      self.assertTrue(
+          cpu_profiles,
+          'Expected a CPU profile to be written, got: %s' % profile_files)
+      self.assertGreater(len(pstats.Stats(cpu_profiles[0]).stats), 0)
+
+  def test_writes_no_profile_when_profiling_disabled(self):
+    with tempfile.TemporaryDirectory() as profile_location:
+      options = PipelineOptions(['--profile_location=%s' % profile_location])
+      self._run_pipeline(options)
+
+      self.assertEqual([], os.listdir(profile_location))
 
 
 class BundleBasedRunnerTest(unittest.TestCase):

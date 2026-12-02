@@ -20,6 +20,7 @@
 # pytype: skip-file
 
 import collections
+import contextlib
 import itertools
 import logging
 import queue
@@ -27,6 +28,7 @@ import threading
 import traceback
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Callable
 from typing import Optional
 from weakref import WeakValueDictionary
 
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
   from apache_beam.runners.direct.bundle_factory import _Bundle
   from apache_beam.runners.direct.evaluation_context import EvaluationContext
   from apache_beam.runners.direct.transform_evaluator import TransformEvaluatorRegistry
+  from apache_beam.utils.profiler import Profile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,10 +64,14 @@ class _ExecutorService(object):
     TIMEOUT = 5
 
     def __init__(
-        self, queue: 'queue.Queue[_ExecutorService.CallableTask]', index):
+        self,
+        queue: 'queue.Queue[_ExecutorService.CallableTask]',
+        index,
+        profiler_factory: Optional[Callable[..., 'Profile']] = None):
       super().__init__()
       self.queue = queue
       self._index = index
+      self._profiler_factory = profiler_factory
       self._default_name = 'ExecutorServiceWorker-' + str(index)
       self._update_name()
       self.shutdown_requested = False
@@ -91,6 +98,14 @@ class _ExecutorService(object):
         return None
 
     def run(self):
+      profiler = None
+      if self._profiler_factory:
+        profiler = self._profiler_factory(
+            'direct-worker-%d' % self._index, time_prefix='')
+      with profiler if profiler else contextlib.nullcontext():
+        self._run_tasks()
+
+    def _run_tasks(self):
       state_sampler = statesampler.StateSampler('', counters.CounterFactory())
       statesampler.set_current_tracker(state_sampler)
       while not self.shutdown_requested:
@@ -107,10 +122,14 @@ class _ExecutorService(object):
     def shutdown(self):
       self.shutdown_requested = True
 
-  def __init__(self, num_workers):
+  def __init__(
+      self,
+      num_workers,
+      profiler_factory: Optional[Callable[..., 'Profile']] = None):
     self.queue: queue.Queue[_ExecutorService.CallableTask] = queue.Queue()
     self.workers = [
-        _ExecutorService._ExecutorServiceWorker(self.queue, i)
+        _ExecutorService._ExecutorServiceWorker(
+            self.queue, i, profiler_factory=profiler_factory)
         for i in range(num_workers)
     ]
     self.shutdown_requested = False
@@ -427,9 +446,11 @@ class _ExecutorServiceParallelExecutor(object):
       self,
       value_to_consumers,
       transform_evaluator_registry,
-      evaluation_context: 'EvaluationContext'):
+      evaluation_context: 'EvaluationContext',
+      profiler_factory: Optional[Callable[..., 'Profile']] = None):
     self.executor_service = _ExecutorService(
-        _ExecutorServiceParallelExecutor.NUM_WORKERS)
+        _ExecutorServiceParallelExecutor.NUM_WORKERS,
+        profiler_factory=profiler_factory)
     self.transform_executor_services = _TransformExecutorServices(
         self.executor_service)
     self.value_to_consumers = value_to_consumers
