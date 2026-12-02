@@ -140,9 +140,11 @@ public class DataflowOutputCounter implements ElementCounter {
         // (e.g. WindowingWindmillReader for Streaming GBK)
         KeyedWorkItem<?, ?> keyedWorkItem = (KeyedWorkItem<?, ?>) value;
         long totalElementCount = 0;
+        long physicalElementCount = 0;
         // Iterate through elementWindowsIterable and ignore timers in KeyedWorkItem.
         // Uses lightweight metadata-only iteration without payload deserialization overhead.
         for (WindowedValue<?> element : keyedWorkItem.elementWindowsIterable()) {
+          physicalElementCount++;
           if (isKnownSingleWindowedValue(element)) {
             totalElementCount += 1L;
           } else {
@@ -151,10 +153,11 @@ public class DataflowOutputCounter implements ElementCounter {
             totalElementCount += (elementWindowsSize == 0 ? 1L : elementWindowsSize);
           }
         }
-        if (totalElementCount > 0) {
-          // Weight meanByteCount by totalElementCount so MeanByteCount stays per-element rather
-          // than per-WorkItem (matching elementCount). Skip timer-only WorkItems.
-          objectAndByteCounter.update(elem, totalElementCount);
+        if (physicalElementCount > 0) {
+          // Weight meanByteCount by physicalElementCount so MeanByteCount stays per-element
+          // (consistent with standard WindowedValue), rather than per-WorkItem or diluted by
+          // window fanout. Skip timer-only WorkItems.
+          objectAndByteCounter.update(elem, physicalElementCount);
           elementCount.addValue(totalElementCount);
         }
       } else {

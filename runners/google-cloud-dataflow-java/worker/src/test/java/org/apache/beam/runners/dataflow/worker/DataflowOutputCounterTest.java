@@ -237,4 +237,53 @@ public class DataflowOutputCounterTest {
     assertEquals(0L, meanByteCount.getAggregate().longValue());
     assertEquals(0L, meanByteCount.getCount());
   }
+
+  @Test
+  public void testStreamingOutputCounterMultiWindowKeyedWorkItem() throws Exception {
+    ElementByteSizeObservable<Object> observable =
+        new ElementByteSizeObservable<Object>() {
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Object value) {
+            return true;
+          }
+
+          @Override
+          public void registerByteSizeObserver(Object value, ElementByteSizeObserver observer) {
+            observer.update(300L);
+          }
+        };
+
+    DataflowOutputCounter streamingCounter =
+        DataflowOutputCounter.create(OUTPUT_NAME, observable, counterSet, nameContext, true);
+
+    KeyedWorkItem<String, String> kwi = mock(KeyedWorkItem.class);
+    IntervalWindow w1 = new IntervalWindow(new Instant(0), new Instant(10));
+    IntervalWindow w2 = new IntervalWindow(new Instant(5), new Instant(15));
+    IntervalWindow w3 = new IntervalWindow(new Instant(10), new Instant(20));
+    WindowedValue<String> element1 =
+        WindowedValues.of("v1", new Instant(5), Arrays.asList(w1, w2), PaneInfo.NO_FIRING);
+    WindowedValue<String> element2 =
+        WindowedValues.of("v2", new Instant(12), Arrays.asList(w1, w2, w3), PaneInfo.NO_FIRING);
+    doReturn(Arrays.asList(element1, element2)).when(kwi).elementWindowsIterable();
+
+    streamingCounter.update(new ValueInEmptyWindows<>(kwi));
+
+    long elementCount =
+        (Long)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getElementCounterName(OUTPUT_NAME)))
+                .getAggregate();
+    @SuppressWarnings("unchecked")
+    CounterMean<Long> meanByteCount =
+        (CounterMean<Long>)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getMeanByteCounterName(OUTPUT_NAME)))
+                .getAggregate();
+
+    assertEquals(5L, elementCount);
+    assertEquals(300L, meanByteCount.getAggregate().longValue());
+    assertEquals(2L, meanByteCount.getCount());
+  }
 }
