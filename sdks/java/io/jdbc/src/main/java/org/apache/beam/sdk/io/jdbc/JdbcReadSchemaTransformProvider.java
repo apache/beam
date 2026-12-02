@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.jdbc;
 
 import static org.apache.beam.sdk.io.jdbc.JdbcUtil.JDBC_DRIVER_MAP;
+import static org.apache.beam.sdk.io.jdbc.JdbcUtil.MYSQL;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
@@ -436,9 +437,18 @@ public class JdbcReadSchemaTransformProvider
       }
 
       @Nullable Integer fetchSize = getFetchSize();
-      if (fetchSize != null && fetchSize < 0 && fetchSize != Integer.MIN_VALUE) {
-        throw new IllegalArgumentException(
-            "fetchSize must be >= 0 or equal to Integer.MIN_VALUE (-2147483648)");
+      if (fetchSize != null && fetchSize < 0) {
+        if (jdbcTypePresent && !MYSQL.equalsIgnoreCase(jdbcType)) {
+          if (fetchSize == Integer.MIN_VALUE) {
+            throw new IllegalArgumentException(
+                "fetchSize of Integer.MIN_VALUE (-2147483648) is only supported for MySQL");
+          }
+          throw new IllegalArgumentException("fetchSize must be >= 0 for " + jdbcType);
+        }
+        if (fetchSize != Integer.MIN_VALUE) {
+          throw new IllegalArgumentException(
+              "fetchSize must be >= 0 or equal to Integer.MIN_VALUE (-2147483648)");
+        }
       }
     }
 

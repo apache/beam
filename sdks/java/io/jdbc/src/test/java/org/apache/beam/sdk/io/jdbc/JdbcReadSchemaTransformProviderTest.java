@@ -36,6 +36,7 @@ import javax.sql.DataSource;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.common.DatabaseTestHelper;
 import org.apache.beam.sdk.io.common.TestRow;
+import org.apache.beam.sdk.io.jdbc.providers.ReadFromOracleSchemaTransformProvider;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.testing.PAssert;
@@ -172,6 +173,41 @@ public class JdbcReadSchemaTransformProviderTest {
               .build()
               .validate();
         });
+    for (String nonMySqlType : new String[] {"postgres", "mssql", "oracle"}) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> {
+            JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                .setJdbcUrl("JdbcUrl")
+                .setLocation("Location")
+                .setJdbcType(nonMySqlType)
+                .setFetchSize(Integer.MIN_VALUE)
+                .build()
+                .validate();
+          });
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> {
+            JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                .setJdbcUrl("JdbcUrl")
+                .setLocation("Location")
+                .setJdbcType(nonMySqlType)
+                .setFetchSize(-1)
+                .build()
+                .validate();
+          });
+    }
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> {
+          new ReadFromOracleSchemaTransformProvider()
+              .from(
+                  JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                      .setJdbcUrl("jdbc:oracle:thin:@host:1521/db")
+                      .setLocation("Location")
+                      .setFetchSize(Integer.MIN_VALUE)
+                      .build());
+        });
   }
 
   @Test
@@ -184,6 +220,13 @@ public class JdbcReadSchemaTransformProviderTest {
           .build()
           .validate();
     }
+    JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+        .setJdbcUrl("JdbcUrl")
+        .setLocation("Location")
+        .setJdbcType("mysql")
+        .setFetchSize(Integer.MIN_VALUE)
+        .build()
+        .validate();
   }
 
   @Test
