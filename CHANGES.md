@@ -158,6 +158,7 @@
 
 ## Bugfixes
 
+* (Java) BigQueryIO `FILE_LOADS` Avro writes now report a clear error when a nullable nested record's namespace does not match the schema generated from the BigQuery table, instead of an `UnresolvedUnionException` that does not mention namespaces ([#19866](https://github.com/apache/beam/issues/19866)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).

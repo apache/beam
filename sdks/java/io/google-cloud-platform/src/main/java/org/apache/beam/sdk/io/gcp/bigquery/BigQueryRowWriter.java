@@ -86,5 +86,9 @@ abstract class BigQueryRowWriter<T> implements AutoCloseable {
     public BigQueryRowSerializationException(Exception e) {
       super(e);
     }
+
+    public BigQueryRowSerializationException(String message, Exception cause) {
+      super(message, cause);
+    }
   }
 }

@@ -23,6 +23,7 @@ import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.io.DatumWriter;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.MimeTypes;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
   private final DataFileWriter<AvroT> writer;
@@ -56,7 +57,63 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
     } catch (Exception e) {
       throw new BigQueryRowSerializationException(e);
     }
-    writer.append(serializedRequest);
+    try {
+      writer.append(serializedRequest);
+    } catch (DataFileWriter.AppendWriteException e) {
+      org.apache.avro.UnresolvedUnionException unionError = findUnresolvedUnion(e);
+      if (unionError != null && isNestedRecordMismatch(unionError)) {
+        throw new BigQueryRowSerializationException(namespaceMismatchMessage(unionError), e);
+      }
+      throw e;
+    }
+  }
+
+  private static org.apache.avro.@Nullable UnresolvedUnionException findUnresolvedUnion(
+      Throwable error) {
+    for (Throwable current = error; current != null; current = current.getCause()) {
+      if (current instanceof org.apache.avro.UnresolvedUnionException) {
+        return (org.apache.avro.UnresolvedUnionException) current;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isNestedRecordMismatch(org.apache.avro.UnresolvedUnionException error) {
+    Object datum = error.getUnresolvedDatum();
+    if (!(datum instanceof org.apache.avro.generic.GenericContainer)
+        || ((org.apache.avro.generic.GenericContainer) datum).getSchema().getType()
+            != Schema.Type.RECORD) {
+      return false;
+    }
+    for (Schema branch : error.getUnionSchema().getTypes()) {
+      if (branch.getType() == Schema.Type.RECORD) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String namespaceMismatchMessage(org.apache.avro.UnresolvedUnionException error) {
+    String actual = "unknown";
+    Object datum = error.getUnresolvedDatum();
+    if (datum instanceof org.apache.avro.generic.GenericContainer) {
+      actual = ((org.apache.avro.generic.GenericContainer) datum).getSchema().getFullName();
+    }
+
+    String expected = "unknown";
+    for (Schema branch : error.getUnionSchema().getTypes()) {
+      if (branch.getType() == Schema.Type.RECORD) {
+        expected = branch.getFullName();
+        break;
+      }
+    }
+
+    return "Failed to write nested Avro record '"
+        + actual
+        + "' because it does not match the schema Beam generated from the BigQuery table ('"
+        + expected
+        + "'). Build the record from request.getSchema(), or supply your own schema with "
+        + "withAvroSchemaFactory().";
   }
 
   public Schema getSchema() {
