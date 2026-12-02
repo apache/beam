@@ -204,8 +204,10 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
     ThreadFactoryBuilder threadFactoryBuilder = new ThreadFactoryBuilder();
     threadFactoryBuilder.setThreadFactory(
         runnable -> {
-          Thread thread = baseThreadFactory.newThread(runnable);
-          thread.setContextClassLoader(contextClassLoader);
+          @Nullable Thread thread = baseThreadFactory.newThread(runnable);
+          if (thread != null) {
+            thread.setContextClassLoader(contextClassLoader);
+          }
           return thread;
         });
     threadFactoryBuilder.setDaemon(true);
