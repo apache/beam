@@ -40,6 +40,24 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * Memoizes encoded {@link ByteString} representations of the current key or window within a bundle,
  * using structural {@code byte[]} equality, supported composite structural codings, or {@link
  * Coder#consistentWithEquals()} so decoded duplicates do not trigger redundant re-encoding.
+ *
+ * <p>Caching is structured in two bundle-scoped levels to keep the common single-key/window path
+ * allocation-free while still avoiding re-encoding when keys or windows interleave:
+ *
+ * <ul>
+ *   <li><b>L1 (single-slot cache):</b> Tracks only the most recently encoded value ({@link
+ *       #memoizedResult} and its mode-specific match state). Serves single-key and run-grouped
+ *       bundles with zero map allocation/lookup overhead and, for {@code byte[]}, zero defensive
+ *       cloning.
+ *   <li><b>L2 (lazy {@code HashMap}, {@link #encodedValuesCache}):</b> Allocated only after a
+ *       second distinct value appears in a bundle so interleaved keys or sliding windows do not
+ *       repeatedly miss L1. On the first L1 miss of a bundle, the previous L1 entry is seeded into
+ *       L2 before inserting the new entry; L2 hits promote the matched entry back into L1. {@link
+ *       Mode#IDENTITY_FALLBACK} uses L1 only.
+ * </ul>
+ *
+ * <p>At bundle end, {@link #reset()} clears L1 and either clears L2 or drops it if it exceeded
+ * {@link #MAX_RETAINED_CACHE_ENTRIES}.
  */
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
@@ -149,13 +167,17 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
   private final Function<T, ByteString> encodeFn;
   private final Mode mode;
 
-  private @Nullable MutableByteArrayLookupKey byteArrayLookupProbe;
+  // L1 single-slot cache state (most recently encoded entry in the current bundle).
   private @Nullable T memoizedArg;
   private @Nullable Object memoizedStructuralKey;
   private @Nullable ByteString memoizedResult;
   private int memoizedByteArrayLength;
   private boolean initialized;
+
+  // L2 bundle-scoped cache, allocated lazily when a second distinct value appears in a bundle,
+  // paired with a reusable zero-allocation lookup key for probing byte[] keys.
   private @Nullable Map<Object, ByteString> encodedValuesCache;
+  private @Nullable MutableByteArrayLookupKey byteArrayLookupProbe;
 
   MemoizedEncodedSupplier(
       Supplier<T> argSupplier, @Nullable Coder<T> coder, Function<T, ByteString> encodeFn) {
@@ -195,6 +217,8 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     }
     byte[] currentBytes = (byte[]) currentArg;
     if (!initialized) {
+      // L1 cold populate: retain only the encoded ByteString and raw length (the unencoded bytes
+      // remain at the tail of memoizedResult, avoiding a defensive byte[] clone or L2 map).
       ByteString encoded = encodeFn.apply(currentArg);
       this.memoizedByteArrayLength = currentBytes.length;
       this.memoizedResult = encoded;
@@ -202,9 +226,12 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       return encoded;
     }
     if (matchesMemoizedEncodedByteArray(currentBytes, memoizedByteArrayLength, memoizedResult)) {
+      // L1 hit.
       return memoizedResult;
     }
     if (encodedValuesCache != null && !encodedValuesCache.isEmpty()) {
+      // L2 probe using a reusable mutable lookup key to avoid byte[] cloning on lookup; on a hit,
+      // promote back into L1.
       MutableByteArrayLookupKey probe = byteArrayLookupProbe;
       if (probe == null) {
         probe = new MutableByteArrayLookupKey();
@@ -223,6 +250,8 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
         return cached;
       }
     }
+    // L1 + L2 miss: lazily initialize L2, backfill the first L1 entry if L2 is still empty,
+    // store an immutable cloned key in L2, and promote the new entry into L1.
     ByteString encoded = encodeFn.apply(currentArg);
     if (encodedValuesCache == null) {
       encodedValuesCache = new HashMap<>();
@@ -236,6 +265,12 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     return encoded;
   }
 
+  /**
+   * Backfills the first L1 {@code byte[]} entry into L2 when transitioning to multi-key caching.
+   * Because L1 avoids cloning the caller's {@code byte[]}, the raw bytes are recovered from the
+   * tail of {@link #memoizedResult} after stripping any leading varint length-prefix bytes added by
+   * {@link ByteArrayCoder} (in {@code NESTED} context) or outer {@link LengthPrefixCoder}s.
+   */
   private void seedPreviousByteArrayEntry(Map<Object, ByteString> cache) {
     if (memoizedResult == null) {
       return;
@@ -401,6 +436,11 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     return false;
   }
 
+  /**
+   * Compares {@code currentBytes} against the immutable raw suffix of {@code encoded} (after any
+   * leading length-prefix bytes) so L1 hits require no {@code byte[]} clone and are immune to
+   * caller mutation of earlier arrays.
+   */
   private static boolean matchesMemoizedEncodedByteArray(
       byte[] currentBytes, int memoizedLen, @Nullable ByteString encoded) {
     if (encoded == null || currentBytes.length != memoizedLen) {
