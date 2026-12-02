@@ -45,6 +45,14 @@ For the why and how behind it, read
   .expected-rows th, .expected-rows td { border: 1px solid #ddd; padding: 8px 12px; }
 </style>
 
+<section class="language-py language-yaml">
+<div class="alert alert-warning">
+
+**This workflow will be available starting with Beam 2.79.0.**
+
+</div>
+</section>
+
 ## Before you begin
 
 {{< paragraph class="language-sql" >}}
@@ -66,49 +74,55 @@ Iceberg transforms run in Java. The streaming steps use the
 Install the [Beam SQL shell](/documentation/dsls/sql/shell/#installation), and start it in your terminal with Iceberg support:
 {{< /paragraph >}}
 
-{{% section class="language-sql" %}}
-```shell
-./beam-sql.sh --version 2.79.0 --io iceberg
-```
-{{% /section %}}
+<section class="language-sql">
+
+{{< highlight >}}
+./beam-sql.sh --version 2.79.0-SNAPSHOT --io iceberg
+{{< /highlight >}}
+
+</section>
 
 {{< paragraph class="language-java" >}}
-Add these dependencies. `slf4j-simple` prints Beam's logs, including the rows you'll check later:
+Add Apache's snapshot repository and these dependencies:
 {{< /paragraph >}}
 
 <section class="language-java">
 
 {{< runner maven >}}
+<repository>
+  <id>apache.snapshots</id>
+  <url>https://repository.apache.org/content/repositories/snapshots/</url>
+  <releases><enabled>false</enabled></releases>
+</repository>
+
 <dependency>
   <groupId>org.apache.beam</groupId>
   <artifactId>beam-sdks-java-managed</artifactId>
-  <version>{{< param release_latest >}}</version>
+  <version>2.79.0-SNAPSHOT</version>
 </dependency>
 <dependency>
   <groupId>org.apache.beam</groupId>
   <artifactId>beam-sdks-java-io-iceberg</artifactId>
-  <version>{{< param release_latest >}}</version>
+  <version>2.79.0-SNAPSHOT</version>
   <scope>runtime</scope>
 </dependency>
 <dependency>
   <groupId>org.apache.beam</groupId>
   <artifactId>beam-runners-direct-java</artifactId>
-  <version>{{< param release_latest >}}</version>
-  <scope>runtime</scope>
-</dependency>
-<dependency>
-  <groupId>org.slf4j</groupId>
-  <artifactId>slf4j-simple</artifactId>
-  <version>2.0.16</version>
+  <version>2.79.0-SNAPSHOT</version>
   <scope>runtime</scope>
 </dependency>
 {{< /runner >}}
 {{< runner gradle >}}
+repositories {
+  mavenCentral()
+  maven { url = uri("https://repository.apache.org/content/repositories/snapshots/") }
+}
+
 dependencies {
-  implementation("org.apache.beam:beam-sdks-java-managed:{{< param release_latest >}}")
-  runtimeOnly("org.apache.beam:beam-sdks-java-io-iceberg:{{< param release_latest >}}")
-  runtimeOnly("org.apache.beam:beam-runners-direct-java:{{< param release_latest >}}")
-  runtimeOnly("org.slf4j:slf4j-simple:2.0.16")
+  implementation("org.apache.beam:beam-sdks-java-managed:2.79.0-SNAPSHOT")
+  runtimeOnly("org.apache.beam:beam-sdks-java-io-iceberg:2.79.0-SNAPSHOT")
+  runtimeOnly("org.apache.beam:beam-runners-direct-java:2.79.0-SNAPSHOT")
 }
 {{< /runner >}}
 
@@ -118,34 +132,42 @@ dependencies {
 Install Beam:
 {{< /paragraph >}}
 
-{{% section class="language-py" %}}
-```shell
+<section class="language-py">
+
+{{< highlight >}}
 pip install 'apache-beam>=2.79.0'
-```
-{{% /section %}}
+{{< /highlight >}}
+
+</section>
 
 {{< paragraph class="language-yaml" >}}
 Install Beam with YAML support. Save each pipeline below to a file and run it with
 `python -m apache_beam.yaml.main --yaml_pipeline_file=<file>`.
 {{< /paragraph >}}
 
-{{% section class="language-yaml" %}}
-```shell
+<section class="language-yaml">
+
+{{< highlight >}}
 pip install 'apache-beam[yaml]>=2.79.0'
-```
-{{% /section %}}
+{{< /highlight >}}
+
+</section>
 
 ## 1. Set up a catalog
 
 Use a Hadoop catalog in a local directory. No extra setup is needed. If you've run this guide
 before, delete the directory first, so you start with empty tables:
 
-```shell
+{{< highlight >}}
 rm -rf /tmp/beam-iceberg-cdc-quickstart
-```
+{{< /highlight >}}
 
 {{< paragraph class="language-sql" >}}
-You'll use three shells. Start the first one, then create the catalog and a database:
+Over the course of this quickstart, you'll create **three separate shells**.
+{{< /paragraph >}}
+
+{{< paragraph class="language-sql" >}}
+Start the first one, then create the catalog and a database:
 {{< /paragraph >}}
 
 {{< highlight sql >}}
@@ -480,7 +502,7 @@ static void printTable(Map<String, Object> catalog, String table) {
   Pipeline p = Pipeline.create();
   p.apply(Managed.read(Managed.ICEBERG).withConfig(read))
       .getSinglePCollection()
-      .apply(LogElements.info());
+      .apply(LogElements.stdout());
   p.run().waitUntilFinish();
 }
 
@@ -729,11 +751,13 @@ Start the shell with the Dataflow runner. In this quickstart, do this for the
 [**second shell**](#3-keep-a-table-in-sync-streaming):
 {{< /paragraph >}}
 
-{{% section class="language-sql" %}}
-```shell
-./beam-sql.sh --version 2.79.0 --runner dataflow --io iceberg
-```
-{{% /section %}}
+<section class="language-sql">
+
+{{< highlight >}}
+./beam-sql.sh --version 2.79.0-SNAPSHOT --runner dataflow --io iceberg
+{{< /highlight >}}
+
+</section>
 
 {{< paragraph class="language-sql" >}}
 Within the shell, set the following pipeline options:
@@ -749,7 +773,7 @@ Add these dependencies. The Iceberg ones are for Lakehouse:
 <dependency>
   <groupId>org.apache.beam</groupId>
   <artifactId>beam-runners-google-cloud-dataflow-java</artifactId>
-  <version>{{< param release_latest >}}</version>
+  <version>2.79.0-SNAPSHOT</version>
   <scope>runtime</scope>
 </dependency>
 <dependency>
@@ -767,7 +791,7 @@ Add these dependencies. The Iceberg ones are for Lakehouse:
 {{< /runner >}}
 {{< runner gradle >}}
 dependencies {
-  runtimeOnly("org.apache.beam:beam-runners-google-cloud-dataflow-java:{{< param release_latest >}}")
+  runtimeOnly("org.apache.beam:beam-runners-google-cloud-dataflow-java:2.79.0-SNAPSHOT")
   runtimeOnly("org.apache.iceberg:iceberg-gcp:1.12.0")
   runtimeOnly("org.apache.iceberg:iceberg-gcp-bundle:1.12.0")
 }
