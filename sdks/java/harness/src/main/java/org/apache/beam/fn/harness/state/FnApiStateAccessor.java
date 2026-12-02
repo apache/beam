@@ -22,7 +22,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -241,7 +241,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   private final PipelineOptions pipelineOptions;
   private final Set<String> runnerCapabilities;
-  private Map<StateKey, Object> stateKeyObjectCache;
+  private final Map<StateKey, Object> stateKeyObjectCache;
   private final Map<TupleTag<?>, SideInputSpec> sideInputSpecMap;
   private final BeamFnStateClient beamFnStateClient;
   private final String ptransformId;
@@ -249,7 +249,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   private final Supplier<List<BeamFnApi.ProcessBundleRequest.CacheToken>> cacheTokens;
   private final Supplier<Cache<?, ?>> bundleCache;
   private final Cache<?, ?> processWideCache;
-  private List<ThrowingRunnable> stateFinalizers;
+  private final Collection<ThrowingRunnable> stateFinalizers;
   private final Coder<K> keyCoder;
   private final Coder<BoundedWindow> windowCoder;
   private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
@@ -272,7 +272,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<BoundedWindow> windowCoder) {
     this.pipelineOptions = pipelineOptions;
     this.runnerCapabilities = runnerCapabilities;
-    this.stateKeyObjectCache = new HashMap<>();
+    this.stateKeyObjectCache = Maps.newHashMap();
     this.sideInputSpecMap = sideInputSpecMap;
     this.beamFnStateClient = beamFnStateClient;
     this.ptransformId = ptransformId;
@@ -1315,16 +1315,6 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return builder.build();
   }
 
-  private static <KeyT, ValT> Map<KeyT, ValT> clearOrResetMap(Map<KeyT, ValT> map) {
-    if (map.size() > MemoizedEncodedSupplier.MAX_RETAINED_CACHE_ENTRIES) {
-      return new HashMap<>();
-    }
-    if (!map.isEmpty()) {
-      map.clear();
-    }
-    return map;
-  }
-
   public void finalizeState() {
     // Persist all dirty state cells
     try {
@@ -1337,12 +1327,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     } catch (Exception e) {
       throw new IllegalStateException(e);
     } finally {
-      if (stateFinalizers.size() > MemoizedEncodedSupplier.MAX_RETAINED_CACHE_ENTRIES) {
-        stateFinalizers = new ArrayList<>();
-      } else {
-        stateFinalizers.clear();
-      }
-      stateKeyObjectCache = clearOrResetMap(stateKeyObjectCache);
+      stateFinalizers.clear();
+      stateKeyObjectCache.clear();
       if (encodedCurrentKeySupplier != null) {
         encodedCurrentKeySupplier.reset();
       }
