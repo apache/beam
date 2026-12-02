@@ -57,7 +57,6 @@ import org.apache.beam.sdk.util.WindowedValueMultiReceiver;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
@@ -79,16 +78,6 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
   static final String OUTPUTS_PER_ELEMENT_EXPERIMENT = "outputs_per_element_counter";
 
   private static final String COUNTER_NAME = "per-element-output-count";
-
-  // Concrete WindowedValues classes that always reside in GlobalWindow. Checking exact Class
-  // identity avoids HotSpot's _secondary_super_cache ping-pong (JDK-8180450) caused by interface
-  // checks across concurrent worker threads.
-  //
-  // TODO: Once Beam is on JDK 24, we can revert to a simpler instanceof call.
-  private static final Class<?> VALUE_IN_GLOBAL_WINDOW_CLASS =
-      WindowedValues.valueInGlobalWindow(null).getClass();
-  private static final Class<?> TIMESTAMPED_VALUE_IN_GLOBAL_WINDOW_CLASS =
-      WindowedValues.timestampedValueInGlobalWindow(null, Instant.EPOCH).getClass();
 
   final PipelineOptions options;
   final DoFnInstanceManager doFnInstanceManager;
@@ -180,10 +169,6 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
   void reallyStartBundle() throws Exception {
     checkState(fnRunner == null, "bundle already started (or not properly finished)");
 
-    @Nullable Receiver mainReceiver =
-        receivers != null && mainReceiverIndex >= 0 && mainReceiverIndex < receivers.length
-            ? receivers[mainReceiverIndex]
-            : null;
     WindowedValueMultiReceiver outputManager =
         new OutputManager(
             outputsPerElementTracker,
@@ -191,7 +176,6 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
             outputTupleTagsToReceiverIndices,
             receivers,
             mainReceiverIndex,
-            mainReceiver,
             counterFactory,
             stepContext.getNameContext(),
             isStreaming);
@@ -229,7 +213,6 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
       activeFnInfo = null;
       fnSignature = null;
       hasState = false;
-      sideInputProcessor = null;
     }
   }
 
@@ -277,7 +260,6 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
         Map<TupleTag<?>, Integer> outputTupleTagsToReceiverIndices,
         Receiver @Nullable [] receivers,
         int mainReceiverIndex,
-        @Nullable Receiver mainReceiver,
         CounterFactory counterFactory,
         NameContext stepNameContext,
         boolean isStreaming) {
@@ -287,7 +269,10 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
       this.outputTupleTagsToReceiverIndices = outputTupleTagsToReceiverIndices;
       this.receivers = receivers;
       this.mainReceiverIndex = mainReceiverIndex;
-      this.mainReceiver = mainReceiver;
+      this.mainReceiver =
+          receivers != null && mainReceiverIndex >= 0 && mainReceiverIndex < receivers.length
+              ? receivers[mainReceiverIndex]
+              : null;
       this.counterFactory = counterFactory;
       this.stepNameContext = stepNameContext;
       this.isStreaming = isStreaming;
@@ -624,7 +609,8 @@ class SimpleParDoFnHelpers<InputT, OutputT, W extends BoundedWindow> {
 
   private static boolean isKnownGlobalWindowedValue(WindowedValue<?> elem) {
     Class<?> cls = elem.getClass();
-    return cls == TIMESTAMPED_VALUE_IN_GLOBAL_WINDOW_CLASS || cls == VALUE_IN_GLOBAL_WINDOW_CLASS;
+    return cls == DataflowOutputCounter.TIMESTAMPED_VALUE_IN_GLOBAL_WINDOW_CLASS
+        || cls == DataflowOutputCounter.VALUE_IN_GLOBAL_WINDOW_CLASS;
   }
 
   @SuppressWarnings("unchecked")

@@ -112,7 +112,7 @@ public class SimpleParDoFn<InputT, OutputT, W extends BoundedWindow> implements 
                 // windows.
                 helpers.registerStateCleanup(
                     (WindowingStrategy<?, W>) helpers.activeFnInfo.getWindowingStrategy(),
-                    (Collection<W>) unblockedElement.getWindows());
+                    unblockedElement);
               }
             }
           });
