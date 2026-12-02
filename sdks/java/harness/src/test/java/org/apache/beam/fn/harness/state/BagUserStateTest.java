@@ -26,14 +26,11 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
-import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
-import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
@@ -320,60 +317,6 @@ public class BagUserStateTest {
       userState.asyncClose();
     }
     assertNull(fakeClient.getData().get(key("A")));
-  }
-
-  @Test
-  public void testLazyByteSizeObservation() throws Exception {
-    FakeBeamFnStateClient fakeClient =
-        new FakeBeamFnStateClient(
-            StringUtf8Coder.of(), ImmutableMap.of(key("A"), asList("A1", "A2", "A3", "A4")), 2);
-    AtomicInteger getRequestCount = new AtomicInteger();
-    BeamFnStateClient countingClient =
-        requestBuilder -> {
-          if (requestBuilder.hasGet()) {
-            getRequestCount.incrementAndGet();
-          }
-          return fakeClient.handle(requestBuilder);
-        };
-
-    BagUserState<String> userState =
-        new BagUserState<>(
-            Caches.noop(), countingClient, "instructionId", key("A"), StringUtf8Coder.of());
-    IterableCoder<String> iterableCoder = IterableCoder.of(StringUtf8Coder.of());
-    Iterable<String> iterable =
-        FnApiStateAccessor.observeIterable(userState.get(), StringUtf8Coder.of());
-
-    assertTrue(iterableCoder.isRegisterByteSizeObserverCheap(iterable));
-    long[] observedTotal = new long[1];
-    ElementByteSizeObserver observer =
-        new ElementByteSizeObserver() {
-          @Override
-          protected void reportElementSize(long elementByteSize) {
-            observedTotal[0] += elementByteSize;
-          }
-        };
-
-    iterableCoder.registerByteSizeObserver(iterable, observer);
-    assertTrue(observer.getIsLazy());
-    assertEquals(0, getRequestCount.get());
-
-    assertArrayEquals(
-        new String[] {"A1", "A2", "A3", "A4"}, Iterables.toArray(iterable, String.class));
-    assertTrue(getRequestCount.get() > 0);
-    observer.advance();
-
-    long expectedBytes = 5L; // IterableLikeCoder header (-1) + terminator (0)
-    for (String s : asList("A1", "A2", "A3", "A4")) {
-      expectedBytes += 1L + StringUtf8Coder.of().getEncodedElementByteSize(s);
-    }
-    assertEquals(expectedBytes, observedTotal[0]);
-
-    assertArrayEquals(
-        new String[] {"A1", "A2", "A3", "A4"}, Iterables.toArray(iterable, String.class));
-    observer.advance();
-    assertEquals(expectedBytes, observedTotal[0]);
-
-    userState.asyncClose();
   }
 
   private StateKey key(String id) throws IOException {

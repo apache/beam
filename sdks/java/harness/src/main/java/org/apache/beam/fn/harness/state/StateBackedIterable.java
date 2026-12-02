@@ -100,9 +100,7 @@ public class StateBackedIterable<T>
     private final Iterator<T> wrappedIterator;
     private final org.apache.beam.sdk.coders.Coder<T> elementCoder;
 
-    // Logically final and non-null but initialized after construction by factory method for
-    // initialization ordering.
-    private ElementByteSizeObserver observerProxy = null;
+    private @Nullable ElementByteSizeObserver observerProxy = null;
 
     private boolean observerNeedsAdvance = false;
     private boolean exceptionLogged = false;
@@ -112,20 +110,7 @@ public class StateBackedIterable<T>
     private static final int SAMPLING_CUTOFF = 10;
     private int samplingToken = 0;
 
-    static <T> WrappedObservingIterator<T> create(
-        Iterator<T> iterator, org.apache.beam.sdk.coders.Coder<T> elementCoder) {
-      WrappedObservingIterator<T> result = new WrappedObservingIterator<>(iterator, elementCoder);
-      result.observerProxy =
-          new ElementByteSizeObserver() {
-            @Override
-            protected void reportElementSize(long elementByteSize) {
-              result.notifyValueReturned(elementByteSize);
-            }
-          };
-      return result;
-    }
-
-    private WrappedObservingIterator(
+    WrappedObservingIterator(
         Iterator<T> iterator, org.apache.beam.sdk.coders.Coder<T> elementCoder) {
       this.wrappedIterator = iterator;
       this.elementCoder = elementCoder;
@@ -146,7 +131,9 @@ public class StateBackedIterable<T>
     @Override
     public boolean hasNext() {
       if (observerNeedsAdvance) {
-        observerProxy.advance();
+        if (observerProxy != null) {
+          observerProxy.advance();
+        }
         observerNeedsAdvance = false;
       }
       return wrappedIterator.hasNext();
@@ -161,6 +148,15 @@ public class StateBackedIterable<T>
       try {
         boolean cheap = elementCoder.isRegisterByteSizeObserverCheap(value);
         if (cheap || sampleElement()) {
+          if (observerProxy == null) {
+            observerProxy =
+                new ElementByteSizeObserver() {
+                  @Override
+                  protected void reportElementSize(long elementByteSize) {
+                    notifyValueReturned(elementByteSize);
+                  }
+                };
+          }
           observerProxy.setScalingFactor(
               cheap ? 1.0 : Math.max(samplingToken, SAMPLING_CUTOFF) / (double) SAMPLING_CUTOFF);
           elementCoder.registerByteSizeObserver(value, observerProxy);
@@ -191,7 +187,7 @@ public class StateBackedIterable<T>
 
   @Override
   protected ElementByteSizeObservableIterator<T> createIterator() {
-    return WrappedObservingIterator.create(
+    return new WrappedObservingIterator<>(
         PrefetchableIterators.concat(prefix.iterator(), suffix.iterator()), elemCoder);
   }
 

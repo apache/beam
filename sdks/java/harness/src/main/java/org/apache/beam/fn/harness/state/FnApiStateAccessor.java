@@ -74,6 +74,7 @@ import org.apache.beam.sdk.util.construction.PCollectionViewTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
+import org.apache.beam.sdk.values.TimestampedValue.TimestampedValueCoder;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
@@ -542,11 +543,11 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
    * observers are registered lazily during iteration instead of eagerly iterating and decoding the
    * underlying state.
    */
-  static <T> Iterable<T> observeIterable(Iterable<T> iterable, Coder<T> elemCoder) {
+  private static <T> Iterable<T> observeIterable(Iterable<T> iterable, Coder<T> elemCoder) {
     return new ElementByteSizeObservableIterable<T, ElementByteSizeObservableIterator<T>>() {
       @Override
       protected ElementByteSizeObservableIterator<T> createIterator() {
-        return StateBackedIterable.WrappedObservingIterator.create(iterable.iterator(), elemCoder);
+        return new StateBackedIterable.WrappedObservingIterator<>(iterable.iterator(), elemCoder);
       }
     };
   }
@@ -622,7 +623,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
                   @Override
                   public Iterable<T> read() {
-                    return impl.keys();
+                    return observeIterable(impl.keys(), elemCoder);
                   }
 
                   @Override
@@ -705,7 +706,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<KeyT>>() {
                       @Override
                       public Iterable<KeyT> read() {
-                        return impl.keys();
+                        return observeIterable(impl.keys(), mapKeyCoder);
                       }
 
                       @Override
@@ -721,7 +722,9 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<ValueT>>() {
                       @Override
                       public Iterable<ValueT> read() {
-                        return Iterables.transform(entries().read(), e -> e.getValue());
+                        return observeIterable(
+                            Iterables.transform(impl.keys(), key -> get(key).read()),
+                            mapValueCoder);
                       }
 
                       @Override
@@ -737,7 +740,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
                       @Override
                       public Iterable<Map.Entry<KeyT, ValueT>> read() {
-                        Iterable<KeyT> keys = keys().read();
+                        Iterable<KeyT> keys = impl.keys();
                         return Iterables.transform(
                             keys, key -> Maps.immutableEntry(key, get(key).read()));
                       }
@@ -757,7 +760,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Boolean>() {
                       @Override
                       public Boolean read() {
-                        return Iterables.isEmpty(keys().read());
+                        return Iterables.isEmpty(impl.keys());
                       }
 
                       @Override
@@ -798,7 +801,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<ValueT>>() {
                       @Override
                       public Iterable<ValueT> read() {
-                        return impl.get(key);
+                        return observeIterable(impl.get(key), valueCoder);
                       }
 
                       @Override
@@ -819,7 +822,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<KeyT>>() {
                       @Override
                       public Iterable<KeyT> read() {
-                        return impl.keys();
+                        return observeIterable(impl.keys(), keyCoder);
                       }
 
                       @Override
@@ -899,6 +902,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 return new OrderedListState<T>() {
                   private final OrderedListUserState<T> impl =
                       createOrderedListUserState(key, elemCoder);
+                  private final TimestampedValueCoder<T> timestampedValueCoder =
+                      TimestampedValueCoder.of(elemCoder);
 
                   @Override
                   public void clear() {
@@ -941,7 +946,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                   @Override
                   public Iterable<TimestampedValue<T>> readRange(
                       Instant minTimestamp, Instant limitTimestamp) {
-                    return impl.readRange(minTimestamp, limitTimestamp);
+                    return observeIterable(
+                        impl.readRange(minTimestamp, limitTimestamp), timestampedValueCoder);
                   }
 
                   @Override
