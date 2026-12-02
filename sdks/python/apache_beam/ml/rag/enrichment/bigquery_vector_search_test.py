@@ -18,6 +18,7 @@
 import json
 import re
 import unittest
+from unittest import mock
 
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
@@ -25,6 +26,7 @@ from apache_beam.ml.rag.types import Embedding
 
 # pylint: disable=ungrouped-imports
 try:
+  from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchEnrichmentHandler
   from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchParameters
 except ImportError:
   raise unittest.SkipTest('BigQuery dependencies not installed')
@@ -152,6 +154,113 @@ class BigQueryVectorSearchParametersTest(unittest.TestCase):
 
       with self.assertRaises(ValueError):
         params.format_query([self.item])
+
+
+def _item(item_id='1', metadata=None, value=0.1):
+  return EmbeddableItem(
+      id=item_id,
+      content=Content(text='hello'),
+      embedding=Embedding(dense_embedding=[value, value]),
+      metadata=metadata or {})
+
+
+def _params(template=None):
+  return BigQueryVectorSearchParameters(
+      project='p',
+      table_name='p.d.t',
+      embedding_column='embedding',
+      columns=['content'],
+      neighbor_count=1,
+      metadata_restriction_template=template)
+
+
+class _FakeRow(dict):
+  """Mimics bigquery.Row: supports items() and attribute access."""
+  def __getattr__(self, name):
+    return self[name]
+
+
+class BigQueryVectorSearchQueryTest(unittest.TestCase):
+  def test_query_identifies_items_by_batch_position(self):
+    ids = ["it's", 'back\\slash', 'semi;colon']
+    query = _params().format_query([_item(item_id=i) for i in ids])
+    for item_id in ids:
+      self.assertNotIn(item_id, query)
+    self.assertIn('SELECT 2 as idx', query)
+    self.assertIn('GROUP BY query.idx', query)
+
+  def test_handler_maps_results_by_batch_position(self):
+    items = [_item('dup', value=0.1), _item('dup', value=0.9), _item('other')]
+
+    def run_query(query):
+      # Mirrors BigQuery output: one row per GROUP BY key of the query.
+      if 'GROUP BY query.idx' in query:
+        rows = [
+            _FakeRow(idx=1, chunks=['second']),
+            _FakeRow(idx=0, chunks=['first']),
+        ]
+      else:
+        rows = [_FakeRow(id='dup', chunks=['first', 'second'])]
+      job = mock.MagicMock()
+      job.result.return_value = rows
+      return job
+
+    handler = BigQueryVectorSearchEnrichmentHandler(_params())
+    handler.client = mock.MagicMock()
+    handler.client.query.side_effect = run_query
+    response = handler(items)
+
+    self.assertEqual([r[0] for r in response], items)
+    self.assertEqual(response[0][1], {'id': 'dup', 'chunks': ['first']})
+    self.assertEqual(response[1][1], {'id': 'dup', 'chunks': ['second']})
+    self.assertEqual(response[2][1], {})
+
+
+class MetadataRestrictionTemplateTest(unittest.TestCase):
+  def _restrict(self, template, **metadata):
+    return _params(template)._format_restrict(_item(metadata=metadata))
+
+  def test_quoted_placeholders_escape_string_values(self):
+    cases = [
+        ("lang = '{v}'", 'en', "lang = 'en'"),
+        ("lang = '{v}'", "it's", "lang = 'it\\'s'"),
+        ('lang = "{v}"', 'say "hi"', 'lang = "say \\"hi\\""'),
+        ("lang = '{v}'", 'a\\b', "lang = 'a\\\\b'"),
+        ("lang = '{v}'", 'a\nb', "lang = 'a\\nb'"),
+    ]
+    for template, value, expected in cases:
+      with self.subTest(value=value):
+        self.assertEqual(self._restrict(template, v=value), expected)
+
+  def test_unquoted_placeholders_accept_numbers_and_booleans(self):
+    # Regression guard: expected to pass with and without the change.
+    self.assertEqual(
+        self._restrict(
+            'price >= {a} AND price < {b} AND ok = {c}', a=1, b='2.5', c=True),
+        'price >= 1 AND price < 2.5 AND ok = True')
+
+  def test_unquoted_placeholders_require_numeric_values(self):
+    self.assertEqual(self._restrict('price > 0 -{v}', v=-3), 'price > 0 -(-3)')
+    for value in ['en', '1 OR x', float('nan')]:
+      with self.subTest(value=value):
+        with self.assertRaises(ValueError):
+          self._restrict('price > {v}', v=value)
+
+  def test_unsupported_values_and_contexts_raise(self):
+    for value in [['en'], {'k': 'v'}, None, b'en']:
+      with self.subTest(value=value):
+        with self.assertRaises(ValueError):
+          self._restrict("lang = '{v}'", v=value)
+    for template in ['`{v}` = 1', "lang = 'en' /* {v} */", "lang = '''{v}'''"]:
+      with self.subTest(template=template):
+        with self.assertRaises(ValueError):
+          self._restrict(template, v='en')
+
+  def test_callable_template_unchanged(self):
+    # Regression guard: expected to pass with and without the change.
+    params = _params(lambda item: f"price >= {item.metadata['p']}")
+    self.assertEqual(
+        params._format_restrict(_item(metadata={'p': 5})), 'price >= 5')
 
 
 if __name__ == '__main__':

@@ -17,6 +17,9 @@
 
 import json
 import logging
+import math
+import re
+import string
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
@@ -31,6 +34,81 @@ from apache_beam.ml.rag.types import Embedding
 from apache_beam.transforms.enrichment import EnrichmentSourceHandler
 
 _LOGGER = logging.getLogger(__name__)
+
+_NUMERIC_LITERAL_RE = re.compile(r'[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?')
+_STRING_ESCAPES = {
+    '\\': '\\\\', "'": "\\'", '"': '\\"', '\n': '\\n', '\r': '\\r'
+}
+
+
+def _escape_string_literal(value: str) -> str:
+  """Returns value encoded as the contents of a quoted BigQuery string."""
+  return re.sub(
+      r'[\\\'"\x00-\x1f\x7f]',
+      lambda m: _STRING_ESCAPES.get(m.group(), f'\\x{ord(m.group()):02x}'),
+      value)
+
+
+def _quote_after(text: str, quote: Optional[str]) -> Optional[str]:
+  """Returns the open quote (', " or `) after text, starting from quote.
+
+  Raises ValueError for comment markers outside quotes, or a backslash at the
+  end of text inside quotes.
+  """
+  i = 0
+  while i < len(text):
+    c = text[i]
+    if quote:
+      if c == '\\':
+        if i + 1 == len(text):
+          raise ValueError('A placeholder cannot follow a backslash.')
+        i += 1
+      elif c == quote:
+        quote = None
+    elif c in '\'"`':
+      quote = c
+    elif c == '#' or text.startswith(('--', '/*'), i):
+      raise ValueError(
+          'Comments are not supported in metadata_restriction_template.')
+    i += 1
+  return quote
+
+
+def _render_restriction_template(
+    template: str, metadata: dict[str, Any]) -> str:
+  """Formats template like str.format, rendering values as SQL literals.
+
+  Values inside '...' or "..." are escaped as string contents. Values outside
+  quotes must render as a number or boolean; negative numbers are wrapped in
+  parentheses. Values must be str, int, float (finite) or bool. Anything else
+  raises ValueError.
+  """
+  formatter = string.Formatter()
+  if "'''" in template or '"""' in template:
+    raise ValueError('Triple-quoted strings are not supported in templates.')
+  parts = []
+  quote = None
+  for literal, field, spec, conversion in formatter.parse(template):
+    parts.append(literal)
+    quote = _quote_after(literal, quote)
+    if field is None:
+      continue
+    value, _ = formatter.get_field(field, (), metadata)
+    if not isinstance(value, (str, int, float)) or (isinstance(value, float) and
+                                                    not math.isfinite(value)):
+      raise ValueError(f'Unsupported value type for {field!r}.')
+    text = formatter.format_field(
+        formatter.convert_field(value, conversion), spec or '')
+    if quote in ("'", '"'):
+      parts.append(_escape_string_literal(text))
+    elif quote:
+      raise ValueError(f'Placeholder {field!r} inside backticks.')
+    elif _NUMERIC_LITERAL_RE.fullmatch(text) or text.upper() in ('TRUE',
+                                                                 'FALSE'):
+      parts.append(f'({text})' if text.startswith('-') else text)
+    else:
+      raise ValueError(f'Unquoted placeholder {field!r} must be a number.')
+  return ''.join(parts)
 
 
 @dataclass
@@ -155,6 +233,10 @@ class BigQueryVectorSearchParameters:
                 >>> # Generates: WHERE 
                 >>> #             check_metadata(metadata, 'language', 'en')
                 >>> #           AND source = 'web'
+
+            Template values inside quotes (e.g. ``'{language}'``) are
+            escaped as string contents; values outside quotes must be
+            numbers or booleans. A callable's result is used verbatim.
         
         distance_type: Optional distance metric to use. Supported values:
             COSINE (default), EUCLIDEAN, or DOT_PRODUCT.
@@ -181,7 +263,8 @@ class BigQueryVectorSearchParameters:
 
     if callable(self.metadata_restriction_template):
       return self.metadata_restriction_template(item)
-    return self.metadata_restriction_template.format(**item.metadata)
+    return _render_restriction_template(
+        self.metadata_restriction_template, item.metadata)
 
   def format_query(self, items: list[EmbeddableItem]) -> str:
     """Format the vector search query template."""
@@ -218,26 +301,28 @@ class BigQueryVectorSearchParameters:
         ));
     """ if self.metadata_restriction_template else ""
 
-    # Group items by their metadata conditions
+    # Group items by their metadata conditions. Each item is identified in the
+    # query by its position in ``items`` so that results can be mapped back
+    # to the originating item, even when several items share the same id.
     condition_groups = defaultdict(list)
     if self.metadata_restriction_template:
-      for item in items:
+      for idx, item in enumerate(items):
         condition = self._format_restrict(item)
-        condition_groups[condition].append(item)
+        condition_groups[condition].append((idx, item))
     else:
       # No metadata filtering - all items in one group
-      condition_groups[""] = items
+      condition_groups[""] = list(enumerate(items))
 
     # Generate VECTOR_SEARCH subqueries for each condition group
     vector_searches = []
     for condition, group_items in condition_groups.items():
       # Create embeddings subquery for this group
       embedding_unions = []
-      for item in group_items:
+      for idx, item in group_items:
         if not item.dense_embedding:
           raise ValueError(f"Item {item.id} missing embedding")
         embedding_str = (
-            f"SELECT '{item.id}' as id, "
+            f"SELECT {idx} as idx, "
             f"{[float(x) for x in item.dense_embedding]} "
             f"as embedding")
         embedding_unions.append(embedding_str)
@@ -247,7 +332,7 @@ class BigQueryVectorSearchParameters:
       # Create VECTOR_SEARCH for this condition group
       vector_search = f"""
             SELECT 
-                query.id,
+                query.idx,
                 ARRAY_AGG(
                     STRUCT({"distance, " if self.include_distance else ""}\
  {base_columns_str})
@@ -262,7 +347,7 @@ class BigQueryVectorSearchParameters:
                 {distance_clause}
                 {options_clause}
             )
-            GROUP BY query.id
+            GROUP BY query.idx
         """
       vector_searches.append(vector_search)
 
@@ -381,17 +466,21 @@ class BigQueryVectorSearchEnrichmentHandler(
     query_job = self.client.query(query)
     results = query_job.result()
 
-    # Create results dict with empty embeddable_items list as default
-    results_by_id = {}
+    # Rows are keyed by the position of the request in the batch.
+    results_by_idx = {}
     for result_row in results:
       result_dict = dict(result_row.items())
-      results_by_id[result_row.id] = result_dict
+      results_by_idx[result_dict.pop('idx')] = result_dict
 
     # Return all embeddable_items in original order, with empty results if
     # no matches
     response = []
-    for embeddable_item in requests:
-      result_dict = results_by_id.get(embeddable_item.id, {})
+    for idx, embeddable_item in enumerate(requests):
+      result_dict = results_by_idx.get(idx)
+      if result_dict is None:
+        result_dict = {}
+      else:
+        result_dict = {'id': embeddable_item.id, **result_dict}
       response.append((embeddable_item, result_dict))
 
     return response
