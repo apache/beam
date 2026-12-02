@@ -128,6 +128,7 @@
 * (Python) Optimized core combiners: `ToListCombineFn` and `ConcatListCombineFn` replace quadratic `sum(accumulators, [])` merges with linear `itertools.chain.from_iterable` (and in-place `extend()` in `ConcatListCombineFn.add_input`); `CountCombineFn.add_inputs` uses O(1) `len()` for `Sized` inputs; and `TopCombineFn`/`SampleCombineFn` operate directly on the underlying heap ([#41062](https://github.com/apache/beam/pull/41062)).
 * (Python) `WriteImpl._expand_bounded` (used by bounded file sinks such as `WriteToText`, `WriteToAvro`, `WriteToParquet`, and `WriteToTFRecord`) now skips the redundant per-element `WindowInto(GlobalWindows())` pass when the upstream `PCollection` already uses the default global windowing strategy ([#40911](https://github.com/apache/beam/pull/40911)).
 * (Java) Added support for `--experiments=java_gc=<GC>` (`UseParallelGC`, `UseG1GC`, or `UseZGC`; defaults to `UseParallelGC`) in the portable Java SDK harness container, enabling alternative JVM garbage collectors on memory-constrained workers ([#41029](https://github.com/apache/beam/pull/41029)).
+* (Java) Dataflow Streaming Java Runner: disabled per-step profiling attribute annotation by default to avoid per-element JNI overhead when profiling is enabled. These step annotations were not visible in Cloud Profiler, only present in downloaded profiles. Annotating the steps can be re-enabled via `--experiments=enable_per_step_profiling_attribute` if needed ([#41869](https://github.com/apache/beam/pull/41869)).
 
 ## Breaking Changes
 
