@@ -64,7 +64,7 @@ import scala.Tuple2;
 /**
  * Translator for {@link ParDo.MultiOutput} based on {@link DoFnRunners#simpleRunner}.
  *
- * <p>Each tag is encoded as individual column with a respective schema & encoder each.
+ * <p>Each tag is encoded as individual column with a respective schema and encoder each.
  *
  * <p>Stateful {@link org.apache.beam.sdk.transforms.DoFn DoFns}, those using timers, and those
  * annotated with {@link DoFn.RequiresTimeSortedInput} are translated by {@link
