@@ -318,7 +318,11 @@ class _TFRecordSink(filebasedsink.FileBasedSink):
 
 
 class WriteToTFRecord(PTransform):
-  """Transform for writing to TFRecord sinks."""
+  """Transform for writing to TFRecord sinks.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
+  """
   def __init__(
       self,
       file_path_prefix,
