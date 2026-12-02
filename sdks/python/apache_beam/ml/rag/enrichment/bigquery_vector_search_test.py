@@ -255,6 +255,9 @@ class MetadataRestrictionTemplateTest(unittest.TestCase):
       with self.subTest(template=template):
         with self.assertRaises(ValueError):
           self._restrict(template, v='en')
+    with self.subTest(template="lang = '{v}'' AND n = 1", v=''):
+      with self.assertRaises(ValueError):
+        self._restrict("lang = '{v}'' AND n = 1", v='')
 
   def test_callable_template_unchanged(self):
     # Regression guard: expected to pass with and without the change.

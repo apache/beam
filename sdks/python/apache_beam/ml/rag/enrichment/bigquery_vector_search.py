@@ -84,8 +84,6 @@ def _render_restriction_template(
   raises ValueError.
   """
   formatter = string.Formatter()
-  if "'''" in template or '"""' in template:
-    raise ValueError('Triple-quoted strings are not supported in templates.')
   parts = []
   quote = None
   for literal, field, spec, conversion in formatter.parse(template):
@@ -108,7 +106,10 @@ def _render_restriction_template(
       parts.append(f'({text})' if text.startswith('-') else text)
     else:
       raise ValueError(f'Unquoted placeholder {field!r} must be a number.')
-  return ''.join(parts)
+  rendered = ''.join(parts)
+  if "'''" in rendered or '"""' in rendered:
+    raise ValueError('Triple-quoted strings are not supported in templates.')
+  return rendered
 
 
 @dataclass
