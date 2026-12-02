@@ -49,7 +49,7 @@ public class FnApiTimerBundleTracker<K> {
   private final MemoizedEncodedSupplier<K> encodedCurrentKeySupplier;
   private final MemoizedEncodedSupplier<BoundedWindow> encodedCurrentWindowSupplier;
   private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
-  private Table<ByteString, ByteString, Modifications<K>> timerModifications;
+  private final Table<ByteString, ByteString, Modifications<K>> timerModifications;
 
   @AutoValue
   public abstract static class TimerInfo<K> {
@@ -149,11 +149,7 @@ public class FnApiTimerBundleTracker<K> {
   }
 
   public void reset() {
-    if (timerModifications.size() > MemoizedEncodedSupplier.MAX_RETAINED_CACHE_ENTRIES) {
-      timerModifications = HashBasedTable.create();
-    } else if (!timerModifications.isEmpty()) {
-      timerModifications.clear();
-    }
+    timerModifications.clear();
     encodedCurrentKeySupplier.reset();
     encodedCurrentWindowSupplier.reset();
   }

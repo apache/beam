@@ -280,7 +280,7 @@ public class FnApiTimerBundleTrackerTest {
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  public void testResetClearsAndShrinksAfterLargeBundle() {
+  public void testResetClearsAfterLargeBundle() {
     AtomicReference<byte[]> currentKey = new AtomicReference<>();
     AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
     FnApiTimerBundleTracker<byte[]> tracker =

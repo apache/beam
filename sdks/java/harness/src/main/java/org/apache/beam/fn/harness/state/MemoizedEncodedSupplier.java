@@ -46,7 +46,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
-  static final int MAX_RETAINED_CACHE_ENTRIES = 64;
+  private static final int MAX_RETAINED_CACHE_ENTRIES = 64;
   private static final Object NULL_SENTINEL = new Object();
 
   private enum Mode {
