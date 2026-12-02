@@ -79,22 +79,6 @@ public class DataflowOperationContext implements OperationContext {
       NameContext nameContext,
       MetricsContainer metricsContainer,
       ExecutionStateTracker executionStateTracker,
-      DataflowExecutionStateRegistry executionStateRegistry) {
-    this(
-        counterFactory,
-        nameContext,
-        metricsContainer,
-        executionStateTracker,
-        executionStateRegistry,
-        ScopedProfiler.INSTANCE);
-  }
-
-  @VisibleForTesting
-  DataflowOperationContext(
-      CounterFactory counterFactory,
-      NameContext nameContext,
-      MetricsContainer metricsContainer,
-      ExecutionStateTracker executionStateTracker,
       DataflowExecutionStateRegistry executionStateRegistry,
       ScopedProfiler scopedProfiler) {
     this.counterFactory = counterFactory;
