@@ -761,8 +761,8 @@ class MultiProcessSharedSpawnProcessTest(unittest.TestCase):
             spawn_process=True)
         addr2_file = os.path.join(tmp_dir, 'stale_conn_server_2.address')
         handle2._create_server(addr2_file)
-        with open(addr2_file) as fin:
-          host2, port2 = fin.read().split(':')
+        addr2_text = multi_process_shared._read_published_file(addr2_file)
+        host2, port2 = addr2_text.split(':')
         addr2 = (host2, int(port2))
 
         with multiprocessing.managers.BaseProxy._mutex:
@@ -890,11 +890,7 @@ class MultiProcessSharedSpawnProcessTest(unittest.TestCase):
 
       before_pids = {p.pid for p in multiprocessing.active_children()}
       shared = multi_process_shared.MultiProcessShared(
-          Counter,
-          tag=tag,
-          path=tmp_dir,
-          always_proxy=True,
-          spawn_process=True)
+          Counter, tag=tag, path=tmp_dir, always_proxy=True, spawn_process=True)
       try:
         with patch.object(multi_process_shared, '_is_windows', lambda: True):
           with patch.object(builtins, 'open', side_effect=flaky_open):
