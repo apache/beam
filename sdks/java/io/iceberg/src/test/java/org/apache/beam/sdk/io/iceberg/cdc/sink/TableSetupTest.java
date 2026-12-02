@@ -842,13 +842,15 @@ public class TableSetupTest {
         .build();
   }
 
-  /** A nullable-declared input column against a required table column is rejected. */
+  /** Nullable input columns or list elements against required table ones are rejected. */
   @Test
   public void rejectsNullableInputColumnForRequiredTableColumn() {
     org.apache.iceberg.Schema schema =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.required(2, "name", Types.StringType.get()));
+            Types.NestedField.required(2, "name", Types.StringType.get()),
+            Types.NestedField.required(
+                3, "tags", Types.ListType.ofRequired(4, Types.StringType.get())));
     TableIdentifier id = uniqueId("nullable_input");
     CdcSinkTestUtils.createTable(
         catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
@@ -856,6 +858,7 @@ public class TableSetupTest {
         Schema.builder()
             .addInt32Field("id")
             .addNullableField("name", Schema.FieldType.STRING)
+            .addArrayField("tags", Schema.FieldType.STRING)
             .build();
     TableSetup setup = tableSetup(cfg().build(), new TestDestinations(nullableName, null, null));
 
@@ -866,24 +869,56 @@ public class TableSetupTest {
     assertThat(error.getMessage(), containsString("'name'"));
     assertThat(error.getMessage(), containsString("nullable in the input"));
     assertThat(error.getMessage(), containsString("required in the table"));
-  }
 
-  /** Exactly matching types resolve, including a non-null input column on an OPTIONAL one. */
-  @Test
-  public void acceptsMatchingTypesAndNonNullInputForOptionalTableColumn() {
-    TableIdentifier id = v2Table("types_ok");
-    // 'name' non-null in the input against the table's optional column: the safe direction.
-    Schema nonNullName =
+    Schema nullableTags =
         Schema.builder()
             .addInt32Field("id")
             .addStringField("name")
-            .addNullableField("data", Schema.FieldType.STRING)
+            .addArrayField("tags", Schema.FieldType.STRING.withNullable(true))
             .build();
-    TableSetup setup = tableSetup(cfg().build(), new TestDestinations(nonNullName, null, null));
+    TableSetup tagsSetup =
+        tableSetup(cfg().build(), new TestDestinations(nullableTags, null, null));
 
-    TableSetup.Dest dest = setup.get(id.toString(), nonNullName);
+    error =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () -> tagsSetup.get(id.toString(), nullableTags));
 
-    assertThat(dest.cdcDataSchema(), equalTo(nonNullName));
+    assertThat(error.getMessage(), containsString("'tags'"));
+  }
+
+  /**
+   * Exactly matching types resolve, including a non-null input column or list element on an
+   * OPTIONAL one.
+   */
+  @Test
+  public void acceptsMatchingTypesAndNonNullInputForOptionalTableColumn() {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "name", Types.StringType.get()),
+            Types.NestedField.optional(
+                3, "tags", Types.ListType.ofOptional(4, Types.StringType.get())),
+            Types.NestedField.optional(
+                5, "prices", Types.ListType.ofOptional(6, Types.DecimalType.of(9, 2))));
+    TableIdentifier id = uniqueId("types_ok");
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
+    // 'name' and the list elements non-null in the input against the table's optional ones: the
+    // safe direction. A Beam DECIMAL creates no decimal column, so 'prices' matches by Beam type
+    // only.
+    Schema nonNull =
+        Schema.builder()
+            .addInt32Field("id")
+            .addStringField("name")
+            .addNullableArrayField("tags", Schema.FieldType.STRING)
+            .addNullableArrayField("prices", Schema.FieldType.DECIMAL)
+            .build();
+    TableSetup setup = tableSetup(cfg().build(), new TestDestinations(nonNull, null, null));
+
+    TableSetup.Dest dest = setup.get(id.toString(), nonNull);
+
+    assertThat(dest.cdcDataSchema(), equalTo(nonNull));
   }
 
   /**

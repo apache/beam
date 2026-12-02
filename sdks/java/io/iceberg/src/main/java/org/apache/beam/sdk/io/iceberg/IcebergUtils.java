@@ -174,9 +174,7 @@ public class IcebergUtils {
         if (ts.shouldAdjustToUTC()) {
           // timestamptz. The micros-precision Timestamp logical type preserves microseconds, while
           // the legacy DATETIME (joda) mapping truncates to millis. Gated for update compatibility.
-          if (updateCompatibilityVersion != null
-              && !updateCompatibilityVersion.isEmpty()
-              && TransformUpgrader.compareVersions(updateCompatibilityVersion, "2.76.0") < 0) {
+          if (updateCompatibilityVersionLessThan(updateCompatibilityVersion, "2.76.0")) {
             return Schema.FieldType.DATETIME;
           }
           return Schema.FieldType.logicalType(Timestamp.MICROS);
@@ -198,16 +196,35 @@ public class IcebergUtils {
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));
       case LIST:
+        // Before 2.80.0, list elements and map values were always required, so reading a null
+        // failed. Gated for update compatibility, since nullable ones change the RowCoder.
+        Types.ListType listType = type.asListType();
         return Schema.FieldType.array(
-            icebergTypeToBeamFieldType(
-                type.asListType().elementType(), updateCompatibilityVersion));
+            icebergTypeToBeamFieldType(listType.elementType(), updateCompatibilityVersion)
+                .withNullable(
+                    listType.isElementOptional()
+                        && !updateCompatibilityVersionLessThan(
+                            updateCompatibilityVersion, "2.80.0")));
       case MAP:
+        Types.MapType mapType = type.asMapType();
         return Schema.FieldType.map(
-            icebergTypeToBeamFieldType(type.asMapType().keyType(), updateCompatibilityVersion),
-            icebergTypeToBeamFieldType(type.asMapType().valueType(), updateCompatibilityVersion));
+            icebergTypeToBeamFieldType(mapType.keyType(), updateCompatibilityVersion),
+            icebergTypeToBeamFieldType(mapType.valueType(), updateCompatibilityVersion)
+                .withNullable(
+                    mapType.isValueOptional()
+                        && !updateCompatibilityVersionLessThan(
+                            updateCompatibilityVersion, "2.80.0")));
       default:
         throw new RuntimeException("Unrecognized Iceberg Type: " + type.typeId());
     }
+  }
+
+  /** Whether the pipeline pins an update-compatibility version older than {@code version}. */
+  private static boolean updateCompatibilityVersionLessThan(
+      @Nullable String updateCompatibilityVersion, String version) {
+    return updateCompatibilityVersion != null
+        && !updateCompatibilityVersion.isEmpty()
+        && TransformUpgrader.compareVersions(updateCompatibilityVersion, version) < 0;
   }
 
   private static Schema.Field icebergFieldToBeamField(
@@ -516,7 +533,6 @@ public class IcebergUtils {
   private static @Nullable Object toIcebergValue(
       String name, Type type, @Nullable Object beamValue) {
     if (beamValue == null) {
-      checkState(!type.isStructType(), "Null struct elements are not supported.");
       return null;
     }
     switch (type.typeId()) {
@@ -736,10 +752,6 @@ public class IcebergUtils {
   private static @Nullable Object toBeamValue(
       String fieldName, Schema.FieldType type, @Nullable Object icebergValue) {
     if (icebergValue == null) {
-      checkState(
-          !type.getTypeName().isCompositeType(),
-          "Null struct elements are not supported in field '%s'.",
-          fieldName);
       checkArgument(
           type.getNullable(), "Received null value for %s in field '%s'.", type, fieldName);
       return null;

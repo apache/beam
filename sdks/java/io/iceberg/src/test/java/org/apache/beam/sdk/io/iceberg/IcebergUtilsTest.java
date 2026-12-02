@@ -790,18 +790,39 @@ public class IcebergUtilsTest {
     }
 
     @Test
-    public void testUpdateCompatibilityVersionGatesTimestamptzMapping() {
+    public void testUpdateCompatibilityVersionGatesMappings() {
       org.apache.iceberg.Schema icebergSchema =
-          new org.apache.iceberg.Schema(required(0, "ts", Types.TimestampType.withZone()));
+          new org.apache.iceberg.Schema(
+              required(0, "ts", Types.TimestampType.withZone()),
+              required(
+                  1,
+                  "map",
+                  Types.MapType.ofOptional(
+                      2,
+                      3,
+                      Types.StringType.get(),
+                      Types.ListType.ofOptional(4, Types.IntegerType.get()))));
 
       // A pinned, older update-compatibility version keeps the legacy DATETIME mapping on read.
       Schema pinnedOld = IcebergUtils.icebergSchemaToBeamSchema(icebergSchema, "2.50.0");
       assertEquals(Schema.FieldType.DATETIME, pinnedOld.getField("ts").getType());
 
-      // An unset (null) or future update-compatibility version uses the new micros mapping.
+      // Before 2.80.0, list elements and map values are required even where Iceberg allows nulls.
+      Schema pinned = IcebergUtils.icebergSchemaToBeamSchema(icebergSchema, "2.79.0");
+      assertEquals(
+          Schema.FieldType.map(
+              Schema.FieldType.STRING, Schema.FieldType.array(Schema.FieldType.INT32)),
+          pinned.getField("map").getType());
+
+      // An unset (null) or future update-compatibility version uses the new mappings.
       Schema unpinned = IcebergUtils.icebergSchemaToBeamSchema(icebergSchema, null);
       assertEquals(
           Schema.FieldType.logicalType(Timestamp.MICROS), unpinned.getField("ts").getType());
+      assertEquals(
+          Schema.FieldType.map(
+              Schema.FieldType.STRING,
+              Schema.FieldType.array(Schema.FieldType.INT32.withNullable(true)).withNullable(true)),
+          unpinned.getField("map").getType());
     }
 
     @Test
@@ -867,6 +888,21 @@ public class IcebergUtilsTest {
                   Types.MapType.ofRequired(
                       2, 3, stringType, Types.ListType.ofRequired(4, structType)),
                   ImmutableMap.of("a", Arrays.asList(struct)))
+              // null elements and values, at any depth, where Iceberg allows them
+              .put(Types.ListType.ofOptional(2, Types.IntegerType.get()), Arrays.asList(1, null))
+              .put(Types.ListType.ofOptional(2, structType), Arrays.asList(struct, null))
+              .put(
+                  Types.MapType.ofOptional(2, 3, stringType, structType),
+                  Collections.singletonMap("a", null))
+              .put(
+                  Types.ListType.ofOptional(
+                      2,
+                      Types.MapType.ofOptional(
+                          3, 4, stringType, Types.ListType.ofOptional(5, timestamptzType))),
+                  Arrays.asList(
+                      null,
+                      Collections.singletonMap("a", null),
+                      Collections.singletonMap("b", Arrays.asList(timestamptz, null))))
               .build();
 
       for (Map.Entry<Type, Object> entry : values.entrySet()) {
@@ -880,33 +916,6 @@ public class IcebergUtilsTest {
 
         assertEquals(record, IcebergUtils.beamRowToIcebergRecord(icebergSchema, decoded));
       }
-    }
-
-    @Test
-    public void testNullStructElements() {
-      Record listRecord =
-          GenericRecord.create(RECORD_LIST_ICEBERG_SCHEMA)
-              .copy("list", Collections.singletonList(null));
-      Record mapRecord =
-          GenericRecord.create(RECORD_MAP_ICEBERG_SCHEMA)
-              .copy("map", Collections.singletonMap("key", null));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.icebergRecordToBeamRow(ROW_LIST_BEAM_SCHEMA, listRecord));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.icebergRecordToBeamRow(ROW_MAP_BEAM_SCHEMA, mapRecord));
-
-      Row listRow =
-          Row.withSchema(ROW_LIST_BEAM_SCHEMA).attachValues(Collections.singletonList(null), true);
-      Row mapRow =
-          Row.withSchema(ROW_MAP_BEAM_SCHEMA).attachValues(Collections.singletonMap("key", null));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.beamRowToIcebergRecord(RECORD_LIST_ICEBERG_SCHEMA, listRow));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, mapRow));
     }
 
     @Test
@@ -1429,13 +1438,13 @@ public class IcebergUtilsTest {
     static final Schema BEAM_SCHEMA_LIST =
         Schema.builder()
             .addArrayField("arr_str", Schema.FieldType.STRING)
-            .addArrayField("arr_int", Schema.FieldType.INT32)
+            .addArrayField("arr_int", Schema.FieldType.INT32.withNullable(true))
             .addArrayField("arr_bool", Schema.FieldType.BOOLEAN)
             .build();
     static final org.apache.iceberg.Schema ICEBERG_SCHEMA_LIST =
         new org.apache.iceberg.Schema(
             required(1, "arr_str", Types.ListType.ofRequired(4, Types.StringType.get())),
-            required(2, "arr_int", Types.ListType.ofRequired(5, Types.IntegerType.get())),
+            required(2, "arr_int", Types.ListType.ofOptional(5, Types.IntegerType.get())),
             required(3, "arr_bool", Types.ListType.ofRequired(6, Types.BooleanType.get())));
 
     @Test
@@ -1456,7 +1465,8 @@ public class IcebergUtilsTest {
     static final Schema BEAM_SCHEMA_MAP =
         Schema.builder()
             .addMapField("str_int", Schema.FieldType.STRING, Schema.FieldType.INT32)
-            .addNullableMapField("long_bool", Schema.FieldType.INT64, Schema.FieldType.BOOLEAN)
+            .addNullableMapField(
+                "long_bool", Schema.FieldType.INT64, Schema.FieldType.BOOLEAN.withNullable(true))
             .build();
 
     static final org.apache.iceberg.Schema ICEBERG_SCHEMA_MAP =
@@ -1468,7 +1478,7 @@ public class IcebergUtilsTest {
             optional(
                 2,
                 "long_bool",
-                Types.MapType.ofRequired(5, 6, Types.LongType.get(), Types.BooleanType.get())));
+                Types.MapType.ofOptional(5, 6, Types.LongType.get(), Types.BooleanType.get())));
 
     @Test
     public void testMapBeamSchemaToIcebergSchema() {

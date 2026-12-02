@@ -441,8 +441,8 @@ final class TableSetup implements Serializable {
 
   /**
    * Column-by-column type and nullability check behind the name check, so the writer can convert
-   * every value: see {@link #takes}. A non-null input column on an optional table column is fine;
-   * the reverse is not.
+   * every value: see {@link #fits} and {@link #takes}. A non-null input column, list element, map
+   * value or struct field on an optional table one is fine; the reverse is not.
    */
   private static void requireMatchingColumnTypes(
       String destString, Schema canonical, Schema dataSchema, List<Types.NestedField> columns) {
@@ -450,7 +450,7 @@ final class TableSetup implements Serializable {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!tableType.withNullable(false).equals(inputType.withNullable(false))
+      if (!fits(inputType.withNullable(false), tableType.withNullable(false))
           && !takes(columns.get(i).type(), icebergType(inputType))) {
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
@@ -472,6 +472,43 @@ final class TableSetup implements Serializable {
                 + "' is nullable in the input but required in the table. Align the input schema "
                 + "with the table.");
       }
+    }
+  }
+
+  /**
+   * Whether values of {@code input} fit {@code table}: the same type, nullable only where it is.
+   */
+  private static boolean fits(Schema.FieldType input, Schema.FieldType table) {
+    if ((input.getNullable() && !table.getNullable())
+        || input.getTypeName() != table.getTypeName()) {
+      return false;
+    }
+    switch (table.getTypeName()) {
+      case ARRAY:
+      case ITERABLE:
+        return fits(
+            checkStateNotNull(input.getCollectionElementType()),
+            checkStateNotNull(table.getCollectionElementType()));
+      case MAP:
+        return fits(
+                checkStateNotNull(input.getMapKeyType()), checkStateNotNull(table.getMapKeyType()))
+            && fits(
+                checkStateNotNull(input.getMapValueType()),
+                checkStateNotNull(table.getMapValueType()));
+      case ROW:
+        Schema inputRow = checkStateNotNull(input.getRowSchema());
+        Schema tableRow = checkStateNotNull(table.getRowSchema());
+        if (!inputRow.getFieldNames().equals(tableRow.getFieldNames())) {
+          return false;
+        }
+        for (int i = 0; i < tableRow.getFieldCount(); i++) {
+          if (!fits(inputRow.getField(i).getType(), tableRow.getField(i).getType())) {
+            return false;
+          }
+        }
+        return true;
+      default:
+        return input.withNullable(false).equals(table.withNullable(false));
     }
   }
 
