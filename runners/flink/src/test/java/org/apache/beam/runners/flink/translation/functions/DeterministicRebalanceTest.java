@@ -157,6 +157,18 @@ public class DeterministicRebalanceTest {
   }
 
   @Test
+  public void testSingleHotSenderAmongManyStaysBalanced() {
+    // One sender out of 1,760 emits 10,000 elements while all other senders emit none.
+    int numSenders = 1_760;
+    int numElements = 10_000;
+    for (int hotSender : new int[] {0, 800, numSenders - 1}) {
+      int[] counts =
+          receiverCounts(consecutiveBusySenders(numSenders, hotSender, 1, numElements), numSenders);
+      assertBalanced(counts, numElements);
+    }
+  }
+
+  @Test
   public void testStartChannelsArePermutationOfEvenlySpacedChannels() {
     // With as many receivers as senders, every sender must start on a different channel, which
     // keeps inputs where every sender has elements exactly as balanced as evenly spaced starts.
