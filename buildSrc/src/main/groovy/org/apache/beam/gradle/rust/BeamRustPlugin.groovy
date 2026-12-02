@@ -52,7 +52,9 @@ class BeamRustPlugin implements Plugin<Project> {
     RustTestTasks.register(build)
 
     project.tasks.named('build').configure { Task task -> task.dependsOn('buildWorkspace') }
-    project.tasks.named('check').configure { Task task -> task.dependsOn('fmtCheck', 'clippy') }
+    project.tasks.named('check').configure { Task task ->
+      task.dependsOn('fmtCheck', 'clippy', 'pythonScriptsTest')
+    }
     project.tasks.named('clean').configure { Task task -> task.dependsOn('cleanSdk') }
   }
 }
