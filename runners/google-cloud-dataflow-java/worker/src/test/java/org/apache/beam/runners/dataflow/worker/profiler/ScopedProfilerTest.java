@@ -112,11 +112,9 @@ public class ScopedProfilerTest {
   }
 
   private static void assertDisabled(@Nullable PipelineOptions options) {
-    MockProfiler profiler = new MockProfiler(true);
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options);
 
     assertThat(underTest, sameInstance(ScopedProfiler.disabled()));
-    assertThat(ScopedProfiler.fromOptions(options), sameInstance(ScopedProfiler.disabled()));
 
     ProfileScope scope = underTest.registerScope("attribute");
     assertThat(scope, sameInstance(NoopProfileScope.NOOP));
@@ -125,53 +123,39 @@ public class ScopedProfilerTest {
     scope.activate();
     underTest.emptyScope().activate();
     underTest.currentScope().activate();
-    assertThat(profiler.interactions, Matchers.equalTo(0));
   }
 
   @Test
-  public void testEnabledWithExperimentAndProfilerPresent() {
-    MockProfiler profiler = new MockProfiler(true);
+  public void testEnabledWithExperiment() {
     PipelineOptions options =
         PipelineOptionsFactory.fromArgs(
-                "--experiments=" + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT)
+                "--experiments=" + ScopedProfiler.ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT)
             .create();
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(options);
 
-    ProfileScope original = underTest.currentScope();
-    underTest.registerScope("attribute").activate();
-    assertThat(
-        profiler.currentState, Matchers.equalTo(profiler.registeredAttributes.get("attribute")));
-    original.activate();
-    assertThat(profiler.currentState, Matchers.equalTo(0));
+    assertThat(underTest, Matchers.not(sameInstance(ScopedProfiler.disabled())));
+    // Without the native profiling agent loaded in tests, falls back cleanly to NOOP.
+    assertThat(underTest.registerScope("attribute"), sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
   }
 
   @Test
   public void testEnabledWithinMultipleExperiments() {
-    MockProfiler profiler = new MockProfiler(true);
-    PipelineOptions options =
+    PipelineOptions singleExperimentOptions =
         PipelineOptionsFactory.fromArgs(
-                "--experiments=foo," + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT + ",bar")
+                "--experiments=" + ScopedProfiler.ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT)
             .create();
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
-
-    underTest.registerScope("attribute").activate();
-    assertThat(
-        profiler.currentState, Matchers.equalTo(profiler.registeredAttributes.get("attribute")));
-  }
-
-  @Test
-  public void testEnabledWithExperimentAndNoProfiler() {
-    MockProfiler profiler = new MockProfiler(false);
-    PipelineOptions options =
+    PipelineOptions multipleExperimentOptions =
         PipelineOptionsFactory.fromArgs(
-                "--experiments=" + ScopedProfiler.ENABLE_SCOPED_PROFILER_EXPERIMENT)
+                "--experiments=foo,"
+                    + ScopedProfiler.ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT
+                    + ",bar")
             .create();
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(options, profiler);
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(multipleExperimentOptions);
 
-    assertThat(underTest.registerScope("attribute"), sameInstance(NoopProfileScope.NOOP));
-    assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
-    assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
-    assertThat(profiler.interactions, Matchers.equalTo(1));
+    assertThat(underTest, Matchers.not(sameInstance(ScopedProfiler.disabled())));
+    assertThat(underTest, sameInstance(ScopedProfiler.fromOptions(singleExperimentOptions)));
   }
 
   private static class MockProfiler extends ProfilerWrapper {

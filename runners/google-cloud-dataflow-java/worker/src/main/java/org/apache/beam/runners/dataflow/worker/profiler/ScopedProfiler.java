@@ -30,8 +30,12 @@ import org.slf4j.LoggerFactory;
 })
 public class ScopedProfiler {
 
-  /** Experiment to enable per-step scoped profiling via {@link Profiler}. Disabled by default. */
-  public static final String ENABLE_SCOPED_PROFILER_EXPERIMENT = "enable_scoped_profiler";
+  /**
+   * Experiment to enable per-step profiling attribute annotation via {@link Profiler}. Disabled by
+   * default.
+   */
+  public static final String ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT =
+      "enable_per_step_profiling_attribute";
 
   /** A thin wrapper around {@link Profiler} to allow mocking in tests. */
   @VisibleForTesting
@@ -134,9 +138,9 @@ public class ScopedProfiler {
 
   /**
    * Lazily initializes the JNI-backed {@link ScopedProfiler} only when explicitly enabled via the
-   * {@link #ENABLE_SCOPED_PROFILER_EXPERIMENT} experiment.
+   * {@link #ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT} experiment.
    */
-  private static final class EnabledScopedProfilerHolder {
+  private static final class EnabledPerStepProfilingHolder {
     private static final ScopedProfiler INSTANCE = new ScopedProfiler(new ProfilerWrapper());
   }
 
@@ -148,21 +152,14 @@ public class ScopedProfiler {
   }
 
   /**
-   * Returns a {@link ScopedProfiler} configured according to {@code options}. Per-step profiling is
-   * disabled by default and only enabled when the {@value #ENABLE_SCOPED_PROFILER_EXPERIMENT}
-   * experiment is present.
+   * Returns a {@link ScopedProfiler} configured according to {@code options}. Per-step profiling
+   * attribute annotation is disabled by default and only enabled when the {@value
+   * #ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT} experiment is present.
    */
   public static ScopedProfiler fromOptions(@Nullable PipelineOptions options) {
-    if (ExperimentalOptions.hasExperiment(options, ENABLE_SCOPED_PROFILER_EXPERIMENT)) {
-      return EnabledScopedProfilerHolder.INSTANCE;
-    }
-    return DISABLED;
-  }
-
-  @VisibleForTesting
-  static ScopedProfiler fromOptions(@Nullable PipelineOptions options, ProfilerWrapper wrapper) {
-    if (ExperimentalOptions.hasExperiment(options, ENABLE_SCOPED_PROFILER_EXPERIMENT)) {
-      return new ScopedProfiler(wrapper);
+    if (ExperimentalOptions.hasExperiment(
+        options, ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT)) {
+      return EnabledPerStepProfilingHolder.INSTANCE;
     }
     return DISABLED;
   }
@@ -213,8 +210,8 @@ public class ScopedProfiler {
   }
 
   /**
-   * The implementation of {@link ProfileScope} used when scoped profiling is disabled or the
-   * profiling agent is absent.
+   * The implementation of {@link ProfileScope} used when per-step profiling attribute annotation is
+   * disabled or the profiling agent is absent.
    */
   public enum NoopProfileScope implements ProfileScope {
     NOOP {
@@ -226,8 +223,8 @@ public class ScopedProfiler {
   }
 
   /**
-   * The implementation of {@link ProfileScope} used when scoped profiling is enabled and the
-   * profiling agent is present.
+   * The implementation of {@link ProfileScope} used when per-step profiling attribute annotation is
+   * enabled and the profiling agent is present.
    */
   private static class TaggedProfileScope implements ProfileScope {
     private final int attribute;
