@@ -21,6 +21,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 
 import com.couchbase.client.java.Bucket;
@@ -105,7 +106,7 @@ public class CouchbaseIOWriteIT {
     return CouchbaseIO.<String>write()
         .withConnectionConfiguration(config)
         .withIdFn((String id) -> id)
-        .withContentFn(CouchbaseIOWriteIT::content);
+        .withFormatFunction(CouchbaseIOWriteIT::content);
   }
 
   private static void assertWritten(Collection collection, List<String> ids) {
@@ -176,7 +177,7 @@ public class CouchbaseIOWriteIT {
             CouchbaseIO.<JsonObject>write()
                 .withConnectionConfiguration(config())
                 .withIdFn(json -> json.getString("id"))
-                .withContentFn(json -> json)
+                .withFormatFunction(json -> json)
                 .withBatchSize(3)
                 .withMaxConcurrency(2));
     writer.setup();
@@ -193,10 +194,46 @@ public class CouchbaseIOWriteIT {
 
       writer.processElement(JsonObject.create().put("id", "duplicate-partial").put("value", 4));
       writer.processElement(JsonObject.create().put("id", "duplicate-partial").put("value", 5));
+      assertFalse(verifyBucket.defaultCollection().exists("duplicate-partial").exists());
       writer.finishBundle();
       assertEquals(
           Integer.valueOf(5),
           collection.get("duplicate-partial").contentAsObject().getInt("value"));
+    } finally {
+      writer.teardown();
+    }
+  }
+
+  @Test
+  public void testBatchOfOneRepeatedIdFlushesAndBundleStateResets() {
+    CouchbaseIO.WriteFn<JsonObject> writer =
+        new CouchbaseIO.WriteFn<>(
+            CouchbaseIO.<JsonObject>write()
+                .withConnectionConfiguration(config())
+                .withIdFn(json -> json.getString("id"))
+                .withFormatFunction(json -> json)
+                .withBatchSize(3)
+                .withMaxConcurrency(2));
+    writer.setup();
+    try {
+      Collection collection = verifyBucket.defaultCollection();
+      writer.startBundle();
+      for (int value = 1; value <= 3; value++) {
+        writer.processElement(JsonObject.create().put("id", "same-id-full").put("value", value));
+      }
+      // Three input elements must flush even though only one distinct ID is buffered.
+      assertEquals(
+          Integer.valueOf(3), collection.get("same-id-full").contentAsObject().getInt("value"));
+      writer.finishBundle();
+      writer.startBundle();
+      writer.processElement(JsonObject.create().put("id", "same-id-next-bundle").put("value", 4));
+      assertFalse(collection.exists("same-id-next-bundle").exists());
+      writer.finishBundle();
+      assertEquals(
+          Integer.valueOf(4),
+          collection.get("same-id-next-bundle").contentAsObject().getInt("value"));
+      writer.startBundle();
+      writer.finishBundle(); // Empty bundles do not issue any upserts.
     } finally {
       writer.teardown();
     }

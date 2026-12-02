@@ -144,7 +144,7 @@ public class CouchbaseIOReadIT {
   }
 
   @Test
-  public void testReadWithParseFnAndPositionalParameters() {
+  public void testReadWithRowMapperAndPositionalParameters() {
     seed(seedBucket.scope(SCOPE).collection(COLLECTION), "parse", 5);
 
     PCollection<String> ids =
@@ -154,7 +154,7 @@ public class CouchbaseIOReadIT {
                 .withQuery("SELECT META(a).id AS id FROM " + COLLECTION + " a WHERE a.test = $1")
                 .withPositionalParameters("parse")
                 .withScanConsistency(QueryScanConsistency.REQUEST_PLUS)
-                .withParseFn(row -> row.getString("id"))
+                .withRowMapper(row -> row.getString("id"))
                 .withCoder(StringUtf8Coder.of()));
 
     PAssert.that(ids).containsInAnyOrder("parse-0", "parse-1", "parse-2", "parse-3", "parse-4");
@@ -192,7 +192,7 @@ public class CouchbaseIOReadIT {
         p.apply(
                 readTagged("_default")
                     .withNamedParameter("test", "redistribute")
-                    .withParseFn(row -> row.getInt("n").toString())
+                    .withRowMapper(row -> row.getInt("n").toString())
                     .withCoder(StringUtf8Coder.of())
                     .withRedistribute()
                     .withRedistributeNumKeys(4))
@@ -212,7 +212,7 @@ public class CouchbaseIOReadIT {
             CouchbaseIO.<JsonObject>write()
                 .withConnectionConfiguration(config())
                 .withIdFn(d -> "roundtrip-" + d.getInt("n"))
-                .withContentFn(d -> d));
+                .withFormatFunction(d -> d));
     writePipeline.run().waitUntilFinish();
 
     PCollection<JsonObject> read =
@@ -223,12 +223,12 @@ public class CouchbaseIOReadIT {
   }
 
   @Test
-  public void testParseFnFailureFailsPipeline() {
+  public void testRowMapperFailureFailsPipeline() {
     seed(seedBucket.defaultCollection(), "parse-failure", 3);
     p.apply(
         readTagged("_default")
             .withNamedParameter("test", "parse-failure")
-            .<String>withParseFn(
+            .<String>withRowMapper(
                 row -> {
                   throw new IllegalStateException("cannot parse row " + row.getInt("n"));
                 })

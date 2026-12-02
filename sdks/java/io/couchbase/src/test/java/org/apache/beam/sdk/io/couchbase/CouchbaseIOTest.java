@@ -31,10 +31,7 @@ import static org.junit.Assert.assertTrue;
 import com.couchbase.client.java.json.JsonObject;
 import com.couchbase.client.java.query.QueryScanConsistency;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
@@ -46,7 +43,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.util.SerializableUtils;
-import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
@@ -77,39 +73,11 @@ public class CouchbaseIOTest {
     return CouchbaseIO.<String>write()
         .withConnectionConfiguration(fullConfig())
         .withIdFn((String s) -> s)
-        .withContentFn((String s) -> JsonObject.create().put("v", s));
+        .withFormatFunction((String s) -> JsonObject.create().put("v", s));
   }
 
   private IllegalArgumentException applyAndExpectFailure(CouchbaseIO.Write<String> write) {
     return assertThrows(IllegalArgumentException.class, () -> p.apply(Create.of("a")).apply(write));
-  }
-
-  @Test
-  public void testBatchDeduplicationKeepsLastEncounteredValue() {
-    JsonObject first = JsonObject.create().put("value", "first");
-    JsonObject middle = JsonObject.create().put("value", "middle");
-    JsonObject last = JsonObject.create().put("value", "last");
-    Map<String, JsonObject> documents =
-        CouchbaseIO.WriteFn.deduplicateBatch(
-            Arrays.asList(KV.of("id1", first), KV.of("id2", middle), KV.of("id1", last)));
-
-    assertEquals(2, documents.size());
-    assertEquals(last, documents.get("id1"));
-    assertEquals(middle, documents.get("id2"));
-  }
-
-  @Test
-  public void testBatchDeduplicationPreservesDistinctDocuments() {
-    JsonObject first = JsonObject.create().put("value", "first");
-    JsonObject second = JsonObject.create().put("value", "second");
-    Map<String, JsonObject> documents =
-        CouchbaseIO.WriteFn.deduplicateBatch(
-            Arrays.asList(KV.of("id1", first), KV.of("id2", second)));
-
-    assertEquals(2, documents.size());
-    assertEquals(first, documents.get("id1"));
-    assertEquals(second, documents.get("id2"));
-    assertTrue(CouchbaseIO.WriteFn.deduplicateBatch(Collections.emptyList()).isEmpty());
   }
 
   @Test
@@ -156,7 +124,7 @@ public class CouchbaseIOTest {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
             .withIdFn((String s) -> s)
-            .withContentFn((String s) -> JsonObject.create());
+            .withFormatFunction((String s) -> JsonObject.create());
     assertThat(
         applyAndExpectFailure(write).getMessage(),
         containsString("withConnectionConfiguration() is required"));
@@ -167,18 +135,19 @@ public class CouchbaseIOTest {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
             .withConnectionConfiguration(fullConfig())
-            .withContentFn((String s) -> JsonObject.create());
+            .withFormatFunction((String s) -> JsonObject.create());
     assertThat(applyAndExpectFailure(write).getMessage(), containsString("withIdFn() is required"));
   }
 
   @Test
-  public void testMissingContentFn() {
+  public void testMissingFormatFunction() {
     CouchbaseIO.Write<String> write =
         CouchbaseIO.<String>write()
             .withConnectionConfiguration(fullConfig())
             .withIdFn((String s) -> s);
     assertThat(
-        applyAndExpectFailure(write).getMessage(), containsString("withContentFn() is required"));
+        applyAndExpectFailure(write).getMessage(),
+        containsString("withFormatFunction() is required"));
   }
 
   @Test
@@ -315,23 +284,23 @@ public class CouchbaseIOTest {
   }
 
   @Test
-  public void testWithParseFnLambdaRequiresCoder() {
-    CouchbaseIO.Read<String> read = fullRead().withParseFn(row -> row.getString("name"));
+  public void testWithRowMapperLambdaRequiresCoder() {
+    CouchbaseIO.Read<String> read = fullRead().withRowMapper(row -> row.getString("name"));
     assertThat(applyAndExpectFailure(read).getMessage(), containsString("withCoder()"));
   }
 
   @Test
-  public void testWithParseFnResetsCoder() {
+  public void testWithRowMapperResetsCoder() {
     CouchbaseIO.Read<String> read =
-        fullRead().withCoder(JsonObjectCoder.of()).withParseFn(row -> row.getString("name"));
+        fullRead().withCoder(JsonObjectCoder.of()).withRowMapper(row -> row.getString("name"));
     assertNull(read.coder());
   }
 
   @Test
-  public void testWithParseFnAndCoderApplies() {
+  public void testWithRowMapperAndCoderApplies() {
     PCollection<String> names =
         p.apply(
-            fullRead().withParseFn(row -> row.getString("name")).withCoder(StringUtf8Coder.of()));
+            fullRead().withRowMapper(row -> row.getString("name")).withCoder(StringUtf8Coder.of()));
     assertEquals(StringUtf8Coder.of(), names.getCoder());
   }
 
@@ -341,7 +310,7 @@ public class CouchbaseIOTest {
     PCollection<String> names =
         p.apply(
             fullRead()
-                .withParseFn(row -> row.getString("name"))
+                .withRowMapper(row -> row.getString("name"))
                 .withCoder(StringUtf8Coder.of())
                 .withRedistribute()
                 .withRedistributeNumKeys(4));

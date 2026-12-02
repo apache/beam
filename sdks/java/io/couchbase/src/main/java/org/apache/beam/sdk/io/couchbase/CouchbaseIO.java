@@ -34,9 +34,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auto.value.AutoValue;
 import java.io.Serializable;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
@@ -54,7 +52,6 @@ import org.apache.beam.sdk.transforms.SerializableFunctions;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.RowJson.RowJsonDeserializer;
 import org.apache.beam.sdk.util.RowJsonUtils;
-import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
@@ -95,7 +92,7 @@ import reactor.core.publisher.Mono;
  * rather than building them into the query string. Use {@link Read#withScanConsistency} with {@link
  * QueryScanConsistency#REQUEST_PLUS} when the read must see all prior mutations.
  *
- * <p>Use {@link Read#withParseFn} to convert each row to another type, and {@link Read#withCoder}
+ * <p>Use {@link Read#withRowMapper} to convert each row to another type, and {@link Read#withCoder}
  * to set its coder when Beam can't infer one:
  *
  * <pre>{@code
@@ -103,7 +100,7 @@ import reactor.core.publisher.Mono;
  *     pipeline.apply(CouchbaseIO.read()
  *         .withConnectionConfiguration(config)
  *         .withQuery("SELECT a.name FROM airline a")
- *         .withParseFn(row -> row.getString("name"))
+ *         .withRowMapper(row -> row.getString("name"))
  *         .withCoder(StringUtf8Coder.of()));
  * }</pre>
  *
@@ -137,7 +134,7 @@ import reactor.core.publisher.Mono;
  *                 .withScope("inventory")
  *                 .withCollection("airline"))
  *         .withIdFn(airline -> airline.getId())
- *         .withContentFn(airline -> JsonObject.create().put("name", airline.getName())));
+ *         .withFormatFunction(airline -> JsonObject.create().put("name", airline.getName())));
  * }</pre>
  *
  * <p>Documents are written with UPSERT, so a document that already exists is overwritten. If a
@@ -165,12 +162,12 @@ public class CouchbaseIO {
 
   /**
    * Returns a transform that runs a SQL++ query and emits each result row as a {@link JsonObject}.
-   * Use {@link Read#withParseFn} to emit another type.
+   * Use {@link Read#withRowMapper} to emit another type.
    */
   public static Read<JsonObject> read() {
     return new AutoValue_CouchbaseIO_Read.Builder<JsonObject>()
         .setScanConsistency(QueryScanConsistency.NOT_BOUNDED)
-        .setParseFn(SerializableFunctions.identity())
+        .setRowMapper(SerializableFunctions.identity())
         .setCoder(JsonObjectCoder.of())
         .setRedistribute(false)
         .build();
@@ -185,7 +182,7 @@ public class CouchbaseIO {
    * <p>Throws if the schema has a field type that can't be read from JSON, such as {@code BYTES}.
    */
   public static Read<Row> readRows(Schema schema) {
-    return read().withParseFn(new JsonToRowFn(schema)).withCoder(RowCoder.of(schema));
+    return read().withRowMapper(new JsonToRowFn(schema)).withCoder(RowCoder.of(schema));
   }
 
   /**
@@ -305,7 +302,7 @@ public class CouchbaseIO {
 
     abstract QueryScanConsistency scanConsistency();
 
-    abstract SerializableFunction<JsonObject, T> parseFn();
+    abstract SerializableFunction<JsonObject, T> rowMapper();
 
     abstract @Nullable Coder<T> coder();
 
@@ -327,7 +324,7 @@ public class CouchbaseIO {
 
       abstract Builder<T> setScanConsistency(QueryScanConsistency scanConsistency);
 
-      abstract Builder<T> setParseFn(SerializableFunction<JsonObject, T> parseFn);
+      abstract Builder<T> setRowMapper(SerializableFunction<JsonObject, T> rowMapper);
 
       abstract Builder<T> setCoder(@Nullable Coder<T> coder);
 
@@ -381,21 +378,22 @@ public class CouchbaseIO {
      * before any redistribute. Resets any coder set with {@link #withCoder}, because that coder was
      * for the previous output type.
      */
-    public <OutputT> Read<OutputT> withParseFn(SerializableFunction<JsonObject, OutputT> parseFn) {
+    public <OutputT> Read<OutputT> withRowMapper(
+        SerializableFunction<JsonObject, OutputT> rowMapper) {
       return new AutoValue_CouchbaseIO_Read.Builder<OutputT>()
           .setConnectionConfiguration(connectionConfiguration())
           .setQuery(query())
           .setNamedParameters(namedParameters())
           .setPositionalParameters(positionalParameters())
           .setScanConsistency(scanConsistency())
-          .setParseFn(parseFn)
+          .setRowMapper(rowMapper)
           .setRedistribute(redistribute())
           .setRedistributeNumKeys(redistributeNumKeys())
           .build();
     }
 
     /**
-     * Sets the output coder. Required when it can't be inferred from {@link #withParseFn}, for
+     * Sets the output coder. Required when it can't be inferred from {@link #withRowMapper}, for
      * example when the parsing function is a lambda.
      */
     public Read<T> withCoder(Coder<T> coder) {
@@ -404,7 +402,7 @@ public class CouchbaseIO {
 
     /**
      * Redistributes the output after parsing, so the shuffle carries the parsed type.
-     * Redistributing the default {@link JsonObject} output is costly; use {@link #withParseFn}
+     * Redistributing the default {@link JsonObject} output is costly; use {@link #withRowMapper}
      * first.
      */
     public Read<T> withRedistribute() {
@@ -455,10 +453,11 @@ public class CouchbaseIO {
         return coder;
       }
       try {
-        return registry.getCoder(TypeDescriptors.outputOf(parseFn()));
+        return registry.getCoder(TypeDescriptors.outputOf(rowMapper()));
       } catch (CannotProvideCoderException e) {
         throw new IllegalArgumentException(
-            "Unable to infer a coder for the output of withParseFn(); set one with withCoder()", e);
+            "Unable to infer a coder for the output of withRowMapper(); set one with withCoder()",
+            e);
       }
     }
 
@@ -484,7 +483,7 @@ public class CouchbaseIO {
     private final @Nullable JsonObject namedParameters;
     private final @Nullable JsonArray positionalParameters;
     private final QueryScanConsistency scanConsistency;
-    private final SerializableFunction<JsonObject, T> parseFn;
+    private final SerializableFunction<JsonObject, T> rowMapper;
 
     private transient @MonotonicNonNull Cluster cluster;
 
@@ -494,7 +493,7 @@ public class CouchbaseIO {
       this.namedParameters = spec.namedParameters();
       this.positionalParameters = spec.positionalParameters();
       this.scanConsistency = spec.scanConsistency();
-      this.parseFn = spec.parseFn();
+      this.rowMapper = spec.rowMapper();
     }
 
     @Setup
@@ -520,7 +519,7 @@ public class CouchbaseIO {
       // buffered; closing it cancels the query if parsing fails part way.
       try (Stream<JsonObject> rows =
           result.flatMapMany(ReactiveQueryResult::rowsAsObject).toStream()) {
-        rows.forEach(row -> out.output(parseFn.apply(row)));
+        rows.forEach(row -> out.output(rowMapper.apply(row)));
       }
     }
 
@@ -565,7 +564,7 @@ public class CouchbaseIO {
 
     abstract @Nullable SerializableFunction<T, String> idFn();
 
-    abstract @Nullable SerializableFunction<T, JsonObject> contentFn();
+    abstract @Nullable SerializableFunction<T, JsonObject> formatFunction();
 
     abstract int batchSize();
 
@@ -579,7 +578,7 @@ public class CouchbaseIO {
 
       abstract Builder<T> setIdFn(SerializableFunction<T, String> idFn);
 
-      abstract Builder<T> setContentFn(SerializableFunction<T, JsonObject> contentFn);
+      abstract Builder<T> setFormatFunction(SerializableFunction<T, JsonObject> formatFunction);
 
       abstract Builder<T> setBatchSize(int batchSize);
 
@@ -602,8 +601,8 @@ public class CouchbaseIO {
      * Sets the function that returns the document content for an element. It must return a new
      * {@link JsonObject} on each call, because the object is buffered and written later.
      */
-    public Write<T> withContentFn(SerializableFunction<T, JsonObject> contentFn) {
-      return toBuilder().setContentFn(contentFn).build();
+    public Write<T> withFormatFunction(SerializableFunction<T, JsonObject> formatFunction) {
+      return toBuilder().setFormatFunction(formatFunction).build();
     }
 
     /**
@@ -627,7 +626,7 @@ public class CouchbaseIO {
           checkArgumentNotNull(
               connectionConfiguration(), "withConnectionConfiguration() is required");
       checkArgument(idFn() != null, "withIdFn() is required");
-      checkArgument(contentFn() != null, "withContentFn() is required");
+      checkArgument(formatFunction() != null, "withFormatFunction() is required");
       checkArgument(config.bucket() != null, "ConnectionConfiguration.withBucket() is required");
       checkArgument(
           config.username() != null, "ConnectionConfiguration.withUsername() is required");
@@ -653,7 +652,7 @@ public class CouchbaseIO {
   static class WriteFn<T> extends DoFn<T, Void> {
     private final ConnectionConfiguration config;
     private final SerializableFunction<T, String> idFn;
-    private final SerializableFunction<T, JsonObject> contentFn;
+    private final SerializableFunction<T, JsonObject> formatFunction;
     private final int batchSize;
     private final int maxConcurrency;
 
@@ -661,12 +660,13 @@ public class CouchbaseIO {
 
     private transient @MonotonicNonNull Cluster cluster;
     private transient @MonotonicNonNull ReactiveCollection collection;
-    private transient @MonotonicNonNull List<KV<String, JsonObject>> batch;
+    private transient @MonotonicNonNull Map<String, JsonObject> batch;
+    private transient int bufferedElements;
 
     WriteFn(Write<T> spec) {
       this.config = checkStateNotNull(spec.connectionConfiguration());
       this.idFn = checkStateNotNull(spec.idFn());
-      this.contentFn = checkStateNotNull(spec.contentFn());
+      this.formatFunction = checkStateNotNull(spec.formatFunction());
       this.batchSize = spec.batchSize();
       this.maxConcurrency = spec.maxConcurrency();
     }
@@ -684,14 +684,16 @@ public class CouchbaseIO {
 
     @StartBundle
     public void startBundle() {
-      batch = new ArrayList<>(batchSize);
+      batch = new LinkedHashMap<>();
+      bufferedElements = 0;
     }
 
     @ProcessElement
     public void processElement(@Element T element) {
-      List<KV<String, JsonObject>> buffer = checkStateNotNull(batch);
-      buffer.add(KV.of(idFn.apply(element), contentFn.apply(element)));
-      if (buffer.size() >= batchSize) {
+      Map<String, JsonObject> buffer = checkStateNotNull(batch);
+      buffer.put(idFn.apply(element), formatFunction.apply(element));
+      // Count input elements, not distinct IDs, to preserve the configured batch-size threshold.
+      if (++bufferedElements >= batchSize) {
         flush(buffer);
       }
     }
@@ -711,24 +713,17 @@ public class CouchbaseIO {
     // The first failed upsert fails the bundle and the runner retries it. Repeating the same
     // ID/content upsert does not add a document; competing writes may still change the final
     // content.
-    private void flush(List<KV<String, JsonObject>> buffer) {
+    private void flush(Map<String, JsonObject> buffer) {
       if (buffer.isEmpty()) {
         return;
       }
       ReactiveCollection target = checkStateNotNull(collection);
-      Flux.fromIterable(deduplicateBatch(buffer).entrySet())
+      Flux.fromIterable(buffer.entrySet())
           .flatMap(entry -> target.upsert(entry.getKey(), entry.getValue()), maxConcurrency)
           .then()
           .block();
       buffer.clear();
-    }
-
-    static Map<String, JsonObject> deduplicateBatch(List<KV<String, JsonObject>> buffer) {
-      Map<String, JsonObject> documents = new LinkedHashMap<>();
-      for (KV<String, JsonObject> document : buffer) {
-        documents.put(document.getKey(), document.getValue());
-      }
-      return documents;
+      bufferedElements = 0;
     }
   }
 }
