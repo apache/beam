@@ -132,6 +132,22 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     }
   }
 
+  private void deliverMetadata(
+      long version,
+      WindmillEndpoints.Type type,
+      ImmutableSet<Endpoint> workEndpoints,
+      ImmutableMap<String, Endpoint> globalDataEndpoints) {
+    metadataConsumerRef
+        .get()
+        .accept(
+            WindmillEndpoints.builder()
+                .setVersion(version)
+                .setType(type)
+                .setWindmillEndpoints(workEndpoints)
+                .setGlobalDataEndpoints(globalDataEndpoints)
+                .build());
+  }
+
   @Test
   public void testCloudPathToDirectPathTransitionDoesNotEvictSharedGlobalDataChannel() {
     Endpoint cloudWorkEndpoint =
@@ -141,15 +157,11 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
             .build();
     Endpoint globalDataEndpoint = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
 
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(1L)
-                .setType(WindmillEndpoints.Type.CLOUDPATH)
-                .setWindmillEndpoints(ImmutableSet.of(cloudWorkEndpoint))
-                .setGlobalDataEndpoints(ImmutableMap.of("side_input_tag", globalDataEndpoint))
-                .build());
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.CLOUDPATH,
+        ImmutableSet.of(cloudWorkEndpoint),
+        ImmutableMap.of("side_input_tag", globalDataEndpoint));
 
     GetDataStream initialGlobalDataStream =
         harness.currentBackends().globalDataStreams().get("side_input_tag").stream();
@@ -161,15 +173,11 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
             .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
             .setWorkerToken("direct_token_1")
             .build();
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(1L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of(directWorkEndpoint))
-                .setGlobalDataEndpoints(ImmutableMap.of("side_input_tag", globalDataEndpoint))
-                .build());
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(directWorkEndpoint),
+        ImmutableMap.of("side_input_tag", globalDataEndpoint));
 
     // DISPATCHER_ADDRESS is still referenced by global_data_endpoints and must NOT be evicted.
     verify(mockStubFactory, never()).remove(eq(DISPATCHER_ADDRESS));
@@ -184,19 +192,14 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     Endpoint endpoint2 = Endpoint.builder().setDirectEndpoint(DIRECT_IPV6_ADDRESS_2).build();
     Endpoint endpointDispatcher = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
 
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(1L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of())
-                .setGlobalDataEndpoints(
-                    ImmutableMap.of(
-                        "tag_reassigned", endpoint1,
-                        "tag_removed_sharing_endpoint", endpoint1,
-                        "tag_unchanged", endpointDispatcher))
-                .build());
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of(
+            "tag_reassigned", endpoint1,
+            "tag_removed_sharing_endpoint", endpoint1,
+            "tag_unchanged", endpointDispatcher));
 
     GetDataStream oldReassignedStream =
         harness.currentBackends().globalDataStreams().get("tag_reassigned").stream();
@@ -207,18 +210,13 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
 
     // Update: tag_reassigned moves from endpoint1 -> endpoint2, tag_removed_sharing_endpoint is
     // removed, tag_unchanged stays on endpointDispatcher.
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(2L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of())
-                .setGlobalDataEndpoints(
-                    ImmutableMap.of(
-                        "tag_reassigned", endpoint2,
-                        "tag_unchanged", endpointDispatcher))
-                .build());
+    deliverMetadata(
+        2L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of(
+            "tag_reassigned", endpoint2,
+            "tag_unchanged", endpointDispatcher));
 
     verify(oldReassignedStream, times(1)).shutdown();
     verify(removedTagStream, times(1)).shutdown();
@@ -236,36 +234,70 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
   }
 
   @Test
+  public void testGlobalDataEndpointUpdatePublishesNewSendersBeforeClosingDisplacedStreams() {
+    Endpoint endpoint1 = Endpoint.builder().setDirectEndpoint(DIRECT_IPV6_ADDRESS_1).build();
+    Endpoint endpoint2 = Endpoint.builder().setDirectEndpoint(DIRECT_IPV6_ADDRESS_2).build();
+
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of(
+            "tag_reassigned", endpoint1,
+            "tag_removed", endpoint1));
+
+    GlobalDataStreamSender oldReassignedSender =
+        harness.currentBackends().globalDataStreams().get("tag_reassigned");
+    GetDataStream oldReassignedStream = oldReassignedSender.stream();
+
+    AtomicReference<GlobalDataStreamSender> senderSeenDuringShutdown = new AtomicReference<>();
+    AtomicReference<Boolean> removedTagPresentDuringShutdown = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              senderSeenDuringShutdown.set(
+                  harness.currentBackends().globalDataStreams().get("tag_reassigned"));
+              removedTagPresentDuringShutdown.set(
+                  harness.currentBackends().globalDataStreams().containsKey("tag_removed"));
+              return null;
+            })
+        .when(oldReassignedStream)
+        .shutdown();
+
+    deliverMetadata(
+        2L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of("tag_reassigned", endpoint2));
+
+    verify(oldReassignedStream, times(1)).shutdown();
+    assertThat(senderSeenDuringShutdown.get()).isNotNull();
+    assertThat(senderSeenDuringShutdown.get()).isNotSameInstanceAs(oldReassignedSender);
+    assertThat(senderSeenDuringShutdown.get().endpoint()).isEqualTo(endpoint2);
+    assertThat(removedTagPresentDuringShutdown.get()).isFalse();
+  }
+
+  @Test
   public void testRemovingOneGlobalDataTagSharingEndpointPreservesRemainingTagAndChannel() {
     Endpoint endpointDispatcher = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
 
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(1L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of())
-                .setGlobalDataEndpoints(
-                    ImmutableMap.of(
-                        "tag_kept", endpointDispatcher,
-                        "tag_removed", endpointDispatcher))
-                .build());
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of(
+            "tag_kept", endpointDispatcher,
+            "tag_removed", endpointDispatcher));
 
     GetDataStream keptStream =
         harness.currentBackends().globalDataStreams().get("tag_kept").stream();
     GetDataStream removedStream =
         harness.currentBackends().globalDataStreams().get("tag_removed").stream();
 
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(2L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of())
-                .setGlobalDataEndpoints(ImmutableMap.of("tag_kept", endpointDispatcher))
-                .build());
+    deliverMetadata(
+        2L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of("tag_kept", endpointDispatcher));
 
     verify(removedStream, times(1)).shutdown();
     verify(keptStream, never()).shutdown();
@@ -285,15 +317,11 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
         .thenReturn(initialStub, refreshedStub);
 
     Endpoint globalDataEndpoint = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(1L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of())
-                .setGlobalDataEndpoints(ImmutableMap.of("side_input_tag", globalDataEndpoint))
-                .build());
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(),
+        ImmutableMap.of("side_input_tag", globalDataEndpoint));
 
     ArgumentCaptor<WindmillConnection> connectionCaptor =
         ArgumentCaptor.forClass(WindmillConnection.class);
@@ -314,15 +342,8 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
             .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
             .setWorkerToken("post_shutdown_worker")
             .build();
-    metadataConsumerRef
-        .get()
-        .accept(
-            WindmillEndpoints.builder()
-                .setVersion(10L)
-                .setType(WindmillEndpoints.Type.DIRECTPATH)
-                .setWindmillEndpoints(ImmutableSet.of(endpoint))
-                .setGlobalDataEndpoints(ImmutableMap.of())
-                .build());
+    deliverMetadata(
+        10L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(endpoint), ImmutableMap.of());
 
     assertThat(harness.currentBackends().windmillStreams()).isEmpty();
   }

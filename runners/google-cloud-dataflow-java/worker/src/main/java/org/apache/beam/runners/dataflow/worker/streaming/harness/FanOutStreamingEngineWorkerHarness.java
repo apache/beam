@@ -265,7 +265,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     Preconditions.checkNotNull(getWorkerMetadataStream).shutdown();
     workerMetadataConsumer.shutdownNow();
     // Close all the streams blocking until this completes to not leak resources.
-    closeStreamsNotIn(WindmillEndpoints.none()).join();
+    closeStreamsNotIn(backends.get(), WindmillEndpoints.none()).join();
     channelCachingStubFactory.shutdown();
 
     try {
@@ -329,14 +329,24 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         newWindmillEndpoints.globalDataEndpoints().size(),
         activeMetadataType,
         newWindmillEndpoints.type());
-    closeStreamsNotIn(newWindmillEndpoints).join();
+    StreamingEngineBackends previousBackends = backends.get();
+    ImmutableMap<String, GlobalDataStreamSender> newGlobalDataStreams =
+        createNewGlobalDataStreams(
+            previousBackends.globalDataStreams(), newWindmillEndpoints.globalDataEndpoints());
+    // Publish the new global data senders before closing displaced ones so concurrent side-input
+    // fetches do not hit a closed stream while endpoints are rotating.
+    backends.set(
+        StreamingEngineBackends.builder()
+            .setWindmillStreams(previousBackends.windmillStreams())
+            .setGlobalDataStreams(newGlobalDataStreams)
+            .build());
+    closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
     ImmutableMap<Endpoint, WindmillStreamSender> newStreams =
         createAndStartNewStreams(newWindmillEndpoints.windmillEndpoints()).join();
     StreamingEngineBackends newBackends =
         StreamingEngineBackends.builder()
             .setWindmillStreams(newStreams)
-            .setGlobalDataStreams(
-                createNewGlobalDataStreams(newWindmillEndpoints.globalDataEndpoints()))
+            .setGlobalDataStreams(newGlobalDataStreams)
             .build();
     backends.set(newBackends);
     getWorkBudgetDistributor.distributeBudget(newStreams.values(), totalGetWorkBudget);
@@ -346,8 +356,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
 
   /** Close the streams that are no longer valid asynchronously. */
   @CanIgnoreReturnValue
-  private CompletableFuture<Void> closeStreamsNotIn(WindmillEndpoints newWindmillEndpoints) {
-    StreamingEngineBackends currentBackends = backends.get();
+  private CompletableFuture<Void> closeStreamsNotIn(
+      StreamingEngineBackends currentBackends, WindmillEndpoints newWindmillEndpoints) {
     ImmutableSet<WindmillServiceAddress> activeDirectAddresses =
         Streams.concat(
                 newWindmillEndpoints.windmillEndpoints().stream(),
@@ -449,9 +459,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   }
 
   private ImmutableMap<String, GlobalDataStreamSender> createNewGlobalDataStreams(
+      ImmutableMap<String, GlobalDataStreamSender> currentGlobalDataStreams,
       ImmutableMap<String, Endpoint> newGlobalDataEndpoints) {
-    ImmutableMap<String, GlobalDataStreamSender> currentGlobalDataStreams =
-        backends.get().globalDataStreams();
     return newGlobalDataEndpoints.entrySet().stream()
         .collect(
             toImmutableMap(
