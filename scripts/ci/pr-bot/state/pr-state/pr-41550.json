@@ -1,7 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "python": "tvalentyn"
+    "python": "tvalentyn",
+    "java": "claudevdm"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
