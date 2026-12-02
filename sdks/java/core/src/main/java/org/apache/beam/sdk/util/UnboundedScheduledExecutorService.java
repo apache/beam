@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -195,8 +196,18 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
   @VisibleForTesting
   UnboundedScheduledExecutorService(NanoClock clock) {
     this.clock = clock;
+    // Capture the constructing thread's context ClassLoader so lazily created worker threads do
+    // not inherit a stale or closed ClassLoader from whichever shared thread (e.g. a gRPC
+    // executor thread in an embedded runner) submits work later.
+    @Nullable ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+    ThreadFactory baseThreadFactory = MoreExecutors.platformThreadFactory();
     ThreadFactoryBuilder threadFactoryBuilder = new ThreadFactoryBuilder();
-    threadFactoryBuilder.setThreadFactory(MoreExecutors.platformThreadFactory());
+    threadFactoryBuilder.setThreadFactory(
+        runnable -> {
+          Thread thread = baseThreadFactory.newThread(runnable);
+          thread.setContextClassLoader(contextClassLoader);
+          return thread;
+        });
     threadFactoryBuilder.setDaemon(true);
 
     this.threadPoolExecutor =
