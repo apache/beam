@@ -96,7 +96,7 @@ public class StateBackedIterable<T>
   }
 
   @SuppressWarnings("nullness")
-  private static class WrappedObservingIterator<T> extends ElementByteSizeObservableIterator<T> {
+  static class WrappedObservingIterator<T> extends ElementByteSizeObservableIterator<T> {
     private final Iterator<T> wrappedIterator;
     private final org.apache.beam.sdk.coders.Coder<T> elementCoder;
 
@@ -155,6 +155,9 @@ public class StateBackedIterable<T>
     @Override
     public T next() {
       T value = wrappedIterator.next();
+      if (countObservers() == 0) {
+        return value;
+      }
       try {
         boolean cheap = elementCoder.isRegisterByteSizeObserverCheap(value);
         if (cheap || sampleElement()) {

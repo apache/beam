@@ -67,6 +67,8 @@ import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.util.Weighted;
+import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterable;
+import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterator;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.PCollectionViewTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
@@ -517,7 +519,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
                   @Override
                   public Iterable<T> read() {
-                    return impl.get();
+                    return observeIterable(impl.get(), elemCoder);
                   }
 
                   @Override
@@ -533,6 +535,20 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+  }
+
+  /**
+   * Wraps an {@link Iterable} as an {@link ElementByteSizeObservableIterable} so that byte-size
+   * observers are registered lazily during iteration instead of eagerly iterating and decoding the
+   * underlying state.
+   */
+  static <T> Iterable<T> observeIterable(Iterable<T> iterable, Coder<T> elemCoder) {
+    return new ElementByteSizeObservableIterable<T, ElementByteSizeObservableIterator<T>>() {
+      @Override
+      protected ElementByteSizeObservableIterator<T> createIterator() {
+        return StateBackedIterable.WrappedObservingIterator.create(iterable.iterator(), elemCoder);
+      }
+    };
   }
 
   @Override
