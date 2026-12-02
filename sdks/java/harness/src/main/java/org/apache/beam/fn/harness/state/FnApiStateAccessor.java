@@ -22,7 +22,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -241,7 +241,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   private final PipelineOptions pipelineOptions;
   private final Set<String> runnerCapabilities;
-  private final Map<StateKey, Object> stateKeyObjectCache;
+  private Map<StateKey, Object> stateKeyObjectCache;
   private final Map<TupleTag<?>, SideInputSpec> sideInputSpecMap;
   private final BeamFnStateClient beamFnStateClient;
   private final String ptransformId;
@@ -249,13 +249,14 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   private final Supplier<List<BeamFnApi.ProcessBundleRequest.CacheToken>> cacheTokens;
   private final Supplier<Cache<?, ?>> bundleCache;
   private final Cache<?, ?> processWideCache;
-  private final Collection<ThrowingRunnable> stateFinalizers;
+  private List<ThrowingRunnable> stateFinalizers;
   private final Coder<K> keyCoder;
   private final Coder<BoundedWindow> windowCoder;
+  private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
 
   private @Nullable Supplier<BoundedWindow> currentWindowSupplier;
-  private @Nullable Supplier<ByteString> encodedCurrentKeySupplier;
-  private @Nullable Supplier<ByteString> encodedCurrentWindowSupplier;
+  private @Nullable MemoizedEncodedSupplier<K> encodedCurrentKeySupplier;
+  private @Nullable MemoizedEncodedSupplier<BoundedWindow> encodedCurrentWindowSupplier;
 
   public FnApiStateAccessor(
       PipelineOptions pipelineOptions,
@@ -271,7 +272,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<BoundedWindow> windowCoder) {
     this.pipelineOptions = pipelineOptions;
     this.runnerCapabilities = runnerCapabilities;
-    this.stateKeyObjectCache = Maps.newHashMap();
+    this.stateKeyObjectCache = new HashMap<>();
     this.sideInputSpecMap = sideInputSpecMap;
     this.beamFnStateClient = beamFnStateClient;
     this.ptransformId = ptransformId;
@@ -282,57 +283,26 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     this.keyCoder = keyCoder;
     this.windowCoder = windowCoder;
     this.stateFinalizers = new ArrayList<>();
+    this.encodingBuffer = new MemoizedEncodedSupplier.EncodingBuffer();
   }
 
   public void setKeyAndWindowContext(MutatingStateContext<K, BoundedWindow> keyAndWindowContext) {
     this.currentWindowSupplier = keyAndWindowContext::getCurrentWindow;
     this.encodedCurrentKeySupplier =
-        memoizeFunction(
+        new MemoizedEncodedSupplier<>(
             keyAndWindowContext::getCurrentKey,
+            keyCoder,
             key -> {
               checkState(
                   keyCoder != null, "Accessing state in unkeyed context, no key coder available");
-
-              ByteStringOutputStream encodedKeyOut = new ByteStringOutputStream();
-              try {
-                ((Coder) keyCoder).encode(key, encodedKeyOut, Coder.Context.NESTED);
-              } catch (IOException e) {
-                throw new IllegalStateException(e);
-              }
-              return encodedKeyOut.toByteString();
+              return encodingBuffer.encode(out -> keyCoder.encode(key, out, Coder.Context.NESTED));
             });
 
     this.encodedCurrentWindowSupplier =
-        memoizeFunction(
+        new MemoizedEncodedSupplier<>(
             currentWindowSupplier,
-            window -> {
-              ByteStringOutputStream encodedWindowOut = new ByteStringOutputStream();
-              try {
-                windowCoder.encode(window, encodedWindowOut);
-              } catch (IOException e) {
-                throw new IllegalStateException(e);
-              }
-              return encodedWindowOut.toByteString();
-            });
-  }
-
-  private static <ArgT, ResultT> Supplier<ResultT> memoizeFunction(
-      Supplier<ArgT> arg, Function<ArgT, ResultT> f) {
-    return new Supplier<ResultT>() {
-      private ArgT memoizedArg;
-      private ResultT memoizedResult;
-      private boolean initialized;
-
-      @Override
-      public ResultT get() {
-        ArgT currentArg = arg.get();
-        if (currentArg != memoizedArg || !initialized) {
-          memoizedResult = f.apply(this.memoizedArg = currentArg);
-          initialized = true;
-        }
-        return memoizedResult;
-      }
-    };
+            windowCoder,
+            window -> encodingBuffer.encode(out -> windowCoder.encode(window, out)));
   }
 
   @Override
@@ -1345,6 +1315,16 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return builder.build();
   }
 
+  private static <KeyT, ValT> Map<KeyT, ValT> clearOrResetMap(Map<KeyT, ValT> map) {
+    if (map.size() > MemoizedEncodedSupplier.MAX_RETAINED_CACHE_ENTRIES) {
+      return new HashMap<>();
+    }
+    if (!map.isEmpty()) {
+      map.clear();
+    }
+    return map;
+  }
+
   public void finalizeState() {
     // Persist all dirty state cells
     try {
@@ -1356,8 +1336,19 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       throw new IllegalStateException(e);
     } catch (Exception e) {
       throw new IllegalStateException(e);
+    } finally {
+      if (stateFinalizers.size() > MemoizedEncodedSupplier.MAX_RETAINED_CACHE_ENTRIES) {
+        stateFinalizers = new ArrayList<>();
+      } else {
+        stateFinalizers.clear();
+      }
+      stateKeyObjectCache = clearOrResetMap(stateKeyObjectCache);
+      if (encodedCurrentKeySupplier != null) {
+        encodedCurrentKeySupplier.reset();
+      }
+      if (encodedCurrentWindowSupplier != null) {
+        encodedCurrentWindowSupplier.reset();
+      }
     }
-    stateFinalizers.clear();
-    stateKeyObjectCache.clear();
   }
 }
