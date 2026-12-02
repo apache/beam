@@ -23,27 +23,27 @@ from apache_beam.transforms.external import ImplicitSchemaPayloadBuilder
 
 class GenerateSequence(ExternalTransform):
   """
-    An external PTransform which provides a bounded or unbounded stream of
-    integers.
 
-    Note: To use this transform, you need to start the Java expansion service.
-    Please refer to the portability documentation on how to do that. The
-    expansion service address has to be provided when instantiating this
-    transform. During pipeline translation this transform will be replaced by
-    the Java SDK's GenerateSequence.
+        An external PTransform which provides a bounded or unbounded stream of
+        integers using the Beam Java SDK.
 
-    If you start Flink's job server, the expansion service will be started on
-    port 8097. This is also the configured default for this transform. For a
-    different address, please set the expansion_service parameter.
+        This transform uses a Java expansion service. By default, it connects to
+        `localhost:8097`; the service must be running when the pipeline is
+        constructed. Flink's Job Server provides a built-in expansion service on
+        port 8097. To use a different service, pass its address with the
+        `expansion_service` parameter. A Java runtime is required when starting
+        a local Java expansion service.
 
-    For more information see:
-    - https://beam.apache.org/documentation/runners/flink/
-    - https://beam.apache.org/roadmap/portability/
+        For more information, see the `Use cross-language transforms
+        <https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+        and `Multi-language pipelines
+        <https://beam.apache.org/documentation/programming-guide/#multi-language-pipelines>`__
+        sections of the Beam Programming Guide.
 
-    Note: Runners need to support translating Read operations in order to use
-    this source. At the moment only the Flink Runner supports this.
+        Note: Runners need to support translating Read operations in order to use
+        this source.
 
-    Experimental; no backwards compatibility guarantees.
+        Experimental; no backwards compatibility guarantees.
   """
   URN = 'beam:external:java:generate_sequence:v1'
 
