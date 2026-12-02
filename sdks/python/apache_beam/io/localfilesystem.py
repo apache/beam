@@ -19,12 +19,10 @@
 
 # pytype: skip-file
 
-import errno
 import io
 import os
 import re
 import shutil
-from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
 
 from apache_beam.io.filesystem import BeamIOError
@@ -215,7 +213,7 @@ class LocalFileSystem(FileSystem):
       source_file_names: list of source file objects that needs to be copied
       destination_file_names: list of destination of the new object
 
-    Copies cannot remove a directory needed to access the source or place
+    Copies cannot overwrite an ancestor of the resolved source or place
     the output inside the source directory.
 
     Raises:
@@ -226,78 +224,44 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
-    def _absolute_path(path):
-      path = Path(os.fsdecode(path))
-      if path.drive and not path.root:
-        # Expand the drive anchor without collapsing symlink-sensitive '..'.
-        path = Path(os.path.abspath(path.drive + '.'), *path.parts[1:])
-      return path.absolute()
-
-    def _resolve_path(path):
+    def _is_within(path, parent):
       try:
-        return path.resolve()
-      except RuntimeError as error:
-        # Before Python 3.13 pathlib reports symlink loops as RuntimeError.
-        raise OSError(errno.ELOOP, str(error)) from error
-
-    def _ancestors(path):
-      pending = [_absolute_path(path)]
-      seen_links = set()
-      while pending:
-        current = pending.pop()
-        yield from current.parents
-        for entry in (current, *current.parents):
-          try:
-            target = entry.readlink()
-          except OSError as error:
-            # Windows 4390 means the path is not a reparse point.
-            if (error.errno in (errno.EINVAL, errno.ENOENT, errno.ENOTDIR) or
-                getattr(error, 'winerror', None) == 4390):
-              continue
-            raise
-          link = (str(_resolve_path(entry.parent)), entry.name)
-          if link not in seen_links:
-            seen_links.add(link)
-            pending.append(_absolute_path(entry.parent / target))
+        return os.path.normcase(os.path.commonpath([path, parent])) == (
+            os.path.normcase(parent))
+      except ValueError:  # Different drives on Windows.
+        return False
 
     def _copy_path(source, destination):
       """Recursively copy the file tree from the source to the destination
       """
       try:
-        source_is_directory = os.path.isdir(source)
+        real_source = os.path.realpath(os.fsdecode(source))
+        destination = os.fsdecode(destination)
+        real_destination = os.path.realpath(destination)
+        source_is_directory = os.path.isdir(real_source)
         destination_is_directory = os.path.isdir(destination)
         destination_exists = os.path.exists(destination)
-        if destination_exists and os.path.samefile(source, destination):
-          raise shutil.SameFileError(
-              '%r and %r are the same file' % (source, destination))
-        if source_is_directory or destination_is_directory:
-          # Include entries and intermediate link targets needed by the copy.
-          source_in_destination = destination_is_directory and any(
-              parent.exists() and os.path.samefile(parent, destination)
-              for parent in _ancestors(source))
-          # Normalize the output location so harmless sibling paths using .. work.
-          destination_path = _absolute_path(destination)
-          destination_entry = (
-              _resolve_path(destination_path.parent) / destination_path.name)
-          outputs = [destination_entry]
-          if destination_exists:
-            outputs.append(_resolve_path(destination_path))
-          destination_in_source = source_is_directory and any(
-              parent.exists() and os.path.samefile(parent, source)
-              for output in outputs for parent in output.parents)
-          if source_in_destination or destination_in_source:
+        if destination_exists:
+          if os.path.samefile(real_source, real_destination):
+            raise shutil.SameFileError(
+                '%r and %r are the same file' % (source, destination))
+          if _is_within(real_source, real_destination):
             raise IOError(
-                'Cannot copy between ancestor and descendant paths: %r, %r' %
-                (source, destination))
+                'Destination %r contains source %r' % (destination, source))
+        # An unlinked destination symlink becomes an output entry in its parent.
+        if source_is_directory and (_is_within(
+            real_destination, real_source) or _is_within(
+                os.path.realpath(os.path.dirname(destination)), real_source)):
+          raise IOError('Cannot copy %r into itself %r' % (source, destination))
         if destination_exists:
           if destination_is_directory:
             shutil.rmtree(destination)
           else:
             os.remove(destination)
         if source_is_directory:
-          shutil.copytree(source, destination)
+          shutil.copytree(real_source, destination)
         else:
-          shutil.copy2(source, destination)
+          shutil.copy2(real_source, destination)
       except OSError as err:
         raise IOError(err)
 
