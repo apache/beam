@@ -16,6 +16,7 @@
 #
 # pytype: skip-file
 
+import builtins
 import gc
 import logging
 import multiprocessing
@@ -33,6 +34,7 @@ from unittest.mock import patch
 import pytest
 
 from apache_beam.utils import multi_process_shared
+from apache_beam.utils import retry
 
 
 @pytest.fixture(autouse=True)
@@ -789,6 +791,121 @@ class MultiProcessSharedSpawnProcessTest(unittest.TestCase):
     finally:
       tasks.put(None)
       worker.join(timeout=5)
+
+  def test_read_published_file_retries_permission_error_on_windows(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      addr_file = os.path.join(tmp_dir, 'test.address')
+      with open(addr_file, 'w') as fout:
+        fout.write('127.0.0.1:51350')
+
+      orig_open = builtins.open
+      calls = 0
+
+      def flaky_open(file, *args, **kwargs):
+        nonlocal calls
+        if file == addr_file:
+          calls += 1
+          if calls <= 2:
+            raise PermissionError(13, 'Permission denied', addr_file)
+        return orig_open(file, *args, **kwargs)
+
+      read_fn = multi_process_shared._read_published_file
+      with patch.object(multi_process_shared.sys, 'platform', 'win32'):
+        with patch.object(retry.time, 'sleep') as mock_sleep:
+          with patch.object(builtins, 'open', side_effect=flaky_open):
+            content, st = read_fn(addr_file, with_stat=True)
+
+      self.assertEqual(content, '127.0.0.1:51350')
+      self.assertEqual(st.st_ino, os.stat(addr_file).st_ino)
+      self.assertEqual(calls, 3)
+      self.assertEqual(mock_sleep.call_count, 2)
+
+  def test_read_published_file_does_not_retry_permission_error_on_posix(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      addr_file = os.path.join(tmp_dir, 'test.address')
+      orig_open = builtins.open
+      calls = 0
+
+      def denied_open(file, *args, **kwargs):
+        nonlocal calls
+        if file == addr_file:
+          calls += 1
+          raise PermissionError(13, 'Permission denied', file)
+        return orig_open(file, *args, **kwargs)
+
+      with patch.object(multi_process_shared.sys, 'platform', 'linux'):
+        with patch.object(retry.time, 'sleep') as mock_sleep:
+          with patch.object(builtins, 'open', side_effect=denied_open):
+            with self.assertRaises(PermissionError):
+              multi_process_shared._read_published_file(addr_file)
+
+      self.assertEqual(calls, 1)
+      self.assertEqual(mock_sleep.call_count, 0)
+
+  def test_read_published_file_exhausts_windows_permission_error_retries(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      addr_file = os.path.join(tmp_dir, 'test.address')
+      orig_open = builtins.open
+      calls = 0
+
+      def denied_open(file, *args, **kwargs):
+        nonlocal calls
+        if file == addr_file:
+          calls += 1
+          raise PermissionError(13, 'Permission denied', file)
+        return orig_open(file, *args, **kwargs)
+
+      with patch.object(multi_process_shared.sys, 'platform', 'win32'):
+        with patch.object(retry.time, 'sleep') as mock_sleep:
+          with patch.object(builtins, 'open', side_effect=denied_open):
+            with self.assertRaises(PermissionError):
+              multi_process_shared._read_published_file(addr_file)
+
+      self.assertEqual(calls, 6)
+      self.assertEqual(mock_sleep.call_count, 5)
+
+  def test_read_published_file_does_not_retry_file_not_found_on_windows(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      missing_file = os.path.join(tmp_dir, 'missing.address')
+      with patch.object(multi_process_shared.sys, 'platform', 'win32'):
+        with patch.object(retry.time, 'sleep') as mock_sleep:
+          with self.assertRaises(FileNotFoundError):
+            multi_process_shared._read_published_file(missing_file)
+      self.assertEqual(mock_sleep.call_count, 0)
+
+  def test_acquire_retries_transient_address_permission_error_on_windows(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      tag = 'win_perm_retry'
+      addr_file = os.path.join(tmp_dir, tag + '.address')
+      orig_open = builtins.open
+      calls = 0
+
+      def flaky_open(file, *args, **kwargs):
+        nonlocal calls
+        if file == addr_file:
+          calls += 1
+          if calls <= 2:
+            raise PermissionError(13, 'Permission denied', addr_file)
+        return orig_open(file, *args, **kwargs)
+
+      before_pids = {p.pid for p in multiprocessing.active_children()}
+      shared = multi_process_shared.MultiProcessShared(
+          Counter,
+          tag=tag,
+          path=tmp_dir,
+          always_proxy=True,
+          spawn_process=True)
+      try:
+        with patch.object(multi_process_shared, '_is_windows', lambda: True):
+          with patch.object(builtins, 'open', side_effect=flaky_open):
+            proxy = shared.acquire()
+        self.assertEqual(proxy.increment(), 1)
+        self.assertEqual(calls, 3)
+      finally:
+        shared.unsafe_hard_delete()
+        for proc in multiprocessing.active_children():
+          if proc.pid not in before_pids:
+            proc.join(timeout=5)
 
 
 if __name__ == '__main__':

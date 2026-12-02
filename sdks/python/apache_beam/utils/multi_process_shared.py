@@ -26,6 +26,7 @@ import atexit
 import logging
 import multiprocessing.managers
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -257,6 +258,34 @@ class _AutoProxyWrapper:
     self._proxyObject.unsafe_hard_delete()
 
 
+def _is_windows() -> bool:
+  return sys.platform == 'win32'
+
+
+def _is_windows_permission_error(exn: Exception) -> bool:
+  return _is_windows() and isinstance(exn, PermissionError)
+
+
+@retry.with_exponential_backoff(
+    num_retries=5,
+    initial_delay_secs=0.05,
+    retry_filter=_is_windows_permission_error)
+def _read_published_file(path: str, with_stat: bool = False):
+  """Reads a file published via os.rename(), retrying Windows PermissionError.
+
+  On Windows, os.path.exists() (GetFileAttributesExW) can observe a renamed
+  file while MoveFileW still holds its DELETE-access handle or while a
+  filesystem minifilter (e.g. antivirus) scans the file. Because CPython's
+  open() omits FILE_SHARE_DELETE, the CRT maps ERROR_SHARING_VIOLATION /
+  ERROR_ACCESS_DENIED to PermissionError (EACCES).
+  """
+  with open(path) as fin:
+    content = fin.read()
+    if with_stat:
+      return content, os.fstat(fin.fileno())
+    return content
+
+
 def _run_server_process(
     address_file, tag, serialized_constructor, authkey, life_line):
   """
@@ -417,9 +446,7 @@ class MultiProcessShared(Generic[T]):
                 self._tag) and not self._always_proxy:
               self._manager = _process_level_singleton_manager
             else:
-              with open(address_file) as fin:
-                address = fin.read()
-                st = os.fstat(fin.fileno())
+              address, st = _read_published_file(address_file, with_stat=True)
               server_key = (
                   self._tag, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
               logging.info('Connecting to remote proxy at %s', address)
@@ -558,8 +585,7 @@ class MultiProcessShared(Generic[T]):
           break
 
         if os.path.exists(error_file):
-          with open(error_file, 'r') as f:
-            error_msg = f.read()
+          error_msg = _read_published_file(error_file)
           try:
             os.remove(error_file)
           except OSError:
