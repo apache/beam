@@ -78,7 +78,7 @@ class ReadManifests extends PTransform<PCollection<ManifestDescriptor>, PCollect
   static final String MANIFEST_ENTRIES_READ = "manifestEntriesRead";
 
   /** The highest table format version whose manifests this transform can read. */
-  @VisibleForTesting static final int MAX_SUPPORTED_FORMAT_VERSION = 3;
+  static final int MAX_SUPPORTED_FORMAT_VERSION = 3;
 
   /** The only manifest entry columns needed to build a {@link FileInfo}. */
   private static final List<String> COLUMNS =
