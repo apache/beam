@@ -808,6 +808,7 @@ Set the following pipeline options. In this quickstart, do this for the
 SET runner = DataflowRunner;
 SET project = 'my-project';
 SET region = 'us-central1';
+SET streaming = 'true';
 SET tempLocation = 'gs://my-bucket/tmp';
 {{< /highlight >}}
 {{< highlight java >}}
