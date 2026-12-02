@@ -2198,10 +2198,10 @@ public class SpannerIO {
     /**
      * Specifies the project containing the metadata database. If unset, uses the source project.
      *
-     * <p>The metadata instance and database still default to the source instance and database
-     * names, interpreted in this project. Access requires permissions to read and write metadata
-     * and update its schema in the metadata database. This does not change the source
-     * configuration.
+     * <p>Specifying a metadata project requires both the metadata instance and database to be set,
+     * even if this project is the source project. When omitted or cleared, the existing instance
+     * and database defaults apply. Access requires permissions to read and write metadata and
+     * update its schema in the metadata database. This does not change the source configuration.
      *
      * <pre>{@code
      * SpannerIO.readChangeStream()
@@ -2402,6 +2402,11 @@ public class SpannerIO {
       checkArgument(
           getInclusiveEndAt() != null,
           "SpannerIO.readChangeStream() requires the end time to be set. If you'd like to process the stream without an end time, you can omit this parameter.");
+      if (getMetadataProjectId() != null) {
+        checkArgument(
+            getMetadataInstance() != null && getMetadataDatabase() != null,
+            "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.");
+      }
       if (getMetadataInstance() != null) {
         checkArgument(
             getMetadataDatabase() != null,

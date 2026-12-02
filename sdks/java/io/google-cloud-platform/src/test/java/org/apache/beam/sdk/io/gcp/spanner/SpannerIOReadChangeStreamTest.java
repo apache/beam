@@ -424,16 +424,30 @@ public class SpannerIOReadChangeStreamTest {
           TEST_INSTANCE,
           TEST_METADATA_DATABASE);
       assertRouting(
-          reader().withMetadataProjectId(TEST_PROJECT), TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+          reader()
+              .withMetadataProjectId(TEST_PROJECT)
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE),
+          TEST_PROJECT,
+          TEST_INSTANCE,
+          TEST_DATABASE);
     }
 
     @Test
     public void testCrossProjectAndSetterOrdering() {
       SpannerIO.ReadChangeStream original = reader();
       SpannerIO.ReadChangeStream metadataFirst =
-          original.withMetadataProjectId("metadata-project").withProjectId("source-project");
+          original
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE)
+              .withProjectId("source-project");
       SpannerIO.ReadChangeStream sourceFirst =
-          original.withProjectId("source-project").withMetadataProjectId("metadata-project");
+          original
+              .withProjectId("source-project")
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE);
       assertEquals(metadataFirst.getSpannerConfig(), sourceFirst.getSpannerConfig());
       assertEquals(TEST_PROJECT, original.getSpannerConfig().getProjectId().get());
       assertNull(original.getMetadataProjectId());
@@ -464,10 +478,12 @@ public class SpannerIOReadChangeStreamTest {
               .withMetadataDatabase(TEST_METADATA_DATABASE);
       SpannerIO.ReadChangeStream copy = SerializableUtils.clone(configured);
       assertEquals("metadata-project", copy.getMetadataProjectId());
+      // PTransform intentionally does not restore superclass state during serialization.
+      // Restore application-only hints through its public API to exercise the cloned configuration.
+      copy.setResourceHints(configured.getResourceHints());
       SpannerConfig metadata =
-          assertRouting(
-              configured, "metadata-project", TEST_METADATA_INSTANCE, TEST_METADATA_DATABASE);
-      assertEquals(source.getCredentials().get(), metadata.getCredentials().get());
+          assertRouting(copy, "metadata-project", TEST_METADATA_INSTANCE, TEST_METADATA_DATABASE);
+      assertEquals(copy.getSpannerConfig().getCredentials().get(), metadata.getCredentials().get());
       assertEquals(retry, metadata.getCommitRetrySettings());
       assertEquals(retry, metadata.getExecuteStreamingSqlRetrySettings());
       assertEquals(source.getRetryableCodes(), metadata.getRetryableCodes());
@@ -488,23 +504,51 @@ public class SpannerIOReadChangeStreamTest {
 
     @Test
     public void testMetadataInstanceStillRequiresDatabase() {
-      IllegalArgumentException error =
-          assertThrows(
-              IllegalArgumentException.class,
-              () ->
-                  Pipeline.create()
-                      .apply(
-                          reader()
-                              .withMetadataProjectId("metadata-project")
-                              .withMetadataInstance(TEST_METADATA_INSTANCE)));
-      assertEquals(
-          "SpannerIO.readChangeStream() requires the metadata database to be set if metadata instance is set.",
-          error.getMessage());
+      for (SpannerIO.ReadChangeStream base :
+          Arrays.asList(
+              reader(),
+              reader().withMetadataProjectId("metadata-project").withMetadataProjectId(null))) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> Pipeline.create().apply(base.withMetadataInstance(TEST_METADATA_INSTANCE)));
+        assertEquals(
+            "SpannerIO.readChangeStream() requires the metadata database to be set if metadata instance is set.",
+            error.getMessage());
+      }
+    }
+
+    @Test
+    public void testMetadataProjectRequiresInstanceAndDatabase() {
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class)) {
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenThrow(new AssertionError("Metadata validation must precede client construction"));
+        for (String project : Arrays.asList("metadata-project", TEST_PROJECT)) {
+          SpannerIO.ReadChangeStream base = reader().withMetadataProjectId(project);
+          for (SpannerIO.ReadChangeStream incomplete :
+              Arrays.asList(
+                  base,
+                  base.withMetadataInstance(TEST_METADATA_INSTANCE),
+                  base.withMetadataDatabase(TEST_METADATA_DATABASE))) {
+            IllegalArgumentException error =
+                assertThrows(
+                    IllegalArgumentException.class, () -> Pipeline.create().apply(incomplete));
+            assertEquals(
+                "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.",
+                error.getMessage());
+          }
+        }
+      }
     }
 
     @Test
     public void testDaoFactoryRoutesMetadataSeparately() {
-      SpannerIO.ReadChangeStream reader = reader().withMetadataProjectId("metadata-project");
+      SpannerIO.ReadChangeStream reader =
+          reader()
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE);
       SpannerConfig metadata =
           assertRouting(reader, "metadata-project", TEST_INSTANCE, TEST_DATABASE);
       SpannerConfig source = reader.buildChangeStreamSpannerConfig();
