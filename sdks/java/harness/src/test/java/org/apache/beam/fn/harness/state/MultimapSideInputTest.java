@@ -161,10 +161,13 @@ public class MultimapSideInputTest {
   }
 
   @Test
-  public void testGetWithBulkReadMoreThan100KeysCached() throws Exception {
+  public void testGetWithBulkReadMoreThanBulkReadSizeKeysCached() throws Exception {
+    int totalKeys = MultimapSideInput.BULK_READ_SIZE + 20;
+    int lastBulkKeyIndex = MultimapSideInput.BULK_READ_SIZE - 1;
+    int overflowKeyIndex = MultimapSideInput.BULK_READ_SIZE + 5;
     List<KV<byte[], List<String>>> entries = new ArrayList<>();
     Map<StateKey, KV<Coder<?>, List<?>>> initialData = new HashMap<>();
-    for (int i = 0; i < 120; i++) {
+    for (int i = 0; i < totalKeys; i++) {
       byte[] k = ("K" + i).getBytes(StandardCharsets.UTF_8);
       List<String> vals = Collections.singletonList("V" + i);
       entries.add(KV.of(k, vals));
@@ -177,8 +180,8 @@ public class MultimapSideInputTest {
 
     Cache<?, ?> cache = Caches.eternal();
     byte[] key0 = "K0".getBytes(StandardCharsets.UTF_8);
-    byte[] key99 = "K99".getBytes(StandardCharsets.UTF_8);
-    byte[] key105 = "K105".getBytes(StandardCharsets.UTF_8);
+    byte[] lastBulkKey = ("K" + lastBulkKeyIndex).getBytes(StandardCharsets.UTF_8);
+    byte[] overflowKey = ("K" + overflowKeyIndex).getBytes(StandardCharsets.UTF_8);
     {
       MultimapSideInput<byte[], String> first =
           new MultimapSideInput<>(
@@ -190,13 +193,17 @@ public class MultimapSideInputTest {
               StringUtf8Coder.of(),
               true);
       assertArrayEquals(new String[] {"V0"}, Iterables.toArray(first.get(key0), String.class));
-      assertArrayEquals(new String[] {"V99"}, Iterables.toArray(first.get(key99), String.class));
-      assertArrayEquals(new String[] {"V105"}, Iterables.toArray(first.get(key105), String.class));
+      assertArrayEquals(
+          new String[] {"V" + lastBulkKeyIndex},
+          Iterables.toArray(first.get(lastBulkKey), String.class));
+      assertArrayEquals(
+          new String[] {"V" + overflowKeyIndex},
+          Iterables.toArray(first.get(overflowKey), String.class));
       assertArrayEquals(new String[] {}, Iterables.toArray(first.get(UNKNOWN), String.class));
     }
     {
-      // Both the cached 100-key bulk read and previously fetched overflow/unknown keys must hit
-      // the cache with zero RPCs.
+      // Both the cached BULK_READ_SIZE bulk read and previously fetched overflow/unknown keys must
+      // hit the cache with zero RPCs.
       MultimapSideInput<byte[], String> second =
           new MultimapSideInput<>(
               cache,
@@ -209,8 +216,12 @@ public class MultimapSideInputTest {
               StringUtf8Coder.of(),
               true);
       assertArrayEquals(new String[] {"V0"}, Iterables.toArray(second.get(key0), String.class));
-      assertArrayEquals(new String[] {"V99"}, Iterables.toArray(second.get(key99), String.class));
-      assertArrayEquals(new String[] {"V105"}, Iterables.toArray(second.get(key105), String.class));
+      assertArrayEquals(
+          new String[] {"V" + lastBulkKeyIndex},
+          Iterables.toArray(second.get(lastBulkKey), String.class));
+      assertArrayEquals(
+          new String[] {"V" + overflowKeyIndex},
+          Iterables.toArray(second.get(overflowKey), String.class));
       assertArrayEquals(new String[] {}, Iterables.toArray(second.get(UNKNOWN), String.class));
     }
   }
@@ -286,7 +297,10 @@ public class MultimapSideInputTest {
 
   @Test
   public void testGetWithBulkReadStopsDecodingAtLimitAndHandlesSplitChunks() throws Exception {
-    int totalKeys = 150;
+    int totalKeys = MultimapSideInput.BULK_READ_SIZE + 50;
+    int lastBulkKeyIndex = MultimapSideInput.BULK_READ_SIZE - 1;
+    int overflowKeyIndex = MultimapSideInput.BULK_READ_SIZE + 20;
+    int lastKeyIndex = totalKeys - 1;
     Map<StateKey, KV<Coder<?>, List<?>>> state = new HashMap<>();
     List<KV<String, Iterable<String>>> allEntries = new ArrayList<>(totalKeys);
     for (int i = 0; i < totalKeys; i++) {
@@ -311,7 +325,7 @@ public class MultimapSideInputTest {
         KV.of(
             KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())), allEntries));
 
-    // Single oversized chunk: must stop decoding at BULK_READ_SIZE (100) keys instead of 150.
+    // Single oversized chunk: must stop decoding at BULK_READ_SIZE keys instead of totalKeys.
     FakeBeamFnStateClient singleChunkClient = new FakeBeamFnStateClient(state, 1024 * 1024);
     AtomicInteger decodedKeyCount = new AtomicInteger();
     Coder<String> countingKeyCoder =
@@ -339,10 +353,10 @@ public class MultimapSideInputTest {
             true);
     assertArrayEquals(
         new String[] {"value-0"}, Iterables.toArray(singleChunkInput.get("key-0"), String.class));
-    assertEquals(100, decodedKeyCount.get());
+    assertEquals(MultimapSideInput.BULK_READ_SIZE, decodedKeyCount.get());
     assertArrayEquals(
-        new String[] {"value-120"},
-        Iterables.toArray(singleChunkInput.get("key-120"), String.class));
+        new String[] {"value-" + overflowKeyIndex},
+        Iterables.toArray(singleChunkInput.get("key-" + overflowKeyIndex), String.class));
 
     // Tiny 6-byte chunks: individual KV entries straddle chunk boundaries cleanly.
     FakeBeamFnStateClient splitChunkClient = new FakeBeamFnStateClient(state, 6);
@@ -370,11 +384,12 @@ public class MultimapSideInputTest {
             StringUtf8Coder.of(),
             true);
     assertArrayEquals(
-        new String[] {"value-99"}, Iterables.toArray(splitChunkInput.get("key-99"), String.class));
-    assertEquals(100, splitDecodedKeyCount.get());
+        new String[] {"value-" + lastBulkKeyIndex},
+        Iterables.toArray(splitChunkInput.get("key-" + lastBulkKeyIndex), String.class));
+    assertEquals(MultimapSideInput.BULK_READ_SIZE, splitDecodedKeyCount.get());
     assertArrayEquals(
-        new String[] {"value-149"},
-        Iterables.toArray(splitChunkInput.get("key-149"), String.class));
+        new String[] {"value-" + lastKeyIndex},
+        Iterables.toArray(splitChunkInput.get("key-" + lastKeyIndex), String.class));
   }
 
   @Test

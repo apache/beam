@@ -326,6 +326,8 @@ public class StateFetchingIteratorsTest {
 
       // Adding the merged block into another builder should stay 324L with no +8B/elem drift.
       Block.Builder<String> again = Block.builder(4);
+      again.addBlock(Block.emptyBlock());
+      again.addBlock(Block.fromValues(Arrays.asList(), ByteString.copyFromUtf8("tok")));
       again.addBlock(merged);
       assertEquals(324L, again.build().getWeight());
 

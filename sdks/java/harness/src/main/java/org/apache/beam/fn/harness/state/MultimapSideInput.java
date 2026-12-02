@@ -22,7 +22,6 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Map;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
@@ -36,8 +35,10 @@ import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * An implementation of a multimap side input that utilizes the Beam Fn State API to fetch values.
@@ -47,12 +48,11 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
  * lock-free {@code volatile} reads in {@link #get(Object)}).
  */
 @SuppressWarnings({
-  "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
+  "rawtypes" // TODO(https://github.com/apache/beam/issues/20447)
 })
 public class MultimapSideInput<K, V> implements MultimapView<K, V> {
 
-  private static final int BULK_READ_SIZE = 100;
+  @VisibleForTesting static final int BULK_READ_SIZE = 100;
 
   private enum BulkReadCacheKey {
     INSTANCE
@@ -63,11 +63,11 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
    * bundles via the state cache.
    */
   private static final class CachedBulkRead<V> implements Weighted {
-    private final Map<Object, Iterable<V>> entries;
+    private final HashMap<@Nullable Object, Iterable<V>> entries;
     private final boolean complete;
     private final long weight;
 
-    CachedBulkRead(Map<Object, Iterable<V>> entries, boolean complete, long weight) {
+    CachedBulkRead(HashMap<@Nullable Object, Iterable<V>> entries, boolean complete, long weight) {
       this.entries = entries;
       this.complete = complete;
       this.weight = weight;
@@ -78,7 +78,7 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
       return weight;
     }
 
-    Iterable<V> get(Object structuralKey) {
+    @Nullable Iterable<V> get(@Nullable Object structuralKey) {
       Iterable<V> result = entries.get(structuralKey);
       if (result == null && complete) {
         // As we read the entire set of values, we don't have to do a lookup to know
@@ -96,7 +96,7 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
   private final Coder<V> valueCoder;
   // Writes are serialized in synchronized loadOrGetBulkRead(); volatile for lock-free DCL reads in
   // get(K) (so @GuardedBy("this") cannot be used here without triggering ErrorProne [GuardedBy]).
-  private volatile CachedBulkRead<V> bulkReadResult;
+  private volatile @Nullable CachedBulkRead<V> bulkReadResult;
   private final boolean useBulkRead;
 
   public MultimapSideInput(
@@ -127,8 +127,8 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
   }
 
   @Override
-  public Iterable<V> get(K k) {
-    ByteString encodedKey = null;
+  public Iterable<V> get(@Nullable K k) {
+    @Nullable ByteString encodedKey = null;
     if (useBulkRead) {
       if (k == null) {
         // Validate nullability against keyCoder so non-nullable coders (e.g., ByteArrayCoder whose
@@ -140,7 +140,10 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
       if (reader == null) {
         reader = loadOrGetBulkRead();
       }
-      Iterable<V> bulkReadValues = reader.get(keyCoder.structuralValue(k));
+      @SuppressWarnings(
+          "nullness") // NullableCoder accepts null keys; non-nullable validated above.
+      @Nullable Object structuralKey = keyCoder.structuralValue(k);
+      Iterable<V> bulkReadValues = reader.get(structuralKey);
       if (bulkReadValues != null) {
         return bulkReadValues;
       }
@@ -179,7 +182,7 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
       return reader;
     }
 
-    Map<Object, Iterable<V>> bulkRead = new HashMap<>();
+    HashMap<@Nullable Object, Iterable<V>> bulkRead = new HashMap<>();
     StateKey bulkReadStateKey =
         StateKey.newBuilder()
             .setMultimapKeysValuesSideInput(
@@ -204,23 +207,22 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
       long entriesWeight = 0L;
       while (bulkRead.size() < BULK_READ_SIZE && entries.hasNext()) {
         KV<K, Iterable<V>> entry = entries.next();
-        Object structuralKey = keyCoder.structuralValue(entry.getKey());
+        @Nullable Object structuralKey = keyCoder.structuralValue(entry.getKey());
         Iterable<V> rawValues = entry.getValue();
         // Weigh rawValues before wrapping with Iterables.unmodifiableIterable so Caches.weigh()
         // checks Weighted and hits its RandomAccess list fast paths rather than falling back to
-        // jamm. Includes ~32B HashMap.Node + ~16B UnmodifiableIterable wrapper overhead.
-        entriesWeight = LongMath.saturatedAdd(entriesWeight, 48L);
+        // jamm. Includes 24B Guava UnmodifiableIterable wrapper overhead (HashMap shell, table,
+        // and Node entries are accounted for via Caches.hashMapOverhead below).
+        entriesWeight = LongMath.saturatedAdd(entriesWeight, 24L);
         entriesWeight = LongMath.saturatedAdd(entriesWeight, Caches.weigh(structuralKey));
         entriesWeight = LongMath.saturatedAdd(entriesWeight, Caches.weigh(rawValues));
         bulkRead.put(structuralKey, Iterables.unmodifiableIterable(rawValues));
       }
       boolean complete = !entries.hasNext();
-      int size = bulkRead.size();
-      int tableCapacity =
-          size == 0 ? 0 : Integer.highestOneBit(Math.max(16, (size * 4) / 3) * 2 - 1);
-      // CachedBulkRead + HashMap base (~96 B) + Node[] table (next power of 2 >= size / 0.75).
+      // 32B CachedBulkRead shell + HashMap structural overhead + weighed entries.
       long totalWeight =
-          LongMath.saturatedAdd(96L + (long) tableCapacity * Caches.REFERENCE_SIZE, entriesWeight);
+          LongMath.saturatedAdd(
+              LongMath.saturatedAdd(32L, Caches.hashMapOverhead(bulkRead.size())), entriesWeight);
       reader = new CachedBulkRead<>(bulkRead, complete, totalWeight);
       bulkReadCache.put(BulkReadCacheKey.INSTANCE, reader);
     } catch (Exception exn) {
@@ -231,7 +233,8 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
     return reader;
   }
 
-  private ByteString encodeKey(K k) {
+  @SuppressWarnings("nullness") // Coder#encode throws CoderException if null is unsupported.
+  private ByteString encodeKey(@Nullable K k) {
     ByteStringOutputStream output = new ByteStringOutputStream();
     try {
       keyCoder.encode(k, output);
@@ -242,8 +245,9 @@ public class MultimapSideInput<K, V> implements MultimapView<K, V> {
               k, keysRequest.getStateKey().getMultimapKeysSideInput().getSideInputId()),
           e);
     }
-    // Trim small buffers to an exact-sized LiteralByteString so sub-cache keys do not retain an
-    // unused backing byte[128] array.
+    // toByteStringAndReset() checks shouldCopy() internally, copying small/sparse buffers to an
+    // exact-sized LiteralByteString (avoiding retaining an unused byte[128] array in sub-cache
+    // keys) while wrapping dense larger buffers without copying.
     return output.toByteStringAndReset();
   }
 }

@@ -657,10 +657,10 @@ public class ExecutionStateSampler {
     public void reset() {
       boolean deactivated = this.active;
       if (deactivated) {
+        this.active = false;
         synchronized (activeStateTrackers) {
           activeStateTrackers.remove(this);
           this.transitionsAtLastSample = 0;
-          this.active = false;
         }
       }
       boolean wasReported = this.monitoringReported;

@@ -277,12 +277,13 @@ public class StateFetchingIterators {
         }
 
         void addBlock(Block<T> b) {
+          if (b.getValues().isEmpty()) {
+            return;
+          }
           values.addAll(b.getValues());
           long blockWeight = b.getWeight();
           // Non-empty blocks already include ARRAY_LIST_OVERHEAD and per-element REFERENCE_SIZE.
-          if (!b.getValues().isEmpty()
-              && blockWeight != Long.MAX_VALUE
-              && blockWeight >= ARRAY_LIST_OVERHEAD) {
+          if (blockWeight != Long.MAX_VALUE && blockWeight >= ARRAY_LIST_OVERHEAD) {
             blockWeight -= ARRAY_LIST_OVERHEAD;
           }
           weight = LongMath.saturatedAdd(weight, blockWeight);

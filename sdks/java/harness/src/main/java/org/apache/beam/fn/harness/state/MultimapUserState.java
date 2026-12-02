@@ -148,15 +148,9 @@ public class MultimapUserState<K, V> {
         keysStateRequest.getStateKey());
 
     isCleared = true;
-    if (!persistedValues.isEmpty()) {
-      persistedValues.clear();
-    }
-    if (!pendingRemoves.isEmpty()) {
-      pendingRemoves.clear();
-    }
-    if (!pendingAdds.isEmpty()) {
-      pendingAdds.clear();
-    }
+    persistedValues.clear();
+    pendingRemoves.clear();
+    pendingAdds.clear();
   }
 
   /*

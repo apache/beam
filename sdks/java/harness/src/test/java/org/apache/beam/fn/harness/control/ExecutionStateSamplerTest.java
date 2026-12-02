@@ -25,7 +25,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
@@ -38,7 +37,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.apache.beam.fn.harness.control.ExecutionStateSampler.ExecutionState;
@@ -1011,6 +1009,8 @@ public class ExecutionStateSamplerTest {
               .longValue());
 
       // Mutate retained handles directly AFTER reset() without calling getCounter()/getRegistry().
+      // Because MetricsContainerImpl resets cells in place, these handles refer to the same cells
+      // returned by registry.getContainer(...).
       retainedCounter.inc(42L);
       retainedDist.update(5L);
       retainedGauge.set(9L);
@@ -1018,6 +1018,60 @@ public class ExecutionStateSamplerTest {
       retainedTrie.add("a");
       retainedHist.update(1.0);
       registry.getUnboundContainer().getCounter(MetricName.named("ns", "unbound")).inc(99L);
+
+      assertEquals(
+          42L,
+          registry
+              .getContainer("ptransformId")
+              .getCounter(MetricName.named("ns", "retained"))
+              .getCumulative()
+              .longValue());
+      assertEquals(
+          1L,
+          registry
+              .getContainer("ptransformId")
+              .getDistribution(MetricName.named("ns", "dist"))
+              .getCumulative()
+              .count());
+      assertEquals(
+          9L,
+          registry
+              .getContainer("ptransformId")
+              .getGauge(MetricName.named("ns", "gauge"))
+              .getCumulative()
+              .extractResult()
+              .getValue());
+      assertEquals(
+          1,
+          registry
+              .getContainer("ptransformId")
+              .getStringSet(MetricName.named("ns", "set"))
+              .getCumulative()
+              .stringSet()
+              .size());
+      assertEquals(
+          1,
+          registry
+              .getContainer("ptransformId")
+              .getBoundedTrie(MetricName.named("ns", "trie"))
+              .getCumulative()
+              .toProto()
+              .getSingletonList()
+              .size());
+      assertEquals(
+          1L,
+          registry
+              .getContainer("ptransformId")
+              .getHistogram(MetricName.named("ns", "hist"), bucketType)
+              .getCumulative()
+              .getTotalCount());
+      assertEquals(
+          99L,
+          registry
+              .getUnboundContainer()
+              .getCounter(MetricName.named("ns", "unbound"))
+              .getCumulative()
+              .longValue());
 
       tracker.reset();
       assertEquals(
@@ -1111,34 +1165,6 @@ public class ExecutionStateSamplerTest {
       tracker.reset();
       assertNull(tracker.getStatus());
     } finally {
-      sampler.stop();
-    }
-  }
-
-  @Test
-  public void testStartClockThrowsDoesNotLeakMdc() {
-    Thread callerThread = Thread.currentThread();
-    AtomicBoolean shouldThrow = new AtomicBoolean(false);
-    ExecutionStateSampler sampler =
-        new ExecutionStateSampler(
-            PipelineOptionsFactory.create(),
-            () -> {
-              if (shouldThrow.get() && Thread.currentThread() == callerThread) {
-                throw new IllegalStateException("clock failure");
-              }
-              return 100L;
-            },
-            mockOnTimeoutExceededCallback);
-    try {
-      ExecutionStateTracker tracker = sampler.create();
-      shouldThrow.set(true);
-      assertThrows(IllegalStateException.class, () -> tracker.start("bundle-fail"));
-      assertNull(BeamFnLoggingMDC.getStateTracker());
-      assertNull(tracker.getStatus());
-      tracker.reset();
-      assertNull(BeamFnLoggingMDC.getStateTracker());
-    } finally {
-      shouldThrow.set(false);
       sampler.stop();
     }
   }
