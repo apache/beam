@@ -18,9 +18,9 @@
 package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableList;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.Catalog;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.CatalogRegistrar;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 @AutoService(CatalogRegistrar.class)
 public class IcebergCatalogRegistrar implements CatalogRegistrar {

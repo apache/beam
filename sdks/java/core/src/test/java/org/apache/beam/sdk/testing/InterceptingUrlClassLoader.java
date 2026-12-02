@@ -17,11 +17,11 @@
  */
 package org.apache.beam.sdk.testing;
 
+import com.google.common.base.Predicates;
+import com.google.common.collect.Sets;
+import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.util.function.Predicate;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
 /**
  * A classloader that intercepts loading of specifically named classes. This classloader copies the
@@ -32,7 +32,7 @@ public class InterceptingUrlClassLoader extends ClassLoader {
   private final Predicate<String> test;
 
   public InterceptingUrlClassLoader(final ClassLoader parent, final String... ownedClasses) {
-    this(parent, Predicates.in(Sets.newHashSet(ownedClasses))::apply);
+    this(parent, Predicates.in(Sets.newHashSet(ownedClasses)));
   }
 
   public InterceptingUrlClassLoader(final ClassLoader parent, final Predicate<String> test) {

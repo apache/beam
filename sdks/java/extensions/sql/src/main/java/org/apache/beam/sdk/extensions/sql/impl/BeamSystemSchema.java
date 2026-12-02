@@ -19,6 +19,7 @@ package org.apache.beam.sdk.extensions.sql.impl;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Set;
@@ -32,7 +33,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.SchemaPl
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.SchemaVersion;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.Schemas;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.Table;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
