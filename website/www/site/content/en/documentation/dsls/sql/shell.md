@@ -47,9 +47,11 @@ The `beam-sql.sh` script automatically downloads and sets up the Beam SQL shell 
 
 The script will automatically:
 - Download a recent stable Beam version by default
-- Build a self-contained JAR with all dependencies
-- Cache the JAR for future use (stored in `~/.beam/cache/`)
+- Download the shell and its dependencies with Maven, into Maven's local repository (`~/.m2/repository`)
+- Cache their classpath for future use (stored in `~/.beam/cache/`)
 - Launch the Beam SQL shell
+
+Later runs with the same options start from the cached classpath. If files on it are gone from Maven's local repository, the script downloads them again. With a `SNAPSHOT` version, the cached classpath keeps the snapshot JARs that the first run downloaded; delete the version's files in `~/.beam/cache/` to get newer ones.
 
 #### Prerequisites
 
@@ -61,13 +63,14 @@ The script will automatically:
 The `beam-sql.sh` script supports several options:
 
 ```bash
-./beam-sql.sh [--version <beam_version>] [--runner <runner_name>] [--io <io_connector>] [--list-versions] [--list-ios] [--list-runners] [--debug] [-h|--help]
+./beam-sql.sh [--version <beam_version>] [--runner <runner_name>] [--io <io_connector>] [--uber-jar] [--list-versions] [--list-ios] [--list-runners] [--debug] [-h|--help]
 ```
 
 **Options:**
 - `--version <beam_version>`: Specify the Apache Beam version (a recent stable version is used by default).
 - `--runner <runner_name>`: Specify the Beam runner to use (default: direct).
 - `--io <io_connector>`: Specify an IO connector to include. Can be used multiple times. Available connectors include: amazon-web-services2, amqp, azure, azure-cosmos, cassandra, cdap, clickhouse, csv, debezium, delta, elasticsearch, google-ads, google-cloud-platform, hadoop-format, hbase, hcatalog, iceberg, influxdb, jdbc, jms, json, kafka, kinesis, kudu, mongodb, mqtt, neo4j, parquet, pulsar, rabbitmq, redis, singlestore, snowflake, solace, solr, sparkreceiver, splunk, synthetic, thrift, tika, xml
+- `--uber-jar`: Build a self-contained JAR with all dependencies, as earlier versions of the script did, instead of running from Maven's local repository. The first build takes a few minutes. The script caches the JAR in `~/.beam/cache/`, and uses a cached JAR whenever it finds one, with or without this option.
 - `--list-versions`: List all available Beam versions from Maven Central and exit
 - `--list-ios`: List all available IO connectors from Maven Central and exit (provides the most up-to-date list)
 - `--list-runners`: List all available runners from Maven Central for the specified Beam version with detailed descriptions and exit
