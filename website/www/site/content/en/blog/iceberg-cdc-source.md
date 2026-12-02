@@ -1,6 +1,6 @@
 ---
 title: "Read an Iceberg table's change stream with Apache Beam"
-date: 2026-12-01 00:00:00 -0800
+date: 2026-12-02 00:00:00 -0800
 categories:
   - blog
 authors:
