@@ -317,10 +317,7 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
     ml_opts = beam.options.pipeline_options.PipelineOptions(
         pickle_library='cloudpickle', yaml_experimental_features=['ML'])
     with test_utils.block_imports(
-        'tensorflow',
-        'torch',
-        'transformers',
-        'sklearn',
+        'tensorflow', 'torch', 'transformers',
         'google.cloud.aiplatform') as attempted_imports:
       pipeline = beam.Pipeline(options=ml_opts)
       _ = pipeline | YamlTransform(
@@ -330,7 +327,7 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
             - type: Create
               config:
                 elements:
-                  - {comment_text: "I love Apache Beam!", feat: 1.5}
+                  - {comment_text: "I love Apache Beam!"}
             - type: RunInference
               name: HFInference
               config:
@@ -354,14 +351,6 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
                   location: us-central1
                 input_field: comment_text
                 output_field: vertex_pred
-            - type: RunInference
-              name: SklearnInference
-              config:
-                provider: Sklearn
-                model_config:
-                  model_uri: gs://my-bucket/model.pkl
-                input_field: feat
-                output_field: sk_pred
           ''')
       beam.Pipeline.from_runner_api(
           pipeline.to_runner_api(), pipeline.runner, pipeline.options)
@@ -419,66 +408,183 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
           ]),
       )
 
-  def test_run_inference_error_handling_dlq_and_poison_pill_isolation(self):
+  def test_declarative_run_inference_output_type_and_overwrite(self):
+    from apache_beam.typehints.row_type import RowTypeConstraint
     ml_opts = beam.options.pipeline_options.PipelineOptions(
         pickle_library='cloudpickle', yaml_experimental_features=['ML'])
     inputs = [
-        beam.Row(id=1, comment_text='valid one'),
-        beam.Row(id=2, comment_text='POISON_PILL'),
-        beam.Row(id=3, comment_text='valid two'),
-        beam.Row(id=4, comment_text=None),
+        beam.Row(id=1, text='hi', score=0.0),
+        beam.Row(id=2, text='hello', score=0.0),
     ]
     with beam.Pipeline(options=ml_opts) as p:
       input_pcoll = p | beam.Create(inputs)
-      result = input_pcoll | YamlTransform(
+      res = input_pcoll | YamlTransform(
           '''
-          type: composite
-          input:
-            events: input
-          transforms:
-            - type: RunInference
-              name: ScoreComments
-              input: events
-              config:
-                provider: Custom
-                model_config:
-                  inference_fn: |
-                    def infer(batch, model, args=None):
-                      if any("POISON_PILL" in x for x in batch):
-                        raise ValueError("Poison pill in batch")
-                      return [{"label": "OK", "score": float(len(x))} for x in batch]
-                input_field: comment_text
-                output_field: sentiment
-                flatten_predictions: true
-                min_batch_size: 3
-                max_batch_size: 4
-                error_handling:
-                  output: failed_inferences
-          output:
-            good: ScoreComments
-            dlq: ScoreComments.failed_inferences
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              load_model_fn: 'lambda: {"mult": 2.0}'
+              inference_fn: |
+                def infer(batch, model):
+                  return [len(x) * model["mult"] for x in batch]
+            input_field: text
+            output_field: score
+            output_type: float
           ''')
-      assert_that(
-          result['good'],
-          equal_to([
-              beam.Row(
-                  id=1,
-                  comment_text='valid one',
-                  sentiment_label='OK',
-                  sentiment_score=9.0),
-              beam.Row(
-                  id=3,
-                  comment_text='valid two',
-                  sentiment_label='OK',
-                  sentiment_score=9.0),
+      self.assertEqual(
+          res.element_type,
+          RowTypeConstraint.from_fields([
+              ('id', int),
+              ('text', str),
+              ('score', float),
           ]),
-          label='CheckGood',
       )
       assert_that(
-          result['dlq'] | beam.Map(lambda r: r.element.id),
-          equal_to([2, 4]),
-          label='CheckDLQ',
+          res,
+          equal_to([
+              beam.Row(id=1, text='hi', score=4.0),
+              beam.Row(id=2, text='hello', score=10.0),
+          ]),
       )
+
+  def test_declarative_run_inference_multi_input_and_custom_output_schema(self):
+    from apache_beam.typehints.row_type import RowTypeConstraint
+    ml_opts = beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle', yaml_experimental_features=['ML'])
+    inputs = [beam.Row(a=2, b=3)]
+    with beam.Pipeline(options=ml_opts) as p:
+      input_pcoll = p | beam.Create(inputs)
+      res = input_pcoll | YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: 'lambda x: {"sum": x["a"] + x["b"], "ok": True}'
+            input_field: [a, b]
+            output_field: pred
+            flatten_predictions: true
+            output_type:
+              sum: int
+              ok: bool
+          ''')
+      self.assertEqual(
+          res.element_type,
+          RowTypeConstraint.from_fields([
+              ('a', int),
+              ('b', int),
+              ('pred_sum', int),
+              ('pred_ok', bool),
+          ]),
+      )
+      assert_that(res, equal_to([beam.Row(a=2, b=3, pred_sum=5, pred_ok=True)]))
+
+  def test_declarative_run_inference_helpers_and_validation(self):
+    from typing import Any
+
+    from apache_beam.ml.inference.base import ModelHandler
+    from apache_beam.ml.inference.base import PredictionResult
+    from apache_beam.typehints.row_type import RowTypeConstraint
+    from apache_beam.yaml import yaml_ml
+
+    self.assertIs(yaml_ml._parse_type_spec(None), Any)
+    self.assertIs(yaml_ml._parse_type_spec(int), int)
+    self.assertIs(yaml_ml._parse_type_spec('string'), str)
+    self.assertEqual(
+        yaml_ml._parse_type_spec({
+            'x': 'int', '__line__': 1, '__uuid__': 'u'
+        }),
+        RowTypeConstraint.from_fields([('x', int)]))
+
+    class _ItemObj:
+      def item(self):
+        return 7
+
+    class _ListObj:
+      def tolist(self):
+        return [1, 2]
+
+    self.assertEqual(yaml_ml._to_python_scalar(_ItemObj()), 7)
+    self.assertEqual(yaml_ml._to_python_scalar(_ListObj()), [1, 2])
+    self.assertEqual(yaml_ml._to_python_scalar('raw'), 'raw')
+
+    extract_one = yaml_ml._make_input_field_preprocess_fn('x')
+    with self.assertRaises(KeyError):
+      extract_one(beam.Row(y=1))
+    with self.assertRaises(ValueError):
+      extract_one(beam.Row(x=None))
+
+    extract_many = yaml_ml._make_input_field_preprocess_fn(['x', 'y'])
+    with self.assertRaises(KeyError):
+      extract_many(beam.Row(x=1))
+    with self.assertRaises(ValueError):
+      extract_many(beam.Row(x=1, y=None))
+
+    called = {}
+
+    class _DummyHandler(ModelHandler):
+      def load_model(self):
+        return {'k': 1}
+
+      def run_inference(self, batch, model, inference_args=None):
+        return [PredictionResult(x, {'v': model['k']}) for x in batch]
+
+      def set_environment_vars(self):
+        called['env'] = True
+
+      def get_metrics_namespace(self):
+        return 'CustomNS'
+
+      def get_num_bytes(self, batch):
+        return len(batch) * 4
+
+      def update_model_path(self, model_path=None):
+        called['path'] = model_path
+
+      def validate_inference_args(self, inference_args):
+        called['args'] = inference_args
+
+    lazy = yaml_ml._LazyYamlModelHandler(_DummyHandler)
+    self.assertEqual(lazy.get_metrics_namespace(), 'RunInference')
+    lazy.set_environment_vars()
+    self.assertTrue(called['env'])
+    self.assertEqual(lazy.get_metrics_namespace(), 'CustomNS')
+    self.assertEqual(lazy.get_num_bytes([1, 2]), 8)
+    lazy.update_model_path('gs://new')
+    self.assertEqual(called['path'], 'gs://new')
+    lazy.validate_inference_args({'a': 1})
+    self.assertEqual(called['args'], {'a': 1})
+    boxed = lazy.load_model()
+    self.assertIsInstance(boxed, yaml_ml._WeakRefModelBox)
+    preds = list(lazy.run_inference(['in'], boxed))
+    self.assertEqual(preds[0].inference, {'v': 1})
+    self.assertIsNone(lazy.__getstate__()['_underlying'])
+
+    with self.assertRaises(ValueError):
+      yaml_ml.VertexAIModelHandlerJSONProvider.validate({})
+    with self.assertRaises(ValueError):
+      yaml_ml.VertexAIModelHandlerJSONProvider.validate({'endpoint_id': '1'})
+    with self.assertRaises(ValueError):
+      yaml_ml.VertexAIModelHandlerJSONProvider(
+          endpoint_id='1', project='p', location='l', private=True)
+    with self.assertRaises(ValueError):
+      yaml_ml.HuggingFacePipelineModelHandlerProvider.validate({})
+    with self.assertRaises(ValueError):
+      yaml_ml.CustomModelHandlerProvider.validate({})
+
+    ml_opts = beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle', yaml_experimental_features=['ML'])
+    with self.assertRaisesRegex(ValueError, 'Cannot specify both'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(x=1)])
+            | yaml_ml.run_inference(
+                provider='Custom',
+                model_handler={
+                    'type': 'Custom', 'config': {}
+                }))
 
 
 if __name__ == '__main__':

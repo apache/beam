@@ -16,23 +16,20 @@
 #
 
 """This module defines yaml wrappings for some ML transforms."""
+import inspect
+import logging
+import pkgutil
+import weakref
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from importlib import import_module
-import inspect
-import logging
-import pkgutil
-import sys
-import traceback
 from typing import Any
 from typing import Optional
 from typing import Union
-import weakref
 
 import apache_beam as beam
-from apache_beam import pvalue
 from apache_beam.io.filesystems import FileSystems
 from apache_beam.ml.inference import RunInference
 from apache_beam.ml.inference.base import KeyedModelHandler
@@ -43,7 +40,6 @@ from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.typehints.schemas import named_fields_from_element_type
 from apache_beam.utils import python_callable
 from apache_beam.yaml import options
-from apache_beam.yaml.yaml_errors import maybe_with_exception_handling_transform_fn
 from apache_beam.yaml.yaml_utils import SafeLineLoader
 
 
@@ -78,9 +74,6 @@ try:
           e)
 except ImportError:
   MLTransform = None  # type: ignore
-
-_OK = 'ok'
-_ERR = 'err'
 
 _TYPE_MAP: dict[str, Any] = {
     'str': str,
@@ -147,7 +140,8 @@ class _FunctionModelHandler(ModelHandler[Any, Any, Any]):
     if self._arity is not None:
       return self._arity
     try:
-      sig = inspect.signature(self._inference_fn)
+      target = getattr(self._inference_fn, '_callable', self._inference_fn)
+      sig = inspect.signature(target)
       params = list(sig.parameters.values())
       if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
         self._arity = 3
@@ -192,7 +186,6 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
       max_batch_duration_secs: Optional[int] = None,
       large_model: bool = False,
       model_copies: Optional[int] = None,
-      catch_errors: bool = False,
       **kwargs):
     super().__init__(
         min_batch_size=min_batch_size,
@@ -203,11 +196,6 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
         **kwargs)
     self._handler_factory = handler_factory
     self._underlying: Optional[ModelHandler[Any, Any, Any]] = None
-    self._catch_errors = catch_errors
-
-  def with_error_catching(self, catch_errors: bool = True):
-    self._catch_errors = catch_errors
-    return self
 
   def _get_underlying(self) -> ModelHandler[Any, Any, Any]:
     if self._underlying is None:
@@ -250,38 +238,7 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
       inference_args: Optional[dict[str, Any]] = None) -> Iterable[Any]:
     raw_model = model.model if isinstance(model, _WeakRefModelBox) else model
     underlying = self._get_underlying()
-    if not self._catch_errors:
-      return list(underlying.run_inference(batch, raw_model, inference_args))
-
-    # Fast path: attempt full batch inference first.
-    try:
-      preds = list(underlying.run_inference(batch, raw_model, inference_args))
-      return [(_OK, p) for p in preds]
-    except Exception as batch_exn:
-      if len(batch) <= 1:
-        return [(
-            _ERR,
-            (
-                type(batch_exn),
-                repr(batch_exn),
-                traceback.format_exception(*sys.exc_info())))]
-
-    # Poison-pill isolation: retry per element against the already-loaded model
-    # without evicting or reloading it so N-1 valid elements succeed.
-    results: list[tuple[str, Any]] = []
-    for item in batch:
-      try:
-        single_preds = list(
-            underlying.run_inference([item], raw_model, inference_args))
-        results.append((_OK, single_preds[0] if single_preds else None))
-      except Exception as item_exn:
-        results.append((
-            _ERR,
-            (
-                type(item_exn),
-                repr(item_exn),
-                traceback.format_exception(*sys.exc_info()))))
-    return results
+    return list(underlying.run_inference(batch, raw_model, inference_args))
 
   def __getstate__(self):
     state = dict(self.__dict__)
@@ -290,8 +247,7 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
 
 
 def _make_input_field_preprocess_fn(
-    input_field: Union[str, list[str]],
-    mode: str = 'raw') -> Callable[[Any], Any]:
+    input_field: Union[str, list[str]]) -> Callable[[Any], Any]:
   if isinstance(input_field, str):
     field_name = input_field
 
@@ -302,18 +258,6 @@ def _make_input_field_preprocess_fn(
       val = row_dict[field_name]
       if val is None:
         raise ValueError(f"input_field '{field_name}' is None in row: {row}")
-      if mode == 'numpy':
-        import numpy as np
-        return np.asarray(val)
-      if mode == 'pandas':
-        import pandas as pd
-        return pd.DataFrame([{field_name: val}])
-      if mode == 'torch':
-        import torch
-        return torch.as_tensor(val)
-      if mode == 'torch_keyed':
-        import torch
-        return {field_name: torch.as_tensor(val)}
       return val
 
     return _extract_single
@@ -329,18 +273,6 @@ def _make_input_field_preprocess_fn(
       if row_dict[f] is None:
         raise ValueError(f"input_field '{f}' is None in row: {row}")
       vals.append(row_dict[f])
-    if mode == 'numpy':
-      import numpy as np
-      return np.asarray(vals)
-    if mode == 'pandas':
-      import pandas as pd
-      return pd.DataFrame([{f: v for f, v in zip(field_names, vals)}])
-    if mode == 'torch':
-      import torch
-      return torch.as_tensor(vals)
-    if mode == 'torch_keyed':
-      import torch
-      return {f: torch.as_tensor(v) for f, v in zip(field_names, vals)}
     return {f: v for f, v in zip(field_names, vals)}
 
   return _extract_multi
@@ -354,8 +286,7 @@ class ModelHandlerProvider:
       handler,
       preprocess: Optional[Union[dict[str, str], Callable[[Any], Any]]] = None,
       postprocess: Optional[Union[dict[str, str], Callable[[Any], Any]]] = None,
-      input_field: Optional[Union[str, list[str]]] = None,
-      input_mode: str = 'raw'):
+      input_field: Optional[Union[str, list[str]]] = None):
     self._handler = handler
     if callable(preprocess):
       self._preprocess_fn = preprocess
@@ -363,8 +294,7 @@ class ModelHandlerProvider:
       self._preprocess_fn = self.parse_processing_transform(
           preprocess, 'preprocess')
     elif input_field is not None:
-      self._preprocess_fn = _make_input_field_preprocess_fn(
-          input_field, mode=input_mode)
+      self._preprocess_fn = _make_input_field_preprocess_fn(input_field)
     else:
       self._preprocess_fn = self.default_preprocess_fn()
 
@@ -679,173 +609,6 @@ class HuggingFacePipelineModelHandlerProvider(ModelHandlerProvider):
     return Any
 
 
-@ModelHandlerProvider.register_handler_type('PyTorch')
-@ModelHandlerProvider.register_handler_type('PytorchModelHandlerTensor')
-class PytorchModelHandlerProvider(ModelHandlerProvider):
-  def __init__(
-      self,
-      state_dict_path: Optional[str] = None,
-      model_class: Optional[Union[dict[str, str], Callable[..., Any]]] = None,
-      model_params: Optional[dict[str, Any]] = None,
-      torch_script_model_path: Optional[str] = None,
-      device: str = 'CPU',
-      preprocess: Optional[dict[str, str]] = None,
-      postprocess: Optional[dict[str, str]] = None,
-      inference_fn: Optional[dict[str, str]] = None,
-      min_batch_size: Optional[int] = None,
-      max_batch_size: Optional[int] = None,
-      max_batch_duration_secs: Optional[int] = None,
-      large_model: bool = False,
-      keyed_tensor: bool = False,
-      input_field: Optional[Union[str, list[str]]] = None,
-      **kwargs):
-    if not torch_script_model_path and not (state_dict_path and model_class):
-      raise ValueError(
-          "PyTorch model handler requires either 'torch_script_model_path' or "
-          "both 'state_dict_path' and 'model_class'.")
-    clean_kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
-    model_class_obj = (
-        model_class
-        if callable(model_class) else self.parse_processing_transform(
-            model_class, 'model_class') if model_class else None)
-    inference_fn_obj = (
-        self.parse_processing_transform(inference_fn, 'inference_fn')
-        if inference_fn else None)
-
-    def _build_pytorch_handler():
-      try:
-        from apache_beam.ml.inference.pytorch_inference import PytorchModelHandlerKeyedTensor
-        from apache_beam.ml.inference.pytorch_inference import PytorchModelHandlerTensor
-      except ImportError:
-        raise ValueError(
-            'Unable to import PyTorch ModelHandler. Please install torch.')
-      handler_cls = (
-          PytorchModelHandlerKeyedTensor
-          if keyed_tensor else PytorchModelHandlerTensor)
-      extra: dict[str, Any] = {}
-      if inference_fn_obj is not None:
-        extra['inference_fn'] = inference_fn_obj
-      return handler_cls(
-          state_dict_path=state_dict_path,
-          model_class=model_class_obj,
-          model_params=model_params,
-          torch_script_model_path=torch_script_model_path,
-          device=device,
-          min_batch_size=min_batch_size,
-          max_batch_size=max_batch_size,
-          max_batch_duration_secs=max_batch_duration_secs,
-          large_model=large_model,
-          **extra,
-          **clean_kwargs)
-
-    _handler = _LazyYamlModelHandler(
-        _build_pytorch_handler,
-        min_batch_size=min_batch_size,
-        max_batch_size=max_batch_size,
-        max_batch_duration_secs=max_batch_duration_secs,
-        large_model=large_model)
-    super().__init__(
-        _handler,
-        preprocess,
-        postprocess,
-        input_field=input_field,
-        input_mode='torch_keyed' if keyed_tensor else 'torch')
-
-  @staticmethod
-  def validate(config):
-    if not config or (
-        not config.get('torch_script_model_path') and
-        not (config.get('state_dict_path') and config.get('model_class'))):
-      raise ValueError(
-          "PyTorch model handler requires either 'torch_script_model_path' or "
-          "both 'state_dict_path' and 'model_class'.")
-
-
-@ModelHandlerProvider.register_handler_type('PytorchModelHandlerKeyedTensor')
-class PytorchKeyedTensorModelHandlerProvider(PytorchModelHandlerProvider):
-  def __init__(self, **kwargs):
-    kwargs.setdefault('keyed_tensor', True)
-    super().__init__(**kwargs)
-
-
-@ModelHandlerProvider.register_handler_type('Sklearn')
-@ModelHandlerProvider.register_handler_type('SklearnModelHandlerNumpy')
-class SklearnModelHandlerProvider(ModelHandlerProvider):
-  def __init__(
-      self,
-      model_uri: str = '',
-      model_file_type: str = 'pickle',
-      input_data_type: str = 'numpy',
-      preprocess: Optional[dict[str, str]] = None,
-      postprocess: Optional[dict[str, str]] = None,
-      inference_fn: Optional[dict[str, str]] = None,
-      min_batch_size: Optional[int] = None,
-      max_batch_size: Optional[int] = None,
-      max_batch_duration_secs: Optional[int] = None,
-      large_model: bool = False,
-      input_field: Optional[Union[str, list[str]]] = None,
-      **kwargs):
-    if not model_uri:
-      raise ValueError("Sklearn model handler requires 'model_uri'.")
-    clean_kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
-    inference_fn_obj = (
-        self.parse_processing_transform(inference_fn, 'inference_fn')
-        if inference_fn else None)
-    is_pandas = str(input_data_type).lower() == 'pandas'
-
-    def _build_sklearn_handler():
-      try:
-        from apache_beam.ml.inference.sklearn_inference import ModelFileType
-        from apache_beam.ml.inference.sklearn_inference import SklearnModelHandlerNumpy
-        from apache_beam.ml.inference.sklearn_inference import SklearnModelHandlerPandas
-      except ImportError:
-        raise ValueError(
-            'Unable to import Sklearn ModelHandler. Please install '
-            'scikit-learn.')
-      file_type = (
-          ModelFileType.JOBLIB
-          if str(model_file_type).lower() == 'joblib' else ModelFileType.PICKLE)
-      handler_cls = (
-          SklearnModelHandlerPandas if is_pandas else SklearnModelHandlerNumpy)
-      extra: dict[str, Any] = {}
-      if inference_fn_obj is not None:
-        extra['inference_fn'] = inference_fn_obj
-      return handler_cls(
-          model_uri=model_uri,
-          model_file_type=file_type,
-          min_batch_size=min_batch_size,
-          max_batch_size=max_batch_size,
-          max_batch_duration_secs=max_batch_duration_secs,
-          large_model=large_model,
-          **extra,
-          **clean_kwargs)
-
-    _handler = _LazyYamlModelHandler(
-        _build_sklearn_handler,
-        min_batch_size=min_batch_size,
-        max_batch_size=max_batch_size,
-        max_batch_duration_secs=max_batch_duration_secs,
-        large_model=large_model)
-    super().__init__(
-        _handler,
-        preprocess,
-        postprocess,
-        input_field=input_field,
-        input_mode='pandas' if is_pandas else 'numpy')
-
-  @staticmethod
-  def validate(config):
-    if not config or not config.get('model_uri'):
-      raise ValueError("Sklearn model handler requires 'model_uri'.")
-
-
-@ModelHandlerProvider.register_handler_type('SklearnModelHandlerPandas')
-class SklearnPandasModelHandlerProvider(SklearnModelHandlerProvider):
-  def __init__(self, **kwargs):
-    kwargs.setdefault('input_data_type', 'pandas')
-    super().__init__(**kwargs)
-
-
 @ModelHandlerProvider.register_handler_type('Custom')
 @ModelHandlerProvider.register_handler_type('CustomModelHandler')
 class CustomModelHandlerProvider(ModelHandlerProvider):
@@ -929,44 +692,17 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
           "or 'inference_fn'.")
 
 
-class _SafePreprocessDoFn(beam.DoFn):
-  def __init__(
-      self,
-      preprocess_fn: Callable[[Any], Any],
-      dead_letter_tag: Optional[str] = None):
-    self._preprocess_fn = preprocess_fn
-    self._dead_letter_tag = dead_letter_tag
-
-  def process(self, row: Any, *args, **kwargs):
-    try:
-      yield (row, self._preprocess_fn(row))
-    except Exception as exn:
-      if self._dead_letter_tag:
-        yield pvalue.TaggedOutput(
-            self._dead_letter_tag,
-            (
-                row,
-                (
-                    type(exn),
-                    repr(exn),
-                    traceback.format_exception(*sys.exc_info()))))
-      else:
-        raise
-
-
 class _PostprocessAndAttachDoFn(beam.DoFn):
   def __init__(
       self,
       postprocess_fn: Callable[[Any], Any],
       output_field: str,
       flatten_predictions: bool = False,
-      unwrap_prediction_result: bool = False,
-      dead_letter_tag: Optional[str] = None):
+      unwrap_prediction_result: bool = False):
     self._postprocess_fn = postprocess_fn
     self._output_field = output_field
     self._flatten_predictions = flatten_predictions
     self._unwrap_prediction_result = unwrap_prediction_result
-    self._dead_letter_tag = dead_letter_tag
 
   @staticmethod
   def _unwrap(pred: Any) -> Any:
@@ -977,53 +713,31 @@ class _PostprocessAndAttachDoFn(beam.DoFn):
     return val
 
   def process(self, element: tuple[Any, Any], *args, **kwargs):
-    row, raw_outcome = element
-    if self._dead_letter_tag is not None:
-      status, payload = raw_outcome
-      if status == _ERR:
-        yield pvalue.TaggedOutput(self._dead_letter_tag, (row, payload))
-        return
-      raw_pred = payload
+    row, raw_pred = element
+    processed = self._postprocess_fn(raw_pred)
+    row_dict = dict(row._asdict()) if hasattr(row, '_asdict') else dict(row)
+
+    if self._flatten_predictions:
+      val = self._unwrap(processed)
+      if hasattr(val, '_asdict'):
+        val = val._asdict()
+      if isinstance(val, Mapping):
+        for k, v in val.items():
+          row_dict[f"{self._output_field}_{k}"] = _to_python_scalar(v)
+      else:
+        row_dict[self._output_field] = _to_python_scalar(val)
     else:
-      raw_pred = raw_outcome
-
-    try:
-      processed = self._postprocess_fn(raw_pred)
-      row_dict = dict(row._asdict()) if hasattr(row, '_asdict') else dict(row)
-
-      if self._flatten_predictions:
+      if self._unwrap_prediction_result:
         val = self._unwrap(processed)
-        if hasattr(val, '_asdict'):
-          val = val._asdict()
         if isinstance(val, Mapping):
-          for k, v in val.items():
-            row_dict[f"{self._output_field}_{k}"] = _to_python_scalar(v)
+          val = beam.Row(**{k: _to_python_scalar(v) for k, v in val.items()})
         else:
-          row_dict[self._output_field] = _to_python_scalar(val)
+          val = _to_python_scalar(val)
       else:
-        if self._unwrap_prediction_result:
-          val = self._unwrap(processed)
-          if isinstance(val, Mapping):
-            val = beam.Row(**{k: _to_python_scalar(v) for k, v in val.items()})
-          else:
-            val = _to_python_scalar(val)
-        else:
-          val = processed
-        row_dict[self._output_field] = val
+        val = processed
+      row_dict[self._output_field] = val
 
-      yield beam.Row(**row_dict)
-    except Exception as exn:
-      if self._dead_letter_tag:
-        yield pvalue.TaggedOutput(
-            self._dead_letter_tag,
-            (
-                row,
-                (
-                    type(exn),
-                    repr(exn),
-                    traceback.format_exception(*sys.exc_info()))))
-      else:
-        raise
+    yield beam.Row(**row_dict)
 
 
 class _YamlRunInferenceTransform(beam.PTransform):
@@ -1043,11 +757,6 @@ class _YamlRunInferenceTransform(beam.PTransform):
         SafeLineLoader.strip_metadata(output_type)
         if output_type is not None else None)
     self._declarative_mode = declarative_mode
-    self._exception_handling_args: Optional[dict[str, Any]] = None
-
-  def with_exception_handling(self, **kwargs):
-    self._exception_handling_args = kwargs
-    return self
 
   def _output_fields_for_inference(self) -> list[tuple[str, Any]]:
     if self._flatten_predictions:
@@ -1085,50 +794,11 @@ class _YamlRunInferenceTransform(beam.PTransform):
   def expand(self, pcoll):
     inferred_schema = self.infer_output_type(pcoll.element_type)
     underlying = self._provider.underlying_handler()
-    catch_errors = self._exception_handling_args is not None
-    if isinstance(underlying, _LazyYamlModelHandler):
-      underlying.with_error_catching(catch_errors)
-
     unwrap_pred = (
         self._declarative_mode and not self._provider._has_custom_postprocess)
 
-    if catch_errors:
-      assert self._exception_handling_args is not None
-      main_tag = self._exception_handling_args.get('main_tag', 'good')
-      dead_letter_tag = self._exception_handling_args.get(
-          'dead_letter_tag', 'bad')
-
-      pre_res = (
-          pcoll
-          | "Preprocess" >> beam.ParDo(
-              _SafePreprocessDoFn(
-                  self._provider._preprocess_fn,
-                  dead_letter_tag=dead_letter_tag)).with_outputs(
-                      dead_letter_tag, main=main_tag))
-      inferred_pcoll = (
-          pre_res[main_tag]
-          | RunInference(
-              model_handler=KeyedModelHandler(underlying),
-              inference_args=self._inference_args))
-      post_res = (
-          inferred_pcoll
-          | "PostprocessAndAttach" >> beam.ParDo(
-              _PostprocessAndAttachDoFn(
-                  postprocess_fn=self._provider._postprocess_fn,
-                  output_field=self._output_field,
-                  flatten_predictions=self._flatten_predictions,
-                  unwrap_prediction_result=unwrap_pred,
-                  dead_letter_tag=dead_letter_tag)).with_outputs(
-                      dead_letter_tag, main=main_tag))
-      main_out = post_res[main_tag]
-      if inferred_schema != typehints.Any:
-        main_out.element_type = inferred_schema
-      all_errors = ((pre_res[dead_letter_tag], post_res[dead_letter_tag])
-                    | "FlattenInferenceErrors" >> beam.Flatten())
-      return {main_tag: main_out, dead_letter_tag: all_errors}
-
-    pre_pcoll = pcoll | "Preprocess" >> beam.ParDo(
-        _SafePreprocessDoFn(self._provider._preprocess_fn))
+    pre_pcoll = pcoll | "Preprocess" >> beam.Map(
+        self._provider._preprocess_fn_internal())
     inferred_pcoll = pre_pcoll | RunInference(
         model_handler=KeyedModelHandler(underlying),
         inference_args=self._inference_args)
@@ -1144,7 +814,6 @@ class _YamlRunInferenceTransform(beam.PTransform):
 
 
 @beam.ptransform.ptransform_fn
-@maybe_with_exception_handling_transform_fn
 def run_inference(
     pcoll,
     model_handler: Optional[dict[str, Any]] = None,
