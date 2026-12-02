@@ -1,4 +1,146 @@
-<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Apache Beam – Blogs</title><link>/blog/</link><description>Recent content in Blogs on Apache Beam</description><generator>Hugo -- gohugo.io</generator><language>en</language><lastBuildDate>Tue, 17 Nov 2026 14:00:00 -0500</lastBuildDate><atom:link href="/blog/index.xml" rel="self" type="application/rss+xml"/><item><title>Blog: Apache Beam 2.78.0</title><link>/blog/beam-2.78.0/</link><pubDate>Tue, 17 Nov 2026 14:00:00 -0500</pubDate><guid>/blog/beam-2.78.0/</guid><description>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Apache Beam – Blogs</title><link>/blog/</link><description>Recent content in Blogs on Apache Beam</description><generator>Hugo -- gohugo.io</generator><language>en</language><lastBuildDate>Wed, 02 Dec 2026 00:00:00 -0800</lastBuildDate><atom:link href="/blog/index.xml" rel="self" type="application/rss+xml"/><item><title>Blog: Read an Iceberg table's change stream with Apache Beam</title><link>/blog/iceberg-cdc-source/</link><pubDate>Wed, 02 Dec 2026 00:00:00 -0800</pubDate><guid>/blog/iceberg-cdc-source/</guid><description>
+&lt;!--
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+&lt;p>You can now &lt;strong>continuously read an Iceberg table&amp;rsquo;s row-level changes (inserts, updates and deletes)&lt;/strong> using an Apache Beam
+streaming pipeline. Beam&amp;rsquo;s native Iceberg change data capture (CDC) source periodically polls a table&amp;rsquo;s snapshot history
+and produces row-level changes. It can read a range of commits in batch too. Try it with this
+&lt;strong>&lt;a href="/documentation/io/built-in/iceberg-cdc/">quickstart&lt;/a>&lt;/strong>.&lt;/p>
+&lt;p>Most engines only stream appends out of an Iceberg table. &lt;strong>Beam streams updates and deletes too.&lt;/strong>&lt;/p>
+&lt;p>Plenty of systems need to follow a table as it changes. A search index has to drop a product when
+it&amp;rsquo;s deleted, and a cache has to pick up a price when it&amp;rsquo;s corrected. A copy of the table has to
+do both. &lt;strong>Appends alone don&amp;rsquo;t cover this&lt;/strong>, because many of those changes are updates and
+deletes: orders get amended, erroneous records get fixed, and customers send GDPR requests to
+delete their data.&lt;/p>
+&lt;h2 id="what-it-looks-like">What it looks like&lt;/h2>
+&lt;p>Consider an &lt;code>orders&lt;/code> table that gets three new orders, followed by an update that modifies order 1,
+deletes order 2, and adds order 4. Read as a live stream of changes, these commits look like this:&lt;/p>
+&lt;p>&lt;img class="center-block" src="/images/blog/iceberg-cdc/changes-live-view.gif"
+alt="A Beam SQL live view of CHANGES(orders). Three inserts stream in from the first commit,
+then the second commit's changes: order 1's old and new versions, a delete of order 2, and an
+insert of order 4.">&lt;/p>
+&lt;p>Each row is one change to one key. The &lt;code>op&lt;/code> column describes what happened, and
+&lt;code>_commit_snapshot_sequence_number&lt;/code> says which commit it came from. An update shows up as two rows:
+the old version and the new one.&lt;/p>
+&lt;p>Here&amp;rsquo;s how to read a table&amp;rsquo;s changes as a stream:&lt;/p>
+&lt;p>
+&lt;div class='language-sql snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-sql" data-lang="sql">&lt;span class="line">&lt;span class="cl">&lt;span class="k">SELECT&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">*&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">_change_type&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">_commit_snapshot_sequence_number&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w">&lt;/span>&lt;span class="k">FROM&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">CHANGES&lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="n">lakehouse&lt;/span>&lt;span class="p">.&lt;/span>&lt;span class="n">sales&lt;/span>&lt;span class="p">.&lt;/span>&lt;span class="n">orders&lt;/span>&lt;span class="p">)&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w">&lt;/span>&lt;span class="k">WITH&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="s1">&amp;#39;streaming&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="k">true&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;poll_interval_seconds&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="mi">5&lt;/span>&lt;span class="p">);&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-java snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-java" data-lang="java">&lt;span class="line">&lt;span class="cl">&lt;span class="n">Map&lt;/span>&lt;span class="o">&amp;lt;&lt;/span>&lt;span class="n">String&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">Object&lt;/span>&lt;span class="o">&amp;gt;&lt;/span> &lt;span class="n">config&lt;/span> &lt;span class="o">=&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">Map&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;table&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;sales.orders&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;catalog_name&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;lakehouse&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;catalog_properties&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">catalogProperties&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;streaming&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="kc">true&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;poll_interval_seconds&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">5&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;include_metadata_columns&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">List&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="s">&amp;#34;_change_type&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;_commit_snapshot_sequence_number&amp;#34;&lt;/span>&lt;span class="o">));&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="n">PCollection&lt;/span>&lt;span class="o">&amp;lt;&lt;/span>&lt;span class="n">Row&lt;/span>&lt;span class="o">&amp;gt;&lt;/span> &lt;span class="n">changes&lt;/span> &lt;span class="o">=&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">pipeline&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="o">.&lt;/span>&lt;span class="na">apply&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">Managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">read&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">Managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">ICEBERG_CDC&lt;/span>&lt;span class="o">).&lt;/span>&lt;span class="na">withConfig&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">config&lt;/span>&lt;span class="o">))&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="o">.&lt;/span>&lt;span class="na">getSinglePCollection&lt;/span>&lt;span class="o">();&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="n">changes&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">apply&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">LogElements&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">stdout&lt;/span>&lt;span class="o">());&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-py snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-py" data-lang="py">&lt;span class="line">&lt;span class="cl">&lt;span class="n">changes&lt;/span> &lt;span class="o">=&lt;/span> &lt;span class="n">pipeline&lt;/span> &lt;span class="o">|&lt;/span> &lt;span class="n">beam&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">Read&lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="n">beam&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">ICEBERG_CDC&lt;/span>&lt;span class="p">,&lt;/span> &lt;span class="n">config&lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="p">{&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;table&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;sales.orders&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;catalog_name&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;lakehouse&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;catalog_properties&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="p">{&lt;/span>&lt;span class="o">...&lt;/span>&lt;span class="p">},&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;streaming&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="kc">True&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;poll_interval_seconds&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="mi">5&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;include_metadata_columns&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="p">[&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;_change_type&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span> &lt;span class="s2">&amp;#34;_commit_snapshot_sequence_number&amp;#34;&lt;/span>&lt;span class="p">],&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="p">})&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="n">changes&lt;/span> &lt;span class="o">|&lt;/span> &lt;span class="n">beam&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">Map&lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="nb">print&lt;/span>&lt;span class="p">)&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-yaml snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-yaml" data-lang="yaml">&lt;span class="line">&lt;span class="cl">&lt;span class="nt">pipeline&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">type&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">chain&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">transforms&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>- &lt;span class="nt">type&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">ReadFromIcebergCDC&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">config&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">table&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">sales.orders&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">catalog_name&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">lakehouse&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">catalog_properties&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>{&lt;span class="l">...}&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">streaming&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="kc">true&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">poll_interval_seconds&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="m">5&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">include_metadata_columns&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="p">[&lt;/span>&lt;span class="l">_change_type, _commit_snapshot_sequence_number]&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>- &lt;span class="nt">type&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">LogForTesting&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w">&lt;/span>&lt;span class="nt">options&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">streaming&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="kc">true&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;/p>
+&lt;p>Turning on &lt;code>streaming&lt;/code> keeps the source polling for new snapshots every &lt;code>poll_interval_seconds&lt;/code>, and
+their changes come out as they&amp;rsquo;re committed. The metadata columns are opt-in: list them in
+&lt;code>include_metadata_columns&lt;/code>, or select them by name in SQL. &lt;code>_change_type&lt;/code> carries the same
+information as the &lt;code>op&lt;/code> column above, spelled out as &lt;code>INSERT&lt;/code>, &lt;code>UPDATE_BEFORE&lt;/code>, &lt;code>UPDATE_AFTER&lt;/code> or
+&lt;code>DELETE&lt;/code>.&lt;/p>
+&lt;p>From there, you can send each change wherever it needs to go. You can also choose where to start and
+stop reading, by snapshot or by time. The quickstart&amp;rsquo;s
+&lt;a href="/documentation/io/built-in/iceberg-cdc/#options">options table&lt;/a> lists them all.&lt;/p>
+&lt;h2 id="how-the-source-works">How the source works&lt;/h2>
+&lt;p>For each snapshot, the source looks at the rows the commit removed and the rows it added, and
+groups them by primary key:&lt;/p>
+&lt;ul>
+&lt;li>A removed row and an added row with the same key become an &lt;code>UPDATE_BEFORE&lt;/code> and &lt;code>UPDATE_AFTER&lt;/code>
+pair.&lt;/li>
+&lt;li>A key with only a removed row becomes a &lt;code>DELETE&lt;/code>, and a key with only an added row becomes an
+&lt;code>INSERT&lt;/code>.&lt;/li>
+&lt;li>A copy-on-write commit rewrites whole data files, so it removes and re-adds rows that didn&amp;rsquo;t
+change. The source drops those pairs, and &lt;strong>you only see the real delta&lt;/strong>.&lt;/li>
+&lt;/ul>
+&lt;p>You get each commit&amp;rsquo;s net effect on each key. If one commit changes a key twice, you see the version
+before the commit and the version after it, and nothing in between.&lt;/p>
+&lt;p>Iceberg&amp;rsquo;s own changelog scan doesn&amp;rsquo;t handle delete files yet, so until it does, Beam uses a scan
+based on &lt;a href="https://github.com/apache/iceberg/pull/14264">apache/iceberg#14264&lt;/a>.&lt;/p>
+&lt;p>To pair changes up, the source needs the table to have a primary key on &lt;code>NOT NULL&lt;/code> columns, which
+Iceberg calls identifier fields. The quickstart&amp;rsquo;s
+&lt;a href="/documentation/io/built-in/iceberg-cdc/#what-to-know-before-production">production notes&lt;/a> show how
+to add one.&lt;/p>
+&lt;h2 id="try-it">Try it&lt;/h2>
+&lt;p>You can use the CDC source starting with the Beam SDK 2.79.0 version, in Java, Python, YAML and
+Beam SQL. It works with tables in format v2 or v3.&lt;/p>
+&lt;p>Start with the &lt;strong>&lt;a href="/documentation/io/built-in/iceberg-cdc/">Iceberg CDC quickstart&lt;/a>&lt;/strong>. For the design
+details, see the &lt;a href="https://s.apache.org/beam-iceberg-incremental-cdc-source">design doc&lt;/a>.&lt;/p>
+&lt;p>We&amp;rsquo;d love to hear how you use this feature. Tell us on the
+&lt;a href="/community/contact-us/">user mailing list&lt;/a> or open an issue on
+&lt;a href="https://github.com/apache/beam/issues">GitHub&lt;/a>.&lt;/p></description></item><item><title>Blog: Apache Beam 2.78.0</title><link>/blog/beam-2.78.0/</link><pubDate>Tue, 17 Nov 2026 14:00:00 -0500</pubDate><guid>/blog/beam-2.78.0/</guid><description>
 &lt;!--
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -5872,165 +6014,4 @@ https://&amp;lt;service-address&amp;gt;/query/content \
 &lt;h3 id="solutions-notes">Solution&amp;rsquo;s Notes&lt;/h3>
 &lt;p>This solution is designed to serve as an example for learning purposes. Many of the configuration values for the extraction pipeline and security restrictions are provided only as examples. The solution doesn&amp;rsquo;t propagate the existing access control lists (ACLs) of the ingested content. As a result, all users that have access to the service endpoints have access to summarizations of the ingested content from those original documents.&lt;/p>
 &lt;h3 id="notes-about-the-source-code">Notes about the source code&lt;/h3>
-&lt;p>The source code for the content discovery platform is available in &lt;a href="https://github.com/prodriguezdefino/content-dicovery-platform-gcp">Github&lt;/a>. You can run it in any Google Cloud project. The repository includes the source code for the integration services, the multi-language ingestion pipeline, and the deployment automation through Terraform. If you deploy this example, it might take up to 90 minutes to create and configure all the needed resources. The README file contains additional documentation about the deployment prerequisites and example REST interactions.&lt;/p></description></item><item><title>Blog: Apache Beam 2.50.0</title><link>/blog/beam-2.50.0/</link><pubDate>Wed, 30 Aug 2023 09:00:00 -0400</pubDate><guid>/blog/beam-2.50.0/</guid><description>
-&lt;!--
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-http://www.apache.org/licenses/LICENSE-2.0
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
--->
-&lt;p>We are happy to present the new 2.50.0 release of Beam.
-This release includes both improvements and new functionality.
-See the &lt;a href="/get-started/downloads/#2500-2023-08-30">download page&lt;/a> for this release.&lt;/p>
-&lt;p>For more information on changes in 2.50.0, check out the &lt;a href="https://github.com/apache/beam/milestone/14">detailed release notes&lt;/a>.&lt;/p>
-&lt;h2 id="highlights">Highlights&lt;/h2>
-&lt;ul>
-&lt;li>Spark 3.2.2 is used as default version for Spark runner (&lt;a href="https://github.com/apache/beam/issues/23804">#23804&lt;/a>).&lt;/li>
-&lt;li>The Go SDK has a new default local runner, called Prism (&lt;a href="https://github.com/apache/beam/issues/24789">#24789&lt;/a>).&lt;/li>
-&lt;li>All Beam released container images are now &lt;a href="https://cloud.google.com/kubernetes-engine/docs/how-to/build-multi-arch-for-arm#what_is_a_multi-arch_image">multi-arch images&lt;/a> that support both x86 and ARM CPU architectures.&lt;/li>
-&lt;/ul>
-&lt;h2 id="ios">I/Os&lt;/h2>
-&lt;ul>
-&lt;li>Java KafkaIO now supports picking up topics via topicPattern (&lt;a href="https://github.com/apache/beam/pull/26948">#26948&lt;/a>)&lt;/li>
-&lt;li>Support for read from Cosmos DB Core SQL API (&lt;a href="https://github.com/apache/beam/issues/23604">#23604&lt;/a>)&lt;/li>
-&lt;li>Upgraded to HBase 2.5.5 for HBaseIO. (Java) (&lt;a href="https://github.com/apache/beam/issues/19554">#27711&lt;/a>)&lt;/li>
-&lt;li>Added support for GoogleAdsIO source (Java) (&lt;a href="https://github.com/apache/beam/pull/27681">#27681&lt;/a>).&lt;/li>
-&lt;/ul>
-&lt;h2 id="new-features--improvements">New Features / Improvements&lt;/h2>
-&lt;ul>
-&lt;li>The Go SDK now requires Go 1.20 to build. (&lt;a href="https://github.com/apache/beam/issues/27558">#27558&lt;/a>)&lt;/li>
-&lt;li>The Go SDK has a new default local runner, Prism. (&lt;a href="https://github.com/apache/beam/issues/24789">#24789&lt;/a>).
-&lt;ul>
-&lt;li>Prism is a portable runner that executes each transform independantly, ensuring coders.&lt;/li>
-&lt;li>At this point it supercedes the Go direct runner in functionality. The Go direct runner is now deprecated.&lt;/li>
-&lt;li>See &lt;a href="https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/runners/prism/README.md">https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/runners/prism/README.md&lt;/a> for the goals and features of Prism.&lt;/li>
-&lt;/ul>
-&lt;/li>
-&lt;li>Hugging Face Model Handler for RunInference added to Python SDK. (&lt;a href="https://github.com/apache/beam/pull/26632">#26632&lt;/a>)&lt;/li>
-&lt;li>Hugging Face Pipelines support for RunInference added to Python SDK. (&lt;a href="https://github.com/apache/beam/pull/27399">#27399&lt;/a>)&lt;/li>
-&lt;li>Vertex AI Model Handler for RunInference now supports private endpoints (&lt;a href="https://github.com/apache/beam/pull/27696">#27696&lt;/a>)&lt;/li>
-&lt;li>MLTransform transform added with support for common ML pre/postprocessing operations (&lt;a href="https://github.com/apache/beam/pull/26795">#26795&lt;/a>)&lt;/li>
-&lt;li>Upgraded the Kryo extension for the Java SDK to Kryo 5.5.0. This brings in bug fixes, performance improvements, and serialization of Java 14 records. (&lt;a href="https://github.com/apache/beam/issues/27635">#27635&lt;/a>)&lt;/li>
-&lt;li>All Beam released container images are now &lt;a href="https://cloud.google.com/kubernetes-engine/docs/how-to/build-multi-arch-for-arm#what_is_a_multi-arch_image">multi-arch images&lt;/a> that support both x86 and ARM CPU architectures. (&lt;a href="https://github.com/apache/beam/issues/27674">#27674&lt;/a>). The multi-arch container images include:
-&lt;ul>
-&lt;li>All versions of Go, Python, Java and Typescript SDK containers.&lt;/li>
-&lt;li>All versions of Flink job server containers.&lt;/li>
-&lt;li>Java and Python expansion service containers.&lt;/li>
-&lt;li>Transform service controller container.&lt;/li>
-&lt;li>Spark3 job server container.&lt;/li>
-&lt;/ul>
-&lt;/li>
-&lt;li>Added support for batched writes to AWS SQS for improved throughput (Java, AWS 2).(&lt;a href="https://github.com/apache/beam/issues/21429">#21429&lt;/a>)&lt;/li>
-&lt;/ul>
-&lt;h2 id="breaking-changes">Breaking Changes&lt;/h2>
-&lt;ul>
-&lt;li>Python SDK: Legacy runner support removed from Dataflow, all pipelines must use runner v2.&lt;/li>
-&lt;li>Python SDK: Dataflow Runner will no longer stage Beam SDK from PyPI in the &lt;code>--staging_location&lt;/code> at pipeline submission. Custom container images that are not based on Beam&amp;rsquo;s default image must include Apache Beam installation.(&lt;a href="https://github.com/apache/beam/issues/26996">#26996&lt;/a>)&lt;/li>
-&lt;/ul>
-&lt;h2 id="deprecations">Deprecations&lt;/h2>
-&lt;ul>
-&lt;li>The Go Direct Runner is now Deprecated. It remains available to reduce migration churn.
-&lt;ul>
-&lt;li>Tests can be set back to the direct runner by overriding TestMain: &lt;code>func TestMain(m *testing.M) { ptest.MainWithDefault(m, &amp;quot;direct&amp;quot;) }&lt;/code>&lt;/li>
-&lt;li>It&amp;rsquo;s recommended to fix issues seen in tests using Prism, as they can also happen on any portable runner.&lt;/li>
-&lt;li>Use the generic register package for your pipeline DoFns to ensure pipelines function on portable runners, like prism.&lt;/li>
-&lt;li>Do not rely on closures or using package globals for DoFn configuration. They don&amp;rsquo;t function on portable runners.&lt;/li>
-&lt;/ul>
-&lt;/li>
-&lt;/ul>
-&lt;h2 id="bugfixes">Bugfixes&lt;/h2>
-&lt;ul>
-&lt;li>Fixed DirectRunner bug in Python SDK where GroupByKey gets empty PCollection and fails when pipeline option &lt;code>direct_num_workers!=1&lt;/code>.(&lt;a href="https://github.com/apache/beam/pull/27373">#27373&lt;/a>)&lt;/li>
-&lt;li>Fixed BigQuery I/O bug when estimating size on queries that utilize row-level security (&lt;a href="https://github.com/apache/beam/pull/27474">#27474&lt;/a>)&lt;/li>
-&lt;li>Beam Python containers rely on a version of Debian/aom that has several security vulnerabilities: &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2021-30474">CVE-2021-30474&lt;/a>, &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2021-30475">CVE-2021-30475&lt;/a>, &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2021-30473">CVE-2021-30473&lt;/a>, &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2020-36133">CVE-2020-36133&lt;/a>, &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2020-36131">CVE-2020-36131&lt;/a>, &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2020-36130">CVE-2020-36130&lt;/a>, and &lt;a href="https://nvd.nist.gov/vuln/detail/CVE-2020-36135">CVE-2020-36135&lt;/a>.&lt;/li>
-&lt;/ul>
-&lt;h2 id="known-issues">Known Issues&lt;/h2>
-&lt;ul>
-&lt;li>Long-running Python pipelines might experience a memory leak: &lt;a href="https://github.com/apache/beam/issues/28246">#28246&lt;/a>.&lt;/li>
-&lt;li>Python Pipelines using BigQuery IO or &lt;code>orjson&lt;/code> dependency might experience segmentation faults or get stuck: &lt;a href="https://github.com/apache/beam/issues/28318">#28318&lt;/a>.&lt;/li>
-&lt;li>Python SDK&amp;rsquo;s cross-language Bigtable sink mishandles records that don&amp;rsquo;t have an explicit timestamp set: &lt;a href="https://github.com/apache/beam/issues/28632">#28632&lt;/a>. To avoid this issue, set explicit timestamps for all records before writing to Bigtable.&lt;/li>
-&lt;/ul>
-&lt;h2 id="list-of-contributors">List of Contributors&lt;/h2>
-&lt;p>According to git shortlog, the following people contributed to the 2.50.0 release. Thank you to all contributors!&lt;/p>
-&lt;p>Abacn&lt;/p>
-&lt;p>acejune&lt;/p>
-&lt;p>AdalbertMemSQL&lt;/p>
-&lt;p>ahmedabu98&lt;/p>
-&lt;p>Ahmed Abualsaud&lt;/p>
-&lt;p>al97&lt;/p>
-&lt;p>Aleksandr Dudko&lt;/p>
-&lt;p>Alexey Romanenko&lt;/p>
-&lt;p>Anand Inguva&lt;/p>
-&lt;p>Andrey Devyatkin&lt;/p>
-&lt;p>Anton Shalkovich&lt;/p>
-&lt;p>ArjunGHUB&lt;/p>
-&lt;p>Bjorn Pedersen&lt;/p>
-&lt;p>BjornPrime&lt;/p>
-&lt;p>Brett Morgan&lt;/p>
-&lt;p>Bruno Volpato&lt;/p>
-&lt;p>Buqian Zheng&lt;/p>
-&lt;p>Burke Davison&lt;/p>
-&lt;p>Byron Ellis&lt;/p>
-&lt;p>bzablocki&lt;/p>
-&lt;p>case-k&lt;/p>
-&lt;p>Celeste Zeng&lt;/p>
-&lt;p>Chamikara Jayalath&lt;/p>
-&lt;p>Clay Johnson&lt;/p>
-&lt;p>Connor Brett&lt;/p>
-&lt;p>Damon&lt;/p>
-&lt;p>Damon Douglas&lt;/p>
-&lt;p>Dan Hansen&lt;/p>
-&lt;p>Danny McCormick&lt;/p>
-&lt;p>Darkhan Nausharipov&lt;/p>
-&lt;p>Dip Patel&lt;/p>
-&lt;p>Dmytro Sadovnychyi&lt;/p>
-&lt;p>Florent Biville&lt;/p>
-&lt;p>Gabriel Lacroix&lt;/p>
-&lt;p>Hai Joey Tran&lt;/p>
-&lt;p>Hong Liang Teoh&lt;/p>
-&lt;p>Jack McCluskey&lt;/p>
-&lt;p>James Fricker&lt;/p>
-&lt;p>Jeff Kinard&lt;/p>
-&lt;p>Jeff Zhang&lt;/p>
-&lt;p>Jing&lt;/p>
-&lt;p>johnjcasey&lt;/p>
-&lt;p>jon esperanza&lt;/p>
-&lt;p>Josef Šimánek&lt;/p>
-&lt;p>Kenneth Knowles&lt;/p>
-&lt;p>Laksh&lt;/p>
-&lt;p>Liam Miller-Cushon&lt;/p>
-&lt;p>liferoad&lt;/p>
-&lt;p>magicgoody&lt;/p>
-&lt;p>Mahmud Ridwan&lt;/p>
-&lt;p>Manav Garg&lt;/p>
-&lt;p>Marco Vela&lt;/p>
-&lt;p>martin trieu&lt;/p>
-&lt;p>Mattie Fu&lt;/p>
-&lt;p>Michel Davit&lt;/p>
-&lt;p>Moritz Mack&lt;/p>
-&lt;p>mosche&lt;/p>
-&lt;p>Peter Sobot&lt;/p>
-&lt;p>Pranav Bhandari&lt;/p>
-&lt;p>Reeba Qureshi&lt;/p>
-&lt;p>Reuven Lax&lt;/p>
-&lt;p>Ritesh Ghorse&lt;/p>
-&lt;p>Robert Bradshaw&lt;/p>
-&lt;p>Robert Burke&lt;/p>
-&lt;p>RyuSA&lt;/p>
-&lt;p>Saba Sathya&lt;/p>
-&lt;p>Sam Whittle&lt;/p>
-&lt;p>Steven Niemitz&lt;/p>
-&lt;p>Steven van Rossum&lt;/p>
-&lt;p>Svetak Sundhar&lt;/p>
-&lt;p>Tony Tang&lt;/p>
-&lt;p>Valentyn Tymofieiev&lt;/p>
-&lt;p>Vitaly Terentyev&lt;/p>
-&lt;p>Vlado Djerek&lt;/p>
-&lt;p>Yichi Zhang&lt;/p>
-&lt;p>Yi Hu&lt;/p>
-&lt;p>Zechen Jiang&lt;/p></description></item></channel></rss>
+&lt;p>The source code for the content discovery platform is available in &lt;a href="https://github.com/prodriguezdefino/content-dicovery-platform-gcp">Github&lt;/a>. You can run it in any Google Cloud project. The repository includes the source code for the integration services, the multi-language ingestion pipeline, and the deployment automation through Terraform. If you deploy this example, it might take up to 90 minutes to create and configure all the needed resources. The README file contains additional documentation about the deployment prerequisites and example REST interactions.&lt;/p></description></item></channel></rss>
