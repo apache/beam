@@ -18,9 +18,12 @@
 package org.apache.beam.sdk.testing;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -48,6 +51,7 @@ import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.GenerateSequence;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.PAssert.MatcherCheckerFn;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -55,6 +59,7 @@ import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -69,6 +74,7 @@ import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
@@ -661,6 +667,74 @@ public class PAssertTest implements Serializable {
     }
     fail("assertion should have failed");
     throw new RuntimeException("unreachable");
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testThatMap() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 2));
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testThatMapNotEqualFails() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 3));
+    runExpectingAssertionFailure(pipeline);
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testThatMapDuplicateKeysFails() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("a", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1));
+    Throwable thrown = runExpectingAssertionFailure(pipeline);
+    assertThat(thrown.getMessage(), containsString("Duplicate values for key a"));
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testThatMultimap() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2), KV.of("a", 3)));
+
+    PAssert.thatMultimap(pcollection)
+        .satisfies(
+            multimap -> {
+              assertThat(multimap.keySet(), containsInAnyOrder("a", "b"));
+              assertThat(multimap.get("a"), containsInAnyOrder(1, 3));
+              assertThat(multimap.get("b"), containsInAnyOrder(2));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** {@code thatMap} and {@code thatMultimap} group the contents instead of using side inputs. */
+  @Test
+  public void testThatMapDoesNotUseSideInputs() {
+    PCollection<KV<String, Integer>> pcollection = pipeline.apply(Create.of(KV.of("a", 1)));
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1));
+    PAssert.thatMultimap(pcollection).satisfies(multimap -> null);
+
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            assertThat(
+                node.getFullName(),
+                node.getTransform(),
+                not(instanceOf(View.CreatePCollectionView.class)));
+          }
+        });
+    pipeline.enableAbandonedNodeEnforcement(false);
   }
 
   @Test
