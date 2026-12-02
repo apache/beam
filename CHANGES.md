@@ -90,6 +90,8 @@
 
 ## I/Os
 
+* (Java) SpannerIO change streams can store metadata in a different project using `withMetadataProjectId` ([#41863](https://github.com/apache/beam/issues/41863)).
+
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.
 * Upgraded Iceberg dependency to 1.12.0 ([#40971](https://github.com/apache/beam/issues/40971)).
