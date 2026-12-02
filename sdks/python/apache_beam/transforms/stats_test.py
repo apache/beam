@@ -39,6 +39,8 @@ from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.stats import ApproximateQuantilesCombineFn
 from apache_beam.transforms.stats import ApproximateUniqueCombineFn
+from apache_beam.typehints import TypeCheckError
+from apache_beam.typehints import typehints
 
 try:
   import mmh3
@@ -227,6 +229,17 @@ class ApproximateUniqueTest(unittest.TestCase):
     assert beam.ApproximateUnique._get_sample_size_from_est_error(0.1) == 400
     assert beam.ApproximateUnique._get_sample_size_from_est_error(0.05) == 1600
     assert beam.ApproximateUnique._get_sample_size_from_est_error(0.01) == 40000
+
+  def test_approximate_unique_perkey_type_hints(self):
+    p = beam.Pipeline()
+    pc = p | Create([('a', 1),
+                     ('b', 2)]).with_output_types(typehints.Tuple[str, int])
+    result = pc | beam.ApproximateUnique.PerKey(size=16)
+    self.assertEqual(result.element_type, typehints.Tuple[str, int])
+
+    bad_pc = p | 'BadCreate' >> Create([1, 2]).with_output_types(int)
+    with self.assertRaises(TypeCheckError):
+      _ = bad_pc | 'BadPerKey' >> beam.ApproximateUnique.PerKey(size=16)
 
 
 class ApproximateQuantilesTest(unittest.TestCase):
@@ -618,6 +631,34 @@ class ApproximateQuantilesTest(unittest.TestCase):
     data = DisplayData.create_from(transform)
     expected_items = self._display_data_matcher(transform)
     hc.assert_that(data.items, hc.contains_inanyorder(*expected_items))
+
+  def test_quantiles_per_key_type_hints(self):
+    p = beam.Pipeline()
+    pc = p | Create([('a', 1),
+                     ('b', 2)]).with_output_types(typehints.Tuple[str, int])
+    result = pc | beam.ApproximateQuantiles.PerKey(3)
+    self.assertEqual(
+        result.element_type, typehints.Tuple[str, typehints.List[int]])
+
+    weighted_pc = p | 'WeightedCreate' >> Create([
+        ('a', (1, 2.0))
+    ]).with_output_types(typehints.Tuple[str, typehints.Tuple[int, float]])
+    weighted_result = weighted_pc | 'WeightedPerKey' >> (
+        beam.ApproximateQuantiles.PerKey(3, weighted=True))
+    self.assertEqual(
+        weighted_result.element_type, typehints.Tuple[str, typehints.List[int]])
+
+    batched_pc = p | 'BatchedCreate' >> Create([
+        ('a', [1, 2])
+    ]).with_output_types(typehints.Tuple[str, typehints.List[int]])
+    batched_result = batched_pc | 'BatchedPerKey' >> (
+        beam.ApproximateQuantiles.PerKey(3, input_batched=True))
+    self.assertEqual(
+        batched_result.element_type, typehints.Tuple[str, typehints.List[int]])
+
+    bad_pc = p | 'BadCreate' >> Create([1, 2]).with_output_types(int)
+    with self.assertRaises(TypeCheckError):
+      _ = bad_pc | 'BadPerKey' >> beam.ApproximateQuantiles.PerKey(3)
 
 
 def _build_quantilebuffer_test_data():
