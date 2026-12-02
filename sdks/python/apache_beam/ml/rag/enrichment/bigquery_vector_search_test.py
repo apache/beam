@@ -15,10 +15,13 @@
 # limitations under the License.
 #
 
+import datetime
 import json
 import re
 import unittest
 from unittest import mock
+
+import numpy as np
 
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
@@ -227,6 +230,7 @@ class MetadataRestrictionTemplateTest(unittest.TestCase):
         ('lang = "{v}"', 'say "hi"', 'lang = "say \\"hi\\""'),
         ("lang = '{v}'", 'a\\b', "lang = 'a\\\\b'"),
         ("lang = '{v}'", 'a\nb', "lang = 'a\\nb'"),
+        ("d = '{v}'", datetime.date(2024, 1, 2), "d = '2024-01-02'"),
     ]
     for template, value, expected in cases:
       with self.subTest(value=value):
@@ -236,18 +240,22 @@ class MetadataRestrictionTemplateTest(unittest.TestCase):
     # Regression guard: expected to pass with and without the change.
     self.assertEqual(
         self._restrict(
-            'price >= {a} AND price < {b} AND ok = {c}', a=1, b='2.5', c=True),
-        'price >= 1 AND price < 2.5 AND ok = True')
+            'price >= {a} AND price < {b} AND ok = {c} AND n = {d}',
+            a=1,
+            b='2.5',
+            c=True,
+            d=np.int64(7)),
+        'price >= 1 AND price < 2.5 AND ok = True AND n = 7')
 
   def test_unquoted_placeholders_require_numeric_values(self):
     self.assertEqual(self._restrict('price > 0 -{v}', v=-3), 'price > 0 -(-3)')
-    for value in ['en', '1 OR x', float('nan')]:
+    for value in ['en', '1 OR x', float('nan'), 'FALſE', '٣']:
       with self.subTest(value=value):
         with self.assertRaises(ValueError):
           self._restrict('price > {v}', v=value)
 
   def test_unsupported_values_and_contexts_raise(self):
-    for value in [['en'], {'k': 'v'}, None, b'en']:
+    for value in [None, b'en']:
       with self.subTest(value=value):
         with self.assertRaises(ValueError):
           self._restrict("lang = '{v}'", v=value)

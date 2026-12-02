@@ -17,7 +17,6 @@
 
 import json
 import logging
-import math
 import re
 import string
 from collections import defaultdict
@@ -35,7 +34,8 @@ from apache_beam.transforms.enrichment import EnrichmentSourceHandler
 
 _LOGGER = logging.getLogger(__name__)
 
-_NUMERIC_LITERAL_RE = re.compile(r'[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?')
+_NUMERIC_LITERAL_RE = re.compile(
+    r'[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?', re.ASCII)
 _STRING_ESCAPES = {
     '\\': '\\\\', "'": "\\'", '"': '\\"', '\n': '\\n', '\r': '\\r'
 }
@@ -78,10 +78,10 @@ def _render_restriction_template(
     template: str, metadata: dict[str, Any]) -> str:
   """Formats template like str.format, rendering values as SQL literals.
 
-  Values inside '...' or "..." are escaped as string contents. Values outside
-  quotes must render as a number or boolean; negative numbers are wrapped in
-  parentheses. Values must be str, int, float (finite) or bool. Anything else
-  raises ValueError.
+  Values inside '...' or "..." are escaped as string contents (None and bytes
+  are rejected). Values outside quotes must render as a finite number or
+  boolean; negative numbers are wrapped in parentheses. Comments, backticks
+  and triple quotes raise ValueError.
   """
   formatter = string.Formatter()
   parts = []
@@ -92,17 +92,16 @@ def _render_restriction_template(
     if field is None:
       continue
     value, _ = formatter.get_field(field, (), metadata)
-    if not isinstance(value, (str, int, float)) or (isinstance(value, float) and
-                                                    not math.isfinite(value)):
-      raise ValueError(f'Unsupported value type for {field!r}.')
     text = formatter.format_field(
         formatter.convert_field(value, conversion), spec or '')
     if quote in ("'", '"'):
+      if value is None or isinstance(value, bytes):
+        raise ValueError(f'Unsupported value type for {field!r}.')
       parts.append(_escape_string_literal(text))
     elif quote:
       raise ValueError(f'Placeholder {field!r} inside backticks.')
-    elif _NUMERIC_LITERAL_RE.fullmatch(text) or text.upper() in ('TRUE',
-                                                                 'FALSE'):
+    elif _NUMERIC_LITERAL_RE.fullmatch(text) or (text.isascii() and text.upper()
+                                                 in ('TRUE', 'FALSE')):
       parts.append(f'({text})' if text.startswith('-') else text)
     else:
       raise ValueError(f'Unquoted placeholder {field!r} must be a number.')
