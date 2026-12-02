@@ -35,6 +35,7 @@ from apache_beam.transforms import MapTuple
 from apache_beam.transforms import WindowInto
 from apache_beam.transforms import combiners
 from apache_beam.transforms import core
+from apache_beam.transforms import timeutil
 from apache_beam.transforms.core import Windowing
 from apache_beam.transforms.trigger import AccumulationMode
 from apache_beam.transforms.trigger import AfterCount
@@ -384,6 +385,54 @@ class WindowTest(unittest.TestCase):
     self.assertEqual(u, IntervalWindow(10, 40))
     self.assertEqual(u.start, Timestamp(10))
     self.assertEqual(u.end, Timestamp(40))
+
+  def test_interval_window_from_micros_and_equal_end_lt(self):
+    w_pos = IntervalWindow.from_micros(1_500_000, 2_500_000)
+    self.assertEqual(w_pos, IntervalWindow(1.5, 2.5))
+    self.assertEqual(w_pos.start, Timestamp(micros=1_500_000))
+    self.assertEqual(w_pos.end, Timestamp(micros=2_500_000))
+
+    w_neg = IntervalWindow.from_micros(-2_000_000, 500_000)
+    self.assertEqual(w_neg, IntervalWindow(-2, 0.5))
+
+    w_a = IntervalWindow(5, 20)
+    w_b = IntervalWindow(10, 20)
+    self.assertNotEqual(hash(w_a), hash(w_b))
+    self.assertEqual(w_a < w_b, hash(w_a) < hash(w_b))
+    self.assertEqual(w_b < w_a, hash(w_b) < hash(w_a))
+    self.assertNotEqual(w_a < w_b, w_b < w_a)
+    self.assertFalse(w_a < w_a)
+    self.assertTrue(w_a < GlobalWindow())
+
+  def test_global_windows_windowed_value_at_end_of_window(self):
+    wv = GlobalWindows.windowed_value_at_end_of_window('val')
+    self.assertEqual(wv.value, 'val')
+    self.assertEqual(wv.timestamp, GlobalWindow().max_timestamp())
+    self.assertEqual(wv.windows, (GlobalWindow(), ))
+
+  def test_timestamp_combiner_get_impl(self):
+    window_fn = FixedWindows(10)
+    self.assertIsInstance(
+        TimestampCombiner.get_impl(TimestampCombiner.OUTPUT_AT_EOW, window_fn),
+        timeutil.OutputAtEndOfWindowImpl)
+    self.assertIsInstance(
+        TimestampCombiner.get_impl(
+            TimestampCombiner.OUTPUT_AT_EARLIEST, window_fn),
+        timeutil.OutputAtEarliestInputTimestampImpl)
+    self.assertIsInstance(
+        TimestampCombiner.get_impl(
+            TimestampCombiner.OUTPUT_AT_LATEST, window_fn),
+        timeutil.OutputAtLatestInputTimestampImpl)
+    earliest_transformed = TimestampCombiner.get_impl(
+        TimestampCombiner.OUTPUT_AT_EARLIEST_TRANSFORMED, window_fn)
+    self.assertIsInstance(
+        earliest_transformed,
+        timeutil.OutputAtEarliestTransformedInputTimestampImpl)
+    self.assertIs(earliest_transformed.window_fn, window_fn)
+
+    with self.assertRaisesRegex(ValueError,
+                                r'Invalid TimestampCombiner: INVALID\.'):
+      TimestampCombiner.get_impl('INVALID', window_fn)
 
 
 class RunnerApiTest(unittest.TestCase):
