@@ -116,6 +116,7 @@
 * (Go) Added pass-through registration for fixed and variable length string and bytes logical types ([#39684](https://github.com/apache/beam/issues/39684)).
 * (Java) Added `LogElements.stdout()`, which prints elements with `System.out.println` instead of logging them through SLF4J, so they still show up when no SLF4J provider is on the classpath ([#41573](https://github.com/apache/beam/pull/41573)).
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
+* (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
 
 ### Performance
 
