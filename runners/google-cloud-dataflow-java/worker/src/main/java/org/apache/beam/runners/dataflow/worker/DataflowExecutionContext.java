@@ -77,9 +77,8 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
 
   private final CounterFactory counterFactory;
   private final MetricsContainerRegistry<?> metricsContainerRegistry;
-  private final ExecutionStateTracker executionStateTracker;
+  private final DataflowExecutionStateTracker executionStateTracker;
   protected final DataflowExecutionStateRegistry executionStateRegistry;
-  private final ScopedProfiler scopedProfiler;
   // Desired limit on amount of data sinked. Cumulative
   // across all the sinks, when there are more than one sinks.
   private final long sinkByteLimit;
@@ -96,10 +95,6 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
     this.executionStateTracker = executionStateTracker;
     this.executionStateRegistry = executionStateRegistry;
     this.sinkByteLimit = sinkByteLimit;
-    this.scopedProfiler =
-        executionStateTracker != null
-            ? executionStateTracker.getScopedProfiler()
-            : ScopedProfiler.disabled();
   }
 
   // Created step contexts, keyed by step name
@@ -251,7 +246,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         metricsContainer,
         executionStateTracker,
         executionStateRegistry,
-        scopedProfiler);
+        executionStateTracker.getScopedProfiler());
   }
 
   protected MetricsContainerRegistry<?> getMetricsContainerRegistry() {

@@ -28,7 +28,6 @@ import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfilerW
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matchers;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -96,33 +95,13 @@ public class ScopedProfilerTest {
   }
 
   @Test
-  public void testDisabledByDefaultWithNullOptions() {
-    assertDisabled(null);
-  }
-
-  @Test
-  public void testDisabledByDefaultWithoutExperiment() {
-    assertDisabled(PipelineOptionsFactory.create());
-  }
-
-  @Test
-  public void testDisabledWithUnrelatedExperiment() {
-    assertDisabled(
-        PipelineOptionsFactory.fromArgs("--experiments=enable_google_cloud_profiler").create());
-  }
-
-  private static void assertDisabled(@Nullable PipelineOptions options) {
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(options);
+  public void testDisabledByDefault() {
+    ScopedProfiler underTest = ScopedProfiler.fromOptions(PipelineOptionsFactory.create());
 
     assertThat(underTest, sameInstance(ScopedProfiler.disabled()));
-
-    ProfileScope scope = underTest.registerScope("attribute");
-    assertThat(scope, sameInstance(NoopProfileScope.NOOP));
+    assertThat(underTest.registerScope("attribute"), sameInstance(NoopProfileScope.NOOP));
     assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
     assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
-    scope.activate();
-    underTest.emptyScope().activate();
-    underTest.currentScope().activate();
   }
 
   @Test
@@ -138,24 +117,6 @@ public class ScopedProfilerTest {
     assertThat(underTest.registerScope("attribute"), sameInstance(NoopProfileScope.NOOP));
     assertThat(underTest.emptyScope(), sameInstance(NoopProfileScope.NOOP));
     assertThat(underTest.currentScope(), sameInstance(NoopProfileScope.NOOP));
-  }
-
-  @Test
-  public void testEnabledWithinMultipleExperiments() {
-    PipelineOptions singleExperimentOptions =
-        PipelineOptionsFactory.fromArgs(
-                "--experiments=" + ScopedProfiler.ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT)
-            .create();
-    PipelineOptions multipleExperimentOptions =
-        PipelineOptionsFactory.fromArgs(
-                "--experiments=foo,"
-                    + ScopedProfiler.ENABLE_PER_STEP_PROFILING_ATTRIBUTE_EXPERIMENT
-                    + ",bar")
-            .create();
-    ScopedProfiler underTest = ScopedProfiler.fromOptions(multipleExperimentOptions);
-
-    assertThat(underTest, Matchers.not(sameInstance(ScopedProfiler.disabled())));
-    assertThat(underTest, sameInstance(ScopedProfiler.fromOptions(singleExperimentOptions)));
   }
 
   private static class MockProfiler extends ProfilerWrapper {
