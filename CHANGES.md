@@ -157,6 +157,7 @@
 
 ## Bugfixes
 
+* [Beam SQL] Fixed host lookups failing with `ServiceConfigurationError` on Java 18+ when the Beam SQL JDBC JAR (`beam-sdks-java-extensions-sql-jdbc`) is used on a plain classpath, for example as a JDBC driver. The JAR is now Multi-Release ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).
