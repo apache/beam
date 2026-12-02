@@ -112,7 +112,7 @@ information as the `op` column above, spelled out as `INSERT`, `UPDATE_BEFORE`, 
 `DELETE`.
 
 From there, you can send each change wherever it needs to go. To apply the changes to another
-Iceberg table, use Beam's [CDC sink](/blog/iceberg-cdc-sink/). You can also choose where to start
+Iceberg table, use Beam's CDC sink. You can also choose where to start
 and stop reading, by snapshot or by time. The quickstart's
 [options table](/documentation/io/built-in/iceberg-cdc/#options) lists them all.
 
@@ -144,9 +144,8 @@ to add one.
 You can use the CDC source starting with the Beam SDK 2.79.0 version, in Java, Python, YAML and
 Beam SQL. It works with tables in format v2 or v3.
 
-Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. To see the
-source and sink working together, read
-[Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/).
+Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**, which uses the
+source and sink together.
 
 We'd love to hear how you use this feature. Tell us on the
 [user mailing list](/community/contact-us/) or open an issue on

@@ -29,8 +29,8 @@ We'll work with two pieces:
   batch or streaming.
 * The **Iceberg CDC sink** applies those changes to another table by primary key, via merge-on-read.
 
-For the why and how behind it, read
-[Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/).
+For the why and how behind the source, read
+[Read an Iceberg table's change stream with Apache Beam](/blog/iceberg-cdc-source/).
 
 {{< language-switcher sql java py yaml >}}
 
@@ -906,7 +906,7 @@ And for the sink, when `mode` is `merge-on-read`:
 
 ## Learn more
 
-* [Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/)
+* [Read an Iceberg table's change stream with Apache Beam](/blog/iceberg-cdc-source/)
 * [Iceberg CDC sink design doc](https://s.apache.org/beam-iceberg-cdc-sink)
 * [Apache Iceberg I/O connector](/documentation/io/built-in/iceberg/)
 * [IcebergIO Javadoc](https://beam.apache.org/releases/javadoc/{{< param release_latest >}}/org/apache/beam/sdk/io/iceberg/IcebergIO.html)
