@@ -128,6 +128,7 @@
 * (Python) Optimized core combiners: `ToListCombineFn` and `ConcatListCombineFn` replace quadratic `sum(accumulators, [])` merges with linear `itertools.chain.from_iterable` (and in-place `extend()` in `ConcatListCombineFn.add_input`); `CountCombineFn.add_inputs` uses O(1) `len()` for `Sized` inputs; and `TopCombineFn`/`SampleCombineFn` operate directly on the underlying heap ([#41062](https://github.com/apache/beam/pull/41062)).
 * (Python) `WriteImpl._expand_bounded` (used by bounded file sinks such as `WriteToText`, `WriteToAvro`, `WriteToParquet`, and `WriteToTFRecord`) now skips the redundant per-element `WindowInto(GlobalWindows())` pass when the upstream `PCollection` already uses the default global windowing strategy ([#40911](https://github.com/apache/beam/pull/40911)).
 * (Java) Added support for `--experiments=java_gc=<GC>` (`UseParallelGC`, `UseG1GC`, or `UseZGC`; defaults to `UseParallelGC`) in the portable Java SDK harness container, enabling alternative JVM garbage collectors on memory-constrained workers ([#41029](https://github.com/apache/beam/pull/41029)).
+* [Beam SQL] `beam-sql.sh` now starts the shell from the JARs in Maven's local repository instead of first repacking them into one uber JAR, which makes the first start several times faster. `--uber-jar` builds the self-contained JAR as before ([#41872](https://github.com/apache/beam/pull/41872)).
 
 ## Breaking Changes
 
@@ -157,6 +158,7 @@
 
 ## Bugfixes
 
+* [Beam SQL] Fixed host lookups failing with `ServiceConfigurationError` on Java 18+ when the Beam SQL JDBC JAR (`beam-sdks-java-extensions-sql-jdbc`) is used on a plain classpath, for example as a JDBC driver. The JAR is now Multi-Release ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).

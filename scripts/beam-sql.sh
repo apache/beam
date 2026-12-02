@@ -17,14 +17,14 @@
 # under the License.
 
 # A simple launcher for the Apache Beam SQL Shell.
-# This script builds a self-contained JAR with all dependencies using Maven,
-# which correctly handles service loading for IOs, and caches the JAR.
+# This script uses Maven to download the shell and its dependencies, and caches their
+# classpath. With --uber-jar, it builds and caches a self-contained JAR instead.
 set -e # Exit immediately if a command exits with a non-zero status.
 
 # --- Configuration ---
 DEFAULT_BEAM_VERSION="2.79.0"
 MAIN_CLASS="org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine"
-# Directory to store cached executable JAR files
+# Directory to store cached classpaths and executable JAR files
 CACHE_DIR="${HOME}/.beam/cache"
 
 # Maven Wrapper Configuration
@@ -36,6 +36,8 @@ MAVEN_DISTRIBUTION_URL="https://repo.maven.apache.org/maven2/org/apache/maven/ap
 
 # Maven Plugin Configuration
 MAVEN_SHADE_PLUGIN_VERSION="3.5.1"
+MAVEN_DEPENDENCY_PLUGIN_VERSION="3.8.1"
+MAVEN_JAR_PLUGIN_VERSION="3.3.0"
 ICEBERG_VERSION="${ICEBERG_VERSION:-1.12.0}"
 BIGDATAOSS_GCS_CONNECTOR_VERSION="${BIGDATAOSS_GCS_CONNECTOR_VERSION:-4.0.4}"
 APACHE_SNAPSHOT_REPOSITORY_URL="https://repository.apache.org/content/repositories/snapshots/"
@@ -132,7 +134,7 @@ function normalize_beam_version() {
 }
 
 function usage() {
-  echo "Usage: $0 [--version <beam_version>] [--runner <runner_name>] [--io <io_connector>] [--list-versions] [--list-ios] [--list-runners] [--debug] [-h|--help]"
+  echo "Usage: $0 [--version <beam_version>] [--runner <runner_name>] [--io <io_connector>] [--uber-jar] [--list-versions] [--list-ios] [--list-runners] [--debug] [-h|--help]"
   echo ""
   echo "A self-contained launcher for the Apache Beam SQL Shell."
   echo ""
@@ -150,6 +152,9 @@ function usage() {
   echo "              influxdb, jdbc, jms, json, kafka, kinesis, kudu, mongodb, mqtt, neo4j,"
   echo "              parquet, pulsar, rabbitmq, redis, singlestore, snowflake, solace, solr,"
   echo "              sparkreceiver, splunk, synthetic, thrift, tika, xml"
+  echo "  --uber-jar  Build a self-contained JAR with all dependencies, as earlier versions of"
+  echo "              this script did, instead of running from Maven's local repository."
+  echo "              The first build takes a few minutes."
   echo "  --list-versions      List all available Beam versions from Maven Central and exit."
   echo "  --list-ios           List all available IO connectors from Maven Central and exit."
   echo "  --list-runners       List all available runners and exit."
@@ -331,12 +336,14 @@ IO_CONNECTORS=()
 BEAM_RUNNER="direct"
 SQLLINE_ARGS=()
 DEBUG_MODE=false
+UBER_JAR=false
 
 while [[ "$#" -gt 0 ]]; do
   case $1 in
     --version) BEAM_VERSION="$2"; normalize_beam_version; shift ;;
     --runner) BEAM_RUNNER=$(echo "$2" | tr '[:upper:]' '[:lower:]'); shift ;;
     --io) IO_CONNECTORS+=("$2"); shift ;;
+    --uber-jar) UBER_JAR=true ;;
     --list-versions) list_versions; exit 0 ;;
     --list-ios) list_ios; exit 0 ;;
     --list-runners) list_runners; exit 0 ;;
@@ -373,19 +380,41 @@ if [ ${#IO_CONNECTORS[@]} -gt 0 ]; then
   echo "    Including IOs: ${IO_CONNECTORS[*]}"
 fi
 
-# --- Dependency Resolution & JAR Caching ---
+# --- Dependency Resolution & Caching ---
 
-# Create a unique key for the configuration to use as a cache filename.
+# Create a unique key for the configuration to use in cache filenames.
 sorted_ios_str=$(printf "%s\n" "${IO_CONNECTORS[@]}" | sort | tr '\n' '-' | sed 's/-$//')
-CACHE_KEY="beam-${BEAM_VERSION}_runner-${BEAM_RUNNER}_ios-${sorted_ios_str}.jar"
-CACHE_FILE="${CACHE_DIR}/${CACHE_KEY}"
+CACHE_KEY="beam-${BEAM_VERSION}_runner-${BEAM_RUNNER}_ios-${sorted_ios_str}"
+# The self-contained JAR from --uber-jar. Earlier versions of this script always built it.
+CACHE_FILE="${CACHE_DIR}/${CACHE_KEY}.jar"
+# Otherwise, the classpath of the shell's JARs in Maven's local repository.
+CLASSPATH_FILE="${CACHE_DIR}/${CACHE_KEY}.classpath"
+DNSJAVA_JAR="${CACHE_DIR}/${CACHE_KEY}_dnsjava.jar"
 
-# Check if a cached JAR already exists for this configuration.
+# Whether the classpath is cached, and Maven's local repository still has all of its files.
+function classpath_cached() {
+  local entries entry
+  [ -s "${CLASSPATH_FILE}" ] || return 1
+  IFS=: read -r -a entries < "${CLASSPATH_FILE}"
+  for entry in "${entries[@]}"; do
+    [ -f "${entry}" ] || return 1
+  done
+}
+
 if [ -f "${CACHE_FILE}" ]; then
   echo "✅ Found cached executable JAR. Skipping build."
   CP="${CACHE_FILE}"
+elif [ "${UBER_JAR}" = false ] && classpath_cached; then
+  echo "✅ Found cached classpath. Skipping dependency resolution."
+  CP=$(cat "${CLASSPATH_FILE}")
 else
-  echo "🔎 No cache found. Building executable JAR (this might take a moment on first run)..."
+  if [ "${UBER_JAR}" = true ]; then
+    echo "🔎 No cache found. Building executable JAR (this might take a moment on first run)..."
+  elif [ -f "${CLASSPATH_FILE}" ]; then
+    echo "🔎 Some cached dependencies are gone from Maven's local repository. Resolving them again..."
+  else
+    echo "🔎 No cache found. Resolving dependencies (this might take a moment on first run)..."
+  fi
 
   # --- Dynamic POM Generation ---
   POM_FILE="${WORK_DIR}/pom.xml"
@@ -429,7 +458,7 @@ EOL
     add_beam_dependency "${RUNNER_ARTIFACT}"
   fi
 
-# Complete the POM with the build section for the maven-shade-plugin
+# Complete the POM with the build sections for the maven-jar-plugin and the maven-shade-plugin
 cat >> "${POM_FILE}" << EOL
     </dependencies>
     <repositories>
@@ -450,6 +479,18 @@ cat >> "${POM_FILE}" << EOL
     </properties>
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>${MAVEN_JAR_PLUGIN_VERSION}</version>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <Multi-Release>true</Multi-Release>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
@@ -488,28 +529,56 @@ cat >> "${POM_FILE}" << EOL
 </project>
 EOL
 
-  # Use `mvn package` to build the uber JAR.
-  ${MAVEN_CMD} -f "${POM_FILE}" -q --batch-mode package
+  if [ "${UBER_JAR}" = true ]; then
+    # Use `mvn package` to build the uber JAR.
+    ${MAVEN_CMD} -f "${POM_FILE}" -q --batch-mode package
 
-  UBER_JAR_PATH="${WORK_DIR}/target/beam-sql-shell-runner-1.0.jar"
+    UBER_JAR_PATH="${WORK_DIR}/target/beam-sql-shell-runner-1.0.jar"
 
-  # Check if build was successful before caching
-  if [ ! -f "${UBER_JAR_PATH}" ]; then
-    echo "❌ Maven build failed. The uber JAR was not created." >&2
-    exit 1
+    # Check if build was successful before caching
+    if [ ! -f "${UBER_JAR_PATH}" ]; then
+      echo "❌ Maven build failed. The uber JAR was not created." >&2
+      exit 1
+    fi
+
+    # Copy the newly built JAR to our cache directory.
+    cp "${UBER_JAR_PATH}" "${CACHE_FILE}"
+    CP="${CACHE_FILE}"
+    echo "💾 JAR built and cached for future use."
+  else
+    # List the JARs that Maven downloaded, rather than copying them all into one JAR. Snapshots
+    # are listed by their timestamped file names, which later downloads don't overwrite.
+    #
+    # The JDBC JAR of earlier Beam releases isn't Multi-Release. Its dnsjava registers a DNS
+    # resolver provider that only exists in META-INF/versions, so on Java 18+ the JVM can't load
+    # it, and every host lookup fails. A copy of the provider goes in a small Multi-Release JAR at
+    # the end of the classpath, where it can only add classes that no other JAR has.
+    DEPENDENCY_PLUGIN="org.apache.maven.plugins:maven-dependency-plugin:${MAVEN_DEPENDENCY_PLUGIN_VERSION}"
+    ${MAVEN_CMD} -f "${POM_FILE}" -q --batch-mode \
+      -Daether.artifactResolver.snapshotNormalization=false \
+      "${DEPENDENCY_PLUGIN}:build-classpath" -DincludeScope=runtime \
+      -Dmdep.outputFile="${WORK_DIR}/classpath" \
+      "${DEPENDENCY_PLUGIN}:unpack" \
+      -Dartifact="org.apache.beam:beam-sdks-java-extensions-sql-jdbc:${BEAM_VERSION}" \
+      -Dmdep.unpack.includes='META-INF/versions/*/org/xbill/**' \
+      -DoutputDirectory="${WORK_DIR}/target/classes" \
+      "org.apache.maven.plugins:maven-jar-plugin:${MAVEN_JAR_PLUGIN_VERSION}:jar"
+    cp "${WORK_DIR}/target/beam-sql-shell-runner-1.0.jar" "${DNSJAVA_JAR}"
+    CP="$(cat "${WORK_DIR}/classpath"):${DNSJAVA_JAR}"
+    printf '%s\n' "${CP}" > "${CLASSPATH_FILE}.$$"
+    mv "${CLASSPATH_FILE}.$$" "${CLASSPATH_FILE}"
+    echo "💾 Classpath cached for future use."
   fi
-
-  # Copy the newly built JAR to our cache directory.
-  cp "${UBER_JAR_PATH}" "${CACHE_FILE}"
-  CP="${CACHE_FILE}"
-  echo "💾 JAR built and cached for future use."
 fi
 
 # --- Launch Shell ---
 echo "✅ Dependencies ready. Launching Beam SQL Shell..."
 echo "----------------------------------------------------"
 
-java -cp "${CP}" "${MAIN_CLASS}" "${SQLLINE_ARGS[@]}"
+# The classpath can be too long for one command-line argument, so it goes in an argument file.
+JAVA_ARGS_FILE="${WORK_DIR}/java-args"
+printf -- '-cp "%s"\n' "$(printf '%s' "${CP}" | sed 's/[\\"]/\\&/g')" > "${JAVA_ARGS_FILE}"
+java @"${JAVA_ARGS_FILE}" "${MAIN_CLASS}" "${SQLLINE_ARGS[@]}"
 
 echo "----------------------------------------------------"
 echo "👋 Exited Beam SQL Shell."
