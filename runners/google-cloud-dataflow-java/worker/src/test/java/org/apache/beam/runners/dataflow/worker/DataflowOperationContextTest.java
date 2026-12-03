@@ -53,6 +53,7 @@ import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingInitializer;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -135,7 +136,8 @@ public class DataflowOperationContextTest {
               NameContextsForTests.nameContextForTest(),
               metricsContainer,
               stateTracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
 
       // MapTaskExecutor ensures we start in the "other" (outside of a step) state.
       stateTracker.enterState(otherState);
@@ -278,7 +280,8 @@ public class DataflowOperationContextTest {
               NameContextsForTests.nameContextForTest(),
               metricsContainer,
               streamingTracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
 
       Closeable start = streamingOp.enterStart();
       Closeable process = streamingOp.enterProcess();
@@ -356,7 +359,8 @@ public class DataflowOperationContextTest {
               NameContextsForTests.nameContextForTest(),
               metricsContainer,
               spyTracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
       try (Closeable c = op.enterProcess()) {
         assertThat(spyTracker.getCurrentState(), sameInstance(processState));
       }
@@ -381,10 +385,20 @@ public class DataflowOperationContextTest {
 
       DataflowOperationContext namedOp =
           new DataflowOperationContext(
-              counterFactory, namedStep, metricsContainer, streamingTracker, stateRegistry);
+              counterFactory,
+              namedStep,
+              metricsContainer,
+              streamingTracker,
+              stateRegistry,
+              ScopedProfiler.disabled());
       DataflowOperationContext unnamedOp =
           new DataflowOperationContext(
-              counterFactory, unnamedStep, metricsContainer, streamingTracker, stateRegistry);
+              counterFactory,
+              unnamedStep,
+              metricsContainer,
+              streamingTracker,
+              stateRegistry,
+              ScopedProfiler.disabled());
 
       // Standalone null-userName step reuses its Closeable without setting active metadata.
       Closeable firstUnnamed;
@@ -440,14 +454,16 @@ public class DataflowOperationContextTest {
               NameContext.create("STAGE", "origA", "sysA", "SharedUserStep"),
               metricsContainer,
               streamingTracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
       DataflowOperationContext opB =
           new DataflowOperationContext(
               counterFactory,
               NameContext.create("STAGE", "origB", "sysB", "SharedUserStep"),
               metricsContainer,
               streamingTracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
 
       try (Closeable c = opA.enterProcess()) {}
       try (Closeable c = opB.enterProcess()) {}
@@ -478,7 +494,8 @@ public class DataflowOperationContextTest {
               NameContextsForTests.nameContextForTest(),
               metricsContainer,
               tracker,
-              stateRegistry);
+              stateRegistry,
+              ScopedProfiler.disabled());
       Closeable first = op.enterProcess();
       first.close();
       Closeable second = op.enterProcess();
@@ -497,7 +514,8 @@ public class DataflowOperationContextTest {
           NameContextsForTests.nameContextForTest(),
           metricsContainer,
           null,
-          stateRegistry);
+          stateRegistry,
+          ScopedProfiler.disabled());
 
       // Mock registry returning null processElementState should not throw in the constructor.
       DataflowExecutionStateRegistry nullStateRegistry = mock(DataflowExecutionStateRegistry.class);
@@ -513,7 +531,29 @@ public class DataflowOperationContextTest {
           NameContextsForTests.nameContextForTest(),
           metricsContainer,
           streamingTracker,
-          nullStateRegistry);
+          nullStateRegistry,
+          ScopedProfiler.disabled());
+    }
+
+    @Test
+    public void explicitScopedProfilerRegistersScope() {
+      DataflowExecutionStateRegistry freshRegistry = new BatchModeExecutionStateRegistry();
+      ScopedProfiler mockProfiler = mock(ScopedProfiler.class);
+      ProfileScope customScope = mock(ProfileScope.class);
+      when(mockProfiler.registerScope(NameContextsForTests.nameContextForTest().originalName()))
+          .thenReturn(customScope);
+
+      DataflowOperationContext freshContext =
+          new DataflowOperationContext(
+              counterFactory,
+              NameContextsForTests.nameContextForTest(),
+              metricsContainer,
+              stateTracker,
+              freshRegistry,
+              mockProfiler);
+
+      freshContext.enterProcess();
+      verify(customScope).activate();
     }
   }
 
@@ -556,7 +596,7 @@ public class DataflowOperationContextTest {
               null /* requestingStepName */,
               null /* inputIndex */,
               null /* metricsContainer */,
-              ScopedProfiler.INSTANCE.emptyScope(),
+              NoopProfileScope.NOOP,
               clock) {
             @Override
             public @Nullable CounterUpdate extractUpdate(boolean isFinalUpdate) {
