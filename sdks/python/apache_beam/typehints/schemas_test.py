@@ -798,6 +798,14 @@ class SchemaTest(unittest.TestCase):
         named_fields_from_element_type(union_type), [('common', str),
                                                      ('unique', Any)])
 
+  def test_atomic_value_to_runner_api_unrecognized_type(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        f'Unrecognized atomic_type {schema_pb2.UNSPECIFIED} '
+        'when encoding value bad'):
+      schemas.SchemaTranslation().atomic_value_to_runner_api(
+          schema_pb2.UNSPECIFIED, 'bad')
+
 
 class ParameterizedTimestampTest(unittest.TestCase):
   def test_urn(self):

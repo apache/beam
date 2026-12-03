@@ -220,6 +220,21 @@ class BatchDoFnTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, r'NoInputAnnotation.process_batch'):
       _ = pc | beam.ParDo(NoInputAnnotation())
 
+  def test_infer_batch_converters_missing_input_batch_type(self):
+    class NoneInputBatchTypeDoFn(beam.DoFn):
+      def process_batch(self, batch, *args, **kwargs):
+        yield batch
+
+      def get_input_batch_type(self, input_element_type):
+        return None
+
+    pardo = beam.ParDo(NoneInputBatchTypeDoFn())
+    with self.assertRaisesRegex(
+        TypeError,
+        r'process_batch method on .*NoneInputBatchTypeDoFn.* '
+        'does not have an input type annotation'):
+      pardo.infer_batch_converters(int)
+
   def test_unsupported_dofn_param_raises(self):
     class BadParam(beam.DoFn):
       @no_type_check

@@ -127,7 +127,7 @@ class TrivialRunner(runner.PipelineRunner):
     else:
       raise RuntimeError(
           f"Unsupported transform {transform_id}"
-          " of type {transform_proto.spec.urn}")
+          f" of type {transform_proto.spec.urn}")
 
   def execute_executable_stage(self, transform_proto, execution_state):
     # Stage here is like a mini pipeline, with PTransforms, PCollections, etc.
