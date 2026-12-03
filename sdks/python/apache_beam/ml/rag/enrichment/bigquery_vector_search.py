@@ -17,6 +17,7 @@
 
 import json
 import logging
+import math
 import re
 import string
 from collections import defaultdict
@@ -327,9 +328,13 @@ class BigQueryVectorSearchParameters:
       for idx, item in group_items:
         if not item.dense_embedding:
           raise ValueError(f"Item {item.id} missing embedding")
+        embedding = [float(x) for x in item.dense_embedding]
+        # nan/inf would render as bare identifiers in SQL.
+        if not all(math.isfinite(x) for x in embedding):
+          raise ValueError(f"Item {item.id} has non-finite embedding values")
         embedding_str = (
             f"SELECT {idx} as idx, "
-            f"{[float(x) for x in item.dense_embedding]} "
+            f"{embedding} "
             f"as embedding")
         embedding_unions.append(embedding_str)
       group_embeddings = " UNION ALL ".join(embedding_unions)

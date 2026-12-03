@@ -192,6 +192,12 @@ class BigQueryVectorSearchQueryTest(unittest.TestCase):
     self.assertIn('SELECT 2 as idx', query)
     self.assertIn('GROUP BY query.idx', query)
 
+  def test_non_finite_embedding_values_raise(self):
+    for value in [float('nan'), float('inf'), float('-inf')]:
+      with self.subTest(value=value):
+        with self.assertRaisesRegex(ValueError, 'non-finite'):
+          _params().format_query([_item(value=value)])
+
   def test_handler_maps_results_by_batch_position(self):
     items = [_item('dup', value=0.1), _item('dup', value=0.9), _item('other')]
 
