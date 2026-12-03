@@ -594,6 +594,29 @@ _DEFAULT_FILE_NAME_TEMPLATE = (
     '{shard:05d}-of-{total_shards:05d}'
     '{suffix}{compression}')
 
+# The Gregorian calendar repeats every 400 years.
+_MICROS_PER_400_YEARS = 146097 * 24 * 60 * 60 * 1000000
+
+
+def _format_window_bound(timestamp):
+  """Formats a window bound in the format of datetime.isoformat().
+
+  datetime only supports years 1 to 9999, and window bounds can be outside of
+  this range. For example, GroupByKey and BatchElements give their outputs in
+  the global window the timestamp of the end of the global window, which is in
+  the year 294247.
+  """
+  try:
+    return timestamp.to_utc_datetime().isoformat()
+  except OverflowError:
+    # Format the date that is a whole number of 400-year cycles away and within
+    # the datetime range, then put the actual year back.
+    cycles, micros = divmod(timestamp.micros, _MICROS_PER_400_YEARS)
+    shifted = Timestamp(micros=micros).to_utc_datetime()
+    year = shifted.year + 400 * cycles
+    return '%s%04d%s' % (
+        '-' if year < 0 else '', abs(year), shifted.isoformat()[4:])
+
 
 def _format_shard(
     window, pane, shard_index, total_shards, compression, prefix, suffix):
@@ -613,8 +636,8 @@ def _format_shard(
     kwargs['total_shards'] = int(total_shards)
 
   if window != GlobalWindow():
-    kwargs['start'] = window.start.to_utc_datetime().isoformat()
-    kwargs['end'] = window.end.to_utc_datetime().isoformat()
+    kwargs['start'] = _format_window_bound(window.start)
+    kwargs['end'] = _format_window_bound(window.end)
 
   # TODO(https://github.com/apache/beam/issues/18721): Add support for PaneInfo
   # If the PANE is the ONLY firing in the window, we don't add it.

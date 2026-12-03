@@ -50,6 +50,7 @@ from apache_beam.transforms import trigger
 from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import GlobalWindow
 from apache_beam.transforms.window import IntervalWindow
+from apache_beam.transforms.window import TimestampedValue
 from apache_beam.utils.timestamp import Timestamp
 
 warnings.filterwarnings(
@@ -864,6 +865,41 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
 
       assert_that(result, equal_to([row for row in self.SIMPLE_COLLECTION]))
 
+  def test_write_to_window_outside_datetime_range(self):
+    # GroupByKey and BatchElements give their outputs in the global window the
+    # timestamp of the end of the global window. It is in the year 294247,
+    # which datetime does not support.
+    dir = self._new_tempdir()
+    end_of_global_window = GlobalWindow().max_timestamp()
+
+    def no_colon_file_naming(*args):
+      file_name = fileio.default_file_naming('output')(*args)
+      return file_name.replace(':', '_')
+
+    with TestPipeline() as p:
+      _ = (
+          p
+          | beam.Create(['record'])
+          | beam.Map(lambda x: TimestampedValue(x, end_of_global_window))
+          | beam.WindowInto(FixedWindows(60))
+          | fileio.WriteToFiles(path=dir, file_naming=no_colon_file_naming))
+
+    with TestPipeline() as p:
+      result = (
+          p
+          | fileio.MatchFiles(FileSystems.join(dir, '*'))
+          | fileio.ReadMatches()
+          | beam.Map(
+              lambda f:
+              (os.path.basename(f.metadata.path), f.read_utf8().strip())))
+
+      assert_that(
+          result,
+          equal_to([(
+              'output-294247-01-09T04_00_00-294247-01-09T04_01_00'
+              '-00000-of-00001',
+              'record')]))
+
   def test_write_compressed_files(self):
     # The sink asks for compression in create_metadata. WriteToFiles flushes
     # the sink and then closes the file.
@@ -1235,6 +1271,33 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
         namer(IntervalWindow(0, 100), None, 1, 5, None, None),
         '/path/to/file'
         '-1970-01-01T00:00:00-1970-01-01T00:01:40-00001-of-00005.txt')
+
+  def test_shard_naming_window_outside_datetime_range(self):
+    # datetime only supports years 1 to 9999.
+    namer = fileio.default_file_naming(prefix='file')
+
+    def name(start, end):
+      return namer(IntervalWindow(start, end), None, None, None, None, None)
+
+    # A window near MIN_TIMESTAMP, and the window that FixedWindows(60) assigns
+    # to elements with the timestamp of the end of the global window.
+    self.assertEqual(
+        name(-9223372036860, -9223372036800),
+        'file--290308-12-21T19:59:00--290308-12-21T20:00:00')
+    self.assertEqual(
+        name(9223371950400, 9223371950460),
+        'file-294247-01-09T04:00:00-294247-01-09T04:01:00')
+    # The closest timestamps on each side of the range of datetime.
+    self.assertEqual(
+        name(Timestamp(micros=-62135596800000001), -62135596800),
+        'file-0000-12-31T23:59:59.999999-0001-01-01T00:00:00')
+    self.assertEqual(
+        name(Timestamp(micros=253402300799999999), 253402300800),
+        'file-9999-12-31T23:59:59.999999-10000-01-01T00:00:00')
+    # Years before 0.
+    self.assertEqual(
+        name(-62167219201, -62167219200),
+        'file--0001-12-31T23:59:59-0000-01-01T00:00:00')
 
 
 if __name__ == '__main__':
