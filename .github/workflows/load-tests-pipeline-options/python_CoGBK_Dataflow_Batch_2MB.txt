@@ -18,8 +18,8 @@
 --temp_location=gs://temp-storage-for-perf-tests/loadtests
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_dataflow_batch_cogbk_4_calibration_r2
---influx_measurement=python_batch_cogbk_4_calibration_r2
+--metrics_table=python_dataflow_batch_cogbk_4
+--influx_measurement=python_batch_cogbk_4
 --input_options=''{\\"num_records\\":150000000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":7500,\\"hot_key_fraction\\":1,\\"algorithm\\":\\"lcg\\"}''
 --co_input_options=''{\\"num_records\\":15000000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":7500,\\"hot_key_fraction\\":1,\\"algorithm\\":\\"lcg\\"}''
 --iterations=4
