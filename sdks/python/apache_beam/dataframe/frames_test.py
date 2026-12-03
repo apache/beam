@@ -2561,6 +2561,21 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.std(ddof=3), df)
     self._run_test(lambda df: df.std(ddof=4), df)
 
+  def test_moments_with_na_and_skipna_false(self):
+    # Each test partition holds 4 of these rows, so every NaN shares a
+    # partition with other values.
+    s = pd.Series([np.nan if i % 7 == 0 else float(i**2) for i in range(40)])
+    self._run_test(lambda s: s.var(skipna=False), s)
+    self._run_test(lambda s: s.std(skipna=False), s)
+    self._run_test(lambda s: s.skew(skipna=False), s)
+    self._run_test(lambda s: s.kurt(skipna=False), s)
+    self._run_test(lambda s: s.agg(['var', 'std'], skipna=False), s)
+    self._run_test(lambda s: s.dropna().var(skipna=False), s)
+
+    df = pd.DataFrame({'a': s, 'b': np.arange(40.0)})
+    self._run_test(lambda df: df.var(skipna=False), df)
+    self._run_test(lambda df: df.std(skipna=False), df)
+
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)
     self._run_test(lambda df: df.var(numeric_only=True), GROUPBY_DF)

@@ -3270,8 +3270,9 @@ class BeamModulePlugin implements Plugin<Project> {
         }
         return argList.join(' ')
       }
-      project.ext.toxTask = { name, tox_env, posargs='' ->
-        project.tasks.register(name) {
+      project.ext.toxTask = { name, tox_env, posargs='', cleanupToxEnv=false ->
+        project.tasks.register(name) { task ->
+          task.ext.cleanupToxEnv = cleanupToxEnv
           dependsOn setupVirtualenv
           dependsOn ':sdks:python:sdist'
 
@@ -3305,6 +3306,9 @@ class BeamModulePlugin implements Plugin<Project> {
                 if (testJavaHome) {
                   environment "JAVA_HOME", testJavaHome
                 }
+                if (task.ext.cleanupToxEnv && System.getenv("CLEANUP_TOX_ENV") == null) {
+                  environment "CLEANUP_TOX_ENV", "1"
+                }
                 executable 'sh'
                 args '-c', ". ${project.ext.envdir}/bin/activate && cd ${copiedPyRoot} && scripts/run_tox.sh $actualToxEnv ${packageFilename} '$posargs' "
               }
@@ -3317,6 +3321,9 @@ class BeamModulePlugin implements Plugin<Project> {
               project.exec {
                 if (testJavaHome) {
                   environment "JAVA_HOME", testJavaHome
+                }
+                if (task.ext.cleanupToxEnv && System.getenv("CLEANUP_TOX_ENV") == null) {
+                  environment "CLEANUP_TOX_ENV", "1"
                 }
                 executable 'sh'
                 args '-c', ". ${project.ext.envdir}/bin/activate && cd ${copiedPyRoot} && scripts/run_tox.sh $actualToxEnv '$posargs'"
