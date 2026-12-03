@@ -54,6 +54,7 @@ from typing import Iterable
 from typing import Optional
 
 import apache_beam as beam
+from apache_beam.coders import VarIntCoder
 from apache_beam.io.gcp import bigquery_tools
 from apache_beam.io.gcp.internal.clients import bigquery
 from apache_beam.io.iobase import WatermarkEstimator
@@ -332,6 +333,8 @@ def build_changes_query(
   Returns:
     SQL string.
   """
+  if '`' in table:
+    raise ValueError(f'Invalid table name (contains backtick): {table!r}')
   # Normalize 'project:dataset.table' to 'project.dataset.table'
   table = table.replace(':', '.')
   start_iso = start.to_rfc3339()
@@ -583,7 +586,8 @@ class _ExecuteQueryFn(beam.DoFn):
       change_timestamp_column: str = 'change_timestamp',
       columns: Optional[list[str]] = None,
       row_filter: Optional[str] = None,
-      quota_project_id: Optional[str] = None) -> None:
+      quota_project_id: Optional[str] = None,
+      kms_key: Optional[str] = None) -> None:
     self._table = table
     self._project = project
     self._change_function = change_function
@@ -594,6 +598,7 @@ class _ExecuteQueryFn(beam.DoFn):
     self._columns = columns
     self._row_filter = row_filter
     self._quota_project_id = quota_project_id
+    self._kms_key = kms_key
 
   def setup(self) -> None:
     self._bq_wrapper = bigquery_tools.BigQueryWrapper(
@@ -611,6 +616,7 @@ class _ExecuteQueryFn(beam.DoFn):
         self._project,
         self._temp_dataset,
         location=self._location,
+        kms_key=self._kms_key,
         default_table_expiration_ms=_DEFAULT_TABLE_EXPIRATION_MS)
 
   def process(self, qr: _QueryRange) -> Iterable[_QueryResult]:
@@ -645,6 +651,12 @@ class _ExecuteQueryFn(beam.DoFn):
     reference = bigquery.JobReference(
         jobId=job_id, projectId=self._project, location=self._location)
 
+    # Set per query so tables in a user-supplied temp_dataset are also
+    # encrypted.
+    encryption = (
+        bigquery.EncryptionConfiguration(
+            kmsKeyName=self._kms_key) if self._kms_key else None)
+
     request = bigquery.BigqueryJobsInsertRequest(
         projectId=self._project,
         job=bigquery.Job(
@@ -654,6 +666,7 @@ class _ExecuteQueryFn(beam.DoFn):
                     useLegacySql=False,
                     destinationTable=temp_table_ref,
                     writeDisposition='WRITE_TRUNCATE',
+                    destinationEncryptionConfiguration=encryption,
                 ),
             ),
             jobReference=reference))
@@ -719,7 +732,8 @@ class _ReadStorageStreamsSDF(beam.DoFn,
 
   Emits:
     Main output: TimestampedValue(row_dict, event_timestamp)
-    Side output (_CLEANUP_TAG): (table_key, (streams_read, total_streams))
+    Side output (_CLEANUP_TAG): (table_key, (stream_index, total_streams)),
+      one per stream read
   """
   def __init__(
       self,
@@ -867,7 +881,7 @@ class _ReadStorageStreamsSDF(beam.DoFn,
     stream_names = restriction.stream_names
     total_streams = len(stream_names)
 
-    streams_read = 0
+    read_indices = []
 
     _LOGGER.info(
         '[Read] Reading streams [%d, %d) of %d total for %s',
@@ -912,7 +926,7 @@ class _ReadStorageStreamsSDF(beam.DoFn,
         Metrics.counter('BigQueryChangeHistory',
                         'rows_emitted').inc(stream_rows)
 
-      streams_read += 1
+      read_indices.append(i)
       _LOGGER.info(
           '[Read] Finished reading stream %d for %s: %d rows',
           i,
@@ -932,17 +946,18 @@ class _ReadStorageStreamsSDF(beam.DoFn,
     # between process() calls. _ensure_client() will create a fresh one.
     self._storage_client = None
 
-    # Emit cleanup signal. Every split that reads at least one stream
-    # reports how many it read.
-    if streams_read > 0:
+    # Emit one cleanup signal per stream read, identified by its index, so
+    # the Cleanup DoFn can ignore duplicate deliveries.
+    if read_indices:
       _LOGGER.info(
-          '[Read] Emitting cleanup signal for %s: '
-          'streams_read=%d, total_streams=%d',
+          '[Read] Emitting cleanup signals for %s: '
+          'stream_indices=%s, total_streams=%d',
           table_key,
-          streams_read,
+          read_indices,
           total_streams)
+    for i in read_indices:
       yield beam.pvalue.TaggedOutput(
-          _CLEANUP_TAG, (table_key, (streams_read, total_streams)))
+          _CLEANUP_TAG, (table_key, (i, total_streams)))
 
   def _create_read_session(self, table_ref: 'bigquery.TableReference') -> Any:
     """Create a BigQuery Storage ReadSession for the given table."""
@@ -1078,14 +1093,14 @@ class _CleanupTempTablesFn(beam.DoFn):
   """Stateful DoFn that deletes temp tables after all streams are read.
 
   Receives cleanup signals from the Read SDF as:
-    (table_key, (streams_read_count, total_streams))
+    (table_key, (stream_index, total_streams))
 
-  Accumulates streams_read across all signals for the same table_key.
-  When streams_read >= total_streams, deletes the temp table. The >=
-  (rather than ==) guards against duplicate delivery in at-least-once runners.
+  Tracks the set of distinct stream indices read for each table_key, so
+  duplicate deliveries in at-least-once runners are counted once. When all
+  total_streams indices have been seen, deletes the temp table.
   """
-  STREAMS_READ = beam.transforms.userstate.CombiningValueStateSpec(
-      'streams_read', sum)
+  STREAMS_DONE = beam.transforms.userstate.SetStateSpec(
+      'streams_done', VarIntCoder())
 
   def __init__(self, quota_project_id: Optional[str] = None) -> None:
     self._quota_project_id = quota_project_id
@@ -1098,21 +1113,21 @@ class _CleanupTempTablesFn(beam.DoFn):
   def process(
       self,
       element: tuple[str, tuple[int, int]],
-      streams_read=beam.DoFn.StateParam(STREAMS_READ)
+      streams_done=beam.DoFn.StateParam(STREAMS_DONE)
   ) -> None:
     table_key = element[0]
-    split_count = element[1][0]
+    stream_index = element[1][0]
     total_streams = element[1][1]
 
     _LOGGER.info(
         '[Cleanup] Received cleanup signal for %s: '
-        'split_count=%d, total_streams=%d',
+        'stream_index=%d, total_streams=%d',
         table_key,
-        split_count,
+        stream_index,
         total_streams)
 
-    streams_read.add(split_count)
-    current_read = streams_read.read()
+    streams_done.add(stream_index)
+    current_read = len(streams_done.read())
 
     _LOGGER.info(
         '[Cleanup] State for %s: streams_read=%d/%d',
@@ -1120,7 +1135,7 @@ class _CleanupTempTablesFn(beam.DoFn):
         current_read,
         total_streams)
 
-    if current_read >= total_streams:
+    if current_read == total_streams:
       parsed = bigquery_tools.parse_table_reference(table_key)
       _LOGGER.info(
           '[Cleanup] All streams read: DELETING temp table %s', table_key)
@@ -1128,7 +1143,9 @@ class _CleanupTempTablesFn(beam.DoFn):
           parsed.projectId, parsed.datasetId, parsed.tableId)
       _LOGGER.info('[Cleanup] Deleted temp table %s', table_key)
       Metrics.counter('BigQueryChangeHistory', 'temp_tables_deleted').inc()
-      streams_read.clear()
+      # A late duplicate after this starts a new set; deleting again is a
+      # no-op since _delete_table treats 404 as success.
+      streams_done.clear()
     else:
       _LOGGER.info(
           '[Cleanup] Not yet complete for %s (%d/%d), '
@@ -1200,6 +1217,9 @@ class ReadBigQueryChangeHistory(beam.PTransform):
         This spreads decompression and Arrow-to-Python conversion CPU
         across more workers. Set to False to decode rows inline within
         the Read SDF.
+    kms_key: Optional Cloud KMS key name used to encrypt the temp dataset
+        (when auto-created) and the temp tables written by queries. If None
+        (default), BigQuery's default encryption applies.
   """
   def __init__(
       self,
@@ -1218,7 +1238,8 @@ class ReadBigQueryChangeHistory(beam.PTransform):
       row_filter: Optional[str] = None,
       batch_arrow_read: bool = True,
       max_split_rounds: int = 1,
-      reshuffle_decompress: bool = True) -> None:
+      reshuffle_decompress: bool = True,
+      kms_key: Optional[str] = None) -> None:
     super().__init__()
     if bq_storage is None:
       raise ImportError(
@@ -1254,6 +1275,7 @@ class ReadBigQueryChangeHistory(beam.PTransform):
     self._batch_arrow_read = batch_arrow_read
     self._max_split_rounds = max_split_rounds
     self._reshuffle_decompress = reshuffle_decompress
+    self._kms_key = kms_key
 
   def expand(self, pbegin: beam.pvalue.PBegin) -> beam.PCollection:
     project = self._project
@@ -1336,7 +1358,8 @@ class ReadBigQueryChangeHistory(beam.PTransform):
                 change_timestamp_column=self._change_timestamp_column,
                 columns=self._columns,
                 row_filter=self._row_filter,
-                quota_project_id=quota_project_id))
+                quota_project_id=quota_project_id,
+                kms_key=self._kms_key))
         | 'CommitQueryResults' >> beam.Reshuffle())
 
     emit_raw = self._reshuffle_decompress
