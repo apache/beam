@@ -363,7 +363,11 @@ class WriteToAvro(beam.transforms.PTransform):
   """A ``PTransform`` for writing avro files.
 
   If the input has a schema, a corresponding avro schema will be automatically
-  generated and used to write the output records."""
+  generated and used to write the output records.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
+  """
   def __init__(
       self,
       file_path_prefix,
