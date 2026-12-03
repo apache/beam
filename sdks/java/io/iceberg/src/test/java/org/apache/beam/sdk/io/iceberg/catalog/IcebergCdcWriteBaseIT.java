@@ -37,6 +37,8 @@ import static org.junit.Assume.assumeTrue;
 import com.google.api.services.storage.model.StorageObject;
 import java.io.IOException;
 import java.io.Serializable;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -65,6 +67,8 @@ import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
 import org.apache.beam.sdk.transforms.Create;
@@ -311,13 +315,13 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
     return TimestampedValue.of(KV.of(kind, row), BASE.plus(Duration.standardSeconds(atSeconds)));
   }
 
-  /** A bounded CDC input of the given kind-tagged rows, read by {@code pipeline}. */
+  /** A bounded CDC input of the given kind-tagged rows, which share a schema. */
   @SafeVarargs
   private static PCollection<Row> boundedInput(TestPipeline pipeline, KV<ValueKind, Row>... rows) {
+    Schema schema = rows[0].getValue().getSchema();
     return CdcSinkTestUtils.withKinds(
-            pipeline.apply(
-                Create.of(ImmutableList.copyOf(rows)).withCoder(taggedRowCoder(INPUT_SCHEMA))))
-        .setRowSchema(INPUT_SCHEMA);
+            pipeline.apply(Create.of(ImmutableList.copyOf(rows)).withCoder(taggedRowCoder(schema))))
+        .setRowSchema(schema);
   }
 
   /** An unbounded CDC input driven by {@code stream}, read by {@code pipeline}. */
@@ -877,6 +881,63 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
     Table target = catalog.loadTable(targetId);
     assertThat(readRows(target), equalTo(readRows(source)));
     assertThat(readRows(target), equalTo(expected));
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // 7. Nanosecond timestamps
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * A {@code timestamptz_ns} key keeps all nine digits on a V3 table: keys 1 ns apart stay separate
+   * rows, and a later commit's update and delete, applied as equality deletes, each reach only
+   * their own row.
+   */
+  @Test
+  public void nanosTimestampKeysStayDistinctAcrossCommits() {
+    TableIdentifier id =
+        createTable(
+            "nanos",
+            new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "ts", Types.TimestampNanoType.withZone()),
+                Types.NestedField.optional(2, "local", Types.TimestampNanoType.withoutZone()),
+                Types.NestedField.optional(3, "data", Types.StringType.get())),
+            ImmutableSet.of(1),
+            3,
+            PartitionSpec.unpartitioned());
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("ts", Timestamp.NANOS)
+            .addNullableField("local", Schema.FieldType.logicalType(DateTime.NANOS))
+            .addNullableField("data", Schema.FieldType.STRING)
+            .addInt64Field("seq")
+            .build();
+    java.time.Instant first = java.time.Instant.parse("2025-01-01T00:00:00.123456789Z");
+    java.time.Instant second = first.plusNanos(1);
+    LocalDateTime local = LocalDateTime.parse("2025-01-01T00:00:00.123456789");
+
+    writeBatch(
+        id,
+        KV.of(INSERT, Row.withSchema(schema).addValues(first, local, "a", 1L).build()),
+        KV.of(INSERT, Row.withSchema(schema).addValues(second, local, "b", 1L).build()));
+    writeBatch(
+        id,
+        KV.of(UPDATE_BEFORE, Row.withSchema(schema).addValues(first, local, "a", 2L).build()),
+        KV.of(
+            UPDATE_AFTER,
+            Row.withSchema(schema).addValues(first, local.plusNanos(1), "a2", 2L).build()),
+        KV.of(DELETE, Row.withSchema(schema).addValues(second, local, "b", 2L).build()));
+
+    Table t = catalog.loadTable(id);
+    List<String> rows =
+        ImmutableList.copyOf(IcebergGenerics.read(t).build()).stream()
+            .map(r -> r.getField("ts") + ":" + r.getField("local") + ":" + r.getField("data"))
+            .collect(Collectors.toList());
+    assertThat(
+        rows,
+        equalTo(
+            ImmutableList.of(first.atOffset(ZoneOffset.UTC) + ":" + local.plusNanos(1) + ":a2")));
+    // The second commit reached back into the first through equality deletes on the nanos key.
+    assertThat(addedDeleteFiles(t), not(empty()));
   }
 
   /**
