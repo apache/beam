@@ -61,6 +61,7 @@ import com.google.api.services.bigquery.Bigquery;
 import com.google.api.services.bigquery.model.ErrorProto;
 import com.google.api.services.bigquery.model.Job;
 import com.google.api.services.bigquery.model.JobConfigurationLoad;
+import com.google.api.services.bigquery.model.JobConfigurationTableCopy;
 import com.google.api.services.bigquery.model.JobReference;
 import com.google.api.services.bigquery.model.JobStatus;
 import com.google.api.services.bigquery.model.Table;
@@ -308,6 +309,36 @@ public class BigQueryServicesImplTest {
             new JobReference().setProjectId("p").setJobId("job"), new JobConfigurationLoad());
     Job sent = fromString(request.getContentAsString(), Job.class);
     assertNull(sent.getConfiguration().getReservation());
+  }
+
+  @Test
+  public void testCopyJobReservationInRequest() throws Exception {
+    testCopyJobRequest("projects/p/locations/us/reservations/r");
+  }
+
+  @Test
+  public void testCopyJobWithoutReservationInRequest() throws Exception {
+    testCopyJobRequest(null);
+  }
+
+  private void testCopyJobRequest(@Nullable String reservation) throws Exception {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(new Job()));
+        });
+    JobServiceImpl service = new JobServiceImpl(bigquery);
+    JobReference jobRef = new JobReference().setProjectId("p").setJobId("job");
+    JobConfigurationTableCopy copyConfig = new JobConfigurationTableCopy();
+    if (reservation == null) {
+      service.startCopyJob(jobRef, copyConfig);
+    } else {
+      service.startCopyJob(jobRef, copyConfig, reservation);
+    }
+    Job sent = fromString(request.getContentAsString(), Job.class);
+    assertEquals(reservation, sent.getConfiguration().getReservation());
+    assertNotNull(sent.getConfiguration().getCopy());
   }
 
   @Test

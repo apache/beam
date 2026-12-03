@@ -107,6 +107,11 @@ public interface BigQueryServices extends Serializable {
     void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
         throws IOException, InterruptedException;
 
+    /** Start a BigQuery copy job with a reservation. */
+    void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
+        throws IOException, InterruptedException;
+
     /**
      * Waits for the job is Done, and returns the job.
      *

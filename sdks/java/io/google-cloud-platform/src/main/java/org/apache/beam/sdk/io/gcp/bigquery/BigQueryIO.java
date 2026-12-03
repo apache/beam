@@ -3681,10 +3681,11 @@ public class BigQueryIO {
     }
 
     /**
-     * Sets the reservation used for BigQuery load jobs, including schema-update load jobs. The
-     * resource name must be in the form {@code
-     * projects/{project}/locations/{location}/reservations/{reservation}}. If not set, BigQuery
-     * selects a reservation according to its assignment rules.
+     * Sets the reservation passed to BigQuery load jobs, including schema-update load jobs, and any
+     * copy jobs created by the {@link Method#FILE_LOADS} write. BigQuery's use of the reservation
+     * for copy jobs may differ from its use for load jobs. The resource name must be in the form
+     * {@code projects/{project}/locations/{location}/reservations/{reservation}}. If not set,
+     * BigQuery selects a reservation according to its assignment rules.
      *
      * <p>This is only applicable when the resolved write method is {@link Method#FILE_LOADS}.
      */

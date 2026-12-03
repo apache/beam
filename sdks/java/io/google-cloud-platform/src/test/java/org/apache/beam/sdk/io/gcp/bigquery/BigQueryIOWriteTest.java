@@ -752,6 +752,9 @@ public class BigQueryIOWriteTest implements Serializable {
     for (Job job : loads) {
       assertEquals(reservation, job.getConfiguration().getReservation());
     }
+    if (useTempTables) {
+      assertCopyJobReservations(reservation);
+    }
   }
 
   public void runStreamingFileLoads(String tableRef) throws Exception {
@@ -943,6 +946,21 @@ public class BigQueryIOWriteTest implements Serializable {
   }
 
   @Test
+  public void testBatchFileLoadsWithTempTablesWithoutReservation() throws Exception {
+    testFileLoadReservation(true, false, null);
+  }
+
+  @Test
+  public void testBatchFileLoadsWithTempTablesAndRuntimeReservation() throws Exception {
+    testFileLoadReservation(true, true);
+  }
+
+  @Test
+  public void testBatchFileLoadsWithTempTablesAndUnsetRuntimeReservation() throws Exception {
+    testFileLoadReservation(true, true, null);
+  }
+
+  @Test
   public void testBatchFileLoadsWithRuntimeReservation() throws Exception {
     testFileLoadReservation(false, true);
   }
@@ -989,7 +1007,7 @@ public class BigQueryIOWriteTest implements Serializable {
       ValueProvider<String> provider = p.newProvider(reservation);
       assertFalse(provider.isAccessible());
       write = write.withLoadJobReservation(provider);
-    } else {
+    } else if (reservation != null) {
       write = write.withLoadJobReservation(reservation);
     }
     if (tempTables) {
@@ -1011,6 +1029,20 @@ public class BigQueryIOWriteTest implements Serializable {
       assertEquals(
           tempTables,
           !job.getConfiguration().getLoad().getDestinationTable().getTableId().equals("table-id"));
+    }
+    if (tempTables) {
+      assertCopyJobReservations(reservation);
+    }
+  }
+
+  private void assertCopyJobReservations(@Nullable String reservation) {
+    List<Job> copies =
+        fakeJobService.getAllJobs().stream()
+            .filter(job -> job.getConfiguration().getCopy() != null)
+            .collect(Collectors.toList());
+    assertFalse(copies.isEmpty());
+    for (Job job : copies) {
+      assertEquals(reservation, job.getConfiguration().getReservation());
     }
   }
 
@@ -3700,6 +3732,7 @@ public class BigQueryIOWriteTest implements Serializable {
             BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED,
             3,
             "kms_key",
+            null,
             null,
             jobIdTokenView);
 

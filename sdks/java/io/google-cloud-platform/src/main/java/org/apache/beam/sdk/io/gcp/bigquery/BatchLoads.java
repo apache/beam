@@ -454,6 +454,7 @@ class BatchLoads<DestinationT, ElementT>
                     maxRetryJobs,
                     kmsKey,
                     loadJobProjectId,
+                    loadJobReservation,
                     copyJobIdPrefixView));
 
     PCollection<TableDestination> successfulSinglePartitionWrites =
@@ -561,6 +562,7 @@ class BatchLoads<DestinationT, ElementT>
                     maxRetryJobs,
                     kmsKey,
                     loadJobProjectId,
+                    loadJobReservation,
                     copyJobIdPrefixView))
             .setCoder(tableDestinationCoder);
 

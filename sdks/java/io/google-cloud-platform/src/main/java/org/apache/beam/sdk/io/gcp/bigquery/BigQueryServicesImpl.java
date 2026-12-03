@@ -395,6 +395,20 @@ public class BigQueryServicesImpl implements BigQueryServices {
     @Override
     public void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
         throws IOException, InterruptedException {
+      startCopyJob(jobRef, copyConfig, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
+     *
+     * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
+     */
+    @Override
+    public void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
+        throws IOException, InterruptedException {
       Job job =
           new Job()
               .setJobReference(jobRef)
@@ -402,6 +416,9 @@ public class BigQueryServicesImpl implements BigQueryServices {
                   new JobConfiguration()
                       .setCopy(copyConfig)
                       .setLabels(this.bqIOMetadata.addAdditionalJobLabels(this.jobLabels)));
+      if (reservation != null) {
+        job.getConfiguration().setReservation(reservation);
+      }
       startJob(job, errorExtractor, client);
     }
 

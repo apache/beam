@@ -250,11 +250,18 @@ public class FakeJobService implements JobService, Serializable {
   @Override
   public void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
       throws IOException {
+    startCopyJob(jobRef, copyConfig, null);
+  }
+
+  @Override
+  public void startCopyJob(
+      JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
+      throws IOException {
     synchronized (FakeJobService.class) {
       verifyUniqueJobId(jobRef.getJobId());
       Job job = new Job();
       job.setJobReference(jobRef);
-      job.setConfiguration(new JobConfiguration().setCopy(copyConfig));
+      job.setConfiguration(new JobConfiguration().setCopy(copyConfig).setReservation(reservation));
       job.setKind(" bigquery#job");
       job.setStatus(new JobStatus().setState("PENDING"));
       allJobs.put(jobRef.getProjectId(), jobRef.getJobId(), new JobInfo(job));
