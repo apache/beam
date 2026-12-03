@@ -760,7 +760,7 @@ class FlattenBatch(beam.DoFn):
 
 def _build_do_outputs_tuple(
     pipeline,
-    main_tag: str,
+    main_tag: Optional[str],
     dead_letter_tag: str,
     main_pcoll: beam.PCollection,
     error_pcoll: beam.PCollection) -> pvalue.DoOutputsTuple:
@@ -792,18 +792,19 @@ def _check_exception_threshold(
       return pcoll
 
   input_count_view = input_pcoll | 'CountTotal' >> (
-      _MaybeWindow() | beam.Map(lambda _: 1)
+      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
       | beam.CombineGlobally(sum).as_singleton_view())
   bad_count_pcoll = error_pcoll | 'CountBad' >> (
-      _MaybeWindow() | beam.Map(lambda _: 1)
+      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
       | beam.CombineGlobally(sum).without_defaults())
 
   def _check_threshold(bad, total, threshold_val, window=beam.DoFn.WindowParam):
     if bad > total * threshold_val:
+      ratio = bad / total if total else float('inf')
       raise ValueError(
           'The number of failing elements within the window %r '
           'exceeded threshold: %s / %s = %s > %s' %
-          (window, bad, total, bad / total, threshold_val))
+          (window, bad, total, ratio, threshold_val))
 
   _ = bad_count_pcoll | 'CheckThreshold' >> beam.Map(
       _check_threshold, input_count_view, threshold)
@@ -930,6 +931,13 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
       error_handler = eh_kwargs.pop('error_handler', None)
       threshold = eh_kwargs.pop('threshold', 1)
       threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
+      if (self._batching_kwargs and threshold_windowing is not None and
+          threshold is not None and threshold < 1.0):
+        raise ValueError(
+            'threshold_windowing is not supported with batched callers '
+            'because BatchElements reassigns element timestamps to the end '
+            'of the window. Please apply WindowInto to the input '
+            'PCollection before RequestResponseIO instead.')
       main_tag = eh_kwargs.get(
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(

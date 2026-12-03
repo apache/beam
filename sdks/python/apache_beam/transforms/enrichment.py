@@ -204,6 +204,14 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
       error_handler = eh_kwargs.pop('error_handler', None)
       threshold = eh_kwargs.pop('threshold', 1)
       threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
+      if (self._source_handler.batch_elements_kwargs() and
+          threshold_windowing is not None and threshold is not None and
+          threshold < 1.0):
+        raise ValueError(
+            'threshold_windowing is not supported with batched enrichment '
+            'handlers because BatchElements reassigns element timestamps to '
+            'the end of the window. Please apply WindowInto to the input '
+            'PCollection before Enrichment instead.')
       main_tag = eh_kwargs.get(
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
@@ -223,7 +231,9 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
               *eh_args, **eh_kwargs))
       join_errors = (
           join_result[dead_letter_tag]
-          | "NormalizeJoinErrors" >> beam.Map(lambda x: (x[0][0], x[1])))
+          | "NormalizeJoinErrors" >> beam.Map(
+              lambda x: (x[0][0], x[1])
+              if isinstance(x[0], tuple) and len(x[0]) == 2 else x))
       all_errors = ((rrio_errors, join_errors)
                     | "FlattenEnrichmentErrors" >> beam.Flatten())
       _check_exception_threshold(

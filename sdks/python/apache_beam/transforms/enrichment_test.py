@@ -501,6 +501,48 @@ class TestEnrichmentTransform(unittest.TestCase):
           label='CheckTupleBad',
       )
 
+  def test_with_exception_handling_batched_threshold_windowing_raises(self):
+    class _BatchedHandler(_StaticDictHandler):
+      def batch_elements_kwargs(self):
+        return {'min_batch_size': 2, 'max_batch_size': 2}
+
+    handler = _BatchedHandler({1: {'value': 'v1'}})
+    with self.assertRaisesRegex(
+        ValueError, 'threshold_windowing is not supported with batched'):
+      with beam.Pipeline() as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(id=1), beam.Row(id=2)])
+            | Enrichment(
+                handler,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling(
+                threshold=0.5,
+                threshold_windowing=beam.window.FixedWindows(10),
+            ))
+
+  def test_with_exception_handling_malformed_handler_return(self):
+    class _MalformedHandler(EnrichmentSourceHandler):
+      def __call__(self, request, *args, **kwargs):
+        if request.id == 1:
+          return None
+        return ()
+
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([beam.Row(id=1), beam.Row(id=2)])
+          | Enrichment(
+              _MalformedHandler(),
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling())
+      assert_that(good, equal_to([]), label='CheckMalformedGood')
+      assert_that(
+          bad | beam.Map(lambda err: err[0]),
+          equal_to([None, ()]),
+          label='CheckMalformedBad',
+      )
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
