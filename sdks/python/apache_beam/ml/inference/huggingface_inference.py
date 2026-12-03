@@ -788,6 +788,11 @@ class HuggingFacePipelineModelHandler(ModelHandler[str,
       An Iterable of type PredictionResult.
     """
     inference_args = {} if not inference_args else inference_args
+    # Hugging Face pipelines only treat a list as a batch of examples. A tuple,
+    # which is what KeyedModelHandler passes, would be processed as a single
+    # example.
+    if isinstance(batch, tuple):
+      batch = list(batch)
     predictions = self._inference_fn(batch, pipeline, inference_args)
     return utils._convert_to_result(batch, predictions)
 
