@@ -60,6 +60,15 @@ licenseReport {
   renderers = [new JsonReportRenderer()]
 }
 
+tasks.named('generateLicenseReport') {
+  // generateLicenseReport iterates :sdks:java:harness configurations cross-project
+  // (configurations = ALL) without holding its project lock. Under Gradle --parallel,
+  // concurrent :sdks:java:harness tasks (e.g. createCheckerFrameworkManifest, spotlessJava)
+  // can create or resolve configurations at the same time and trigger
+  // ConcurrentModificationException.
+  mustRunAfter(project(':sdks:java:harness').tasks)
+}
+
 task pullLicenses(type: Exec) {
   dependsOn generateLicenseReport
   generateLicenseReport.outputs.cacheIf { false }
