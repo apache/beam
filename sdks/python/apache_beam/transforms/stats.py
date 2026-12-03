@@ -977,6 +977,17 @@ class ApproximateQuantilesCombineFn(CombineFn):
     all_elems = accumulator.buffers
     total_weight = 0
     if self._spec.weighted:
+      # Use float weights to find the quantiles. Decimal weights can't be
+      # mixed with the float tolerance below, and numpy float32 weights would
+      # round it away.
+      all_elems = [
+          _QuantileBuffer(
+              buffer.elements, [float(w) for w in buffer.weights],
+              weighted=True,
+              level=buffer.level,
+              min_val=buffer.min_val,
+              max_val=buffer.max_val) for buffer in all_elems
+      ]
       for buffer_elem in all_elems:
         total_weight += sum(buffer_elem.weights)
     else:
