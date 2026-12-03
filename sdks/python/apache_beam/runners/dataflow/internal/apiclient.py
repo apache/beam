@@ -486,7 +486,7 @@ class Job(object):
     return (Job, (self.options, ))
 
 
-_NON_RETRYABLE_CANCEL_STATES = frozenset({
+_NON_RETRYABLE_FOR_CANCEL_STATES = frozenset({
     dataflow.JobState.JOB_STATE_DONE,
     dataflow.JobState.JOB_STATE_FAILED,
     dataflow.JobState.JOB_STATE_CANCELLED,
@@ -982,7 +982,7 @@ class DataflowApplicationClient(object):
               job_id,
               get_job_exn)
           return False
-        return current_state not in _NON_RETRYABLE_CANCEL_STATES
+        return current_state not in _NON_RETRYABLE_FOR_CANCEL_STATES
       return False
 
     @retry.with_exponential_backoff(
