@@ -148,7 +148,10 @@ class VLLMInferenceTest(unittest.TestCase):
                           return_value=_FakeClient()),
         mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
     ):
-      os.environ.pop('DYN_TCP_RPC_HOST', None)
+      for var in ('DYN_TCP_RPC_HOST',
+                  'DYN_TCP_RESPONSE_STREAM_HOST',
+                  'GLOO_SOCKET_IFNAME'):
+        os.environ.pop(var, None)
       os.environ.update(env or {})
       vllm_inference.VLLMCompletionsModelHandler(
           model_name='test-model', **handler_kwargs).load_model()
@@ -176,16 +179,27 @@ class VLLMInferenceTest(unittest.TestCase):
         self.assertIn('dynamo.frontend', commands[0])
         self.assertEqual([expected], _flag_values(commands[0], '--http-host'))
 
-  def test_dynamo_worker_tcp_rpc_host(self):
-    for name, env, expected in [
-        ('default', {}, '127.0.0.1'),
+  def test_server_env_defaults(self):
+    lo_default = 'lo' if sys.platform.startswith('linux') else None
+    for process, use_dynamo, index, module, var, env, expected in [
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RESPONSE_STREAM_HOST', {}, lo_default),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
         # Regression guard: existing value wins.
-        ('existing', {'DYN_TCP_RPC_HOST': '10.0.0.5'}, '10.0.0.5'),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {'DYN_TCP_RPC_HOST': 'custom'}, 'custom'),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
+        ('native server', False, 0, 'vllm.entrypoints.openai.api_server',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
     ]:
-      with self.subTest(name):
-        commands, envs = self._start_server(env=env, use_dynamo=True)
-        self.assertIn('dynamo.vllm', commands[1])
-        self.assertEqual(expected, envs[1].get('DYN_TCP_RPC_HOST'))
+      with self.subTest(process=process, var=var, env=env):
+        commands, envs = self._start_server(env=env, use_dynamo=use_dynamo)
+        self.assertIn(module, commands[index])
+        self.assertEqual(expected, envs[index].get(var))
 
   def test_native_vllm_starts_single_server_process(self):
     commands = []

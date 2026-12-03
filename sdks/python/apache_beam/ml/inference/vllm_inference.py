@@ -145,6 +145,25 @@ _VLLM_SERVER_DEFAULT_KWARGS: dict[str, Optional[str]] = {
     'host': '127.0.0.1',
 }
 
+# Dynamo's TCP request plane and response stream otherwise bind a
+# non-loopback IP.
+_DYNAMO_LOOPBACK_ENV: dict[str, str] = {'DYN_TCP_RPC_HOST': '127.0.0.1'}
+_VLLM_LOOPBACK_ENV: dict[str, str] = {}
+
+# Interface-name defaults; 'lo' is the Linux loopback interface name.
+if sys.platform.startswith('linux'):
+  # Older Dynamo versions accept only an interface name here.
+  _DYNAMO_LOOPBACK_ENV['DYN_TCP_RESPONSE_STREAM_HOST'] = 'lo'
+  # torch Gloo groups otherwise bind the address the hostname resolves to
+  # (ProcessGroupGloo::createDefaultDevice).
+  # Single-host only; set GLOO_SOCKET_IFNAME to override.
+  _VLLM_LOOPBACK_ENV['GLOO_SOCKET_IFNAME'] = 'lo'
+
+
+def _loopback_env(defaults: dict[str, str]) -> dict[str, str]:
+  # Existing environment values take precedence over the defaults.
+  return {**defaults, **os.environ}
+
 
 def _append_kwargs(cmd: list[str], kwargs: dict[str, Optional[str]]) -> None:
   for k, v in kwargs.items():
@@ -326,6 +345,8 @@ class _VLLMModelServer():
               '{{PORT}}',
           ]
           _append_kwargs(server_cmd, self._dynamo_frontend_kwargs)
+          # The frontend also starts its own TCP request-plane server.
+          server_env = _loopback_env(_DYNAMO_LOOPBACK_ENV)
         else:
           server_cmd = [
               sys.executable,
@@ -340,7 +361,9 @@ class _VLLMModelServer():
               **_VLLM_SERVER_DEFAULT_KWARGS, **self._vllm_server_kwargs
           }
           _append_kwargs(server_cmd, server_kwargs)
-        self._server_process, self._server_port = start_process(server_cmd)
+          server_env = _loopback_env(_VLLM_LOOPBACK_ENV)
+        self._server_process, self._server_port = start_process(
+            server_cmd, env=server_env)
 
         if self._use_dynamo:
           server_cmd = [
@@ -351,9 +374,9 @@ class _VLLMModelServer():
               self._model_name,
           ]
           _append_kwargs(server_cmd, self._vllm_server_kwargs)
-          # The worker's TCP request plane otherwise binds a non-loopback IP;
-          # an existing DYN_TCP_RPC_HOST takes precedence.
-          worker_env = {'DYN_TCP_RPC_HOST': '127.0.0.1', **os.environ}
+          worker_env = _loopback_env({
+              **_DYNAMO_LOOPBACK_ENV, **_VLLM_LOOPBACK_ENV
+          })
           self._dynamo_process, _ = start_process(server_cmd, env=worker_env)
 
       self.check_connectivity(retries)
