@@ -1937,7 +1937,11 @@ class BeamModulePlugin implements Plugin<Project> {
           // Allow jmhTest to run concurrently with other jmhTest instances
           systemProperties(['jmh.ignoreLock' : 'true'])
         }
-        project.check.dependsOn jmhTest
+        // Only run single-shot JMH smoke checks during default `check`/`build` when requested.
+        // Direct invocation (e.g. `:sdks:java:harness:jmh:jmhTest`) always runs.
+        if (project.hasProperty("runJmhTest")) {
+          project.check.dependsOn jmhTest
+        }
       }
 
       project.ext.includeInJavaBom = configuration.publish
