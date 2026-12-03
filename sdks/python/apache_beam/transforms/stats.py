@@ -836,8 +836,11 @@ class ApproximateQuantilesCombineFn(CombineFn):
   def default_type_hints(self):
     t = typehints.TypeVariable('T')
     if self._input_batched and self._spec.weighted:
-      input_type = Any
-      output_type = typehints.List[Any]
+      input_type = typehints.Union[
+          typehints.Tuple[typehints.Iterable[t], typehints.Iterable[float]],
+          typehints.List[typehints.Iterable[Any]],
+      ]
+      output_type = typehints.List[t]
     elif self._input_batched:
       input_type = typehints.Iterable[t]
       output_type = typehints.List[t]

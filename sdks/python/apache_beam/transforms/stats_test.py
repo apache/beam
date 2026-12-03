@@ -656,6 +656,22 @@ class ApproximateQuantilesTest(unittest.TestCase):
     self.assertEqual(
         batched_result.element_type, typehints.Tuple[str, typehints.List[int]])
 
+    batched_weighted_pc = p | 'BatchedWeightedCreate' >> Create([
+        ('a', ([1, 2], [1.0, 2.0]))
+    ]).with_output_types(
+        typehints.Tuple[
+            str, typehints.Tuple[typehints.List[int], typehints.List[float]]])
+    batched_weighted_result = batched_weighted_pc | 'BatchedWeightedPerKey' >> (
+        beam.ApproximateQuantiles.PerKey(3, weighted=True, input_batched=True))
+    self.assertEqual(
+        batched_weighted_result.element_type,
+        typehints.Tuple[str, typehints.List[int]])
+
+    with self.assertRaises(TypeCheckError):
+      _ = pc | 'BadBatchedWeightedPerKey' >> (
+          beam.ApproximateQuantiles.PerKey(
+              3, weighted=True, input_batched=True))
+
     bad_pc = p | 'BadCreate' >> Create([1, 2]).with_output_types(int)
     with self.assertRaises(TypeCheckError):
       _ = bad_pc | 'BadPerKey' >> beam.ApproximateQuantiles.PerKey(3)
