@@ -776,6 +776,11 @@ public class StageTrampolineTest {
 
           @Override
           public void abort() {}
+
+          @Override
+          public @Nullable DoFnInfo<?, ?> getDoFnInfo() {
+            return null;
+          }
         };
 
     BatchModeUngroupingParDoFn<String, String> ungrouping =
@@ -885,6 +890,11 @@ public class StageTrampolineTest {
 
           @Override
           public void abort() {}
+
+          @Override
+          public @Nullable DoFnInfo<?, ?> getDoFnInfo() {
+            return null;
+          }
         };
 
     BatchModeUngroupingParDoFn<String, String> ungrouping =

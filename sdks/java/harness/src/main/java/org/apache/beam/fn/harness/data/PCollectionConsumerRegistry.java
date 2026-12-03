@@ -395,6 +395,7 @@ public class PCollectionConsumerRegistry {
     public void afterStepException(Throwable t, WindowedValue<?> elem, @Nullable Object stateToken)
         throws Exception {
       this.executionState.deactivate();
+      this.sampledByteSizeDistribution.discardPendingLazyUpdate();
       if (t instanceof Exception) {
         logAndRethrow(
             (Exception) t, executionState, executionStateTracker, ptransformId, null, null);
@@ -421,6 +422,7 @@ public class PCollectionConsumerRegistry {
     public void afterFuncException(
         Throwable t, WindowedValue<?> templateElem, @Nullable Object stateToken) throws Exception {
       this.executionState.deactivate();
+      this.sampledByteSizeDistribution.discardPendingLazyUpdate();
       if (t instanceof Exception) {
         logAndRethrow(
             (Exception) t, executionState, executionStateTracker, ptransformId, null, null);

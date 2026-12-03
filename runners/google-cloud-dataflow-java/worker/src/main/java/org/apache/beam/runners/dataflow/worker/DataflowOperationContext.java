@@ -142,11 +142,27 @@ public class DataflowOperationContext implements OperationContext.FastProcessCon
 
   @Override
   public @Nullable ExecutionState enterProcessUnscoped() {
+    ProcessScope scope = this.processScope;
+    if (scope != null) {
+      return scope.stepStats != null
+          ? ((DataflowExecutionStateTracker) scope.tracker)
+              .enterStreamingProcessDirect(scope.processElementState, scope.stepStats)
+          : scope.tracker.enterStateDirect(scope.processElementState);
+    }
     return executionStateTracker.enterStateUnscoped(processElementState);
   }
 
   @Override
   public void exitProcessUnscoped(@Nullable ExecutionState previous) {
+    ProcessScope scope = this.processScope;
+    if (scope != null) {
+      if (scope.stepStats != null) {
+        ((DataflowExecutionStateTracker) scope.tracker).exitStreamingProcessDirect(previous);
+      } else {
+        scope.tracker.exitStateDirect(previous);
+      }
+      return;
+    }
     executionStateTracker.exitState(previous);
   }
 
@@ -156,6 +172,15 @@ public class DataflowOperationContext implements OperationContext.FastProcessCon
 
   ExecutionState processElementState() {
     return processElementState;
+  }
+
+  boolean supportsDirectProcessState() {
+    return processScope != null;
+  }
+
+  @Nullable StepProcessingStats processStepStats() {
+    ProcessScope scope = this.processScope;
+    return scope != null ? scope.stepStats : null;
   }
 
   @Override

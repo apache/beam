@@ -33,6 +33,8 @@ import java.util.Map;
 import org.apache.beam.runners.core.metrics.ExecutionStateTracker;
 import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions;
+import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker;
+import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker.StepProcessingStats;
 import org.apache.beam.runners.dataflow.worker.counters.Counter;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.CounterName;
@@ -124,6 +126,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
     private final @Nullable DataflowOutputCounter dfCounter;
     private final @Nullable ExecutionStateTracker stateTracker;
     private final @Nullable ExecutionState processState;
+    private final @Nullable StepProcessingStats stepStats;
     private final OperationContext.@Nullable FastProcessContext fallbackCtx;
 
     RunnerV1StepHook(
@@ -131,14 +134,17 @@ final class FastStatelessParDoFn<InputT, OutputT>
       this.counter = counter;
       this.dfCounter =
           (counter instanceof DataflowOutputCounter) ? (DataflowOutputCounter) counter : null;
-      if (fastCtx instanceof DataflowOperationContext) {
+      if (fastCtx instanceof DataflowOperationContext
+          && ((DataflowOperationContext) fastCtx).supportsDirectProcessState()) {
         DataflowOperationContext dfOpCtx = (DataflowOperationContext) fastCtx;
         this.stateTracker = dfOpCtx.executionStateTracker();
         this.processState = dfOpCtx.processElementState();
+        this.stepStats = dfOpCtx.processStepStats();
         this.fallbackCtx = null;
       } else {
         this.stateTracker = null;
         this.processState = null;
+        this.stepStats = null;
         this.fallbackCtx = fastCtx;
       }
     }
@@ -146,7 +152,11 @@ final class FastStatelessParDoFn<InputT, OutputT>
     private @Nullable ExecutionState enterState() {
       ExecutionStateTracker tracker = this.stateTracker;
       if (tracker != null) {
-        return tracker.enterStateUnscoped(this.processState);
+        StepProcessingStats stats = this.stepStats;
+        return stats != null
+            ? ((DataflowExecutionStateTracker) tracker)
+                .enterStreamingProcessDirect(this.processState, stats)
+            : tracker.enterStateDirect(this.processState);
       }
       return this.fallbackCtx.enterProcessUnscoped();
     }
@@ -154,7 +164,12 @@ final class FastStatelessParDoFn<InputT, OutputT>
     private void exitState(@Nullable Object stateToken) {
       ExecutionStateTracker tracker = this.stateTracker;
       if (tracker != null) {
-        tracker.exitState((ExecutionState) stateToken);
+        if (this.stepStats != null) {
+          ((DataflowExecutionStateTracker) tracker)
+              .exitStreamingProcessDirect((ExecutionState) stateToken);
+        } else {
+          tracker.exitStateDirect((ExecutionState) stateToken);
+        }
       } else {
         this.fallbackCtx.exitProcessUnscoped((ExecutionState) stateToken);
       }
@@ -765,8 +780,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
   }
 
   @Override
-  @Nullable DoFnInfo<?, ?> getDoFnInfo() {
-    return fnInfo;
+  public DoFnInfo<?, ?> getDoFnInfo() throws Exception {
+    DoFnInfo<InputT, OutputT> current = fnInfo;
+    return current != null ? current : doFnInstanceManager.peek();
   }
 
   private void resetBundleState() {
