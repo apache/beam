@@ -27,6 +27,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
@@ -87,6 +90,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
   private GrpcWindmillStreamFactory mockStreamFactory;
   private ChannelCachingStubFactory mockStubFactory;
   private AtomicReference<Consumer<WindmillEndpoints>> metadataConsumerRef;
+  private Map<String, GetWorkStream> workStreamsByToken;
   private FanOutStreamingEngineWorkerHarness harness;
 
   @Before
@@ -94,6 +98,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     mockStreamFactory = mock(GrpcWindmillStreamFactory.class);
     mockStubFactory = mock(ChannelCachingStubFactory.class);
     metadataConsumerRef = new AtomicReference<>();
+    workStreamsByToken = new ConcurrentHashMap<>();
 
     GetWorkerMetadataStream mockMetadataStream = mock(GetWorkerMetadataStream.class);
     doAnswer(
@@ -104,7 +109,13 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
         .when(mockStreamFactory)
         .createGetWorkerMetadataStream(any(), any());
     when(mockStreamFactory.createDirectGetWorkStream(any(), any(), any(), any(), any(), any()))
-        .thenAnswer(inv -> mock(GetWorkStream.class));
+        .thenAnswer(
+            inv -> {
+              WindmillConnection connection = inv.getArgument(0);
+              GetWorkStream stream = mock(GetWorkStream.class);
+              workStreamsByToken.put(connection.backendWorkerToken(), stream);
+              return stream;
+            });
     when(mockStreamFactory.createDirectGetDataStream(any()))
         .thenAnswer(inv -> mock(GetDataStream.class));
     when(mockStreamFactory.createDirectCommitWorkStream(any()))
@@ -179,11 +190,47 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
         ImmutableSet.of(directWorkEndpoint),
         ImmutableMap.of("side_input_tag", globalDataEndpoint));
 
-    // DISPATCHER_ADDRESS is still referenced by global_data_endpoints and must NOT be evicted.
+    // DISPATCHER_ADDRESS is still referenced by global_data_endpoints and must NOT be evicted,
+    // while the displaced cloud work stream must be closed and removed.
     verify(mockStubFactory, never()).remove(eq(DISPATCHER_ADDRESS));
+    verify(workStreamsByToken.get("cloud_token"), times(1)).shutdown();
+    verify(workStreamsByToken.get("direct_token_1"), never()).shutdown();
+    assertThat(harness.currentBackends().windmillStreams().keySet())
+        .containsExactly(directWorkEndpoint);
     assertThat(harness.currentBackends().globalDataStreams().get("side_input_tag").stream())
         .isSameInstanceAs(initialGlobalDataStream);
     verify(initialGlobalDataStream, never()).shutdown();
+  }
+
+  @Test
+  public void testWorkEndpointSharingAddressClosesDisplacedStreamWithoutEvictingChannel() {
+    Endpoint keptEndpoint =
+        Endpoint.builder()
+            .setDirectEndpoint(DISPATCHER_ADDRESS)
+            .setWorkerToken("token_kept")
+            .build();
+    Endpoint removedEndpoint =
+        Endpoint.builder()
+            .setDirectEndpoint(DISPATCHER_ADDRESS)
+            .setWorkerToken("token_removed")
+            .build();
+
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(keptEndpoint, removedEndpoint),
+        ImmutableMap.of());
+
+    WindmillStreamSender keptSender = harness.currentBackends().windmillStreams().get(keptEndpoint);
+
+    deliverMetadata(
+        2L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(keptEndpoint), ImmutableMap.of());
+
+    verify(workStreamsByToken.get("token_removed"), times(1)).shutdown();
+    verify(workStreamsByToken.get("token_kept"), never()).shutdown();
+    verify(mockStubFactory, never()).remove(eq(DISPATCHER_ADDRESS));
+    assertThat(harness.currentBackends().windmillStreams())
+        .containsExactly(keptEndpoint, keptSender);
   }
 
   @Test
@@ -208,6 +255,30 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     GetDataStream unchangedStream =
         harness.currentBackends().globalDataStreams().get("tag_unchanged").stream();
 
+    AtomicInteger closedCount = new AtomicInteger();
+    AtomicInteger closedCountAtEviction = new AtomicInteger(-1);
+    doAnswer(
+            inv -> {
+              closedCount.incrementAndGet();
+              return null;
+            })
+        .when(oldReassignedStream)
+        .shutdown();
+    doAnswer(
+            inv -> {
+              closedCount.incrementAndGet();
+              return null;
+            })
+        .when(removedTagStream)
+        .shutdown();
+    doAnswer(
+            inv -> {
+              closedCountAtEviction.set(closedCount.get());
+              return null;
+            })
+        .when(mockStubFactory)
+        .remove(eq(DIRECT_IPV6_ADDRESS_1));
+
     // Update: tag_reassigned moves from endpoint1 -> endpoint2, tag_removed_sharing_endpoint is
     // removed, tag_unchanged stays on endpointDispatcher.
     deliverMetadata(
@@ -223,6 +294,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     verify(unchangedStream, never()).shutdown();
     verify(mockStubFactory, times(1)).remove(eq(DIRECT_IPV6_ADDRESS_1));
     verify(mockStubFactory, never()).remove(eq(DISPATCHER_ADDRESS));
+    assertThat(closedCountAtEviction.get()).isEqualTo(2);
 
     GetDataStream newReassignedStream =
         harness.currentBackends().globalDataStreams().get("tag_reassigned").stream();
