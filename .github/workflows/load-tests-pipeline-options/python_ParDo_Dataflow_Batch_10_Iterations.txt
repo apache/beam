@@ -18,9 +18,9 @@
 --temp_location=gs://temp-storage-for-perf-tests/loadtests
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_dataflow_batch_pardo_1_r1
---influx_measurement=python_batch_pardo_1_r1
---input_options=''{\\"num_records\\":100000000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
+--metrics_table=python_dataflow_batch_pardo_1_r2
+--influx_measurement=python_batch_pardo_1_r2
+--input_options=''{\\"num_records\\":150000000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
 --iterations=10
 --number_of_counter_operations=0
 --number_of_counters=0
