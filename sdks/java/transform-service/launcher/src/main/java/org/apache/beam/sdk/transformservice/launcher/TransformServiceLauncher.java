@@ -30,8 +30,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Files;
@@ -69,12 +71,40 @@ public class TransformServiceLauncher {
 
   // Amount of time (in milliseconds) to wait till the Docker Compose starts up.
   private static final int DEFAULT_START_WAIT_TIME = 120000;
-  private static final int STATUS_LOGGER_WAIT_TIME = 3000;
+  // Maximum time (in milliseconds) to wait for a docker-compose command (such as 'up -d') to
+  // complete before timing out.
+  private static final long DEFAULT_COMMAND_WAIT_TIME = 300000;
 
-  @SuppressWarnings("argument")
+  @VisibleForTesting
+  interface ProcessStarter {
+    Process start(ProcessBuilder processBuilder) throws IOException;
+  }
+
+  private final ProcessStarter processStarter;
+  private final long commandWaitTimeMs;
+
   private TransformServiceLauncher(
       @Nullable String projectName, int port, @Nullable String pythonRequirementsFile)
       throws IOException {
+    this(
+        projectName,
+        port,
+        pythonRequirementsFile,
+        ProcessBuilder::start,
+        DEFAULT_COMMAND_WAIT_TIME);
+  }
+
+  @VisibleForTesting
+  @SuppressWarnings("argument")
+  TransformServiceLauncher(
+      @Nullable String projectName,
+      int port,
+      @Nullable String pythonRequirementsFile,
+      ProcessStarter processStarter,
+      long commandWaitTimeMs)
+      throws IOException {
+    this.processStarter = processStarter;
+    this.commandWaitTimeMs = commandWaitTimeMs;
     String tmpDirLocation = System.getProperty("java.io.tmpdir");
     // We use Docker Compose project name as the name of the temporary directory to isolate
     // different transform service instances that may be running in the same machine.
@@ -255,12 +285,8 @@ public class TransformServiceLauncher {
     return launchers.get(projectName);
   }
 
-  private void runDockerComposeCommand(List<String> command) throws IOException {
-    this.runDockerComposeCommand(command, null);
-  }
-
-  private void runDockerComposeCommand(List<String> command, @Nullable File outputOverride)
-      throws IOException {
+  private @Nullable Integer runDockerComposeCommand(
+      List<String> command, @Nullable File outputOverride, long timeoutMs) throws IOException {
     List<String> shellCommand = new ArrayList<>();
     shellCommand.addAll(dockerComposeStartCommandPrefix);
     shellCommand.addAll(command);
@@ -277,59 +303,123 @@ public class TransformServiceLauncher {
     Map<String, String> env = processBuilder.environment();
     env.putAll(this.environmentVariables);
 
-    processBuilder.start();
+    Process process = processStarter.start(processBuilder);
 
     try {
-      this.wait(STATUS_LOGGER_WAIT_TIME);
+      boolean finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+      if (!finished) {
+        process.destroyForcibly();
+        try {
+          if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            LOG.warn(
+                "Timed out waiting for forcibly terminated docker-compose command '{}' to exit.",
+                String.join(" ", command));
+          }
+        } catch (InterruptedException ignored) {
+          Thread.currentThread().interrupt();
+        }
+        return null;
+      }
+      return process.exitValue();
     } catch (InterruptedException e) {
+      process.destroyForcibly();
+      Thread.currentThread().interrupt();
       throw new RuntimeException(e);
     }
   }
 
   public synchronized void start() throws IOException, TimeoutException {
-    runDockerComposeCommand(ImmutableList.of("up", "-d"));
+    @Nullable Integer exitCode =
+        runDockerComposeCommand(ImmutableList.of("up", "-d"), null, commandWaitTimeMs);
+    if (exitCode == null) {
+      throw new TimeoutException(
+          "Docker Compose command 'up -d' did not complete in "
+              + commandWaitTimeMs / 1000
+              + " seconds.");
+    }
+    if (exitCode != 0) {
+      throw new IOException(
+          "Docker Compose command 'up -d' failed with exit code " + exitCode + ".");
+    }
   }
 
   public synchronized void shutdown() throws IOException {
-    runDockerComposeCommand(ImmutableList.of("down"));
+    @Nullable Integer exitCode =
+        runDockerComposeCommand(ImmutableList.of("down"), null, commandWaitTimeMs);
+    if (exitCode == null) {
+      LOG.warn(
+          "Docker Compose command 'down' did not complete in {} seconds.",
+          commandWaitTimeMs / 1000);
+    } else if (exitCode != 0) {
+      LOG.warn("Docker Compose command 'down' exited with code {}.", exitCode);
+    }
   }
 
   public synchronized void status() throws IOException {
-    runDockerComposeCommand(ImmutableList.of("ps"));
+    @Nullable Integer exitCode =
+        runDockerComposeCommand(ImmutableList.of("ps"), null, commandWaitTimeMs);
+    if (exitCode == null) {
+      LOG.warn(
+          "Docker Compose command 'ps' did not complete in {} seconds.", commandWaitTimeMs / 1000);
+    } else if (exitCode != 0) {
+      LOG.warn("Docker Compose command 'ps' exited with code {}.", exitCode);
+    }
   }
 
   public synchronized void waitTillUp(int timeout) throws IOException, TimeoutException {
-    timeout = timeout <= 0 ? DEFAULT_START_WAIT_TIME : timeout;
+    long effectiveTimeoutMs = timeout <= 0 ? DEFAULT_START_WAIT_TIME : timeout;
 
-    long startTime = System.currentTimeMillis();
-    while (System.currentTimeMillis() - startTime < timeout) {
-      String statusFileName = getStatus();
-      try {
-        // We are just waiting for a local process. No need for exponential backoff.
-        this.wait(1000);
-      } catch (InterruptedException e) {
-        // Ignore and retry.
+    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
+    while (true) {
+      long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+      if (remainingMs <= 0) {
+        break;
       }
 
-      String output = String.join(" ", java.nio.file.Files.readAllLines(Paths.get(statusFileName)));
-      if (!output.isEmpty()) {
-        if (output.contains("transform-service")) {
-          // Transform service was started since we found matching logs.
-          return;
-        }
+      String output = getStatus(remainingMs);
+      if (output.contains("transform-service")) {
+        // Transform service was started since we found matching logs.
+        return;
+      }
+
+      remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+      if (remainingMs <= 0) {
+        break;
+      }
+
+      try {
+        // We are just waiting for a local process. No need for exponential backoff.
+        this.wait(Math.min(1000L, remainingMs));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeException(e);
       }
     }
 
     throw new TimeoutException(
-        "Transform Service did not start in " + timeout / 1000 + " seconds.");
+        "Transform Service did not start in " + effectiveTimeoutMs / 1000 + " seconds.");
   }
 
-  private synchronized String getStatus() throws IOException {
+  private synchronized String getStatus(long timeoutMs) throws IOException {
     File outputOverride = File.createTempFile("output_override", null);
-    outputOverride.deleteOnExit();
-    runDockerComposeCommand(ImmutableList.of("ps"), outputOverride);
-
-    return outputOverride.getAbsolutePath();
+    try {
+      @Nullable Integer exitCode =
+          runDockerComposeCommand(ImmutableList.of("ps"), outputOverride, timeoutMs);
+      if (exitCode == null) {
+        LOG.warn("Docker Compose command 'ps' timed out after {} ms.", timeoutMs);
+        return "";
+      }
+      if (exitCode != 0) {
+        LOG.warn("Docker Compose command 'ps' exited with code {}.", exitCode);
+        return "";
+      }
+      return String.join(
+          " ", java.nio.file.Files.readAllLines(outputOverride.toPath(), StandardCharsets.UTF_8));
+    } finally {
+      if (!outputOverride.delete()) {
+        outputOverride.deleteOnExit();
+      }
+    }
   }
 
   private static class ArgConfig {

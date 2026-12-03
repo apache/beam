@@ -18,6 +18,13 @@
 package org.apache.beam.sdk.transformservice.launcher;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -30,7 +37,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -180,5 +191,153 @@ public class TransformServiceLauncherTest {
         Paths.get(expectedTempDir.toString(), "dependencies_dir", dependency2FileName)
             .toFile()
             .exists());
+  }
+
+  @Test
+  public void testStartWaitsForDockerComposeUpCompletion() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    Process process = mock(Process.class);
+    when(process.waitFor(5000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+    when(process.exitValue()).thenReturn(0);
+
+    List<List<String>> invokedCommands = new ArrayList<>();
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(
+            projectName,
+            12345,
+            null,
+            pb -> {
+              invokedCommands.add(new ArrayList<>(pb.command()));
+              return process;
+            },
+            5000L);
+
+    launcher.start();
+
+    Assert.assertEquals(1, invokedCommands.size());
+    List<String> command = invokedCommands.get(0);
+    Assert.assertEquals("up", command.get(command.size() - 2));
+    Assert.assertEquals("-d", command.get(command.size() - 1));
+    verify(process, times(1)).waitFor(5000L, TimeUnit.MILLISECONDS);
+  }
+
+  @Test
+  public void testStartThrowsTimeoutExceptionWhenDockerComposeHangs() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    Process process = mock(Process.class);
+    when(process.waitFor(1000L, TimeUnit.MILLISECONDS)).thenReturn(false);
+    when(process.waitFor(5L, TimeUnit.SECONDS)).thenReturn(true);
+
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(projectName, 12345, null, pb -> process, 1000L);
+
+    Assert.assertThrows(TimeoutException.class, launcher::start);
+    verify(process, times(1)).destroyForcibly();
+  }
+
+  @Test
+  public void testStartThrowsIOExceptionOnNonZeroExitCode() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    Process process = mock(Process.class);
+    when(process.waitFor(5000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+    when(process.exitValue()).thenReturn(1);
+
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(projectName, 12345, null, pb -> process, 5000L);
+
+    Assert.assertThrows(IOException.class, launcher::start);
+  }
+
+  @Test
+  public void testWaitTillUpSucceedsAfterPsCompletesWithTransformService() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    AtomicInteger attempts = new AtomicInteger();
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(
+            projectName,
+            12345,
+            null,
+            pb -> {
+              Process process = mock(Process.class);
+              File outputFile = pb.redirectOutput().file();
+              int attempt = attempts.incrementAndGet();
+              try {
+                when(process.waitFor(anyLong(), eq(TimeUnit.MILLISECONDS)))
+                    .thenAnswer(
+                        invocation -> {
+                          if (outputFile != null) {
+                            String content =
+                                attempt == 1
+                                    ? "NAME STATUS\n"
+                                    : "NAME STATUS\nxlang-transform-service-1 Up\n";
+                            Files.write(outputFile.toPath(), content.getBytes(UTF_8));
+                          }
+                          return true;
+                        });
+              } catch (InterruptedException e) {
+                throw new AssertionError(e);
+              }
+              when(process.exitValue()).thenReturn(0);
+              return process;
+            },
+            5000L);
+
+    launcher.waitTillUp(5000);
+    Assert.assertEquals(2, attempts.get());
+  }
+
+  @Test
+  public void testWaitTillUpThrowsTimeoutExceptionWhenServiceNeverAppears() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(
+            projectName,
+            12345,
+            null,
+            pb -> {
+              Process process = mock(Process.class);
+              try {
+                when(process.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+              } catch (InterruptedException e) {
+                throw new AssertionError(e);
+              }
+              when(process.exitValue()).thenReturn(0);
+              return process;
+            },
+            5000L);
+
+    Assert.assertThrows(TimeoutException.class, () -> launcher.waitTillUp(200));
+  }
+
+  @Test
+  public void testShutdownWaitsForDockerComposeDown() throws Exception {
+    String projectName = UUID.randomUUID().toString();
+    Path expectedTempDir = Paths.get(System.getProperty("java.io.tmpdir"), projectName);
+    expectedTempDir.toFile().deleteOnExit();
+
+    Process process = mock(Process.class);
+    when(process.waitFor(5000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+    when(process.exitValue()).thenReturn(0);
+
+    TransformServiceLauncher launcher =
+        new TransformServiceLauncher(projectName, 12345, null, pb -> process, 5000L);
+
+    launcher.shutdown();
+    verify(process, times(1)).waitFor(5000L, TimeUnit.MILLISECONDS);
   }
 }
