@@ -25,21 +25,15 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import java.io.Closeable;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.beam.runners.core.metrics.ExecutionStateTracker;
-import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions;
-import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker;
-import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker.StepProcessingStats;
 import org.apache.beam.runners.dataflow.worker.counters.Counter;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.CounterName;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementCounter;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.OperationContext;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.OutputReceiver;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ParDoFn;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Receiver;
@@ -63,7 +57,6 @@ import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvokers;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimator;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
@@ -95,170 +88,8 @@ import org.joda.time.format.PeriodFormat;
  */
 @SuppressWarnings({"rawtypes", "unchecked", "nullness"})
 final class FastStatelessParDoFn<InputT, OutputT>
-    extends SimpleParDoFn<InputT, OutputT, BoundedWindow>
-    implements FusedSegmentCompiler.StepContextFallback<InputT, OutputT> {
+    extends SimpleParDoFn<InputT, OutputT, BoundedWindow> {
   private static final String COUNTER_NAME = "per-element-output-count";
-
-  static final class ChainLink {
-    final @Nullable ElementCounter edgeCounter;
-    final OperationContext.FastProcessContext fastContext;
-    final FastStatelessParDoFn<?, ?> targetFn;
-
-    ChainLink(
-        @Nullable ElementCounter edgeCounter,
-        OperationContext.FastProcessContext fastContext,
-        FastStatelessParDoFn<?, ?> targetFn) {
-      this.edgeCounter = edgeCounter;
-      this.fastContext = fastContext;
-      this.targetFn = targetFn;
-    }
-  }
-
-  /**
-   * Concrete {@code public final} per-edge step hook for Dataflow Runner v1 compiled segments.
-   *
-   * <p>Declared {@code public final} and bound directly to {@link ExecutionStateTracker} and {@link
-   * DataflowOutputCounter} so generated segment classes emit monomorphic {@code INVOKEVIRTUAL}
-   * calls that HotSpot C2 devirtualizes and inlines without interface or wrapper hops.
-   */
-  public static final class RunnerV1StepHook extends FusedSegmentCompiler.StepHook {
-    private final @Nullable ElementCounter counter;
-    private final @Nullable DataflowOutputCounter dfCounter;
-    private final @Nullable ExecutionStateTracker stateTracker;
-    private final @Nullable ExecutionState processState;
-    private final @Nullable StepProcessingStats stepStats;
-    private final OperationContext.@Nullable FastProcessContext fallbackCtx;
-
-    RunnerV1StepHook(
-        @Nullable ElementCounter counter, OperationContext.FastProcessContext fastCtx) {
-      this.counter = counter;
-      this.dfCounter =
-          (counter instanceof DataflowOutputCounter) ? (DataflowOutputCounter) counter : null;
-      if (fastCtx instanceof DataflowOperationContext
-          && ((DataflowOperationContext) fastCtx).supportsDirectProcessState()) {
-        DataflowOperationContext dfOpCtx = (DataflowOperationContext) fastCtx;
-        this.stateTracker = dfOpCtx.executionStateTracker();
-        this.processState = dfOpCtx.processElementState();
-        this.stepStats = dfOpCtx.processStepStats();
-        this.fallbackCtx = null;
-      } else {
-        this.stateTracker = null;
-        this.processState = null;
-        this.stepStats = null;
-        this.fallbackCtx = fastCtx;
-      }
-    }
-
-    private @Nullable ExecutionState enterState() {
-      ExecutionStateTracker tracker = this.stateTracker;
-      if (tracker != null) {
-        StepProcessingStats stats = this.stepStats;
-        return stats != null
-            ? ((DataflowExecutionStateTracker) tracker)
-                .enterStreamingProcessDirect(this.processState, stats)
-            : tracker.enterStateDirect(this.processState);
-      }
-      return this.fallbackCtx.enterProcessUnscoped();
-    }
-
-    private void exitState(@Nullable Object stateToken) {
-      ExecutionStateTracker tracker = this.stateTracker;
-      if (tracker != null) {
-        if (this.stepStats != null) {
-          ((DataflowExecutionStateTracker) tracker)
-              .exitStreamingProcessDirect((ExecutionState) stateToken);
-        } else {
-          tracker.exitStateDirect((ExecutionState) stateToken);
-        }
-      } else {
-        this.fallbackCtx.exitProcessUnscoped((ExecutionState) stateToken);
-      }
-    }
-
-    @Override
-    public @Nullable Object beforeStep(WindowedValue<?> elem) throws Exception {
-      if (counter != null) {
-        counter.update(elem);
-      }
-      return enterState();
-    }
-
-    @Override
-    public void afterStepNormal(WindowedValue<?> elem, @Nullable Object stateToken) {
-      exitState(stateToken);
-      if (counter != null) {
-        counter.finishLazyUpdate(elem);
-      }
-    }
-
-    @Override
-    public void afterStepException(
-        Throwable t, WindowedValue<?> elem, @Nullable Object stateToken) {
-      exitState(stateToken);
-    }
-
-    @Override
-    public @Nullable Object beforeFunc(
-        @Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      DataflowOutputCounter c = this.dfCounter;
-      if (c != null) {
-        c.updateRawValue(rawValue, templateElem, windowsSize);
-      } else if (counter != null) {
-        WindowedValue<?> materialized =
-            (rawValue == templateElem.getValue()) ? templateElem : templateElem.withValue(rawValue);
-        counter.update(materialized);
-      }
-      return enterState();
-    }
-
-    @Override
-    public void exitFuncState(@Nullable Object stateToken) {
-      exitState(stateToken);
-    }
-
-    @Override
-    public void afterFuncException(
-        Throwable t, WindowedValue<?> templateElem, @Nullable Object stateToken) {
-      exitState(stateToken);
-    }
-
-    @Override
-    public void finishFuncLazy() {
-      DataflowOutputCounter c = this.dfCounter;
-      if (c != null) {
-        c.finishLazyRawUpdate();
-      } else if (counter != null) {
-        counter.finishLazyUpdate(null);
-      }
-    }
-
-    @Override
-    public void afterRawNormal(@Nullable Object stateToken) {
-      exitState(stateToken);
-      DataflowOutputCounter c = this.dfCounter;
-      if (c != null) {
-        c.finishLazyRawUpdate();
-      } else if (counter != null) {
-        counter.finishLazyUpdate(null);
-      }
-    }
-  }
-
-  private static final class RunnerV1TailReceiver extends FusedSegmentCompiler.TailReceiver {
-    private final @Nullable Receiver receiver;
-
-    RunnerV1TailReceiver(@Nullable Receiver receiver) {
-      this.receiver = receiver;
-    }
-
-    @Override
-    public void accept(WindowedValue<?> elem) throws Exception {
-      if (receiver != null) {
-        receiver.process(elem);
-      }
-    }
-  }
 
   private final PipelineOptions options;
   private final DoFnInstanceManager doFnInstanceManager;
@@ -270,18 +101,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
   private final DoFnSchemaInformation doFnSchemaInformation;
   private final boolean isStreaming;
   private final boolean hasBundleLifecycle;
-  private final boolean compilable;
   private final int frameWeight;
   private final @Nullable Counter<Long, CounterFactory.CounterDistribution> outputsPerElemCounter;
   private long currentElemOutputs;
-
-  // Optional ByteBuddy-compiled linear segment state (non-null only on segment head)
-  private @Nullable List<ChainLink> downstreamChainLinks;
-  private FusedSegmentCompiler.@Nullable StepHook[] cachedChainHooks;
-  private FusedSegmentCompiler.@Nullable CompiledNode cachedCompiledHead;
-  private DoFn<?, ?> @Nullable [] boundChainFns;
-  private @Nullable Receiver boundTailReceiver;
-  private boolean chainVerifiedThisBundle;
 
   // Per-bundle state
   private Receiver @Nullable [] receivers;
@@ -360,24 +182,8 @@ final class FastStatelessParDoFn<InputT, OutputT>
       this.outputsPerElemCounter = null;
     }
 
-    boolean codegenDisabled =
-        experiments != null
-            && experiments.contains(FusedSegmentCompiler.DISABLE_CODEGEN_EXPERIMENT);
-    Map<TupleTag<?>, Coder<?>> peekCoders = peekInfo.getOutputCoders();
-    Coder<?> peekMainCoder = (peekCoders != null) ? peekCoders.get(mainOutputTag) : null;
-    this.compilable =
-        !codegenDisabled
-            && !hasBundleLifecycle
-            && outputsPerElemCounter == null
-            && outputTupleTagsToReceiverIndices.size() == 1
-            && outputTupleTagsToReceiverIndices.containsKey(mainOutputTag)
-            && !(peekMainCoder instanceof SchemaCoder);
     boolean isInlineable = peekInfo.getDoFn() instanceof InlineableFunctionProvider;
-    if (this.compilable) {
-      this.frameWeight = isInlineable ? 2 : 4;
-    } else {
-      this.frameWeight = isInlineable ? 3 : 5;
-    }
+    this.frameWeight = isInlineable ? 3 : 5;
   }
 
   @Override
@@ -446,14 +252,6 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
   @Override
   public void processElement(Object untypedElem) throws Exception {
-    if (downstreamChainLinks != null) {
-      if (!chainVerifiedThisBundle) {
-        bindCompiledChainForBundle();
-      }
-      WindowedValue<InputT> wv = (WindowedValue<InputT>) untypedElem;
-      cachedCompiledHead.acceptRaw(wv.getValue(), wv, wv.getWindows().size());
-      return;
-    }
     if (!bundleStarted) {
       initializeBundleState(true);
     }
@@ -585,198 +383,11 @@ final class FastStatelessParDoFn<InputT, OutputT>
     if (fnInfo != null) {
       doFnInstanceManager.abort(fnInfo);
     }
-    cachedCompiledHead = null;
-    boundChainFns = null;
-    boundTailReceiver = null;
     resetBundleState();
   }
 
   int estimatedFrameWeight() {
     return frameWeight;
-  }
-
-  boolean canCompileInSegment() {
-    return compilable;
-  }
-
-  int compiledLinkFrameWeight() {
-    return frameWeight == 2 ? 1 : 3;
-  }
-
-  void setDownstreamChain(List<ChainLink> links) {
-    this.downstreamChainLinks = links;
-    this.cachedChainHooks = new FusedSegmentCompiler.StepHook[links.size()];
-    for (int i = 0; i < links.size(); i++) {
-      ChainLink link = links.get(i);
-      this.cachedChainHooks[i] = new RunnerV1StepHook(link.edgeCounter, link.fastContext);
-    }
-  }
-
-  private FusedSegmentCompiler.StepSpec toStepSpec(
-      FusedSegmentCompiler.@Nullable StepHook entryHook) throws Exception {
-    if (!bundleStarted) {
-      initializeBundleState(false);
-    }
-    if (directMapFn != null) {
-      return new FusedSegmentCompiler.FunctionalStepSpec(
-          InlineableFunctionProvider.Kind.MAP, directMapFn, entryHook, isSystemDoFn, true);
-    } else if (directFilterFn != null) {
-      return new FusedSegmentCompiler.FunctionalStepSpec(
-          InlineableFunctionProvider.Kind.FILTER, directFilterFn, entryHook, isSystemDoFn, true);
-    }
-    return new FusedSegmentCompiler.DoFnStepSpec<>(
-        fn, invoker, entryHook, this, isSystemDoFn, false);
-  }
-
-  private void bindCompiledChainForBundle() throws Exception {
-    if (!bundleStarted) {
-      initializeBundleState(false);
-    }
-    List<ChainLink> links = this.downstreamChainLinks;
-    int totalSteps = 1 + links.size();
-    FastStatelessParDoFn<?, ?> lastStep = links.get(links.size() - 1).targetFn;
-    if (!lastStep.bundleStarted) {
-      lastStep.initializeBundleState(false);
-    }
-    Receiver currentTail = lastStep.mainReceiver;
-
-    if (cachedCompiledHead != null
-        && boundChainFns != null
-        && boundTailReceiver == currentTail
-        && boundChainFns[0] == this.fn) {
-      boolean allMatch = true;
-      for (int i = 0; i < links.size(); i++) {
-        FastStatelessParDoFn<?, ?> target = links.get(i).targetFn;
-        if (!target.bundleStarted) {
-          target.initializeBundleState(false);
-        }
-        if (boundChainFns[i + 1] != target.fn) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        chainVerifiedThisBundle = true;
-        return;
-      }
-    }
-
-    DoFn<?, ?>[] newFns = new DoFn<?, ?>[totalSteps];
-    List<FusedSegmentCompiler.StepSpec> specs = new ArrayList<>(totalSteps);
-    newFns[0] = this.fn;
-    specs.add(this.toStepSpec(null));
-    for (int i = 0; i < links.size(); i++) {
-      FastStatelessParDoFn<?, ?> target = links.get(i).targetFn;
-      if (!target.bundleStarted) {
-        target.initializeBundleState(false);
-      }
-      newFns[i + 1] = target.fn;
-      specs.add(target.toStepSpec(cachedChainHooks[i]));
-    }
-    FusedSegmentCompiler.CompiledNode tailNode =
-        (currentTail instanceof FusedSegmentCompiler.CompiledNode)
-            ? (FusedSegmentCompiler.CompiledNode) currentTail
-            : new RunnerV1TailReceiver(currentTail);
-    this.cachedCompiledHead = FusedSegmentCompiler.compileChain(specs, tailNode);
-    this.boundChainFns = newFns;
-    this.boundTailReceiver = currentTail;
-    this.chainVerifiedThisBundle = true;
-  }
-
-  @Override
-  public PipelineOptions pipelineOptions() {
-    return options;
-  }
-
-  @Override
-  public BundleFinalizer bundleFinalizer() {
-    return userStepContext.bundleFinalizer();
-  }
-
-  @Override
-  public void checkTimestamp(WindowedValue<InputT> elem, Instant timestamp) {
-    checkTimestamp(elem.getTimestamp(), timestamp);
-  }
-
-  @Override
-  public boolean isMainOutputTag(TupleTag<?> tag) {
-    return mainOutputTag.equals(tag);
-  }
-
-  @Override
-  public <T> void outputTagged(WindowedValue<InputT> elem, TupleTag<T> tag, T output) {
-    checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
-    if (hasChangedOtel(elem)) {
-      outputTaggedWindowedValue(
-          elem, tag, output, elem.getTimestamp(), elem.getWindows(), elem.getPaneInfo());
-      return;
-    }
-    dispatchTagged(tag, elem.withValue(output));
-  }
-
-  @Override
-  public <T> void outputTaggedWithTimestamp(
-      WindowedValue<InputT> elem, TupleTag<T> tag, T output, Instant timestamp) {
-    checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
-    checkTimestamp(elem.getTimestamp(), timestamp);
-    if (hasChangedOtel(elem)) {
-      outputTaggedWindowedValue(
-          elem, tag, output, timestamp, elem.getWindows(), elem.getPaneInfo());
-      return;
-    }
-    dispatchTagged(
-        tag,
-        WindowedValues.of(
-            output,
-            timestamp,
-            elem.getWindows(),
-            elem.getPaneInfo(),
-            elem.getRecordId(),
-            elem.getRecordOffset(),
-            elem.causedByDrain(),
-            elem.getOpenTelemetryContext(),
-            elem.getValueKind()));
-  }
-
-  @Override
-  public <T> void outputTaggedWindowedValue(
-      WindowedValue<InputT> elem,
-      TupleTag<T> tag,
-      T output,
-      Instant timestamp,
-      Collection<? extends BoundedWindow> windows,
-      PaneInfo paneInfo) {
-    checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
-    WindowedValues.builder((WindowedValue<T>) elem)
-        .withValue(output)
-        .setTimestamp(timestamp)
-        .setWindows(windows)
-        .setPaneInfo(paneInfo)
-        .setReceiver(
-            wv -> {
-              checkTimestamp(elem.getTimestamp(), wv.getTimestamp());
-              dispatchTagged(tag, wv);
-            })
-        .output();
-  }
-
-  @Override
-  public <T> void outputTaggedWindowedValue(
-      WindowedValue<InputT> elem, TupleTag<T> tag, WindowedValue<T> windowedValue) {
-    checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
-    checkTimestamp(elem.getTimestamp(), windowedValue.getTimestamp());
-    dispatchTagged(tag, windowedValue);
-  }
-
-  @Override
-  public Object schemaElement(WindowedValue<InputT> elem, int index) {
-    checkStateNotNull(
-        doFnSchemaInformation,
-        "attempt to access element via schema when no schema information provided");
-    SerializableFunction<InputT, Object> converter =
-        (SerializableFunction<InputT, Object>)
-            doFnSchemaInformation.getElementConverters().get(index);
-    return converter.apply(elem.getValue());
   }
 
   @Override
@@ -794,7 +405,6 @@ final class FastStatelessParDoFn<InputT, OutputT>
     directFilterFn = null;
     undeclaredOutputs = null;
     bundleStarted = false;
-    chainVerifiedThisBundle = false;
   }
 
   private void dispatchMain(WindowedValue<OutputT> output) {

@@ -60,14 +60,12 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
 import org.apache.beam.sdk.transforms.ProcessFunction;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.DoFnInfo;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.StringUtils;
 import org.apache.beam.sdk.util.UserCodeException;
-import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.ValueKind;
@@ -496,38 +494,10 @@ public class FastStatelessParDoFnTest {
               }
             };
 
-    // Default minCodegenSteps (= 6) skips compiling short 4-step stages
-    long classesBeforeShort = FusedSegmentCompiler.generatedClassCount();
-    PipelineOptions shortDefaultOpts = PipelineOptionsFactory.create();
-    CounterSet shortCounters = new CounterSet();
-    BatchModeExecutionContext shortExecCtx =
-        BatchModeExecutionContext.forTesting(shortDefaultOpts, shortCounters, "ShortStage");
-    MutableNetwork<Node, Edge> shortNet =
-        new MapTaskToNetworkFunction(IdGenerators.decrementingLongs()).apply(mapTask);
-    DataflowMapTaskExecutor shortExec =
-        IntrinsicMapTaskExecutorFactory.defaultFactory()
-            .create(
-                shortNet,
-                shortDefaultOpts,
-                "ShortStage",
-                readerFactory,
-                sinkFactory,
-                shortExecCtx,
-                shortCounters,
-                IdGenerators.decrementingLongs());
-    shortExec.getReadOperation().setProgressUpdatePeriodMs(-1L);
-    shortExec.execute();
-    assertEquals(classesBeforeShort, FusedSegmentCompiler.generatedClassCount());
-    written.clear();
-
-    // With codegen_min_chain_steps=2, the 4-step chain compiles and caches generated classes
     PipelineOptions options = PipelineOptionsFactory.create();
-    options
-        .as(org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions.class)
-        .setExperiments(Collections.singletonList("codegen_min_chain_steps=2"));
     CounterSet counterSet = new CounterSet();
     BatchModeExecutionContext execCtx =
-        BatchModeExecutionContext.forTesting(options, counterSet, "CompiledStage");
+        BatchModeExecutionContext.forTesting(options, counterSet, "FusedStage");
     MutableNetwork<Node, Edge> net1 =
         new MapTaskToNetworkFunction(IdGenerators.decrementingLongs()).apply(mapTask);
     DataflowMapTaskExecutor exec1 =
@@ -535,7 +505,7 @@ public class FastStatelessParDoFnTest {
             .create(
                 net1,
                 options,
-                "CompiledStage",
+                "FusedStage",
                 readerFactory,
                 sinkFactory,
                 execCtx,
@@ -544,8 +514,7 @@ public class FastStatelessParDoFnTest {
 
     exec1.getReadOperation().setProgressUpdatePeriodMs(-1L);
     exec1.execute();
-    long classesAfterFirstBundle = FusedSegmentCompiler.generatedClassCount();
-    // Execute a second bundle on the same executor AND a fresh executor to verify class cache reuse
+    // Execute a second bundle on the same executor and a fresh executor to verify reuse
     exec1.execute();
     MutableNetwork<Node, Edge> net2 =
         new MapTaskToNetworkFunction(IdGenerators.decrementingLongs()).apply(mapTask);
@@ -554,14 +523,13 @@ public class FastStatelessParDoFnTest {
             .create(
                 net2,
                 options,
-                "CompiledStage",
+                "FusedStage",
                 readerFactory,
                 sinkFactory,
                 execCtx,
                 counterSet,
                 IdGenerators.decrementingLongs());
     exec2.execute();
-    assertEquals(classesAfterFirstBundle, FusedSegmentCompiler.generatedClassCount());
 
     // 3 bundles * 2 kept elements/bundle = 6 outputs
     assertEquals(
@@ -619,7 +587,6 @@ public class FastStatelessParDoFnTest {
     PipelineOptions options = PipelineOptionsFactory.create();
     CounterSet counters = new CounterSet();
     TupleTag<String> sideTag = new TupleTag<>("side");
-    TupleTag<String> unknownTag = new TupleTag<>("unknown");
 
     // 1. Unconsumed mainOutputTag (only sideTag wired) must still accept mainOutputTag outputs
     List<WindowedValue<String>> sideCaptured = new ArrayList<>();
@@ -652,35 +619,11 @@ public class FastStatelessParDoFnTest {
     ParDoOperation op = new ParDoOperation(parDoFn, new OutputReceiver[] {sideOut}, opCtx);
     op.start();
     op.process(WindowedValues.valueInGlobalWindow("v"));
-    // StepContextFallback must reject unknown tags instead of silently creating implicit counters
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> parDoFn.outputTagged(WindowedValues.valueInGlobalWindow("v"), unknownTag, "bad"));
     op.finish();
     assertEquals(1, sideCaptured.size());
     assertEquals("side:v", sideCaptured.get(0).getValue());
 
-    // 2. ParamWindowedValueCoder raw byte-size observation must count ONLY value bytes (not full
-    // WV)
-    IntrinsicMapTaskExecutorFactory.ElementByteSizeObservableCoder<WindowedValue<String>> paramObs =
-        new IntrinsicMapTaskExecutorFactory.ElementByteSizeObservableCoder<>(
-            WindowedValues.getParamWindowedValueCoder(StringUtf8Coder.of()));
-    List<Long> observed = new ArrayList<>();
-    ElementByteSizeObserver byteObserver =
-        new ElementByteSizeObserver() {
-          @Override
-          protected void reportElementSize(long elementByteSize) {
-            observed.add(elementByteSize);
-          }
-        };
-    paramObs.registerRawByteSizeObserver(
-        "abcd", WindowedValues.valueInGlobalWindow("placeholder"), byteObserver);
-    byteObserver.advance();
-    assertEquals(
-        Collections.singletonList(StringUtf8Coder.of().getEncodedElementByteSize("abcd")),
-        observed);
-
-    // 3. Direct MAP downstream checked IOException must wrap in RuntimeException, not
+    // 2. Direct MAP downstream checked IOException must wrap in RuntimeException, not
     // UserCodeException
     OutputReceiver throwingOut = new OutputReceiver();
     throwingOut.addOutput(

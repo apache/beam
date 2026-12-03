@@ -21,8 +21,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
-import org.apache.beam.sdk.values.WindowedValue;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -30,7 +28,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * Additionally, it invokes output counters who track size information for elements passing through.
  */
 @SuppressWarnings("nullness")
-public class OutputReceiver implements Receiver, FusedSegmentCompiler.CompiledNode {
+public class OutputReceiver implements Receiver {
   private static final ElementCounter[] EMPTY_COUNTERS = new ElementCounter[0];
   private static final Receiver[] EMPTY_RECEIVERS = new Receiver[0];
 
@@ -55,14 +53,6 @@ public class OutputReceiver implements Receiver, FusedSegmentCompiler.CompiledNo
     return trampolineCut != null;
   }
 
-  public boolean hasSimpleSinglePath() {
-    return singlePath;
-  }
-
-  public @Nullable ElementCounter getOnlyCounter() {
-    return onlyCounter;
-  }
-
   /** Adds a new receiver that this OutputReceiver forwards to. */
   public void addOutput(Receiver receiver) {
     outputs.add(receiver);
@@ -85,19 +75,6 @@ public class OutputReceiver implements Receiver, FusedSegmentCompiler.CompiledNo
     onlyCounter = countersArray.length == 1 ? countersArray[0] : null;
     onlyOutput = outputsArray.length == 1 ? outputsArray[0] : null;
     singlePath = trampolineCut == null && countersArray.length <= 1 && outputsArray.length <= 1;
-  }
-
-  @Override
-  public void acceptWindowed(WindowedValue<?> elem) throws Exception {
-    process(elem);
-  }
-
-  @Override
-  public void acceptRaw(@Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-      throws Exception {
-    WindowedValue<?> out =
-        (rawValue == templateElem.getValue()) ? templateElem : templateElem.withValue(rawValue);
-    process(out);
   }
 
   @Override

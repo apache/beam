@@ -68,7 +68,6 @@ import org.apache.beam.sdk.fn.splittabledofn.RestrictionTrackers;
 import org.apache.beam.sdk.fn.splittabledofn.RestrictionTrackers.ClaimObserver;
 import org.apache.beam.sdk.fn.splittabledofn.WatermarkEstimators;
 import org.apache.beam.sdk.function.ThrowingRunnable;
-import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.state.ReadableState;
@@ -92,7 +91,6 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignature;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.StateDeclaration;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.TimerFamilyDeclaration;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.HasProgress;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.Progress;
@@ -103,7 +101,6 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
-import org.apache.beam.sdk.util.SystemDoFnInternal;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
@@ -192,7 +189,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
               context::addTearDownFunction,
               context::getPCollectionConsumer,
               context::addPCollectionConsumer,
-              context::tryRegisterCompilableStep,
               context::addOutgoingTimersEndpoint,
               context::addBundleProgressReporter,
               context.getSplitListener(),
@@ -265,21 +261,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       String inPCollectionId = Iterables.getOnlyElement(pTransform.getInputsMap().values());
       InlineableFunctionProvider<InputT, OutputT> provider =
           (InlineableFunctionProvider<InputT, OutputT>) fn;
-      boolean codegenEnabled =
-          !ExperimentalOptions.hasExperiment(
-              context.getPipelineOptions(), FusedSegmentCompiler.DISABLE_CODEGEN_EXPERIMENT);
-      if (codegenEnabled
-          && (provider.kind() == InlineableFunctionProvider.Kind.MAP
-              || provider.kind() == InlineableFunctionProvider.Kind.FILTER)) {
-        boolean isSystem =
-            DoFnInvokers.invokerFor(fn).getClass().isAnnotationPresent(SystemDoFnInternal.class);
-        FusedSegmentCompiler.FunctionalStepSpec funcSpec =
-            new FusedSegmentCompiler.FunctionalStepSpec(
-                provider.kind(), provider.function(), null, isSystem, true);
-        if (context.tryRegisterCompilableStep(inPCollectionId, outPCollectionId, funcSpec)) {
-          return true;
-        }
-      }
       FnDataReceiver<WindowedValue<OutputT>> downstream =
           (FnDataReceiver<WindowedValue<OutputT>>)
               (FnDataReceiver) context.getPCollectionConsumer(outPCollectionId);
@@ -483,14 +464,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   /** Only valid during {@link #processTimer}, null otherwise. */
   private TimeDomain currentTimeDomain;
 
-  @FunctionalInterface
-  interface CompilableStepRegistrar {
-    boolean apply(
-        String inPCollectionId,
-        String outPCollectionId,
-        FusedSegmentCompiler.StepSpec stepSpecWithoutEntryHook);
-  }
-
   FnApiDoFnRunner(
       PipelineOptions pipelineOptions,
       ShortIdMap shortIds,
@@ -503,45 +476,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       Consumer<ThrowingRunnable> addTearDownFunction,
       Function<String, FnDataReceiver<WindowedValue<?>>> getPCollectionConsumer,
       BiConsumer<String, FnDataReceiver> addPCollectionConsumer,
-      BiFunction<String, Coder<Timer<Object>>, FnDataReceiver<Timer<Object>>>
-          getOutgoingTimersConsumer,
-      Consumer<BundleProgressReporter> addBundleProgressReporter,
-      BundleSplitListener splitListener,
-      BundleFinalizer bundleFinalizer,
-      FnApiStateAccessor<Object> stateAccessor) {
-    this(
-        pipelineOptions,
-        shortIds,
-        pTransformId,
-        pTransform,
-        components,
-        addStartFunction,
-        addFinishFunction,
-        addResetFunction,
-        addTearDownFunction,
-        getPCollectionConsumer,
-        addPCollectionConsumer,
-        null,
-        getOutgoingTimersConsumer,
-        addBundleProgressReporter,
-        splitListener,
-        bundleFinalizer,
-        stateAccessor);
-  }
-
-  FnApiDoFnRunner(
-      PipelineOptions pipelineOptions,
-      ShortIdMap shortIds,
-      String pTransformId,
-      PTransform pTransform,
-      RunnerApi.Components components,
-      Consumer<ThrowingRunnable> addStartFunction,
-      Consumer<ThrowingRunnable> addFinishFunction,
-      Consumer<ThrowingRunnable> addResetFunction,
-      Consumer<ThrowingRunnable> addTearDownFunction,
-      Function<String, FnDataReceiver<WindowedValue<?>>> getPCollectionConsumer,
-      BiConsumer<String, FnDataReceiver> addPCollectionConsumer,
-      @Nullable CompilableStepRegistrar tryRegisterCompilableCallback,
       BiFunction<String, Coder<Timer<Object>>, FnDataReceiver<Timer<Object>>>
           getOutgoingTimersConsumer,
       Consumer<BundleProgressReporter> addBundleProgressReporter,
@@ -653,71 +587,41 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       throw new RuntimeException(e);
     }
     String mainInPcId = pTransform.getInputsOrThrow(mainInput);
-    boolean registeredAsCompiled = false;
-    if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
-        && pTransform.getOutputsCount() == 1
-        && pTransform.getOutputsMap().containsKey(mainOutputTag.getId())
-        && sideInputMapping.isEmpty()
-        && parDoPayload.getStateSpecsMap().isEmpty()
-        && parDoPayload.getTimerFamilySpecsMap().isEmpty()
-        && !parDoPayload.getRequestsFinalization()
-        && !doFnSignature.processElement().observesWindow()
-        && !doFnSignature.processElement().isSplittable()
-        && doFnSignature.finishBundle() == null
-        && doFnSignature.onWindowExpiration() == null
-        && mainOutputSchemaCoder == null
-        && !ExperimentalOptions.hasExperiment(
-            pipelineOptions, FusedSegmentCompiler.DISABLE_CODEGEN_EXPERIMENT)
-        && tryRegisterCompilableCallback != null) {
-      String onlyOutPcId = pTransform.getOutputsMap().get(mainOutputTag.getId());
-      boolean isSystem = doFnInvoker.getClass().isAnnotationPresent(SystemDoFnInternal.class);
-      FusedSegmentCompiler.StepSpec spec =
-          new FusedSegmentCompiler.DoFnStepSpec<>(
-              doFn, doFnInvoker, null, createStepContextFallback(), isSystem, true);
-      registeredAsCompiled = tryRegisterCompilableCallback.apply(mainInPcId, onlyOutPcId, spec);
+    for (Map.Entry<String, String> entry : pTransform.getOutputsMap().entrySet()) {
+      localNameToConsumerBuilder.put(
+          entry.getKey(), getPCollectionConsumer.apply(entry.getValue()));
     }
-
-    if (registeredAsCompiled) {
-      localNameToConsumer = ImmutableMap.of();
-      this.mainOutputConsumer = null;
-      this.processContext = new NonWindowObservingProcessBundleContext();
-    } else {
-      for (Map.Entry<String, String> entry : pTransform.getOutputsMap().entrySet()) {
-        localNameToConsumerBuilder.put(
-            entry.getKey(), getPCollectionConsumer.apply(entry.getValue()));
-      }
-      localNameToConsumer = localNameToConsumerBuilder.build();
-      this.mainOutputConsumer =
-          (FnDataReceiver<WindowedValue<OutputT>>)
-              (FnDataReceiver) localNameToConsumer.get(mainOutputTag.getId());
-      final FnDataReceiver<WindowedValue> mainInputConsumer;
-      switch (pTransform.getSpec().getUrn()) {
-        case PTransformTranslation.PAR_DO_TRANSFORM_URN:
-          if (doFnSignature.processElement().observesWindow() || !sideInputMapping.isEmpty()) {
-            mainInputConsumer = this::processElementForWindowObservingParDo;
-            this.processContext = new WindowObservingProcessBundleContext();
-          } else {
-            mainInputConsumer = this::processElementForParDo;
-            this.processContext = new NonWindowObservingProcessBundleContext();
-          }
-          break;
-        case PTransformTranslation.SPLITTABLE_PROCESS_SIZED_ELEMENTS_AND_RESTRICTIONS_URN:
-          // TODO(BEAM-10303): Create a variant which is optimized to not observe the windows when
-          // neither the DoFn nor its side inputs observe them.
-          mainInputConsumer =
-              new SplittableFnDataReceiver() {
-                @Override
-                public void accept(WindowedValue input) throws Exception {
-                  processElementForWindowObservingSizedElementAndRestriction(input);
-                }
-              };
+    localNameToConsumer = localNameToConsumerBuilder.build();
+    this.mainOutputConsumer =
+        (FnDataReceiver<WindowedValue<OutputT>>)
+            (FnDataReceiver) localNameToConsumer.get(mainOutputTag.getId());
+    final FnDataReceiver<WindowedValue> mainInputConsumer;
+    switch (pTransform.getSpec().getUrn()) {
+      case PTransformTranslation.PAR_DO_TRANSFORM_URN:
+        if (doFnSignature.processElement().observesWindow() || !sideInputMapping.isEmpty()) {
+          mainInputConsumer = this::processElementForWindowObservingParDo;
           this.processContext = new WindowObservingProcessBundleContext();
-          break;
-        default:
-          throw new IllegalStateException("Unknown urn: " + pTransform.getSpec().getUrn());
-      }
-      addPCollectionConsumer.accept(mainInPcId, mainInputConsumer);
+        } else {
+          mainInputConsumer = this::processElementForParDo;
+          this.processContext = new NonWindowObservingProcessBundleContext();
+        }
+        break;
+      case PTransformTranslation.SPLITTABLE_PROCESS_SIZED_ELEMENTS_AND_RESTRICTIONS_URN:
+        // TODO(BEAM-10303): Create a variant which is optimized to not observe the windows when
+        // neither the DoFn nor its side inputs observe them.
+        mainInputConsumer =
+            new SplittableFnDataReceiver() {
+              @Override
+              public void accept(WindowedValue input) throws Exception {
+                processElementForWindowObservingSizedElementAndRestriction(input);
+              }
+            };
+        this.processContext = new WindowObservingProcessBundleContext();
+        break;
+      default:
+        throw new IllegalStateException("Unknown urn: " + pTransform.getSpec().getUrn());
     }
+    addPCollectionConsumer.accept(mainInPcId, mainInputConsumer);
 
     this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
     addFinishFunction.accept(this::finishBundle);
@@ -822,64 +726,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   @Override
   public BoundedWindow getCurrentWindow() {
     return this.currentWindow;
-  }
-
-  private FusedSegmentCompiler.StepContextFallback<InputT, OutputT> createStepContextFallback() {
-    return new FusedSegmentCompiler.StepContextFallback<InputT, OutputT>() {
-      @Override
-      public PipelineOptions pipelineOptions() {
-        return pipelineOptions;
-      }
-
-      @Override
-      public BundleFinalizer bundleFinalizer() {
-        return bundleFinalizer;
-      }
-
-      @Override
-      public void checkTimestamp(WindowedValue<InputT> elem, Instant timestamp) {
-        FnApiDoFnRunner.this.checkTimestamp(elem.getTimestamp(), timestamp);
-      }
-
-      @Override
-      public boolean isMainOutputTag(TupleTag<?> tag) {
-        return mainOutputTag.equals(tag);
-      }
-
-      @Override
-      public <T> void outputTagged(WindowedValue<InputT> elem, TupleTag<T> tag, T output) {
-        throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
-      }
-
-      @Override
-      public <T> void outputTaggedWithTimestamp(
-          WindowedValue<InputT> elem, TupleTag<T> tag, T output, Instant timestamp) {
-        throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
-      }
-
-      @Override
-      public <T> void outputTaggedWindowedValue(
-          WindowedValue<InputT> elem,
-          TupleTag<T> tag,
-          T output,
-          Instant timestamp,
-          Collection<? extends BoundedWindow> windows,
-          PaneInfo paneInfo) {
-        throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
-      }
-
-      @Override
-      public <T> void outputTaggedWindowedValue(
-          WindowedValue<InputT> elem, TupleTag<T> tag, WindowedValue<T> windowedValue) {
-        throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
-      }
-
-      @Override
-      public Object schemaElement(WindowedValue<InputT> elem, int index) {
-        SerializableFunction converter = doFnSchemaInformation.getElementConverters().get(index);
-        return converter.apply(elem.getValue());
-      }
-    };
   }
 
   private void startBundle() {

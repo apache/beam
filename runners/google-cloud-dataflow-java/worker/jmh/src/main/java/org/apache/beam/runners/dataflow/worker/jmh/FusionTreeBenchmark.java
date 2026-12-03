@@ -561,18 +561,14 @@ public class FusionTreeBenchmark {
     final MapTaskToNetworkFunction mapTaskToNetwork = new MapTaskToNetworkFunction(idGenerator);
 
     ExecutorBundle(List<ParallelInstruction> instructions) {
-      this(instructions, false, false);
+      this(instructions, false);
     }
 
-    ExecutorBundle(
-        List<ParallelInstruction> instructions, boolean disableTrampoline, boolean disableCodegen) {
+    ExecutorBundle(List<ParallelInstruction> instructions, boolean disableTrampoline) {
       this.options = PipelineOptionsFactory.create();
       List<String> experiments = new ArrayList<>();
       if (disableTrampoline) {
         experiments.add("disable_fusion_trampoline");
-      }
-      if (disableCodegen) {
-        experiments.add("disable_codegen_fused_segments");
       }
       if (!experiments.isEmpty()) {
         this.options.as(DataflowPipelineDebugOptions.class).setExperiments(experiments);
@@ -643,9 +639,6 @@ public class FusionTreeBenchmark {
     @Param({"false"})
     public boolean disableTrampoline;
 
-    @Param({"false"})
-    public boolean disableCodegen;
-
     ExecutorBundle receiverChainBundle;
     DataflowMapTaskExecutor receiverExecutor;
 
@@ -668,8 +661,7 @@ public class FusionTreeBenchmark {
             createParDoInstruction(i, 0, "recv_step_" + i, receiverDoFnFor(i)));
       }
       receiverInstructions.add(createWriteInstruction(depth, 0));
-      receiverChainBundle =
-          new ExecutorBundle(receiverInstructions, disableTrampoline, disableCodegen);
+      receiverChainBundle = new ExecutorBundle(receiverInstructions, disableTrampoline);
       receiverExecutor = receiverChainBundle.createExecutor();
 
       // 2. Heterogeneous ProcessContext DoFn chain
@@ -679,8 +671,7 @@ public class FusionTreeBenchmark {
         contextInstructions.add(createParDoInstruction(i, 0, "ctx_step_" + i, contextDoFnFor(i)));
       }
       contextInstructions.add(createWriteInstruction(depth, 0));
-      contextChainBundle =
-          new ExecutorBundle(contextInstructions, disableTrampoline, disableCodegen);
+      contextChainBundle = new ExecutorBundle(contextInstructions, disableTrampoline);
       contextExecutor = contextChainBundle.createExecutor();
 
       // 3. Shared MapElements / Filter DoFn chain
@@ -691,8 +682,7 @@ public class FusionTreeBenchmark {
             createParDoInstruction(i, 0, "mf_step_" + i, mapOrFilterDoFnFor(i)));
       }
       mapFilterInstructions.add(createWriteInstruction(depth, 0));
-      mapFilterChainBundle =
-          new ExecutorBundle(mapFilterInstructions, disableTrampoline, disableCodegen);
+      mapFilterChainBundle = new ExecutorBundle(mapFilterInstructions, disableTrampoline);
       mapFilterExecutor = mapFilterChainBundle.createExecutor();
 
       // 4. Diamond Fan-out + Flatten chain (each diamond has 2 parallel ParDos + 1 Flatten;
@@ -715,8 +705,7 @@ public class FusionTreeBenchmark {
           prevIdx = flatIdx;
         }
         diamondInstructions.add(createWriteInstruction(prevIdx, 0));
-        diamondFlattenBundle =
-            new ExecutorBundle(diamondInstructions, disableTrampoline, disableCodegen);
+        diamondFlattenBundle = new ExecutorBundle(diamondInstructions, disableTrampoline);
         diamondExecutor = diamondFlattenBundle.createExecutor();
       }
     }

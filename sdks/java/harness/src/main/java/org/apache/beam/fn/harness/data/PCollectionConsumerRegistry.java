@@ -54,8 +54,6 @@ import org.apache.beam.runners.core.metrics.SimpleMonitoringInfoBuilder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
 import org.apache.beam.sdk.metrics.Distribution;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler.CompiledNode;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
@@ -89,7 +87,7 @@ public class PCollectionConsumerRegistry {
         String pTransformId,
         ExecutionState state,
         ExecutionStateTracker stateTracker) {
-      return forConsumer(consumer, pTransformId, state, stateTracker, 5, null);
+      return forConsumer(consumer, pTransformId, state, stateTracker, 5);
     }
 
     public static ConsumerAndMetadata forConsumer(
@@ -98,18 +96,8 @@ public class PCollectionConsumerRegistry {
         ExecutionState state,
         ExecutionStateTracker stateTracker,
         int downstreamFrameDepth) {
-      return forConsumer(consumer, pTransformId, state, stateTracker, downstreamFrameDepth, null);
-    }
-
-    public static ConsumerAndMetadata forConsumer(
-        FnDataReceiver consumer,
-        String pTransformId,
-        ExecutionState state,
-        ExecutionStateTracker stateTracker,
-        int downstreamFrameDepth,
-        @Nullable CompiledNode compiledConsumer) {
       return new AutoValue_PCollectionConsumerRegistry_ConsumerAndMetadata(
-          consumer, pTransformId, state, stateTracker, downstreamFrameDepth, compiledConsumer);
+          consumer, pTransformId, state, stateTracker, downstreamFrameDepth);
     }
 
     public abstract FnDataReceiver getConsumer();
@@ -121,8 +109,6 @@ public class PCollectionConsumerRegistry {
     public abstract ExecutionStateTracker getExecutionStateTracker();
 
     public abstract int getDownstreamFrameDepth();
-
-    public abstract @Nullable CompiledNode getCompiledConsumer();
   }
 
   @AutoValue
@@ -142,11 +128,6 @@ public class PCollectionConsumerRegistry {
   private final Map<String, List<ConsumerAndMetadata>> pCollectionIdsToConsumers = new HashMap<>();
   private final Map<String, FnDataReceiver> pCollectionIdsToWrappedConsumer = new HashMap<>();
   private final Map<String, Integer> pCollectionIdsToEffectiveDepth = new HashMap<>();
-  private final Map<String, Integer> pCollectionProducerCounts = new HashMap<>();
-  private final Map<String, Integer> pCollectionConsumerCounts = new HashMap<>();
-  private final Map<String, String> singleParDoInToOut = new HashMap<>();
-  private final Map<String, String> singleParDoOutToIn = new HashMap<>();
-  private final Map<String, PendingCompiledChain> pendingCompiledChains = new HashMap<>();
   private final Set<String> flattenOutputPCollections = new HashSet<>();
   private final Map<ExecutionStateKey, ExecutionState> executionStates = new HashMap<>();
   private final BundleProgressReporter.Registrar bundleProgressReporterRegistrar;
@@ -155,7 +136,6 @@ public class PCollectionConsumerRegistry {
   private final @Nullable DataSampler dataSampler;
   private final @Nullable HarnessStageTrampoline stageTrampoline;
   private final int trampolineThreshold;
-  private final int minCodegenChainSteps;
   private static final Logger LOG = LoggerFactory.getLogger(PCollectionConsumerRegistry.class);
 
   public PCollectionConsumerRegistry(
@@ -163,15 +143,7 @@ public class PCollectionConsumerRegistry {
       ShortIdMap shortIdMap,
       BundleProgressReporter.Registrar bundleProgressReporterRegistrar,
       ProcessBundleDescriptor processBundleDescriptor) {
-    this(
-        stateTracker,
-        shortIdMap,
-        bundleProgressReporterRegistrar,
-        processBundleDescriptor,
-        null,
-        null,
-        0,
-        FusedSegmentCompiler.DEFAULT_MIN_CODEGEN_CHAIN_STEPS);
+    this(stateTracker, shortIdMap, bundleProgressReporterRegistrar, processBundleDescriptor, null);
   }
 
   public PCollectionConsumerRegistry(
@@ -187,8 +159,7 @@ public class PCollectionConsumerRegistry {
         processBundleDescriptor,
         dataSampler,
         null,
-        0,
-        FusedSegmentCompiler.DEFAULT_MIN_CODEGEN_CHAIN_STEPS);
+        0);
   }
 
   public PCollectionConsumerRegistry(
@@ -199,26 +170,6 @@ public class PCollectionConsumerRegistry {
       @Nullable DataSampler dataSampler,
       @Nullable HarnessStageTrampoline stageTrampoline,
       int trampolineThreshold) {
-    this(
-        stateTracker,
-        shortIdMap,
-        bundleProgressReporterRegistrar,
-        processBundleDescriptor,
-        dataSampler,
-        stageTrampoline,
-        trampolineThreshold,
-        FusedSegmentCompiler.DEFAULT_MIN_CODEGEN_CHAIN_STEPS);
-  }
-
-  public PCollectionConsumerRegistry(
-      ExecutionStateTracker stateTracker,
-      ShortIdMap shortIdMap,
-      BundleProgressReporter.Registrar bundleProgressReporterRegistrar,
-      ProcessBundleDescriptor processBundleDescriptor,
-      @Nullable DataSampler dataSampler,
-      @Nullable HarnessStageTrampoline stageTrampoline,
-      int trampolineThreshold,
-      int minCodegenChainSteps) {
     this.stateTracker = stateTracker;
     this.shortIdMap = shortIdMap;
     this.bundleProgressReporterRegistrar = bundleProgressReporterRegistrar;
@@ -233,357 +184,11 @@ public class PCollectionConsumerRegistry {
     this.dataSampler = dataSampler;
     this.stageTrampoline = stageTrampoline;
     this.trampolineThreshold = trampolineThreshold;
-    this.minCodegenChainSteps = minCodegenChainSteps;
     for (PTransform pTransform : processBundleDescriptor.getTransformsMap().values()) {
       if (PTransformTranslation.FLATTEN_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())) {
         this.flattenOutputPCollections.addAll(pTransform.getOutputsMap().values());
       }
-      if (pTransform.getSubtransformsCount() == 0) {
-        for (String outPc : pTransform.getOutputsMap().values()) {
-          this.pCollectionProducerCounts.merge(outPc, 1, Integer::sum);
-        }
-        for (String inPc : pTransform.getInputsMap().values()) {
-          this.pCollectionConsumerCounts.merge(inPc, 1, Integer::sum);
-        }
-        if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
-            && pTransform.getInputsCount() == 1
-            && pTransform.getOutputsCount() == 1) {
-          String inPc = pTransform.getInputsMap().values().iterator().next();
-          String outPc = pTransform.getOutputsMap().values().iterator().next();
-          this.singleParDoInToOut.put(inPc, outPc);
-          this.singleParDoOutToIn.put(outPc, inPc);
-        }
-      }
     }
-  }
-
-  private int estimateMaxLinearParDoChainSteps(String inPCollectionId, String outPCollectionId) {
-    int count = 1;
-    Set<String> seen = new HashSet<>();
-    seen.add(inPCollectionId);
-    seen.add(outPCollectionId);
-
-    // Walk upstream while single-producer, single-consumer 1-to-1 ParDo
-    String curIn = inPCollectionId;
-    while (pCollectionProducerCounts.getOrDefault(curIn, 0) == 1
-        && pCollectionConsumerCounts.getOrDefault(curIn, 0) == 1
-        && !flattenOutputPCollections.contains(curIn)) {
-      String prevIn = singleParDoOutToIn.get(curIn);
-      if (prevIn == null || !seen.add(prevIn)) {
-        break;
-      }
-      count++;
-      curIn = prevIn;
-    }
-
-    // Walk downstream while single-producer, single-consumer 1-to-1 ParDo
-    String curOut = outPCollectionId;
-    while (pCollectionProducerCounts.getOrDefault(curOut, 0) == 1
-        && pCollectionConsumerCounts.getOrDefault(curOut, 0) == 1
-        && !flattenOutputPCollections.contains(curOut)) {
-      String nextOut = singleParDoInToOut.get(curOut);
-      if (nextOut == null || !seen.add(nextOut)) {
-        break;
-      }
-      count++;
-      curOut = nextOut;
-    }
-    return count;
-  }
-
-  private static final FnDataReceiver<WindowedValue<?>> CLAIMED_INLINE_CONSUMER =
-      elem -> {
-        throw new IllegalStateException("PCollection was claimed inline by a compiled segment");
-      };
-
-  private static final class PendingCompiledChain {
-    final List<FusedSegmentCompiler.StepSpec> stepsFromHeadToTail;
-    final FusedSegmentCompiler.CompiledNode tailNode;
-
-    PendingCompiledChain(
-        List<FusedSegmentCompiler.StepSpec> stepsFromHeadToTail,
-        FusedSegmentCompiler.CompiledNode tailNode) {
-      this.stepsFromHeadToTail = stepsFromHeadToTail;
-      this.tailNode = tailNode;
-    }
-  }
-
-  private static final class RunnerV2TailReceiver extends FusedSegmentCompiler.TailReceiver {
-    private final FnDataReceiver<WindowedValue<?>> downstream;
-
-    RunnerV2TailReceiver(FnDataReceiver<WindowedValue<?>> downstream) {
-      this.downstream = downstream;
-    }
-
-    @Override
-    public void accept(WindowedValue<?> elem) throws Exception {
-      downstream.accept(elem);
-    }
-  }
-
-  /**
-   * Concrete {@code public final} per-edge step hook for Portable Java SDK Harness compiled
-   * segments so generated classes emit monomorphic {@code INVOKEVIRTUAL} calls directly.
-   */
-  public static final class RunnerV2StepHook<T> extends FusedSegmentCompiler.StepHook {
-    private final ExecutionState executionState;
-    private final ExecutionStateTracker executionStateTracker;
-    private final String ptransformId;
-    private final BundleCounter elementCountCounter;
-    private final SampleByteSizeDistribution<T> sampledByteSizeDistribution;
-    private final Coder<T> coder;
-
-    RunnerV2StepHook(
-        ShortIdMap shortIdMap,
-        BundleProgressReporter.Registrar bundleProgressReporterRegistrar,
-        String pCollectionId,
-        Coder<T> coder,
-        ConsumerAndMetadata consumerMeta) {
-      this.executionState = consumerMeta.getExecutionState();
-      this.executionStateTracker = consumerMeta.getExecutionStateTracker();
-      this.ptransformId = consumerMeta.getPTransformId();
-      this.coder = coder;
-
-      HashMap<String, String> labels = new HashMap<>();
-      labels.put(Labels.PCOLLECTION, pCollectionId);
-      MonitoringInfoMetricName elementCountMetricName =
-          MonitoringInfoMetricName.named(MonitoringInfoConstants.Urns.ELEMENT_COUNT, labels);
-      String elementCountShortId =
-          shortIdMap.getOrCreateShortId(
-              new SimpleMonitoringInfoBuilder()
-                  .setUrn(MonitoringInfoConstants.Urns.ELEMENT_COUNT)
-                  .setType(TypeUrns.SUM_INT64_TYPE)
-                  .setLabels(labels)
-                  .build());
-      this.elementCountCounter =
-          Metrics.bundleProcessingThreadCounter(elementCountShortId, elementCountMetricName);
-      bundleProgressReporterRegistrar.register(elementCountCounter);
-
-      MonitoringInfoMetricName sampledByteSizeMetricName =
-          MonitoringInfoMetricName.named(Urns.SAMPLED_BYTE_SIZE, labels);
-      String sampledByteSizeShortId =
-          shortIdMap.getOrCreateShortId(
-              new SimpleMonitoringInfoBuilder()
-                  .setUrn(Urns.SAMPLED_BYTE_SIZE)
-                  .setType(TypeUrns.DISTRIBUTION_INT64_TYPE)
-                  .setLabels(labels)
-                  .build());
-      BundleDistribution sampledByteSizeUnderlyingDistribution =
-          Metrics.bundleProcessingThreadDistribution(
-              sampledByteSizeShortId, sampledByteSizeMetricName);
-      this.sampledByteSizeDistribution =
-          new SampleByteSizeDistribution<>(sampledByteSizeUnderlyingDistribution);
-      bundleProgressReporterRegistrar.register(sampledByteSizeUnderlyingDistribution);
-    }
-
-    @Override
-    @SuppressWarnings("unchecked")
-    public @Nullable Object beforeStep(WindowedValue<?> elem) throws Exception {
-      this.elementCountCounter.inc(elem.getWindows().size());
-      this.sampledByteSizeDistribution.tryUpdate((T) elem.getValue(), this.coder);
-      this.executionState.activate();
-      return null;
-    }
-
-    @Override
-    public void afterStepNormal(WindowedValue<?> elem, @Nullable Object stateToken) {
-      this.executionState.deactivate();
-      this.sampledByteSizeDistribution.finishLazyUpdate();
-    }
-
-    @Override
-    public void afterStepException(Throwable t, WindowedValue<?> elem, @Nullable Object stateToken)
-        throws Exception {
-      this.executionState.deactivate();
-      this.sampledByteSizeDistribution.discardPendingLazyUpdate();
-      if (t instanceof Exception) {
-        logAndRethrow(
-            (Exception) t, executionState, executionStateTracker, ptransformId, null, null);
-      }
-    }
-
-    @Override
-    @SuppressWarnings("unchecked")
-    public @Nullable Object beforeFunc(
-        @Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      this.elementCountCounter.inc(windowsSize);
-      this.sampledByteSizeDistribution.tryUpdate((T) rawValue, this.coder);
-      this.executionState.activate();
-      return null;
-    }
-
-    @Override
-    public void exitFuncState(@Nullable Object stateToken) {
-      this.executionState.deactivate();
-    }
-
-    @Override
-    public void afterFuncException(
-        Throwable t, WindowedValue<?> templateElem, @Nullable Object stateToken) throws Exception {
-      this.executionState.deactivate();
-      this.sampledByteSizeDistribution.discardPendingLazyUpdate();
-      if (t instanceof Exception) {
-        logAndRethrow(
-            (Exception) t, executionState, executionStateTracker, ptransformId, null, null);
-      }
-    }
-
-    @Override
-    public void finishFuncLazy() {
-      this.sampledByteSizeDistribution.finishLazyUpdate();
-    }
-
-    @Override
-    public void afterRawNormal(@Nullable Object stateToken) {
-      this.executionState.deactivate();
-      this.sampledByteSizeDistribution.finishLazyUpdate();
-    }
-  }
-
-  private Coder<?> resolveUnwrappedValueCoder(String pCollectionId) {
-    if (!processBundleDescriptor.containsPcollections(pCollectionId)) {
-      throw new IllegalArgumentException(String.format("Unknown PCollection id %s", pCollectionId));
-    }
-    String coderId = processBundleDescriptor.getPcollectionsOrThrow(pCollectionId).getCoderId();
-    try {
-      Coder<?> maybeWvCoder = rehydratedComponents.getCoder(coderId);
-      if (maybeWvCoder instanceof WindowedValueCoder) {
-        return ((WindowedValueCoder) maybeWvCoder).getValueCoder();
-      }
-      return maybeWvCoder;
-    } catch (IOException e) {
-      throw new IllegalStateException(String.format("Unable to materialize coder %s", coderId), e);
-    }
-  }
-
-  private static final class LazyCompiledChainHead
-      implements FnDataReceiver<WindowedValue<Object>>, CompiledNode {
-    private final PendingCompiledChain chain;
-    private @Nullable CompiledNode compiled;
-
-    LazyCompiledChainHead(PendingCompiledChain chain) {
-      this.chain = chain;
-    }
-
-    private FusedSegmentCompiler.CompiledNode resolve() {
-      FusedSegmentCompiler.CompiledNode node = this.compiled;
-      if (node == null) {
-        node = FusedSegmentCompiler.compileChain(chain.stepsFromHeadToTail, chain.tailNode);
-        this.compiled = node;
-      }
-      return node;
-    }
-
-    @Override
-    public void accept(WindowedValue<Object> elem) throws Exception {
-      resolve().acceptRaw(elem.getValue(), elem, elem.getWindows().size());
-    }
-
-    @Override
-    public void acceptWindowed(WindowedValue<?> elem) throws Exception {
-      resolve().acceptRaw(elem.getValue(), elem, elem.getWindows().size());
-    }
-
-    @Override
-    public void acceptRaw(@Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      resolve().acceptRaw(rawValue, templateElem, windowsSize);
-    }
-  }
-
-  public boolean tryRegisterCompilableStep(
-      String inPCollectionId,
-      String pTransformId,
-      String pTransformUniqueName,
-      String outPCollectionId,
-      FusedSegmentCompiler.StepSpec stepSpecWithoutEntryHook,
-      int selfFrameWeight) {
-    if (minCodegenChainSteps <= 0
-        || pCollectionIdsToWrappedConsumer.containsKey(inPCollectionId)
-        || !processBundleDescriptor.containsPcollections(outPCollectionId)
-        || estimateMaxLinearParDoChainSteps(inPCollectionId, outPCollectionId)
-            < minCodegenChainSteps) {
-      return false;
-    }
-
-    PendingCompiledChain downstreamPending = pendingCompiledChains.get(outPCollectionId);
-    List<ConsumerAndMetadata> outConsumers = pCollectionIdsToConsumers.get(outPCollectionId);
-    boolean canFuseIntoDownstream = false;
-    if (downstreamPending != null
-        && outConsumers != null
-        && outConsumers.size() == 1
-        && !pCollectionIdsToWrappedConsumer.containsKey(outPCollectionId)
-        && !flattenOutputPCollections.contains(outPCollectionId)
-        && dataSampler == null
-        && pCollectionProducerCounts.getOrDefault(outPCollectionId, 0) == 1) {
-      ConsumerAndMetadata outMeta = outConsumers.get(0);
-      boolean wouldCut =
-          stageTrampoline != null
-              && trampolineThreshold > 0
-              && outMeta.getDownstreamFrameDepth() + 1 > trampolineThreshold;
-      if (!(outMeta.getConsumer() instanceof HandlesSplits) && !wouldCut) {
-        canFuseIntoDownstream = true;
-      }
-    }
-
-    final PendingCompiledChain newChain;
-    final int downstreamDepth;
-    if (canFuseIntoDownstream) {
-      pendingCompiledChains.remove(outPCollectionId);
-      ConsumerAndMetadata outMeta = outConsumers.get(0);
-      Coder<?> outValueCoder = resolveUnwrappedValueCoder(outPCollectionId);
-      RunnerV2StepHook<?> edgeHook =
-          new RunnerV2StepHook<>(
-              shortIdMap,
-              bundleProgressReporterRegistrar,
-              outPCollectionId,
-              (Coder) outValueCoder,
-              outMeta);
-      pCollectionIdsToWrappedConsumer.put(outPCollectionId, CLAIMED_INLINE_CONSUMER);
-
-      List<FusedSegmentCompiler.StepSpec> combined =
-          new ArrayList<>(1 + downstreamPending.stepsFromHeadToTail.size());
-      combined.add(stepSpecWithoutEntryHook);
-      combined.add(downstreamPending.stepsFromHeadToTail.get(0).withEntryHook(edgeHook));
-      for (int i = 1; i < downstreamPending.stepsFromHeadToTail.size(); i++) {
-        combined.add(downstreamPending.stepsFromHeadToTail.get(i));
-      }
-      newChain = new PendingCompiledChain(combined, downstreamPending.tailNode);
-      downstreamDepth = outMeta.getDownstreamFrameDepth();
-    } else {
-      FnDataReceiver<WindowedValue<?>> wrappedOut = getMultiplexingConsumer(outPCollectionId);
-      List<FusedSegmentCompiler.StepSpec> single = new ArrayList<>(1);
-      single.add(stepSpecWithoutEntryHook);
-      FusedSegmentCompiler.CompiledNode tailNode =
-          (wrappedOut instanceof FusedSegmentCompiler.CompiledNode)
-              ? (FusedSegmentCompiler.CompiledNode) wrappedOut
-              : new RunnerV2TailReceiver(wrappedOut);
-      newChain = new PendingCompiledChain(single, tailNode);
-      downstreamDepth = getEffectiveDepth(outPCollectionId);
-    }
-
-    FnDataReceiver<WindowedValue<Object>> lazyCompiledReceiver =
-        new LazyCompiledChainHead(newChain);
-
-    int effectiveSelfWeight =
-        canFuseIntoDownstream
-            ? ((stepSpecWithoutEntryHook instanceof FusedSegmentCompiler.FunctionalStepSpec)
-                ? 1
-                : 2)
-            : selfFrameWeight;
-    register(
-        inPCollectionId,
-        pTransformId,
-        pTransformUniqueName,
-        lazyCompiledReceiver,
-        effectiveSelfWeight + downstreamDepth);
-    if (pCollectionIdsToConsumers.get(inPCollectionId).size() == 1) {
-      pendingCompiledChains.put(inPCollectionId, newChain);
-    } else {
-      pendingCompiledChains.remove(inPCollectionId);
-    }
-    return true;
   }
 
   /**
@@ -627,9 +232,6 @@ public class PCollectionConsumerRegistry {
 
     List<ConsumerAndMetadata> consumerAndMetadatas =
         pCollectionIdsToConsumers.computeIfAbsent(pCollectionId, (unused) -> new ArrayList<>());
-    if (!consumerAndMetadatas.isEmpty()) {
-      pendingCompiledChains.remove(pCollectionId);
-    }
     consumerAndMetadatas.add(
         ConsumerAndMetadata.forConsumer(
             consumer,
@@ -654,25 +256,6 @@ public class PCollectionConsumerRegistry {
     return pCollectionIdsToWrappedConsumer.computeIfAbsent(
         pCollectionId,
         pcId -> {
-          PendingCompiledChain pending = pendingCompiledChains.remove(pcId);
-          if (pending != null) {
-            List<ConsumerAndMetadata> existing = pCollectionIdsToConsumers.get(pcId);
-            if (existing != null && existing.size() == 1) {
-              ConsumerAndMetadata oldMeta = existing.get(0);
-              FusedSegmentCompiler.CompiledNode compiledHead =
-                  FusedSegmentCompiler.compileChain(pending.stepsFromHeadToTail, pending.tailNode);
-              FnDataReceiver<WindowedValue<?>> compiledReceiver = compiledHead::acceptWindowed;
-              existing.set(
-                  0,
-                  ConsumerAndMetadata.forConsumer(
-                      compiledReceiver,
-                      oldMeta.getPTransformId(),
-                      oldMeta.getExecutionState(),
-                      oldMeta.getExecutionStateTracker(),
-                      oldMeta.getDownstreamFrameDepth(),
-                      compiledHead));
-            }
-          }
           if (!processBundleDescriptor.containsPcollections(pCollectionId)) {
             throw new IllegalArgumentException(
                 String.format("Unknown PCollection id %s", pCollectionId));
@@ -818,10 +401,8 @@ public class PCollectionConsumerRegistry {
    *
    * @param <T> - The receiving type of the PTransform.
    */
-  public class MetricTrackingFnDataReceiver<T>
-      implements FnDataReceiver<WindowedValue<T>>, CompiledNode {
+  public class MetricTrackingFnDataReceiver<T> implements FnDataReceiver<WindowedValue<T>> {
     private final FnDataReceiver<WindowedValue<T>> delegate;
-    private final @Nullable CompiledNode compiledDelegate;
     private final ExecutionState executionState;
     private final BundleCounter elementCountCounter;
     private final SampleByteSizeDistribution<T> sampledByteSizeDistribution;
@@ -836,7 +417,6 @@ public class PCollectionConsumerRegistry {
         ConsumerAndMetadata consumerAndMetadata,
         @Nullable OutputSampler<T> outputSampler) {
       this.delegate = consumerAndMetadata.getConsumer();
-      this.compiledDelegate = consumerAndMetadata.getCompiledConsumer();
       this.executionState = consumerAndMetadata.getExecutionState();
       this.executionStateTracker = consumerAndMetadata.getExecutionStateTracker();
       this.ptransformId = consumerAndMetadata.getPTransformId();
@@ -877,58 +457,12 @@ public class PCollectionConsumerRegistry {
     }
 
     @Override
-    public void acceptWindowed(WindowedValue<?> elem) throws Exception {
-      accept((WindowedValue<T>) elem);
-    }
-
-    @Override
-    @SuppressWarnings("unchecked")
-    public void acceptRaw(@Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      this.elementCountCounter.inc(windowsSize);
-      this.sampledByteSizeDistribution.tryUpdate((T) rawValue, this.coder);
-
-      WindowedValue<T> input =
-          (rawValue == templateElem.getValue())
-              ? (WindowedValue<T>) templateElem
-              : (WindowedValue<T>) templateElem.withValue(rawValue);
-
-      ElementSample<T> elementSample = null;
-      if (outputSampler != null) {
-        elementSample = outputSampler.sample(input);
-      }
-
-      executionState.activate();
-      try {
-        if (this.compiledDelegate != null) {
-          this.compiledDelegate.acceptRaw(rawValue, input, windowsSize);
-        } else {
-          this.delegate.accept(input);
-        }
-      } catch (Exception e) {
-        executionState.deactivate();
-        this.sampledByteSizeDistribution.discardPendingLazyUpdate();
-        logAndRethrow(
-            e, executionState, executionStateTracker, ptransformId, outputSampler, elementSample);
-        return;
-      } catch (Throwable t) {
-        executionState.deactivate();
-        this.sampledByteSizeDistribution.discardPendingLazyUpdate();
-        throw t;
-      }
-      executionState.deactivate();
-      this.sampledByteSizeDistribution.finishLazyUpdate();
-    }
-
-    @Override
     public void accept(WindowedValue<T> input) throws Exception {
       // Increment the counter for each window the element occurs in.
-      int windowsSize = input.getWindows().size();
-      this.elementCountCounter.inc(windowsSize);
+      this.elementCountCounter.inc(input.getWindows().size());
       // TODO(https://github.com/apache/beam/issues/20730): Consider updating size per window when
       // we have window optimization.
-      T rawValue = input.getValue();
-      this.sampledByteSizeDistribution.tryUpdate(rawValue, this.coder);
+      this.sampledByteSizeDistribution.tryUpdate(input.getValue(), this.coder);
 
       ElementSample<T> elementSample = null;
       if (outputSampler != null) {
@@ -940,11 +474,7 @@ public class PCollectionConsumerRegistry {
       // metrics container.
       executionState.activate();
       try {
-        if (this.compiledDelegate != null) {
-          this.compiledDelegate.acceptRaw(rawValue, input, windowsSize);
-        } else {
-          this.delegate.accept(input);
-        }
+        this.delegate.accept(input);
       } catch (Exception e) {
         executionState.deactivate();
         this.sampledByteSizeDistribution.discardPendingLazyUpdate();
@@ -969,7 +499,7 @@ public class PCollectionConsumerRegistry {
    * @param <T> - The receiving type of the PTransform.
    */
   public class MultiplexingMetricTrackingFnDataReceiver<T>
-      implements FnDataReceiver<WindowedValue<T>>, FusedSegmentCompiler.CompiledNode {
+      implements FnDataReceiver<WindowedValue<T>> {
     private final List<ConsumerAndMetadata> consumerAndMetadatas;
     private final BundleCounter elementCountCounter;
     private final SampleByteSizeDistribution<T> sampledByteSizeDistribution;
@@ -1053,21 +583,6 @@ public class PCollectionConsumerRegistry {
       }
       this.sampledByteSizeDistribution.finishLazyUpdate();
     }
-
-    @Override
-    public void acceptWindowed(WindowedValue<?> elem) throws Exception {
-      accept((WindowedValue<T>) elem);
-    }
-
-    @Override
-    public void acceptRaw(@Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      WindowedValue<T> elem =
-          (rawValue == templateElem.getValue())
-              ? (WindowedValue<T>) templateElem
-              : (WindowedValue<T>) templateElem.withValue(rawValue);
-      accept(elem);
-    }
   }
 
   /**
@@ -1117,16 +632,6 @@ public class PCollectionConsumerRegistry {
     @Override
     public void accept(WindowedValue<T> input) throws Exception {
       this.cut.accept(input);
-    }
-
-    @Override
-    public void acceptRaw(@Nullable Object rawValue, WindowedValue<?> templateElem, int windowsSize)
-        throws Exception {
-      WindowedValue<T> elem =
-          (rawValue == templateElem.getValue())
-              ? (WindowedValue<T>) templateElem
-              : (WindowedValue<T>) templateElem.withValue(rawValue);
-      this.cut.accept(elem);
     }
   }
 

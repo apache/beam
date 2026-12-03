@@ -28,13 +28,10 @@ import com.google.api.services.dataflow.model.Source;
 import com.google.api.services.dataflow.model.WriteInstruction;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 import org.apache.beam.runners.core.ElementByteSizeObservable;
 import org.apache.beam.runners.core.SplittableParDoViaKeyedWorkItems.ProcessFn;
@@ -62,28 +59,21 @@ import org.apache.beam.runners.dataflow.worker.util.common.worker.OperationConte
 import org.apache.beam.runners.dataflow.worker.util.common.worker.OutputReceiver;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ParDoFn;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ParDoOperation;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.RawWindowedByteSizeObservable;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ReadOperation;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Receiver;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Sink;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.StageTrampoline;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.WriteOperation;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.InstantCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.fn.IdGenerator;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
-import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
 import org.apache.beam.sdk.util.DoFnInfo;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
-import org.apache.beam.sdk.values.WindowedValues.ParamWindowedValueCoder;
 import org.apache.beam.sdk.values.WindowedValues.WindowedValueCoder;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
@@ -175,157 +165,11 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
     IntrinsicMapTaskExecutor executor =
         IntrinsicMapTaskExecutor.withSharedCounterSet(
             topoSortedOperations, counterSet, executionContext.getExecutionStateTracker());
-    List<String> experiments = options.as(DataflowPipelineDebugOptions.class).getExperiments();
-    int minCodegenSteps = FusedSegmentCompiler.resolveMinCodegenChainSteps(experiments);
-    List<CandidateCompiledChain> compilableChains =
-        findCompilableChains(network, topoOrder, minCodegenSteps);
-    installStageTrampolineIfNeeded(
-        network, topoOrder, topoSortedOperations, executor, options, compilableChains);
-    installCompiledSegmentsIfPossible(compilableChains);
+    installStageTrampolineIfNeeded(network, topoOrder, topoSortedOperations, executor, options);
     return executor;
   }
 
-  private static final class CandidateCompiledChain {
-    final FastStatelessParDoFn<?, ?> headFn;
-    final OperationNode headNode;
-    final List<FastStatelessParDoFn.ChainLink> links;
-    final List<OutputReceiverNode> internalEdgeNodes;
-
-    CandidateCompiledChain(
-        FastStatelessParDoFn<?, ?> headFn,
-        OperationNode headNode,
-        List<FastStatelessParDoFn.ChainLink> links,
-        List<OutputReceiverNode> internalEdgeNodes) {
-      this.headFn = headFn;
-      this.headNode = headNode;
-      this.links = links;
-      this.internalEdgeNodes = internalEdgeNodes;
-    }
-  }
-
-  @SuppressWarnings({"unchecked", "nullness"})
-  private static List<CandidateCompiledChain> findCompilableChains(
-      Network<Node, Edge> network, List<Node> topoOrder, int minCodegenSteps) {
-    if (minCodegenSteps <= 1) {
-      if (minCodegenSteps <= 0) {
-        return Collections.emptyList();
-      }
-      minCodegenSteps = 2;
-    }
-    List<CandidateCompiledChain> chains = new ArrayList<>();
-    Set<OperationNode> visitedOps = new HashSet<>();
-    for (Node node : topoOrder) {
-      if (!(node instanceof OperationNode)) {
-        continue;
-      }
-      OperationNode headNode = (OperationNode) node;
-      if (visitedOps.contains(headNode)) {
-        continue;
-      }
-      FastStatelessParDoFn<?, ?> headFn = extractCompilableParDoFn(headNode);
-      if (headFn == null) {
-        continue;
-      }
-
-      List<FastStatelessParDoFn.ChainLink> links = new ArrayList<>();
-      List<OutputReceiverNode> edgeNodes = new ArrayList<>();
-      List<OperationNode> memberNodes = new ArrayList<>();
-      memberNodes.add(headNode);
-      OperationNode curOpNode = headNode;
-      while (network.outDegree(curOpNode) == 1) {
-        Node succ = Iterables.getOnlyElement(network.successors(curOpNode));
-        if (!(succ instanceof OutputReceiverNode)) {
-          break;
-        }
-        OutputReceiverNode outNode = (OutputReceiverNode) succ;
-        OutputReceiver outRecv = outNode.getOutputReceiver();
-        if (!outRecv.hasSimpleSinglePath()
-            || network.inDegree(outNode) != 1
-            || network.outDegree(outNode) != 1) {
-          break;
-        }
-        Node nextCandidate = Iterables.getOnlyElement(network.successors(outNode));
-        if (!(nextCandidate instanceof OperationNode)
-            || network.inDegree(nextCandidate) != 1
-            || visitedOps.contains(nextCandidate)) {
-          break;
-        }
-        OperationNode nextOpNode = (OperationNode) nextCandidate;
-        FastStatelessParDoFn<?, ?> nextFn = extractCompilableParDoFn(nextOpNode);
-        if (nextFn == null) {
-          break;
-        }
-        ParDoOperation nextParDoOp = (ParDoOperation) nextOpNode.getOperation();
-        OperationContext.FastProcessContext fastCtx = nextParDoOp.getFastProcessContext();
-        if (fastCtx == null) {
-          break;
-        }
-
-        links.add(new FastStatelessParDoFn.ChainLink(outRecv.getOnlyCounter(), fastCtx, nextFn));
-        edgeNodes.add(outNode);
-        memberNodes.add(nextOpNode);
-        curOpNode = nextOpNode;
-      }
-
-      visitedOps.addAll(memberNodes);
-      if (1 + links.size() >= minCodegenSteps) {
-        chains.add(new CandidateCompiledChain(headFn, headNode, links, edgeNodes));
-      }
-    }
-    return chains;
-  }
-
-  private static void installCompiledSegmentsIfPossible(
-      List<CandidateCompiledChain> compilableChains) {
-    for (CandidateCompiledChain chain : compilableChains) {
-      // Re-scan if StageTrampoline inserted an intra-compiled cut on a deep chain
-      List<FastStatelessParDoFn.ChainLink> subLinks = new ArrayList<>();
-      FastStatelessParDoFn<?, ?> curHead = chain.headFn;
-      for (int i = 0; i < chain.links.size(); i++) {
-        OutputReceiver edgeRecv = chain.internalEdgeNodes.get(i).getOutputReceiver();
-        FastStatelessParDoFn.ChainLink link = chain.links.get(i);
-        if (!edgeRecv.hasSimpleSinglePath()) {
-          if (!subLinks.isEmpty()) {
-            curHead.setDownstreamChain(new ArrayList<>(subLinks));
-          }
-          subLinks.clear();
-          curHead = link.targetFn;
-        } else {
-          subLinks.add(link);
-        }
-      }
-      if (!subLinks.isEmpty()) {
-        curHead.setDownstreamChain(subLinks);
-      }
-    }
-  }
-
-  @SuppressWarnings("nullness")
-  private static FastStatelessParDoFn<?, ?> extractCompilableParDoFn(OperationNode opNode) {
-    Operation op = opNode.getOperation();
-    if (!(op instanceof ParDoOperation)) {
-      return null;
-    }
-    ParDoOperation parDoOp = (ParDoOperation) op;
-    if (parDoOp.getFastProcessContext() == null) {
-      return null;
-    }
-    try {
-      ParDoFn fn = parDoOp.getFn();
-      if (fn instanceof FastStatelessParDoFn) {
-        FastStatelessParDoFn<?, ?> fastFn = (FastStatelessParDoFn<?, ?>) fn;
-        if (fastFn.canCompileInSegment()) {
-          return fastFn;
-        }
-      }
-    } catch (Exception ignored) {
-      // ignore
-    }
-    return null;
-  }
-
   static final int DEFAULT_TRAMPOLINE_FUSION_THRESHOLD = 90;
-  static final int DEFAULT_COMPILED_TRAMPOLINE_THRESHOLD = 115;
   private static final String TRAMPOLINE_THRESHOLD_PREFIX = "trampoline_fusion_threshold=";
   private static final String DISABLE_TRAMPOLINE_EXPERIMENT = "disable_fusion_trampoline";
 
@@ -344,43 +188,19 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
     return DEFAULT_TRAMPOLINE_FUSION_THRESHOLD;
   }
 
-  private static boolean hasExplicitTrampolineThreshold(PipelineOptions options) {
-    List<String> experiments = options.as(DataflowPipelineDebugOptions.class).getExperiments();
-    if (experiments != null) {
-      for (String exp : experiments) {
-        if (exp != null && exp.startsWith(TRAMPOLINE_THRESHOLD_PREFIX)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   @SuppressWarnings("nullness")
   private static void installStageTrampolineIfNeeded(
       Network<Node, Edge> network,
       List<Node> topoOrder,
       List<Operation> topoSortedOperations,
       IntrinsicMapTaskExecutor executor,
-      PipelineOptions options,
-      List<CandidateCompiledChain> compilableChains) {
+      PipelineOptions options) {
     int threshold = resolveTrampolineThreshold(options);
     if (threshold <= 0) {
       return;
     }
-    int compiledThreshold =
-        hasExplicitTrampolineThreshold(options) ? threshold : DEFAULT_COMPILED_TRAMPOLINE_THRESHOLD;
-    Map<OutputReceiverNode, FastStatelessParDoFn<?, ?>> eligibleCompiledEdges = new HashMap<>();
-    Set<OperationNode> eligibleCompiledHeads = new HashSet<>();
-    for (CandidateCompiledChain c : compilableChains) {
-      eligibleCompiledHeads.add(c.headNode);
-      for (int i = 0; i < c.internalEdgeNodes.size(); i++) {
-        eligibleCompiledEdges.put(c.internalEdgeNodes.get(i), c.links.get(i).targetFn);
-      }
-    }
 
     Map<Node, Integer> depthAtNode = new HashMap<>(topoOrder.size() * 2);
-    Map<OperationNode, Integer> compiledTargetWeight = new HashMap<>();
     List<OutputReceiver> cutReceivers = new ArrayList<>();
 
     for (Node node : topoOrder) {
@@ -394,12 +214,7 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
             inDepth = d;
           }
         }
-        Integer overrideWeight = compiledTargetWeight.get(opNode);
-        int selfWeight =
-            overrideWeight != null
-                ? overrideWeight
-                : estimateOperationFrameWeight(op, eligibleCompiledHeads.contains(opNode));
-        depthAtNode.put(node, inDepth + selfWeight);
+        depthAtNode.put(node, inDepth + estimateOperationFrameWeight(op));
       } else if (node instanceof OutputReceiverNode) {
         OutputReceiverNode outNode = (OutputReceiverNode) node;
         int producerDepth = 0;
@@ -419,30 +234,15 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
           // remain atomic across Flatten into the consuming operation.
           depthAtNode.put(outNode, producerDepth + 1);
         } else {
-          FastStatelessParDoFn<?, ?> compiledNext = eligibleCompiledEdges.get(outNode);
-          if (compiledNext != null) {
-            int linkWeight = compiledNext.compiledLinkFrameWeight();
-            if (producerDepth + linkWeight > compiledThreshold) {
-              cutReceivers.add(outNode.getOutputReceiver());
-              depthAtNode.put(outNode, 1);
-            } else {
-              OperationNode nextOpNode =
-                  (OperationNode) Iterables.getOnlyElement(network.successors(outNode));
-              compiledTargetWeight.put(nextOpNode, linkWeight);
-              depthAtNode.put(outNode, producerDepth);
-            }
+          int edgeWeight = network.outDegree(outNode) > 1 ? 2 : 1;
+          int consumerWeight = maxNonFlattenConsumerWeight(network, outNode);
+          if (consumerWeight > 0
+              && !isWriteOnlyEdge(network, outNode)
+              && producerDepth + edgeWeight + consumerWeight > threshold) {
+            cutReceivers.add(outNode.getOutputReceiver());
+            depthAtNode.put(outNode, 1);
           } else {
-            int edgeWeight = network.outDegree(outNode) > 1 ? 2 : 1;
-            int consumerWeight =
-                maxNonFlattenConsumerWeight(network, outNode, eligibleCompiledHeads);
-            if (consumerWeight > 0
-                && !isWriteOnlyEdge(network, outNode)
-                && producerDepth + edgeWeight + consumerWeight > threshold) {
-              cutReceivers.add(outNode.getOutputReceiver());
-              depthAtNode.put(outNode, 1);
-            } else {
-              depthAtNode.put(outNode, producerDepth + edgeWeight);
-            }
+            depthAtNode.put(outNode, producerDepth + edgeWeight);
           }
         }
       }
@@ -471,29 +271,22 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
   }
 
   private static int maxNonFlattenConsumerWeight(
-      Network<Node, Edge> network,
-      OutputReceiverNode outNode,
-      Set<OperationNode> eligibleCompiledHeads) {
+      Network<Node, Edge> network, OutputReceiverNode outNode) {
     int maxWeight = 0;
     for (Node succ : network.successors(outNode)) {
       if (succ instanceof OperationNode) {
-        OperationNode succOpNode = (OperationNode) succ;
-        Operation op = succOpNode.getOperation();
+        Operation op = ((OperationNode) succ).getOperation();
         if (op instanceof FlattenOperation) {
           for (Node flatOut : network.successors(succ)) {
             if (flatOut instanceof OutputReceiverNode) {
               maxWeight =
                   Math.max(
                       maxWeight,
-                      maxNonFlattenConsumerWeight(
-                          network, (OutputReceiverNode) flatOut, eligibleCompiledHeads));
+                      maxNonFlattenConsumerWeight(network, (OutputReceiverNode) flatOut));
             }
           }
         } else {
-          maxWeight =
-              Math.max(
-                  maxWeight,
-                  estimateOperationFrameWeight(op, eligibleCompiledHeads.contains(succOpNode)));
+          maxWeight = Math.max(maxWeight, estimateOperationFrameWeight(op));
         }
       }
     }
@@ -512,7 +305,7 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
     return sawWrite;
   }
 
-  private static int estimateOperationFrameWeight(Operation op, boolean isCompiledHead) {
+  private static int estimateOperationFrameWeight(Operation op) {
     if (op instanceof FlattenOperation) {
       return 1;
     }
@@ -523,12 +316,7 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
       try {
         ParDoFn fn = ((ParDoOperation) op).getFn();
         if (fn instanceof FastStatelessParDoFn) {
-          int w = ((FastStatelessParDoFn<?, ?>) fn).estimatedFrameWeight();
-          // FastStatelessParDoFn.estimatedFrameWeight() returns 2/4 when compilable; add +1 when
-          // not acting as an active compiled segment head.
-          return isCompiledHead
-              ? w
-              : (w <= 4 && ((FastStatelessParDoFn<?, ?>) fn).canCompileInSegment() ? w + 1 : w);
+          return ((FastStatelessParDoFn<?, ?>) fn).estimatedFrameWeight();
         }
       } catch (Exception ignored) {
         // fall through
@@ -800,20 +588,11 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
   }
 
   /** Adapts a Coder to the ElementByteSizeObservable interface. */
-  @SuppressWarnings({"unchecked", "nullness"})
-  public static class ElementByteSizeObservableCoder<T>
-      implements ElementByteSizeObservable<T>, RawWindowedByteSizeObservable {
+  public static class ElementByteSizeObservableCoder<T> implements ElementByteSizeObservable<T> {
     final Coder<T> coder;
-    private final FullWindowedValueCoder<Object> fullWvCoder;
-    private final ParamWindowedValueCoder<Object> paramWvCoder;
 
     public ElementByteSizeObservableCoder(Coder<T> coder) {
       this.coder = coder;
-      Class<?> cls = coder.getClass();
-      this.fullWvCoder =
-          (cls == FullWindowedValueCoder.class) ? (FullWindowedValueCoder<Object>) coder : null;
-      this.paramWvCoder =
-          (cls == ParamWindowedValueCoder.class) ? (ParamWindowedValueCoder<Object>) coder : null;
     }
 
     @Override
@@ -825,38 +604,6 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
     public void registerByteSizeObserver(T value, ElementByteSizeObserver observer)
         throws Exception {
       coder.registerByteSizeObserver(value, observer);
-    }
-
-    @Override
-    public boolean isRegisterRawByteSizeObserverCheap(
-        Object rawValue, WindowedValue<?> templateElem) {
-      if (fullWvCoder != null || paramWvCoder != null) {
-        // WindowedValueCoder inherits Coder.isRegisterByteSizeObserverCheap -> false
-        return false;
-      }
-      WindowedValue<?> materialized =
-          (rawValue == templateElem.getValue()) ? templateElem : templateElem.withValue(rawValue);
-      return coder.isRegisterByteSizeObserverCheap((T) materialized);
-    }
-
-    @Override
-    public void registerRawByteSizeObserver(
-        Object rawValue, WindowedValue<?> templateElem, ElementByteSizeObserver observer)
-        throws Exception {
-      if (fullWvCoder != null) {
-        InstantCoder.of().registerByteSizeObserver(templateElem.getTimestamp(), observer);
-        fullWvCoder.getWindowsCoder().registerByteSizeObserver(templateElem.getWindows(), observer);
-        PaneInfoCoder.INSTANCE.registerByteSizeObserver(templateElem.getPaneInfo(), observer);
-        fullWvCoder.getValueCoder().registerByteSizeObserver(rawValue, observer);
-        return;
-      }
-      if (paramWvCoder != null) {
-        paramWvCoder.getValueCoder().registerByteSizeObserver(rawValue, observer);
-        return;
-      }
-      WindowedValue<?> materialized =
-          (rawValue == templateElem.getValue()) ? templateElem : templateElem.withValue(rawValue);
-      coder.registerByteSizeObserver((T) materialized, observer);
     }
   }
 }

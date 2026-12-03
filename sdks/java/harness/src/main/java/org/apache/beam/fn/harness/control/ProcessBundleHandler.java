@@ -81,14 +81,10 @@ import org.apache.beam.sdk.function.ThrowingRunnable;
 import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.metrics.MetricsEnvironment.MetricsEnvironmentState;
-import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
-import org.apache.beam.sdk.transforms.reflect.DoFnSignature;
-import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
-import org.apache.beam.sdk.transforms.reflect.FusedSegmentCompiler;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
@@ -306,7 +302,7 @@ public class ProcessBundleHandler {
     // Skip reprocessing processed pTransforms.
     if (!processedPTransformIds.contains(pTransformId)) {
       final int[] maxOutputDepth = {0};
-      final int selfFrameWeight = estimatePTransformFrameWeight(pTransform, options);
+      final int selfFrameWeight = estimatePTransformFrameWeight(pTransform);
       urnToPTransformRunnerFactoryMap
           .getOrDefault(pTransform.getSpec().getUrn(), defaultPTransformRunnerFactory)
           .addRunnerForPTransform(
@@ -380,20 +376,6 @@ public class ProcessBundleHandler {
                       pTransform.getUniqueName(),
                       consumer,
                       selfFrameWeight + maxOutputDepth[0]);
-                }
-
-                @Override
-                public boolean tryRegisterCompilableStep(
-                    String inPCollectionId,
-                    String outPCollectionId,
-                    FusedSegmentCompiler.StepSpec stepSpecWithoutEntryHook) {
-                  return pCollectionConsumerRegistry.tryRegisterCompilableStep(
-                      inPCollectionId,
-                      pTransformId,
-                      pTransform.getUniqueName(),
-                      outPCollectionId,
-                      stepSpecWithoutEntryHook,
-                      selfFrameWeight);
                 }
 
                 @Override
@@ -843,9 +825,6 @@ public class ProcessBundleHandler {
     bundleProgressReporterAndRegistrar.register(stateTracker);
     HarnessStageTrampoline stageTrampoline = new HarnessStageTrampoline();
     int trampolineThreshold = HarnessStageTrampoline.resolveThreshold(options);
-    int minCodegenChainSteps =
-        FusedSegmentCompiler.resolveMinCodegenChainSteps(
-            options.as(ExperimentalOptions.class).getExperiments());
     PCollectionConsumerRegistry pCollectionConsumerRegistry =
         new PCollectionConsumerRegistry(
             stateTracker,
@@ -854,8 +833,7 @@ public class ProcessBundleHandler {
             bundleDescriptor,
             dataSampler,
             stageTrampoline,
-            trampolineThreshold,
-            minCodegenChainSteps);
+            trampolineThreshold);
     HashSet<String> processedPTransformIds = new HashSet<>();
 
     PTransformFunctionRegistry startFunctionRegistry =
@@ -1004,7 +982,7 @@ public class ProcessBundleHandler {
     return bundleProcessor;
   }
 
-  private static int estimatePTransformFrameWeight(PTransform pTransform, PipelineOptions options) {
+  private static int estimatePTransformFrameWeight(PTransform pTransform) {
     String urn = pTransform.getSpec().getUrn();
     if (PTransformTranslation.FLATTEN_TRANSFORM_URN.equals(urn)) {
       return 0;
@@ -1013,9 +991,6 @@ public class ProcessBundleHandler {
       return 2;
     }
     if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(urn)) {
-      boolean codegenEnabled =
-          !ExperimentalOptions.hasExperiment(
-              options, FusedSegmentCompiler.DISABLE_CODEGEN_EXPERIMENT);
       try {
         ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
         if (payload.getSideInputsMap().isEmpty()
@@ -1025,16 +1000,7 @@ public class ProcessBundleHandler {
             && pTransform.getOutputsCount() == 1) {
           org.apache.beam.sdk.transforms.DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
           if (fn instanceof InlineableFunctionProvider) {
-            return codegenEnabled ? 1 : 2;
-          }
-          if (codegenEnabled) {
-            DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
-            if (!sig.processElement().observesWindow()
-                && !sig.processElement().isSplittable()
-                && sig.finishBundle() == null
-                && sig.onWindowExpiration() == null) {
-              return 4;
-            }
+            return 2;
           }
         }
       } catch (Exception ignored) {

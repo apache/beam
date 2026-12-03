@@ -221,9 +221,6 @@ public class FusionChainBenchmark {
     @Param({"false"})
     public boolean disableTrampoline;
 
-    @Param({"false"})
-    public boolean disableCodegen;
-
     GrpcFnServer<FnApiControlClientPoolService> controlServer;
     GrpcFnServer<GrpcDataService> dataServer;
     GrpcFnServer<GrpcStateService> stateServer;
@@ -274,15 +271,10 @@ public class FusionChainBenchmark {
               serverFactory);
 
       PipelineOptions pipelineOptions = PipelineOptionsFactory.create();
-      if (disableTrampoline || disableCodegen) {
-        java.util.List<String> exps = new java.util.ArrayList<>();
-        if (disableTrampoline) {
-          exps.add("disable_fusion_trampoline");
-        }
-        if (disableCodegen) {
-          exps.add("disable_codegen_fused_segments");
-        }
-        pipelineOptions.as(ExperimentalOptions.class).setExperiments(exps);
+      if (disableTrampoline) {
+        pipelineOptions
+            .as(ExperimentalOptions.class)
+            .setExperiments(java.util.Collections.singletonList("disable_fusion_trampoline"));
       }
       sdkHarnessExecutor = Executors.newSingleThreadExecutor(threadFactory);
       sdkHarnessExecutorFuture =

@@ -166,21 +166,8 @@ public class DataflowOperationContext implements OperationContext.FastProcessCon
     executionStateTracker.exitState(previous);
   }
 
-  ExecutionStateTracker executionStateTracker() {
-    return executionStateTracker;
-  }
-
   ExecutionState processElementState() {
     return processElementState;
-  }
-
-  boolean supportsDirectProcessState() {
-    return processScope != null;
-  }
-
-  @Nullable StepProcessingStats processStepStats() {
-    ProcessScope scope = this.processScope;
-    return scope != null ? scope.stepStats : null;
   }
 
   @Override
