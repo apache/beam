@@ -26,11 +26,13 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -461,13 +463,16 @@ public class ActiveWorkStateTest {
 
     activeWorkState.activateWorkForKey(differentWorkTokenWork);
     activeWorkState.activateWorkForKey(queuedWork);
-    ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(newWork);
+    List<ExecutableWork> purgedWork = new ArrayList<>();
+    ActivateWorkResult activateWorkResult =
+        activeWorkState.activateWorkForKey(newWork, purgedWork::add);
 
     assertEquals(ActivateWorkResult.QUEUED, activateWorkResult);
     assertTrue(readOnlyActiveWork.get(shardedKey.shardingKey()).containsValue(newWork));
     assertFalse(readOnlyActiveWork.get(shardedKey.shardingKey()).containsValue(queuedWork));
     assertEquals(
         differentWorkTokenWork, firstValue(readOnlyActiveWork.get(shardedKey.shardingKey())));
+    assertThat(purgedWork).containsExactly(queuedWork);
   }
 
   @Test
