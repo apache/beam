@@ -25,9 +25,14 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
 import static org.hamcrest.core.Is.is;
 
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
+import java.util.stream.Stream;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.SystemReduceFn;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
@@ -234,6 +239,114 @@ public class SortedBatchCombineOperatorTest {
             Arrays.asList(
                 KV.of(1L, Arrays.asList(Arrays.asList(1L, 2L), Arrays.asList(3L))),
                 KV.of(2L, Arrays.asList(Arrays.asList(4L))))));
+  }
+
+  @Test
+  public void bufferingCombinerCompactsAndSpillsLargeKeysToDisk() throws Exception {
+    Path spillDir = Files.createTempDirectory("sorted-batch-combine-spill-test");
+    KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<Long, Long>>, WindowedValue<KV<Long, Iterable<Long>>>>
+        harness =
+            harness(
+                sortedOperator(
+                    new SortedBatchCombineOperator.BufferingCombiner<>(VarLongCoder.of(), 2, 4L) {
+                      @Override
+                      public void open(File ignored) {
+                        super.open(spillDir.toFile());
+                      }
+                    },
+                    TimestampCombiner.END_OF_WINDOW,
+                    options()));
+    try {
+      harness.open();
+      harness.processElement(element(1L, 10L, 0), 0);
+      harness.processElement(element(2L, 1L, 0), 0);
+      harness.processElement(element(2L, 2L, 0), 0);
+      for (long i = 1000L; i < 1006L; i++) {
+        harness.processElement(element(3L, i, 0), 0);
+      }
+      harness.endInput();
+
+      // Spill file exists for key 3 while output is still held.
+      try (Stream<Path> files = Files.list(spillDir)) {
+        assertThat("spill file created", files.count(), is(1L));
+      }
+
+      List<KV<Long, List<Long>>> firstPass = new ArrayList<>();
+      List<KV<Long, List<Long>>> secondPass = new ArrayList<>();
+      for (Object o : stripStreamRecordFromWindowedValue(harness.getOutput())) {
+        KV<Long, Iterable<Long>> kv = ((WindowedValue<KV<Long, Iterable<Long>>>) o).getValue();
+        List<Long> p1 = new ArrayList<>();
+        kv.getValue().forEach(p1::add);
+        firstPass.add(KV.of(kv.getKey(), p1));
+
+        // Verify re-iterability and partial iteration cleanup.
+        Iterator<Long> partial = kv.getValue().iterator();
+        assertThat(partial.hasNext(), is(true));
+        partial.next();
+
+        List<Long> p2 = new ArrayList<>();
+        kv.getValue().forEach(p2::add);
+        secondPass.add(KV.of(kv.getKey(), p2));
+      }
+      List<KV<Long, List<Long>>> expected =
+          Arrays.asList(
+              KV.of(1L, Arrays.asList(10L)),
+              KV.of(2L, Arrays.asList(1L, 2L)),
+              KV.of(3L, Arrays.asList(1000L, 1001L, 1002L, 1003L, 1004L, 1005L)));
+      assertThat(firstPass, is(expected));
+      assertThat(secondPass, is(expected));
+
+      harness.close();
+      try (Stream<Path> files = Files.list(spillDir)) {
+        assertThat("spill files deleted on close", files.count(), is(0L));
+      }
+    } finally {
+      try {
+        harness.close();
+      } catch (Exception ignored) {
+        // Already closed on success path.
+      }
+      try (Stream<Path> files = Files.list(spillDir)) {
+        for (Path p : files.toArray(Path[]::new)) {
+          Files.deleteIfExists(p);
+        }
+      }
+      Files.deleteIfExists(spillDir);
+    }
+  }
+
+  @Test
+  public void bufferingCombinerDeletesActiveSpillOnCloseWithoutFinish() throws Exception {
+    Path spillDir = Files.createTempDirectory("sorted-batch-combine-abort-test");
+    try {
+      KeyedOneInputStreamOperatorTestHarness<
+              FlinkKey, WindowedValue<KV<Long, Long>>, WindowedValue<KV<Long, Iterable<Long>>>>
+          harness =
+              harness(
+                  sortedOperator(
+                      new SortedBatchCombineOperator.BufferingCombiner<>(VarLongCoder.of(), 2, 4L) {
+                        @Override
+                        public void open(File ignored) {
+                          super.open(spillDir.toFile());
+                        }
+                      },
+                      TimestampCombiner.END_OF_WINDOW,
+                      options()));
+      harness.open();
+      for (long i = 1000L; i < 1006L; i++) {
+        harness.processElement(element(1L, i, 0), 0);
+      }
+      try (Stream<Path> files = Files.list(spillDir)) {
+        assertThat("active spill file created", files.count(), is(1L));
+      }
+      harness.close();
+      try (Stream<Path> files = Files.list(spillDir)) {
+        assertThat("active spill file deleted on close", files.count(), is(0L));
+      }
+    } finally {
+      Files.deleteIfExists(spillDir);
+    }
   }
 
   /** Sums accumulators and appends the job name, read from the combine context. */

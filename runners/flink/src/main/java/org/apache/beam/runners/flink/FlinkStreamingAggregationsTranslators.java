@@ -420,7 +420,7 @@ public class FlinkStreamingAggregationsTranslators {
                 context,
                 input,
                 sideInputs,
-                new SortedBatchCombineOperator.BufferingCombiner<>(),
+                new SortedBatchCombineOperator.BufferingCombiner<>(accumulatorCoder),
                 () ->
                     getWindowedAccumulateDoFnOperator(
                         context,
