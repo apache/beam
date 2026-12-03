@@ -76,8 +76,9 @@ module.exports = async function prepareContext({ github, context, core }) {
   function truncateText(text, maxBytes, label) {
     const buf = Buffer.from(text, 'utf8');
     if (buf.length <= maxBytes) return text;
+    const decoder = new TextDecoder('utf-8');
     return (
-      buf.subarray(0, maxBytes).toString('utf8') +
+      decoder.decode(buf.subarray(0, maxBytes), { stream: true }) +
       `\n\n[... ${label} truncated at ${maxBytes} bytes (total ${buf.length} bytes) ...]\n`
     );
   }
@@ -169,30 +170,46 @@ module.exports = async function prepareContext({ github, context, core }) {
   function addDiffLineNumbers(diffText) {
     let lCur = null;
     let rCur = null;
+    let lRem = 0;
+    let rRem = 0;
     const out = [];
     for (const line of diffText.split('\n')) {
       if (line.startsWith('diff --git ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
         lCur = null;
         rCur = null;
+        lRem = 0;
+        rRem = 0;
         out.push(line);
         continue;
       }
-      const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
       if (match) {
         lCur = Number(match[1]);
-        rCur = Number(match[2]);
+        lRem = match[2] === undefined ? 1 : Number(match[2]);
+        rCur = Number(match[3]);
+        rRem = match[4] === undefined ? 1 : Number(match[4]);
         out.push(line);
         continue;
       }
       if (lCur === null || rCur === null) {
         out.push(line);
-      } else if (line.startsWith('+')) {
+      } else if (line.startsWith('\\')) {
+        out.push(line);
+      } else if (line.startsWith('+') && rRem > 0) {
         out.push(`[L    |R${String(rCur++).padStart(4)}] ${line}`);
-      } else if (line.startsWith('-')) {
+        rRem--;
+      } else if (line.startsWith('-') && lRem > 0) {
         out.push(`[L${String(lCur++).padStart(4)}|R    ] ${line}`);
-      } else if (line.startsWith(' ')) {
+        lRem--;
+      } else if (line.startsWith(' ') && lRem > 0 && rRem > 0) {
         out.push(`[L${String(lCur++).padStart(4)}|R${String(rCur++).padStart(4)}] ${line}`);
+        lRem--;
+        rRem--;
       } else {
+        lCur = null;
+        rCur = null;
+        lRem = 0;
+        rRem = 0;
         out.push(line);
       }
     }

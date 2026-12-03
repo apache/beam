@@ -17,6 +17,7 @@
 
 set -euo pipefail
 
+GEMINI_CLI_VERSION="0.72.0"
 PR_URL="https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
 
 # Pin the trusted review guide in system memory under a random per-run filename
@@ -100,7 +101,7 @@ Review Pull Request #__PR_NUMBER__ (__PR_URL__) using ONLY the local files in
 EOF
 
 p1_rc=0
-npx --yes @google/gemini-cli@0.37.1 \
+npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
   --yolo \
   --model "${GEMINI_MODEL}" \
   --prompt "$(cat hunter_prompt.txt)" \
@@ -199,7 +200,7 @@ Respond with ONLY a single valid JSON object matching this exact schema (no mark
 }
 EOF
 
-npx --yes @google/gemini-cli@0.37.1 \
+npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
   --yolo \
   --model "${GEMINI_MODEL}" \
   --prompt "$(cat verifier_prompt.txt)" \
@@ -259,7 +260,7 @@ valid JSON object with top-level keys `"summary"` (string) and `"comments"`
 (array), with no surrounding markdown fences or prose.
 EOF
 
-  if npx --yes @google/gemini-cli@0.37.1 \
+  if npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
     --yolo \
     --model "${GEMINI_MODEL}" \
     --prompt "$(cat repair_prompt.txt)" \
