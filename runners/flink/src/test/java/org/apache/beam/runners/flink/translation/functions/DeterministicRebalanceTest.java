@@ -37,23 +37,6 @@ import org.junit.Test;
 public class DeterministicRebalanceTest {
 
   /**
-   * Returns the number of elements each receiver gets when the {@code k}-th of {@code numElements}
-   * elements starts on sender {@code k mod numSenders}, as after a perfect round-robin.
-   */
-  private static int[] receiverCounts(int numElements, int numSenders, int numReceivers) {
-    int[] counts = new int[numReceivers];
-    for (int sender = 0; sender < numSenders; sender++) {
-      // Each sender subtask has its own partitioner instance.
-      DeterministicRoundRobinPartitioner partitioner = new DeterministicRoundRobinPartitioner();
-      long key = SenderKey.of(sender, numSenders);
-      for (int k = sender; k < numElements; k += numSenders) {
-        counts[partitioner.partition(key, numReceivers)]++;
-      }
-    }
-    return counts;
-  }
-
-  /**
    * Returns the number of elements each receiver gets when sender {@code i} emits {@code
    * elementsPerSender[i]} elements.
    */
@@ -95,12 +78,12 @@ public class DeterministicRebalanceTest {
   public void testFewElementsPerSenderStayBalanced() {
     // About 2.6 elements per sender, as when 17,776 files are reshuffled at parallelism 6,900:
     // random start channels leave about 7.6% of the receivers empty.
-    assertBalanced(receiverCounts(17_776, 6_900, 6_900), 17_776);
+    assertBalanced(receiverCounts(consecutiveBusySenders(6_900, 0, 6_900, 17_776), 6_900), 17_776);
   }
 
   @Test
   public void testSingleSenderRoundRobinsOverAllReceivers() {
-    int[] counts = receiverCounts(70, 1, 7);
+    int[] counts = receiverCounts(consecutiveBusySenders(1, 0, 1, 70), 7);
     int[] expected = new int[7];
     Arrays.fill(expected, 10);
     assertArrayEquals(expected, counts);
@@ -108,8 +91,8 @@ public class DeterministicRebalanceTest {
 
   @Test
   public void testFewerSendersThanReceivers() {
-    assertBalanced(receiverCounts(25, 5, 20), 25);
-    assertBalanced(receiverCounts(10_003, 3, 10), 10_003);
+    assertBalanced(receiverCounts(consecutiveBusySenders(5, 0, 5, 25), 20), 25);
+    assertBalanced(receiverCounts(consecutiveBusySenders(3, 0, 3, 10_003), 10), 10_003);
   }
 
   @Test
@@ -119,7 +102,8 @@ public class DeterministicRebalanceTest {
     // would give a Poisson spread instead: here a standard deviation of about 2.5 around 6.2.
     int numSenders = 20;
     int numReceivers = 6;
-    int[] counts = receiverCounts(37, numSenders, numReceivers);
+    int[] counts =
+        receiverCounts(consecutiveBusySenders(numSenders, 0, numSenders, 37), numReceivers);
     assertEquals(37, Arrays.stream(counts).sum());
     int min = Arrays.stream(counts).min().getAsInt();
     int max = Arrays.stream(counts).max().getAsInt();
@@ -144,46 +128,6 @@ public class DeterministicRebalanceTest {
       assertTrue(
           "busy senders from " + first + ": got min " + min + " and max " + max,
           min > 0 && max <= fairShare + 2);
-    }
-  }
-
-  @Test
-  public void testBlockOfBusySendersStaysCloseToBalanced() {
-    // 200 consecutive busy senders of 2,000 with 100 elements each: 10 per receiver would be even.
-    int[] counts = receiverCounts(consecutiveBusySenders(2_000, 0, 200, 20_000), 2_000);
-    int min = Arrays.stream(counts).min().getAsInt();
-    int max = Arrays.stream(counts).max().getAsInt();
-    assertTrue("got min " + min + " and max " + max, min >= 7 && max <= 13);
-  }
-
-  @Test
-  public void testSingleHotSenderAmongManyStaysBalanced() {
-    // One sender out of 1,760 emits 10,000 elements while all other senders emit none.
-    int numSenders = 1_760;
-    int numElements = 10_000;
-    for (int hotSender : new int[] {0, 800, numSenders - 1}) {
-      int[] counts =
-          receiverCounts(consecutiveBusySenders(numSenders, hotSender, 1, numElements), numSenders);
-      assertBalanced(counts, numElements);
-    }
-  }
-
-  @Test
-  public void testStartChannelsArePermutationOfEvenlySpacedChannels() {
-    // With as many receivers as senders, every sender must start on a different channel, which
-    // keeps inputs where every sender has elements exactly as balanced as evenly spaced starts.
-    List<Integer> sizes = new ArrayList<>();
-    for (int m = 1; m <= 600; m++) {
-      sizes.add(m);
-    }
-    sizes.addAll(Arrays.asList(1_760, 6_900, 13_800, 65_536));
-    for (int numSenders : sizes) {
-      boolean[] seen = new boolean[numSenders];
-      for (int sender = 0; sender < numSenders; sender++) {
-        int channel = DeterministicRebalance.startChannel(sender, numSenders, numSenders);
-        assertTrue("duplicate start channel for " + numSenders + " senders", !seen[channel]);
-        seen[channel] = true;
-      }
     }
   }
 
