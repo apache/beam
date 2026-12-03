@@ -21,10 +21,12 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertThrows;
 
+import com.couchbase.client.core.error.InternalServerFailureException;
 import com.couchbase.client.java.Bucket;
 import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.Collection;
 import com.couchbase.client.java.json.JsonObject;
+import com.couchbase.client.java.query.QueryOptions;
 import com.couchbase.client.java.query.QueryScanConsistency;
 import java.time.Duration;
 import java.util.List;
@@ -64,8 +66,7 @@ public class CouchbaseIOReadIT {
   public static final CouchbaseContainer COUCHBASE =
       new CouchbaseContainer("couchbase/server:enterprise-8.0.3")
           // The container creates its index straight after the bucket, which can fail while the
-          // new cluster is still rebalancing; setUpClass creates the indexes once the bucket is
-          // ready instead.
+          // new cluster is still rebalancing; setUpClass retries that specific startup failure.
           .withBucket(new BucketDefinition(BUCKET).withPrimaryIndex(false));
 
   private static Cluster seedCluster;
@@ -77,7 +78,7 @@ public class CouchbaseIOReadIT {
   @Rule public final transient TestPipeline writePipeline = TestPipeline.create();
 
   @BeforeClass
-  public static void setUpClass() {
+  public static void setUpClass() throws InterruptedException {
     seedCluster =
         Cluster.connect(
             COUCHBASE.getConnectionString(), COUCHBASE.getUsername(), COUCHBASE.getPassword());
@@ -85,9 +86,32 @@ public class CouchbaseIOReadIT {
     seedBucket.waitUntilReady(Duration.ofSeconds(60));
     seedBucket.collections().createScope(SCOPE);
     seedBucket.collections().createCollection(SCOPE, COLLECTION);
-    seedCluster.query(String.format("CREATE PRIMARY INDEX ON `%s`.`_default`.`_default`", BUCKET));
-    seedCluster.query(
-        String.format("CREATE PRIMARY INDEX ON `%s`.`%s`.`%s`", BUCKET, SCOPE, COLLECTION));
+    createPrimaryIndex(String.format("`%s`.`_default`.`_default`", BUCKET));
+    createPrimaryIndex(String.format("`%s`.`%s`.`%s`", BUCKET, SCOPE, COLLECTION));
+  }
+
+  private static void createPrimaryIndex(String keyspace) throws InterruptedException {
+    // Bucket readiness does not imply that the index service has finished startup rebalance.
+    // Retry only that server error, and keep both query execution and the whole wait bounded.
+    long deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos();
+    while (true) {
+      long remaining = deadline - System.nanoTime();
+      try {
+        seedCluster.query(
+            "CREATE PRIMARY INDEX ON " + keyspace,
+            QueryOptions.queryOptions()
+                .timeout(
+                    Duration.ofNanos(
+                        Math.max(1, Math.min(remaining, Duration.ofSeconds(10).toNanos())))));
+        return;
+      } catch (InternalServerFailureException failure) {
+        if (!failure.getMessage().contains("rebalance in progress")
+            || deadline - System.nanoTime() <= 0) {
+          throw failure;
+        }
+        Thread.sleep(1000);
+      }
+    }
   }
 
   @AfterClass
