@@ -47,6 +47,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -90,9 +91,9 @@ public class IcebergUtils {
       ImmutableMap.<String, Type>builder()
           .put(SqlTypes.DATE.getIdentifier(), Types.DateType.get())
           .put(SqlTypes.TIME.getIdentifier(), Types.TimeType.get())
-          .put(SqlTypes.DATETIME.getIdentifier(), Types.TimestampType.withoutZone())
           .put(SqlTypes.UUID.getIdentifier(), Types.UUIDType.get())
           .put(MicrosInstant.IDENTIFIER, Types.TimestampType.withZone())
+          .put(NanosInstant.IDENTIFIER, Types.TimestampNanoType.withZone())
           .put(EnumerationType.IDENTIFIER, Types.StringType.get())
           .build();
 
@@ -144,6 +145,13 @@ public class IcebergUtils {
         .withChronology(IsoChronology.INSTANCE);
   }
 
+  /** Iceberg's nanosecond timestamps are a long of nanoseconds from the epoch. */
+  private static final java.time.Instant MIN_NANOS =
+      java.time.Instant.ofEpochSecond(0, Long.MIN_VALUE);
+
+  private static final java.time.Instant MAX_NANOS =
+      java.time.Instant.ofEpochSecond(0, Long.MAX_VALUE);
+
   private static Schema.FieldType icebergTypeToBeamFieldType(
       final Type type, @Nullable String updateCompatibilityVersion) {
     switch (type.typeId()) {
@@ -174,6 +182,10 @@ public class IcebergUtils {
           return Schema.FieldType.logicalType(Timestamp.MICROS);
         }
         return Schema.FieldType.logicalType(SqlTypes.DATETIME);
+      case TIMESTAMP_NANO:
+        return ((Types.TimestampNanoType) type).shouldAdjustToUTC()
+            ? Schema.FieldType.logicalType(Timestamp.NANOS)
+            : Schema.FieldType.logicalType(org.apache.beam.sdk.schemas.logicaltypes.DateTime.NANOS);
       case STRING:
         return Schema.FieldType.STRING;
       case UUID:
@@ -282,13 +294,16 @@ public class IcebergUtils {
       String logicalTypeIdentifier = logicalType.getIdentifier();
       @Nullable Type type = BEAM_LOGICAL_TYPES_TO_ICEBERG_TYPES.get(logicalTypeIdentifier);
       if (type == null) {
-        if (beamType.isLogicalType(Timestamp.IDENTIFIER)) {
-          int precision = checkStateNotNull(logicalType.getArgument());
-          if (precision == Timestamp.MICROS.getArgument()) {
-            type = Types.TimestampType.withZone();
+        boolean withZone = beamType.isLogicalType(Timestamp.IDENTIFIER);
+        if (withZone || beamType.isLogicalType(SqlTypes.DATETIME.getIdentifier())) {
+          // precision 7 to 9 creates a nanos column, and 0 to 6 a micros column
+          if (holdsNanos(beamType)) {
+            type =
+                withZone
+                    ? Types.TimestampNanoType.withZone()
+                    : Types.TimestampNanoType.withoutZone();
           } else {
-            throw new UnsupportedOperationException(
-                "Unsupported Timestamp precision: " + precision);
+            type = withZone ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
           }
         } else {
           throw new RuntimeException("Unsupported Beam logical type " + logicalTypeIdentifier);
@@ -439,12 +454,12 @@ public class IcebergUtils {
             .ifPresent(v -> rec.setField(name, v));
         break;
       case TIMESTAMP:
+      case TIMESTAMP_NANO:
         Object val = value.getValue(name);
         if (val == null) {
           break;
         }
-        Types.TimestampType ts = (Types.TimestampType) field.type().asPrimitiveType();
-        rec.setField(name, getIcebergTimestampValue(val, ts.shouldAdjustToUTC()));
+        rec.setField(name, getIcebergTimestampValue(name, field.type(), val));
         break;
       case STRING:
         Object beamValue = value.getValue(name);
@@ -482,7 +497,7 @@ public class IcebergUtils {
         break;
       case LIST:
       case MAP:
-        Optional.ofNullable(toIcebergValue(field.type(), value.getValue(name)))
+        Optional.ofNullable(toIcebergValue(name, field.type(), value.getValue(name)))
             .ifPresent(v -> rec.setField(name, v));
         break;
       default:
@@ -498,15 +513,16 @@ public class IcebergUtils {
   }
 
   /** Converts a Beam value to the form Iceberg expects, recursing through lists and maps. */
-  private static @Nullable Object toIcebergValue(Type type, @Nullable Object beamValue) {
+  private static @Nullable Object toIcebergValue(
+      String name, Type type, @Nullable Object beamValue) {
     if (beamValue == null) {
       checkState(!type.isStructType(), "Null struct elements are not supported.");
       return null;
     }
     switch (type.typeId()) {
       case TIMESTAMP:
-        Types.TimestampType ts = (Types.TimestampType) type.asPrimitiveType();
-        return getIcebergTimestampValue(beamValue, ts.shouldAdjustToUTC());
+      case TIMESTAMP_NANO:
+        return getIcebergTimestampValue(name, type, beamValue);
       case UUID:
         return beamValue instanceof UUID ? beamValue : UUIDUtil.convert((byte[]) beamValue);
       case BINARY:
@@ -520,7 +536,7 @@ public class IcebergUtils {
         }
         List<@Nullable Object> icebergList = new ArrayList<>();
         for (Object element : (Iterable<?>) beamValue) {
-          icebergList.add(toIcebergValue(elementType, element));
+          icebergList.add(toIcebergValue(name, elementType, element));
         }
         return icebergList;
       case MAP:
@@ -531,8 +547,8 @@ public class IcebergUtils {
         Map<Object, @Nullable Object> icebergMap = new HashMap<>();
         for (Map.Entry<?, ?> entry : ((Map<?, ?>) beamValue).entrySet()) {
           icebergMap.put(
-              checkStateNotNull(toIcebergValue(mapType.keyType(), entry.getKey())),
-              toIcebergValue(mapType.valueType(), entry.getValue()));
+              checkStateNotNull(toIcebergValue(name, mapType.keyType(), entry.getKey())),
+              toIcebergValue(name, mapType.valueType(), entry.getValue()));
         }
         return icebergMap;
       default:
@@ -545,12 +561,21 @@ public class IcebergUtils {
     Type.TypeID id = type.typeId();
     return type.isNestedType()
         || id == Type.TypeID.TIMESTAMP
+        || id == Type.TypeID.TIMESTAMP_NANO
         || id == Type.TypeID.UUID
         || id == Type.TypeID.BINARY;
   }
 
+  /** A Beam value for a nanos timestamp field, as Iceberg's internal nanos from the epoch. */
+  static long timestampNanos(String name, Type type, Object beamValue) {
+    Object value = getIcebergTimestampValue(name, type, beamValue);
+    return value instanceof OffsetDateTime
+        ? DateTimeUtil.nanosFromTimestamptz((OffsetDateTime) value)
+        : DateTimeUtil.nanosFromTimestamp((LocalDateTime) value);
+  }
+
   /**
-   * Returns the appropriate value for an Iceberg timestamp field
+   * Returns the value for field {@code name} of an Iceberg timestamp.
    *
    * <p>If `timestamp`, we resolve incoming values to a {@link LocalDateTime}.
    *
@@ -565,58 +590,91 @@ public class IcebergUtils {
    *   <li>{@link Schema.FieldType.INT64} --> {@link Long}
    *   <li>{@link Schema.FieldType.STRING} --> {@link String}
    * </ul>
+   *
+   * <p>{@code timestamp_ns} and {@code timestamptz_ns} take the same types except INT64, and refuse
+   * a value outside their range.
    */
-  private static Object getIcebergTimestampValue(Object beamValue, boolean shouldAdjustToUtc) {
+  private static Object getIcebergTimestampValue(String name, Type type, Object beamValue) {
+    boolean nanos = type.typeId() == Type.TypeID.TIMESTAMP_NANO;
+    if (nanos && beamValue instanceof Long) {
+      throw new UnsupportedOperationException(
+          String.format(
+              "Cannot write field '%s': INT64 values are not supported for Iceberg type %s. "
+                  + "Use a timestamp type such as Timestamp.NANOS.",
+              name, type));
+    }
+    boolean shouldAdjustToUtc =
+        nanos
+            ? ((Types.TimestampNanoType) type).shouldAdjustToUTC()
+            : ((Types.TimestampType) type).shouldAdjustToUTC();
+    Object icebergValue;
     // timestamptz
     if (shouldAdjustToUtc) {
       if (beamValue instanceof java.time.Instant) { // MicrosInstant
-        return ((java.time.Instant) beamValue).atOffset(ZoneOffset.UTC);
+        icebergValue = ((java.time.Instant) beamValue).atOffset(ZoneOffset.UTC);
       } else if (beamValue instanceof LocalDateTime) { // SqlTypes.DATETIME
-        return OffsetDateTime.of((LocalDateTime) beamValue, ZoneOffset.UTC);
+        icebergValue = OffsetDateTime.of((LocalDateTime) beamValue, ZoneOffset.UTC);
       } else if (beamValue instanceof Instant) { // FieldType.DATETIME
-        return DateTimeUtil.timestamptzFromMicros(((Instant) beamValue).getMillis() * 1000L);
+        icebergValue =
+            DateTimeUtil.timestamptzFromMicros(((Instant) beamValue).getMillis() * 1000L);
       } else if (beamValue instanceof Long) { // FieldType.INT64
-        return DateTimeUtil.timestamptzFromMicros((Long) beamValue);
+        icebergValue = DateTimeUtil.timestamptzFromMicros((Long) beamValue);
       } else if (beamValue instanceof String) { // FieldType.STRING
         String value = (String) beamValue;
         if (hasZoneId(value)) {
-          return ZonedDateTime.parse(
-                  value,
-                  hasSpaceSeparator(value)
-                      ? TIMESTAMPTZ_SPACE_ZONE_ID_FORMATTER
-                      : TIMESTAMPTZ_ZONE_ID_FORMATTER)
-              .withZoneSameInstant(ZoneOffset.UTC)
-              .toOffsetDateTime();
+          icebergValue =
+              ZonedDateTime.parse(
+                      value,
+                      hasSpaceSeparator(value)
+                          ? TIMESTAMPTZ_SPACE_ZONE_ID_FORMATTER
+                          : TIMESTAMPTZ_ZONE_ID_FORMATTER)
+                  .withZoneSameInstant(ZoneOffset.UTC)
+                  .toOffsetDateTime();
+        } else {
+          OffsetDateTime offsetDateTime =
+              hasSpaceSeparator(value)
+                  ? OffsetDateTime.parse(value, TIMESTAMPTZ_SPACE_FORMATTER)
+                  : OffsetDateTime.parse(value);
+          icebergValue = offsetDateTime.withOffsetSameInstant(ZoneOffset.UTC);
         }
-        OffsetDateTime offsetDateTime =
+      } else {
+        throw new UnsupportedOperationException(
+            "Unsupported Beam type for Iceberg timestamp with timezone: " + beamValue.getClass());
+      }
+    } else {
+      // timestamp
+      if (beamValue instanceof java.time.Instant) { // MicrosInstant
+        icebergValue = LocalDateTime.ofInstant((java.time.Instant) beamValue, ZoneOffset.UTC);
+      } else if (beamValue instanceof LocalDateTime) { // SqlType.DATETIME
+        icebergValue = beamValue;
+      } else if (beamValue instanceof Instant) { // FieldType.DATETIME
+        icebergValue = DateTimeUtil.timestampFromMicros(((Instant) beamValue).getMillis() * 1000L);
+      } else if (beamValue instanceof Long) { // FieldType.INT64
+        icebergValue = DateTimeUtil.timestampFromMicros((Long) beamValue);
+      } else if (beamValue instanceof String) { // FieldType.STRING
+        String value = (String) beamValue;
+        icebergValue =
             hasSpaceSeparator(value)
-                ? OffsetDateTime.parse(value, TIMESTAMPTZ_SPACE_FORMATTER)
-                : OffsetDateTime.parse(value);
-        return offsetDateTime.withOffsetSameInstant(ZoneOffset.UTC);
+                ? LocalDateTime.parse(value, TIMESTAMP_SPACE_FORMATTER)
+                : LocalDateTime.parse(value);
       } else {
         throw new UnsupportedOperationException(
             "Unsupported Beam type for Iceberg timestamp with timezone: " + beamValue.getClass());
       }
     }
-
-    // timestamp
-    if (beamValue instanceof java.time.Instant) { // MicrosInstant
-      return LocalDateTime.ofInstant((java.time.Instant) beamValue, ZoneOffset.UTC);
-    } else if (beamValue instanceof LocalDateTime) { // SqlType.DATETIME
-      return beamValue;
-    } else if (beamValue instanceof Instant) { // FieldType.DATETIME
-      return DateTimeUtil.timestampFromMicros(((Instant) beamValue).getMillis() * 1000L);
-    } else if (beamValue instanceof Long) { // FieldType.INT64
-      return DateTimeUtil.timestampFromMicros((Long) beamValue);
-    } else if (beamValue instanceof String) { // FieldType.STRING
-      String value = (String) beamValue;
-      return hasSpaceSeparator(value)
-          ? LocalDateTime.parse(value, TIMESTAMP_SPACE_FORMATTER)
-          : LocalDateTime.parse(value);
-    } else {
-      throw new UnsupportedOperationException(
-          "Unsupported Beam type for Iceberg timestamp with timezone: " + beamValue.getClass());
+    if (nanos) {
+      java.time.Instant instant =
+          shouldAdjustToUtc
+              ? ((OffsetDateTime) icebergValue).toInstant()
+              : ((LocalDateTime) icebergValue).toInstant(ZoneOffset.UTC);
+      if (instant.isBefore(MIN_NANOS) || instant.isAfter(MAX_NANOS)) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Cannot write field '%s': %s is outside the range of Iceberg type %s, %s to %s.",
+                name, icebergValue, type, MIN_NANOS, MAX_NANOS));
+      }
     }
+    return icebergValue;
   }
 
   private static boolean hasSpaceSeparator(String timestamp) {
@@ -833,10 +891,15 @@ public class IcebergUtils {
       if (type.isLogicalType(SqlTypes.TIME.getIdentifier())) {
         return DateTimeUtil.timeFromMicros((Long) icebergValue);
       } else if (type.isLogicalType(SqlTypes.DATETIME.getIdentifier())) {
-        return DateTimeUtil.timestampFromMicros((Long) icebergValue);
+        return holdsNanos(type)
+            ? DateTimeUtil.timestampFromNanos((Long) icebergValue)
+            : DateTimeUtil.timestampFromMicros((Long) icebergValue);
       } else if (type.isLogicalType(Timestamp.IDENTIFIER)) {
         // timestamptz stored as micros since epoch -> java.time.Instant (micros preserved).
-        return DateTimeUtil.timestamptzFromMicros((Long) icebergValue).toInstant();
+        return (holdsNanos(type)
+                ? DateTimeUtil.timestamptzFromNanos((Long) icebergValue)
+                : DateTimeUtil.timestamptzFromMicros((Long) icebergValue))
+            .toInstant();
       }
     } else if (icebergValue instanceof Integer
         && type.isLogicalType(SqlTypes.DATE.getIdentifier())) {
@@ -851,6 +914,15 @@ public class IcebergUtils {
     }
     // LocalDateTime, LocalDate, LocalTime
     return icebergValue;
+  }
+
+  /**
+   * Whether a timestamp type has a precision of 7 to 9, so its column and Longs are nanos. A
+   * DateTime without a precision, like SqlTypes.DATETIME, means micros.
+   */
+  private static boolean holdsNanos(Schema.FieldType type) {
+    Object precision = checkStateNotNull(checkStateNotNull(type.getLogicalType()).getArgument());
+    return precision instanceof Integer && (Integer) precision > 6;
   }
 
   /** Serializes a table identifier without losing dots or other special characters in each part. */

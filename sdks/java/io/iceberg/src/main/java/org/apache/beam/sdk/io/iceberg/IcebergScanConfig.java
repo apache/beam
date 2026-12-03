@@ -25,6 +25,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets.newHashSet;
 import static org.apache.iceberg.types.Type.TypeID.LONG;
 import static org.apache.iceberg.types.Type.TypeID.TIMESTAMP;
+import static org.apache.iceberg.types.Type.TypeID.TIMESTAMP_NANO;
 
 import com.google.auto.value.AutoValue;
 import java.io.Serializable;
@@ -564,7 +565,9 @@ public abstract class IcebergScanConfig implements Serializable {
           error("'watermark_column' needs to be a non-nullable column: %s"),
           watermarkColumn);
       checkArgument(
-          field.type().typeId() == TIMESTAMP || field.type().typeId() == LONG,
+          field.type().typeId() == TIMESTAMP
+              || field.type().typeId() == TIMESTAMP_NANO
+              || field.type().typeId() == LONG,
           error("'watermark_column' must be a timestamp-typed column, but '%s' has type %s"),
           watermarkColumn,
           field.type().typeId());

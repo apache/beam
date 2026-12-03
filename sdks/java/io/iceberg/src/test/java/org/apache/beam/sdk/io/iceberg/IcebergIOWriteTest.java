@@ -49,7 +49,9 @@ import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
@@ -490,6 +492,8 @@ public class IcebergIOWriteTest implements Serializable {
             .addNullableInt32Field("num")
             .addLogicalTypeField("ts", SqlTypes.DATETIME)
             .addByteArrayField("bin")
+            .addLogicalTypeField("ts_ns", Timestamp.NANOS)
+            .addLogicalTypeField("local_ns", DateTime.NANOS)
             .build();
     org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(schema);
     Table table =
@@ -502,17 +506,23 @@ public class IcebergIOWriteTest implements Serializable {
                 .identity("num")
                 .identity("ts")
                 .identity("bin")
-                .build());
+                .identity("ts_ns")
+                .hour("local_ns")
+                .bucket("local_ns", 4)
+                .build(),
+            ImmutableMap.of("format-version", "3"));
 
     LocalDate date = LocalDate.of(2024, 3, 1);
     LocalDateTime ts = LocalDateTime.of(2024, 3, 1, 5, 0);
     byte[] bin = {1, 2, 3};
+    java.time.Instant tsNs = java.time.Instant.parse("2024-03-01T05:00:00.123456789Z");
+    LocalDateTime localNs = LocalDateTime.parse("2024-03-01T05:00:00.123456789");
     List<Row> rows =
         ImmutableList.of(
-            Row.withSchema(schema).addValues(date, "a b/c", 5, ts, bin).build(),
-            Row.withSchema(schema).addValues(date, null, null, ts, bin).build(),
+            Row.withSchema(schema).addValues(date, "a b/c", 5, ts, bin, tsNs, localNs).build(),
+            Row.withSchema(schema).addValues(date, null, null, ts, bin, tsNs, localNs).build(),
             // has the same partition path as the null string above
-            Row.withSchema(schema).addValues(date, "null", null, ts, bin).build());
+            Row.withSchema(schema).addValues(date, "null", null, ts, bin, tsNs, localNs).build());
 
     Map<String, String> catalogProps =
         ImmutableMap.<String, String>builder()
