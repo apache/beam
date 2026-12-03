@@ -1616,7 +1616,7 @@ public class WatermarkManagerTest implements Serializable {
         graph.getProducer(impulse),
         null,
         Collections.<CommittedBundle<?>>singleton(impulseBundle),
-        new Instant(40_900L));
+        BoundedWindow.TIMESTAMP_MAX_VALUE);
     manager.refreshAll();
 
     CommittedBundle<byte[]> filteredBundle =
