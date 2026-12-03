@@ -177,6 +177,8 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
     }
   }
 
+  private static final long DEFAULT_OFFER_TIMEOUT_MILLIS = 10;
+
   // Used to break ties in ordering of future tasks that are scheduled for the same time
   // so that they have a consistent ordering based upon their insertion order into
   // this ScheduledExecutorService.
@@ -194,6 +196,11 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
 
   @VisibleForTesting
   UnboundedScheduledExecutorService(NanoClock clock) {
+    this(clock, DEFAULT_OFFER_TIMEOUT_MILLIS, MILLISECONDS);
+  }
+
+  @VisibleForTesting
+  UnboundedScheduledExecutorService(NanoClock clock, long offerTimeout, TimeUnit offerTimeoutUnit) {
     this.clock = clock;
     ThreadFactoryBuilder threadFactoryBuilder = new ThreadFactoryBuilder();
     threadFactoryBuilder.setThreadFactory(MoreExecutors.platformThreadFactory());
@@ -207,14 +214,16 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
             // over time.
             1,
             HOURS,
-            new SynchronousQueue<Runnable>() {
+            // Use fair (FIFO) mode so returning workers match the oldest waiting offer() first,
+            // avoiding LIFO starvation past the offer timeout under contention.
+            new SynchronousQueue<Runnable>(true) {
               @Override
               public boolean offer(Runnable r) {
                 try {
                   // By blocking for a little we hope to delay thread creation if there are existing
                   // threads that will eventually return. We expect this timeout to be very rarely
                   // hit as the high-watermark of necessary threads will remain for up to an hour.
-                  if (offer(r, 10, MILLISECONDS)) {
+                  if (offer(r, offerTimeout, offerTimeoutUnit)) {
                     return true;
                   }
                 } catch (InterruptedException e) {
