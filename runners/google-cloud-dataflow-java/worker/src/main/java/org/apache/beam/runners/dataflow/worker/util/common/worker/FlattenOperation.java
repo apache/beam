@@ -27,9 +27,14 @@ public class FlattenOperation extends ReceivingOperation {
   private final OperationContext.@Nullable FastProcessContext fastContext;
 
   public FlattenOperation(OutputReceiver[] receivers, OperationContext context) {
+    this(receivers, context, true);
+  }
+
+  public FlattenOperation(
+      OutputReceiver[] receivers, OperationContext context, boolean useUnscopedProcessState) {
     super(receivers, context);
     this.fastContext =
-        (context instanceof OperationContext.FastProcessContext)
+        (useUnscopedProcessState && context instanceof OperationContext.FastProcessContext)
             ? (OperationContext.FastProcessContext) context
             : null;
   }

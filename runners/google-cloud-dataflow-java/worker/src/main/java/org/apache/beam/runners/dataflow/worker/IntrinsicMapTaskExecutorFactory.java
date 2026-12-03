@@ -172,6 +172,12 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
   static final int DEFAULT_TRAMPOLINE_FUSION_THRESHOLD = 90;
   private static final String TRAMPOLINE_THRESHOLD_PREFIX = "trampoline_fusion_threshold=";
   private static final String DISABLE_TRAMPOLINE_EXPERIMENT = "disable_fusion_trampoline";
+  private static final String DISABLE_UNSCOPED_STATE_EXPERIMENT = "disable_unscoped_process_state";
+
+  private static boolean useUnscopedProcessState(PipelineOptions options) {
+    List<String> experiments = options.as(DataflowPipelineDebugOptions.class).getExperiments();
+    return experiments == null || !experiments.contains(DISABLE_UNSCOPED_STATE_EXPERIMENT);
+  }
 
   static int resolveTrampolineThreshold(PipelineOptions options) {
     List<String> experiments = options.as(DataflowPipelineDebugOptions.class).getExperiments();
@@ -364,7 +370,7 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
             result =
                 createPartialGroupByKeyOperation(network, node, options, executionContext, context);
           } else if (instruction.getFlatten() != null) {
-            result = createFlattenOperation(network, node, context);
+            result = createFlattenOperation(network, node, options, context);
           } else {
             throw new IllegalArgumentException(
                 String.format("Unexpected instruction: %s", instruction));
@@ -465,7 +471,12 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
     }
     OutputReceiver[] receivers = getOutputReceivers(network, node);
     return OperationNode.create(
-        new ParDoOperation(fn, receivers, operationContext, bytesReadCodersBuilder.build()));
+        new ParDoOperation(
+            fn,
+            receivers,
+            operationContext,
+            bytesReadCodersBuilder.build(),
+            useUnscopedProcessState(options)));
   }
 
   private static boolean isSplittable(ParDoFn fn) throws Exception {
@@ -528,13 +539,24 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
             executionContext,
             operationContext);
 
-    return OperationNode.create(new ParDoOperation(fn, receivers, operationContext));
+    return OperationNode.create(
+        new ParDoOperation(fn, receivers, operationContext, useUnscopedProcessState(options)));
   }
 
   OperationNode createFlattenOperation(
       Network<Node, Edge> network, ParallelInstructionNode node, OperationContext context) {
     OutputReceiver[] receivers = getOutputReceivers(network, node);
     return OperationNode.create(new FlattenOperation(receivers, context));
+  }
+
+  OperationNode createFlattenOperation(
+      Network<Node, Edge> network,
+      ParallelInstructionNode node,
+      PipelineOptions options,
+      OperationContext context) {
+    OutputReceiver[] receivers = getOutputReceivers(network, node);
+    return OperationNode.create(
+        new FlattenOperation(receivers, context, useUnscopedProcessState(options)));
   }
 
   /**

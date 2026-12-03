@@ -34,7 +34,15 @@ public class ParDoOperation extends ReceivingOperation {
   private final OperationContext.@Nullable FastProcessContext fastContext;
 
   public ParDoOperation(ParDoFn fn, OutputReceiver[] outputReceivers, OperationContext context) {
-    this(fn, outputReceivers, context, ImmutableMap.of());
+    this(fn, outputReceivers, context, ImmutableMap.of(), true);
+  }
+
+  public ParDoOperation(
+      ParDoFn fn,
+      OutputReceiver[] outputReceivers,
+      OperationContext context,
+      boolean useUnscopedProcessState) {
+    this(fn, outputReceivers, context, ImmutableMap.of(), useUnscopedProcessState);
   }
 
   public ParDoOperation(
@@ -42,12 +50,21 @@ public class ParDoOperation extends ReceivingOperation {
       OutputReceiver[] outputReceivers,
       OperationContext context,
       @Nullable Map<OutputReceiver, Coder<?>> bytesReadCoders) {
+    this(fn, outputReceivers, context, bytesReadCoders, true);
+  }
+
+  public ParDoOperation(
+      ParDoFn fn,
+      OutputReceiver[] outputReceivers,
+      OperationContext context,
+      @Nullable Map<OutputReceiver, Coder<?>> bytesReadCoders,
+      boolean useUnscopedProcessState) {
     super(outputReceivers, context);
     this.fn = fn;
     this.bytesReadCoders =
         bytesReadCoders != null ? ImmutableMap.copyOf(bytesReadCoders) : ImmutableMap.of();
     this.fastContext =
-        (context instanceof OperationContext.FastProcessContext)
+        (useUnscopedProcessState && context instanceof OperationContext.FastProcessContext)
             ? (OperationContext.FastProcessContext) context
             : null;
   }
