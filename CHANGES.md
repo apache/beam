@@ -152,6 +152,7 @@
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 * (Java) `HL7v2MessageCoder` now includes parsed message data in its encoded representation. The wire format is not compatible with previous versions; existing streaming pipelines using HL7v2IO or this coder may require a fresh deployment rather than an in-place update ([#20452](https://github.com/apache/beam/issues/20452)).
+* (Python) Type variables bound by a composite transform's input type hint now resolve in the output type hints of transforms applied inside it, instead of falling back to `Any`. For example, `Latest.PerKey` now keeps its key type, so a downstream `GroupByKey` uses the key's registered coder rather than a fallback coder. This can change coders inside such composites; set `--update_compatibility_version=2.78.0` to keep the previous behavior when updating a streaming pipeline ([#36775](https://github.com/apache/beam/issues/36775)).
 
 ## Deprecations
 

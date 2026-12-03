@@ -249,6 +249,8 @@ class Pipeline(HasDisplayData):
     self.transforms_stack = [
         AppliedPTransform(None, None, '', None, None, None)
     ]
+    # Type variable bindings in scope for each entry of transforms_stack.
+    self._type_variable_scopes: list[dict] = [{}]
     # Set of transform labels (full labels) applied to the pipeline.
     # If a transform is applied and the full label is already in the set
     # then the transform will have to be cloned with a new label.
@@ -797,8 +799,11 @@ class Pipeline(HasDisplayData):
         annotations=self._current_annotations())
     self._current_transform().add_part(current)
 
+    type_variable_bindings = self._scoped_type_variable_bindings(
+        transform, inputs.values())
     try:
       self.transforms_stack.append(current)
+      self._type_variable_scopes.append(type_variable_bindings)
 
       type_options = self._options.view_as(TypeOptions)
       if type_options.pipeline_type_check:
@@ -856,7 +861,35 @@ class Pipeline(HasDisplayData):
             'PTransform %s' % ptransform_name)
     finally:
       self.transforms_stack.pop()
+      self._type_variable_scopes.pop()
     return pvalueish_result
+
+  def _scoped_type_variable_bindings(
+      self, transform: ptransform.PTransform,
+      inputs: Iterable[pvalue.PValue]) -> dict:
+    """Returns the type variable bindings visible while applying `transform`.
+
+    These are the enclosing transform's bindings, updated with those obtained
+    by matching `transform`'s declared input type against the element types of
+    `inputs`. Transforms applied inside a composite's `expand()` use them to
+    resolve type variables that the composite's input type hint binds.
+    """
+    bindings = dict(self._type_variable_scopes[-1])
+    if (not self._options.view_as(TypeOptions).pipeline_type_check or
+        self._options.is_compat_version_prior_to('2.79.0')):
+      return bindings
+    input_types = transform.get_type_hints().input_types
+    if not input_types or not input_types[0]:
+      return bindings
+    element_types = tuple(i.element_type for i in inputs)
+    if not element_types or any(t is None for t in element_types):
+      return bindings
+    input_element_type = (
+        element_types[0]
+        if len(element_types) == 1 else typehints.Union[element_types])
+    bindings.update(
+        typehints.match_type_variables(input_types[0][0], input_element_type))
+    return bindings
 
   def _assert_not_applying_PDone(
       self,
@@ -932,18 +965,18 @@ class Pipeline(HasDisplayData):
        Bindings: {K: str, V: int}
        Result:   Tuple[int, str]  ← Swapped concrete types
     
-    Each transform operates in its own type inference scope. Type variables
-    declared in a parent composite transform do NOT automatically propagate
-    to child transforms.
+    Type variables bound by a composite's input type hint are visible to
+    transforms applied inside its expand(). A child's own bindings take
+    precedence over its parent's.
 
     Parent scope (composite):
-        @with_input_types(Tuple[K, V])  ← K, V defined here
+        @with_input_types(Tuple[K, V])  ← K, V bound here
         class MyComposite(PTransform):
             def expand(self, pcoll):
-                # Child scope - parent's K, V are NOT available
-                return pcoll | ChildTransform()
-    
-    Type variables that remain unbound after inference fall back to Any:
+                # Child scope - parent's K, V are available
+                return pcoll | beam.Map(f).with_output_types(K)
+
+    Type variables that remain unbound after inference fall back to Any.
     
     EXAMPLES
     --------
@@ -1010,9 +1043,12 @@ class Pipeline(HasDisplayData):
       else:
         result_element_type = transform.infer_output_type(input_element_type)
 
-      # Any remaining type variables have no bindings higher than this scope.
+      # Resolve remaining type variables from enclosing composites' bindings.
+      # Any left after that have no bindings higher than this scope.
       result_pcollection.element_type = typehints.bind_type_variables(
-          result_element_type, {'*': typehints.Any})
+          result_element_type, {
+              **self._type_variable_scopes[-1], '*': typehints.Any
+          })
     elif isinstance(result_pcollection, pvalue.DoOutputsTuple):
       # {Single, multi}-input, multi-output inference.
       # TODO(https://github.com/apache/beam/issues/18957): Add support for

@@ -30,6 +30,7 @@ import apache_beam as beam
 from apache_beam import pvalue
 from apache_beam import typehints
 from apache_beam.options.pipeline_options import OptionsContext
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
@@ -953,6 +954,56 @@ class CustomTransformTest(unittest.TestCase):
       self.test_input | self.CustomTransform().with_input_types(int)
     with self.assertRaises(typehints.TypeCheckError):
       self.test_input | self.CustomTransform().with_output_types(int)
+
+
+K = typing.TypeVar('K')
+V = typing.TypeVar('V')
+
+
+@typehints.with_input_types(typing.Tuple[K, V])
+@typehints.with_output_types(typing.Tuple[V, K])
+class _SwapKV(beam.PTransform):
+  def expand(self, pcoll):
+    return pcoll | beam.Map(lambda kv: (kv[1], kv[0])).with_output_types(
+        typing.Tuple[V, K])
+
+
+class CompositeTypeVariableScopeTest(unittest.TestCase):
+  def _keyed_input(self, p):
+    return p | beam.Create([('a', 1)]).with_output_types(typing.Tuple[str, int])
+
+  def test_child_resolves_type_variables_bound_by_composite_input(self):
+    p = beam.Pipeline()
+    result = self._keyed_input(p) | _SwapKV()
+    self.assertEqual(typehints.Tuple[int, str], result.element_type)
+
+  def test_child_bindings_take_precedence_over_composite_bindings(self):
+    @typehints.with_input_types(typing.Tuple[K, V])
+    class ValuesAsKeys(beam.PTransform):
+      def expand(self, pcoll):
+        # The second Map's own input hint rebinds K to the values' type.
+        return (
+            pcoll
+            | beam.Map(lambda kv: kv[1]).with_output_types(V)
+            | beam.Map(lambda v: v).with_input_types(K).with_output_types(K))
+
+    p = beam.Pipeline()
+    result = self._keyed_input(p) | ValuesAsKeys()
+    self.assertEqual(int, result.element_type)
+
+  def test_composite_bindings_not_visible_outside_composite(self):
+    p = beam.Pipeline()
+    keyed = self._keyed_input(p)
+    _ = keyed | _SwapKV()
+    result = keyed | beam.Map(lambda kv: kv[0]).with_output_types(K)
+    self.assertEqual(typehints.Any, result.element_type)
+
+  def test_unbound_type_variables_fall_back_to_any_for_old_compat_version(self):
+    p = beam.Pipeline(
+        options=PipelineOptions(update_compatibility_version='2.78.0'))
+    result = self._keyed_input(p) | _SwapKV()
+    self.assertEqual(
+        typehints.Tuple[typehints.Any, typehints.Any], result.element_type)
 
 
 class AnnotationsTest(unittest.TestCase):
