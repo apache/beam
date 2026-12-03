@@ -216,8 +216,8 @@ github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.11 h1:X02TWwl2Dl5+McRWMcLCss
 github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.11/go.mod h1:RSXLfa6vJ3Ed7lRNqaB/bkO0LeyiedfSdQ/77z0j0+o=
 github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.11.3/go.mod h1:0dHuD2HZZSiwfJSy1FO5bX1hQ1TxVV1QXXjpn3XUE44=
 github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.14.0/go.mod h1:UcgIwJ9KHquYxs6Q5skC9qXjhYMK+JASDYcXQ4X7JZE=
-github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.30 h1:ChtElFY3BdBmTnogOfeh/mLV2GfUB3BjQdUfOAEhoIQ=
-github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.30/go.mod h1:wHJ8NL5hDzMp5ikV5cUGrNV9Ci6cVOR3pmmftLbHRQ4=
+github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.31 h1:gVSAGaJAeCoyvgMf/eIloRfo3DmI0KMDyu88Tyd4vWw=
+github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.31/go.mod h1:DkD3wg8u2x6qfIbmpUz3vFpbwANBS7ObOPf8DmKrZ5Q=
 github.com/aws/aws-sdk-go-v2/internal/configsources v1.1.9/go.mod h1:AnVH5pvai0pAF4lXRq0bmhbes1u9R8wTE+g+183bZNM=
 github.com/aws/aws-sdk-go-v2/internal/configsources v1.2.3/go.mod h1:7sGSz1JCKHWWBHq98m6sMtWQikmYPpxjqOydDemiVoM=
 github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.14 h1:0a6o5QglM7yIYPBtuU2I0cts4GmoxKq9CI4QXhoYjwU=
