@@ -80,12 +80,12 @@ class OpenAIChatMessage():
   content: str
 
 
-def start_process(cmd) -> tuple[subprocess.Popen, int]:
+def start_process(cmd, env=None) -> tuple[subprocess.Popen, int]:
   port, = subprocess_server.pick_port(None)
   cmd = [arg.replace('{{PORT}}', str(port)) for arg in cmd]  # pylint: disable=not-an-iterable
   logging.info("Starting service with %s", str(cmd).replace("',", "'"))
   process = subprocess.Popen(
-      cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+      cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 
   # Emit the output of this command as info level logging.
   def log_stdout():
@@ -129,6 +129,8 @@ _DYNAMO_FRONTEND_DEFAULT_KWARGS: dict[str, Optional[str]] = {
     'event-plane': 'zmq',
     'router-mode': 'round-robin',
     'no-router-kv-events': None,
+    # Clients connect via localhost; dynamo.frontend defaults to 0.0.0.0.
+    'http-host': '127.0.0.1',
 }
 
 _DYNAMO_ENGINE_DEFAULT_KWARGS: dict[str, Optional[str]] = {
@@ -136,6 +138,11 @@ _DYNAMO_ENGINE_DEFAULT_KWARGS: dict[str, Optional[str]] = {
     'request-plane': 'tcp',
     'event-plane': 'zmq',
     'kv-events-config': '{"enable_kv_cache_events": false}',
+}
+
+# Native vLLM server defaults, overridable via vllm_server_kwargs.
+_VLLM_SERVER_DEFAULT_KWARGS: dict[str, Optional[str]] = {
+    'host': '127.0.0.1',
 }
 
 
@@ -329,7 +336,10 @@ class _VLLMModelServer():
               '--port',
               '{{PORT}}',
           ]
-          _append_kwargs(server_cmd, self._vllm_server_kwargs)
+          server_kwargs = {
+              **_VLLM_SERVER_DEFAULT_KWARGS, **self._vllm_server_kwargs
+          }
+          _append_kwargs(server_cmd, server_kwargs)
         self._server_process, self._server_port = start_process(server_cmd)
 
         if self._use_dynamo:
@@ -341,7 +351,10 @@ class _VLLMModelServer():
               self._model_name,
           ]
           _append_kwargs(server_cmd, self._vllm_server_kwargs)
-          self._dynamo_process, _ = start_process(server_cmd)
+          # The worker's TCP request plane otherwise binds a non-loopback IP;
+          # an existing DYN_TCP_RPC_HOST takes precedence.
+          worker_env = {'DYN_TCP_RPC_HOST': '127.0.0.1', **os.environ}
+          self._dynamo_process, _ = start_process(server_cmd, env=worker_env)
 
       self.check_connectivity(retries)
       # In Dynamo mode _server_port is dynamo.frontend, which only exposes
