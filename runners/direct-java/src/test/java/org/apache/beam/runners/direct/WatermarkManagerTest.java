@@ -1554,6 +1554,141 @@ public class WatermarkManagerTest implements Serializable {
   }
 
   @Test
+  public void processingTimeTimerCanBeResetToIdenticalTimestampAfterFiring() {
+    StructuralKey<?> key = StructuralKey.of(-12L, VarLongCoder.of());
+    TimerData timer =
+        TimerData.of(
+            StateNamespaces.global(),
+            new Instant(5000L),
+            new Instant(5000L),
+            TimeDomain.PROCESSING_TIME,
+            CausedByDrain.NORMAL);
+
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.builder(key).setTimer(timer).build(),
+        graph.getProducer(impulse),
+        null,
+        Collections.emptyList(),
+        new Instant(5000L));
+    clock.set(new Instant(10000L));
+    manager.refreshAll();
+
+    Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> firstFired = manager.extractFiredTimers();
+    assertThat(firstFired, not(emptyIterable()));
+    assertThat(Iterables.getOnlyElement(firstFired).getTimers(), contains(timer));
+
+    // Completing the fired timer while re-setting an identical timer must re-enqueue it.
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.builder(key)
+            .withCompletedTimers(Collections.singleton(timer))
+            .setTimer(timer)
+            .build(),
+        graph.getProducer(impulse),
+        null,
+        Collections.emptyList(),
+        new Instant(5000L));
+    manager.refreshAll();
+
+    Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> secondFired = manager.extractFiredTimers();
+    assertThat(secondFired, not(emptyIterable()));
+    assertThat(Iterables.getOnlyElement(secondFired).getTimers(), contains(timer));
+
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.builder(key).withCompletedTimers(Collections.singleton(timer)).build(),
+        graph.getProducer(impulse),
+        null,
+        Collections.emptyList(),
+        BoundedWindow.TIMESTAMP_MAX_VALUE);
+    manager.refreshAll();
+    assertThat(manager.extractFiredTimers(), emptyIterable());
+  }
+
+  @Test
+  public void synchronizedProcessingInputTimeAdvancesWhenProcessingTimeTimerIsResetAfterFiring() {
+    CommittedBundle<byte[]> impulseBundle =
+        multiWindowedBundle(impulse, new byte[1], new byte[2], new byte[3]);
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.empty(),
+        graph.getProducer(impulse),
+        null,
+        Collections.<CommittedBundle<?>>singleton(impulseBundle),
+        new Instant(40_900L));
+    manager.refreshAll();
+
+    CommittedBundle<byte[]> filteredBundle =
+        multiWindowedBundle(filtered, new byte[2], new byte[4]);
+    StructuralKey<String> key = StructuralKey.of("key", StringUtf8Coder.of());
+    Instant firstHold = new Instant(2048L);
+    TimerData initialTimer =
+        TimerData.of(
+            "myTimer",
+            StateNamespaces.global(),
+            firstHold,
+            firstHold,
+            TimeDomain.PROCESSING_TIME,
+            CausedByDrain.NORMAL);
+    manager.updateWatermarks(
+        impulseBundle,
+        TimerUpdate.builder(key).setTimer(initialTimer).build(),
+        graph.getProducer(filtered),
+        impulseBundle.withElements(Collections.emptyList()),
+        Collections.<CommittedBundle<?>>singleton(filteredBundle),
+        BoundedWindow.TIMESTAMP_MAX_VALUE);
+    clock.set(new Instant(3000L));
+    manager.refreshAll();
+
+    TransformWatermarks downstreamWms = manager.getWatermarks(graph.getProducer(filteredNotEmpty));
+    assertThat(downstreamWms.getSynchronizedProcessingInputTime(), equalTo(firstHold));
+
+    Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> firstFired = manager.extractFiredTimers();
+    assertThat(Iterables.getOnlyElement(firstFired).getTimers(), contains(initialTimer));
+
+    Instant secondHold = new Instant(4096L);
+    TimerData laterTimer =
+        TimerData.of(
+            "myTimer",
+            StateNamespaces.global(),
+            secondHold,
+            secondHold,
+            TimeDomain.PROCESSING_TIME,
+            CausedByDrain.NORMAL);
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.builder(key)
+            .withCompletedTimers(Collections.singleton(initialTimer))
+            .setTimer(laterTimer)
+            .build(),
+        graph.getProducer(filtered),
+        null,
+        Collections.emptyList(),
+        BoundedWindow.TIMESTAMP_MAX_VALUE);
+    clock.set(BoundedWindow.TIMESTAMP_MAX_VALUE);
+    manager.refreshAll();
+
+    assertThat(downstreamWms.getSynchronizedProcessingInputTime(), equalTo(secondHold));
+
+    Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> secondFired = manager.extractFiredTimers();
+    assertThat(Iterables.getOnlyElement(secondFired).getTimers(), contains(laterTimer));
+
+    manager.updateWatermarks(
+        null,
+        TimerUpdate.builder(key).withCompletedTimers(Collections.singleton(laterTimer)).build(),
+        graph.getProducer(filtered),
+        null,
+        Collections.emptyList(),
+        BoundedWindow.TIMESTAMP_MAX_VALUE);
+    manager.refreshAll();
+
+    assertThat(
+        downstreamWms.getSynchronizedProcessingInputTime(),
+        equalTo(BoundedWindow.TIMESTAMP_MAX_VALUE));
+  }
+
+  @Test
   public void eventTimeTimersCanBeReset() {
     Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> initialTimers =
         manager.extractFiredTimers();

@@ -637,12 +637,12 @@ class WatermarkManager<ExecutableT extends @NonNull Object, CollectionT extends 
         }
         newSetTimers.add(addedTimer.stringKey());
         @Nullable TimerData existingTimer = existingTimersForKey.get(addedTimer.stringKey());
-        if (existingTimer == null) {
-          timerQueue.add(addedTimer);
-        } else if (!existingTimer.equals(addedTimer)) {
+        if (existingTimer != null) {
+          // Re-add even if identical, because existingTimer may already have been extracted from
+          // timerQueue when it fired.
           timerQueue.remove(existingTimer);
-          timerQueue.add(addedTimer);
-        } // else the timer is already set identically, so noop.
+        }
+        timerQueue.add(addedTimer);
 
         existingTimersForKey.put(addedTimer.stringKey(), addedTimer);
       }
@@ -663,9 +663,12 @@ class WatermarkManager<ExecutableT extends @NonNull Object, CollectionT extends 
       }
 
       for (TimerData completedTimer : update.completedTimers) {
+        if (TimeDomain.EVENT_TIME.equals(completedTimer.getDomain())) {
+          continue;
+        }
+        pendingTimers.remove(completedTimer);
         String timerKey = completedTimer.stringKey();
         if (!newSetTimers.contains(timerKey)) {
-          pendingTimers.remove(completedTimer);
           existingTimersForKey.remove(timerKey);
         }
       }
