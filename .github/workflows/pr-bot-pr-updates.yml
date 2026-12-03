@@ -14,15 +14,29 @@
 # limitations under the License.
 
 name: pr-bot-pr-updates
+
 on:
-  pull_request_target:
-    types: ["synchronize", "converted_to_draft", "ready_for_review", "review_requested"]
+  workflow_run:
+    workflows: ["PR Signal"]
+    types: [completed]
   issue_comment:
     types: [created]
-permissions: read-all
+  schedule:
+    # Staggered 5 minutes after LabelPrs's 15-minute sweep to minimize overlap.
+    - cron: '5,20,35,50 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Optional PR number to reconcile (if omitted, reconciles recently updated open PRs)'
+        required: false
+        type: string
+
+permissions: {}
+
 concurrency:
-  group: pr-bot-labels-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: pr-bot-labels-${{ github.event.workflow_run.head_sha || github.event.issue.number || inputs.pr_number || 'schedule' }}
   cancel-in-progress: false
+
 jobs:
   process-pr-update:
     # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, and read PR related info
@@ -33,8 +47,11 @@ jobs:
       issues: read
       statuses: read
 
-    # Don't run on forks or non-PR issue comments
-    if: github.repository == 'apache/beam' && (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+    # Don't run on forks, non-PR issue comments, or non-PR workflow_run events
+    if: >-
+      github.repository == 'apache/beam' &&
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
 
     steps:
@@ -54,4 +71,6 @@ jobs:
       - run: npm run processPrUpdate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
         working-directory: 'scripts/ci/pr-bot'
