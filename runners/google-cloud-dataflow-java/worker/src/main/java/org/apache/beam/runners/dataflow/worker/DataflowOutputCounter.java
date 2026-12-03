@@ -53,9 +53,10 @@ public class DataflowOutputCounter implements ElementCounter {
   // TimestampedValueInSingleWindow.getWindows()'s per-element Collections.singletonList allocation.
   //
   // TODO: Once Beam is on JDK 24, we can revert to the simpler instanceof call.
-  private static final Class<?> VALUE_IN_GLOBAL_WINDOW_CLASS =
+  // TODO: Probably should move these variables somewhere common.
+  static final Class<?> VALUE_IN_GLOBAL_WINDOW_CLASS =
       WindowedValues.valueInGlobalWindow(null).getClass();
-  private static final Class<?> TIMESTAMPED_VALUE_IN_GLOBAL_WINDOW_CLASS =
+  static final Class<?> TIMESTAMPED_VALUE_IN_GLOBAL_WINDOW_CLASS =
       WindowedValues.timestampedValueInGlobalWindow(null, Instant.EPOCH).getClass();
   private static final Class<?> TIMESTAMPED_VALUE_IN_SINGLE_WINDOW_CLASS =
       WindowedValues.of(
