@@ -19,7 +19,6 @@ package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
 import java.io.Closeable;
 import java.util.Map;
-import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
@@ -31,18 +30,9 @@ public class ParDoOperation extends ReceivingOperation {
   // If non-empty, this ParDo should report the amount of bytes read using these per-output-receiver
   // coders to serialize elements.
   private final Map<OutputReceiver, Coder<?>> bytesReadCoders;
-  private final OperationContext.@Nullable FastProcessContext fastContext;
 
   public ParDoOperation(ParDoFn fn, OutputReceiver[] outputReceivers, OperationContext context) {
-    this(fn, outputReceivers, context, ImmutableMap.of(), true);
-  }
-
-  public ParDoOperation(
-      ParDoFn fn,
-      OutputReceiver[] outputReceivers,
-      OperationContext context,
-      boolean useUnscopedProcessState) {
-    this(fn, outputReceivers, context, ImmutableMap.of(), useUnscopedProcessState);
+    this(fn, outputReceivers, context, ImmutableMap.of());
   }
 
   public ParDoOperation(
@@ -50,23 +40,10 @@ public class ParDoOperation extends ReceivingOperation {
       OutputReceiver[] outputReceivers,
       OperationContext context,
       @Nullable Map<OutputReceiver, Coder<?>> bytesReadCoders) {
-    this(fn, outputReceivers, context, bytesReadCoders, true);
-  }
-
-  public ParDoOperation(
-      ParDoFn fn,
-      OutputReceiver[] outputReceivers,
-      OperationContext context,
-      @Nullable Map<OutputReceiver, Coder<?>> bytesReadCoders,
-      boolean useUnscopedProcessState) {
     super(outputReceivers, context);
     this.fn = fn;
     this.bytesReadCoders =
         bytesReadCoders != null ? ImmutableMap.copyOf(bytesReadCoders) : ImmutableMap.of();
-    this.fastContext =
-        (useUnscopedProcessState && context instanceof OperationContext.FastProcessContext)
-            ? (OperationContext.FastProcessContext) context
-            : null;
   }
 
   @Override
@@ -79,29 +56,10 @@ public class ParDoOperation extends ReceivingOperation {
 
   @Override
   public void process(Object elem) throws Exception {
-    OperationContext.FastProcessContext fastCtx = this.fastContext;
-    if (fastCtx != null) {
-      ExecutionState prev = fastCtx.enterProcessUnscoped();
-      try {
-        checkStarted();
-        fn.processElement(elem);
-      } finally {
-        fastCtx.exitProcessUnscoped(prev);
-      }
-      return;
-    }
-    processWithCloseable(elem);
-  }
-
-  private void processWithCloseable(Object elem) throws Exception {
     try (Closeable scope = context.enterProcess()) {
       checkStarted();
       fn.processElement(elem);
     }
-  }
-
-  public OperationContext.@Nullable FastProcessContext getFastProcessContext() {
-    return fastContext;
   }
 
   // Batch mode does not use this method and instead relies on BatchModeUngroupingParDoFn

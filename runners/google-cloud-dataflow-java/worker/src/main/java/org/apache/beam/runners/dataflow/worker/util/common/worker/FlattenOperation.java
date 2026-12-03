@@ -18,25 +18,13 @@
 package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
 import java.io.Closeable;
-import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A flatten operation. */
 public class FlattenOperation extends ReceivingOperation {
-  private final OperationContext.@Nullable FastProcessContext fastContext;
-
   public FlattenOperation(OutputReceiver[] receivers, OperationContext context) {
-    this(receivers, context, true);
-  }
-
-  public FlattenOperation(
-      OutputReceiver[] receivers, OperationContext context, boolean useUnscopedProcessState) {
     super(receivers, context);
-    this.fastContext =
-        (useUnscopedProcessState && context instanceof OperationContext.FastProcessContext)
-            ? (OperationContext.FastProcessContext) context
-            : null;
   }
 
   /** Invoked by tests. */
@@ -47,20 +35,6 @@ public class FlattenOperation extends ReceivingOperation {
 
   @Override
   public void process(Object elem) throws Exception {
-    OperationContext.FastProcessContext fastCtx = this.fastContext;
-    if (fastCtx != null) {
-      ExecutionState prev = fastCtx.enterProcessUnscoped();
-      try {
-        checkStarted();
-        Receiver receiver = receivers[0];
-        if (receiver != null) {
-          receiver.process(elem);
-        }
-      } finally {
-        fastCtx.exitProcessUnscoped(prev);
-      }
-      return;
-    }
     try (Closeable scope = context.enterProcess()) {
       checkStarted();
       Receiver receiver = receivers[0];

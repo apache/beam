@@ -56,7 +56,7 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
-public class DataflowOperationContext implements OperationContext.FastProcessContext {
+public class DataflowOperationContext implements OperationContext {
 
   private static final Logger LOG = LoggerFactory.getLogger(DataflowOperationContext.class);
 
@@ -138,32 +138,6 @@ public class DataflowOperationContext implements OperationContext.FastProcessCon
   public Closeable enterProcess() {
     ProcessScope scope = this.processScope;
     return scope != null ? scope.enter() : executionStateTracker.enterState(processElementState);
-  }
-
-  @Override
-  public @Nullable ExecutionState enterProcessUnscoped() {
-    ProcessScope scope = this.processScope;
-    if (scope != null) {
-      return scope.stepStats != null
-          ? ((DataflowExecutionStateTracker) scope.tracker)
-              .enterStreamingProcessDirect(scope.processElementState, scope.stepStats)
-          : scope.tracker.enterStateDirect(scope.processElementState);
-    }
-    return executionStateTracker.enterStateUnscoped(processElementState);
-  }
-
-  @Override
-  public void exitProcessUnscoped(@Nullable ExecutionState previous) {
-    ProcessScope scope = this.processScope;
-    if (scope != null) {
-      if (scope.stepStats != null) {
-        ((DataflowExecutionStateTracker) scope.tracker).exitStreamingProcessDirect(previous);
-      } else {
-        scope.tracker.exitStateDirect(previous);
-      }
-      return;
-    }
-    executionStateTracker.exitState(previous);
   }
 
   ExecutionState processElementState() {

@@ -561,19 +561,15 @@ public class FusionTreeBenchmark {
     final MapTaskToNetworkFunction mapTaskToNetwork = new MapTaskToNetworkFunction(idGenerator);
 
     ExecutorBundle(List<ParallelInstruction> instructions) {
-      this(instructions, false, false, false);
+      this(instructions, false, false);
     }
 
     ExecutorBundle(
         List<ParallelInstruction> instructions,
-        boolean disableUnscopedState,
         boolean disableFastFused,
         boolean disableTrampoline) {
       this.options = PipelineOptionsFactory.create();
       List<String> experiments = new ArrayList<>();
-      if (disableUnscopedState) {
-        experiments.add("disable_unscoped_process_state");
-      }
       if (disableFastFused) {
         experiments.add("disable_fast_fused_execution");
       }
@@ -647,9 +643,6 @@ public class FusionTreeBenchmark {
     public int depth;
 
     @Param({"false"})
-    public boolean disableUnscopedState;
-
-    @Param({"false"})
     public boolean disableFastFused;
 
     @Param({"false"})
@@ -678,8 +671,7 @@ public class FusionTreeBenchmark {
       }
       receiverInstructions.add(createWriteInstruction(depth, 0));
       receiverChainBundle =
-          new ExecutorBundle(
-              receiverInstructions, disableUnscopedState, disableFastFused, disableTrampoline);
+          new ExecutorBundle(receiverInstructions, disableFastFused, disableTrampoline);
       receiverExecutor = receiverChainBundle.createExecutor();
 
       // 2. Heterogeneous ProcessContext DoFn chain
@@ -690,8 +682,7 @@ public class FusionTreeBenchmark {
       }
       contextInstructions.add(createWriteInstruction(depth, 0));
       contextChainBundle =
-          new ExecutorBundle(
-              contextInstructions, disableUnscopedState, disableFastFused, disableTrampoline);
+          new ExecutorBundle(contextInstructions, disableFastFused, disableTrampoline);
       contextExecutor = contextChainBundle.createExecutor();
 
       // 3. Shared MapElements / Filter DoFn chain
@@ -703,8 +694,7 @@ public class FusionTreeBenchmark {
       }
       mapFilterInstructions.add(createWriteInstruction(depth, 0));
       mapFilterChainBundle =
-          new ExecutorBundle(
-              mapFilterInstructions, disableUnscopedState, disableFastFused, disableTrampoline);
+          new ExecutorBundle(mapFilterInstructions, disableFastFused, disableTrampoline);
       mapFilterExecutor = mapFilterChainBundle.createExecutor();
 
       // 4. Diamond Fan-out + Flatten chain (each diamond has 2 parallel ParDos + 1 Flatten;
@@ -728,8 +718,7 @@ public class FusionTreeBenchmark {
         }
         diamondInstructions.add(createWriteInstruction(prevIdx, 0));
         diamondFlattenBundle =
-            new ExecutorBundle(
-                diamondInstructions, disableUnscopedState, disableFastFused, disableTrampoline);
+            new ExecutorBundle(diamondInstructions, disableFastFused, disableTrampoline);
         diamondExecutor = diamondFlattenBundle.createExecutor();
       }
     }

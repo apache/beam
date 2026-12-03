@@ -286,7 +286,7 @@ public class FastStatelessParDoFnTest {
     leafOp.finish();
 
     // rootOp (ParDoOperation + FastStatelessParDoFn + processDirectMap) -> OutputReceiver ->
-    // FlattenOperation (unscoped FastProcessContext) -> OutputReceiver -> leafOp <= 12 frames total
+    // FlattenOperation -> OutputReceiver -> leafOp <= 12 frames total
     assertEquals(1, StackDepthProbeDoFn.LAST_FLATTEN_FRAMES.get());
     assertThat(StackDepthProbeDoFn.LAST_FRAMES.get(), lessThanOrEqualTo(12));
   }
