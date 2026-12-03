@@ -96,7 +96,7 @@ jobs:
             -Pjava21Home=$JAVA_HOME_21_X64 \
             -PuseWheelDistribution \
             -Pposargs="-m (not require_docker_in_docker)" \
-            -PpythonVersion=${{ matrix.python_version }} \
+            -PpythonVersion=${{ matrix.python_version }} ${{ matrix.python_version == '3.12' && '-x :sdks:python:test-suites:dataflow:py312:inferencePostCommitITPy312' || '' }}
         env:
           CLOUDSDK_CONFIG: ${{ env.KUBELET_GCLOUD_CONFIG_PATH}}
       - name: Archive Python Test Results
@@ -115,3 +115,35 @@ jobs:
           files: '**/pytest*.xml'
           large_files: true
           check_name: "Python ${{ matrix.python_version }} Test Results (${{ join(matrix.os, ', ') }})"
+
+  beam_PostCommit_Python_Inference_GPU:
+    name: beam_PostCommit_Python_Inference_GPU (3.12)
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    timeout-minutes: 300
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'schedule' && github.repository == 'apache/beam')
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup repository
+        uses: ./.github/actions/setup-action
+      - name: Setup environment
+        uses: ./.github/actions/setup-environment-action
+        with:
+          java-version: |
+            21
+            11
+          python-version: '3.12'
+      - name: run PostCommit Python 3.12 inference GPU tests
+        uses: ./.github/actions/gradle-command-self-hosted-action
+        with:
+          gradle-command: :sdks:python:test-suites:dataflow:py312:inferencePostCommitITPy312
+          arguments: |
+            -Pjava21Home=$JAVA_HOME_21_X64 \
+            -PuseWheelDistribution \
+            -PpythonVersion=3.12
+        env:
+          CLOUDSDK_CONFIG: ${{ env.KUBELET_GCLOUD_CONFIG_PATH}}
