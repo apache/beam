@@ -69,8 +69,11 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class PrecombineGroupingTableTest {
 
+  private static final int NUM_WORKERS = 16;
+
   @Rule
-  public TestExecutorService executorService = TestExecutors.from(Executors.newCachedThreadPool());
+  public TestExecutorService executorService =
+      TestExecutors.from(Executors.newFixedThreadPool(NUM_WORKERS));
 
   private static class TestOutputReceiver<T> implements FnDataReceiver<T> {
     final List<T> outputElems = new ArrayList<>();
@@ -281,7 +284,7 @@ public class PrecombineGroupingTableTest {
             valueInGlobalWindow(KV.of("C", 1001L))));
   }
 
-  @Test
+  @Test(timeout = 120_000)
   public void testCombiningGroupingTableEmitsCorrectValuesUnderHighCacheContention()
       throws Exception {
     Long[] expectedKeys = new Long[1000];
@@ -289,13 +292,14 @@ public class PrecombineGroupingTableTest {
       expectedKeys[j - 1] = (long) j;
     }
 
-    int numThreads = 1000;
-    List<Future<?>> futures = new ArrayList<>(numThreads);
+    int numTables = 1000;
+    List<Future<?>> futures = new ArrayList<>(numTables);
     PipelineOptions options = PipelineOptionsFactory.create();
     GlobalCombineFnRunner<Integer, Long, Long> combineFnRunner =
         GlobalCombineFnRunners.create(COMBINE_FN);
-    Cache<Object, Object> cache = Caches.forMaximumBytes(numThreads * 50000);
-    for (int i = 0; i < numThreads; ++i) {
+    // Scale the cache budget with the number of active tables to keep eviction pressure high.
+    Cache<Object, Object> cache = Caches.forMaximumBytes(NUM_WORKERS * 50_000L);
+    for (int i = 0; i < numTables; ++i) {
       final int currentI = i;
       futures.add(
           executorService.submit(
