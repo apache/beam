@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -27,6 +28,9 @@ import java.util.ArrayList;
 import java.util.List;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
+import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
@@ -34,6 +38,8 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.util.CoderUtils;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Rule;
@@ -161,25 +167,65 @@ public class SetDifferenceTest {
   }
 
   /**
-   * A policy that ignores scheme and authority in the key, and deletes every candidate of a group
-   * without reachable files.
+   * A test policy that collects every file of a key, and deletes the files {@link #choose} picks.
    */
-  private static class PathOnlyPolicy implements SetDifference.Policy {
+  private abstract static class CollectingPolicy extends SetDifference.Policy<List<FileInfo>> {
+    abstract List<FileInfo> choose(List<FileInfo> files);
+
     @Override
-    public String key(FileInfo file) {
-      return URI.create(file.getPath()).getPath();
+    public List<FileInfo> createAccumulator() {
+      return new ArrayList<>();
     }
 
     @Override
-    public List<FileInfo> decide(Iterable<FileInfo> group) {
-      List<FileInfo> candidates = new ArrayList<>();
-      for (FileInfo file : group) {
+    public List<FileInfo> addInput(List<FileInfo> accumulator, FileInfo file) {
+      accumulator.add(file);
+      return accumulator;
+    }
+
+    @Override
+    public List<FileInfo> mergeAccumulators(Iterable<List<FileInfo>> accumulators) {
+      List<FileInfo> merged = new ArrayList<>();
+      for (List<FileInfo> accumulator : accumulators) {
+        merged.addAll(accumulator);
+      }
+      return merged;
+    }
+
+    @Override
+    public SetDifference.Decision extractOutput(List<FileInfo> files) {
+      boolean hadCandidates = false;
+      for (FileInfo file : files) {
+        hadCandidates |= !file.getReachable();
+      }
+      return new SetDifference.Decision(choose(files), hadCandidates);
+    }
+
+    @Override
+    public Coder<List<FileInfo>> getAccumulatorCoder(
+        CoderRegistry registry, Coder<FileInfo> inputCoder) {
+      return ListCoder.of(inputCoder);
+    }
+  }
+
+  /**
+   * A policy that ignores scheme and authority in the key, and deletes every candidate of a key
+   * without reachable files.
+   */
+  private static class PathOnlyPolicy extends CollectingPolicy {
+    @Override
+    KV<String, String> key(FileInfo file) {
+      return KV.of(file.getTableIdentifier(), URI.create(file.getPath()).getPath());
+    }
+
+    @Override
+    List<FileInfo> choose(List<FileInfo> files) {
+      for (FileInfo file : files) {
         if (file.getReachable()) {
           return ImmutableList.of();
         }
-        candidates.add(file);
       }
-      return candidates;
+      return files;
     }
   }
 
@@ -200,15 +246,15 @@ public class SetDifferenceTest {
   }
 
   /** A broken policy that may choose a reachable file. */
-  private static class ChooseFirstPolicy implements SetDifference.Policy {
+  private static class ChooseFirstPolicy extends CollectingPolicy {
     @Override
-    public String key(FileInfo file) {
-      return file.getPath();
+    KV<String, String> key(FileInfo file) {
+      return KV.of(file.getTableIdentifier(), file.getPath());
     }
 
     @Override
-    public List<FileInfo> decide(Iterable<FileInfo> group) {
-      return ImmutableList.of(group.iterator().next());
+    List<FileInfo> choose(List<FileInfo> files) {
+      return ImmutableList.of(files.get(0));
     }
   }
 
@@ -224,21 +270,129 @@ public class SetDifferenceTest {
   }
 
   @Test
-  public void testExactLocationKeysCannotCollide() {
+  public void testExactLocationKeyIsTableAndLocation() {
     SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();
-    // Without the length prefix, both would be "ab" + "c".
-    assertNotEquals(policy.key(candidate("c", "ab")), policy.key(candidate("bc", "a")));
-    assertEquals(policy.key(candidate("p", "t")), policy.key(reachable("p", "t")));
+    assertEquals(KV.of(TABLE_A, "p"), policy.key(candidate("p", TABLE_A)));
+    assertEquals(policy.key(candidate("p", TABLE_A)), policy.key(reachable("p", TABLE_A)));
+    assertNotEquals(policy.key(candidate("p", TABLE_A)), policy.key(candidate("p", TABLE_B)));
+  }
+
+  private static SetDifference.Decision decide(FileInfo... files) {
+    return new SetDifference.ExactLocationPolicy().apply(ImmutableList.copyOf(files));
   }
 
   @Test
   public void testExactLocationPolicyDecisions() {
+    FileInfo candidate = candidate("p", TABLE_A);
+    FileInfo reachable = reachable("p", TABLE_A);
+
+    SetDifference.Decision duplicates = decide(candidate, candidate);
+    assertEquals(ImmutableList.of(candidate), duplicates.toDelete());
+    assertTrue(duplicates.hadCandidates());
+
+    SetDifference.Decision protectedAfter = decide(candidate, reachable);
+    assertTrue(protectedAfter.toDelete().isEmpty());
+    assertTrue(protectedAfter.hadCandidates());
+
+    SetDifference.Decision protectedBefore = decide(reachable, candidate);
+    assertTrue(protectedBefore.toDelete().isEmpty());
+    assertTrue(protectedBefore.hadCandidates());
+
+    SetDifference.Decision reachableOnly = decide(reachable, reachable);
+    assertTrue(reachableOnly.toDelete().isEmpty());
+    assertFalse(reachableOnly.hadCandidates());
+
+    SetDifference.Decision empty = decide();
+    assertTrue(empty.toDelete().isEmpty());
+    assertFalse(empty.hadCandidates());
+  }
+
+  /**
+   * Combines {@code files} the way a runner with combiner lifting might: each file into its own
+   * accumulator, round-tripped through the accumulator coder, then merged in the given order.
+   */
+  private static SetDifference.Decision decideWithLifting(FileInfo... files) throws Exception {
+    SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();
+    Coder<SetDifference.ExactLocationPolicy.Accumulator> accumulatorCoder =
+        policy.getAccumulatorCoder(
+            CoderRegistry.createDefault(),
+            SchemaRegistry.createDefault().getSchemaCoder(FileInfo.class));
+    List<SetDifference.ExactLocationPolicy.Accumulator> partials = new ArrayList<>();
+    for (FileInfo file : files) {
+      partials.add(
+          CoderUtils.clone(accumulatorCoder, policy.addInput(policy.createAccumulator(), file)));
+    }
+    return policy.extractOutput(policy.mergeAccumulators(partials));
+  }
+
+  @Test
+  public void testExactLocationPolicyMergesInAnyOrder() throws Exception {
+    FileInfo candidate = candidate("p", TABLE_A);
+    FileInfo reachable = reachable("p", TABLE_A);
+
+    assertTrue(decideWithLifting(candidate, reachable).toDelete().isEmpty());
+    assertTrue(decideWithLifting(reachable, candidate).toDelete().isEmpty());
+    assertTrue(decideWithLifting(candidate, reachable, candidate).toDelete().isEmpty());
+    assertTrue(decideWithLifting(reachable, candidate).hadCandidates());
+
+    SetDifference.Decision candidatesOnly = decideWithLifting(candidate, candidate);
+    assertEquals(ImmutableList.of(candidate), candidatesOnly.toDelete());
+    assertTrue(candidatesOnly.hadCandidates());
+  }
+
+  @Test
+  public void testExactLocationPolicyMergeEdgeCases() {
     SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();
     FileInfo candidate = candidate("p", TABLE_A);
-    assertEquals(
-        ImmutableList.of(candidate), policy.decide(ImmutableList.of(candidate, candidate)));
-    assertTrue(policy.decide(ImmutableList.of(candidate, reachable("p", TABLE_A))).isEmpty());
-    assertTrue(policy.decide(ImmutableList.of(reachable("p", TABLE_A), candidate)).isEmpty());
-    assertTrue(policy.decide(ImmutableList.of()).isEmpty());
+    FileInfo reachable = reachable("p", TABLE_A);
+
+    // Merging nothing gives the identity.
+    SetDifference.Decision empty =
+        policy.extractOutput(policy.mergeAccumulators(ImmutableList.of()));
+    assertTrue(empty.toDelete().isEmpty());
+    assertFalse(empty.hadCandidates());
+
+    // Accumulators that already hold several inputs.
+    SetDifference.ExactLocationPolicy.Accumulator candidates =
+        policy.addInput(policy.addInput(policy.createAccumulator(), candidate), candidate);
+    SetDifference.ExactLocationPolicy.Accumulator mixed =
+        policy.addInput(policy.addInput(policy.createAccumulator(), candidate), reachable);
+    SetDifference.Decision merged =
+        policy.extractOutput(policy.mergeAccumulators(ImmutableList.of(candidates, mixed)));
+    assertTrue(merged.toDelete().isEmpty());
+    assertTrue(merged.hadCandidates());
+
+    // Nested merges, with the reachable file in the innermost one.
+    SetDifference.ExactLocationPolicy.Accumulator inner =
+        policy.mergeAccumulators(
+            ImmutableList.of(
+                policy.addInput(policy.createAccumulator(), candidate),
+                policy.addInput(policy.createAccumulator(), reachable)));
+    SetDifference.ExactLocationPolicy.Accumulator outer =
+        policy.mergeAccumulators(
+            ImmutableList.of(policy.addInput(policy.createAccumulator(), candidate), inner));
+    assertTrue(policy.extractOutput(outer).toDelete().isEmpty());
+
+    // Nested merges of candidates only keep one candidate.
+    SetDifference.ExactLocationPolicy.Accumulator candidatesOnly =
+        policy.mergeAccumulators(
+            ImmutableList.of(
+                policy.mergeAccumulators(ImmutableList.of(candidates)),
+                policy.addInput(policy.createAccumulator(), candidate)));
+    assertEquals(ImmutableList.of(candidate), policy.extractOutput(candidatesOnly).toDelete());
+  }
+
+  @Test
+  public void testDecisionCoderRoundTrip() throws Exception {
+    Coder<SetDifference.Decision> coder =
+        new SetDifference.ExactLocationPolicy()
+            .getDefaultOutputCoder(
+                CoderRegistry.createDefault(),
+                SchemaRegistry.createDefault().getSchemaCoder(FileInfo.class));
+    SetDifference.Decision decision =
+        new SetDifference.Decision(ImmutableList.of(candidate("p", TABLE_A)), true);
+    SetDifference.Decision decoded = CoderUtils.clone(coder, decision);
+    assertEquals(decision.toDelete(), decoded.toDelete());
+    assertTrue(decoded.hadCandidates());
   }
 }
