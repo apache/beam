@@ -59,14 +59,15 @@ def _quote_after(text: str, quote: Optional[str]) -> Optional[str]:
   while i < len(text):
     c = text[i]
     if quote:
+      # Inside a literal, a backslash escapes the next character.
       if c == '\\':
         if i + 1 == len(text):
           raise ValueError('A placeholder cannot follow a backslash.')
         i += 1
       elif c == quote:
-        quote = None
+        quote = None  # The matching quote closes the literal.
     elif c in '\'"`':
-      quote = c
+      quote = c  # An opening quote starts a literal.
     elif c == '#' or text.startswith(('--', '/*'), i):
       raise ValueError(
           'Comments are not supported in metadata_restriction_template.')
@@ -88,24 +89,29 @@ def _render_restriction_template(
   quote = None
   for literal, field, spec, conversion in formatter.parse(template):
     parts.append(literal)
+    # Quote state just before this placeholder, from the template text only.
     quote = _quote_after(literal, quote)
     if field is None:
-      continue
+      continue  # Trailing text with no placeholder.
+    # Resolve and format the value the same way str.format does.
     value, _ = formatter.get_field(field, (), metadata)
     text = formatter.format_field(
         formatter.convert_field(value, conversion), spec or '')
     if quote in ("'", '"'):
+      # Inside a string literal.
       if value is None or isinstance(value, bytes):
         raise ValueError(f'Unsupported value type for {field!r}.')
       parts.append(_escape_string_literal(text))
     elif quote:
       raise ValueError(f'Placeholder {field!r} inside backticks.')
+    # Outside quotes.
     elif _NUMERIC_LITERAL_RE.fullmatch(text) or (text.isascii() and text.upper()
                                                  in ('TRUE', 'FALSE')):
       parts.append(f'({text})' if text.startswith('-') else text)
     else:
       raise ValueError(f'Unquoted placeholder {field!r} must be a number.')
   rendered = ''.join(parts)
+  # Checked after rendering: an empty value between quotes can form '''.
   if "'''" in rendered or '"""' in rendered:
     raise ValueError('Triple-quoted strings are not supported in templates.')
   return rendered
