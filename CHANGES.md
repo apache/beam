@@ -151,6 +151,7 @@
 
 ## Bugfixes
 
+* (Java) Fixed `ElasticsearchIO.write()` / `DocToBulk` generating invalid `_bulk` NDJSON payloads for valid multi-line (pretty-printed) JSON documents by compacting them onto a single line ([#41923](https://github.com/apache/beam/issues/41923)).
 * (Python) Fixed local filesystem copies deleting source data when copying onto the same file or directory, and deleting an existing destination when the source is missing ([#41561](https://github.com/apache/beam/issues/41561)).
 * (Java) Fixed Dataflow's streaming `WriteFiles` sharding override dropping options configured on the transform (such as `maxNumWritersPerBundle`, `evictWritersWhenFull`, `skipIfEmpty`, `shardingFunction`, and `badRecordErrorHandler`) when a fixed shard count is not set ([#40533](https://github.com/apache/beam/issues/40533)).
 * (Python) Fixed Python and Beam YAML pipelines submitted to Spark with `--spark_submit_uber_jar` failing on the driver unless `--storage_level` was set. The Spark runner now defaults to `MEMORY_ONLY` when no Java runner is available to choose the storage level from ([#41080](https://github.com/apache/beam/issues/41080)).
@@ -182,6 +183,7 @@
 
 * Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
 * Updated the Go toolchain used to build the SDK container `boot` binaries and the Go SDK to go1.26.10, which fixes the Go standard library CVEs reported against go1.26.2 ([#41056](https://github.com/apache/beam/issues/41056)).
+* (Java) Hardened `ElasticsearchIO.DocToBulk` to validate each input record as a single JSON object with no trailing tokens (preventing `_bulk` NDJSON framing and JSON wrapper injection) and added `ErrorHandler<BadRecord, ?>` support via `withErrorHandler(...)` ([#41923](https://github.com/apache/beam/issues/41923)).
 
 ## Known Issues
 

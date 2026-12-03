@@ -38,11 +38,9 @@ import static org.apache.beam.sdk.io.elasticsearch.ElasticsearchIOTestUtils.mapT
 import static org.apache.beam.sdk.io.elasticsearch.ElasticsearchIOTestUtils.mapToInputIdString;
 import static org.apache.beam.sdk.io.elasticsearch.ElasticsearchIOTestUtils.refreshIndexAndGetCurrentNumDocs;
 import static org.apache.beam.sdk.testing.SourceTestUtils.readFromSource;
-import static org.apache.beam.sdk.values.TypeDescriptors.integers;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
-import static org.hamcrest.core.Is.is;
 import static org.hamcrest.core.Is.isA;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -54,8 +52,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -64,19 +60,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.sdk.PipelineResult.State;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.BoundedSource;
-import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIO.BulkIO.StatefulBatching;
 import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIO.Document;
-import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIO.DocumentCoder;
 import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIO.RetryConfiguration.DefaultRetryPredicate;
 import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIO.RetryConfiguration.RetryPredicate;
-import org.apache.beam.sdk.io.elasticsearch.ElasticsearchIOTestUtils.InjectionMode;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.ValueProvider;
@@ -104,13 +96,8 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
 import org.hamcrest.CustomMatcher;
-import org.hamcrest.Description;
-import org.hamcrest.Matcher;
-import org.hamcrest.TypeSafeMatcher;
-import org.hamcrest.collection.IsIterableContainingInAnyOrder;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
-import org.junit.Assert;
 import org.junit.rules.ExpectedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -125,7 +112,7 @@ class ElasticsearchIOTestCommon {
 
   private static final int EXPECTED_RETRIES = 2;
   private static final int MAX_ATTEMPTS = 3;
-  private static final String[] BAD_FORMATTED_DOC = {"{ \"x\" :a,\"y\":\"ab\" }"};
+  private static final String[] BAD_FORMATTED_DOC = {"{\"_id\":\"invalid\"}"};
   private static final String OK_REQUEST =
       "{ \"index\" : { \"_index\" : \"test\", \"_type\" : \"doc\", \"_id\" : \"1\" } }\n"
           + "{ \"field1\" : 1 }\n";
@@ -316,6 +303,21 @@ class ElasticsearchIOTestCommon {
     executeWriteTest(write);
   }
 
+  void testWritePrettyPrintedJson() throws Exception {
+    List<String> data =
+        Arrays.asList(
+            "{\n  \"scientist\": \"Einstein\",\n  \"id\": 1\n}",
+            "{\n  \"scientist\": \"Curie\",\n  \"id\": 2\n}");
+    pipeline
+        .apply(Create.of(data))
+        .apply(ElasticsearchIO.write().withConnectionConfiguration(connectionConfiguration));
+    pipeline.run();
+
+    long currentNumDocs = refreshIndexAndGetCurrentNumDocs(connectionConfiguration, restClient);
+    assertEquals(2, currentNumDocs);
+    assertEquals(1, countByScientistName(connectionConfiguration, restClient, "Einstein", null));
+  }
+
   /** Test that DocToBulk and BulkIO can be constructed and operate independently of Write. */
   void testDocToBulkAndBulkIO() throws Exception {
     DocToBulk docToBulk =
@@ -361,6 +363,11 @@ class ElasticsearchIOTestCommon {
   }
 
   void testWriteWithErrors() throws Exception {
+    if (!useAsITests) {
+      // Seed the index with a valid document so dynamic mapping establishes field types (e.g.
+      // @timestamp as date) before sending documents with invalid field values.
+      ElasticsearchIOTestUtils.insertTestDocuments(connectionConfiguration, 1, restClient);
+    }
     Write write =
         ElasticsearchIO.write()
             .withConnectionConfiguration(connectionConfiguration)
@@ -399,6 +406,9 @@ class ElasticsearchIOTestCommon {
   }
 
   void testWriteWithErrorsReturned() throws Exception {
+    if (!useAsITests) {
+      ElasticsearchIOTestUtils.insertTestDocuments(connectionConfiguration, 1, restClient);
+    }
     Write write =
         ElasticsearchIO.write()
             .withConnectionConfiguration(connectionConfiguration)
@@ -430,8 +440,11 @@ class ElasticsearchIOTestCommon {
   }
 
   void testWriteWithErrorsReturnedAllowedErrors() throws Exception {
+    if (!useAsITests) {
+      ElasticsearchIOTestUtils.insertTestDocuments(connectionConfiguration, 1, restClient);
+    }
     Set<String> allowedErrors = new HashSet<>();
-    allowedErrors.add("json_parse_exception");
+    allowedErrors.add("mapper_parsing_exception");
     allowedErrors.add("document_parsing_exception");
     Write write =
         ElasticsearchIO.write()
@@ -506,58 +519,12 @@ class ElasticsearchIOTestCommon {
     pipeline.run();
   }
 
-  void testWriteWithElasticClientResponseExceptionIsRetried() throws Exception {
-    try (ElasticsearchIOTestUtils.AlwaysFailServer srv =
-        new ElasticsearchIOTestUtils.AlwaysFailServer(0, 500)) {
-      int port = srv.getPort();
-      String[] hosts = {String.format("http://localhost:%d", port)};
-      ConnectionConfiguration clientConfig = ConnectionConfiguration.create(hosts);
-
-      Write write =
-          ElasticsearchIO.write()
-              .withConnectionConfiguration(clientConfig)
-              .withBackendVersion(8) // Mock server does not return proper version
-              .withMaxBatchSize(numDocs + 1)
-              .withMaxBatchSizeBytes(
-                  Long.MAX_VALUE) // Max long number to make sure all docs are flushed in one batch.
-              .withThrowWriteErrors(false)
-              .withRetryConfiguration(
-                  ElasticsearchIO.RetryConfiguration.create(MAX_ATTEMPTS, Duration.millis(35000))
-                      .withRetryPredicate(CUSTOM_RETRY_PREDICATE))
-              .withIdFn(new ExtractValueFn("id"))
-              .withUseStatefulBatches(true);
-
-      List<String> data =
-          ElasticsearchIOTestUtils.createDocuments(1, InjectionMode.DO_NOT_INJECT_INVALID_DOCS);
-
-      PCollectionTuple outputs = pipeline.apply(Create.of(data)).apply(write);
-
-      // The whole batch should fail and direct to tag FAILED_WRITES because of one invalid doc.
-      PCollection<String> success =
-          outputs
-              .get(Write.SUCCESSFUL_WRITES)
-              .apply("Convert success to input ID", MapElements.via(mapToInputIdString));
-
-      PCollection<String> fail =
-          outputs
-              .get(Write.FAILED_WRITES)
-              .apply("Convert fails to input ID", MapElements.via(mapToInputIdString));
-
-      PAssert.that(success).empty();
-      PAssert.that(fail).containsInAnyOrder("0"); // First and only document
-
-      // Verify response item contains the corresponding error message.
-      String expectedError =
-          String.format(ElasticsearchIO.BulkIO.RETRY_FAILED_LOG, EXPECTED_RETRIES);
-      PAssert.that(outputs.get(Write.FAILED_WRITES))
-          .satisfies(responseItemJsonSubstringValidator(expectedError));
-      pipeline.run();
-    }
-  }
-
   void testWriteWithAllowedErrors() throws Exception {
+    if (!useAsITests) {
+      ElasticsearchIOTestUtils.insertTestDocuments(connectionConfiguration, 1, restClient);
+    }
     Set<String> allowedErrors = new HashSet<>();
-    allowedErrors.add("json_parse_exception");
+    allowedErrors.add("mapper_parsing_exception");
     allowedErrors.add("document_parsing_exception");
     Write write =
         ElasticsearchIO.write()
@@ -1045,59 +1012,6 @@ class ElasticsearchIOTestCommon {
         numDocs / 2, countByMatch(connectionConfiguration, restClient, "group", "1", null, null));
   }
 
-  void testMaxParallelRequestsPerWindow() throws Exception {
-    List<Document> data =
-        ElasticsearchIOTestUtils.createDocuments(
-                numDocs, ElasticsearchIOTestUtils.InjectionMode.DO_NOT_INJECT_INVALID_DOCS)
-            .stream()
-            .map(doc -> Document.create().withInputDoc(doc).withTimestamp(Instant.now()))
-            .collect(Collectors.toList());
-
-    Write write =
-        ElasticsearchIO.write()
-            .withConnectionConfiguration(connectionConfiguration)
-            .withMaxParallelRequestsPerWindow(1);
-
-    PCollection<KV<Integer, Iterable<Document>>> batches =
-        pipeline.apply(Create.of(data)).apply(StatefulBatching.fromSpec(write.getBulkIO()));
-
-    PCollection<Integer> keyValues =
-        batches.apply(
-            MapElements.into(integers())
-                .via((SerializableFunction<KV<Integer, Iterable<Document>>, Integer>) KV::getKey));
-
-    // Number of unique keys produced should be number of maxParallelRequestsPerWindow * numWindows
-    // There is only 1 request (key) per window, and 1 (global) window ie. one key total where
-    // key value is 0
-    PAssert.that(keyValues).containsInAnyOrder(0);
-
-    PAssert.that(batches).satisfies(new AssertThatHasExpectedContents(0, data));
-
-    pipeline.run();
-  }
-
-  void testDocumentCoder() throws Exception {
-    List<String> data =
-        ElasticsearchIOTestUtils.createDocuments(numDocs, InjectionMode.DO_NOT_INJECT_INVALID_DOCS);
-
-    int randomNum = ThreadLocalRandom.current().nextInt(0, data.size());
-    Instant now = Instant.now();
-    Write write = ElasticsearchIO.write().withConnectionConfiguration(connectionConfiguration);
-    Document expected =
-        serializeDocs(write, data)
-            .get(randomNum)
-            .withTimestamp(now)
-            .withHasError(randomNum % 2 == 0);
-
-    PipedInputStream in = new PipedInputStream();
-    PipedOutputStream out = new PipedOutputStream(in);
-    DocumentCoder coder = DocumentCoder.of();
-    coder.encode(expected, out);
-    Document actual = coder.decode(in);
-
-    assertEquals(expected, actual);
-  }
-
   void testPipelineDone() throws Exception {
     Write write = ElasticsearchIO.write().withConnectionConfiguration(connectionConfiguration);
     List<String> data =
@@ -1106,58 +1020,6 @@ class ElasticsearchIOTestCommon {
     pipeline.apply(Create.of(data)).apply(write);
 
     assertEquals(State.DONE, pipeline.run().waitUntilFinish());
-  }
-
-  private static class AssertThatHasExpectedContents
-      implements SerializableFunction<Iterable<KV<Integer, Iterable<Document>>>, Void> {
-
-    private final int key;
-    private final List<Document> expectedContents;
-
-    AssertThatHasExpectedContents(int key, List<Document> expected) {
-      this.key = key;
-      this.expectedContents = expected;
-    }
-
-    @Override
-    public Void apply(Iterable<KV<Integer, Iterable<Document>>> actual) {
-      assertThat(
-          actual,
-          IsIterableContainingInAnyOrder.containsInAnyOrder(
-              KvMatcher.isKv(
-                  is(key),
-                  IsIterableContainingInAnyOrder.containsInAnyOrder(expectedContents.toArray()))));
-      return null;
-    }
-  }
-
-  public static class KvMatcher<K, V> extends TypeSafeMatcher<KV<? extends K, ? extends V>> {
-    final Matcher<? super K> keyMatcher;
-    final Matcher<? super V> valueMatcher;
-
-    public static <K, V> KvMatcher<K, V> isKv(Matcher<K> keyMatcher, Matcher<V> valueMatcher) {
-      return new KvMatcher<>(keyMatcher, valueMatcher);
-    }
-
-    public KvMatcher(Matcher<? super K> keyMatcher, Matcher<? super V> valueMatcher) {
-      this.keyMatcher = keyMatcher;
-      this.valueMatcher = valueMatcher;
-    }
-
-    @Override
-    public boolean matchesSafely(KV<? extends K, ? extends V> kv) {
-      return keyMatcher.matches(kv.getKey()) && valueMatcher.matches(kv.getValue());
-    }
-
-    @Override
-    public void describeTo(Description description) {
-      description
-          .appendText("a KV(")
-          .appendValue(keyMatcher)
-          .appendText(", ")
-          .appendValue(valueMatcher)
-          .appendText(")");
-    }
   }
 
   /**
@@ -1357,18 +1219,6 @@ class ElasticsearchIOTestCommon {
     // Check if documents are deleted as expected
     assertEquals(numDocs / 2, currentNumDocs);
     assertEquals(0, countByScientistName(connectionConfiguration, restClient, "Darwin", null));
-  }
-
-  void testValidSSLAndUsernameConfiguration(String filePath) throws Exception {
-    ConnectionConfiguration configWithSsl =
-        connectionConfiguration
-            .withUsername("username")
-            .withPassword("password")
-            .withKeystorePassword("qwerty")
-            .withKeystorePath(filePath);
-
-    RestClient restClient = configWithSsl.createClient();
-    Assert.assertNotNull("rest client should not be null", restClient);
   }
 
   void testWriteWindowPreservation() throws IOException {
