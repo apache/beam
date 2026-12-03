@@ -51,32 +51,35 @@ public abstract class ServerFactory {
 
   /** Create a default {@link InetSocketAddressServerFactory}. */
   public static ServerFactory createDefault() {
-    return new InetSocketAddressServerFactory(UrlFactory.createDefault(), () -> 0, false);
+    return new InetSocketAddressServerFactory(UrlFactory.createDefault());
   }
 
-  /**
-   * Create a {@link InetSocketAddressServerFactory} that uses the given url factory.
-   *
-   * <p>Servers with an allocated address listen on all interfaces, because a url factory is for
-   * clients in a different networking context.
-   */
+  /** Create a {@link InetSocketAddressServerFactory} that uses the given url factory. */
   public static ServerFactory createWithUrlFactory(UrlFactory urlFactory) {
-    return new InetSocketAddressServerFactory(urlFactory, () -> 0, true);
+    return new InetSocketAddressServerFactory(urlFactory);
   }
 
   /** Create a {@link InetSocketAddressServerFactory} that uses ports from a supplier. */
   public static ServerFactory createWithPortSupplier(Supplier<Integer> portSupplier) {
-    return new InetSocketAddressServerFactory(UrlFactory.createDefault(), portSupplier, false);
+    return new InetSocketAddressServerFactory(UrlFactory.createDefault(), portSupplier);
   }
 
   /**
    * Create a {@link InetSocketAddressServerFactory} that uses the given url factory and ports from
    * a supplier.
-   *
-   * <p>Servers with an allocated address listen on all interfaces, because a url factory is for
-   * clients in a different networking context.
    */
   public static ServerFactory createWithUrlFactoryAndPortSupplier(
+      UrlFactory urlFactory, Supplier<Integer> portSupplier) {
+    return new InetSocketAddressServerFactory(urlFactory, portSupplier);
+  }
+
+  /**
+   * Create a {@link InetSocketAddressServerFactory} that uses the given url factory and ports from
+   * a supplier, and whose allocated servers listen on all network interfaces instead of only the
+   * loopback address. Needed when clients connect from a different network context, such as a
+   * Docker container without host networking.
+   */
+  public static ServerFactory createWithUrlFactoryAndPortSupplierOnAllInterfaces(
       UrlFactory urlFactory, Supplier<Integer> portSupplier) {
     return new InetSocketAddressServerFactory(urlFactory, portSupplier, true);
   }
@@ -114,14 +117,23 @@ public abstract class ServerFactory {
   /**
    * Creates a {@link Server gRPC Server} using the default server factory.
    *
-   * <p>{@link #create} listens on the host in the service descriptor. {@link
-   * #allocateAddressAndCreate} listens on "localhost", unless the factory has a custom {@link
-   * UrlFactory}.
+   * <p>{@link #create} listens on the host and port in the service descriptor. {@link
+   * #allocateAddressAndCreate} listens on loopback unless the factory was created with {@link
+   * ServerFactory#createWithUrlFactoryAndPortSupplierOnAllInterfaces}.
    */
   public static class InetSocketAddressServerFactory extends ServerFactory {
     private final UrlFactory urlFactory;
     private final Supplier<Integer> portSupplier;
+    // Set only by createWithUrlFactoryAndPortSupplierOnAllInterfaces.
     private final boolean allocateOnAllInterfaces;
+
+    private InetSocketAddressServerFactory(UrlFactory urlFactory) {
+      this(urlFactory, () -> 0);
+    }
+
+    private InetSocketAddressServerFactory(UrlFactory urlFactory, Supplier<Integer> portSupplier) {
+      this(urlFactory, portSupplier, false);
+    }
 
     private InetSocketAddressServerFactory(
         UrlFactory urlFactory, Supplier<Integer> portSupplier, boolean allocateOnAllInterfaces) {
@@ -134,15 +146,17 @@ public abstract class ServerFactory {
     public Server allocateAddressAndCreate(
         List<BindableService> services, Endpoints.ApiServiceDescriptor.Builder apiServiceDescriptor)
         throws IOException {
-      InetAddress loopback = InetAddress.getLoopbackAddress();
-      int port = portSupplier.get();
+      InetSocketAddress address =
+          new InetSocketAddress(InetAddress.getLoopbackAddress(), portSupplier.get());
       Server server =
           createServer(
               services,
               allocateOnAllInterfaces
-                  ? new InetSocketAddress(port)
-                  : new InetSocketAddress(loopback, port));
-      apiServiceDescriptor.setUrl(urlFactory.createUrl(loopback.getHostName(), server.getPort()));
+                  // Docker-for-Mac.
+                  ? NettyServerBuilder.forPort(address.getPort())
+                  // Loopback only, matching the advertised address.
+                  : NettyServerBuilder.forAddress(address));
+      apiServiceDescriptor.setUrl(urlFactory.createUrl(address.getHostName(), server.getPort()));
       return server;
     }
 
@@ -157,17 +171,16 @@ public abstract class ServerFactory {
           getClass().getSimpleName(),
           ServerFactory.class.getSimpleName(),
           serviceDescriptor.getUrl());
-      return createServer(services, (InetSocketAddress) socketAddress);
+      return createServer(services, NettyServerBuilder.forAddress(socketAddress));
     }
 
-    private static Server createServer(List<BindableService> services, InetSocketAddress socket)
+    private static Server createServer(List<BindableService> services, NettyServerBuilder builder)
         throws IOException {
-      NettyServerBuilder builder =
-          NettyServerBuilder.forAddress(socket)
-              // Set the message size to max value here. The actual size is governed by the
-              // buffer size in the layers above.
-              .maxInboundMessageSize(Integer.MAX_VALUE)
-              .permitKeepAliveTime(KEEP_ALIVE_TIME_SEC, TimeUnit.SECONDS);
+      builder
+          // Set the message size to max value here. The actual size is governed by the
+          // buffer size in the layers above.
+          .maxInboundMessageSize(Integer.MAX_VALUE)
+          .permitKeepAliveTime(KEEP_ALIVE_TIME_SEC, TimeUnit.SECONDS);
       services.stream()
           .forEach(
               service ->

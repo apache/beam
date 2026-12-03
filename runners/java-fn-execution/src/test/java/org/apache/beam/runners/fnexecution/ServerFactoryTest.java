@@ -27,14 +27,20 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -55,6 +61,7 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.Epoll;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
@@ -94,8 +101,10 @@ public class ServerFactoryTest {
         TestStreams.withOnNext((Elements unused) -> {}).withOnCompleted(() -> {}).build();
     TestDataService service = new TestDataService(observer);
     ApiServiceDescriptor.Builder descriptorBuilder = ApiServiceDescriptor.newBuilder();
-    grpcCleanupRule.register(
-        serverFactory.allocateAddressAndCreate(ImmutableList.of(service), descriptorBuilder));
+    Server server =
+        grpcCleanupRule.register(
+            serverFactory.allocateAddressAndCreate(ImmutableList.of(service), descriptorBuilder));
+    assertThat(listenAddress(server).isLoopbackAddress(), is(true));
     assertThat(descriptorBuilder.getUrl(), is("foo"));
   }
 
@@ -168,10 +177,11 @@ public class ServerFactoryTest {
   }
 
   @Test
-  public void allocatedAddressWithUrlFactoryListensOnAllInterfaces() throws Exception {
+  public void allocatedAddressListensOnAllInterfacesWhenRequested() throws Exception {
     Server server =
         grpcCleanupRule.register(
-            ServerFactory.createWithUrlFactory((host, port) -> "foo")
+            ServerFactory.createWithUrlFactoryAndPortSupplierOnAllInterfaces(
+                    (host, port) -> "foo", () -> 0)
                 .allocateAddressAndCreate(
                     ImmutableList.of(noOpService()), ApiServiceDescriptor.newBuilder()));
     assertThat(listenAddress(server).isAnyLocalAddress(), is(true));
@@ -210,6 +220,64 @@ public class ServerFactoryTest {
     assertThat(
         apiServiceDescriptor.getUrl(),
         startsWith("unix://" + System.getProperty("java.io.tmpdir")));
+  }
+
+  @Test
+  public void allocatedServerListensOnlyOnLoopback() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault()
+                .allocateAddressAndCreate(
+                    ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
+                    ApiServiceDescriptor.newBuilder()));
+
+    assertTrue(acceptsConnections(InetAddress.getLoopbackAddress(), server.getPort()));
+    assertFalse(acceptsConnections(nonLoopbackAddress, server.getPort()));
+  }
+
+  @Test
+  public void createdServerAcceptsNonLoopbackConnectionsWhenRequested() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault()
+                .create(
+                    ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
+                    ApiServiceDescriptor.newBuilder().setUrl("0.0.0.0:0").build()));
+
+    assertTrue(acceptsConnections(nonLoopbackAddress, server.getPort()));
+  }
+
+  /** Returns a non-loopback address of a local network interface, or null if there is none. */
+  public static @Nullable InetAddress nonLoopbackLocalAddress() throws SocketException {
+    for (NetworkInterface networkInterface :
+        Collections.list(NetworkInterface.getNetworkInterfaces())) {
+      // A point-to-point interface may not accept connections to its own address.
+      if (!networkInterface.isUp()
+          || networkInterface.isLoopback()
+          || networkInterface.isPointToPoint()) {
+        continue;
+      }
+      for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
+        if (!address.isLoopbackAddress() && !address.isLinkLocalAddress()) {
+          return address;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Returns whether a TCP connection to the given address and port can be established. */
+  public static boolean acceptsConnections(InetAddress address, int port) {
+    try (Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress(address, port), 5000);
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
   }
 
   private Endpoints.ApiServiceDescriptor runTestUsing(
