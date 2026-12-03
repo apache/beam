@@ -253,7 +253,7 @@ public class FastStatelessParDoFnTest {
   }
 
   @Test
-  public void testStackDepthCollapsedAndFlattenElided() throws Exception {
+  public void testStackDepthCollapsedWithFlattenPreserved() throws Exception {
     PipelineOptions options = PipelineOptionsFactory.create();
     CounterSet counters = new CounterSet();
     StackDepthProbeDoFn.LAST_FRAMES.set(0);
@@ -369,8 +369,7 @@ public class FastStatelessParDoFnTest {
   }
 
   @Test
-  public void testCompiledSegmentViaExecutorFactoryPreservesCountersAndReusesClasses()
-      throws Exception {
+  public void testFastStatelessChainViaExecutorFactoryPreservesCounters() throws Exception {
     CloudObject wvCoder =
         CloudObjects.asCloudObject(
             WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE), null);

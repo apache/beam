@@ -401,7 +401,7 @@ public class PCollectionConsumerRegistry {
    *
    * @param <T> - The receiving type of the PTransform.
    */
-  public class MetricTrackingFnDataReceiver<T> implements FnDataReceiver<WindowedValue<T>> {
+  private class MetricTrackingFnDataReceiver<T> implements FnDataReceiver<WindowedValue<T>> {
     private final FnDataReceiver<WindowedValue<T>> delegate;
     private final ExecutionState executionState;
     private final BundleCounter elementCountCounter;
@@ -472,21 +472,13 @@ public class PCollectionConsumerRegistry {
       // Use the ExecutionStateTracker and enter an appropriate state to track the
       // Process Bundle Execution time metric and also ensure user counters can get an appropriate
       // metrics container.
-      executionState.activate();
-      try {
+      try (ExecutionState.ActiveState a = executionState.scopedActivate()) {
         this.delegate.accept(input);
       } catch (Exception e) {
-        executionState.deactivate();
         this.sampledByteSizeDistribution.discardPendingLazyUpdate();
         logAndRethrow(
             e, executionState, executionStateTracker, ptransformId, outputSampler, elementSample);
-        return;
-      } catch (Throwable t) {
-        executionState.deactivate();
-        this.sampledByteSizeDistribution.discardPendingLazyUpdate();
-        throw t;
       }
-      executionState.deactivate();
       this.sampledByteSizeDistribution.finishLazyUpdate();
     }
   }
@@ -498,7 +490,7 @@ public class PCollectionConsumerRegistry {
    *
    * @param <T> - The receiving type of the PTransform.
    */
-  public class MultiplexingMetricTrackingFnDataReceiver<T>
+  private class MultiplexingMetricTrackingFnDataReceiver<T>
       implements FnDataReceiver<WindowedValue<T>> {
     private final List<ConsumerAndMetadata> consumerAndMetadatas;
     private final BundleCounter elementCountCounter;
@@ -592,7 +584,7 @@ public class PCollectionConsumerRegistry {
    *
    * @param <T> - The receiving type of the PTransform.
    */
-  public class SplittingMetricTrackingFnDataReceiver<T> extends MetricTrackingFnDataReceiver<T>
+  private class SplittingMetricTrackingFnDataReceiver<T> extends MetricTrackingFnDataReceiver<T>
       implements HandlesSplits {
     private final HandlesSplits delegate;
 
@@ -616,7 +608,7 @@ public class PCollectionConsumerRegistry {
     }
   }
 
-  public class CutMetricTrackingFnDataReceiver<T> extends MetricTrackingFnDataReceiver<T> {
+  private class CutMetricTrackingFnDataReceiver<T> extends MetricTrackingFnDataReceiver<T> {
     private final FnDataReceiver<WindowedValue<T>> cut;
 
     public CutMetricTrackingFnDataReceiver(
@@ -635,7 +627,7 @@ public class PCollectionConsumerRegistry {
     }
   }
 
-  public class CutMultiplexingMetricTrackingFnDataReceiver<T>
+  private class CutMultiplexingMetricTrackingFnDataReceiver<T>
       extends MultiplexingMetricTrackingFnDataReceiver<T> {
     private final FnDataReceiver<WindowedValue<T>> cut;
 

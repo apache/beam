@@ -21,8 +21,8 @@ import org.apache.beam.sdk.annotations.Internal;
 
 /**
  * Internal marker implemented by pure functional wrapper {@link DoFn}s (such as stateless {@link
- * MapElements} and {@link Filter}) so runners can invoke or code-generate the underlying {@link
- * ProcessFunction} directly without intermediate {@link DoFn.OutputReceiver} dispatch frames.
+ * MapElements} and {@link Filter}) so runners can invoke the underlying {@link ProcessFunction}
+ * directly without intermediate {@link DoFn.OutputReceiver} dispatch frames.
  */
 @Internal
 public interface InlineableFunctionProvider<InputT, OutputT> {

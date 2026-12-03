@@ -101,7 +101,6 @@ final class FastStatelessParDoFn<InputT, OutputT>
   private final DoFnSchemaInformation doFnSchemaInformation;
   private final boolean isStreaming;
   private final boolean hasBundleLifecycle;
-  private final int frameWeight;
   private final @Nullable Counter<Long, CounterFactory.CounterDistribution> outputsPerElemCounter;
   private long currentElemOutputs;
 
@@ -181,9 +180,6 @@ final class FastStatelessParDoFn<InputT, OutputT>
     } else {
       this.outputsPerElemCounter = null;
     }
-
-    boolean isInlineable = peekInfo.getDoFn() instanceof InlineableFunctionProvider;
-    this.frameWeight = isInlineable ? 3 : 5;
   }
 
   @Override
@@ -384,10 +380,6 @@ final class FastStatelessParDoFn<InputT, OutputT>
       doFnInstanceManager.abort(fnInfo);
     }
     resetBundleState();
-  }
-
-  int estimatedFrameWeight() {
-    return frameWeight;
   }
 
   @Override
