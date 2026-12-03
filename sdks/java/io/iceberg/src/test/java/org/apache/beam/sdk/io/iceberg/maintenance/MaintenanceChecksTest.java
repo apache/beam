@@ -97,6 +97,6 @@ public class MaintenanceChecksTest {
         e.getMessage()
             .contains(
                 "highest supported format version is "
-                    + ReadManifests.MAX_SUPPORTED_FORMAT_VERSION));
+                    + MaintenanceChecks.MAX_SUPPORTED_FORMAT_VERSION));
   }
 }

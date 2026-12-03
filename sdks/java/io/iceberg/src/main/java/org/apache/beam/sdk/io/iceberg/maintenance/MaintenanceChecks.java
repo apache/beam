@@ -32,6 +32,12 @@ import org.apache.iceberg.util.PropertyUtil;
  */
 final class MaintenanceChecks {
 
+  /**
+   * The highest table format version the maintenance operations support. Format version 4 manifests
+   * can reference other manifests, which {@link ReadManifests} does not follow.
+   */
+  static final int MAX_SUPPORTED_FORMAT_VERSION = 3;
+
   private MaintenanceChecks() {}
 
   /**
@@ -67,12 +73,12 @@ final class MaintenanceChecks {
    */
   static void checkFormatVersionSupported(Table table, String operation) {
     int formatVersion = TableUtil.formatVersion(table);
-    if (formatVersion > ReadManifests.MAX_SUPPORTED_FORMAT_VERSION) {
+    if (formatVersion > MAX_SUPPORTED_FORMAT_VERSION) {
       throw new UnsupportedOperationException(
           String.format(
               "Cannot %s for table %s: format version %s is not supported. "
                   + "The highest supported format version is %s.",
-              operation, table.name(), formatVersion, ReadManifests.MAX_SUPPORTED_FORMAT_VERSION));
+              operation, table.name(), formatVersion, MAX_SUPPORTED_FORMAT_VERSION));
     }
   }
 }
