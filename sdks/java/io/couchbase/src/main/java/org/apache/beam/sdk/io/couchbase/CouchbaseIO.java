@@ -163,6 +163,7 @@ public class CouchbaseIO {
 
   static final int DEFAULT_BATCH_SIZE = 500;
   static final int DEFAULT_MAX_CONCURRENCY = 32;
+  private static final Duration BUCKET_READY_TIMEOUT = Duration.ofSeconds(30);
 
   private CouchbaseIO() {}
 
@@ -384,18 +385,12 @@ public class CouchbaseIO {
      * before any redistribute. Resets any coder set with {@link #withCoder}, because that coder was
      * for the previous output type.
      */
+    @SuppressWarnings("unchecked")
     public <OutputT> Read<OutputT> withRowMapper(
         SerializableFunction<JsonObject, OutputT> rowMapper) {
-      return new AutoValue_CouchbaseIO_Read.Builder<OutputT>()
-          .setConnectionConfiguration(connectionConfiguration())
-          .setQuery(query())
-          .setNamedParameters(namedParameters())
-          .setPositionalParameters(positionalParameters())
-          .setScanConsistency(scanConsistency())
-          .setRowMapper(rowMapper)
-          .setRedistribute(redistribute())
-          .setRedistributeNumKeys(redistributeNumKeys())
-          .build();
+      // Replace both type-dependent fields before building the new output type.
+      Builder<OutputT> builder = (Builder<OutputT>) toBuilder();
+      return builder.setRowMapper(rowMapper).setCoder(null).build();
     }
 
     /**
@@ -504,7 +499,21 @@ public class CouchbaseIO {
 
     @Setup
     public void setup() {
-      cluster = config.connect();
+      Cluster connected = config.connect();
+      try {
+        String bucket = config.bucket();
+        if (bucket != null) {
+          connected.bucket(bucket).waitUntilReady(BUCKET_READY_TIMEOUT);
+        }
+        cluster = connected;
+      } catch (RuntimeException failure) {
+        try {
+          connected.disconnect();
+        } catch (RuntimeException cleanupFailure) {
+          failure.addSuppressed(cleanupFailure);
+        }
+        throw failure;
+      }
     }
 
     @ProcessElement
@@ -694,8 +703,6 @@ public class CouchbaseIO {
     private final int batchSize;
     private final int maxConcurrency;
 
-    private static final Duration BUCKET_READY_TIMEOUT = Duration.ofSeconds(30);
-
     private transient @MonotonicNonNull Cluster cluster;
     private transient @MonotonicNonNull ReactiveCollection collection;
     private transient @MonotonicNonNull Map<String, JsonObject> batch;
@@ -736,7 +743,9 @@ public class CouchbaseIO {
       checkArgument(
           mutation.getMutationType() == RowMutationInformation.MutationType.UPSERT,
           "Only UPSERT mutations are supported");
-      buffer.put(mutation.getDocumentId(), formatFunction.apply(element));
+      JsonObject document =
+          checkArgumentNotNull(formatFunction.apply(element), "withFormatFunction() returned null");
+      buffer.put(mutation.getDocumentId(), document);
       // Count input elements, not distinct IDs, to preserve the configured batch-size threshold.
       if (++bufferedElements >= batchSize) {
         flush(buffer);

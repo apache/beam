@@ -129,6 +129,18 @@ public class CouchbaseIOTest {
   }
 
   @Test
+  public void testNullFormattedDocumentFailsBeforeBuffering() {
+    CouchbaseIO.WriteFn<String> writer =
+        new CouchbaseIO.WriteFn<>(fullWrite().withFormatFunction(element -> null).withBatchSize(1));
+    writer.startBundle();
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> writer.processElement("customer-123"));
+    assertThat(error.getMessage(), containsString("withFormatFunction() returned null"));
+    // An invalid document must not remain buffered for the partial-batch flush.
+    writer.finishBundle();
+  }
+
+  @Test
   public void testWriteDefaults() {
     CouchbaseIO.Write<String> write = CouchbaseIO.write();
     assertEquals(CouchbaseIO.DEFAULT_BATCH_SIZE, write.batchSize());
@@ -339,6 +351,27 @@ public class CouchbaseIOTest {
     CouchbaseIO.Read<String> read =
         fullRead().withCoder(JsonObjectCoder.of()).withRowMapper(row -> row.getString("name"));
     assertNull(read.coder());
+  }
+
+  @Test
+  public void testWithRowMapperPreservesConfiguration() {
+    CouchbaseIO.Read<JsonObject> original =
+        fullRead()
+            .withNamedParameter("name", "customer")
+            .withScanConsistency(QueryScanConsistency.REQUEST_PLUS)
+            .withRedistribute()
+            .withRedistributeNumKeys(4);
+    CouchbaseIO.Read<String> mapped = original.withRowMapper(row -> row.getString("name"));
+    assertEquals(original.connectionConfiguration(), mapped.connectionConfiguration());
+    assertEquals(original.query(), mapped.query());
+    assertEquals(original.namedParameters(), mapped.namedParameters());
+    assertEquals(original.positionalParameters(), mapped.positionalParameters());
+    assertEquals(original.scanConsistency(), mapped.scanConsistency());
+    assertEquals(original.redistribute(), mapped.redistribute());
+    assertEquals(original.redistributeNumKeys(), mapped.redistributeNumKeys());
+    assertNull(mapped.coder());
+    assertEquals("customer", mapped.rowMapper().apply(JsonObject.create().put("name", "customer")));
+    assertEquals(JsonObjectCoder.of(), original.coder());
   }
 
   @Test
