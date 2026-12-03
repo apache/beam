@@ -23,6 +23,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.auto.service.AutoService;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,6 +75,7 @@ import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.TimerMap;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
@@ -166,6 +168,9 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public final void addRunnerForPTransform(Context context) throws IOException {
+      if (tryAddDirectWindowedElementRunner(context)) {
+        return;
+      }
 
       FnApiStateAccessor<Object> stateAccessor =
           FnApiStateAccessor.Factory.factoryForPTransformContext(context).create();
@@ -204,6 +209,102 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
               localName, coder, timer -> runner.processTimer(localName, timeDomain, timer));
         }
       }
+    }
+
+    @SuppressWarnings({"unchecked", "nullness"})
+    private boolean tryAddDirectWindowedElementRunner(Context context) throws IOException {
+      PTransform pTransform = context.getPTransform();
+      if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
+          || pTransform.getOutputsCount() != 1) {
+        return false;
+      }
+      ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
+      if (!payload.getSideInputsMap().isEmpty()
+          || !payload.getStateSpecsMap().isEmpty()
+          || !payload.getTimerFamilySpecsMap().isEmpty()
+          || payload.getRequestsFinalization()) {
+        return false;
+      }
+      DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
+      if (!(fn instanceof DirectWindowedElementFn)) {
+        return false;
+      }
+      DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
+      if (sig.processElement().observesWindow()
+          || sig.processElement().isSplittable()
+          || sig.setup() != null
+          || sig.startBundle() != null
+          || sig.finishBundle() != null
+          || sig.teardown() != null
+          || sig.onWindowExpiration() != null) {
+        return false;
+      }
+      RehydratedComponents rehydrated =
+          RehydratedComponents.forComponents(context.getComponents())
+              .withPipeline(Pipeline.create());
+      TupleTag<?> mainOutputTag = ParDoTranslation.getMainOutputTag(payload);
+      String outPCollectionId = pTransform.getOutputsMap().get(mainOutputTag.getId());
+      if (outPCollectionId == null) {
+        return false;
+      }
+      Coder<?> outCoder =
+          rehydrated.getCoder(
+              context.getComponents().getPcollectionsOrThrow(outPCollectionId).getCoderId());
+      if (outCoder instanceof WindowedValueCoder) {
+        outCoder = ((WindowedValueCoder<?>) outCoder).getValueCoder();
+      }
+      if (outCoder instanceof SchemaCoder) {
+        return false;
+      }
+
+      String inPCollectionId = Iterables.getOnlyElement(pTransform.getInputsMap().values());
+      final DirectWindowedElementFn<InputT, OutputT> directFn =
+          (DirectWindowedElementFn<InputT, OutputT>) fn;
+      final FnDataReceiver<WindowedValue<OutputT>> downstream =
+          (FnDataReceiver<WindowedValue<OutputT>>)
+              (FnDataReceiver) context.getPCollectionConsumer(outPCollectionId);
+      context.addPCollectionConsumer(
+          inPCollectionId,
+          (WindowedValue<InputT> elem) -> {
+            io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
+            if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+              try (Scope ignored = otel.makeCurrent()) {
+                invokeDirectElementFn(directFn, elem, downstream);
+              }
+            } else {
+              invokeDirectElementFn(directFn, elem, downstream);
+            }
+          });
+      return true;
+    }
+
+    private static boolean hasChangedOtel(WindowedValue<?> elem) {
+      io.opentelemetry.context.Context curOtel = io.opentelemetry.context.Context.current();
+      io.opentelemetry.context.Context elemOtel = elem.getOpenTelemetryContext();
+      return curOtel != elemOtel
+          && !(curOtel == io.opentelemetry.context.Context.root() && elemOtel == null);
+    }
+
+    private void invokeDirectElementFn(
+        DirectWindowedElementFn<InputT, OutputT> directFn,
+        WindowedValue<InputT> elem,
+        FnDataReceiver<WindowedValue<OutputT>> downstream)
+        throws Exception {
+      WindowedValue<OutputT> out;
+      try {
+        out = directFn.processElementDirect(elem);
+      } catch (OutOfMemoryError oom) {
+        throw oom;
+      } catch (Throwable t) {
+        throw UserCodeException.wrap(t);
+      }
+      if (out == null) {
+        return;
+      }
+      if (hasChangedOtel(elem)) {
+        out = WindowedValues.builder(out).build();
+      }
+      downstream.accept(out);
     }
   }
 
