@@ -238,70 +238,54 @@ public class ExecutionStateSampler {
    * A {@link MetricsContainer} that uses the current {@link ExecutionState} tracked by the provided
    * {@link ExecutionStateTracker}.
    */
-  private static class MetricsContainerForTracker implements MetricsContainer {
+  private static final class MetricsContainerForTracker implements MetricsContainer {
     private final transient ExecutionStateTracker tracker;
 
     private MetricsContainerForTracker(ExecutionStateTracker tracker) {
       this.tracker = tracker;
     }
 
+    private MetricsContainer currentContainer() {
+      ExecutionStateTracker.ExecutionStateImpl state = tracker.currentState;
+      if (state != null) {
+        return state.metricsContainer;
+      }
+      return tracker.metricsContainerRegistry.getUnboundContainer();
+    }
+
     @Override
     public Counter getCounter(MetricName metricName) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getCounter(metricName);
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getCounter(metricName);
+      return currentContainer().getCounter(metricName);
     }
 
     @Override
     public Distribution getDistribution(MetricName metricName) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getDistribution(metricName);
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getDistribution(metricName);
+      return currentContainer().getDistribution(metricName);
     }
 
     @Override
     public Gauge getGauge(MetricName metricName) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getGauge(metricName);
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getGauge(metricName);
+      return currentContainer().getGauge(metricName);
     }
 
     @Override
     public StringSet getStringSet(MetricName metricName) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getStringSet(metricName);
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getStringSet(metricName);
+      return currentContainer().getStringSet(metricName);
     }
 
     @Override
     public BoundedTrie getBoundedTrie(MetricName metricName) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getBoundedTrie(metricName);
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getBoundedTrie(metricName);
+      return currentContainer().getBoundedTrie(metricName);
     }
 
     @Override
     public Histogram getHistogram(MetricName metricName, HistogramData.BucketType bucketType) {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getHistogram(metricName, bucketType);
-      }
-      return tracker
-          .metricsContainerRegistry
-          .getUnboundContainer()
-          .getHistogram(metricName, bucketType);
+      return currentContainer().getHistogram(metricName, bucketType);
     }
 
     @Override
     public Iterable<MonitoringInfo> getMonitoringInfos() {
-      if (tracker.currentState != null) {
-        return tracker.currentState.metricsContainer.getMonitoringInfos();
-      }
-      return tracker.metricsContainerRegistry.getUnboundContainer().getMonitoringInfos();
+      return currentContainer().getMonitoringInfos();
     }
   }
 
@@ -334,13 +318,14 @@ public class ExecutionStateSampler {
     private final AtomicReference<@Nullable ExecutionStateImpl> currentStateLazy;
     // If an exception occurs, this will be to state at the time of exception.
     private boolean inErrorState = false;
+    // The sampler can still see this tracker after reset() removes it from activeStateTrackers.
+    private volatile boolean active;
+    // Tracks whether monitoring data was reported since the last reset.
+    // Volatile because updateIntermediateMonitoringData can be called from a progress thread.
+    private volatile boolean monitoringReported = false;
 
-    // Read and written by the ExecutionStateSampler thread and reset() under this tracker's monitor
     @GuardedBy("this")
     private long transitionsAtLastSample;
-
-    // Whether this tracker is currently actively tracking a bundle.
-    private volatile boolean active;
 
     // Ignore the @UnderInitialization for ExecutionStateTracker since it will be initialized by the
     // time this method returns and no references are leaked to other threads during construction.
@@ -526,7 +511,7 @@ public class ExecutionStateSampler {
     }
 
     /** {@link ExecutionState} represents the current state of an execution thread. */
-    private class ExecutionStateImpl implements ExecutionState {
+    private final class ExecutionStateImpl implements ExecutionState {
 
       private final String shortId;
       private final String ptransformId;
@@ -638,9 +623,9 @@ public class ExecutionStateSampler {
      * <p>Only invoked by the bundle processing thread.
      */
     public void start(String processBundleId) {
+      long nowMillis = clock.getMillis();
       BeamFnLoggingMDC.setStateTracker(this);
       this.processBundleId.lazySet(processBundleId);
-      long nowMillis = clock.getMillis();
       this.startTimeMillis.lazySet(nowMillis);
       this.lastTransitionTimeMillis.lazySet(nowMillis);
       this.trackedThread.lazySet(Thread.currentThread());
@@ -650,6 +635,7 @@ public class ExecutionStateSampler {
 
     @Override
     public void updateIntermediateMonitoringData(Map<String, ByteString> monitoringData) {
+      this.monitoringReported = true;
       for (int i = 0, size = executionStates.size(); i < size; i++) {
         executionStates.get(i).updateMonitoringData(monitoringData);
       }
@@ -657,6 +643,7 @@ public class ExecutionStateSampler {
 
     @Override
     public void updateFinalMonitoringData(Map<String, ByteString> monitoringData) {
+      this.monitoringReported = true;
       for (int i = 0, size = executionStates.size(); i < size; i++) {
         executionStates.get(i).updateMonitoringData(monitoringData);
       }
@@ -668,13 +655,22 @@ public class ExecutionStateSampler {
      */
     @Override
     public void reset() {
-      activeStateTrackers.remove(this);
-      synchronized (this) {
-        this.active = false;
+      boolean deactivated = this.active;
+      if (deactivated) {
+        activeStateTrackers.remove(this);
+        synchronized (this) {
+          this.active = false;
+          this.transitionsAtLastSample = 0;
+        }
+      }
+      boolean wasReported = this.monitoringReported;
+      if (wasReported) {
+        this.monitoringReported = false;
+      }
+      if (deactivated || wasReported) {
         for (int i = 0, size = executionStates.size(); i < size; i++) {
           executionStates.get(i).reset();
         }
-        this.transitionsAtLastSample = 0;
       }
       this.processBundleId.lazySet(null);
       this.trackedThread.lazySet(null);
@@ -682,8 +678,8 @@ public class ExecutionStateSampler {
       this.numTransitions = 0;
       this.numTransitionsLazy.lazySet(0);
       this.lastTransitionTimeMillis.lazySet(0);
-      this.metricsContainerRegistry.reset();
       this.inErrorState = false;
+      this.metricsContainerRegistry.reset();
       BeamFnLoggingMDC.setStateTracker(null);
     }
   }
