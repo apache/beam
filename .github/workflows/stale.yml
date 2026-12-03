@@ -45,3 +45,4 @@ jobs:
         exempt-pr-labels: "pinned,security"
         exempt-issue-labels: "pinned,security"
         operations-per-run: 100
+        ascending: true
