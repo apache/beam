@@ -82,6 +82,19 @@ public interface BigQueryServices extends Serializable {
         AbstractInputStreamContent streamContent)
         throws InterruptedException, IOException;
 
+    /** Start a BigQuery load job with a reservation. */
+    void startLoadJob(
+        JobReference jobRef, JobConfigurationLoad loadConfig, @Nullable String reservation)
+        throws InterruptedException, IOException;
+
+    /** Start a BigQuery load job with stream content and a reservation. */
+    void startLoadJob(
+        JobReference jobRef,
+        JobConfigurationLoad loadConfig,
+        AbstractInputStreamContent streamContent,
+        @Nullable String reservation)
+        throws InterruptedException, IOException;
+
     /** Start a BigQuery extract job. */
     void startExtractJob(JobReference jobRef, JobConfigurationExtract extractConfig)
         throws InterruptedException, IOException;
@@ -92,6 +105,11 @@ public interface BigQueryServices extends Serializable {
 
     /** Start a BigQuery copy job. */
     void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
+        throws IOException, InterruptedException;
+
+    /** Start a BigQuery copy job with a reservation. */
+    void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
         throws IOException, InterruptedException;
 
     /**

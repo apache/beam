@@ -128,15 +128,12 @@ impl RowDerive<'_> {
                     <Self as #krate::schema::BeamRow>::decode_row_bytes(reader)
                 }
 
-                fn decode_element_with_context(
+                fn decode_in_context(
                     reader: &mut &[u8],
-                    schema: ::core::option::Option<&::std::sync::Arc<#krate::schema::Schema>>,
-                    field_map: ::core::option::Option<&#krate::coders::FieldMap>,
-                    _state_reader: ::core::option::Option<
-                        &::std::sync::Arc<dyn #krate::coders::StateStreamReader>,
-                    >,
+                    _context: #krate::coders::Context,
+                    decode_cx: &#krate::coders::DecodeContext<'_>,
                 ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                    #support::row_decode_element(reader, schema, field_map)
+                    #support::row_decode_element(reader, decode_cx.schema, decode_cx.field_map)
                 }
 
                 fn resolve_field_map(
