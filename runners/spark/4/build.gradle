@@ -43,14 +43,6 @@ tasks.withType(Test).configureEach {
           "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED"
 }
 
-tasks.validatesStructuredStreamingRunnerBatch {
-  filter {
-    // TODO(https://github.com/apache/beam/issues/36841): currently failing with INTERNAL_ERROR]
-    //  Couldn't find method fromByteArray with arguments
-    excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$BasicTests.testHotKeyCombining'
-  }
-}
-
 tasks.register("validatesStructuredStreamingRunnerStreaming", Test) {
   applyStructuredStreamingValidatesRunnerSetup(it, ["--streaming": "true", "--streamingStopAfterIdleBatches": "5"], [
     // Side inputs
@@ -93,9 +85,6 @@ tasks.register("validatesStructuredStreamingRunnerStreaming", Test) {
     // TODO(https://github.com/apache/beam/issues/41199): hot key fanout computes a wrong result
     excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$BasicTests.testHotKeyCombining'
     excludeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest$BasicTests.testHotKeyCombiningWithAccumulationMode'
-
-    // TODO(https://github.com/apache/beam/issues/40949): stateful ParDo with additional outputs
-    excludeTestsMatching 'org.apache.beam.sdk.transforms.ParDoTest$StateTests.testValueStateTaggedOutput'
 
     // TODO(https://github.com/apache/beam/issues/36841): PeriodicImpulse uses a splittable DoFn
     excludeTestsMatching 'org.apache.beam.sdk.transforms.PerKeyOrderingTest.testMultipleStatefulOrderingWithShuffle'
