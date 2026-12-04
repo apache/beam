@@ -42,7 +42,7 @@ jobs:
         close-issue-message: 'This issue has been closed due to lack of activity. If you think that is incorrect, you can reopen the issue at any time.'
         days-before-issue-stale: 150
         days-before-issue-close: 30
-        exempt-pr-labels: "pinned,security"
+        exempt-pr-labels: "pinned,security,pending-review-queue"
         exempt-issue-labels: "pinned,security"
         operations-per-run: 100
         ascending: true

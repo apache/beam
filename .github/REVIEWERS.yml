@@ -113,4 +113,11 @@ trustedContributors:
   - jk-shah
   - bvolpato
   - acrites
+# Global rolling reviewer rate limit across all labels (never bypassed).
+# Individual reviewers may override their cap (including 0 while OOO) under reviewerOverrides.
+rateLimit:
+  maxReviewsPerWindow: 10
+  windowDays: 10
+  reviewerOverrides: {}
+
 

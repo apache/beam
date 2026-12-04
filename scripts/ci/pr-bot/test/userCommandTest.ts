@@ -19,11 +19,13 @@
 const assert = require("assert");
 const { Pr } = require("../shared/pr");
 const { ReviewersForLabel } = require("../shared/reviewersForLabel");
+const { ReviewerRateLimiter } = require("../shared/reviewerRateLimiter");
 const { processCommand } = require("../shared/userCommand");
 
 class FakeStateClient {
   public states: Map<number, any> = new Map();
   public labelStates: Map<string, any> = new Map();
+  public reviewerAssignments: any = new ReviewerRateLimiter({});
 
   constructor(initialStates: Record<number, any> = {}) {
     for (const [k, v] of Object.entries(initialStates)) {
@@ -47,6 +49,14 @@ class FakeStateClient {
 
   async writeReviewersForLabelState(label: string, state: any) {
     this.labelStates.set(label, state);
+  }
+
+  async getReviewerAssignmentsState() {
+    return this.reviewerAssignments;
+  }
+
+  async writeReviewerAssignmentsState(state: any) {
+    this.reviewerAssignments = state;
   }
 }
 
@@ -223,6 +233,55 @@ describe("userCommand authorization", function () {
       (await stateClient.getPrState(205)).stopReviewerNotifications,
       false
     );
+  });
+
+  it("refunds opting-out reviewer quota on assign to next reviewer and respects cap", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      206: { reviewersAssignedForLabels: { Python: "alice" } },
+    });
+    stateClient.reviewerAssignments.recordAssignment("alice", 206, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("bob", 199, NOW - 1000);
+
+    const limitedConfig = {
+      ...fakeReviewerConfig,
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["alice", "bob"].filter((r) => !exclude.includes(r)),
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+
+    const addedLabels: string[] = [];
+    const comments: string[] = [];
+    await processCommand(
+      makePayload(206, "alice"),
+      "alice",
+      "assign to next reviewer",
+      stateClient,
+      limitedConfig,
+      undefined,
+      {
+        nowMs: NOW,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        addLabelsFn: async (_pr, labels) => {
+          addedLabels.push(...labels);
+        },
+      }
+    );
+
+    // alice's quota slot for PR 206 is refunded; bob is already at 1/1 cap so PR queues.
+    assert.equal(
+      stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW),
+      0
+    );
+    assert.deepEqual(addedLabels, ["pending-review-queue"]);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("pending-review-queue"));
   });
 });
 

@@ -1,0 +1,210 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { RateLimitConfig } from "./reviewerConfig";
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_RETENTION_DAYS = 30;
+
+export interface ReviewerAssignmentEntry {
+  prNumber: number;
+  assignedAt: number;
+}
+
+export class ReviewerRateLimiter {
+  public assignments: { [reviewerLower: string]: ReviewerAssignmentEntry[] };
+
+  constructor(propertyDictionary?: {
+    assignments?: { [reviewer: string]: ReviewerAssignmentEntry[] };
+  }) {
+    this.assignments = {};
+    const raw = propertyDictionary?.assignments;
+    if (!raw || typeof raw !== "object") {
+      return;
+    }
+    for (const [reviewer, entries] of Object.entries(raw)) {
+      if (!Array.isArray(entries)) {
+        continue;
+      }
+      const key = reviewer.toLowerCase();
+      const normalized = entries
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry.prNumber === "number" &&
+            typeof entry.assignedAt === "number"
+        )
+        .map((entry) => ({
+          prNumber: entry.prNumber,
+          assignedAt: entry.assignedAt,
+        }));
+      if (normalized.length > 0) {
+        this.assignments[key] = (this.assignments[key] || []).concat(
+          normalized
+        );
+      }
+    }
+  }
+
+  getCapForReviewer(reviewer: string, config: RateLimitConfig): number {
+    const lower = (reviewer || "").toLowerCase();
+    const overrides = config?.reviewerOverrides || {};
+    for (const [overrideUser, cap] of Object.entries(overrides)) {
+      if (overrideUser.toLowerCase() === lower && typeof cap === "number") {
+        return Math.max(0, cap);
+      }
+    }
+    return Math.max(0, config?.maxReviewsPerWindow ?? 10);
+  }
+
+  // Returns the number of review assignments for this reviewer across ALL labels
+  // within the trailing `windowDays` window.
+  getRecentCount(
+    reviewer: string,
+    windowDays: number,
+    nowMs: number = Date.now()
+  ): number {
+    const key = (reviewer || "").toLowerCase();
+    const entries = this.assignments[key] || [];
+    const cutoffMs = nowMs - Math.max(0, windowDays) * ONE_DAY_MS;
+    return entries.filter((entry) => entry.assignedAt >= cutoffMs).length;
+  }
+
+  hasCapacity(
+    reviewer: string,
+    config: RateLimitConfig,
+    nowMs: number = Date.now()
+  ): boolean {
+    const cap = this.getCapForReviewer(reviewer, config);
+    if (cap <= 0) {
+      return false;
+    }
+    return this.getRecentCount(reviewer, config.windowDays, nowMs) < cap;
+  }
+
+  filterEligibleReviewers(
+    candidates: string[],
+    config: RateLimitConfig,
+    nowMs: number = Date.now()
+  ): string[] {
+    return (candidates || []).filter((reviewer) =>
+      this.hasCapacity(reviewer, config, nowMs)
+    );
+  }
+
+  // Selects the eligible candidate under cap with the lowest rolling assignment
+  // count in the trailing window, breaking ties by least-recently-assigned
+  // timestamp for the label. Returns "" when no candidate has capacity (never
+  // bypasses the rolling cap).
+  selectReviewerWithCapacity(
+    candidates: string[],
+    dateOfLastReviewAssignment: { [key: string]: number } = {},
+    config: RateLimitConfig,
+    nowMs: number = Date.now()
+  ): string {
+    const eligible = this.filterEligibleReviewers(candidates, config, nowMs);
+    if (eligible.length === 0) {
+      return "";
+    }
+
+    let bestReviewer = eligible[0];
+    let bestCount = this.getRecentCount(bestReviewer, config.windowDays, nowMs);
+    let bestLastAssigned = dateOfLastReviewAssignment[bestReviewer] || 0;
+
+    for (let i = 1; i < eligible.length; i++) {
+      const candidate = eligible[i];
+      const count = this.getRecentCount(candidate, config.windowDays, nowMs);
+      const lastAssigned = dateOfLastReviewAssignment[candidate] || 0;
+      if (
+        count < bestCount ||
+        (count === bestCount && lastAssigned < bestLastAssigned)
+      ) {
+        bestReviewer = candidate;
+        bestCount = count;
+        bestLastAssigned = lastAssigned;
+      }
+    }
+
+    return bestReviewer;
+  }
+
+  // Records a review assignment for `(reviewer, prNumber)`, deduplicating if
+  // the same PR was already recorded for this reviewer.
+  recordAssignment(
+    reviewer: string,
+    prNumber: number,
+    nowMs: number = Date.now()
+  ): void {
+    if (!reviewer) {
+      return;
+    }
+    const key = reviewer.toLowerCase();
+    const entries = this.assignments[key] || [];
+    const existing = entries.find((entry) => entry.prNumber === prNumber);
+    if (existing) {
+      existing.assignedAt = nowMs;
+    } else {
+      entries.push({ prNumber, assignedAt: nowMs });
+    }
+    this.assignments[key] = entries;
+  }
+
+  // Refunds a reviewer's assignment slot for `prNumber` (e.g., on opt-out via
+  // `assign to next reviewer`).
+  removeAssignment(reviewer: string, prNumber: number): boolean {
+    if (!reviewer) {
+      return false;
+    }
+    const key = reviewer.toLowerCase();
+    const entries = this.assignments[key];
+    if (!entries || entries.length === 0) {
+      return false;
+    }
+    const remaining = entries.filter((entry) => entry.prNumber !== prNumber);
+    if (remaining.length === entries.length) {
+      return false;
+    }
+    if (remaining.length === 0) {
+      delete this.assignments[key];
+    } else {
+      this.assignments[key] = remaining;
+    }
+    return true;
+  }
+
+  // Drops historical records older than max(windowDays, 30 days) so persisted
+  // state stays bounded.
+  prune(windowDays: number, nowMs: number = Date.now()): void {
+    const retentionDays = Math.max(windowDays || 0, MIN_RETENTION_DAYS);
+    const cutoffMs = nowMs - retentionDays * ONE_DAY_MS;
+    for (const key of Object.keys(this.assignments)) {
+      const kept = this.assignments[key].filter(
+        (entry) => entry.assignedAt >= cutoffMs
+      );
+      if (kept.length === 0) {
+        delete this.assignments[key];
+      } else {
+        this.assignments[key] = kept;
+      }
+    }
+  }
+
+  toJSON() {
+    return { assignments: this.assignments };
+  }
+}
