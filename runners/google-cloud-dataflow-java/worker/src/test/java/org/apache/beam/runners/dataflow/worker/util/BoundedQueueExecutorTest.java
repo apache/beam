@@ -875,6 +875,8 @@ public class BoundedQueueExecutorTest {
                 .build(),
             useFairMonitor,
             /* multiKeyBundleEnabled= */ false);
+    assertTrue(testExecutor.summaryHtml().contains("Work Queue Size: 0/2 (hard max 4)<br>"));
+    assertTrue(testExecutor.summaryHtml().contains("Work Queue Bytes: 0/1000<br>"));
 
     CountDownLatch blockerStart = new CountDownLatch(1);
     CountDownLatch blockerStop = new CountDownLatch(1);
@@ -941,6 +943,10 @@ public class BoundedQueueExecutorTest {
                 .build(),
             useFairMonitor,
             /* multiKeyBundleEnabled= */ false);
+
+    // The status page shows hard limits only where they differ from the targets.
+    assertTrue(testExecutor.summaryHtml().contains("Work Queue Size: 0/10<br>"));
+    assertTrue(testExecutor.summaryHtml().contains("Work Queue Bytes: 0/100 (hard max 200)<br>"));
 
     // First item must be admitted when empty even if workBytes (250) > hardMaxBytes (200).
     assertTrue(testExecutor.tryReserve(250));

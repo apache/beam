@@ -86,7 +86,7 @@ public class BoundedQueueExecutor {
   private final Object decrementQueueDrainLock = new Object();
   private final AtomicBoolean isDecrementBatchPending = new AtomicBoolean(false);
   private final AtomicInteger elementsOutstanding = new AtomicInteger();
-  private long bytesOutstanding = 0;
+  private final AtomicLong bytesOutstanding = new AtomicLong();
 
   private volatile int targetElementsOutstanding;
   private volatile int hardMaxElementsOutstanding;
@@ -191,7 +191,7 @@ public class BoundedQueueExecutor {
           || (hardMaxBytesAvailable() >= workBytes
               && elementsOutstanding.get() < hardMaxElementsOutstanding())) {
         elementsOutstanding.incrementAndGet();
-        bytesOutstanding += workBytes;
+        bytesOutstanding.addAndGet(workBytes);
         return true;
       }
     } finally {
@@ -232,7 +232,7 @@ public class BoundedQueueExecutor {
     monitor.enter();
     try {
       elementsOutstanding.decrementAndGet();
-      bytesOutstanding -= workBytes;
+      bytesOutstanding.addAndGet(-workBytes);
     } finally {
       monitor.leave();
     }
@@ -342,12 +342,7 @@ public class BoundedQueueExecutor {
   }
 
   public long bytesOutstanding() {
-    monitor.enter();
-    try {
-      return bytesOutstanding;
-    } finally {
-      monitor.leave();
-    }
+    return bytesOutstanding.get();
   }
 
   public int elementsOutstanding() {
@@ -400,12 +395,18 @@ public class BoundedQueueExecutor {
       builder.append(elementsOutstanding.get());
       builder.append("/");
       builder.append(maximumElementsOutstanding());
+      if (hardMaxElementsOutstanding() != maximumElementsOutstanding()) {
+        builder.append(" (hard max ").append(hardMaxElementsOutstanding()).append(")");
+      }
       builder.append("<br>/n");
 
       builder.append("Work Queue Bytes: ");
-      builder.append(bytesOutstanding);
+      builder.append(bytesOutstanding.get());
       builder.append("/");
       builder.append(targetBytesOutstanding);
+      if (hardMaxBytesOutstanding != targetBytesOutstanding) {
+        builder.append(" (hard max ").append(hardMaxBytesOutstanding).append(")");
+      }
       builder.append("<br>/n");
 
       builder.append("Rejected Reservations: ");
@@ -598,7 +599,7 @@ public class BoundedQueueExecutor {
 
   private void executeMonitorHeld(ExecutableWork work, long workBytes) {
     elementsOutstanding.incrementAndGet();
-    bytesOutstanding += workBytes;
+    bytesOutstanding.addAndGet(workBytes);
     monitor.leave();
     executeReserved(work, workBytes);
   }
@@ -739,16 +740,16 @@ public class BoundedQueueExecutor {
 
       monitor.enter();
       elementsOutstanding.addAndGet(-elementsToDecrement);
-      bytesOutstanding -= bytesToDecrement;
+      bytesOutstanding.addAndGet(-bytesToDecrement);
       monitor.leave();
     }
   }
 
   private long bytesAvailable() {
-    return targetBytesOutstanding - bytesOutstanding;
+    return targetBytesOutstanding - bytesOutstanding.get();
   }
 
   private long hardMaxBytesAvailable() {
-    return hardMaxBytesOutstanding - bytesOutstanding;
+    return hardMaxBytesOutstanding - bytesOutstanding.get();
   }
 }
