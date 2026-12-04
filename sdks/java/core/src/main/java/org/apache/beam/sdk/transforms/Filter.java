@@ -19,6 +19,8 @@ package org.apache.beam.sdk.transforms;
 
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * {@code PTransform}s for filtering from a {@code PCollection} the elements satisfying a predicate,
@@ -203,22 +205,19 @@ public class Filter<T> extends PTransform<PCollection<T>, PCollection<T>> {
     return input.apply(ParDo.of(new FilterDoFn())).setCoder(input.getCoder());
   }
 
-  private class FilterDoFn extends DoFn<T, T> implements InlineableFunctionProvider<T, T> {
+  private class FilterDoFn extends DoFn<T, T> implements DirectWindowedElementFn<T, T> {
+    private final ProcessFunction<T, Boolean> pred = predicate;
+
     @ProcessElement
     public void processElement(@Element T element, OutputReceiver<T> r) throws Exception {
-      if (predicate.apply(element)) {
+      if (pred.apply(element)) {
         r.output(element);
       }
     }
 
     @Override
-    public Kind kind() {
-      return Kind.FILTER;
-    }
-
-    @Override
-    public ProcessFunction<T, Boolean> function() {
-      return predicate;
+    public @Nullable WindowedValue<T> processElementDirect(WindowedValue<T> elem) throws Exception {
+      return pred.apply(elem.getValue()) ? elem : null;
     }
   }
 

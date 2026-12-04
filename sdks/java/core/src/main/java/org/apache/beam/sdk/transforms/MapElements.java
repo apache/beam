@@ -31,6 +31,7 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** {@code PTransform}s for mapping a simple function over the elements of a {@link PCollection}. */
@@ -148,23 +149,24 @@ public class MapElements<InputT, OutputT>
     }
   }
 
-  private class SimpleMapDoFn extends MapDoFn
-      implements InlineableFunctionProvider<InputT, OutputT> {
+  private class SimpleMapDoFn extends MapDoFn implements DirectWindowedElementFn<InputT, OutputT> {
+    private final ProcessFunction<InputT, OutputT> mapFn;
+
+    @SuppressWarnings("unchecked")
+    private SimpleMapDoFn() {
+      this.mapFn = (ProcessFunction<InputT, OutputT>) checkNotNull(fn);
+    }
+
     @ProcessElement
     public void processElement(@Element InputT element, OutputReceiver<OutputT> receiver)
         throws Exception {
-      receiver.output(((ProcessFunction<InputT, OutputT>) fn).apply(element));
+      receiver.output(mapFn.apply(element));
     }
 
     @Override
-    public Kind kind() {
-      return Kind.MAP;
-    }
-
-    @Override
-    @SuppressWarnings("unchecked")
-    public ProcessFunction<InputT, OutputT> function() {
-      return (ProcessFunction<InputT, OutputT>) fn;
+    public WindowedValue<OutputT> processElementDirect(WindowedValue<InputT> elem)
+        throws Exception {
+      return elem.withValue(mapFn.apply(elem.getValue()));
     }
   }
 
