@@ -19,7 +19,6 @@ package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
@@ -27,7 +26,6 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
-import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStreamShutdownException;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
@@ -150,18 +148,27 @@ public class GrpcGetDataStreamRequestsTest {
   }
 
   @Test
-  public void testQueuedBatch_notifyFailed_throwsWindmillStreamShutdownExceptionOnWaiters() {
+  public void testQueuedBatch_notifyFailed_unblocksWaitersAndCancelsRequestStreams() {
     GrpcGetDataStreamRequests.QueuedBatch queuedBatch = new GrpcGetDataStreamRequests.QueuedBatch();
-    CompletableFuture<WindmillStreamShutdownException> waitFuture =
-        CompletableFuture.supplyAsync(
-            () ->
-                assertThrows(
-                    WindmillStreamShutdownException.class,
-                    queuedBatch::waitForSendOrFailNotification));
-    // Wait a few seconds for the above future to get scheduled and run.
+    GrpcGetDataStreamRequests.QueuedRequest request =
+        GrpcGetDataStreamRequests.QueuedRequest.global(
+            1L, Windmill.GlobalDataRequest.getDefaultInstance(), 10L);
+    assertTrue(queuedBatch.tryAddRequest(request, 10, Long.MAX_VALUE));
+    CompletableFuture<Void> waitFuture =
+        CompletableFuture.runAsync(
+            () -> {
+              try {
+                queuedBatch.waitForSendOrFailNotification();
+              } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+              }
+            });
+    // Wait briefly for the above future to get scheduled and block on the latch.
     Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+    assertFalse(waitFuture.isDone());
     queuedBatch.notifyFailed();
     waitFuture.join();
+    assertTrue(request.getResponseStream().isCancelled());
   }
 
   @Test
