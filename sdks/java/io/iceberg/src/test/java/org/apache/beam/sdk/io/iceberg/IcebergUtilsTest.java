@@ -24,9 +24,11 @@ import static org.apache.beam.sdk.io.iceberg.IcebergUtils.tableIdentifierToStrin
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -615,6 +617,31 @@ public class IcebergUtilsTest {
           IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, ROW_MAP_OF_ROWS);
       assertEquals(RECORD_MAP_OF_RECORDS, actual);
     }
+
+    @Test
+    public void testNullListElementsOnWrite() {
+      // written where the table's elements are optional, structs included
+      Types.StructType struct = Types.StructType.of(required(3, "x", Types.StringType.get()));
+      Schema.FieldType beamStruct =
+          Schema.FieldType.row(Schema.builder().addStringField("x").build()).withNullable(true);
+      checkRowValueToRecordValue(
+          Schema.FieldType.array(beamStruct),
+          Types.ListType.ofOptional(1, struct),
+          Collections.singletonList(null));
+
+      // refused, naming the field, where the table requires them
+      Schema beamSchema =
+          Schema.builder().addArrayField("l", Schema.FieldType.INT32.withNullable(true)).build();
+      org.apache.iceberg.Schema icebergSchema =
+          new org.apache.iceberg.Schema(
+              required(1, "l", Types.ListType.ofRequired(2, Types.IntegerType.get())));
+      Row row = Row.withSchema(beamSchema).addValue(Arrays.asList(1, null)).build();
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.beamRowToIcebergRecord(icebergSchema, row));
+      assertThat(error.getMessage(), containsString("null list element in field 'l'"));
+    }
   }
 
   @RunWith(JUnit4.class)
@@ -891,10 +918,10 @@ public class IcebergUtilsTest {
           GenericRecord.create(RECORD_MAP_ICEBERG_SCHEMA)
               .copy("map", Collections.singletonMap("key", null));
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.icebergRecordToBeamRow(ROW_LIST_BEAM_SCHEMA, listRecord));
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.icebergRecordToBeamRow(ROW_MAP_BEAM_SCHEMA, mapRecord));
 
       Row listRow =
@@ -902,11 +929,24 @@ public class IcebergUtilsTest {
       Row mapRow =
           Row.withSchema(ROW_MAP_BEAM_SCHEMA).attachValues(Collections.singletonMap("key", null));
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.beamRowToIcebergRecord(RECORD_LIST_ICEBERG_SCHEMA, listRow));
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, mapRow));
+    }
+
+    @Test
+    public void testNullListElementsOnRead() {
+      Types.StructType struct = Types.StructType.of(optional(3, "x", Types.StringType.get()));
+      org.apache.iceberg.Schema schema =
+          new org.apache.iceberg.Schema(optional(1, "l", Types.ListType.ofOptional(2, struct)));
+      Schema beamSchema = IcebergUtils.icebergSchemaToBeamSchema(schema);
+      Record record = GenericRecord.create(schema).copy("l", Collections.singletonList(null));
+
+      Row row = IcebergUtils.icebergRecordToBeamRow(beamSchema, record);
+
+      assertThat(row.getValue("l"), equalTo(Collections.singletonList(null)));
     }
 
     @Test
@@ -1155,6 +1195,26 @@ public class IcebergUtilsTest {
       } else {
         assertEquals(expected, actual);
       }
+    }
+
+    @Test
+    public void testOptionalListElementsAndMapValuesAreNullable() {
+      org.apache.iceberg.Schema schema =
+          new org.apache.iceberg.Schema(
+              optional(1, "l", Types.ListType.ofOptional(2, Types.IntegerType.get())),
+              optional(
+                  3,
+                  "m",
+                  Types.MapType.ofOptional(4, 5, Types.StringType.get(), Types.IntegerType.get())));
+
+      Schema beamSchema = IcebergUtils.icebergSchemaToBeamSchema(schema);
+      assertTrue(beamSchema.getField("l").getType().getCollectionElementType().getNullable());
+      assertTrue(beamSchema.getField("m").getType().getMapValueType().getNullable());
+
+      // a pipeline updated from an earlier Beam version keeps the encoding it had
+      Schema earlier = IcebergUtils.icebergSchemaToBeamSchema(schema, "2.79.0");
+      assertFalse(earlier.getField("l").getType().getCollectionElementType().getNullable());
+      assertFalse(earlier.getField("m").getType().getMapValueType().getNullable());
     }
 
     @Test
