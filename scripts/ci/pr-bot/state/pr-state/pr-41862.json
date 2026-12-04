@@ -4,7 +4,7 @@
     "bigtable": "igorbernstein2"
   },
   "nextAction": "Reviewers",
-  "stopReviewerNotifications": false,
+  "stopReviewerNotifications": true,
   "remindAfterTestsPass": [],
   "committerAssigned": false,
   "reviewersAssignedAt": 1796271278701
