@@ -18,6 +18,7 @@ import gc
 import multiprocessing
 import os
 import sys
+import threading
 import time
 import types
 import unittest
@@ -612,6 +613,132 @@ class VLLMInferenceTest(unittest.TestCase):
       alpha = ['system:SYS_ALPHA/user:q1', 'system:SYS_ALPHA/user:q3']
       beta = ['system:SYS_BETA_/user:q2', 'system:SYS_BETA_/user:q4']
       assert_that(grouped_batches, equal_to([alpha, alpha, beta, beta]))
+
+  def test_concurrent_check_connectivity_restarts_server_once(self):
+    commands = []
+    procs = []
+    restart_started = threading.Event()
+    allow_restart_finish = threading.Event()
+
+    def start_process(cmd, **kwargs):
+      commands.append(list(cmd))
+      proc = _FakeProcess()
+      procs.append(proc)
+      if len(commands) == 2:
+        restart_started.set()
+        allow_restart_finish.wait(timeout=5)
+      return proc, 10000 + len(commands)
+
+    with (
+        mock.patch.object(vllm_inference, 'start_process', start_process),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          side_effect=lambda _: _FakeClient()),
+        mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
+    ):
+      server = vllm_inference.VLLMCompletionsModelHandler(
+          model_name='test-model').load_model()
+      # Simulate server crash.
+      procs[0].returncode = 1
+
+      errors = []
+
+      def worker():
+        try:
+          server.check_connectivity()
+        except Exception as exc:  # pylint: disable=broad-except
+          errors.append(exc)
+
+      t1 = threading.Thread(target=worker)
+      t1.start()
+      self.assertTrue(restart_started.wait(timeout=5))
+
+      # Enter check_connectivity while t1 is mid-restart.
+      t2 = threading.Thread(target=worker)
+      t2.start()
+      allow_restart_finish.set()
+      t1.join(timeout=5)
+      t2.join(timeout=5)
+
+      self.assertEqual([], errors)
+      self.assertEqual(2, len(commands))
+      self.assertIsNone(procs[1].poll())
+      self.assertEqual(10002, server.get_server_port())
+
+  def test_get_server_port_waits_for_concurrent_restart(self):
+    commands = []
+    procs = []
+    restart_started = threading.Event()
+    allow_restart_finish = threading.Event()
+
+    def start_process(cmd, **kwargs):
+      commands.append(list(cmd))
+      proc = _FakeProcess()
+      procs.append(proc)
+      if len(commands) == 2:
+        restart_started.set()
+        allow_restart_finish.wait(timeout=5)
+      return proc, 10000 + len(commands)
+
+    client_calls = []
+
+    def fake_client(port):
+      client_calls.append(port)
+      return _FakeClient()
+
+    with (
+        mock.patch.object(vllm_inference, 'start_process', start_process),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          side_effect=fake_client),
+        mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
+    ):
+      server = vllm_inference.VLLMCompletionsModelHandler(
+          model_name='test-model').load_model()
+      procs[0].returncode = 1
+
+      restart_thread = threading.Thread(target=server.check_connectivity)
+      restart_thread.start()
+      self.assertTrue(restart_started.wait(timeout=5))
+
+      observed_ports = []
+      port_thread = threading.Thread(
+          target=lambda: observed_ports.append(server.get_server_port()))
+      port_thread.start()
+      # Give port_thread a moment to reach get_server_port() before unblocking.
+      allow_restart_finish.wait(timeout=0.1)
+      allow_restart_finish.set()
+      restart_thread.join(timeout=5)
+      port_thread.join(timeout=5)
+
+      self.assertEqual([10002], observed_ports)
+      self.assertEqual(2, len(commands))
+      # Initial load (10001), failed check (10001), restart check (10002) only.
+      self.assertEqual([10001, 10001, 10002], client_calls)
+
+  def test_check_connectivity_when_server_process_is_none(self):
+    commands = []
+    procs = []
+    with (
+        mock.patch.object(vllm_inference,
+                          'start_process',
+                          _record_start_process(commands, procs)),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          side_effect=lambda _: _FakeClient()),
+        mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
+    ):
+      server = vllm_inference.VLLMCompletionsModelHandler(
+          model_name='test-model').load_model()
+      server._stop_processes()
+
+      server.check_connectivity()
+      self.assertEqual(2, len(commands))
+      self.assertEqual(10002, server.get_server_port())
+
+      server._stop_processes()
+      with self.assertRaisesRegex(Exception, 'Failed to start vLLM server'):
+        server.check_connectivity(retries=0)
 
 
 if __name__ == '__main__':
