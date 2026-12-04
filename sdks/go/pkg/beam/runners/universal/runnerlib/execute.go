@@ -31,7 +31,6 @@ import (
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/log"
 	jobpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/jobmanagement_v1"
 	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
-	"github.com/apache/beam/sdks/v2/go/pkg/beam/util/grpcx"
 )
 
 // Execute executes a pipeline on the universal runner serving the given endpoint.
@@ -69,11 +68,11 @@ func Execute(ctx context.Context, p *pipepb.Pipeline, endpoint string, opt *JobO
 		return presult, err
 	}
 
-	cc, err := grpcx.Dial(ctx, endpoint, 2*time.Minute)
+	cc, closeFn, err := dialEndpoint(ctx, endpoint, 2*time.Minute, opt.Dial)
 	if err != nil {
 		return presult, errors.WithContextf(err, "connecting to job service")
 	}
-	defer cc.Close()
+	defer closeFn()
 	client := jobpb.NewJobServiceClient(cc)
 
 	prepID, artifactEndpoint, st, err := Prepare(ctx, client, p, opt)
@@ -85,7 +84,7 @@ func Execute(ctx context.Context, p *pipepb.Pipeline, endpoint string, opt *JobO
 
 	// (2) Stage artifacts.
 
-	token, err := Stage(ctx, prepID, artifactEndpoint, bin, st)
+	token, err := stage(ctx, prepID, artifactEndpoint, bin, st, opt.Dial)
 	if err != nil {
 		return presult, err
 	}
