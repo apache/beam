@@ -28,7 +28,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
@@ -44,6 +43,7 @@ import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.util.ContentFileUtil;
+import org.apache.iceberg.util.DeleteFileSet;
 import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.PartitionMap;
 import org.apache.iceberg.util.PartitionSet;
@@ -125,14 +125,16 @@ public class BeamBaseIncrementalChangelogScan
     // Build per-snapshot delete file indexes for added deletes
     Map<Long, DeleteFileIndex> addedDeletesBySnapshot = buildAddedDeleteIndexes(changelogSnapshots);
 
-    // Check if existing delete index is needed for equality deletes
-    boolean hasEqualityDeletes =
-        addedDeletesBySnapshot.values().stream()
-            .anyMatch(index -> !index.isEmpty() && index.hasEqualityDeletes());
+    // A delete of any kind can name a row that an earlier delete already removed (a deletion vector
+    // repeats the positions of the one it replaces), so added deletes are read against earlier ones
+    boolean hasAddedDeletes =
+        addedDeletesBySnapshot.values().stream().anyMatch(index -> !index.isEmpty());
 
-    // Build existing index early if needed for equality deletes, otherwise use lazy initialization
+    // Build existing index early if needed for added deletes, otherwise use lazy initialization
     DeleteFileIndex existingDeleteIndex =
-        hasEqualityDeletes ? buildExistingDeleteIndexTracked(fromSnapshotIdExclusive) : EMPTY;
+        hasAddedDeletes
+            ? buildExistingDeleteIndexTracked(fromSnapshotIdExclusive, toSnapshotIdInclusive)
+            : EMPTY;
 
     ManifestGroup manifestGroup =
         new ManifestGroup(table().io(), newDataManifests, ImmutableList.of())
@@ -159,12 +161,16 @@ public class BeamBaseIncrementalChangelogScan
           if (cachedExistingDeleteIndex != null) {
             return cachedExistingDeleteIndex;
           }
-          return buildExistingDeleteIndexTracked(fromSnapshotIdExclusive);
+          return buildExistingDeleteIndexTracked(fromSnapshotIdExclusive, toSnapshotIdInclusive);
         };
+
+    Map<Long, DeleteFileSet> removedDeletesBySnapshot =
+        buildRemovedDeletesBySnapshot(changelogSnapshots);
 
     // Plan data file tasks (ADDED and DELETED)
     Map<Long, List<DeleteFile>> cumulativeDeletesMap =
-        buildCumulativeDeletesBySnapshot(changelogSnapshots, addedDeletesBySnapshot);
+        buildCumulativeDeletesBySnapshot(
+            changelogSnapshots, addedDeletesBySnapshot, removedDeletesBySnapshot);
 
     CloseableIterable<ChangelogScanTask> dataFileTasks =
         manifestGroup.plan(
@@ -179,7 +185,11 @@ public class BeamBaseIncrementalChangelogScan
     // Find EXISTING data files affected by newly added delete files and create tasks for them
     CloseableIterable<ChangelogScanTask> deletedRowsTasks =
         planDeletedRowsTasks(
-            changelogSnapshots, existingDeleteIndex, addedDeletesBySnapshot, changelogSnapshotIds);
+            changelogSnapshots,
+            existingDeleteIndex,
+            addedDeletesBySnapshot,
+            removedDeletesBySnapshot,
+            changelogSnapshotIds);
 
     // Merge tasks from both iterables in order by changeOrdinal
     Comparator<ChangelogScanTask> byOrdinal =
@@ -230,13 +240,21 @@ public class BeamBaseIncrementalChangelogScan
    * These deletes should be applied to data files but should not generate DELETE changelog rows.
    * Uses manifest pruning and caching to optimize performance.
    */
-  private DeleteFileIndex buildExistingDeleteIndex(Long fromSnapshotIdExclusive) {
+  private DeleteFileIndex buildExistingDeleteIndex(
+      Long fromSnapshotIdExclusive, long toSnapshotIdInclusive) {
     if (fromSnapshotIdExclusive == null) {
       return EMPTY;
     }
     Snapshot fromSnapshot = table().snapshot(fromSnapshotIdExclusive);
-    Preconditions.checkState(
-        fromSnapshot != null, "Cannot find starting snapshot: %s", fromSnapshotIdExclusive);
+    // the exclusive start may be the expired parent of the oldest snapshot the table keeps
+    if (fromSnapshot == null) {
+      LOG.warn(
+          "Snapshot {} has expired, so the deletes committed up to it cannot be read. The changes"
+              + " up to snapshot {} may report a row as deleted again.",
+          fromSnapshotIdExclusive,
+          toSnapshotIdInclusive);
+      return EMPTY;
+    }
 
     List<ManifestFile> existingDeleteManifests = fromSnapshot.deleteManifests(table().io());
     if (existingDeleteManifests.isEmpty()) {
@@ -262,12 +280,14 @@ public class BeamBaseIncrementalChangelogScan
    * Wrapper method that tracks build calls and caches the result for reuse. This ensures we only
    * build the index once even if called from multiple places.
    */
-  private DeleteFileIndex buildExistingDeleteIndexTracked(Long fromSnapshotIdExclusive) {
+  private DeleteFileIndex buildExistingDeleteIndexTracked(
+      Long fromSnapshotIdExclusive, long toSnapshotIdInclusive) {
     if (cachedExistingDeleteIndex != null) {
       return cachedExistingDeleteIndex;
     }
     existingDeleteIndexBuildCallCount++;
-    cachedExistingDeleteIndex = buildExistingDeleteIndex(fromSnapshotIdExclusive);
+    cachedExistingDeleteIndex =
+        buildExistingDeleteIndex(fromSnapshotIdExclusive, toSnapshotIdInclusive);
     return cachedExistingDeleteIndex;
   }
 
@@ -338,6 +358,7 @@ public class BeamBaseIncrementalChangelogScan
       Deque<Snapshot> changelogSnapshots,
       DeleteFileIndex existingDeleteIndex,
       Map<Long, DeleteFileIndex> addedDeletesBySnapshot,
+      Map<Long, DeleteFileSet> removedDeletesBySnapshot,
       Set<Long> changelogSnapshotIds) {
 
     Map<Long, Integer> snapshotOrdinals = computeSnapshotOrdinals(changelogSnapshots);
@@ -362,35 +383,40 @@ public class BeamBaseIncrementalChangelogScan
 
     for (Snapshot snapshot : changelogSnapshots) {
       DeleteFileIndex addedDeleteIndex = addedDeletesBySnapshot.get(snapshot.snapshotId());
-      if (addedDeleteIndex.isEmpty()) {
-        continue;
+      if (!addedDeleteIndex.isEmpty()) {
+        // Collect partitions of newly added delete files for pruning (important for the current
+        // snapshot)
+        for (DeleteFile df : addedDeleteIndex.referencedDeleteFiles()) {
+          affectedPartitions.add(df.specId(), df.partition());
+        }
+
+        DeleteFileIndex cumulativeDeleteIndex =
+            buildDeleteIndex(accumulatedDeletes, affectedPartitions);
+
+        // Process data files for this snapshot
+        // Use a local set per snapshot to track processed files
+        Set<String> alreadyProcessedPaths = Sets.newHashSet();
+        processSnapshotForDeletedRowsTasks(
+            snapshot,
+            addedDeleteIndex,
+            cumulativeDeleteIndex,
+            fileStatusBySnapshot.get(snapshot.snapshotId()),
+            alreadyProcessedPaths,
+            snapshotOrdinals,
+            affectedPartitions,
+            tasks);
       }
 
-      // Collect partitions of newly added delete files for pruning (important for the current
-      // snapshot)
-      for (DeleteFile df : addedDeleteIndex.referencedDeleteFiles()) {
-        affectedPartitions.add(df.specId(), df.partition());
-      }
-
-      DeleteFileIndex cumulativeDeleteIndex =
-          buildDeleteIndex(accumulatedDeletes, affectedPartitions);
-
-      // Process data files for this snapshot
-      // Use a local set per snapshot to track processed files
-      Set<String> alreadyProcessedPaths = Sets.newHashSet();
-      processSnapshotForDeletedRowsTasks(
-          snapshot,
-          addedDeleteIndex,
-          cumulativeDeleteIndex,
-          fileStatusBySnapshot.get(snapshot.snapshotId()),
-          alreadyProcessedPaths,
-          snapshotOrdinals,
-          affectedPartitions,
-          tasks);
+      // Later snapshots must not see the deletes this one removed: a replaced deletion vector
+      // indexed next to its replacement fails the index
+      DeleteFileSet removedDeletes = removedDeletesBySnapshot.get(snapshot.snapshotId());
+      accumulatedDeletes.removeIf(removedDeletes::contains);
 
       // Accumulate this snapshot's added deletes for subsequent snapshots
-      for (DeleteFile df : addedDeleteIndex.referencedDeleteFiles()) {
-        accumulatedDeletes.add(df);
+      if (!addedDeleteIndex.isEmpty()) {
+        for (DeleteFile df : addedDeleteIndex.referencedDeleteFiles()) {
+          accumulatedDeletes.add(df);
+        }
       }
     }
 
@@ -520,7 +546,9 @@ public class BeamBaseIncrementalChangelogScan
    * snapshot, PRUNING files that were removed in the middle.
    */
   private Map<Long, List<DeleteFile>> buildCumulativeDeletesBySnapshot(
-      Deque<Snapshot> snapshots, Map<Long, DeleteFileIndex> addedDeletesBySnapshot) {
+      Deque<Snapshot> snapshots,
+      Map<Long, DeleteFileIndex> addedDeletesBySnapshot,
+      Map<Long, DeleteFileSet> removedDeletesBySnapshot) {
     Map<Long, List<DeleteFile>> result = Maps.newHashMap();
     List<DeleteFile> accumulatedDeletes = Lists.newArrayList();
 
@@ -528,21 +556,9 @@ public class BeamBaseIncrementalChangelogScan
       // Save state first, so that this snapshot's tasks can use any deletes active up to this point
       result.put(snapshot.snapshotId(), Lists.newArrayList(accumulatedDeletes));
 
-      // Check for removed deletes and prune from accumulatedDeletes for FUTURE snapshots
-      List<ManifestFile> changedDeletes =
-          FluentIterable.from(snapshot.deleteManifests(table().io()))
-              .filter(manifest -> manifest.snapshotId().equals(snapshot.snapshotId()))
-              .toList();
-
-      if (!changedDeletes.isEmpty()) {
-        Iterable<DeleteFile> removedDeletes =
-            loadRemovedDeleteFiles(changedDeletes, snapshot.snapshotId());
-        Set<String> removedPaths = Sets.newHashSet();
-        for (DeleteFile rdf : removedDeletes) {
-          removedPaths.add(rdf.location());
-        }
-        accumulatedDeletes.removeIf(df -> removedPaths.contains(df.location()));
-      }
+      // Prune removed deletes from accumulatedDeletes for FUTURE snapshots
+      DeleteFileSet removedDeletes = removedDeletesBySnapshot.get(snapshot.snapshotId());
+      accumulatedDeletes.removeIf(removedDeletes::contains);
 
       // Add new deletes for FUTURE snapshots
       DeleteFileIndex addedDeleteIndex = addedDeletesBySnapshot.get(snapshot.snapshotId());
@@ -551,6 +567,31 @@ public class BeamBaseIncrementalChangelogScan
           accumulatedDeletes.add(df);
         }
       }
+    }
+
+    return result;
+  }
+
+  /**
+   * Builds a map of snapshot ID -> the delete files that snapshot removed. Deletion vectors can
+   * share a Puffin file, so files are matched as Iceberg matches them, not by location alone.
+   */
+  private Map<Long, DeleteFileSet> buildRemovedDeletesBySnapshot(Deque<Snapshot> snapshots) {
+    Map<Long, DeleteFileSet> result = Maps.newHashMap();
+
+    for (Snapshot snapshot : snapshots) {
+      DeleteFileSet removedDeletes = DeleteFileSet.create();
+      List<ManifestFile> changedDeletes =
+          FluentIterable.from(snapshot.deleteManifests(table().io()))
+              .filter(manifest -> manifest.snapshotId().equals(snapshot.snapshotId()))
+              .toList();
+
+      if (!changedDeletes.isEmpty()) {
+        for (DeleteFile rdf : loadRemovedDeleteFiles(changedDeletes, snapshot.snapshotId())) {
+          removedDeletes.add(rdf);
+        }
+      }
+      result.put(snapshot.snapshotId(), removedDeletes);
     }
 
     return result;
