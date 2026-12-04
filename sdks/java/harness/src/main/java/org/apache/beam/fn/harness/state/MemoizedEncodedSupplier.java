@@ -59,10 +59,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>At bundle end, {@link #reset()} clears L1 and either clears L2 or drops it if it exceeded
  * {@link #MAX_RETAINED_CACHE_ENTRIES}.
  */
-@SuppressWarnings({
-  "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
   private static final int MAX_RETAINED_CACHE_ENTRIES = 64;
   private static final Object NULL_SENTINEL = new Object();
@@ -211,9 +207,9 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     }
   }
 
-  private ByteString getByteArray(@Nullable T currentArg) {
-    if (currentArg == null) {
-      return encodeFn.apply(null);
+  private ByteString getByteArray(T currentArg) {
+    if (!(currentArg instanceof byte[])) {
+      return encodeFn.apply(currentArg);
     }
     byte[] currentBytes = (byte[]) currentArg;
     if (!initialized) {
@@ -225,22 +221,25 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       this.initialized = true;
       return encoded;
     }
-    if (matchesMemoizedEncodedByteArray(currentBytes, memoizedByteArrayLength, memoizedResult)) {
+    @Nullable ByteString currentResult = this.memoizedResult;
+    if (currentResult != null
+        && matchesMemoizedEncodedByteArray(currentBytes, memoizedByteArrayLength, currentResult)) {
       // L1 hit.
-      return memoizedResult;
+      return currentResult;
     }
-    if (encodedValuesCache != null && !encodedValuesCache.isEmpty()) {
+    @Nullable Map<Object, ByteString> existingCache = this.encodedValuesCache;
+    if (existingCache != null && !existingCache.isEmpty()) {
       // L2 probe using a reusable mutable lookup key to avoid byte[] cloning on lookup; on a hit,
       // promote back into L1.
-      MutableByteArrayLookupKey probe = byteArrayLookupProbe;
+      @Nullable MutableByteArrayLookupKey probe = this.byteArrayLookupProbe;
       if (probe == null) {
         probe = new MutableByteArrayLookupKey();
         this.byteArrayLookupProbe = probe;
       }
-      ByteString cached;
+      @Nullable ByteString cached;
       probe.set(currentBytes);
       try {
-        cached = encodedValuesCache.get(probe);
+        cached = existingCache.get(probe);
       } finally {
         probe.reset();
       }
@@ -253,13 +252,17 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     // L1 + L2 miss: lazily initialize L2, backfill the first L1 entry if L2 is still empty,
     // store an immutable cloned key in L2, and promote the new entry into L1.
     ByteString encoded = encodeFn.apply(currentArg);
-    if (encodedValuesCache == null) {
-      encodedValuesCache = new HashMap<>();
+    Map<Object, ByteString> l2Cache;
+    if (existingCache == null) {
+      l2Cache = new HashMap<>();
+      this.encodedValuesCache = l2Cache;
+    } else {
+      l2Cache = existingCache;
     }
-    if (encodedValuesCache.isEmpty()) {
-      seedPreviousByteArrayEntry(encodedValuesCache);
+    if (l2Cache.isEmpty()) {
+      seedPreviousByteArrayEntry(l2Cache);
     }
-    encodedValuesCache.put(new ImmutableByteArrayKey(currentBytes.clone()), encoded);
+    l2Cache.put(new ImmutableByteArrayKey(currentBytes.clone()), encoded);
     this.memoizedByteArrayLength = currentBytes.length;
     this.memoizedResult = encoded;
     return encoded;
@@ -272,17 +275,18 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
    * {@link ByteArrayCoder} (in {@code NESTED} context) or outer {@link LengthPrefixCoder}s.
    */
   private void seedPreviousByteArrayEntry(Map<Object, ByteString> cache) {
-    if (memoizedResult == null) {
+    @Nullable ByteString prevResult = this.memoizedResult;
+    if (prevResult == null) {
       return;
     }
-    int prevPrefixLen = memoizedResult.size() - memoizedByteArrayLength;
+    int prevPrefixLen = prevResult.size() - memoizedByteArrayLength;
     if (prevPrefixLen >= 0) {
-      byte[] prevBytes = memoizedResult.substring(prevPrefixLen).toByteArray();
-      cache.put(new ImmutableByteArrayKey(prevBytes), memoizedResult);
+      byte[] prevBytes = prevResult.substring(prevPrefixLen).toByteArray();
+      cache.put(new ImmutableByteArrayKey(prevBytes), prevResult);
     }
   }
 
-  private ByteString getConsistentWithEquals(@Nullable T currentArg) {
+  private ByteString getConsistentWithEquals(T currentArg) {
     if (!initialized) {
       ByteString encoded = encodeFn.apply(currentArg);
       this.memoizedArg = currentArg;
@@ -290,12 +294,15 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       this.initialized = true;
       return encoded;
     }
-    if (Objects.equals(currentArg, memoizedArg)) {
+    @Nullable ByteString currentResult = this.memoizedResult;
+    if (currentResult != null && Objects.equals(currentArg, memoizedArg)) {
       this.memoizedArg = currentArg;
-      return memoizedResult;
+      return currentResult;
     }
-    if (encodedValuesCache != null) {
-      ByteString cached = encodedValuesCache.get(currentArg);
+    Object lookupKey = currentArg == null ? NULL_SENTINEL : currentArg;
+    @Nullable Map<Object, ByteString> existingCache = this.encodedValuesCache;
+    if (existingCache != null && !existingCache.isEmpty()) {
+      @Nullable ByteString cached = existingCache.get(lookupKey);
       if (cached != null) {
         this.memoizedArg = currentArg;
         this.memoizedResult = cached;
@@ -303,23 +310,33 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       }
     }
     ByteString encoded = encodeFn.apply(currentArg);
-    if (encodedValuesCache == null) {
-      encodedValuesCache = new HashMap<>();
+    Map<Object, ByteString> l2Cache;
+    if (existingCache == null) {
+      l2Cache = new HashMap<>();
+      this.encodedValuesCache = l2Cache;
+    } else {
+      l2Cache = existingCache;
     }
-    if (encodedValuesCache.isEmpty()) {
-      encodedValuesCache.put(memoizedArg, memoizedResult);
+    if (l2Cache.isEmpty() && currentResult != null) {
+      @Nullable T prevArg = this.memoizedArg;
+      Object prevKey = prevArg == null ? NULL_SENTINEL : prevArg;
+      l2Cache.put(prevKey, currentResult);
     }
-    encodedValuesCache.put(currentArg, encoded);
+    l2Cache.put(lookupKey, encoded);
     this.memoizedArg = currentArg;
     this.memoizedResult = encoded;
     return encoded;
   }
 
-  private ByteString getStructuralComposite(@Nullable T currentArg) {
+  private ByteString getStructuralComposite(T currentArg) {
+    Coder<?> localCoder = this.coder;
+    if (localCoder == null) {
+      return encodeFn.apply(currentArg);
+    }
     if (!initialized) {
       ByteString encoded = encodeFn.apply(currentArg);
-      if (canBuildStructuralKey(coder, currentArg)) {
-        this.memoizedStructuralKey = toStructuralKey(coder, currentArg, true);
+      if (canBuildStructuralKey(localCoder, currentArg)) {
+        this.memoizedStructuralKey = toStructuralKey(localCoder, currentArg, true);
       } else {
         this.memoizedStructuralKey = null;
       }
@@ -327,39 +344,47 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       this.initialized = true;
       return encoded;
     }
-    if (matchesStructuralKey(coder, currentArg, memoizedStructuralKey)) {
-      return memoizedResult;
+    @Nullable ByteString currentResult = this.memoizedResult;
+    if (currentResult != null
+        && matchesStructuralKey(localCoder, currentArg, memoizedStructuralKey)) {
+      return currentResult;
     }
-    if (!canBuildStructuralKey(coder, currentArg)) {
+    if (!canBuildStructuralKey(localCoder, currentArg)) {
       ByteString encoded = encodeFn.apply(currentArg);
       this.memoizedStructuralKey = null;
       this.memoizedResult = encoded;
       return encoded;
     }
-    if (encodedValuesCache != null) {
-      Object lookupKey = toStructuralKey(coder, currentArg, false);
-      ByteString cached = encodedValuesCache.get(lookupKey);
+    @Nullable Map<Object, ByteString> existingCache = this.encodedValuesCache;
+    if (existingCache != null && !existingCache.isEmpty()) {
+      Object lookupKey = toStructuralKey(localCoder, currentArg, false);
+      @Nullable ByteString cached = existingCache.get(lookupKey);
       if (cached != null) {
-        this.memoizedStructuralKey = toStructuralKey(coder, currentArg, true);
+        this.memoizedStructuralKey = toStructuralKey(localCoder, currentArg, true);
         this.memoizedResult = cached;
         return cached;
       }
     }
     ByteString encoded = encodeFn.apply(currentArg);
-    Object immutableKey = toStructuralKey(coder, currentArg, true);
-    if (encodedValuesCache == null) {
-      encodedValuesCache = new HashMap<>();
+    Object immutableKey = toStructuralKey(localCoder, currentArg, true);
+    Map<Object, ByteString> l2Cache;
+    if (existingCache == null) {
+      l2Cache = new HashMap<>();
+      this.encodedValuesCache = l2Cache;
+    } else {
+      l2Cache = existingCache;
     }
-    if (encodedValuesCache.isEmpty() && memoizedStructuralKey != null && memoizedResult != null) {
-      encodedValuesCache.put(memoizedStructuralKey, memoizedResult);
+    @Nullable Object prevStructuralKey = this.memoizedStructuralKey;
+    if (l2Cache.isEmpty() && prevStructuralKey != null && currentResult != null) {
+      l2Cache.put(prevStructuralKey, currentResult);
     }
-    encodedValuesCache.put(immutableKey, encoded);
+    l2Cache.put(immutableKey, encoded);
     this.memoizedStructuralKey = immutableKey;
     this.memoizedResult = encoded;
     return encoded;
   }
 
-  private ByteString getIdentityFallback(@Nullable T currentArg) {
+  private ByteString getIdentityFallback(T currentArg) {
     if (!initialized) {
       ByteString encoded = encodeFn.apply(currentArg);
       this.memoizedArg = currentArg;
@@ -367,12 +392,13 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       this.initialized = true;
       return encoded;
     }
-    if (currentArg == memoizedArg) {
-      return memoizedResult;
+    @Nullable ByteString currentResult = this.memoizedResult;
+    if (currentResult != null && currentArg == memoizedArg) {
+      return currentResult;
     }
     ByteString encoded = encodeFn.apply(currentArg);
-    if (encoded.equals(memoizedResult)) {
-      encoded = memoizedResult;
+    if (currentResult != null && encoded.equals(currentResult)) {
+      encoded = currentResult;
     }
     this.memoizedArg = currentArg;
     this.memoizedResult = encoded;
@@ -385,14 +411,16 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     this.memoizedResult = null;
     this.memoizedByteArrayLength = 0;
     this.initialized = false;
-    if (byteArrayLookupProbe != null) {
-      byteArrayLookupProbe.reset();
+    @Nullable MutableByteArrayLookupKey probe = this.byteArrayLookupProbe;
+    if (probe != null) {
+      probe.reset();
     }
-    if (encodedValuesCache != null) {
-      if (encodedValuesCache.size() > MAX_RETAINED_CACHE_ENTRIES) {
-        encodedValuesCache = null;
-      } else if (!encodedValuesCache.isEmpty()) {
-        encodedValuesCache.clear();
+    @Nullable Map<Object, ByteString> existingCache = this.encodedValuesCache;
+    if (existingCache != null) {
+      if (existingCache.size() > MAX_RETAINED_CACHE_ENTRIES) {
+        this.encodedValuesCache = null;
+      } else if (!existingCache.isEmpty()) {
+        existingCache.clear();
       }
     }
   }
@@ -495,6 +523,11 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     return false;
   }
 
+  @SuppressWarnings("unchecked")
+  private static <K> Object shardedKeyStructuralValue(ShardedKey.Coder<K> coder, Object value) {
+    return coder.structuralValue((ShardedKey<K>) value);
+  }
+
   private static Object toStructuralKey(Coder<?> coder, @Nullable Object value, boolean copyBytes) {
     Coder<?> unwrapped = unwrapLengthPrefix(coder);
     if (unwrapped instanceof NullableCoder) {
@@ -506,14 +539,23 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     if (unwrapped instanceof VoidCoder) {
       return NULL_SENTINEL;
     }
+    if (value == null) {
+      throw new IllegalStateException("Unexpected null value for coder: " + coder);
+    }
     if (unwrapped.consistentWithEquals()) {
       return value;
     }
     if (unwrapped instanceof ByteArrayCoder) {
+      if (!(value instanceof byte[])) {
+        throw new IllegalStateException("Expected byte[] value for coder: " + coder);
+      }
       byte[] bytes = (byte[]) value;
       return new ImmutableByteArrayKey(copyBytes ? bytes.clone() : bytes);
     }
     if (unwrapped instanceof KvCoder) {
+      if (!(value instanceof KV)) {
+        throw new IllegalStateException("Expected KV value for coder: " + coder);
+      }
       KvCoder<?, ?> kvCoder = (KvCoder<?, ?>) unwrapped;
       KV<?, ?> kv = (KV<?, ?>) value;
       return KV.of(
@@ -521,7 +563,10 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
           toStructuralKey(kvCoder.getValueCoder(), kv.getValue(), copyBytes));
     }
     if (unwrapped instanceof ShardedKey.Coder) {
-      return ((ShardedKey.Coder) unwrapped).structuralValue(value);
+      if (!(value instanceof ShardedKey)) {
+        throw new IllegalStateException("Expected ShardedKey value for coder: " + coder);
+      }
+      return shardedKeyStructuralValue((ShardedKey.Coder<?>) unwrapped, value);
     }
     throw new IllegalStateException("Unsupported coder for structural key: " + coder);
   }
@@ -571,7 +616,8 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       if (!(currentArg instanceof ShardedKey)) {
         return false;
       }
-      return ((ShardedKey.Coder) unwrapped).structuralValue(currentArg).equals(storedKey);
+      return shardedKeyStructuralValue((ShardedKey.Coder<?>) unwrapped, currentArg)
+          .equals(storedKey);
     }
     return false;
   }
