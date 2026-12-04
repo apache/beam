@@ -744,6 +744,7 @@ class BeamModulePlugin implements Plugin<Project> {
         commons_lang3                               : "org.apache.commons:commons-lang3:3.18.0",
         commons_logging                             : "commons-logging:commons-logging:1.2",
         commons_math3                               : "org.apache.commons:commons-math3:3.6.1",
+        couchbase_java_client                       : "com.couchbase.client:java-client:3.12.2",
         dbcp2                                       : "org.apache.commons:commons-dbcp2:$dbcp2_version",
         delta_kernel_api                            : "io.delta:delta-kernel-api:$delta_lake_version",
         delta_kernel_defaults                       : "io.delta:delta-kernel-defaults:$delta_lake_version",
@@ -908,6 +909,8 @@ class BeamModulePlugin implements Plugin<Project> {
         proto_google_cloud_spanner_admin_database_v1: "com.google.api.grpc:proto-google-cloud-spanner-admin-database-v1", // google_cloud_platform_libraries_bom sets version
         proto_google_common_protos                  : "com.google.api.grpc:proto-google-common-protos", // google_cloud_platform_libraries_bom sets version
         qpid_jms_client                             : "org.apache.qpid:qpid-jms-client:$qpid_jms_client_version",
+        reactive_streams                            : "org.reactivestreams:reactive-streams:1.0.4",
+        reactor_core                                : "io.projectreactor:reactor-core:3.6.9",
         sbe_tool                                    : "uk.co.real-logic:sbe-tool:$sbe_tool_version",
         singlestore_jdbc                            : "com.singlestore:singlestore-jdbc-client:$singlestore_jdbc_version",
         slf4j_api                                   : "org.slf4j:slf4j-api:$slf4j_version",
@@ -935,6 +938,7 @@ class BeamModulePlugin implements Plugin<Project> {
         testcontainers_base                         : "org.testcontainers:testcontainers:$testcontainers_version",
         testcontainers_cassandra                    : "org.testcontainers:cassandra:$testcontainers_version",
         testcontainers_clickhouse                   : "org.testcontainers:clickhouse:$testcontainers_version",
+        testcontainers_couchbase                    : "org.testcontainers:couchbase:$testcontainers_version",
         testcontainers_elasticsearch                : "org.testcontainers:elasticsearch:$testcontainers_version",
         testcontainers_gcloud                       : "org.testcontainers:gcloud:$testcontainers_version",
         testcontainers_jdbc                         : "org.testcontainers:jdbc:$testcontainers_version",
