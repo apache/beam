@@ -1593,11 +1593,14 @@ public class BigtableIOTest {
     final String table = "table";
     failureService.createTable(table);
 
+    FailureBigtableWriter.lastCloseTimeout = null;
     p.apply("single row", Create.of(makeWrite("key", "value")).withCoder(bigtableCoder))
         .apply("write", failureWrite.withTableId(table).withServiceFactory(failureFactory));
 
     PipelineExecutionException e = assertThrows(PipelineExecutionException.class, p::run);
     assertEquals("Fake IOException in writeRecord()", e.getCause().getMessage());
+    assertNotNull(FailureBigtableWriter.lastCloseTimeout);
+    assertTrue(Duration.ZERO.isShorterThan(FailureBigtableWriter.lastCloseTimeout));
     logged.verifyWarn("Failed to close Bigtable writer during teardown");
   }
 
@@ -2066,6 +2069,15 @@ public class BigtableIOTest {
       super.close();
     }
 
+    @Override
+    public void close(@Nullable Duration timeout) throws IOException {
+      if (timeout != null) {
+        lastCloseTimeout = timeout;
+      }
+      close();
+    }
+
+    private static volatile @Nullable Duration lastCloseTimeout;
     private final FailureOptions failureOptions;
   }
 

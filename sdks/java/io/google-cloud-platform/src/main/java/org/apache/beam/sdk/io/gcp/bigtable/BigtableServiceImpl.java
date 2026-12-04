@@ -540,15 +540,25 @@ class BigtableServiceImpl implements BigtableService {
 
     @Override
     public void close() throws IOException {
+      close(closeWaitTimeout);
+    }
+
+    @Override
+    public void close(@Nullable Duration timeout) throws IOException {
       if (bulkMutation != null) {
+        Duration effectiveTimeout = timeout;
+        if (closeWaitTimeout != null
+            && Duration.ZERO.isShorterThan(closeWaitTimeout)
+            && (effectiveTimeout == null || closeWaitTimeout.isShorterThan(effectiveTimeout))) {
+          effectiveTimeout = closeWaitTimeout;
+        }
         try {
           Stopwatch stopwatch = Stopwatch.createStarted();
           // closeAsync will send any remaining elements in the batch.
-          // If the experimental close wait timeout flag is set,
-          // set a timeout waiting for the future.
+          // If a positive wait timeout is set, bound waiting for the future.
           ApiFuture<Void> future = bulkMutation.closeAsync();
-          if (Duration.ZERO.isShorterThan(closeWaitTimeout)) {
-            future.get(closeWaitTimeout.getMillis(), TimeUnit.MILLISECONDS);
+          if (effectiveTimeout != null && Duration.ZERO.isShorterThan(effectiveTimeout)) {
+            future.get(effectiveTimeout.getMillis(), TimeUnit.MILLISECONDS);
           } else {
             future.get();
           }

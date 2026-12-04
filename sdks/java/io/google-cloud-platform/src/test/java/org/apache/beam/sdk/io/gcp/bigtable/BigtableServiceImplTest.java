@@ -993,6 +993,33 @@ public class BigtableServiceImplTest {
     verify(mockBatcher, times(1)).closeAsync();
   }
 
+  /**
+   * When no {@code closeWaitTimeout} is configured on the writer, {@code close(Duration)} must
+   * still bound waiting for {@code closeAsync()} so teardown cannot hang indefinitely on a stalled
+   * Bigtable flush.
+   */
+  @Test
+  public void testCloseWithTimeoutBoundsUnboundedWriter() throws IOException {
+    doReturn(mockBatcher).when(mockBigtableDataClient).newBulkMutationBatcher((String) any());
+    SettableApiFuture<Void> closeFuture = SettableApiFuture.create();
+    when(mockBatcher.closeAsync()).thenReturn(closeFuture);
+
+    BigtableService.Writer underTest =
+        new BigtableServiceImpl.BigtableWriterImpl(
+            mockBigtableDataClient,
+            bigtableDataSettings.getProjectId(),
+            bigtableDataSettings.getInstanceId(),
+            TABLE_ID,
+            null);
+
+    IOException e = assertThrows(IOException.class, () -> underTest.close(Duration.millis(50)));
+    assertTrue(e.getCause() instanceof java.util.concurrent.TimeoutException);
+
+    // A subsequent close() is a non-blocking no-op.
+    underTest.close(Duration.millis(50));
+    verify(mockBatcher, times(1)).closeAsync();
+  }
+
   private void verifyMetricWasSet(String method, String status, long count) {
     // Verify the metric as reported.
     HashMap<String, String> labels = new HashMap<>();

@@ -1495,15 +1495,17 @@ public class BigtableIO {
       }
     }
 
+    @VisibleForTesting static final Duration TEARDOWN_CLOSE_TIMEOUT = Duration.standardSeconds(10);
+
     @Teardown
     public void tearDown() {
       // in case of exception in processElement, finishBundle will not be called
       // cleanup resources allocated in startBundle
-      boolean interrupted = Thread.interrupted();
+      boolean interrupted = false;
       try {
         if (bigtableWriter != null) {
           try {
-            bigtableWriter.close();
+            bigtableWriter.close(TEARDOWN_CLOSE_TIMEOUT);
           } catch (Exception e) {
             interrupted |= hasInterruptedCause(e);
             LOG.warn("Failed to close Bigtable writer during teardown", e);

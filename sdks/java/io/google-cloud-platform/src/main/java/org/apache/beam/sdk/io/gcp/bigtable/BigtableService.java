@@ -30,6 +30,8 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableIO.BigtableSource;
 import org.apache.beam.sdk.values.KV;
+import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Duration;
 
 /** An interface for real or fake implementations of Cloud Bigtable. */
 interface BigtableService extends Serializable {
@@ -57,6 +59,16 @@ interface BigtableService extends Serializable {
      * @throws IOException if there is an error closing the writer
      */
     void close() throws IOException;
+
+    /**
+     * Closes the writer, waiting at most {@code timeout} for pending mutations to complete if
+     * {@code timeout} is positive.
+     *
+     * @throws IOException if there is an error or timeout closing the writer
+     */
+    default void close(@Nullable Duration timeout) throws IOException {
+      close();
+    }
 
     /** Report Lineage metrics to runner. */
     default void reportLineage() {}
