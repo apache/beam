@@ -23,9 +23,10 @@
 have_fun: false
 
 code_review:
-  # Disables Gemini from acting on PRs.
+  # Disables the Gemini Code Assist marketplace app on PRs in favor of the
+  # repo-managed two-pass Gemini review workflow (.github/workflows/gemini_code_review.yml).
   # Type: boolean, default: false.
-  disable: false
+  disable: true
 
   # Minimum severity of comments to post (LOW, MEDIUM, HIGH, CRITICAL).
   # Type: string, default: MEDIUM.
