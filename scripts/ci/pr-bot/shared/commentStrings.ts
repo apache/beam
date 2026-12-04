@@ -211,3 +211,20 @@ export function externalCommandNotAllowed(command: string): string {
   );
 }
 
+export function missingAuthorAttestation(): string {
+  return (
+    `Holding human reviewer assignment until the author review attestation in the PR description is checked:\n\n` +
+    `\`- [x] I, the PR author, have personally reviewed every line of this PR.\`\n\n` +
+    `Please edit the PR description to confirm you have reviewed every line of the change (see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). ` +
+    `Once checked, \`pr-bot\` will automatically proceed with reviewer assignment.`
+  );
+}
+
+export function awaitingAutomatedReview(): string {
+  return (
+    `Holding human reviewer assignment while automated review findings remain open (this PR does not yet have the \`ready-for-human\` label). ` +
+    `Please address the Critical/High findings posted by the automated review and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
+  );
+}
+
+
