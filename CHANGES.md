@@ -107,6 +107,8 @@
 
 [comment]: # "generic breaking changes if not covered in following sections."
 
+* Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+
 ### Package upgrades
 
 [comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
