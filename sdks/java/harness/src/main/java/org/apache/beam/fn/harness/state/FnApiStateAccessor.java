@@ -292,20 +292,11 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   public void setKeyAndWindowContext(MutatingStateContext<K, BoundedWindow> keyAndWindowContext) {
     this.currentWindowSupplier = keyAndWindowContext::getCurrentWindow;
     this.encodedCurrentKeySupplier =
-        new MemoizedEncodedSupplier<>(
-            keyAndWindowContext::getCurrentKey,
-            keyCoder,
-            key -> {
-              checkState(
-                  keyCoder != null, "Accessing state in unkeyed context, no key coder available");
-              return encodingBuffer.encode(out -> keyCoder.encode(key, out, Coder.Context.NESTED));
-            });
+        MemoizedEncodedSupplier.forKey(
+            keyAndWindowContext::getCurrentKey, keyCoder, encodingBuffer);
 
     this.encodedCurrentWindowSupplier =
-        new MemoizedEncodedSupplier<>(
-            currentWindowSupplier,
-            windowCoder,
-            window -> encodingBuffer.encode(out -> windowCoder.encode(window, out)));
+        MemoizedEncodedSupplier.forWindow(currentWindowSupplier, windowCoder, encodingBuffer);
   }
 
   @Override

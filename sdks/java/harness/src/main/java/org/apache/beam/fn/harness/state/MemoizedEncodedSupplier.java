@@ -30,6 +30,7 @@ import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.LengthPrefixCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
@@ -174,6 +175,39 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
   // paired with a reusable zero-allocation lookup key for probing byte[] keys.
   private @Nullable Map<Object, ByteString> encodedValuesCache;
   private @Nullable MutableByteArrayLookupKey byteArrayLookupProbe;
+
+  static <K> MemoizedEncodedSupplier<K> forKey(
+      Supplier<K> currentKeySupplier, @Nullable Coder<K> keyCoder, EncodingBuffer encodingBuffer) {
+    if (keyCoder == null) {
+      return new MemoizedEncodedSupplier<>(
+          currentKeySupplier,
+          null,
+          key -> {
+            throw new IllegalStateException(
+                "Accessing state in unkeyed context, no key coder available");
+          });
+    }
+    return new MemoizedEncodedSupplier<>(
+        currentKeySupplier,
+        keyCoder,
+        key -> encodingBuffer.encode(out -> encodeNested(keyCoder, key, out)));
+  }
+
+  static MemoizedEncodedSupplier<BoundedWindow> forWindow(
+      Supplier<BoundedWindow> currentWindowSupplier,
+      Coder<BoundedWindow> windowCoder,
+      EncodingBuffer encodingBuffer) {
+    return new MemoizedEncodedSupplier<>(
+        currentWindowSupplier,
+        windowCoder,
+        window -> encodingBuffer.encode(out -> windowCoder.encode(window, out)));
+  }
+
+  @SuppressWarnings("deprecation") // Coder.encode(T, OutputStream, Context) is deprecated
+  private static <K> void encodeNested(Coder<K> coder, K value, ByteStringOutputStream out)
+      throws IOException {
+    coder.encode(value, out, Coder.Context.NESTED);
+  }
 
   MemoizedEncodedSupplier(
       Supplier<T> argSupplier, @Nullable Coder<T> coder, Function<T, ByteString> encodeFn) {

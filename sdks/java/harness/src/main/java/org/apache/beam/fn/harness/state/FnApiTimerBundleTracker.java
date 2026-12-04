@@ -17,8 +17,6 @@
  */
 package org.apache.beam.fn.harness.state;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
-
 import com.google.auto.value.AutoValue;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Comparator;
@@ -48,7 +46,6 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Table.
 public class FnApiTimerBundleTracker<K> {
   private final MemoizedEncodedSupplier<K> encodedCurrentKeySupplier;
   private final MemoizedEncodedSupplier<BoundedWindow> encodedCurrentWindowSupplier;
-  private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
   private final Table<ByteString, ByteString, Modifications<K>> timerModifications;
 
   @AutoValue
@@ -131,21 +128,12 @@ public class FnApiTimerBundleTracker<K> {
       Supplier<K> currentKeySupplier,
       Supplier<BoundedWindow> currentWindowSupplier) {
     this.timerModifications = HashBasedTable.create();
-    this.encodingBuffer = new MemoizedEncodedSupplier.EncodingBuffer();
+    MemoizedEncodedSupplier.EncodingBuffer encodingBuffer =
+        new MemoizedEncodedSupplier.EncodingBuffer();
     this.encodedCurrentKeySupplier =
-        new MemoizedEncodedSupplier<>(
-            currentKeySupplier,
-            keyCoder,
-            key -> {
-              checkState(
-                  keyCoder != null, "Accessing state in unkeyed context, no key coder available");
-              return encodingBuffer.encode(out -> keyCoder.encode(key, out, Coder.Context.NESTED));
-            });
+        MemoizedEncodedSupplier.forKey(currentKeySupplier, keyCoder, encodingBuffer);
     this.encodedCurrentWindowSupplier =
-        new MemoizedEncodedSupplier<>(
-            currentWindowSupplier,
-            windowCoder,
-            window -> encodingBuffer.encode(out -> windowCoder.encode(window, out)));
+        MemoizedEncodedSupplier.forWindow(currentWindowSupplier, windowCoder, encodingBuffer);
   }
 
   public void reset() {
