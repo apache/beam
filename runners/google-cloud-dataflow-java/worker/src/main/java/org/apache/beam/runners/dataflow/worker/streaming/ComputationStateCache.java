@@ -172,9 +172,14 @@ public final class ComputationStateCache implements StatusDataProvider {
 
   /** Returns the current active {@link GetWorkBudget} across all known computations. */
   public GetWorkBudget totalCurrentActiveGetWorkBudget() {
-    return computationCache.asMap().values().stream()
-        .map(ComputationState::getActiveWorkBudget)
-        .reduce(GetWorkBudget.noBudget(), GetWorkBudget::apply);
+    long items = 0;
+    long bytes = 0;
+    for (ComputationState computationState : computationCache.asMap().values()) {
+      GetWorkBudget active = computationState.getActiveWorkBudget();
+      items += active.items();
+      bytes += active.bytes();
+    }
+    return GetWorkBudget.builder().setItems(items).setBytes(bytes).build();
   }
 
   @VisibleForTesting

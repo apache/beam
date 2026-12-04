@@ -142,7 +142,9 @@ public class GrpcDirectGetWorkStreamTest {
 
   @After
   public void cleanUp() {
-    checkNotNull(stream).shutdown();
+    if (stream != null) {
+      stream.shutdown();
+    }
     inProcessChannel.shutdownNow();
   }
 
@@ -947,6 +949,140 @@ public class GrpcDirectGetWorkStreamTest {
     private TestStream takeStream() throws InterruptedException {
       return checkNotNull(streams.poll(5, TimeUnit.SECONDS), "Timed out waiting for stream");
     }
+  }
+
+  @Test
+  public void testSetBudget_oversizedWorkItem_preservesNegativeByteDebtUntilRefilled()
+      throws InterruptedException {
+    int expectedRequests = 2;
+    CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
+    TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
+    GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
+    GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(10).setBytes(20).build();
+    CountDownLatch workScheduled = new CountDownLatch(1);
+    stream =
+        createGetWorkStream(
+            testStub,
+            initialBudget,
+            (work,
+                serializedWorkItemSize,
+                watermarks,
+                processingContext,
+                drainMode,
+                appliedFinalizeIds,
+                getWorkStreamLatencies) -> {
+              // Clamp budget to zero while worker is busy; no extension should be sent yet and the
+              // negative byte overdraft must not be repaid.
+              stream.setBudget(GetWorkBudget.noBudget());
+              workScheduled.countDown();
+            });
+
+    Windmill.WorkItem oversizedWorkItem =
+        Windmill.WorkItem.newBuilder()
+            .setKey(
+                ByteString.copyFromUtf8(
+                    "oversized_work_item_key_exceeding_twenty_bytes_initial_budget"))
+            .setWorkToken(1L)
+            .setShardingKey(1L)
+            .setCacheToken(1L)
+            .build();
+    assertThat(oversizedWorkItem.getSerializedSize()).isGreaterThan(20);
+
+    testStub.injectResponse(createResponse(oversizedWorkItem));
+    assertTrue(workScheduled.await(5, TimeUnit.SECONDS));
+    assertThat(requestObserver.sent()).hasSize(1);
+
+    // When refilled back to initialBudget, extension must include the negative byte overdraft so
+    // Windmill server's signed balance returns to initialBudget.bytes().
+    stream.setBudget(initialBudget);
+    assertTrue(waitForRequests.await(5, TimeUnit.SECONDS));
+
+    assertThat(requestObserver.sent()).hasSize(expectedRequests);
+    assertHeader(requestObserver.sent().get(0), initialBudget);
+    assertThat(Iterables.getLast(requestObserver.sent()).getRequestExtension())
+        .isEqualTo(
+            extension(
+                GetWorkBudget.builder()
+                    .setItems(1)
+                    .setBytes(oversizedWorkItem.getSerializedSize())
+                    .build()));
+  }
+
+  @Test
+  public void testAutoExtendOnReceiveDisabled_defersExtensionUntilSetBudget()
+      throws InterruptedException {
+    int expectedRequests = 2;
+    CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
+    TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
+    GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
+    serviceRegistry.addService(testStub);
+
+    GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(2).setBytes(20).build();
+    CountDownLatch workScheduled = new CountDownLatch(2);
+    stream =
+        (GrpcDirectGetWorkStream)
+            GrpcWindmillStreamFactory.of(TEST_JOB_HEADER)
+                .setAutoExtendGetWorkBudgetOnReceive(false)
+                .build()
+                .createDirectGetWorkStream(
+                    WindmillConnection.builder()
+                        .setStubSupplier(
+                            () -> CloudWindmillServiceV1Alpha1Grpc.newStub(inProcessChannel))
+                        .build(),
+                    Windmill.GetWorkRequest.newBuilder()
+                        .setClientId(TEST_JOB_HEADER.getClientId())
+                        .setJobId(TEST_JOB_HEADER.getJobId())
+                        .setProjectId(TEST_JOB_HEADER.getProjectId())
+                        .setWorkerId(TEST_JOB_HEADER.getWorkerId())
+                        .setMaxItems(initialBudget.items())
+                        .setMaxBytes(initialBudget.bytes())
+                        .build(),
+                    mock(HeartbeatSender.class),
+                    mock(GetDataClient.class),
+                    mock(WorkCommitter.class),
+                    (work,
+                        serializedWorkItemSize,
+                        watermarks,
+                        processingContext,
+                        drainMode,
+                        appliedFinalizeIds,
+                        getWorkStreamLatencies) -> workScheduled.countDown());
+    stream.start();
+
+    Windmill.WorkItem item1 =
+        Windmill.WorkItem.newBuilder()
+            .setKey(ByteString.copyFromUtf8("oversized_key_one_exceeding_budget"))
+            .setWorkToken(1L)
+            .setShardingKey(1L)
+            .setCacheToken(1L)
+            .build();
+    Windmill.WorkItem item2 =
+        Windmill.WorkItem.newBuilder()
+            .setKey(ByteString.copyFromUtf8("k2"))
+            .setWorkToken(2L)
+            .setShardingKey(2L)
+            .setCacheToken(2L)
+            .build();
+
+    // Drain 100% of item and byte budget without clamping max; no extension may be sent on receive.
+    testStub.injectResponse(createResponse(item1, item2));
+    assertTrue(workScheduled.await(5, TimeUnit.SECONDS));
+    // Work is scheduled before receipt is recorded, so give a stray extension time to arrive.
+    assertFalse(waitForRequests.await(500, TimeUnit.MILLISECONDS));
+    assertThat(requestObserver.sent()).hasSize(1);
+
+    // Explicit setBudget() refills and repays the negative byte overdraft.
+    stream.setBudget(initialBudget);
+    assertTrue(waitForRequests.await(5, TimeUnit.SECONDS));
+    assertThat(requestObserver.sent()).hasSize(expectedRequests);
+    assertHeader(requestObserver.sent().get(0), initialBudget);
+    assertThat(Iterables.getLast(requestObserver.sent()).getRequestExtension())
+        .isEqualTo(
+            extension(
+                GetWorkBudget.builder()
+                    .setItems(2)
+                    .setBytes((long) item1.getSerializedSize() + item2.getSerializedSize())
+                    .build()));
   }
 
   private static class GetWorkStreamTestStub
