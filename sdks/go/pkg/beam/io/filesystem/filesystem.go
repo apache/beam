@@ -113,6 +113,7 @@ type SeekableOpener interface {
 	// ErrNotSeekable means this particular file does not support them. Other
 	// errors, including access or network failures, must be propagated.
 	// ctx must remain valid until the reader closes.
+	// A local filename must continue to refer to the same file while opening.
 	OpenSeekable(ctx context.Context, filename string) (ReaderAtCloser, error)
 }
 

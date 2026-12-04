@@ -51,7 +51,6 @@ func (f *fs) OpenRead(_ context.Context, filename string) (io.ReadCloser, error)
 }
 
 // OpenSeekable opens a regular local file for concurrent positional reads.
-// The path must continue to refer to the same file while it is opened.
 func (f *fs) OpenSeekable(_ context.Context, filename string) (filesystem.ReaderAtCloser, error) {
 	info, err := os.Stat(filename)
 	if err != nil {
