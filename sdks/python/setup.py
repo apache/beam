@@ -71,7 +71,16 @@ class pyrefly(Command):
     return os.path.join(project_path, to_filename(ei_cmd.egg_name))
 
   def run(self):
-    args = ['pyrefly', 'check', self.get_project_path()]
+    # --use-ignore-files=false is required because the Gradle toxTask runs
+    # this from a copy of the SDK placed under a build/ directory, which is
+    # matched by the repository's root .gitignore (**/build/**/*). Without it
+    # pyrefly finds no files to check in CI.
+    args = [
+        'pyrefly',
+        'check',
+        self.get_project_path(),
+        '--use-ignore-files=false',
+    ]
     result = subprocess.call(args)
     if result != 0:
       raise DistutilsError("pyrefly exited with status %d" % result)
@@ -98,7 +107,7 @@ PACKAGE_AUTHOR = 'Apache Software Foundation'
 PACKAGE_EMAIL = 'dev@beam.apache.org'
 PACKAGE_KEYWORDS = 'apache beam'
 
-RECOMMENDED_MIN_PIP_VERSION = '19.3.0'
+RECOMMENDED_MIN_PIP_VERSION = '26.2.2'
 try:
   _PIP_VERSION = distribution('pip').version
   if parse(_PIP_VERSION) < parse(RECOMMENDED_MIN_PIP_VERSION):
@@ -153,15 +162,14 @@ else:
     # Generally try to cover versions released in the last two years.
     # Update python/sdks/tox.ini to cover the same pyarrow versions
     # when updating the bounds here.
-    'pyarrow>=14.0.1,<26.0.0',
+    'pyarrow>=14.0.1,<27.0.0',
   ]
 
-# Exclude pandas<=1.4.2 since it doesn't work with numpy 1.24.x.
-# Exclude 1.5.0 and 1.5.1 because of
-# https://github.com/pandas-dev/pandas/issues/45725
 # must update the below "docs" and "test" for extras_require
 dataframe_dependency = [
-    'pandas>=1.4.3,!=1.5.0,!=1.5.1,<2.4',
+    # pandas 2.2.2 is the first version that works with numpy 2.0.0+
+    # TODO(https://github.com/apache/beam/issues/40709): support pandas 3+
+    'pandas>=2.2.2,<2.4',
 ]
 
 milvus_dependency = ['pymilvus>=2.5.10,<3.0.0']
@@ -172,30 +180,32 @@ qdrant_dependency = ['qdrant-client>=1.15.0']
 # in tox.ini.
 xgboost_dependency = [
     'xgboost>=2.0.0,<4',
-    # apache_beam.ml.inference.xgboost_inference imports datatable directly.
-    # 1.1.0 is the first release with Python 3.10+ wheels; no release has
-    # wheels for Python 3.13+.
-    'datatable>=1.1.0,<2',
 ]
 
-# google-adk / OpenTelemetry require protobuf>=5; tensorflow-transform in
-# ml_test is pinned to versions that require protobuf<5 on Python 3.10. Those
-# cannot be installed together, so ADK deps stay out of ml_test (use ml_base).
+# tensorflow-transform 1.21 (via tfx-bsl 1.21) requires
+# google-api-python-client<2, so tensorflow-transform stays out of ml_base and
+# is only added to ml_test.
 ml_base_core = [
     'embeddings>=0.0.4',  # 0.0.3 crashes setuptools
     'onnxruntime',
-    # onnx 1.12–1.13 cap protobuf in ways that trigger huge backtracking with
-    # Beam[gcp]+ml_test; pip can fall back to onnx 1.11 sdist which needs cmake.
-    # 1.14.1+ matches tf2onnx>=1.16 and ships manylinux wheels for py3.10.
     'onnx>=1.14.1,<2',
-    'langchain',
+    'onnxscript>=0.5.0,<1',
+    'langchain-text-splitters',
     'sentence-transformers>=2.2.2',
     'skl2onnx',
     'pyod>=0.7.6',  # 0.7.5 crashes setuptools
-    'tensorflow',
+    # Keep in line with the tensorflow extra and the py*-tensorflow-*
+    # environments in tox.ini.
+    'tensorflow>=2.16.0,<2.22',
     # tensorflow transitive dep, lower versions not compatible with Python3.10+
     'absl-py>=0.12.0',
-    'tensorflow-hub',
+    # tensorflow-hub<0.16 imports tf.compat.v1.estimator, which was removed in
+    # tensorflow 2.16.
+    'tensorflow-hub>=0.16.1,<0.17',
+    # tensorflow-hub imports pkg_resources, which was removed in setuptools 82.
+    # Without this cap, Python 3.12+ environments (no bundled setuptools)
+    # resolve setuptools>=82 and the TensorFlow tests are skipped.
+    'setuptools<82',
     # tokenizers 0.23.0rc0 renamed the PyO3 kwarg of
     # processors.RobertaProcessing (and BertProcessing) from `cls` to
     # `cls_token` -- the rename was a drive-by inside huggingface/tokenizers
@@ -209,8 +219,10 @@ ml_base_core = [
     # Drop this cap once transformers updates the CLIP call site to
     # `cls_token=` or tokenizers reinstates `cls=` as a deprecation alias.
     'tokenizers<0.23',
-    # Avoid torch 2.12.0+ which fails to run unit tests with segfault.
-    'torch<2.12.0',
+    # torch>=2.12 Linux wheels require triton>=3.7, which segfaults/aborts when
+    # imported after tensorflow. Keep this cap while tensorflow is part of
+    # ml_base_core.
+    'torch>=2.3.0,<2.12.0',
     # Match tested transformers range.
     'transformers>=4.28.0,<4.56.0',
     # Keep tokenizers compatible with this transformers range.
@@ -222,9 +234,9 @@ ml_adk_dependency = [
     # proto-plus<1.24 caps protobuf<5; opentelemetry-proto (via ADK) needs
     # protobuf>=5. Scoped here so the main dependency list stays broader.
     'proto-plus>=1.26.1,<2',
-    'opentelemetry-api>=1.36.0,<1.43',
-    'opentelemetry-sdk>=1.36.0,<1.43',
-    'opentelemetry-exporter-otlp-proto-http>=1.36.0,<1.43',
+    'opentelemetry-api>=1.36.0,<2.0',
+    'opentelemetry-sdk>=1.36.0,<2.0',
+    'opentelemetry-exporter-otlp-proto-http>=1.36.0,<2.0',
     # protobuf>=5 (ADK/OTel); tf2onnx 1.16.x pins protobuf~=3.20 only.
     'tf2onnx>=1.17.0,<1.18',
 ]
@@ -346,7 +358,7 @@ def get_portability_package_data():
   return files
 
 
-python_requires = '>=3.10'
+python_requires = '>=3.11'
 
 if sys.version_info.major == 3 and sys.version_info.minor >= 15:
   warnings.warn(
@@ -426,6 +438,10 @@ if __name__ == '__main__':
           ]
       },
       ext_modules=extensions,
+      entry_points={
+          # Experimental; see apache_beam/cli/main.py.
+          'console_scripts': ['beam = apache_beam.cli.main:main'],
+      },
       install_requires=[
           'cryptography>=50.0.0',
           'fastavro>=0.23.6,<2',
@@ -435,7 +451,10 @@ if __name__ == '__main__':
           'jsonpickle>=3.0.4,<5.0.0',
           # numpy can have breaking changes in minor versions.
           # Use a strict upper bound.
-          'numpy>=1.14.3,<2.5.0',  # Update pyproject.toml as well.
+          # Increment the lower bound when the minimum Python version is
+          # updated.
+          'numpy>=1.23.2,<2.6.0; python_version >= "3.12"',  # Update pyproject.toml as well.
+          'numpy>=1.23.2,<2.5.0; python_version < "3.12"',
           'objsize>=0.6.1,<0.8.0',
           'packaging>=22.0',
           'pillow>=12.1.1,<14',
@@ -454,7 +473,7 @@ if __name__ == '__main__':
           #
           # 3. Exclude protobuf 4 versions that leak memory, see:
           # https://github.com/apache/beam/issues/28246
-          'protobuf>=3.20.3,<7.0.0.dev0,!=4.0.*,!=4.21.*,!=4.22.0,!=4.23.*,!=4.24.*',  # pylint: disable=line-too-long
+          'protobuf>=3.20.3,<8.0.0.dev0,!=4.0.*,!=4.21.*,!=4.22.0,!=4.23.*,!=4.24.*',  # pylint: disable=line-too-long
           'python-dateutil>=2.8.0,<3',
           'pytz>=2018.3',
           'requests>=2.32.4,<3.0.0',
@@ -462,7 +481,7 @@ if __name__ == '__main__':
           'typing-extensions>=3.7.0',
           'zstandard>=0.18.0,<1',
           'pyyaml>=3.12,<7.0.0',
-          'beartype>=0.21.0,<0.23.0',
+          'beartype>=0.21.0,<0.24.0',
           # Dynamic dependencies must be specified in a separate list, otherwise
           # Dependabot won't be able to parse the main list. Any dynamic
           # dependencies will not receive updates from Dependabot.
@@ -471,8 +490,8 @@ if __name__ == '__main__':
       # BEAM-8840: Do NOT use tests_require or setup_requires.
       extras_require={
           'dev': [
-            'pyrefly==1.1.1',
-            'ruff==0.15.22',
+            'pyrefly==1.5.0',
+            'ruff==0.17.6',
             'yapf==0.43.0',
           ],
           'dill': [
@@ -490,7 +509,7 @@ if __name__ == '__main__':
               'docstring-parser>=0.15,<1.0',
               'docutils>=0.18.1',
               'markdown',
-              'pandas<2.4.0',
+              'pandas<2.6.0',
               'openai',
               'virtualenv-clone>=0.5,<1.0',
           ],
@@ -501,7 +520,7 @@ if __name__ == '__main__':
               'jinja2>=3.0,<3.2',
               'joblib>=1.0.1',
               'mock>=1.0.1,<6.0.0',
-              'pandas<2.4.0',
+              'pandas<2.6.0',
               'parameterized>=0.7.1,<0.10.0',
               'pydot>=1.2.0,<2',
               'pyhamcrest>=1.9,!=1.10.0,<3.0.0',
@@ -603,7 +622,6 @@ if __name__ == '__main__':
           # extras. Keeping the bounds open as much as possible so that we
           # can find out early when Beam doesn't work with new versions.
           'ml_test': [
-              'datatable',
               # tensorflow-transform requires dill, but doesn't set dill as a
               # hard requirement in setup.py.
               'dill',  # match tft extra.
@@ -612,15 +630,10 @@ if __name__ == '__main__':
               # tests due to tag check introduced since pip 24.2
               # https://github.com/apache/beam/issues/31285
               # 'xgboost<2.0',  # https://github.com/apache/beam/issues/31252
-              # tft needs protobuf<5; tf2onnx 1.17+ allows protobuf 5 on the
-              # ADK-only path.
+              # tf2onnx 1.16.x pins protobuf~=3.20; 1.17+ allows protobuf 6,
+              # which tensorflow-transform 1.21 requires.
               'tf2onnx>=1.17.0,<1.18',
           ] + ml_base_core,
-          'p310_ml_test': [
-            'datatable',
-          ] + ml_base + qdrant_dependency,
-          # xgboost_dependency includes datatable, which only has wheels for
-          # Python <=3.12, so it is limited to the 3.11 and 3.12 test extras.
           'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency,
           'p312_ml_test': [
               'typesafe-sdk>=0.7.1,<0.8',
@@ -658,21 +671,28 @@ if __name__ == '__main__':
           # in https://github.com/apache/beam/blob/master/sdks/python/tox.ini
           # For more info, see
           # https://docs.google.com/document/d/1c84Gc-cZRCfrU8f7kWGsNR2o8oSRjCM-dGHO9KvPWPw/edit?usp=sharing
-          'torch': ['torch>=1.9.0,<2.8.0'],
+          'torch': ['torch>=2.3.0,<2.15.0'],
           'tensorflow': [
-              'tensorflow>=2.12rc1,<2.22',  # tensorflow transitive dep
+              # tensorflow 2.16 is the first release with Keras 3 and
+              # Python 3.12 wheels. tensorflow<2.20 requires protobuf<6, which
+              # cannot be installed alongside the gcp extra (protobuf>=6.33.5
+              # via google-cloud-bigtable).
+              'tensorflow>=2.16.0,<2.22',
               'absl-py>=0.12.0'
           ],
           'transformers': [
-              'transformers>=4.28.0,<4.56.0',
+              # Keep in line with the py311-transformers-* environments in
+              # tox.ini.
+              'transformers>=4.41.0,!=4.56.*,<5.21.0',
               'tensorflow>=2.12.0',
-              # Avoid torch 2.12.0+ which fails to run unit tests with segfault
-              'torch>=1.9.0,<2.12.0'
+              # torch>=2.12 Linux wheels require triton>=3.7,
+              # which segfaults/aborts when imported after tensorflow.
+              'torch>=2.3.0,<2.12.0'
           ],
           'ml_cpu': [
               'tensorflow>=2.12.0',
-              'torch==2.8.0+cpu',
-              'transformers>=4.28.0,<4.56.0',  # tensorflow transient dep
+              'torch==2.13.0+cpu',
+              'transformers>=4.41.0,!=4.56.*,<5.21.0',
               'absl-py>=0.12.0'
           ],
           'redis': ['redis>=5.0.0,<6'],
@@ -684,19 +704,31 @@ if __name__ == '__main__':
           ],
           'tfrecord': ['crcmod>=1.7,<2.0'],
           'onnx': [
-              'onnxruntime==1.13.1',
-              'torch==1.13.1',
-              'tensorflow==2.11.0',
-              'tf2onnx==1.17.0',
-              'skl2onnx==1.13',
-              'transformers==4.25.1',  # tensorflow transient dep
+              # Keep in line with the py311-onnx-* environments in tox.ini.
+              'onnx>=1.16.0,<2',
+              'onnxruntime>=1.19.0,<2',
+              # Converters for producing ONNX models from scikit-learn,
+              # TensorFlow and PyTorch models.
+              'skl2onnx>=1.17.0,<2',
+              'tf2onnx>=1.17.0,<1.18',
+              'tensorflow>=2.18.0,<2.22',
+              'torch>=2.3.0,<2.12.0',
+              'onnxscript>=0.5.0,<1',
               'absl-py>=0.12.0'
           ],
           'xgboost': xgboost_dependency,
-          'tensorflow-hub': ['tensorflow-hub>=0.14.0,<0.16.0'],
+          'tensorflow-hub': [
+              # tensorflow-hub<0.16 imports tf.compat.v1.estimator, which was
+              # removed in tensorflow 2.16. tensorflow-hub 0.16 depends on
+              # tf-keras.
+              'tensorflow-hub>=0.16.1,<0.17',
+              # tensorflow-hub imports pkg_resources, which was removed in
+              # setuptools 82.
+              'setuptools<82',
+          ],
           'milvus': milvus_dependency,
           'qdrant': qdrant_dependency,
-          'vllm': ['openai==1.107.1', 'vllm==0.10.1.1', 'triton==3.3.1']
+          'vllm': ['openai>=2.25.0,<3.0.0', 'vllm==0.32.0']
       },
       zip_safe=False,
       # PyPI package information.

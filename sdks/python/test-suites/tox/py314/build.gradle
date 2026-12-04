@@ -30,3 +30,20 @@ project.tasks.register("postCommitPyDep") {}
 
 apply from: "../common.gradle"
 
+def posargs = project.findProperty("posargs") ?: ""
+
+// Latest supported pytorch. torch>=2.10 is required for Python 3.14.
+// Keep in sync with [testenv:py314-pytorch-214] in tox.ini.
+toxTask "testPy314pytorch-214", "py314-pytorch-214", "${posargs}"
+test.dependsOn "testPy314pytorch-214"
+postCommitPyDep.dependsOn "testPy314pytorch-214"
+
+// Clean up each dependency task's tox workdir after it finishes so running
+// these tasks (via postCommitPyDep or any other suite) does not accumulate
+// virtualenvs and exhaust ephemeral storage.
+postCommitPyDep.dependsOn.each { dep ->
+  if (dep instanceof CharSequence) {
+    tasks.named(dep.toString()).configure { it.ext.cleanupToxEnv = true }
+  }
+}
+

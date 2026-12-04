@@ -89,6 +89,14 @@ class PipelineTask(str, Enum):
   PipelineTask defines all the tasks supported by the Hugging Face Pipelines
   listed at https://huggingface.co/docs/transformers/main_classes/pipelines.
   Only these tasks can be passed to HuggingFacePipelineModelHandler.
+
+  Note: ``transformers>=5.0`` removed several legacy pipeline tasks (including
+  ``question-answering``, ``summarization``, ``text2text-generation``,
+  ``translation`` / ``translation_XX_to_YY``, and
+  ``visual-question-answering`` / ``vqa``). Those enum members are retained for
+  compatibility with ``transformers<5.0``; on ``transformers>=5.0``, use
+  ``HuggingFaceModelHandlerKeyedTensor`` or ``HuggingFaceModelHandlerTensor``
+  with the corresponding ``AutoModelFor*`` class instead.
   """
   AudioClassification = 'audio-classification'
   AutomaticSpeechRecognition = 'automatic-speech-recognition'
@@ -306,12 +314,14 @@ class HuggingFaceModelHandlerKeyedTensor(
       model_copies: The exact number of models that you would like loaded
         onto your machine. This can be useful if you exactly know your CPU or
         GPU capacity and want to maximize resource utilization.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 
@@ -502,12 +512,14 @@ class HuggingFaceModelHandlerTensor(ModelHandler[Union['tf.Tensor',
       model_copies: The exact number of models that you would like loaded
         onto your machine. This can be useful if you exactly know your CPU or
         GPU capacity and want to maximize resource utilization.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 
@@ -583,7 +595,7 @@ class HuggingFaceModelHandlerTensor(ModelHandler[Union['tf.Tensor',
 
     if self._inference_fn:
       return self._inference_fn(
-          batch, model, inference_args, inference_args, self._model_uri)
+          batch, model, self._device, inference_args, self._model_uri)
 
     if self._framework == "tf":
       return _default_inference_fn_tensorflow(
@@ -617,8 +629,12 @@ class HuggingFaceModelHandlerTensor(ModelHandler[Union['tf.Tensor',
 
 def _default_pipeline_inference_fn(
     batch, pipeline, inference_args) -> Iterable[PredictionResult]:
-  predicitons = pipeline(batch, **inference_args)
-  return predicitons
+  predictions = pipeline(batch, **inference_args)
+  # Some Hugging Face pipelines (e.g. QuestionAnsweringPipeline) return a
+  # single dict instead of a list of dicts when given a single-element batch.
+  if isinstance(predictions, dict) and len(batch) == 1:
+    predictions = [predictions]
+  return predictions
 
 
 class HuggingFacePipelineModelHandler(ModelHandler[str,
@@ -686,12 +702,14 @@ class HuggingFacePipelineModelHandler(ModelHandler[str,
       model_copies: The exact number of models that you would like loaded
         onto your machine. This can be useful if you exactly know your CPU or
         GPU capacity and want to maximize resource utilization.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 

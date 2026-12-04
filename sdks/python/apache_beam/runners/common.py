@@ -65,6 +65,7 @@ from apache_beam.utils.timestamp import Timestamp
 from apache_beam.utils.windowed_value import HomogeneousWindowedBatch
 from apache_beam.utils.windowed_value import WindowedBatch
 from apache_beam.utils.windowed_value import WindowedValue
+from apache_beam.utils.windowed_value import create as windowed_value_create
 
 if TYPE_CHECKING:
   from apache_beam.io.iobase import RestrictionProgress
@@ -717,8 +718,11 @@ def _get_arg_placeholders(
       self.placeholder = placeholder
 
   if all(core.DoFn.ElementParam != arg for arg in default_arg_values):
-    # TODO(https://github.com/apache/beam/issues/19631): Handle cases in which
-    #   len(arg_names) == len(default_arg_values).
+    if (default_arg_values and len(arg_names) == len(default_arg_values) and
+        not isinstance(default_arg_values[0], core._DoFnParam) and
+        default_arg_values[0] is not core.DoFn.BundleFinalizerParam):
+      # The implicit element occupies the first slot even if it has a default.
+      default_arg_values = default_arg_values[1:]
     args_to_pick = len(arg_names) - len(default_arg_values) - 1
     # Positional argument values for process(), with placeholders for special
     # values such as the element, timestamp, etc.
@@ -730,42 +734,45 @@ def _get_arg_placeholders(
 
   # Fill the OtherPlaceholders for context, key, window or timestamp
   remaining_args_iter = iter(input_args[args_to_pick:])
-  for a, d in zip(arg_names[-len(default_arg_values):], default_arg_values):
-    if core.DoFn.ElementParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.KeyParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.WindowParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.WindowedValueParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.TimestampParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.PaneInfoParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif core.DoFn.SideInputParam == d:
-      # If no more args are present then the value must be passed via kwarg
-      try:
-        args_with_placeholders.append(next(remaining_args_iter))
-      except StopIteration:
-        if a not in input_kwargs:
-          raise ValueError("Value for sideinput %s not provided" % a)
-    elif isinstance(d, core.DoFn.StateParam):
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif isinstance(d, core.DoFn.TimerParam):
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif isinstance(d, type) and core.DoFn.BundleFinalizerParam == d:
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif isinstance(d, core.DoFn.BundleContextParam):
-      args_with_placeholders.append(ArgPlaceholder(d))
-    elif isinstance(d, core.DoFn.SetupContextParam):
-      args_with_placeholders.append(ArgPlaceholder(d))
-    else:
-      # If no more args are present then the value must be passed via kwarg
-      try:
-        args_with_placeholders.append(next(remaining_args_iter))
-      except StopIteration:
-        pass
+  if default_arg_values:
+    for a, d in zip(arg_names[-len(default_arg_values):], default_arg_values):
+      if core.DoFn.ElementParam == d:
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.ElementParam))
+      elif core.DoFn.KeyParam == d:
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.KeyParam))
+      elif core.DoFn.WindowParam == d:
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.WindowParam))
+      elif core.DoFn.WindowedValueParam == d:
+        args_with_placeholders.append(
+            ArgPlaceholder(core.DoFn.WindowedValueParam))
+      elif core.DoFn.TimestampParam == d:
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.TimestampParam))
+      elif core.DoFn.PaneInfoParam == d:
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.PaneInfoParam))
+      elif core.DoFn.SideInputParam == d:
+        # If no more args are present then the value must be passed via kwarg
+        try:
+          args_with_placeholders.append(next(remaining_args_iter))
+        except StopIteration:
+          if a not in input_kwargs:
+            raise ValueError("Value for sideinput %s not provided" % a)
+      elif isinstance(d, core.DoFn.StateParam):
+        args_with_placeholders.append(ArgPlaceholder(d))
+      elif isinstance(d, core.DoFn.TimerParam):
+        args_with_placeholders.append(ArgPlaceholder(d))
+      elif isinstance(d, type) and core.DoFn.BundleFinalizerParam == d:
+        args_with_placeholders.append(
+            ArgPlaceholder(core.DoFn.BundleFinalizerParam))
+      elif isinstance(d, core.DoFn.BundleContextParam):
+        args_with_placeholders.append(ArgPlaceholder(d))
+      elif isinstance(d, core.DoFn.SetupContextParam):
+        args_with_placeholders.append(ArgPlaceholder(d))
+      else:
+        # If no more args are present then the value must be passed via kwarg
+        try:
+          args_with_placeholders.append(next(remaining_args_iter))
+        except StopIteration:
+          pass
   args_with_placeholders.extend(list(remaining_args_iter))
 
   # Stash the list of placeholder positions for performance
@@ -851,18 +858,17 @@ class PerWindowInvoker(DoFnInvoker):
       additional_args=None,
       additional_kwargs=None):
     # type: (...) -> Iterable[SplitResultResidual]
-    if not additional_args:
-      additional_args = []
-    if not additional_kwargs:
-      additional_kwargs = {}
-
     self.context.set_element(windowed_value)
     # Call for the process function for each window if has windowed side inputs
     # or if the process accesses the window parameter. We can just call it once
     # otherwise as none of the arguments are changing
 
-    residuals = []
     if self.is_splittable:
+      if not additional_args:
+        additional_args = []
+      if not additional_kwargs:
+        additional_kwargs = {}
+      residuals = []
       if restriction is None:
         # This may be a SDF invoked as an ordinary DoFn on runners that don't
         # understand SDF.  See, e.g. BEAM-11472.
@@ -882,8 +888,10 @@ class PerWindowInvoker(DoFnInvoker):
                 windowed_value, additional_kwargs, i):
               break
             residual = self._invoke_process_per_window(
-                WindowedValue(
-                    windowed_value.value, windowed_value.timestamp, (w, )),
+                windowed_value_create(
+                    windowed_value.value,
+                    windowed_value.timestamp_micros, (w, ),
+                    windowed_value.pane_info),
                 additional_args,
                 additional_kwargs)
             if residual:
@@ -903,17 +911,20 @@ class PerWindowInvoker(DoFnInvoker):
           self.current_window_index = None
           self.threadsafe_restriction_tracker = None
           self.threadsafe_watermark_estimator = None
+      return residuals
     elif self.has_windowed_inputs and len(windowed_value.windows) != 1:
       for w in windowed_value.windows:
         self._invoke_process_per_window(
-            WindowedValue(
-                windowed_value.value, windowed_value.timestamp, (w, )),
+            windowed_value_create(
+                windowed_value.value,
+                windowed_value.timestamp_micros, (w, ),
+                windowed_value.pane_info),
             additional_args,
             additional_kwargs)
     else:
       self._invoke_process_per_window(
           windowed_value, additional_args, additional_kwargs)
-    return residuals
+    return ()
 
   def invoke_process_batch(
       self,
@@ -986,7 +997,7 @@ class PerWindowInvoker(DoFnInvoker):
       additional_kwargs,
   ):
     # type: (...) -> Optional[SplitResultResidual]
-    if self.has_cached_window_args:
+    if self.has_cached_window_args and not additional_args:
       args_for_process, kwargs_for_process = (
           self.args_for_process, self.kwargs_for_process)
     else:
@@ -996,10 +1007,11 @@ class PerWindowInvoker(DoFnInvoker):
       else:
         window = GlobalWindow()
       side_inputs = [si[window] for si in self.side_inputs]
-      side_inputs.extend(additional_args)
+      if additional_args:
+        side_inputs.extend(additional_args)
       args_for_process, kwargs_for_process = util.insert_values_in_args(
           self.args_for_process, self.kwargs_for_process, side_inputs)
-      if not self.recalculate_window_args:
+      if not self.recalculate_window_args and not additional_args:
         self.args_for_process, self.kwargs_for_process = (
             args_for_process, kwargs_for_process)
         self.has_cached_window_args = True
@@ -1017,17 +1029,17 @@ class PerWindowInvoker(DoFnInvoker):
             'instead, got \'%s\'.') % (windowed_value.value, ))
 
     for i, p in self.placeholders_for_process:
-      if core.DoFn.ElementParam == p:
+      if p is core.DoFn.ElementParam:
         args_for_process[i] = windowed_value.value
-      elif core.DoFn.KeyParam == p:
+      elif p is core.DoFn.KeyParam:
         args_for_process[i] = key
-      elif core.DoFn.WindowParam == p:
+      elif p is core.DoFn.WindowParam:
         args_for_process[i] = window
-      elif core.DoFn.WindowedValueParam == p:
+      elif p is core.DoFn.WindowedValueParam:
         args_for_process[i] = windowed_value
-      elif core.DoFn.TimestampParam == p:
+      elif p is core.DoFn.TimestampParam:
         args_for_process[i] = windowed_value.timestamp
-      elif core.DoFn.PaneInfoParam == p:
+      elif p is core.DoFn.PaneInfoParam:
         args_for_process[i] = windowed_value.pane_info
       elif isinstance(p, core.DoFn.StateParam):
         assert self.user_state_context is not None
@@ -1042,12 +1054,14 @@ class PerWindowInvoker(DoFnInvoker):
                 window,
                 windowed_value.timestamp,
                 windowed_value.pane_info))
-      elif core.DoFn.BundleFinalizerParam == p:
+      elif p is core.DoFn.BundleFinalizerParam:
         args_for_process[i] = self.bundle_finalizer_param
       elif isinstance(p, core.DoFn.BundleContextParam):
         args_for_process[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process = kwargs_for_process or {}
 
@@ -1115,17 +1129,17 @@ class PerWindowInvoker(DoFnInvoker):
         self.has_cached_window_batch_args = True
 
     for i, p in self.placeholders_for_process_batch:
-      if core.DoFn.ElementParam == p:
+      if p is core.DoFn.ElementParam:
         args_for_process_batch[i] = windowed_batch.values
-      elif core.DoFn.KeyParam == p:
+      elif p is core.DoFn.KeyParam:
         raise NotImplementedError(
             'https://github.com/apache/beam/issues/21653: Per-key process_batch'
         )
-      elif core.DoFn.WindowParam == p:
+      elif p is core.DoFn.WindowParam:
         args_for_process_batch[i] = window
-      elif core.DoFn.TimestampParam == p:
+      elif p is core.DoFn.TimestampParam:
         args_for_process_batch[i] = windowed_batch.timestamp
-      elif core.DoFn.PaneInfoParam == p:
+      elif p is core.DoFn.PaneInfoParam:
         assert isinstance(windowed_batch, HomogeneousWindowedBatch)
         args_for_process_batch[i] = windowed_batch.pane_info
       elif isinstance(p, core.DoFn.StateParam):
@@ -1140,6 +1154,8 @@ class PerWindowInvoker(DoFnInvoker):
         args_for_process_batch[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process_batch[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process_batch = kwargs_for_process_batch or {}
 
@@ -1707,14 +1723,22 @@ class _OutputHandler(OutputHandler):
             (object_type, results))
 
     if results is None:
-      results = []
+      if self.per_element_output_counter is not None:
+        self.per_element_output_counter.add_input(0)
+      return
 
     # TODO(https://github.com/apache/beam/issues/20404): Verify that the
     #  results object is a valid iterable type if
     #  performance_runtime_type_check is active, without harming performance
     output_element_count = 0
     for result in results:
-      tag, result = self._handle_tagged_output(result)
+      if isinstance(result, TaggedOutput):
+        tag = result.tag
+        if not isinstance(tag, str):
+          raise TypeError('In %s, tag %s is not a string' % (self, tag))
+        result = result.value
+      else:
+        tag = None
 
       if not self._process_yields_batches:
         # process yields elements
@@ -1761,11 +1785,22 @@ class _OutputHandler(OutputHandler):
     then dispatched to the appropriate indexed output.
     """
     if results is None:
-      results = []
+      if self.per_element_output_counter is not None:
+        self.per_element_output_counter.add_input(0)
+      return
 
     output_element_count = 0
+    empty_windowed_value = (
+        windowed_input_batch.as_empty_windowed_value()
+        if self._process_batch_yields_elements else None)
     for result in results:
-      tag, result = self._handle_tagged_output(result)
+      if isinstance(result, TaggedOutput):
+        tag = result.tag
+        if not isinstance(tag, str):
+          raise TypeError('In %s, tag %s is not a string' % (self, tag))
+        result = result.value
+      else:
+        tag = None
 
       if not self._process_batch_yields_elements:
         # process_batch yields batches
@@ -1791,7 +1826,7 @@ class _OutputHandler(OutputHandler):
         assert isinstance(windowed_input_batch, HomogeneousWindowedBatch)
 
         windowed_value = self._maybe_propagate_windowing_info(
-            windowed_input_batch.as_empty_windowed_value(), result)
+            empty_windowed_value, result)
 
         output_element_count += 1
 
@@ -1822,14 +1857,6 @@ class _OutputHandler(OutputHandler):
 
     else:
       return windowed_input_element.with_value(result)
-
-  def _handle_tagged_output(self, result):
-    if isinstance(result, TaggedOutput):
-      tag = result.tag
-      if not isinstance(tag, str):
-        raise TypeError('In %s, tag %s is not a string' % (self, tag))
-      return tag, result.value
-    return None, result
 
   def _write_value_to_tag(self, tag, windowed_value, watermark_estimator):
     if watermark_estimator is not None:

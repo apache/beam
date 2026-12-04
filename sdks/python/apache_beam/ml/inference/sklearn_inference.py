@@ -69,6 +69,19 @@ def _load_model(model_uri, file_type):
   raise AssertionError('Unsupported serialization type.')
 
 
+def _check_single_output(predictions: Any):
+  """Raises an error if model.predict() returned several outputs."""
+  # predict() returns a tuple of arrays, e.g. (means, stds), for inference_args
+  # such as return_std=True. Splitting that into one result per example would
+  # mix up the outputs, so ask for an inference_fn that handles them instead.
+  if isinstance(predictions, tuple):
+    raise ValueError(
+        f'model.predict() returned a tuple of {len(predictions)} outputs '
+        'instead of one prediction per example. This happens with '
+        'inference_args such as return_std=True. To use these outputs, pass '
+        'an inference_fn that returns one prediction per example.')
+
+
 def _default_numpy_inference_fn(
     model: BaseEstimator,
     batch: Sequence[numpy.ndarray],
@@ -76,7 +89,9 @@ def _default_numpy_inference_fn(
   inference_args = {} if not inference_args else inference_args
   # vectorize data for better performance
   vectorized_batch = numpy.stack(batch, axis=0)
-  return model.predict(vectorized_batch, **inference_args)
+  predictions = model.predict(vectorized_batch, **inference_args)
+  _check_single_output(predictions)
+  return predictions
 
 
 class SklearnModelHandlerNumpy(ModelHandler[numpy.ndarray,
@@ -126,12 +141,14 @@ class SklearnModelHandlerNumpy(ModelHandler[numpy.ndarray,
       model_copies: The exact number of models that you would like loaded
         onto your machine. This can be useful if you exactly know your CPU or
         GPU capacity and want to maximize resource utilization.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
     """
@@ -207,9 +224,13 @@ def _default_pandas_inference_fn(
     model: BaseEstimator,
     batch: Sequence[pandas.DataFrame],
     inference_args: Optional[dict[str, Any]] = None) -> Any:
+  inference_args = {} if not inference_args else inference_args
   # vectorize data for better performance
   vectorized_batch = pandas.concat(batch, axis=0)
-  predictions = model.predict(vectorized_batch)
+  predictions = model.predict(vectorized_batch, **inference_args)
+  _check_single_output(predictions)
+  if len(batch) == vectorized_batch.shape[0]:
+    return predictions, batch
   splits = [
       vectorized_batch.iloc[[i]] for i in range(vectorized_batch.shape[0])
   ]
@@ -266,12 +287,14 @@ class SklearnModelHandlerPandas(ModelHandler[pandas.DataFrame,
       model_copies: The exact number of models that you would like loaded
         onto your machine. This can be useful if you exactly know your CPU or
         GPU capacity and want to maximize resource utilization.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
     """
