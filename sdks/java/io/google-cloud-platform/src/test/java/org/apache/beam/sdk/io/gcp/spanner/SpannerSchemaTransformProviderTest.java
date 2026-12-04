@@ -290,7 +290,13 @@ public class SpannerSchemaTransformProviderTest {
             "columns",
             "index",
             "batching",
-            "error_handling"),
+            "error_handling",
+            "timestamp_bound_mode",
+            "read_timestamp",
+            "staleness",
+            "time_unit",
+            "host",
+            "emulator_host"),
         spannerProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));

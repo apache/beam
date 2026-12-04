@@ -23,11 +23,18 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.cloud.ServiceFactory;
+import com.google.cloud.Timestamp;
+import com.google.cloud.spanner.Spanner;
+import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Struct;
+import com.google.cloud.spanner.TimestampBound;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
@@ -51,6 +58,7 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** A provider for reading from Cloud Spanner using a Schema Transform Provider. */
@@ -134,6 +142,20 @@ public class SpannerReadSchemaTransformProvider
         + "        batching: false\n"
         + "        ...\n"
         + "\n"
+        + "By default, reads are strong: they see all data committed before the read started. To "
+        + "read the data as of a point in time, or to trade some freshness for lower read latency, "
+        + "set a <a href=\"https://cloud.google.com/spanner/docs/timestamp-bounds\">timestamp "
+        + "bound</a> with timestamp_bound_mode READ_TIMESTAMP (and read_timestamp) or "
+        + "EXACT_STALENESS (and staleness and time_unit). For example, to read the data as it was "
+        + "15 seconds ago: ::\n"
+        + "\n"
+        + "    - type: ReadFromSpanner\n"
+        + "      config:\n"
+        + "        timestamp_bound_mode: EXACT_STALENESS\n"
+        + "        staleness: 15\n"
+        + "        time_unit: SECONDS\n"
+        + "        ...\n"
+        + "\n"
         + "Note: See <a href=\""
         + "https://beam.apache.org/releases/javadoc/current/org/apache/beam/sdk/io/gcp/spanner/SpannerIO.html\">"
         + "SpannerIO</a> for more advanced information.";
@@ -141,16 +163,21 @@ public class SpannerReadSchemaTransformProvider
 
   static class SpannerSchemaTransformRead extends SchemaTransform implements Serializable {
     private final SpannerReadSchemaTransformConfiguration configuration;
+    private @Nullable ServiceFactory<Spanner, SpannerOptions> serviceFactory = null;
 
     SpannerSchemaTransformRead(SpannerReadSchemaTransformConfiguration configuration) {
       configuration.validate();
       this.configuration = configuration;
     }
 
-    @Override
-    public PCollectionRowTuple expand(PCollectionRowTuple input) {
-      checkNotNull(input, "Input to SpannerReadSchemaTransform cannot be null.");
-      boolean handleErrors = ErrorHandling.hasOutput(configuration.getErrorHandling());
+    @VisibleForTesting
+    void setServiceFactory(ServiceFactory<Spanner, SpannerOptions> serviceFactory) {
+      this.serviceFactory = serviceFactory;
+    }
+
+    /** Builds the {@link SpannerIO.Read} that this transform applies, from its configuration. */
+    @VisibleForTesting
+    SpannerIO.Read buildRead() {
       SpannerIO.Read read =
           SpannerIO.readWithSchema()
               .withProjectId(configuration.getProjectId())
@@ -168,7 +195,29 @@ public class SpannerReadSchemaTransformProvider
       if (Boolean.FALSE.equals(configuration.getBatching())) {
         read = read.withBatching(false);
       }
-      PCollection<Struct> spannerRows = input.getPipeline().apply(read);
+      TimestampBound timestampBound = configuration.toTimestampBound();
+      if (timestampBound != null) {
+        read = read.withTimestampBound(timestampBound);
+      }
+      String host = configuration.getHost();
+      if (!Strings.isNullOrEmpty(host)) {
+        read = read.withHost(host);
+      }
+      String emulatorHost = configuration.getEmulatorHost();
+      if (!Strings.isNullOrEmpty(emulatorHost)) {
+        read = read.withEmulatorHost(emulatorHost);
+      }
+      if (serviceFactory != null) {
+        read = read.withServiceFactory(serviceFactory);
+      }
+      return read;
+    }
+
+    @Override
+    public PCollectionRowTuple expand(PCollectionRowTuple input) {
+      checkNotNull(input, "Input to SpannerReadSchemaTransform cannot be null.");
+      boolean handleErrors = ErrorHandling.hasOutput(configuration.getErrorHandling());
+      PCollection<Struct> spannerRows = input.getPipeline().apply(buildRead());
       Schema schema = spannerRows.getSchema();
 
       PCollectionTuple outputTuple =
@@ -267,6 +316,18 @@ public class SpannerReadSchemaTransformProvider
 
       public abstract Builder setErrorHandling(ErrorHandling errorHandling);
 
+      public abstract Builder setTimestampBoundMode(String timestampBoundMode);
+
+      public abstract Builder setReadTimestamp(String readTimestamp);
+
+      public abstract Builder setStaleness(Long staleness);
+
+      public abstract Builder setTimeUnit(String timeUnit);
+
+      public abstract Builder setHost(String host);
+
+      public abstract Builder setEmulatorHost(String emulatorHost);
+
       public abstract SpannerReadSchemaTransformConfiguration build();
     }
 
@@ -295,6 +356,111 @@ public class SpannerReadSchemaTransformProvider
         checkArgument(
             this.getColumns() == null || this.getColumns().isEmpty(),
             invalidConfigMessage + "Columns should not be specified when using a query.");
+      }
+      toTimestampBound();
+    }
+
+    /**
+     * Returns the {@link TimestampBound} described by timestamp_bound_mode, read_timestamp,
+     * staleness and time_unit, or null if timestamp_bound_mode isn't set.
+     *
+     * @throws IllegalArgumentException if those fields don't describe a valid timestamp bound.
+     */
+    @Nullable
+    TimestampBound toTimestampBound() {
+      String invalidConfigMessage = "Invalid Cloud Spanner Read configuration: ";
+      String modeName = this.getTimestampBoundMode();
+      String readTimestamp = this.getReadTimestamp();
+      Long staleness = this.getStaleness();
+      String timeUnit = this.getTimeUnit();
+      if (modeName == null) {
+        checkArgument(
+            readTimestamp == null && staleness == null && timeUnit == null,
+            invalidConfigMessage
+                + "timestamp_bound_mode must be set when read_timestamp, staleness or time_unit "
+                + "is set.");
+        return null;
+      }
+      TimestampBound.Mode mode = parseEnum(TimestampBound.Mode.class, modeName);
+      checkArgument(
+          mode != null,
+          invalidConfigMessage
+              + "timestamp_bound_mode must be one of STRONG, READ_TIMESTAMP or EXACT_STALENESS, "
+              + "but was '%s'.",
+          modeName);
+      switch (mode) {
+        case STRONG:
+          checkArgument(
+              readTimestamp == null && staleness == null && timeUnit == null,
+              invalidConfigMessage
+                  + "read_timestamp, staleness and time_unit must not be set when "
+                  + "timestamp_bound_mode is STRONG.");
+          return TimestampBound.strong();
+        case READ_TIMESTAMP:
+          checkArgument(
+              readTimestamp != null,
+              invalidConfigMessage
+                  + "read_timestamp must be set when timestamp_bound_mode is READ_TIMESTAMP.");
+          checkArgument(
+              staleness == null && timeUnit == null,
+              invalidConfigMessage
+                  + "staleness and time_unit must not be set when timestamp_bound_mode is "
+                  + "READ_TIMESTAMP.");
+          Timestamp timestamp;
+          try {
+            timestamp = Timestamp.parseTimestamp(readTimestamp);
+          } catch (RuntimeException e) {
+            throw new IllegalArgumentException(
+                invalidConfigMessage
+                    + "read_timestamp must be an RFC 3339 timestamp, for example "
+                    + "2024-01-01T00:00:00Z, but was '"
+                    + readTimestamp
+                    + "'.",
+                e);
+          }
+          return TimestampBound.ofReadTimestamp(timestamp);
+        case EXACT_STALENESS:
+          checkArgument(
+              staleness != null && timeUnit != null,
+              invalidConfigMessage
+                  + "staleness and time_unit must be set when timestamp_bound_mode is "
+                  + "EXACT_STALENESS.");
+          checkArgument(
+              readTimestamp == null,
+              invalidConfigMessage
+                  + "read_timestamp must not be set when timestamp_bound_mode is "
+                  + "EXACT_STALENESS.");
+          checkArgument(
+              staleness >= 0,
+              invalidConfigMessage + "staleness must not be negative, but was %s.",
+              staleness);
+          TimeUnit unit = parseEnum(TimeUnit.class, timeUnit);
+          checkArgument(
+              unit != null,
+              invalidConfigMessage
+                  + "time_unit must be one of NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, "
+                  + "MINUTES, HOURS or DAYS, but was '%s'.",
+              timeUnit);
+          return TimestampBound.ofExactStaleness(staleness, unit);
+        default:
+          // MAX_STALENESS and MIN_READ_TIMESTAMP are only valid for single-use reads, but
+          // SpannerIO reads in a (batch) read-only transaction, which rejects them.
+          throw new IllegalArgumentException(
+              invalidConfigMessage
+                  + "timestamp_bound_mode "
+                  + mode
+                  + " is not supported: Cloud Spanner allows it only for single-use reads, and "
+                  + "SpannerIO reads in a read-only transaction. Use STRONG, READ_TIMESTAMP or "
+                  + "EXACT_STALENESS.");
+      }
+    }
+
+    @Nullable
+    private static <T extends Enum<T>> T parseEnum(Class<T> enumClass, String name) {
+      try {
+        return Enum.valueOf(enumClass, name.toUpperCase(Locale.ROOT));
+      } catch (IllegalArgumentException e) {
+        return null;
       }
     }
 
@@ -339,6 +505,46 @@ public class SpannerReadSchemaTransformProvider
     @SchemaFieldDescription("This option specifies whether and where to output unwritable rows.")
     @Nullable
     public abstract ErrorHandling getErrorHandling();
+
+    @SchemaFieldDescription(
+        "How Cloud Spanner chooses the timestamp to read at: STRONG (reads all data committed "
+            + "before the read started), READ_TIMESTAMP (reads at read_timestamp) or "
+            + "EXACT_STALENESS (reads at the time staleness time_unit before the read started). "
+            + "Defaults to STRONG. MAX_STALENESS and MIN_READ_TIMESTAMP aren't supported, since "
+            + "Spanner allows them only for single-use reads. See "
+            + "https://cloud.google.com/spanner/docs/timestamp-bounds.")
+    @Nullable
+    public abstract String getTimestampBoundMode();
+
+    @SchemaFieldDescription(
+        "The timestamp to read at, in RFC 3339 format, for example 2024-01-01T00:00:00Z. "
+            + "Required when timestamp_bound_mode is READ_TIMESTAMP, and only allowed then.")
+    @Nullable
+    public abstract String getReadTimestamp();
+
+    @SchemaFieldDescription(
+        "How stale the read is, in time_unit. Required when timestamp_bound_mode is "
+            + "EXACT_STALENESS, and only allowed then.")
+    @Nullable
+    public abstract Long getStaleness();
+
+    @SchemaFieldDescription(
+        "The unit of staleness: NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, MINUTES, HOURS "
+            + "or DAYS. Required when timestamp_bound_mode is EXACT_STALENESS, and only allowed "
+            + "then.")
+    @Nullable
+    public abstract String getTimeUnit();
+
+    @SchemaFieldDescription(
+        "The Cloud Spanner host to connect to. Defaults to https://batch-spanner.googleapis.com/.")
+    @Nullable
+    public abstract String getHost();
+
+    @SchemaFieldDescription(
+        "The host and port of a Cloud Spanner emulator to read from instead of Cloud Spanner, "
+            + "for example localhost:9010.")
+    @Nullable
+    public abstract String getEmulatorHost();
   }
 
   @Override
