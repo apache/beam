@@ -163,6 +163,7 @@ public class MapElements<InputT, OutputT>
       receiver.output(mapFn.apply(element));
     }
 
+    // Optimized path that runner can take advantage of to keep fusion call chains short.
     @Override
     public WindowedValue<OutputT> processElementDirect(WindowedValue<InputT> elem)
         throws Exception {

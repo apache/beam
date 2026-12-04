@@ -215,6 +215,7 @@ public class Filter<T> extends PTransform<PCollection<T>, PCollection<T>> {
       }
     }
 
+    // Optimized path that runner can take advantage of to keep fusion call chains short.
     @Override
     public @Nullable WindowedValue<T> processElementDirect(WindowedValue<T> elem) throws Exception {
       return pred.apply(elem.getValue()) ? elem : null;
