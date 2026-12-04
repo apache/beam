@@ -700,12 +700,19 @@ class SimpleInvoker(DoFnInvoker):
         windowed_batch, self.process_batch_method(windowed_batch.values))
 
 
+class _UnfilledArg(object):
+  """A process() argument with a default that no positional value filled."""
+  def __init__(self, name, default):
+    self.name = name
+    self.default = default
+
+
 def _get_arg_placeholders(
     method: MethodWrapper,
     input_args: Optional[List[Any]],
     input_kwargs: Optional[Dict[str, any]]):
   input_args = input_args if input_args else []
-  input_kwargs = input_kwargs if input_kwargs else {}
+  input_kwargs = dict(input_kwargs) if input_kwargs else {}
 
   arg_names = method.args
   default_arg_values = method.defaults
@@ -772,8 +779,23 @@ def _get_arg_placeholders(
         try:
           args_with_placeholders.append(next(remaining_args_iter))
         except StopIteration:
-          pass
+          args_with_placeholders.append(_UnfilledArg(a, d))
   args_with_placeholders.extend(list(remaining_args_iter))
+
+  # Trailing unfilled arguments are left to Python. Earlier ones get their
+  # keyword or default value, so that later placeholders keep their positions.
+  while args_with_placeholders and isinstance(args_with_placeholders[-1],
+                                              _UnfilledArg):
+    args_with_placeholders.pop()
+  filled_args = []
+  for x in args_with_placeholders:
+    if not isinstance(x, _UnfilledArg):
+      filled_args.append(x)
+    elif x.name not in input_kwargs:
+      filled_args.append(x.default)
+    elif not isinstance(input_kwargs[x.name], util.ArgumentPlaceholder):
+      filled_args.append(input_kwargs.pop(x.name))
+  args_with_placeholders = filled_args
 
   # Stash the list of placeholder positions for performance
   placeholders = [(i, x.placeholder)
