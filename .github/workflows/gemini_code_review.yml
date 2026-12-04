@@ -90,6 +90,7 @@ jobs:
         if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/checkout@v7
         with:
+          ref: 'master'
           path: repo
           fetch-depth: 50
           persist-credentials: false
