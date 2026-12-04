@@ -52,7 +52,7 @@ concurrency:
 jobs:
   update_ml_dependency_bounds:
     if: github.event_name == 'workflow_dispatch' || github.repository == 'apache/beam'
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: ubuntu-latest
     name: Update ML Dependency Bounds
     timeout-minutes: 30
     steps:
@@ -60,22 +60,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup environment
-        uses: $/.github/actions/setup-environment-action
+      - name: Setup Python
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
-          # The script does not use tox.
-          tox-cache: false
+          python-version: '3.11'
       - name: Install script dependencies
         run: pip install packaging pyyaml pytest
-      - name: Install gh cli
-        uses: $/.github/actions/setup-gh-cli-linux
       - name: Check for an open pull request from this workflow
         id: existing_pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          existingPr=$(gh pr list --state open --limit 5 \
+          existingPr=$(gh pr list --state open --limit 50 \
             --search 'is:pr is:open in:title "Update ML dependency bounds"' \
             --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository | not)] | .[0].number // empty')
@@ -130,13 +126,17 @@ jobs:
           PR_BRANCH: ${{ steps.create_pr.outputs.branch }}
         run: |
           # Pick up current and future PostCommit workflows whose name mentions
-          # Python, so this list does not need hand updates.
-          mapfile -t workflows < <(gh workflow list --all --json name,path,state \
-            --jq '.[] | select(.state=="active") | select(.name | test("(?i)python")) | select(.name | test("(?i)post\\s*commit")) | .path')
-          if [ ${#workflows[@]} -eq 0 ]; then
-            echo "No matching Python PostCommit workflows found"
-            exit 0
+          # Python, so this list does not need hand updates. The With RC job
+          # tests pre-release dependencies, not the bounds changed here.
+          # gh api --paginate is used because gh workflow list stops at 50.
+          workflows_out=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" \
+            --jq '.workflows[] | select(.state=="active") | select(.name | test("(?i)python")) | select(.name | test("(?i)post\\s*commit")) | select(.name | test("(?i)with\\s*rc") | not) | .path')
+          if [ -z "$workflows_out" ]; then
+            echo "::error::No matching Python PostCommit workflows found"
+            exit 1
           fi
+          mapfile -t workflows <<< "$workflows_out"
           for wf in "${workflows[@]}"; do
             echo "Triggering $wf on $PR_BRANCH"
             gh workflow run "$wf" --ref "$PR_BRANCH" || \

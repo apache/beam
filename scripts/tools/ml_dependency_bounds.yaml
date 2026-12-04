@@ -37,6 +37,10 @@
 #   hold_reason    Reported when the site cannot move.
 #   follow         The id of an earlier site. The requirement becomes the
 #                  newest minor window that fits inside that site's upper bound.
+#                  The site holds until pypi (and companion, if set) has a
+#                  stable release at the start of that window.
+#   companion      Optional PyPI project that must also have a release in the
+#                  followed window, for example tf-keras for TensorFlow.
 #   floor          Raise only the lower bound to the newest stable minor.
 #   rename         Key in "renames" for tox envs and Gradle tasks that carry
 #                  the window's factor (for example 214 for torch 2.14).
@@ -187,12 +191,13 @@ sites:
     occurrence: 2
     role: high
     follow: setup_tensorflow_ml_base_core
+    companion: tf-keras
     rename: tensorflow
 
   - id: tox_tf_keras_high
     file: sdks/python/tox.ini
     package: tf-keras
-    pypi: tensorflow
+    pypi: tf-keras
     section: '(?ms)^\[testenv:py\d+-tensorflow-\{[^}]+\}\](?:(?!^\[).)*'
     pattern: '^[ \t]+[0-9]+: (?P<req>tf-keras>=[0-9.]+,<[0-9.]+)'
     occurrence: 2
@@ -216,7 +221,6 @@ sites:
     section: "(?s)'transformers':\\s*\\[.*?\\]"
     pattern: '(?<![\w-])(?P<req>transformers>=[0-9.]+,!=[0-9.*]+,<[0-9.]+)'
     role: high
-    allow_major: true
 
   - id: tox_transformers_latest
     file: sdks/python/tox.ini

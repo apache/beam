@@ -57,6 +57,11 @@ the high factor is a version number (for example `pytorch-214` →
 When a site cannot move, the PR body lists it under **Held** with the reason
 from the config (or a generated major-cap / major-crossing reason).
 
+The TensorFlow high tox window also waits for `tf-keras`. A `tf-keras` 2.N
+release usually lands days after TensorFlow 2.N and requires that TensorFlow
+minor, so the window (and its tox/Gradle names) stays until PyPI has the
+matching `tf-keras` minor.
+
 `tokenizers` is capped because the CLIP tokenizer still passes `cls=` into
 `RobertaProcessing` (see the comment in `sdks/python/setup.py`). It shares
 `ml_base_core` with `transformers`. If a transformers bump would need a newer
@@ -66,9 +71,11 @@ tokenizers, hold the transformers bump instead of raising the tokenizers cap.
 
 `.github/workflows/update_ml_dependency_bounds.yml` runs weekly (and on
 `workflow_dispatch`), only on `apache/beam`. It runs the unit tests, then the
-script, then opens one PR titled `Update ML dependency bounds`. If such a PR
-is already open, the run is skipped so reviewer edits on that branch are not
-overwritten.
+script, then opens one PR titled `Update ML dependency bounds` and dispatches
+the Python PostCommit workflows on its branch (all active workflows whose name
+contains "Python" and "PostCommit", except the "With RC" pre-release job). If
+such a PR is already open, the run is skipped so reviewer edits on that branch
+are not overwritten.
 
 ## Local commands
 
@@ -81,9 +88,12 @@ python scripts/tools/update_ml_dependency_bounds.py --dry-run
 
 ```text
 This PR was created by automation and has not been reviewed by a human yet.
-By default GitHub Actions does not run the usual PR tests on this branch.
+The workflow dispatches the Python PostCommit workflows on this branch, but
+GitHub Actions does not run the pull_request PreCommit checks (for example
+PreCommit Python and PreCommit Python ML) by default.
 To review: (1) check the bound changes look right, (2) close and reopen the
-PR so tests run, (3) approve/merge only if tests pass.
+PR so the PreCommit checks run, (3) approve/merge only if the PostCommit and
+PreCommit checks pass.
 
 How this bot edits requirements:
 https://github.com/apache/beam/blob/master/scripts/tools/README_ml_dependency_bounds.md
