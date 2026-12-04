@@ -78,6 +78,13 @@ func TestOpenSeekable(t *testing.T) {
 	if _, err := opener.OpenSeekable(ctx, filename+"-missing"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing file error=%v", err)
 	}
+	directory, err := opener.OpenSeekable(ctx, filepath.Dir(filename))
+	if directory != nil {
+		directory.Close()
+	}
+	if !errors.Is(err, filesystem.ErrNotSeekable) {
+		t.Errorf("directory open error=%v, want ErrNotSeekable", err)
+	}
 	if err := filesystem.Write(ctx, fs, filename+"-empty", nil); err != nil {
 		t.Fatal(err)
 	}

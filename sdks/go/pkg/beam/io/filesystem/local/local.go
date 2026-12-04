@@ -18,6 +18,7 @@ package local
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -49,8 +50,16 @@ func (f *fs) OpenRead(_ context.Context, filename string) (io.ReadCloser, error)
 	return os.Open(filename)
 }
 
-// OpenSeekable opens a local file for concurrent positional reads.
+// OpenSeekable opens a regular local file for concurrent positional reads.
+// The path must continue to refer to the same file while it is opened.
 func (f *fs) OpenSeekable(_ context.Context, filename string) (filesystem.ReaderAtCloser, error) {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", filesystem.ErrNotSeekable, filename)
+	}
 	return os.Open(filename)
 }
 
