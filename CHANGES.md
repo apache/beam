@@ -91,6 +91,7 @@
 ## I/Os
 
 * ClickHouseIO: added bounded SQL and partitioned table reads with schema-aware Row output (Java) ([#40048](https://github.com/apache/beam/issues/40048)).
+* (Go) Added optional positional reads to the local filesystem ([#39176](https://github.com/apache/beam/issues/39176)).
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
