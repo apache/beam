@@ -1969,29 +1969,39 @@ public class ElasticsearchIO {
     @VisibleForTesting
     static String createBulkApiEntity(DocToBulk spec, String document, int backendVersion)
         throws IOException {
+      if (document == null) {
+        throw new IOException("Document must not be null");
+      }
+
       String documentMetadata = "{}";
-      boolean isDelete = false;
+      final boolean isAppendOnly = Boolean.TRUE.equals(spec.getAppendOnly());
+      final String serializedDocument;
       if (spec.getIndexFn() != null
           || spec.getTypeFn() != null
           || spec.getIdFn() != null
           || spec.getRoutingFn() != null) {
-        // parse once and reused for efficiency
+        // Parse once as a single JSON object (with FAIL_ON_TRAILING_TOKENS) for metadata
+        // extraction and validation.
         JsonNode parsedDocument = OBJECT_MAPPER.readTree(document);
-        documentMetadata = getDocumentMetadata(spec, parsedDocument, backendVersion);
-        if (spec.getIsDeleteFn() != null) {
-          isDelete = spec.getIsDeleteFn().apply(parsedDocument);
+        if (parsedDocument == null || !parsedDocument.isObject()) {
+          throw new IOException("Document must be a single JSON object");
         }
-      }
-      final boolean isAppendOnly = Boolean.TRUE.equals(spec.getAppendOnly());
-
-      if (isDelete) {
-        checkState(!isAppendOnly, "No deletions allowed for append-only indices");
-        // delete request used for deleting a document
-        return String.format("{ \"delete\" : %s }%n", documentMetadata);
+        documentMetadata = getDocumentMetadata(spec, parsedDocument, backendVersion);
+        if (spec.getIsDeleteFn() != null && spec.getIsDeleteFn().apply(parsedDocument)) {
+          checkState(!isAppendOnly, "No deletions allowed for append-only indices");
+          // delete request used for deleting a document
+          return String.format("{ \"delete\" : %s }%n", documentMetadata);
+        }
+        serializedDocument =
+            containsLineBreak(document)
+                ? OBJECT_MAPPER.writeValueAsString(parsedDocument)
+                : document;
+      } else {
+        serializedDocument = validateAndCompactDocument(document);
       }
 
       if (isAppendOnly) {
-        return String.format("{ \"create\" : %s }%n%s%n", documentMetadata, document);
+        return String.format("{ \"create\" : %s }%n%s%n", documentMetadata, serializedDocument);
       }
 
       // index is an insert/upsert and update is a partial update (or insert if not
@@ -1999,14 +2009,14 @@ public class ElasticsearchIO {
       if (Boolean.TRUE.equals(spec.getUsePartialUpdate())) {
         return String.format(
             "{ \"update\" : %s }%n{ \"doc\" : %s, " + "\"doc_as_upsert\" : true }%n",
-            documentMetadata, document);
+            documentMetadata, serializedDocument);
       } else if (spec.getUpsertScript() != null) {
         return String.format(
             "{ \"update\" : %s }%n{ \"script\" : {\"source\": \"%s\", "
                 + "\"params\": %s}, \"upsert\" : %s, \"scripted_upsert\": true}%n",
-            documentMetadata, spec.getUpsertScript(), document, document);
+            documentMetadata, spec.getUpsertScript(), serializedDocument, serializedDocument);
       } else {
-        return String.format("{ \"index\" : %s }%n%s%n", documentMetadata, document);
+        return String.format("{ \"index\" : %s }%n%s%n", documentMetadata, serializedDocument);
       }
     }
 
