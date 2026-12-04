@@ -39,6 +39,7 @@ const configContents = `labels:
   reviewers: ["testReviewer5"]
   exclusionList: []
 fallbackReviewers: ["testReviewer5", "testReviewer1", "testReviewer3"] # List of committers to use when no label matches
+trustedContributors: ["TrustedUser1", "trustedUser2"]
 `;
 describe("ReviewerConfig", function () {
   before(function () {
@@ -248,6 +249,24 @@ describe("ReviewerConfig", function () {
         fallbackReviewers.find((reviewer) => reviewer === "testReviewer5"),
         "Fallback reviewers should only include testReviewer5"
       );
+    });
+  });
+
+  describe("trustedContributors", function () {
+    it("should return configured trustedContributors", function () {
+      const config = new ReviewerConfig(configPath);
+      assert.deepEqual(config.getTrustedContributors(), [
+        "TrustedUser1",
+        "trustedUser2",
+      ]);
+    });
+
+    it("should match trusted contributors case-insensitively", function () {
+      const config = new ReviewerConfig(configPath);
+      assert.equal(config.isTrustedContributor("trusteduser1"), true);
+      assert.equal(config.isTrustedContributor("TRUSTEDUSER2"), true);
+      assert.equal(config.isTrustedContributor("externalUser"), false);
+      assert.equal(config.isTrustedContributor(""), false);
     });
   });
 });

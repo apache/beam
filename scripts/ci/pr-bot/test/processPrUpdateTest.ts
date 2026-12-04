@@ -181,14 +181,14 @@ describe("processPrUpdate reconciliation", function () {
     assert.deepEqual(calls, ["processPull:103"]);
   });
 
-  it("records human reviewer and shifts attention on review_requested", async function () {
+  it("records human reviewer and shifts attention on review_requested by committer/trusted actor", async function () {
     const stateClient = new FakeStateClient({});
     const calls: string[] = [];
     const pull = {
       number: 104,
       draft: false,
       head: { sha: SHA_1 },
-      user: { login: "author" },
+      user: { login: "external-author" },
       labels: [{ name: "python" }],
       requested_reviewers: [{ login: "carol", type: "User" }],
     };
@@ -197,12 +197,14 @@ describe("processPrUpdate reconciliation", function () {
         id: 40,
         event: "review_requested",
         created_at: "2026-12-03T17:50:00Z",
+        actor: { login: "committer1", type: "User" },
         requested_reviewer: { login: "dependabot[bot]", type: "Bot" },
       },
       {
         id: 41,
         event: "review_requested",
         created_at: "2026-12-03T17:51:00Z",
+        actor: { login: "committer1", type: "User" },
         requested_reviewer: { login: "carol", type: "User" },
       },
     ];
@@ -214,6 +216,13 @@ describe("processPrUpdate reconciliation", function () {
       {
         nowMs: NOW,
         githubClient: makeFakeGitHubClient(events),
+        isAuthorizedActorFn: async (login) => login === "committer1",
+        removeRequestedReviewersFn: async () => {
+          calls.push("remove");
+        },
+        addPrCommentFn: async () => {
+          calls.push("comment");
+        },
         setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
           calls.push(`reviewers:${tracking?.lastProcessedEventId}`);
         },
@@ -229,6 +238,175 @@ describe("processPrUpdate reconciliation", function () {
     const saved = await stateClient.getPrState(104);
     assert.equal(saved.reviewersAssignedForLabels["python"], "carol");
     assert.deepEqual(calls, ["reviewers:41"]);
+  });
+
+  it("auto-unassigns direct reviewer requests from non-committers and posts one-time notice", async function () {
+    const stateClient = new FakeStateClient({});
+    const removed: string[][] = [];
+    const comments: string[] = [];
+    const calls: string[] = [];
+    const pull = {
+      number: 110,
+      draft: false,
+      head: { sha: SHA_1 },
+      user: { login: "external-author" },
+      labels: [{ name: "python" }],
+      requested_reviewers: [
+        { login: "carol", type: "User" },
+        { login: "dave", type: "User" },
+      ],
+    };
+    const events = [
+      {
+        id: 42,
+        event: "review_requested",
+        created_at: "2026-12-03T17:51:00Z",
+        actor: { login: "external-author", type: "User" },
+        requested_reviewer: { login: "carol", type: "User" },
+      },
+      {
+        id: 43,
+        event: "review_requested",
+        created_at: "2026-12-03T17:52:00Z",
+        actor: { login: "external-author", type: "User" },
+        requested_reviewer: { login: "dave", type: "User" },
+      },
+    ];
+
+    await reconcilePullUpdate(
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["carol"] }),
+      {
+        nowMs: NOW,
+        githubClient: makeFakeGitHubClient(events),
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removed.push(reviewers);
+        },
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        setNextActionReviewersFn: async () => {
+          calls.push("reviewers");
+        },
+        setNextActionAuthorFn: async () => {
+          calls.push("author");
+        },
+        processPullFn: async () => {
+          calls.push("processPull");
+        },
+      }
+    );
+
+    const saved = await stateClient.getPrState(110);
+    assert.deepEqual(removed, [["carol", "dave"]]);
+    assert.equal(comments.length, 1);
+    assert.equal(saved.commentedAboutDirectReviewerRequest, true);
+    assert.deepEqual(saved.reviewersAssignedForLabels, {});
+    assert.deepEqual(pull.requested_reviewers, []);
+    assert.deepEqual(calls, []);
+
+    // A second unauthorized request later should still unassign without re-commenting.
+    pull.requested_reviewers = [{ login: "eve", type: "User" }];
+    const laterEvents = [
+      ...events,
+      {
+        id: 44,
+        event: "review_requested",
+        created_at: "2026-12-03T18:05:00Z",
+        actor: { login: "external-author", type: "User" },
+        requested_reviewer: { login: "eve", type: "User" },
+      },
+    ];
+    await reconcilePullUpdate(
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["eve"] }),
+      {
+        nowMs: NOW + 10 * 60 * 1000,
+        githubClient: makeFakeGitHubClient(laterEvents),
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removed.push(reviewers);
+        },
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        setNextActionReviewersFn: async () => {
+          calls.push("reviewers");
+        },
+        setNextActionAuthorFn: async () => {
+          calls.push("author");
+        },
+        processPullFn: async () => {
+          calls.push("processPull");
+        },
+      }
+    );
+
+    assert.deepEqual(removed, [["carol", "dave"], ["eve"]]);
+    assert.equal(comments.length, 1);
+    assert.deepEqual(calls, []);
+  });
+
+  it("allows external author to re-request review from an already-assigned reviewer", async function () {
+    const stateClient = new FakeStateClient({
+      111: {
+        reviewersAssignedForLabels: { python: "carol" },
+        nextAction: "Author",
+        lastHeadSha: SHA_1,
+        lastProcessedEventId: 10,
+      },
+    });
+    const removed: string[][] = [];
+    const calls: string[] = [];
+    const pull = {
+      number: 111,
+      draft: false,
+      head: { sha: SHA_1 },
+      user: { login: "external-author" },
+      labels: [{ name: "python" }, { name: "Next Action: Author" }],
+      requested_reviewers: [{ login: "carol", type: "User" }],
+    };
+    const events = [
+      {
+        id: 45,
+        event: "review_requested",
+        created_at: "2026-12-03T17:55:00Z",
+        actor: { login: "external-author", type: "User" },
+        requested_reviewer: { login: "carol", type: "User" },
+      },
+    ];
+
+    await reconcilePullUpdate(
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["carol"] }),
+      {
+        nowMs: NOW,
+        githubClient: makeFakeGitHubClient(events),
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removed.push(reviewers);
+        },
+        addPrCommentFn: async () => {
+          calls.push("comment");
+        },
+        setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
+          calls.push(`reviewers:${tracking?.lastProcessedEventId}`);
+        },
+        setNextActionAuthorFn: async () => {
+          calls.push("author");
+        },
+        processPullFn: async () => {
+          calls.push("processPull");
+        },
+      }
+    );
+
+    assert.deepEqual(removed, []);
+    assert.deepEqual(calls, ["reviewers:45"]);
   });
 
   it("does not replay events predating lastActionAt (e.g. after waiting on author comment)", async function () {

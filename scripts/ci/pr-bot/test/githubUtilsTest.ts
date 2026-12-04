@@ -17,7 +17,14 @@
  */
 
 var assert = require("assert");
-const { hasLabel, requestPrReviewers } = require("../shared/githubUtils");
+const {
+  hasLabel,
+  isBotLogin,
+  isBotUser,
+  isCommitterOrTrustedContributor,
+  removeRequestedReviewers,
+  requestPrReviewers,
+} = require("../shared/githubUtils");
 
 describe("githubUtils", function () {
   describe("hasLabel()", function () {
@@ -105,6 +112,92 @@ describe("githubUtils", function () {
         mockClient
       );
       assert.deepEqual(requested, [["collaboratorReviewer"]]);
+    });
+  });
+
+  describe("removeRequestedReviewers()", function () {
+    it("should remove each reviewer best-effort via the GitHub client", async function () {
+      const removed: string[][] = [];
+      const mockClient = {
+        rest: {
+          pulls: {
+            removeRequestedReviewers: async ({
+              reviewers,
+            }: {
+              reviewers: string[];
+            }) => {
+              if (reviewers[0] === "alreadyRemoved") {
+                throw new Error("Not found");
+              }
+              removed.push(reviewers);
+            },
+          },
+        },
+      };
+      await removeRequestedReviewers(
+        123,
+        ["alreadyRemoved", "carol"],
+        mockClient
+      );
+      assert.deepEqual(removed, [["carol"]]);
+    });
+  });
+
+  describe("bot and authorization helpers", function () {
+    it("detects bot logins and bot user objects", function () {
+      assert.equal(isBotLogin("dependabot[bot]"), true);
+      assert.equal(isBotLogin("github-actions[bot]"), true);
+      assert.equal(isBotLogin("github-actions"), true);
+      assert.equal(isBotLogin("octocat"), false);
+      assert.equal(isBotUser({ login: "custom", type: "Bot" }), true);
+      assert.equal(isBotUser({ login: "octocat", type: "User" }), false);
+    });
+
+    it("authorizes trusted contributors without calling committer API", async function () {
+      let committerApiCalled = false;
+      const fakeConfig = {
+        isTrustedContributor: (u: string) => u.toLowerCase() === "trusteddev",
+      };
+      const allowed = await isCommitterOrTrustedContributor(
+        "TrustedDev",
+        fakeConfig,
+        async () => {
+          committerApiCalled = true;
+          return false;
+        }
+      );
+      assert.equal(allowed, true);
+      assert.equal(committerApiCalled, false);
+    });
+
+    it("falls back to committer check for non-trusted users", async function () {
+      const fakeConfig = { isTrustedContributor: () => false };
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "committer1",
+          fakeConfig,
+          async () => true
+        ),
+        true
+      );
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "external1",
+          fakeConfig,
+          async () => false
+        ),
+        false
+      );
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "unknown",
+          fakeConfig,
+          async () => {
+            throw new Error("404");
+          }
+        ),
+        false
+      );
     });
   });
 });
