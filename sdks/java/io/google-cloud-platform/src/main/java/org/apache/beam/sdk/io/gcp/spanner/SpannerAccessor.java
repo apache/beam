@@ -335,11 +335,9 @@ public class SpannerAccessor implements AutoCloseable {
       builder.setDirectedReadOptions(directedReadOptions.get());
     }
     ValueProvider<Credentials> credentials = spannerConfig.getCredentials();
-    if (resolvedEmulatorHost != null) {
-      builder.setCredentials(NoCredentials.getInstance());
-    } else if (credentials != null && credentials.get() != null) {
+    if (credentials != null && credentials.get() != null) {
       builder.setCredentials(credentials.get());
-    } else if (hasExperimentalHost) {
+    } else if (hasExperimentalHost || resolvedEmulatorHost != null) {
       builder.setCredentials(NoCredentials.getInstance());
     }
 

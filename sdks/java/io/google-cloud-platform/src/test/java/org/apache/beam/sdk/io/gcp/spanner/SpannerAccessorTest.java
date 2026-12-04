@@ -397,6 +397,24 @@ public class SpannerAccessorTest {
   }
 
   @Test
+  public void testBuildSpannerOptionsExperimentalHostWithEmulatorHostPreservesCredentials() {
+    TestCredential testCredential = new TestCredential();
+
+    SpannerConfig config =
+        SpannerConfig.create()
+            .withServiceFactory(serviceFactory)
+            .withProjectId("project")
+            .withDatabaseId("test1")
+            .withExperimentalHost("https://localhost:8080")
+            .withEmulatorHost(StaticValueProvider.of("localhost:9999"))
+            .withCredentials(testCredential);
+
+    SpannerOptions options = buildSpannerOptionsWithoutEnv(config);
+    assertEquals("https://localhost:8080", options.getHost());
+    assertEquals(testCredential, options.getCredentials());
+  }
+
+  @Test
   public void testBuildSpannerOptionsEnvEmulatorHostWithCredentialsAndLocalChannelProvider() {
     TestCredential testCredential = new TestCredential();
 
