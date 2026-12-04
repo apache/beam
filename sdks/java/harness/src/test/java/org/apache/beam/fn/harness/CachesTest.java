@@ -31,7 +31,9 @@ import static org.junit.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -51,6 +53,7 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
+import org.github.jamm.MemoryMeter;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
 import org.joda.time.Instant;
@@ -918,5 +921,31 @@ public class CachesTest {
     outer.clear();
     assertEquals(0, outer.trackedKeyCount());
     assertEquals(0L, Caches.estimatedWeightInBytes(parent));
+  }
+
+  @Test
+  public void testHashMapOverheadMatchesJamm() {
+    assertThrows(IllegalArgumentException.class, () -> Caches.hashMapOverhead(-1));
+    // Verify expected resize boundaries (12->13, 24->25, 48->49, 96->100) and large-size cap.
+    assertEquals(48L, Caches.hashMapOverhead(0));
+    assertEquals(64L + 16L * 4L + 32L * 12L, Caches.hashMapOverhead(12));
+    assertEquals(64L + 32L * 4L + 32L * 13L, Caches.hashMapOverhead(13));
+    assertEquals(64L + 32L * 4L + 32L * 24L, Caches.hashMapOverhead(24));
+    assertEquals(64L + 64L * 4L + 32L * 25L, Caches.hashMapOverhead(25));
+    assertEquals(64L + 256L * 4L + 32L * 100L, Caches.hashMapOverhead(100));
+    assertEquals(
+        64L + (1L << 30) * 4L + 32L * Integer.MAX_VALUE, Caches.hashMapOverhead(Integer.MAX_VALUE));
+
+    MemoryMeter meter = MemoryMeter.builder().build();
+    long keySize = meter.measure(new Object());
+    int[] sizes = {0, 1, 12, 13, 24, 25, 48, 49, 100, 1000};
+    for (int size : sizes) {
+      Map<Object, Object> map = new HashMap<>();
+      for (int i = 0; i < size; i++) {
+        map.put(new Object(), null);
+      }
+      long jammOverhead = meter.measureDeep(map) - size * keySize;
+      assertEquals("size=" + size, jammOverhead, Caches.hashMapOverhead(size));
+    }
   }
 }
