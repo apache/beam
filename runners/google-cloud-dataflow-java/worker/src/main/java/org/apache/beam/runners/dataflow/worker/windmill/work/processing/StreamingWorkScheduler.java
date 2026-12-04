@@ -80,8 +80,7 @@ public class StreamingWorkScheduler {
 
   private static final Logger LOG = LoggerFactory.getLogger(StreamingWorkScheduler.class);
 
-  @VisibleForTesting
-  static final String STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT =
+  public static final String STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT =
       "streaming_engine_getwork_budgeting";
 
   private final Supplier<Instant> clock;
@@ -93,7 +92,8 @@ public class StreamingWorkScheduler {
   private final DataflowExecutionStateSampler sampler;
   private final BoundedQueueExecutor workExecutor;
   private final MultiKeyBundleOptions multiKeyBundleOptions;
-  private final boolean useWorkReservation;
+  private volatile boolean useWorkReservation;
+  private final Runnable onWorkFailed;
 
   public StreamingWorkScheduler(
       Supplier<Instant> clock,
@@ -115,7 +115,8 @@ public class StreamingWorkScheduler {
         stageInfoMap,
         sampler,
         multiKeyBundleOptions,
-        /* useWorkReservation= */ false);
+        /* useWorkReservation= */ false,
+        /* onWorkFailed= */ () -> {});
   }
 
   private StreamingWorkScheduler(
@@ -128,7 +129,8 @@ public class StreamingWorkScheduler {
       ConcurrentMap<String, StageInfo> stageInfoMap,
       DataflowExecutionStateSampler sampler,
       MultiKeyBundleOptions multiKeyBundleOptions,
-      boolean useWorkReservation) {
+      boolean useWorkReservation,
+      Runnable onWorkFailed) {
     this.clock = clock;
     this.workExecutor = workExecutor;
     this.computationWorkExecutorFactory = computationWorkExecutorFactory;
@@ -139,6 +141,7 @@ public class StreamingWorkScheduler {
     this.sampler = sampler;
     this.multiKeyBundleOptions = multiKeyBundleOptions;
     this.useWorkReservation = useWorkReservation;
+    this.onWorkFailed = onWorkFailed;
   }
 
   public static StreamingWorkScheduler create(
@@ -157,7 +160,8 @@ public class StreamingWorkScheduler {
       DataflowExecutionStateSampler sampler,
       IdGenerator idGenerator,
       StreamingGlobalConfigHandle globalConfigHandle,
-      ConcurrentMap<String, StageInfo> stageInfoMap) {
+      ConcurrentMap<String, StageInfo> stageInfoMap,
+      Runnable onWorkFailed) {
     SideInputStateFetcherFactory sideInputStateFetcherFactory =
         SideInputStateFetcherFactory.fromOptions(options);
 
@@ -178,6 +182,7 @@ public class StreamingWorkScheduler {
 
     boolean useWorkReservation =
         options.isEnableStreamingEngine()
+            && options.getIsWindmillServiceDirectPathEnabled()
             && DataflowRunner.hasExperiment(options, STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT);
 
     return new StreamingWorkScheduler(
@@ -190,7 +195,8 @@ public class StreamingWorkScheduler {
         stageInfoMap,
         sampler,
         multiKeyBundleOptions,
-        useWorkReservation);
+        useWorkReservation,
+        onWorkFailed);
   }
 
   private static long computeShuffleBytesRead(Windmill.WorkItem workItem) {
@@ -248,6 +254,11 @@ public class StreamingWorkScheduler {
     } else {
       computationState.activateWork(executableWork);
     }
+  }
+
+  /** Enables or disables non-blocking work reservation (e.g. on DirectPath/CloudPath switch). */
+  public void setUseWorkReservation(boolean useWorkReservation) {
+    this.useWorkReservation = useWorkReservation;
   }
 
   /** Adds any applied finalize ids to the commit finalizer to have their callbacks executed. */
@@ -524,10 +535,13 @@ public class StreamingWorkScheduler {
     }
   }
 
-  private static FailedWorkHandler getFailedWorkHandler(ComputationState computationState) {
-    return failedWork ->
-        computationState.completeWorkAndScheduleNextWorkForKey(
-            failedWork.getShardedKey(), failedWork.id());
+  @VisibleForTesting
+  FailedWorkHandler getFailedWorkHandler(ComputationState computationState) {
+    return failedWork -> {
+      computationState.completeWorkAndScheduleNextWorkForKey(
+          failedWork.getShardedKey(), failedWork.id());
+      onWorkFailed.run();
+    };
   }
 
   private void recordProcessingTime(
