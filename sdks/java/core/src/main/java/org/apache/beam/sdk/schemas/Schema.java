@@ -439,7 +439,6 @@ public class Schema implements Serializable {
     this.options = options;
     this.hashCode = Objects.hash(this.fieldIndices, this.fields, this.options);
     this.uuid = UUID.randomUUID();
-    ensureMetadata();
   }
 
   public static Schema of(Field... fields) {
