@@ -630,7 +630,9 @@ class ExpectPipelineTest(unittest.TestCase):
       assert_that(outputs['good'], equal_to([_Purchase(1.0, None)]))
 
   def test_intentional_fail_in_pipeline(self):
-    with self.assertRaisesRegex(ValueError, 'non_null_customer'):
+    with self.assertRaisesRegex(
+        (ValueError, RuntimeError),
+        'Expect quality violation in rules: non_null_customer'):
       with TestPipeline() as p:
         _ = (
             p | beam.Create([_QualityRecord(1.0, None, 'a@b')])
