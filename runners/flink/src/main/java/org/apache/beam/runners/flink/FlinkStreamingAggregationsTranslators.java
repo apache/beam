@@ -17,7 +17,6 @@
  */
 package org.apache.beam.runners.flink;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -58,9 +57,6 @@ import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -68,43 +64,8 @@ import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.transformations.TwoInputTransformation;
-import org.apache.flink.util.Collector;
 
 public class FlinkStreamingAggregationsTranslators {
-  public static class ConcatenateAsIterable<T>
-      extends Combine.CombineFn<T, Iterable<T>, Iterable<T>> {
-    @Override
-    public Iterable<T> createAccumulator() {
-      return new ArrayList<>();
-    }
-
-    @Override
-    public Iterable<T> addInput(Iterable<T> accumulator, T input) {
-      ArrayList<T> arr = Lists.newArrayList(accumulator);
-      arr.add(input);
-      return arr;
-    }
-
-    @Override
-    public Iterable<T> mergeAccumulators(Iterable<Iterable<T>> accumulators) {
-      return Iterables.concat(accumulators);
-    }
-
-    @Override
-    public Iterable<T> extractOutput(Iterable<T> accumulator) {
-      return accumulator;
-    }
-
-    @Override
-    public Coder<Iterable<T>> getAccumulatorCoder(CoderRegistry registry, Coder<T> inputCoder) {
-      return IterableCoder.of(inputCoder);
-    }
-
-    @Override
-    public Coder<Iterable<T>> getDefaultOutputCoder(CoderRegistry registry, Coder<T> inputCoder) {
-      return IterableCoder.of(inputCoder);
-    }
-  }
 
   private static <InputT, OutputT>
       CombineFnBase.GlobalCombineFn<Object, Object, OutputT> toFinalFlinkCombineFn(
@@ -262,21 +223,6 @@ public class FlinkStreamingAggregationsTranslators {
         context, transform, inputKvCoder, outputCoder, reduceFn, sideInputTagMapping, sideInputs);
   }
 
-  private static class FlattenIterable<K, InputT>
-      implements FlatMapFunction<
-          WindowedValue<KV<K, Iterable<Iterable<InputT>>>>,
-          WindowedValue<KV<K, Iterable<InputT>>>> {
-    @Override
-    public void flatMap(
-        WindowedValue<KV<K, Iterable<Iterable<InputT>>>> w,
-        Collector<WindowedValue<KV<K, Iterable<InputT>>>> collector)
-        throws Exception {
-      WindowedValue<KV<K, Iterable<InputT>>> flattened =
-          w.withValue(KV.of(w.getValue().getKey(), Iterables.concat(w.getValue().getValue())));
-      collector.collect(flattened);
-    }
-  }
-
   public static <K, InputT, AccumT, OutputT>
       SingleOutputStreamOperator<WindowedValue<KV<K, OutputT>>> getBatchCombinePerKeyOperator(
           FlinkStreamingTranslationContext context,
@@ -366,105 +312,65 @@ public class FlinkStreamingAggregationsTranslators {
   }
 
   /**
-   * Creates a two-steps GBK operation. Elements are first aggregated locally to save on serialized
-   * size since in batch it's very likely that all the elements will be within the same window and
-   * pane. The only difference with batchCombinePerKey is the nature of the SystemReduceFn used. It
-   * uses SystemReduceFn.buffering() instead of SystemReduceFn.combining() so that new element can
-   * simply be appended without accessing the existing state.
+   * Translates a batch {@code GroupByKey} directly as {@code keyBy} followed by the grouping
+   * operator, without a partial pre-combine. Grouping values into an {@link Iterable} cannot reduce
+   * payload bytes, and inserting a pre-combine operator after a {@code union} (as in {@code
+   * CoGroupByKey}) prevents operator chaining and adds an extra blocking shuffle stage.
    */
   public static <K, InputT>
       SingleOutputStreamOperator<WindowedValue<KV<K, Iterable<InputT>>>> batchGroupByKey(
           FlinkStreamingTranslationContext context,
           PTransform<PCollection<KV<K, InputT>>, PCollection<KV<K, Iterable<InputT>>>> transform) {
 
-    Map<Integer, PCollectionView<?>> sideInputTagMapping = new HashMap<>();
-    List<PCollectionView<?>> sideInputs = Collections.emptyList();
-
+    String fullName = FlinkStreamingTransformTranslators.getCurrentTransformName(context);
     PCollection<KV<K, InputT>> input = context.getInput(transform);
+    DataStream<WindowedValue<KV<K, InputT>>> inputDataStream = context.getInputDataStream(input);
     KvCoder<K, InputT> inputKvCoder = (KvCoder<K, InputT>) input.getCoder();
-
-    SerializablePipelineOptions serializablePipelineOptions =
-        new SerializablePipelineOptions(context.getPipelineOptions());
 
     TypeInformation<WindowedValue<KV<K, Iterable<InputT>>>> outputTypeInfo =
         context.getTypeInfo(context.getOutput(transform));
-
-    Coder<Iterable<InputT>> accumulatorCoder = IterableCoder.of(inputKvCoder.getValueCoder());
-    KvCoder<K, Iterable<InputT>> accumKvCoder =
-        KvCoder.of(inputKvCoder.getKeyCoder(), accumulatorCoder);
-
-    Coder<WindowedValue<KV<K, Iterable<InputT>>>> windowedAccumCoder =
+    Coder<WindowedValue<KV<K, Iterable<InputT>>>> outputCoder =
         WindowedValues.getFullCoder(
-            accumKvCoder, input.getWindowingStrategy().getWindowFn().windowCoder());
-
-    Coder<WindowedValue<KV<K, Iterable<Iterable<InputT>>>>> outputCoder =
-        WindowedValues.getFullCoder(
-            KvCoder.of(inputKvCoder.getKeyCoder(), IterableCoder.of(accumulatorCoder)),
+            KvCoder.of(inputKvCoder.getKeyCoder(), IterableCoder.of(inputKvCoder.getValueCoder())),
             input.getWindowingStrategy().getWindowFn().windowCoder());
 
-    TypeInformation<WindowedValue<KV<K, Iterable<Iterable<InputT>>>>> accumulatedTypeInfo =
-        new CoderTypeInformation<>(
-            WindowedValues.getFullCoder(
-                KvCoder.of(
-                    inputKvCoder.getKeyCoder(),
-                    IterableCoder.of(IterableCoder.of(inputKvCoder.getValueCoder()))),
-                input.getWindowingStrategy().getWindowFn().windowCoder()),
-            serializablePipelineOptions);
-
-    // final aggregation
-    OneInputStreamOperator<
-            WindowedValue<KV<K, Iterable<InputT>>>,
-            WindowedValue<KV<K, Iterable<Iterable<InputT>>>>>
+    OneInputStreamOperator<WindowedValue<KV<K, InputT>>, WindowedValue<KV<K, Iterable<InputT>>>>
         finalDoFnOperator =
             getFinalAggregationOperator(
                 context,
                 input,
-                sideInputs,
+                Collections.emptyList(),
                 new SortedBatchCombineOperator.BufferingCombiner<>(),
                 () ->
-                    getWindowedAccumulateDoFnOperator(
+                    getWindowedAggregateDoFnOperator(
                         context,
                         transform,
-                        accumKvCoder,
+                        inputKvCoder,
                         outputCoder,
-                        sideInputTagMapping,
-                        sideInputs));
+                        SystemReduceFn.buffering(inputKvCoder.getValueCoder()),
+                        Collections.emptyMap(),
+                        Collections.emptyList()));
 
-    return getBatchCombinePerKeyOperator(
-            context,
-            input,
-            sideInputTagMapping,
-            sideInputs,
-            windowedAccumCoder,
-            new ConcatenateAsIterable<>(),
-            finalDoFnOperator,
-            accumulatedTypeInfo)
-        .flatMap(new FlattenIterable<>(), outputTypeInfo)
-        .name("concatenate");
-  }
+    KvToFlinkKeyKeySelector<K, InputT> keySelector =
+        new KvToFlinkKeyKeySelector<>(inputKvCoder.getKeyCoder());
+    KeyedStream<WindowedValue<KV<K, InputT>>, FlinkKey> keyedStream =
+        inputDataStream.keyBy(keySelector);
+    if (context.getPipelineOptions().as(FlinkPipelineOptions.class).getLazyBatchGroupingInputs()) {
+      // Overrides only the KeyedStream's PartitionTransformation output type so upstream streams
+      // and peer consumers keep their original type, while the grouping operator deserializes
+      // records lazily into LazyKvWindowedValue.
+      keyedStream
+          .getTransformation()
+          .setOutputType(
+              new CoderTypeInformation<>(
+                      context.getWindowedInputCoder(input), context.getPipelineOptions())
+                  .withLazyKvValues());
+    }
 
-  private static <InputT, K>
-      WindowDoFnOperator<K, Iterable<InputT>, Iterable<Iterable<InputT>>>
-          getWindowedAccumulateDoFnOperator(
-              FlinkStreamingTranslationContext context,
-              PTransform<PCollection<KV<K, InputT>>, PCollection<KV<K, Iterable<InputT>>>>
-                  transform,
-              KvCoder<K, Iterable<InputT>> accumKvCoder,
-              Coder<WindowedValue<KV<K, Iterable<Iterable<InputT>>>>> outputCoder,
-              Map<Integer, PCollectionView<?>> sideInputTagMapping,
-              List<PCollectionView<?>> sideInputs) {
-
-    // Combining fn
-    SystemReduceFn<
-            K,
-            Iterable<InputT>,
-            Iterable<Iterable<InputT>>,
-            Iterable<Iterable<InputT>>,
-            BoundedWindow>
-        reduceFn = SystemReduceFn.buffering(accumKvCoder.getValueCoder());
-
-    return getWindowedAggregateDoFnOperator(
-        context, transform, accumKvCoder, outputCoder, reduceFn, sideInputTagMapping, sideInputs);
+    return keyedStream
+        .transform(fullName, outputTypeInfo, finalDoFnOperator)
+        .uid(fullName)
+        .name(fullName);
   }
 
   /**
