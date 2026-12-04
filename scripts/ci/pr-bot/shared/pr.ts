@@ -30,6 +30,9 @@ export class Pr {
   public lastHeadSha: string;
   public lastActionAt: number;
   public commentedAboutDirectReviewerRequest: boolean;
+  public commentedAboutMissingAttestation: boolean;
+  public commentedAboutAutomatedReview: boolean;
+  public autoRetriedRuns: { [key: string]: number };
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -43,6 +46,9 @@ export class Pr {
     this.lastHeadSha = "";
     this.lastActionAt = 0;
     this.commentedAboutDirectReviewerRequest = false;
+    this.commentedAboutMissingAttestation = false;
+    this.commentedAboutAutomatedReview = false;
+    this.autoRetriedRuns = {};
 
     if (!propertyDictionary) {
       return;
@@ -84,6 +90,17 @@ export class Pr {
       if ("commentedAboutDirectReviewerRequest" in propertyDictionary) {
         this.commentedAboutDirectReviewerRequest =
           propertyDictionary["commentedAboutDirectReviewerRequest"];
+      }
+      if ("commentedAboutMissingAttestation" in propertyDictionary) {
+        this.commentedAboutMissingAttestation =
+          propertyDictionary["commentedAboutMissingAttestation"];
+      }
+      if ("commentedAboutAutomatedReview" in propertyDictionary) {
+        this.commentedAboutAutomatedReview =
+          propertyDictionary["commentedAboutAutomatedReview"];
+      }
+      if ("autoRetriedRuns" in propertyDictionary) {
+        this.autoRetriedRuns = { ...propertyDictionary["autoRetriedRuns"] };
       }
     }
   }

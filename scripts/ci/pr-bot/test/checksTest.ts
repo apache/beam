@@ -1,0 +1,231 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+const assert = require("assert");
+const {
+  getChecksStatus,
+  isAutoRetryableWorkflowRun,
+  isDeterministicLintWorkflow,
+  retryFailedPreCommitRuns,
+  shouldExcludeCheck,
+} = require("../shared/checks");
+
+describe("checks", function () {
+  it("intentionally passes through when zero non-excluded checks exist", async function () {
+    const mockClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async () => [
+        {
+          id: 1,
+          name: "codecov/patch",
+          status: "completed",
+          conclusion: "failure",
+          completed_at: "2026-12-03T10:00:00Z",
+        },
+      ],
+    };
+
+    const status = await getChecksStatus("apache", "beam", "abc", mockClient);
+    assert.deepEqual(status, { completed: true, succeeded: true });
+  });
+
+  it("paginates checks.listForRef with per_page 100 and inspects runs beyond 30", async function () {
+    let seenParams: any = null;
+    const runs: any[] = [];
+    for (let i = 0; i < 35; i++) {
+      runs.push({
+        id: i + 1,
+        name: `check-${i}`,
+        status: "completed",
+        conclusion: i === 34 ? "failure" : "success",
+        started_at: "2026-12-03T10:00:00Z",
+        completed_at: "2026-12-03T10:05:00Z",
+      });
+    }
+    const mockClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async (_fn: any, params: any) => {
+        seenParams = params;
+        return runs;
+      },
+    };
+
+    const status = await getChecksStatus("apache", "beam", "sha1", mockClient);
+    assert.equal(seenParams.per_page, 100);
+    assert.deepEqual(status, { completed: true, succeeded: false });
+  });
+
+  it("picks the newest completed check run so a passing rerun overrides an older failure", async function () {
+    const mockClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async () => [
+        {
+          id: 10,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-12-03T10:00:00Z",
+          completed_at: "2026-12-03T10:10:00Z",
+        },
+        {
+          id: 11,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-12-03T10:20:00Z",
+          completed_at: "2026-12-03T10:30:00Z",
+        },
+      ],
+    };
+
+    const status = await getChecksStatus("apache", "beam", "sha2", mockClient);
+    assert.deepEqual(status, { completed: true, succeeded: true });
+  });
+
+  it("treats an active in_progress rerun with null completed_at as newest", async function () {
+    const mockClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async () => [
+        {
+          id: 20,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-12-03T10:00:00Z",
+          completed_at: "2026-12-03T10:10:00Z",
+        },
+        {
+          id: 21,
+          name: "PreCommit Go",
+          status: "in_progress",
+          conclusion: null,
+          started_at: "2026-12-03T10:15:00Z",
+          completed_at: null,
+        },
+      ],
+    };
+
+    const status = await getChecksStatus("apache", "beam", "sha3", mockClient);
+    assert.deepEqual(status, { completed: false, succeeded: false });
+  });
+
+  it("excludes meta, gemini, and non-precommit checks while keeping deterministic checks", function () {
+    assert.equal(shouldExcludeCheck({ name: "codecov/project" }), true);
+    assert.equal(shouldExcludeCheck({ name: "process-pr-update" }), true);
+    assert.equal(shouldExcludeCheck({ name: "Gemini Code Review" }), true);
+    assert.equal(shouldExcludeCheck({ name: "PostCommit Java" }), true);
+    assert.equal(shouldExcludeCheck({ name: "PR Signal" }), true);
+    assert.equal(shouldExcludeCheck({ name: "PreCommit RAT" }), false);
+    assert.equal(shouldExcludeCheck({ name: "PreCommit Python" }), false);
+  });
+
+  it("distinguishes deterministic lint workflows from retryable PreCommit suites", function () {
+    assert.equal(isDeterministicLintWorkflow("PreCommit RAT"), true);
+    assert.equal(isDeterministicLintWorkflow("PreCommit Whitespace"), true);
+    assert.equal(isDeterministicLintWorkflow("PreCommit Spotless"), true);
+    assert.equal(isDeterministicLintWorkflow("PreCommit Python Lint"), true);
+    assert.equal(
+      isDeterministicLintWorkflow("PreCommit Python Formatter"),
+      true
+    );
+    assert.equal(isDeterministicLintWorkflow("PreCommit GHA"), true);
+    // "Integration" contains "rat" as a substring and must NOT match RAT.
+    assert.equal(
+      isDeterministicLintWorkflow("PreCommit Python Integration"),
+      false
+    );
+    assert.equal(
+      isAutoRetryableWorkflowRun({
+        name: "PreCommit Python Integration",
+        status: "completed",
+        conclusion: "failure",
+      }),
+      true
+    );
+    assert.equal(
+      isAutoRetryableWorkflowRun({
+        name: "PreCommit Spotless",
+        status: "completed",
+        conclusion: "failure",
+      }),
+      false
+    );
+  });
+
+  it("retries failed non-lint PreCommit runs at most once per (headSha, runId) and prunes old SHAs", async function () {
+    const retried: number[] = [];
+    const mockClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            retried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 501,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 502,
+          name: "PreCommit RAT",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 503,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "success",
+        },
+      ],
+    };
+
+    const prState: { autoRetriedRuns: { [key: string]: number } } = {
+      autoRetriedRuns: { "oldsha:999": 1 },
+    };
+
+    const first = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "newsha",
+      prState,
+      mockClient
+    );
+    assert.deepEqual(first.retriedRunIds, [501]);
+    assert.deepEqual(retried, [501]);
+    assert.deepEqual(prState.autoRetriedRuns, { "newsha:501": 1 });
+
+    // Second invocation for the same SHA + runId must not retry again.
+    const second = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "newsha",
+      prState,
+      mockClient
+    );
+    assert.deepEqual(second.retriedRunIds, []);
+    assert.deepEqual(retried, [501]);
+  });
+});
+
+export {};
