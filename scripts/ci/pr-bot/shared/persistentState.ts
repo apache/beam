@@ -21,7 +21,12 @@ const fs = require("fs");
 const path = require("path");
 const { Pr } = require("./pr");
 const { ReviewersForLabel } = require("./reviewersForLabel");
-const { BOT_NAME, PR_STATE_DIR } = require("./constants");
+const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
+const {
+  BOT_NAME,
+  PR_STATE_DIR,
+  REVIEWER_ASSIGNMENTS_FILE,
+} = require("./constants");
 
 const MAX_PUSH_ATTEMPTS = 3;
 
@@ -148,6 +153,22 @@ export class PersistentState {
       fileName,
       "state",
       new ReviewersForLabel(label, newState)
+    );
+  }
+
+  // Returns the global rolling reviewer assignment log used for rate limiting.
+  async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
+    return new ReviewerRateLimiter(
+      await this.getState(REVIEWER_ASSIGNMENTS_FILE, "state")
+    );
+  }
+
+  // Writes the global rolling reviewer assignment log to persistent storage.
+  async writeReviewerAssignmentsState(newState: any) {
+    await this.writeState(
+      REVIEWER_ASSIGNMENTS_FILE,
+      "state",
+      new ReviewerRateLimiter(newState)
     );
   }
 
