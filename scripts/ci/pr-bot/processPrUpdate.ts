@@ -17,12 +17,17 @@
  */
 
 const github = require("@actions/github");
+const commentStrings = require("./shared/commentStrings");
 const { processCommand } = require("./shared/userCommand");
 const {
+  addPrComment,
   getGitHubClient,
   hasLabel,
+  isBotUser,
+  isCommitterOrTrustedContributor,
   nextActionAuthor,
   nextActionReviewers,
+  removeRequestedReviewers,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
 } = require("./shared/githubUtils");
@@ -64,6 +69,13 @@ export interface ReconcileOptions {
   setNextActionReviewersFn?: typeof setNextActionReviewers;
   setNextActionAuthorFn?: typeof setNextActionAuthor;
   processPullFn?: typeof processPull;
+  isAuthorizedActorFn?: (username: string) => Promise<boolean>;
+  removeRequestedReviewersFn?: (
+    pullNumber: number,
+    reviewers: string[],
+    githubClient?: any
+  ) => Promise<void>;
+  addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
 }
 
 // Removes the slow label if the pr has been reviewed and returns an updated payload.
@@ -338,6 +350,13 @@ export async function reconcilePullUpdate(
     options.setNextActionReviewersFn ?? setNextActionReviewers;
   const setAuthor = options.setNextActionAuthorFn ?? setNextActionAuthor;
   const runProcessPull = options.processPullFn ?? processPull;
+  const isAuthorizedActor =
+    options.isAuthorizedActorFn ??
+    ((username: string) =>
+      isCommitterOrTrustedContributor(username, reviewerConfig));
+  const removeReviewers =
+    options.removeRequestedReviewersFn ?? removeRequestedReviewers;
+  const addComment = options.addPrCommentFn ?? addPrComment;
 
   let prState = await stateClient.getPrState(pull.number);
   if (prState.stopReviewerNotifications) {
@@ -384,25 +403,87 @@ export async function reconcilePullUpdate(
 
   let hadReviewRequested = false;
   let prStateModified = false;
+  const actorAuthCache = new Map<string, boolean>();
+  const unauthorizedByLower = new Map<string, string>();
+  const checkActorAuthorized = async (login: string): Promise<boolean> => {
+    const key = login.toLowerCase();
+    if (!actorAuthCache.has(key)) {
+      actorAuthCache.set(key, await isAuthorizedActor(login));
+    }
+    return actorAuthCache.get(key)!;
+  };
+
   for (const event of unprocessedEvents) {
     if (event.event === "review_requested") {
-      hadReviewRequested = true;
       if (
-        event.requested_reviewer?.login &&
-        event.requested_reviewer?.type !== "Bot"
+        !event.requested_reviewer?.login ||
+        isBotUser(event.requested_reviewer)
       ) {
-        const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-          pull.labels,
-          [pull.user.login]
-        );
-        const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-        if (!prState.reviewersAssignedForLabels[label]) {
-          prState.reviewersAssignedForLabels[label] =
-            event.requested_reviewer.login;
-          prStateModified = true;
-        }
+        continue;
+      }
+      const reviewerLogin: string = event.requested_reviewer.login;
+      const requester = event.review_requester || event.actor;
+      const requesterLogin: string = requester?.login || "";
+      const isAlreadyAssigned = prState.isReviewerAssigned(reviewerLogin);
+      const isAuthorized =
+        isAlreadyAssigned ||
+        (requester && isBotUser(requester)) ||
+        (Boolean(requesterLogin) &&
+          (await checkActorAuthorized(requesterLogin)));
+
+      if (!isAuthorized) {
+        unauthorizedByLower.set(reviewerLogin.toLowerCase(), reviewerLogin);
+        continue;
+      }
+
+      unauthorizedByLower.delete(reviewerLogin.toLowerCase());
+      hadReviewRequested = true;
+      const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+        pull.labels,
+        [pull.user.login]
+      );
+      const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+      if (!prState.reviewersAssignedForLabels[label]) {
+        prState.reviewersAssignedForLabels[label] = reviewerLogin;
+        prStateModified = true;
       }
     }
+  }
+
+  if (unauthorizedByLower.size > 0) {
+    const currentRequestedByLower = new Map<string, string>();
+    for (const req of pull.requested_reviewers || []) {
+      if (req?.login && !isBotUser(req)) {
+        currentRequestedByLower.set(req.login.toLowerCase(), req.login);
+      }
+    }
+    const reviewersToRemove: string[] = [];
+    for (const lower of unauthorizedByLower.keys()) {
+      const currentLogin = currentRequestedByLower.get(lower);
+      if (currentLogin) {
+        reviewersToRemove.push(currentLogin);
+      }
+    }
+    if (reviewersToRemove.length > 0) {
+      console.log(
+        `PR ${pull.number}: removing unauthorized direct reviewer request(s): ${reviewersToRemove.join(", ")}`
+      );
+      await removeReviewers(pull.number, reviewersToRemove, githubClient);
+      const removedLower = new Set(
+        reviewersToRemove.map((r) => r.toLowerCase())
+      );
+      pull.requested_reviewers = (pull.requested_reviewers || []).filter(
+        (req: any) => !req?.login || !removedLower.has(req.login.toLowerCase())
+      );
+      if (!prState.commentedAboutDirectReviewerRequest) {
+        await addComment(
+          pull.number,
+          commentStrings.externalDirectReviewerRequestRemoved(reviewersToRemove)
+        );
+        prState.commentedAboutDirectReviewerRequest = true;
+      }
+    }
+    prStateModified = true;
   }
 
   if (prStateModified) {

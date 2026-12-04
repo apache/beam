@@ -22,6 +22,23 @@ const { BOT_NAME } = require("./constants");
 const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 
+export interface UserCommandDeps {
+  isAuthorizedActorFn?: (username: string) => Promise<boolean>;
+  addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
+  requestPrReviewersFn?: (
+    pullNumber: number,
+    reviewers: string[]
+  ) => Promise<void>;
+  nextActionReviewersFn?: (
+    pullNumber: number,
+    existingLabels: any[]
+  ) => Promise<void>;
+  nextActionAuthorFn?: (
+    pullNumber: number,
+    existingLabels: any[]
+  ) => Promise<void>;
+}
+
 // Reads the comment and processes the command if one is contained in it.
 // Returns true if it runs a command, false otherwise.
 export async function processCommand(
@@ -30,34 +47,56 @@ export async function processCommand(
   commentText: string,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any
+  pull?: any,
+  deps: UserCommandDeps = {}
 ) {
-  // Don't process any commands from our bot.
-  if (commentAuthor === BOT_NAME) {
+  // Don't process any commands from our bot or other automated bot accounts.
+  if (commentAuthor === BOT_NAME || github.isBotLogin(commentAuthor)) {
     return false;
   }
   console.log(commentAuthor);
+
+  const isAuthorizedActor =
+    deps.isAuthorizedActorFn ??
+    ((username: string) =>
+      github.isCommitterOrTrustedContributor(username, reviewerConfig));
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
   commentText = commentText.toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
   if (prState.stopReviewerNotifications) {
-    // Notifications stopped, only "allow assign set of reviewers"
+    // Notifications stopped, only allow "assign set of reviewers"
     if (commentText.indexOf("assign set of reviewers") > -1) {
+      if (!(await isAuthorizedActor(commentAuthor))) {
+        await addPrComment(
+          pullNumber,
+          commentStrings.externalCommandNotAllowed("assign set of reviewers")
+        );
+        return true;
+      }
       await assignReviewerSet(
         payload,
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull
+        pull,
+        deps
       );
     } else {
       return false;
     }
   } else {
     if (commentText.indexOf("r: @") > -1) {
-      await manuallyAssignedToReviewer(pullNumber, stateClient);
+      if (!(await isAuthorizedActor(commentAuthor))) {
+        await addPrComment(
+          pullNumber,
+          commentStrings.externalCommandNotAllowed("r: @username")
+        );
+        return true;
+      }
+      await manuallyAssignedToReviewer(pullNumber, stateClient, deps);
     } else if (commentText.indexOf("assign to next reviewer") > -1) {
       await assignToNextReviewer(
         payload,
@@ -65,25 +104,44 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull
+        pull,
+        deps
       );
     } else if (commentText.indexOf("stop reviewer notifications") > -1) {
+      if (!(await isAuthorizedActor(commentAuthor))) {
+        await addPrComment(
+          pullNumber,
+          commentStrings.externalCommandNotAllowed(
+            "stop reviewer notifications"
+          )
+        );
+        return true;
+      }
       await stopReviewerNotifications(
         pullNumber,
         stateClient,
-        "requested by reviewer"
+        "requested by reviewer",
+        deps
       );
     } else if (commentText.indexOf("remind me after tests pass") > -1) {
-      await remindAfterTestsPass(pullNumber, commentAuthor, stateClient);
+      await remindAfterTestsPass(pullNumber, commentAuthor, stateClient, deps);
     } else if (commentText.indexOf("waiting on author") > -1) {
-      await waitOnAuthor(payload, pullNumber, stateClient, pull);
+      await waitOnAuthor(payload, pullNumber, stateClient, pull, deps);
     } else if (commentText.indexOf("assign set of reviewers") > -1) {
+      if (!(await isAuthorizedActor(commentAuthor))) {
+        await addPrComment(
+          pullNumber,
+          commentStrings.externalCommandNotAllowed("assign set of reviewers")
+        );
+        return true;
+      }
       await assignReviewerSet(
         payload,
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull
+        pull,
+        deps
       );
     } else {
       return false;
@@ -98,8 +156,14 @@ async function assignToNextReviewer(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any
+  pull?: any,
+  deps: UserCommandDeps = {}
 ) {
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
+  const requestPrReviewers =
+    deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const nextActionReviewers =
+    deps.nextActionReviewersFn ?? github.nextActionReviewers;
   let prState = await stateClient.getPrState(pullNumber);
   let labelOfReviewer = prState.getLabelForReviewer(payload.sender.login);
   if (labelOfReviewer) {
@@ -129,17 +193,17 @@ async function assignToNextReviewer(
     console.log(`Assigning ${chosenReviewer}`);
     const existingLabels =
       payload.issue?.labels || payload.pull_request?.labels;
-    await github.addPrComment(
+    await addPrComment(
       pullNumber,
       commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
         labels: existingLabels,
         backupReviewers: backupReviewersForLabels,
       })
     );
-    await github.requestPrReviewers(pullNumber, [chosenReviewer]);
+    await requestPrReviewers(pullNumber, [chosenReviewer]);
 
     // Set next action to reviewer
-    await github.nextActionReviewers(pullNumber, existingLabels);
+    await nextActionReviewers(pullNumber, existingLabels);
     prState.nextAction = "Reviewers";
     if (pull?.head?.sha) {
       prState.lastHeadSha = pull.head.sha;
@@ -159,42 +223,45 @@ async function assignToNextReviewer(
 // TODO(damccorm) - we could try to do something more intelligent here like figuring out which label that reviewer belongs to.
 async function manuallyAssignedToReviewer(
   pullNumber: number,
-  stateClient: typeof StateClient
+  stateClient: typeof StateClient,
+  deps: UserCommandDeps = {}
 ) {
   await stopReviewerNotifications(
     pullNumber,
     stateClient,
-    "review requested by someone other than the bot, ceding control"
+    "review requested by someone other than the bot, ceding control",
+    deps
   );
 }
 
 async function stopReviewerNotifications(
   pullNumber: number,
   stateClient: typeof StateClient,
-  reason: string
+  reason: string,
+  deps: UserCommandDeps = {}
 ) {
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   let prState = await stateClient.getPrState(pullNumber);
   prState.stopReviewerNotifications = true;
   await stateClient.writePrState(pullNumber, prState);
 
   // Comment acknowledging command
-  await github.addPrComment(
-    pullNumber,
-    commentStrings.stopNotifications(reason)
-  );
+  await addPrComment(pullNumber, commentStrings.stopNotifications(reason));
 }
 
 async function remindAfterTestsPass(
   pullNumber: number,
   username: string,
-  stateClient: typeof StateClient
+  stateClient: typeof StateClient,
+  deps: UserCommandDeps = {}
 ) {
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   let prState = await stateClient.getPrState(pullNumber);
   prState.remindAfterTestsPass.push(username);
   await stateClient.writePrState(pullNumber, prState);
 
   // Comment acknowledging command
-  await github.addPrComment(
+  await addPrComment(
     pullNumber,
     commentStrings.remindReviewerAfterTestsPass(username)
   );
@@ -204,10 +271,12 @@ async function waitOnAuthor(
   payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
-  pull?: any
+  pull?: any,
+  deps: UserCommandDeps = {}
 ) {
+  const nextActionAuthor = deps.nextActionAuthorFn ?? github.nextActionAuthor;
   const existingLabels = payload.issue?.labels || payload.pull_request?.labels;
-  await github.nextActionAuthor(pullNumber, existingLabels);
+  await nextActionAuthor(pullNumber, existingLabels);
   let prState = await stateClient.getPrState(pullNumber);
   prState.nextAction = "Author";
   if (pull?.head?.sha) {
@@ -222,8 +291,14 @@ async function assignReviewerSet(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any
+  pull?: any,
+  deps: UserCommandDeps = {}
 ) {
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
+  const requestPrReviewers =
+    deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const nextActionReviewers =
+    deps.nextActionReviewersFn ?? github.nextActionReviewers;
   let prState = await stateClient.getPrState(pullNumber);
   if (prState.stopReviewerNotifications) {
     // Restore notifications, and clear any existing reviewer set to
@@ -232,7 +307,7 @@ async function assignReviewerSet(
     prState.reviewersAssignedForLabels = {};
   }
   if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
-    await github.addPrComment(
+    await addPrComment(
       pullNumber,
       commentStrings.reviewersAlreadyAssigned(
         Object.values(prState.reviewersAssignedForLabels)
@@ -253,7 +328,7 @@ async function assignReviewerSet(
   let backupReviewersForLabels: { [key: string]: string } = {};
   var labels = Object.keys(reviewersForLabels);
   if (!labels || labels.length == 0) {
-    await github.addPrComment(
+    await addPrComment(
       pullNumber,
       commentStrings.noLegalReviewers(existingLabels)
     );
@@ -276,19 +351,19 @@ async function assignReviewerSet(
     }
   }
   console.log(`Assigning reviewers for pr ${pullNumber}`);
-  await github.addPrComment(
+  await addPrComment(
     pullNumber,
     commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
       labels: existingLabels,
       backupReviewers: backupReviewersForLabels,
     })
   );
-  await github.requestPrReviewers(
+  await requestPrReviewers(
     pullNumber,
     Object.values(prState.reviewersAssignedForLabels)
   );
 
-  await github.nextActionReviewers(pullNumber, existingLabels);
+  await nextActionReviewers(pullNumber, existingLabels);
   prState.nextAction = "Reviewers";
   if (pull?.head?.sha) {
     prState.lastHeadSha = pull.head.sha;

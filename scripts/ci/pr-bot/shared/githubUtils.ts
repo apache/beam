@@ -17,7 +17,7 @@
  */
 
 const { Octokit } = require("@octokit/rest");
-const { REPO_OWNER, REPO } = require("./constants");
+const { BOT_NAME, REPO_OWNER, REPO } = require("./constants");
 
 export interface Label {
   name: string;
@@ -88,6 +88,31 @@ export async function requestPrReviewers(
   }
 }
 
+export async function removeRequestedReviewers(
+  pullNumber: number,
+  reviewers: string[],
+  githubClient?: any
+) {
+  if (!reviewers || reviewers.length === 0) {
+    return;
+  }
+  const client = githubClient || getGitHubClient();
+  for (const reviewer of reviewers) {
+    try {
+      await client.rest.pulls.removeRequestedReviewers({
+        owner: REPO_OWNER,
+        repo: REPO,
+        pull_number: pullNumber,
+        reviewers: [reviewer],
+      });
+    } catch (err) {
+      console.log(
+        `Unable to remove requested reviewer ${reviewer} on PR ${pullNumber} (best effort): ${err}`
+      );
+    }
+  }
+}
+
 export async function nextActionReviewers(
   pullNumber: number,
   existingLabels: Label[]
@@ -150,6 +175,46 @@ export async function checkIfCommitter(username: string): Promise<boolean> {
     permissionLevel.permission === "write" ||
     permissionLevel.permission === "admin"
   );
+}
+
+export function isBotLogin(username?: string): boolean {
+  if (!username) {
+    return false;
+  }
+  const lower = username.toLowerCase();
+  return lower.endsWith("[bot]") || lower === BOT_NAME.toLowerCase();
+}
+
+export function isBotUser(user?: any): boolean {
+  if (!user) {
+    return false;
+  }
+  return user.type === "Bot" || isBotLogin(user.login);
+}
+
+export async function isCommitterOrTrustedContributor(
+  username: string,
+  reviewerConfig?: any,
+  checkIfCommitterFn: (u: string) => Promise<boolean> = checkIfCommitter
+): Promise<boolean> {
+  if (!username) {
+    return false;
+  }
+  if (
+    reviewerConfig &&
+    typeof reviewerConfig.isTrustedContributor === "function" &&
+    reviewerConfig.isTrustedContributor(username)
+  ) {
+    return true;
+  }
+  try {
+    return await checkIfCommitterFn(username);
+  } catch (err) {
+    console.log(
+      `Unable to verify committer status for ${username}, treating as non-committer: ${err}`
+    );
+    return false;
+  }
 }
 
 export function getPullAuthorFromPayload(payload: any) {
