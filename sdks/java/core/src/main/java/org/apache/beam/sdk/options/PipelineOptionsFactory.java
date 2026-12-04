@@ -72,9 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.SortedMap;
 import java.util.SortedSet;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -98,6 +96,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Optional;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicate;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashMultimap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableListMultimap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
@@ -107,6 +106,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterat
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ListMultimap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Multimap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Ordering;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.RowSortedTable;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
@@ -898,7 +898,7 @@ public class PipelineOptionsFactory {
    */
   private static List<PropertyDescriptor> getPropertyDescriptors(Set<Method> methods)
       throws IntrospectionException {
-    SortedMap<String, Method> propertyNamesToGetters = new TreeMap<>();
+    Multimap<String, Method> propertyNamesToGetters = HashMultimap.create();
     for (Map.Entry<String, Method> entry :
         PipelineOptionsReflector.getPropertyNamesToGetters(methods).entries()) {
       propertyNamesToGetters.put(entry.getKey(), entry.getValue());
@@ -920,10 +920,45 @@ public class PipelineOptionsFactory {
         continue;
       }
       String propertyName = Introspector.decapitalize(methodName.substring(3));
-      Method getterMethod = propertyNamesToGetters.remove(propertyName);
+      Collection<Method> candidateGetters = propertyNamesToGetters.get(propertyName);
+      Method getterMethod = null;
+      for (Method candidate : candidateGetters) {
+        if (candidate.getDeclaringClass().isAssignableFrom(method.getDeclaringClass())
+            || method.getDeclaringClass().isAssignableFrom(candidate.getDeclaringClass())) {
+          getterMethod = candidate;
+          break;
+        }
+      }
+      if (getterMethod == null && !candidateGetters.isEmpty()) {
+        for (Method candidate : candidateGetters) {
+          if (candidate.getGenericReturnType().equals(method.getGenericParameterTypes()[0])) {
+            getterMethod = candidate;
+            break;
+          }
+        }
+      }
 
       // Validate that the getter and setter property types are the same.
       if (getterMethod != null) {
+        final Method pairedGetter = getterMethod;
+        final Method pairedSetter = method;
+        propertyNamesToGetters
+            .get(propertyName)
+            .removeIf(
+                candidate ->
+                    candidate.equals(pairedGetter)
+                        || candidate
+                            .getDeclaringClass()
+                            .isAssignableFrom(pairedGetter.getDeclaringClass())
+                        || pairedGetter
+                            .getDeclaringClass()
+                            .isAssignableFrom(candidate.getDeclaringClass())
+                        || candidate
+                            .getDeclaringClass()
+                            .isAssignableFrom(pairedSetter.getDeclaringClass())
+                        || pairedSetter
+                            .getDeclaringClass()
+                            .isAssignableFrom(candidate.getDeclaringClass()));
         Type getterPropertyType = getterMethod.getGenericReturnType();
         Type setterPropertyType = method.getGenericParameterTypes()[0];
         if (!getterPropertyType.equals(setterPropertyType)) {
@@ -946,7 +981,7 @@ public class PipelineOptionsFactory {
     throwForTypeMismatches(mismatches);
 
     // Add the remaining getters with missing setters.
-    for (Map.Entry<String, Method> getterToMethod : propertyNamesToGetters.entrySet()) {
+    for (Map.Entry<String, Method> getterToMethod : propertyNamesToGetters.entries()) {
       descriptors.add(
           new PropertyDescriptor(getterToMethod.getKey(), getterToMethod.getValue(), null));
     }
@@ -1912,55 +1947,126 @@ public class PipelineOptionsFactory {
   private static <T extends PipelineOptions> Map<String, Object> parseObjects(
       Class<T> klass, ListMultimap<String, String> options, boolean strictParsing) {
     Map<String, Method> propertyNamesToGetters = Maps.newHashMap();
+    Multimap<String, Method> unqualifiedPropsToGetters = HashMultimap.create();
     Cache cache = CACHE.get();
     cache.validateWellFormed(klass);
+    Set<Class<? extends PipelineOptions>> allCandidateInterfaces =
+        Stream.concat(getRegisteredOptions().stream(), Stream.of(klass))
+            .collect(Collectors.toSet());
     @SuppressWarnings("unchecked")
     Iterable<PropertyDescriptor> propertyDescriptors =
-        cache.getPropertyDescriptors(
-            Stream.concat(getRegisteredOptions().stream(), Stream.of(klass))
-                .collect(Collectors.toSet()));
+        cache.getPropertyDescriptors(allCandidateInterfaces);
     for (PropertyDescriptor descriptor : propertyDescriptors) {
-      propertyNamesToGetters.put(descriptor.getName(), descriptor.getReadMethod());
+      if (descriptor.getReadMethod() != null) {
+        unqualifiedPropsToGetters.put(descriptor.getName(), descriptor.getReadMethod());
+      }
+    }
+    Set<PipelineOptionSpec> allSpecs =
+        PipelineOptionsReflector.getOptionSpecs(allCandidateInterfaces);
+    for (PipelineOptionSpec spec : allSpecs) {
+      Method getter = spec.getGetterMethod();
+      String propName = spec.getName();
+      unqualifiedPropsToGetters.put(propName, getter);
+
+      Class<? extends PipelineOptions> iface = spec.getDefiningInterface();
+      String simpleName = iface.getSimpleName();
+      String decapSimpleName = Introspector.decapitalize(simpleName);
+      String snakeSimpleName = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simpleName);
+      String fullName = iface.getName();
+
+      propertyNamesToGetters.put(simpleName + "." + propName, getter);
+      propertyNamesToGetters.put(decapSimpleName + "." + propName, getter);
+      propertyNamesToGetters.put(snakeSimpleName + "." + propName, getter);
+      propertyNamesToGetters.put(fullName + "." + propName, getter);
     }
     Map<String, Object> convertedOptions = Maps.newHashMap();
     for (final Map.Entry<String, Collection<String>> entry : options.asMap().entrySet()) {
       try {
-        // Search for close matches for missing properties.
-        // Either off by one or off by two character errors.
-        if (!propertyNamesToGetters.containsKey(entry.getKey())) {
-          SortedSet<String> closestMatches =
-              new TreeSet<>(
-                  Sets.filter(
-                      propertyNamesToGetters.keySet(),
-                      input -> StringUtils.getLevenshteinDistance(entry.getKey(), input) <= 2));
-          switch (closestMatches.size()) {
-            case 0:
-              throw new IllegalArgumentException(
-                  String.format("Class %s missing a property named '%s'.", klass, entry.getKey()));
-            case 1:
-              throw new IllegalArgumentException(
-                  String.format(
-                      "Class %s missing a property named '%s'. Did you mean '%s'?",
-                      klass, entry.getKey(), Iterables.getOnlyElement(closestMatches)));
-            default:
-              throw new IllegalArgumentException(
-                  String.format(
-                      "Class %s missing a property named '%s'. Did you mean one of %s?",
-                      klass, entry.getKey(), closestMatches));
+        Method method;
+        if (entry.getKey().contains(".")) {
+          if (!propertyNamesToGetters.containsKey(entry.getKey())) {
+            SortedSet<String> closestMatches =
+                new TreeSet<>(
+                    Sets.filter(
+                        propertyNamesToGetters.keySet(),
+                        input -> StringUtils.getLevenshteinDistance(entry.getKey(), input) <= 2));
+            switch (closestMatches.size()) {
+              case 0:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'.", klass, entry.getKey()));
+              case 1:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'. Did you mean '%s'?",
+                        klass, entry.getKey(), Iterables.getOnlyElement(closestMatches)));
+              default:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'. Did you mean one of %s?",
+                        klass, entry.getKey(), closestMatches));
+            }
           }
+          method = propertyNamesToGetters.get(entry.getKey());
+        } else {
+          if (!unqualifiedPropsToGetters.containsKey(entry.getKey())) {
+            SortedSet<String> closestMatches =
+                new TreeSet<>(
+                    Sets.filter(
+                        unqualifiedPropsToGetters.keySet(),
+                        input -> StringUtils.getLevenshteinDistance(entry.getKey(), input) <= 2));
+            switch (closestMatches.size()) {
+              case 0:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'.", klass, entry.getKey()));
+              case 1:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'. Did you mean '%s'?",
+                        klass, entry.getKey(), Iterables.getOnlyElement(closestMatches)));
+              default:
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Class %s missing a property named '%s'. Did you mean one of %s?",
+                        klass, entry.getKey(), closestMatches));
+            }
+          }
+          Collection<Method> getters = unqualifiedPropsToGetters.get(entry.getKey());
+          Set<Type> returnTypes =
+              getters.stream().map(Method::getGenericReturnType).collect(Collectors.toSet());
+          if (returnTypes.size() > 1) {
+            throw new IllegalArgumentException(
+                String.format(
+                    "Option '%s' is ambiguous as it is defined with different types across interfaces: %s. "
+                        + "Please qualify the option with the group name (e.g. --<Group>.%s).",
+                    entry.getKey(),
+                    getters.stream()
+                        .map(
+                            m ->
+                                m.getDeclaringClass().getSimpleName()
+                                    + " (type: "
+                                    + m.getReturnType().getSimpleName()
+                                    + ")")
+                        .distinct()
+                        .collect(Collectors.joining(", ")),
+                    entry.getKey()));
+          }
+          method = getters.iterator().next();
         }
-        Method method = propertyNamesToGetters.get(entry.getKey());
         // Only allow empty argument values for String, String Array, and
         // Collection<String>.
         Class<?> returnType = method.getReturnType();
         JavaType type = MAPPER.getTypeFactory().constructType(method.getGenericReturnType());
 
-        if ("runner".equals(entry.getKey())) {
+        boolean isRunnerOption =
+            "runner".equals(entry.getKey()) || entry.getKey().endsWith(".runner");
+        if (isRunnerOption) {
           String runner = Iterables.getOnlyElement(entry.getValue());
           final Map<String, Class<? extends PipelineRunner<?>>> pipelineRunners =
               cache.supportedPipelineRunners;
-          if (pipelineRunners.containsKey(runner.toLowerCase())) {
-            convertedOptions.put("runner", pipelineRunners.get(runner.toLowerCase(ROOT)));
+          if (pipelineRunners.containsKey(runner.toLowerCase(ROOT))) {
+            convertedOptions.put(entry.getKey(), pipelineRunners.get(runner.toLowerCase(ROOT)));
           } else {
             try {
               Class<?> runnerClass = Class.forName(runner, true, ReflectHelpers.findClassLoader());
@@ -1971,7 +2077,7 @@ public class PipelineOptionsFactory {
                             + "Supported pipeline runners %s",
                         runner, cache.getSupportedRunners()));
               }
-              convertedOptions.put("runner", runnerClass);
+              convertedOptions.put(entry.getKey(), runnerClass);
             } catch (ClassNotFoundException e) {
               String msg =
                   String.format(
@@ -2217,15 +2323,32 @@ public class PipelineOptionsFactory {
       // formed.
       if (!combinedCache.containsKey(combinedPipelineOptionsInterfaces)) {
         final Class<?>[] interfaces = combinedPipelineOptionsInterfaces.toArray(EMPTY_CLASS_ARRAY);
-        @SuppressWarnings("unchecked")
-        Class<T> allProxyClass =
-            (Class<T>) Proxy.getProxyClass(ReflectHelpers.findClassLoader(interfaces), interfaces);
+        Class<T> allProxyClass = null;
         try {
+          @SuppressWarnings("unchecked")
+          Class<T> proxy =
+              (Class<T>)
+                  Proxy.getProxyClass(ReflectHelpers.findClassLoader(interfaces), interfaces);
+          allProxyClass = proxy;
+        } catch (IllegalArgumentException e) {
+          // If combined interfaces contain methods with same signature but different return types,
+          // Proxy.getProxyClass throws IllegalArgumentException. In this case, local interface
+          // proxy
+          // is used for validation.
+        }
+        try {
+          @SuppressWarnings("unchecked")
+          Class<T> proxyClassForValidation =
+              allProxyClass != null
+                  ? allProxyClass
+                  : (Class<T>)
+                      Proxy.getProxyClass(
+                          ReflectHelpers.findClassLoader(iface), new Class[] {iface});
           List<PropertyDescriptor> propertyDescriptors =
-              validateClass(iface, validatedPipelineOptionsInterfaces, allProxyClass);
+              validateClass(iface, validatedPipelineOptionsInterfaces, proxyClassForValidation);
           combinedCache.put(
               combinedPipelineOptionsInterfaces,
-              new Registration<>(allProxyClass, propertyDescriptors));
+              new Registration<>(proxyClassForValidation, propertyDescriptors));
         } catch (IntrospectionException e) {
           throw new RuntimeException(e);
         }
