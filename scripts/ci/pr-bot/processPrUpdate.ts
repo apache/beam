@@ -496,8 +496,10 @@ async function processPrUpdate() {
   console.log(context);
   const payload = context.payload;
   const stateClient = new PersistentState();
+  stateClient.beginBatch();
 
-  switch (github.context.eventName) {
+  try {
+    switch (github.context.eventName) {
     case "issue_comment": {
       if (!payload.issue?.pull_request && !payload.pull_request) {
         console.log("Issue, not pull request - returning");
@@ -577,6 +579,9 @@ async function processPrUpdate() {
       console.log(
         `Unsupported event ${github.context.eventName}, doing nothing`
       );
+    }
+  } finally {
+    await stateClient.flush();
   }
 }
 

@@ -23,6 +23,14 @@ const { Pr } = require("./pr");
 const { ReviewersForLabel } = require("./reviewersForLabel");
 const { BOT_NAME, PR_STATE_DIR } = require("./constants");
 
+const MAX_PUSH_ATTEMPTS = 3;
+
+export type ExecFn = (
+  commandLine: string,
+  args?: string[],
+  options?: any
+) => Promise<number>;
+
 function getPrFileName(prNumber) {
   return `pr-${prNumber}.json`.toLowerCase();
 }
@@ -31,34 +39,87 @@ function getReviewersForLabelFileName(label) {
   return `reviewers-for-label-${label}.json`.toLowerCase();
 }
 
-async function commitStateToRepo() {
-  try {
-    await exec.exec("git pull origin pr-bot-state");
-  } catch (err) {
-    console.log(
-      `Unable to get most recent repo contents, commit may fail: ${err}`
-    );
-  }
+export async function commitStateToRepo(
+  execFn: ExecFn = exec.exec,
+  maxPushAttempts: number = MAX_PUSH_ATTEMPTS
+) {
   // Print changes for observability
-  await exec.exec("git status", [], { ignoreReturnCode: true });
-  await exec.exec("git add -A state");
-  const changes = await exec.exec(
-    "git diff --quiet --cached origin/pr-bot-state state",
-    [],
+  await execFn("git", ["status"], { ignoreReturnCode: true });
+  await execFn("git", ["add", "-A", "state"]);
+  const changes = await execFn(
+    "git",
+    ["diff", "--quiet", "--cached", "origin/pr-bot-state", "state"],
     { ignoreReturnCode: true }
   );
-  if (changes == 1) {
-    await exec.exec(`git commit -m "Updating config from bot" --allow-empty`);
-    await exec.exec("git push origin pr-bot-state");
-  } else {
+  if (changes !== 1) {
     console.log(
       "Skipping updating state branch since there are no changes to commit"
     );
+    return false;
   }
+
+  await execFn("git", ["commit", "-m", "Updating config from bot"]);
+
+  for (let attempt = 1; attempt <= maxPushAttempts; attempt++) {
+    try {
+      await execFn("git", ["push", "origin", "pr-bot-state"]);
+      return true;
+    } catch (pushErr) {
+      if (attempt >= maxPushAttempts) {
+        throw pushErr;
+      }
+      console.log(
+        `Push to pr-bot-state failed (attempt ${attempt}/${maxPushAttempts}), rebasing and retrying: ${pushErr}`
+      );
+      await execFn("git", ["fetch", "origin", "pr-bot-state", "--depth=1"]);
+      try {
+        await execFn("git", ["rebase", "origin/pr-bot-state"]);
+      } catch (rebaseErr) {
+        console.log(
+          `Rebase onto origin/pr-bot-state failed, falling back to merge: ${rebaseErr}`
+        );
+        await execFn("git", ["rebase", "--abort"], { ignoreReturnCode: true });
+        await execFn("git", [
+          "pull",
+          "--no-rebase",
+          "-X",
+          "ours",
+          "origin",
+          "pr-bot-state",
+        ]);
+      }
+    }
+  }
+  return true;
 }
 
 export class PersistentState {
   private switchedBranch = false;
+  private batchMode = false;
+  private dirty = false;
+  private execFn: ExecFn;
+
+  constructor(options?: { execFn?: ExecFn; skipBranchSwitch?: boolean }) {
+    this.execFn = options?.execFn || exec.exec;
+    if (options?.skipBranchSwitch) {
+      this.switchedBranch = true;
+    }
+  }
+
+  // Enables deferred committing so multiple state writes can be flushed in one commit/push.
+  beginBatch() {
+    this.batchMode = true;
+  }
+
+  // Commits and pushes any pending state writes accumulated in batch mode.
+  async flush(): Promise<boolean> {
+    if (!this.dirty) {
+      return false;
+    }
+    const pushed = await commitStateToRepo(this.execFn);
+    this.dirty = false;
+    return pushed;
+  }
 
   // Returns a Pr object representing the current saved state of the pr.
   async getPrState(prNumber: number): Promise<typeof Pr> {
@@ -133,13 +194,16 @@ export class PersistentState {
           prsToDelete[0].prNumber
         }, newest: PR ${prsToDelete[prsToDelete.length - 1].prNumber})`
       );
-      await commitStateToRepo();
+      this.dirty = true;
+      if (!this.batchMode) {
+        await this.flush();
+      }
     }
 
     return prsToDelete.length;
   }
 
-  private async getState(fileName, baseDirectory) {
+  protected async getState(fileName, baseDirectory) {
     await this.ensureCorrectBranch();
     fileName = path.join(baseDirectory, fileName);
     if (!fs.existsSync(fileName)) {
@@ -148,7 +212,7 @@ export class PersistentState {
     return JSON.parse(fs.readFileSync(fileName, { encoding: "utf-8" }));
   }
 
-  private async writeState(fileName, baseDirectory, state) {
+  protected async writeState(fileName, baseDirectory, state) {
     await this.ensureCorrectBranch();
     fileName = path.join(baseDirectory, fileName);
     if (!fs.existsSync(baseDirectory)) {
@@ -157,7 +221,10 @@ export class PersistentState {
     fs.writeFileSync(fileName, JSON.stringify(state, null, 2), {
       encoding: "utf-8",
     });
-    await commitStateToRepo();
+    this.dirty = true;
+    if (!this.batchMode) {
+      await this.flush();
+    }
   }
 
   private async ensureCorrectBranch() {
@@ -168,18 +235,23 @@ export class PersistentState {
       "Switching to branch pr-bot-state for reading/storing persistent state between runs"
     );
     try {
-      await exec.exec(`git config user.name ${BOT_NAME}`);
-      await exec.exec(`git config user.email ${BOT_NAME}@github.com`);
-      await exec.exec("git config pull.rebase false");
-      await exec.exec("git fetch origin pr-bot-state --depth=1");
-      await exec.exec("git checkout pr-bot-state");
+      await this.execFn("git", ["config", "user.name", BOT_NAME]);
+      await this.execFn("git", ["config", "user.email", `${BOT_NAME}@github.com`]);
+      await this.execFn("git", ["config", "pull.rebase", "false"]);
+      await this.execFn("git", [
+        "fetch",
+        "origin",
+        "pr-bot-state",
+        "--depth=1",
+      ]);
+      await this.execFn("git", ["checkout", "pr-bot-state"]);
     } catch {
       console.log(
         "Couldnt find branch pr-bot-state in origin, trying to create it"
       );
-      await exec.exec("git checkout -b pr-bot-state");
+      await this.execFn("git", ["checkout", "-b", "pr-bot-state"]);
       // Ensure that if we've created or just checked out the branch that we can also push to it
-      await exec.exec("git push origin pr-bot-state");
+      await this.execFn("git", ["push", "origin", "pr-bot-state"]);
     }
     this.switchedBranch = true;
   }
