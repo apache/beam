@@ -1105,14 +1105,16 @@ class Latest(object):
       if self.has_defaults:
         return (
             pcoll
-            | core.ParDo(self.add_timestamp).with_output_types(
-                tuple[T, TimestampType])
+            | core.ParDo(
+                self.add_timestamp).with_input_types(T).with_output_types(
+                    tuple[T, TimestampType])
             | core.CombineGlobally(LatestCombineFn()))
       else:
         return (
             pcoll
-            | core.ParDo(self.add_timestamp).with_output_types(
-                tuple[T, TimestampType])
+            | core.ParDo(
+                self.add_timestamp).with_input_types(T).with_output_types(
+                    tuple[T, TimestampType])
             | core.CombineGlobally(LatestCombineFn()).without_defaults())
 
   @with_input_types(tuple[K, V])
@@ -1128,8 +1130,8 @@ class Latest(object):
     def expand(self, pcoll):
       return (
           pcoll
-          | core.ParDo(self.add_timestamp).with_output_types(
-              tuple[K, tuple[T, TimestampType]])
+          | core.ParDo(self.add_timestamp).with_input_types(
+              tuple[K, V]).with_output_types(tuple[K, tuple[V, TimestampType]])
           | core.CombinePerKey(LatestCombineFn()))
 
 
