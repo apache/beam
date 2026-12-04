@@ -231,6 +231,25 @@ public class BigQueryUtils {
           .appendZoneRegionId()
           .toFormatter();
 
+  // TIMESTAMP_FORMATTER accepts alternate separators and must not be used for printing.
+  static final java.time.format.DateTimeFormatter BIGQUERY_TIMESTAMP_MICROS_FORMATTER =
+      new java.time.format.DateTimeFormatterBuilder()
+          .appendPattern("uuuu-MM-dd HH:mm:ss")
+          .appendFraction(java.time.temporal.ChronoField.NANO_OF_SECOND, 0, 6, true)
+          .appendLiteral(" UTC")
+          .toFormatter()
+          .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+          .withZone(ZoneOffset.UTC);
+
+  private static final java.time.format.DateTimeFormatter
+      HISTORICAL_STORAGE_API_TIMESTAMP_FORMATTER =
+          new java.time.format.DateTimeFormatterBuilder()
+              .appendPattern("uuuu-MM-dd 'T'HH:mm:ss")
+              .appendFraction(java.time.temporal.ChronoField.NANO_OF_SECOND, 0, 9, true)
+              .toFormatter()
+              .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+              .withZone(ZoneOffset.UTC);
+
   private static final DateTimeFormatter BIGQUERY_TIMESTAMP_PRINTER;
 
   /**
@@ -945,6 +964,14 @@ public class BigQueryUtils {
           long nanos = (micros % 1_000_000) * 1_000;
           return java.time.Instant.ofEpochSecond(seconds, nanos);
         } catch (NumberFormatException e) {
+          // Keep accepting historical Storage Write API values alongside canonical UTC output.
+          if (jsonBQString.contains(" T")) {
+            return HISTORICAL_STORAGE_API_TIMESTAMP_FORMATTER.parse(
+                jsonBQString, java.time.Instant::from);
+          }
+          if (jsonBQString.contains(" ")) {
+            return BIGQUERY_TIMESTAMP_MICROS_FORMATTER.parse(jsonBQString, java.time.Instant::from);
+          }
           return java.time.Instant.parse(jsonBQString);
         }
       } else if (fieldType.isLogicalType(Timestamp.IDENTIFIER)
