@@ -1644,9 +1644,19 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def var(self, axis, skipna, level, ddof, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.var(ddof=ddof))
+    self = self.dropna()  # pylint: disable=self-cls-assignment
     return self._var(ddof)
+
+  def _nan_if_any_na(self, result):
+    """Returns NaN instead of the deferred scalar result if this Series has
+    any NaN, like pandas does for skipna=False. The moments computed for
+    var, skew and kurtosis skip NaN, so they can't give that themselves."""
+    return result.apply(
+        lambda result, has_na: float('nan') if has_na else result,
+        name='nan_if_any_na',
+        args=[self.isna().any()])
 
   def _var(self, ddof=1, min_periods=None):
     # See the online, numerically stable formulae at
@@ -1725,8 +1735,10 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def skew(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.skew())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
+
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
     # Note that we are calculating the unbias (sample) version of skew here.
@@ -1787,8 +1799,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def kurtosis(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.kurtosis())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
 
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
