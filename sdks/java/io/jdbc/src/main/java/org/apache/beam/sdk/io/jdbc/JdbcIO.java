@@ -907,6 +907,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public ReadRows withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1094,6 +1098,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public Read<T> withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1289,6 +1297,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public ReadAll<ParameterT, OutputT> withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1533,9 +1545,18 @@ public class JdbcIO {
       return toBuilder().setPartitionColumn(partitionColumn).build();
     }
 
-    /** The number of rows to fetch from the database in the same {@link ResultSet} round-trip. */
+    /**
+     * The number of rows to fetch from the database in the same {@link ResultSet} round-trip.
+     *
+     * <p>As in {@link ReadRows#withFetchSize(int)}, MySQL ignores a positive fetch size unless
+     * {@code useCursorFetch=true} is set in the JDBC URL or connection properties, and accepts
+     * {@link Integer#MIN_VALUE} to stream the rows of each partition instead of loading them into
+     * memory.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withFetchSize(int fetchSize) {
-      checkArgument(fetchSize > 0, "fetchSize can not be less than 1");
+      checkArgument(
+          fetchSize > 0 || fetchSize == Integer.MIN_VALUE,
+          "fetchSize must be greater than 0 or equal to Integer.MIN_VALUE");
       return toBuilder().setFetchSize(fetchSize).build();
     }
 
