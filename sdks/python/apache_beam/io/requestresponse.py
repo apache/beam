@@ -328,12 +328,26 @@ class _Call(beam.PTransform[beam.PCollection[RequestT],
     self._should_backoff = should_backoff
     self._repeater = repeater
     self._throttler = throttler
+    self._exception_handling_args: Optional[tuple] = None
+
+  def with_exception_handling(self, *args, **kwargs):
+    """Enable dead-letter outputs for failed calls.
+
+    Arguments are forwarded to
+    :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
+    """
+    self._exception_handling_args = (args, kwargs)
+    return self
 
   def expand(
       self,
       requests: beam.PCollection[RequestT]) -> beam.PCollection[ResponseT]:
-    return requests | beam.ParDo(
+    pardo = beam.ParDo(
         _CallDoFn(self._caller, self._timeout, self._repeater, self._throttler))
+    if self._exception_handling_args is not None:
+      eh_args, eh_kwargs = self._exception_handling_args
+      return requests | pardo.with_exception_handling(*eh_args, **eh_kwargs)
+    return requests | pardo
 
 
 class _CallDoFn(beam.DoFn):
@@ -744,6 +758,58 @@ class FlattenBatch(beam.DoFn):
       yield element
 
 
+def _build_do_outputs_tuple(
+    pipeline,
+    main_tag: Optional[str],
+    dead_letter_tag: str,
+    main_pcoll: beam.PCollection,
+    error_pcoll: beam.PCollection) -> pvalue.DoOutputsTuple:
+  """Wrap main and dead-letter PCollections in a DoOutputsTuple."""
+  result = pvalue.DoOutputsTuple(
+      pipeline,
+      None,  # type: ignore[arg-type]
+      [dead_letter_tag],
+      main_tag,
+      allow_unknown_tags=False)
+  result._pcolls[None] = main_pcoll
+  result._pcolls[dead_letter_tag] = error_pcoll
+  return result
+
+
+def _check_exception_threshold(
+    input_pcoll: beam.PCollection,
+    error_pcoll: beam.PCollection,
+    threshold: Optional[float],
+    threshold_windowing=None) -> None:
+  """Abort the pipeline if the ratio of failed elements exceeds threshold."""
+  if threshold is None or threshold >= 1.0:
+    return
+
+  class _MaybeWindow(beam.PTransform):
+    def expand(self, pcoll):
+      if threshold_windowing:
+        return pcoll | beam.WindowInto(threshold_windowing)
+      return pcoll
+
+  input_count_view = input_pcoll | 'CountTotal' >> (
+      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
+      | beam.CombineGlobally(sum).as_singleton_view())
+  bad_count_pcoll = error_pcoll | 'CountBad' >> (
+      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
+      | beam.CombineGlobally(sum).without_defaults())
+
+  def _check_threshold(bad, total, threshold_val, window=beam.DoFn.WindowParam):
+    if bad > total * threshold_val:
+      ratio = bad / total if total else float('inf')
+      raise ValueError(
+          'The number of failing elements within the window %r '
+          'exceeded threshold: %s / %s = %s > %s' %
+          (window, bad, total, ratio, threshold_val))
+
+  _ = bad_count_pcoll | 'CheckThreshold' >> beam.Map(
+      _check_threshold, input_count_view, threshold)
+
+
 class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
                                         beam.PCollection[ResponseT]]):
   """A :class:`RequestResponseIO` transform to read and write to APIs.
@@ -790,6 +856,28 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     self._cache = cache
     self._throttler = throttler
     self._batching_kwargs = self._caller.batch_elements_kwargs()
+    self._exception_handling_args: Optional[tuple] = None
+
+  def with_exception_handling(self, *args, **kwargs):
+    """Enable dead-letter outputs for failed requests.
+
+    Arguments are forwarded to
+    :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
+    See that method for accepted parameters such as ``main_tag``,
+    ``dead_letter_tag``, ``exc_class``, ``threshold``, ``error_handler``,
+    and ``timeout``.
+
+    When enabled, ``expand`` returns a
+    :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
+    :class:`~apache_beam.pvalue.PCollection` outputs (supporting tuple
+    unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
+    access ``result.good``), unless ``error_handler`` is provided, in which
+    case failed elements are registered with ``error_handler`` and the main
+    ``PCollection`` is returned directly. ``threshold`` is evaluated per
+    input request over all requests entering ``RequestResponseIO``.
+    """
+    self._exception_handling_args = (args, kwargs)
+    return self
 
   def expand(
       self,
@@ -818,24 +906,59 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     if isinstance(self._throttler, DefaultThrottler):
       # DefaultThrottler applies throttling in the DoFn of
       # Call PTransform.
-      responses = (
-          inputs
-          | _Call(
-              caller=self._caller,
-              timeout=self._timeout,
-              should_backoff=self._should_backoff,
-              repeater=self._repeater,
-              throttler=self._throttler))
+      call_transform = _Call(
+          caller=self._caller,
+          timeout=self._timeout,
+          should_backoff=self._should_backoff,
+          repeater=self._repeater,
+          throttler=self._throttler)
     else:
       # No throttling mechanism. The requests are made to the external source
       # as they come.
-      responses = (
-          inputs
-          | _Call(
-              caller=self._caller,
-              timeout=self._timeout,
-              should_backoff=self._should_backoff,
-              repeater=self._repeater))
+      call_transform = _Call(
+          caller=self._caller,
+          timeout=self._timeout,
+          should_backoff=self._should_backoff,
+          repeater=self._repeater)
+
+    errors = None
+    error_handler = None
+    threshold = 1
+    threshold_windowing = None
+    if self._exception_handling_args is not None:
+      eh_args, eh_kwargs = self._exception_handling_args
+      eh_kwargs = dict(eh_kwargs)
+      error_handler = eh_kwargs.pop('error_handler', None)
+      threshold = eh_kwargs.pop('threshold', 1)
+      threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
+      if (self._batching_kwargs and threshold_windowing is not None and
+          threshold is not None and threshold < 1.0):
+        raise ValueError(
+            'threshold_windowing is not supported with batched callers '
+            'because BatchElements reassigns element timestamps to the end '
+            'of the window. Please apply WindowInto to the input '
+            'PCollection before RequestResponseIO instead.')
+      main_tag = eh_kwargs.get(
+          'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
+      dead_letter_tag = eh_kwargs.get(
+          'dead_letter_tag', eh_args[1] if len(eh_args) > 1 else 'bad')
+      call_result = inputs | call_transform.with_exception_handling(
+          *eh_args, **eh_kwargs)
+      responses = call_result[main_tag]
+      errors = call_result[dead_letter_tag]
+      if self._batching_kwargs:
+        # BatchElements feeds lists into _CallDoFn, so failed records from
+        # ParDo.with_exception_handling are shaped (batch_list, error). Expand
+        # to per-element (request, error) to match the non-batched DLQ shape.
+        errors = (
+            errors
+            | "FlattenBatchErrors" >> beam.FlatMap(
+                lambda x: [(r, x[1])
+                           for r in x[0]] if isinstance(x[0], list) else [x]))
+      _check_exception_threshold(
+          requests, errors, threshold, threshold_windowing)
+    else:
+      responses = inputs | call_transform
 
     # if batching is enabled then handle accordingly.
     if self._batching_kwargs:
@@ -844,6 +967,14 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     if self._cache:
       # write to cache.
       _ = responses | self._cache.get_write()
-      return (cached_responses, responses) | beam.Flatten()
+      responses = (cached_responses, responses) | beam.Flatten()
+
+    if errors is not None:
+      if error_handler is not None:
+        error_handler.add_error_pcollection(errors)
+        return responses
+      return _build_do_outputs_tuple(
+          requests.pipeline, main_tag, dead_letter_tag, responses,
+          errors)  # type: ignore[return-value]
 
     return responses
