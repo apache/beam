@@ -90,8 +90,8 @@
 
 ## I/Os
 
+* (Java) SpannerIO change streams can store metadata in a different project using `withMetadataProjectId` ([#41863](https://github.com/apache/beam/issues/41863)).
 * ClickHouseIO: added bounded SQL and partitioned table reads with schema-aware Row output (Java) ([#40048](https://github.com/apache/beam/issues/40048)).
-
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.

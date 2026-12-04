@@ -2050,6 +2050,8 @@ public class SpannerIO {
 
     abstract @Nullable List<String> getTvfNameList();
 
+    abstract @Nullable String getMetadataProjectId();
+
     abstract @Nullable String getMetadataInstance();
 
     abstract @Nullable String getMetadataDatabase();
@@ -2096,6 +2098,8 @@ public class SpannerIO {
       abstract Builder setChangeStreamName(String changeStreamName);
 
       abstract Builder setTvfNameList(List<String> tvfNameList);
+
+      abstract Builder setMetadataProjectId(@Nullable String metadataProjectId);
 
       abstract Builder setMetadataInstance(String metadataInstance);
 
@@ -2193,6 +2197,30 @@ public class SpannerIO {
     /** Specifies the list of TVF names to query and union. */
     public ReadChangeStream withTvfNameList(List<String> tvfNameList) {
       return toBuilder().setTvfNameList(tvfNameList).build();
+    }
+
+    /**
+     * Specifies the project containing the metadata database. If unset, uses the source project.
+     *
+     * <p>Specifying a metadata project requires both the metadata instance and database to be set,
+     * even if this project is the source project. When omitted or cleared, the existing instance
+     * and database defaults apply. Access requires permissions to read and write metadata and
+     * update its schema in the metadata database. This does not change the source configuration.
+     *
+     * <pre>{@code
+     * SpannerIO.readChangeStream()
+     *     .withProjectId("source-project")
+     *     .withInstanceId("source-instance")
+     *     .withDatabaseId("source-database")
+     *     .withMetadataProjectId("metadata-project")
+     *     .withMetadataInstance("metadata-instance")
+     *     .withMetadataDatabase("metadata-database");
+     * }</pre>
+     *
+     * @param metadataProjectId metadata project, or null to use the source project
+     */
+    public ReadChangeStream withMetadataProjectId(@Nullable String metadataProjectId) {
+      return toBuilder().setMetadataProjectId(metadataProjectId).build();
     }
 
     /** Specifies the metadata database. */
@@ -2378,6 +2406,11 @@ public class SpannerIO {
       checkArgument(
           getInclusiveEndAt() != null,
           "SpannerIO.readChangeStream() requires the end time to be set. If you'd like to process the stream without an end time, you can omit this parameter.");
+      if (getMetadataProjectId() != null) {
+        checkArgument(
+            getMetadataInstance() != null && getMetadataDatabase() != null,
+            "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.");
+      }
       if (getMetadataInstance() != null) {
         checkArgument(
             getMetadataDatabase() != null,
@@ -2402,9 +2435,14 @@ public class SpannerIO {
           MoreObjects.firstNonNull(getMetadataDatabase(), changeStreamDatabaseId.getDatabase());
 
       final SpannerConfig changeStreamSpannerConfig = buildChangeStreamSpannerConfig();
-      final SpannerConfig partitionMetadataSpannerConfig =
+      SpannerConfig partitionMetadataSpannerConfig =
           MetadataSpannerConfigFactory.create(
               changeStreamSpannerConfig, partitionMetadataInstanceId, partitionMetadataDatabaseId);
+      final String metadataProjectId = getMetadataProjectId();
+      if (metadataProjectId != null) {
+        partitionMetadataSpannerConfig =
+            partitionMetadataSpannerConfig.withProjectId(metadataProjectId);
+      }
       final Dialect changeStreamDatabaseDialect =
           getDialect(changeStreamSpannerConfig, input.getPipeline().getOptions());
       final Dialect metadataDatabaseDialect =
