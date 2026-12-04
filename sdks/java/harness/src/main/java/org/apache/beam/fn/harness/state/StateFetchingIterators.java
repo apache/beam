@@ -592,8 +592,8 @@ public class StateFetchingIterators {
           @Nullable Blocks<T> existing = cache.peek(IterableCacheKey.INSTANCE);
           boolean isFirstBlock = ByteString.EMPTY.equals(nextToken);
           if (existing == null) {
-            // If there is nothing cached and we are on the first block then we are not ready.
-            return false;
+            underlyingStateFetchingIterator.seekToContinuationToken(nextToken);
+            return underlyingStateFetchingIterator.isReady();
           } else {
             if (isFirstBlock) {
               currentBlock = existing.getBlocks().get(0);
@@ -612,7 +612,8 @@ public class StateFetchingIterators {
                 currentCachedBlockValueIndex = 0;
               } else {
                 // If not found, then we need to load it.
-                return false;
+                underlyingStateFetchingIterator.seekToContinuationToken(nextToken);
+                return underlyingStateFetchingIterator.isReady();
               }
             }
           }
