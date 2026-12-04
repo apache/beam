@@ -90,7 +90,10 @@
 
 ## I/Os
 
+* ClickHouseIO: added bounded SQL and partitioned table reads with schema-aware Row output (Java) ([#40048](https://github.com/apache/beam/issues/40048)).
+
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.
 * Upgraded Iceberg dependency to 1.12.0 ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` now emits Debezium transaction metadata with `provide.transaction.metadata=true` (Python/Go via `connection_properties`) ([#40784](https://github.com/apache/beam/issues/40784)).
@@ -116,6 +119,8 @@
 * (Go) Added pass-through registration for fixed and variable length string and bytes logical types ([#39684](https://github.com/apache/beam/issues/39684)).
 * (Java) Added `LogElements.stdout()`, which prints elements with `System.out.println` instead of logging them through SLF4J, so they still show up when no SLF4J provider is on the classpath ([#41573](https://github.com/apache/beam/pull/41573)).
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
+* (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
+* (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
 
 ### Performance
 
@@ -159,6 +164,8 @@
 ## Bugfixes
 
 * (Python) Fixed batched `RequestResponseIO` and `Enrichment` resetting per-element event-time timestamps to `END_OF_GLOBAL_WINDOW` (`window.max_timestamp()`) ([#41348](https://github.com/apache/beam/issues/41348)).
+* (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
+* (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).
@@ -182,6 +189,7 @@
 * (Java) Fixed IcebergIO CDC reads on tables with a `date`, `time`, `timestamp`, `timestamptz` or `fixed` column in the primary key, which could crash or split an update into a DELETE and an INSERT ([#41583](https://github.com/apache/beam/pull/41583)).
 * (Java) BigQuery Storage Write API successful-row output now propagates fused downstream exceptions instead of allowing the bundle to succeed with missing downstream results ([#40004](https://github.com/apache/beam/pull/40004)).
 * (Python) Fixed `HuggingFaceModelHandlerTensor` passing `inference_args` instead of the device to a custom `inference_fn` ([#41085](https://github.com/apache/beam/issues/41085)).
+* (Python) `SklearnModelHandlerPandas` now passes `inference_args` to the model's `predict`, as `SklearnModelHandlerNumpy` does. Before, they were dropped without an error. Both handlers now raise a clear error when `predict` returns several outputs, for example with `return_std=True`, instead of mixing them up across examples ([#41385](https://github.com/apache/beam/issues/41385)).
 * (Python) The result of `beam.Partition` applied to a list, such as `[1, 2, 3] | beam.Partition(fn, 2)`, can now be indexed with ints (`partitions[0]`) as inside a pipeline, instead of raising `KeyError` ([#19154](https://github.com/apache/beam/issues/19154)).
 * (Python) RunInference now raises a `ValueError` when a model handler returns fewer predictions than inputs, instead of silently dropping the inputs that have no prediction. For example, this happened with PyTorch and Keras models that return a tuple or list of outputs, and with Hugging Face causal language models that return `past_key_values` ([#40928](https://github.com/apache/beam/issues/40928)).
 * (Python) Fixed `fileio.WriteToFiles` failing for sinks that ask for a compressed file in `create_metadata`. Flushing a compressed file ended the compressed stream, so closing the file afterwards raised ([#31863](https://github.com/apache/beam/issues/31863)).
@@ -200,6 +208,7 @@
 * (Python) Dataflow runner: artifacts from different environments that share a name but have different content (for example each environment's `requirements.txt` in a Beam YAML pipeline with a `pythonPackage` provider) are now staged to distinct objects in the staging location instead of overwriting each other, which made workers fail the staged-file integrity check ([#40699](https://github.com/apache/beam/issues/40699)).
 * (Python/YAML) Fixed `MapToFields` `output_type` validation rejecting `None` on nullable object properties, and added JSON Schema nullable type support (`type: [<type>, 'null']` and `nullable: true`) to `json_type_to_beam_type` ([#41373](https://github.com/apache/beam/issues/41373)).
 * (Python) Fixed the DataFrame API `skew()` and `kurtosis()` failing with `UnboundLocalError` when all of the data is in one partition ([#41283](https://github.com/apache/beam/issues/41283)).
+* (Python) Fixed data channels dropping payloads in final Fn API data and timer messages marked with `is_last=True` ([#21164](https://github.com/apache/beam/issues/21164)).
 * (Python) Fixed `GroupByKey`, `CombinePerKey`, `Distinct` and stateful DoFns failing with "Unable to deterministically encode" on `datetime.date`, `datetime.timedelta` and naive or UTC `datetime.datetime` keys ([#21034](https://github.com/apache/beam/issues/21034)).
 * (Python) Fixed file-based sinks such as `WriteToText` treating glob characters in the output path as a pattern: a path such as `out[12]` deleted other files that the pattern matched and then failed to finalize ([#41567](https://github.com/apache/beam/issues/41567)).
 * (Java) Fixed JmsIO leaving most messages unacknowledged, and so redelivered, on runners that execute unbounded sources as splittable DoFns, such as Dataflow Runner v2. Reporting progress for an unbounded source no longer takes a checkpoint, and finalizing a JmsIO checkpoint, or resuming from it, also acknowledges the earlier checkpoints of the same reader ([#41013](https://github.com/apache/beam/pull/41013)).
@@ -211,6 +220,7 @@
 * (Go) `register.Combiner1`, `Combiner2` and `Combiner3` now accept CombineFns whose methods take a leading `context.Context`, instead of panicking with "Failed to optimize" ([#23550](https://github.com/apache/beam/issues/23550)).
 * (Python) Fixed `WriteToCsv` and `WriteToJson` ignoring `num_shards` when the input arrives as a single DataFrame batch, so they wrote one file instead of `num_shards` ([#41702](https://github.com/apache/beam/issues/41702)).
 * (Python) Fixed the DataFrame API `min()` and `max()` raising `TypeError` on timedelta, tz-aware datetime, `string` and nullable columns when a partition has only missing values, and returning NaN with `skipna=False` when a partition is empty ([#41732](https://github.com/apache/beam/issues/41732)).
+* (Python) Fixed the DataFrame API `var()`, `std()`, `skew()` and `kurtosis()` ignoring missing values with `skipna=False`: they now return NaN like pandas, instead of a number computed from the other values ([#41873](https://github.com/apache/beam/issues/41873)).
 * (Java) IcebergIO reads no longer need `hadoop-mapreduce-client-core` to be added by hand ([#41821](https://github.com/apache/beam/pull/41821)).
 * (Java) IcebergIO now accepts `timestamptz` strings that end with a space and a zone ID such as `UTC` or `America/New_York` instead of an offset, e.g. `2024-10-08 13:18:20.053 UTC` ([#41024](https://github.com/apache/beam/issues/41024)).
 * (Java) Fixed Beam SQL Parquet tables failing to read `DATE` columns (`DateTimeException` or `ClassCastException`), and projected `TINYINT` and `SMALLINT` columns (`ClassCastException`). Reads now return rows of the table's own schema ([#41017](https://github.com/apache/beam/issues/41017)).
