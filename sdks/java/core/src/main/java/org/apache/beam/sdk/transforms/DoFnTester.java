@@ -37,6 +37,8 @@ import org.apache.beam.sdk.transforms.DoFn.FinishBundleContext;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.StartBundleContext;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.Materializations.MultimapView;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker.BaseArgumentProvider;
@@ -53,6 +55,7 @@ import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.PCollectionView;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
@@ -533,6 +536,32 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
   }
 
   private class TestFinishBundleContext extends BaseArgumentProvider<InputT, OutputT> {
+    private <T> WindowedOutputReceiver<T> finishBundleOutputReceiver(TupleTag<T> tag) {
+      return (value, timestamp, windows, paneInfo) ->
+          WindowedValues.<T>builder()
+              .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
+              .setReceiver(
+                  windowedValue -> {
+                    for (BoundedWindow w : windowedValue.getWindows()) {
+                      getMutableOutput(tag)
+                          .add(
+                              ValueInSingleWindow.of(
+                                  windowedValue.getValue(),
+                                  windowedValue.getTimestamp(),
+                                  w,
+                                  windowedValue.getPaneInfo(),
+                                  windowedValue.getRecordId(),
+                                  windowedValue.getRecordOffset(),
+                                  windowedValue.causedByDrain(),
+                                  windowedValue.getOpenTelemetryContext(),
+                                  windowedValue.getValueKind()));
+                    }
+                  });
+    }
+
     @Override
     public FinishBundleContext finishBundleContext(DoFn doFn) {
       return fn.new FinishBundleContext() {
@@ -560,6 +589,27 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
                       CausedByDrain.NORMAL,
                       null,
                       ValueKind.INSERT));
+        }
+      };
+    }
+
+    @Override
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return finishBundleOutputReceiver(mainOutputTag);
+    }
+
+    @Override
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return new WindowedMultiOutputReceiver() {
+        @Override
+        public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
+          return finishBundleOutputReceiver(tag);
+        }
+
+        @Override
+        public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+          throw new UnsupportedOperationException(
+              "Row output receiver not supported in DoFnTester");
         }
       };
     }

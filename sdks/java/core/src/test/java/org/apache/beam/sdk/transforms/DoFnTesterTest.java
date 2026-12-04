@@ -23,8 +23,10 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasItems;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.VarIntCoder;
@@ -34,10 +36,15 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
+import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.ValueInSingleWindow;
+import org.apache.beam.sdk.values.ValueKind;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -382,6 +389,104 @@ public class DoFnTesterTest {
     @FinishBundle
     public void finishBundle(FinishBundleContext c) {
       c.output(elements, Instant.now(), GlobalWindow.INSTANCE);
+    }
+  }
+
+  @Test
+  public void testSupportsFinishBundleOutputReceiver() throws Exception {
+    TupleTag<String> sideTag = new TupleTag<>("side");
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+    Instant mainTs = new Instant(42);
+    Instant sideTs = new Instant(77);
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+    PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+
+    for (DoFnTester.CloningBehavior cloning : DoFnTester.CloningBehavior.values()) {
+      try (DoFnTester<String, String> tester =
+          DoFnTester.of(new FinishBundleOutputReceiverDoFn(sideTag))) {
+        tester.setCloningBehavior(cloning);
+        tester.startBundle();
+        tester.finishBundle();
+
+        List<ValueInSingleWindow<String>> mainOutputs =
+            tester.getMutableOutput(tester.getMainOutputTag());
+        assertEquals(1, mainOutputs.size());
+        ValueInSingleWindow<String> mainOut = mainOutputs.get(0);
+        assertEquals("main-out", mainOut.getValue());
+        assertEquals(mainTs, mainOut.getTimestamp());
+        assertEquals(window, mainOut.getWindow());
+        assertEquals(earlyPane, mainOut.getPaneInfo());
+
+        List<ValueInSingleWindow<String>> sideOutputs = tester.getMutableOutput(sideTag);
+        assertEquals(1, sideOutputs.size());
+        ValueInSingleWindow<String> sideOut = sideOutputs.get(0);
+        assertEquals("side-out", sideOut.getValue());
+        assertEquals(sideTs, sideOut.getTimestamp());
+        assertEquals(window, sideOut.getWindow());
+        assertEquals(onTimePane, sideOut.getPaneInfo());
+        assertEquals("rec-1", sideOut.getCurrentRecordId());
+        assertEquals(Long.valueOf(9L), sideOut.getCurrentRecordOffset());
+        assertEquals(CausedByDrain.CAUSED_BY_DRAIN, sideOut.getCausedByDrain());
+        assertEquals(ValueKind.DELETE, sideOut.getValueKind());
+      }
+    }
+  }
+
+  private static class FinishBundleOutputReceiverDoFn extends DoFn<String, String> {
+    private final TupleTag<String> sideTag;
+
+    private FinishBundleOutputReceiverDoFn(TupleTag<String> sideTag) {
+      this.sideTag = sideTag;
+    }
+
+    @ProcessElement
+    public void processElement() {}
+
+    @FinishBundle
+    public void finishBundle(
+        WindowedOutputReceiver<String> outputReceiver,
+        WindowedMultiOutputReceiver multiOutputReceiver) {
+      IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+      PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+      PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+      outputReceiver
+          .builder("main-out", new Instant(42), Collections.singletonList(window), earlyPane)
+          .output();
+      multiOutputReceiver
+          .get(sideTag)
+          .builder("side-out", new Instant(77), Collections.singletonList(window), onTimePane)
+          .setRecordId("rec-1")
+          .setRecordOffset(9L)
+          .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
+          .setValueKind(ValueKind.DELETE)
+          .output();
+    }
+  }
+
+  @Test
+  public void testFinishBundleOutputReceiverRejectsNullMetadata() throws Exception {
+    for (DoFnTester.CloningBehavior cloning : DoFnTester.CloningBehavior.values()) {
+      DoFnTester<String, String> tester = DoFnTester.of(new FinishBundleNullMetadataDoFn());
+      tester.setCloningBehavior(cloning);
+      tester.startBundle();
+      assertThrows(NullPointerException.class, tester::finishBundle);
+    }
+  }
+
+  private static class FinishBundleNullMetadataDoFn extends DoFn<String, String> {
+    @ProcessElement
+    public void processElement() {}
+
+    @FinishBundle
+    @SuppressWarnings("nullness")
+    public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+      outputReceiver
+          .builder(
+              "null-timestamp",
+              null,
+              Collections.singletonList(GlobalWindow.INSTANCE),
+              PaneInfo.NO_FIRING)
+          .output();
     }
   }
 
