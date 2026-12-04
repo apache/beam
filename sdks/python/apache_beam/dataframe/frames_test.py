@@ -2576,6 +2576,26 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.var(skipna=False), df)
     self._run_test(lambda df: df.std(skipna=False), df)
 
+  def test_mean_and_std_datetimelike(self):
+    td = pd.to_timedelta(
+        pd.Series([None if i % 7 == 0 else i**2 for i in range(40)]), unit='s')
+    # In seconds, so the float values stay exact and the results don't depend
+    # on how the test partitions the data.
+    dt = (pd.Timestamp('2024-01-01') + td).astype('datetime64[s]')
+    df = pd.DataFrame({
+        'td': td, 'dt': dt, 'tz': dt.dt.tz_localize('Asia/Kolkata')
+    })
+    for column in df.columns:
+      with self.subTest(column=column):
+        s = df[column]
+        self._run_test(lambda s: s.mean(), s)
+        self._run_test(lambda s: s.std(), s)
+        self._run_test(lambda s: s.std(ddof=0), s)
+        self._run_test(lambda s: s.dropna().mean(skipna=False), s)
+        self._run_test(lambda s: s.agg(['mean', 'std']), s)
+    self._run_test(lambda df: df.mean(numeric_only=False), df)
+    self._run_test(lambda df: df.std(numeric_only=False), df)
+
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)
     self._run_test(lambda df: df.var(numeric_only=True), GROUPBY_DF)

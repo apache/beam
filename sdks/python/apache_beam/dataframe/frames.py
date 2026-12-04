@@ -1624,6 +1624,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
 
   @frame_base.with_docs_from(pd.Series)
   def std(self, *args, **kwargs):
+    if _is_datetimelike(self.dtype):
+      values, unit, _ = self._datetimelike_values()
+      return _to_datetimelike(values.std(*args, **kwargs), unit)
     # Compute variance (deferred scalar) with same args, then sqrt it
     return self.var(*args, **kwargs).apply(lambda var: math.sqrt(var))
 
@@ -1631,12 +1634,30 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.args_to_kwargs(pd.Series)
   @frame_base.populate_defaults(pd.Series)
   def mean(self, skipna, **kwargs):
+    if _is_datetimelike(self.dtype):
+      values, unit, start = self._datetimelike_values()
+      return _to_datetimelike(values.mean(skipna=skipna, **kwargs), unit, start)
+
     if skipna:
       size = self.count()
     else:
       size = self.length()
 
     return self.sum(skipna=skipna, **kwargs) / size
+
+  def _datetimelike_values(self):
+    """Returns the values of a datetime64 or timedelta64 Series as floats in
+    the unit of its dtype, with NaN for NaT, which is how pandas computes
+    their mean and std. Also returns that unit, and for datetimes the
+    Timestamp that 0.0 stands for."""
+    proxy = self._expr.proxy()
+    unit = proxy.dt.unit
+    if pd.api.types.is_datetime64_any_dtype(proxy.dtype):
+      start = pd.Timestamp(0, tz=proxy.dt.tz).as_unit(unit)
+      self = self - start  # pylint: disable=self-cls-assignment
+    else:
+      start = None
+    return self / pd.Timedelta(1, unit=unit), unit, start
 
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(
@@ -4857,6 +4878,33 @@ def _proxy_sample(proxy):
     return pd.Series([0], name=proxy.name).astype(proxy.dtype)
   except (TypeError, ValueError):
     return None
+
+
+def _is_datetimelike(dtype):
+  return (
+      pd.api.types.is_datetime64_any_dtype(dtype) or
+      pd.api.types.is_timedelta64_dtype(dtype))
+
+
+def _to_datetimelike(result, unit, start=None):
+  """Converts a deferred float computed from _datetimelike_values back to a
+  Timedelta, or to a Timestamp if start is given. Like pandas, the float is
+  truncated to a whole number of units."""
+  def from_float(value):
+    if np.isnan(value):
+      return pd.NaT
+    delta = pd.Timedelta(np.timedelta64(np.int64(value), unit))
+    return delta if start is None else start + delta
+
+  with expressions.allow_non_parallel_operations(True):
+    return frame_base.DeferredFrame.wrap(
+        expressions.ComputedExpression(
+            'to_datetimelike',
+            from_float, [result._expr],
+            proxy=from_float(0.0),
+            requires_partition_by=partitionings.Singleton(),
+            preserves_partition_by=partitionings.Singleton()))
+
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """
