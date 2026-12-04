@@ -130,7 +130,13 @@ import org.joda.time.Duration;
  *     <td> SqlTypes.DATETIME </td> <td> TIMESTAMP </td>
  *   </tr>
  *   <tr>
- *     <td> DATETIME </td> <td> TIMESTAMPTZ </td>
+ *     <td> DateTime.NANOS </td> <td> TIMESTAMP_NS </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Timestamp.MICROS </td> <td> TIMESTAMPTZ </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Timestamp.NANOS </td> <td> TIMESTAMPTZ_NS </td>
  *   </tr>
  *   <tr>
  *     <td> SqlTypes.DATE </td> <td> DATE </td>
@@ -152,28 +158,37 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes} are Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime} and {@code Timestamp} are Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *
- * <p>For an existing table, the following Beam types are supported for both {@code timestamp} and
- * {@code timestamptz}:
+ * <p>An existing {@code timestamp} or {@code timestamptz} column takes these Beam types:
  *
  * <ul>
- *   <li>{@code SqlTypes.DATETIME} --> Using a {@link java.time.LocalDateTime} object
- *   <li>{@code DATETIME} --> Using a {@link org.joda.time.DateTime} object
- *   <li>{@code INT64} --> Using a {@link Long} representing micros since EPOCH
- *   <li>{@code STRING} --> Using a timestamp {@link String} representation (e.g. {@code
- *       "2024-10-08T13:18:20.053+03:27"})
+ *   <li>{@code DateTime}, using a {@link java.time.LocalDateTime}
+ *   <li>{@code Timestamp}, using a {@link java.time.Instant}
+ *   <li>{@code DATETIME}, using a {@link org.joda.time.DateTime}
+ *   <li>{@code INT64}, using a {@link Long} of microseconds since the epoch
+ *   <li>{@code STRING}, using an ISO timestamp such as {@code "2024-10-08T13:18:20.053+03:27"},
+ *       without the offset for {@code timestamp}
  * </ul>
  *
- * <p><b>Note</b>: If you expect Beam to create the Iceberg table at runtime, please provide {@code
- * SqlTypes.DATETIME} for a {@code timestamp} column and {@code DATETIME} for a {@code timestamptz}
- * column. If the table does not exist, Beam will treat {@code STRING} and {@code INT64} at
- * face-value and create equivalent column types.
+ * <p>A value finer than microseconds is truncated.
+ *
+ * <p>Iceberg's {@code timestamp_ns} and {@code timestamptz_ns} take the same types except {@code
+ * INT64}, and need {@code format-version} 3. Their valid range is between 1677-09-21 and
+ * 2262-04-11.
+ *
+ * <p>When Beam creates the table, {@code DateTime} creates a {@code timestamp} column and {@code
+ * Timestamp} creates a {@code timestamptz} column. A precision of 7 to 9 creates the nanos
+ * equivalent instead ({@code timestamp_ns} and {@code timestamptz_ns}). {@code DATETIME} creates
+ * {@code timestamptz}, and {@code STRING} and {@code INT64} create string and long columns.
  *
  * <p>For Iceberg reads, the connector will produce Beam {@code SqlTypes.DATETIME} types for
- * Iceberg's {@code timestamp} and {@code DATETIME} types for {@code timestamptz}.
+ * Iceberg's {@code timestamp}, {@code Timestamp.MICROS} for {@code timestamptz}, {@code
+ * DateTime.NANOS} for {@code timestamp_ns} and {@code Timestamp.NANOS} for {@code timestamptz_ns}.
+ * With {@code --updateCompatibilityVersion} below 2.76.0, {@code timestamptz} reads as {@code
+ * DATETIME}.
  *
  * <h2>Writing to Tables</h2>
  *

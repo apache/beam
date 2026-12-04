@@ -35,7 +35,9 @@ import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.apache.iceberg.util.DateTimeUtil.daysFromDate;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTimestamp;
+import static org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamp;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
@@ -50,6 +52,7 @@ import java.util.stream.IntStream;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
@@ -66,6 +69,8 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type;
@@ -593,6 +598,51 @@ public class FilterUtilsTest {
         .validate();
   }
 
+  /** A Long literal would read as micros on a nanos column, so these carry their unit. */
+  @Test
+  public void testNanosLiterals() {
+    Literal<Long> nanos =
+        Expressions.nanos(nanosFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456789")));
+    // a timestamptz_ns literal is read at UTC, as a timestamptz one is
+    for (Type type :
+        Arrays.asList(Types.TimestampNanoType.withoutZone(), Types.TimestampNanoType.withZone())) {
+      TestCase.expecting(lessThan("field_1", nanos))
+          .fromFilter("\"field_1\" < '2025-05-03T10:30:05.123456789'")
+          .withFieldType(type)
+          .validate();
+      TestCase.expecting(greaterThan("field_1", nanos))
+          .fromFilter("TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"")
+          .withFieldType(type)
+          .validate();
+      // IN stays IN, though Iceberg 1.12 can plan it wrong on identity-partitioned nanos columns
+      TestCase.expecting(in("field_1", nanos, Expressions.nanos(0L)))
+          .fromFilter("\"field_1\" IN ('2025-05-03T10:30:05.123456789', DATE '1970-01-01')")
+          .withFieldType(type)
+          .validate();
+      Schema schema = new Schema(required(1, "field_1", type));
+      assertThrows(RuntimeException.class, () -> convert("\"field_1\" < 5", schema));
+    }
+  }
+
+  /** No value in a micros column equals a literal with finer digits, so it's compared exactly. */
+  @Test
+  public void testLiteralFinerThanMicrosColumn() {
+    for (Type type :
+        Arrays.asList(Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
+      Schema schema = new Schema(required(1, "field_1", type));
+      for (String filter :
+          Arrays.asList(
+              "\"field_1\" < '2025-05-03T10:30:05.123456789'",
+              "\"field_1\" IN ('2025-05-03', '2025-05-03T10:30:05.123456789')")) {
+        RuntimeException e = assertThrows(RuntimeException.class, () -> convert(filter, schema));
+        assertEquals(
+            "Filter value 2025-05-03T10:30:05.123456789 is more precise than field 'field_1', "
+                + "which holds microseconds.",
+            Throwables.getRootCause(e).getMessage());
+      }
+    }
+  }
+
   @Test
   public void testAnd() {
     TestCase.expecting(
@@ -829,6 +879,9 @@ public class FilterUtilsTest {
     } else if (expectedExpr instanceof Or) {
       assertTrue(actualExpr instanceof Or);
       checkEqualsOr((Or) expectedExpr, (Or) actualExpr);
+      return;
+    } else {
+      assertEquals(expectedExpr, actualExpr);
       return;
     }
 

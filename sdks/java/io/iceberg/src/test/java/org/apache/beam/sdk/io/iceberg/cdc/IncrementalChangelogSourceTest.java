@@ -109,8 +109,10 @@ public class IncrementalChangelogSourceTest {
               required(3, "ts", Types.TimestampType.withoutZone()),
               required(4, "tstz", Types.TimestampType.withZone()),
               required(5, "bytes", Types.FixedType.ofLength(2)),
-              optional(6, "data", Types.StringType.get())),
-          ImmutableSet.of(1, 2, 3, 4, 5));
+              optional(6, "data", Types.StringType.get()),
+              required(7, "ts_ns", Types.TimestampNanoType.withoutZone()),
+              required(8, "tstz_ns", Types.TimestampNanoType.withZone())),
+          ImmutableSet.of(1, 2, 3, 4, 5, 7, 8));
 
   @ClassRule public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
 
@@ -453,7 +455,7 @@ public class IncrementalChangelogSourceTest {
               INTERNAL_FORM_KEY_SCHEMA,
               null,
               ImmutableMap.of(
-                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+                  TableProperties.FORMAT_VERSION, "3", TableProperties.SPLIT_SIZE, splitSize));
       DataFile oldKeyed =
           commitAppend(
               keyed,
@@ -916,7 +918,9 @@ public class IncrementalChangelogSourceTest {
             "ts", LocalDateTime.of(2024, 1, n, 0, 0),
             "tstz", OffsetDateTime.of(2024, 1, n, 0, 0, 0, 0, ZoneOffset.UTC),
             "bytes", new byte[] {0, (byte) n},
-            "data", data));
+            "data", data,
+            "ts_ns", LocalDateTime.of(2024, 1, 1, 0, 0, 0, n),
+            "tstz_ns", OffsetDateTime.of(2024, 1, 1, 0, 0, 0, n, ZoneOffset.UTC)));
   }
 
   private static final class FormatValueKindAndRow extends DoFn<Row, String> {

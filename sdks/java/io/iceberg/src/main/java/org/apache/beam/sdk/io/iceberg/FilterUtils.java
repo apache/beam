@@ -29,6 +29,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -374,6 +375,7 @@ public class FilterUtils {
         }
         return DateTimeUtil.microsFromTime(time);
       case TIMESTAMP:
+      case TIMESTAMP_NANO:
         LocalDateTime datetime;
         if (SqlTypeName.STRING_TYPES.contains(typeName) || SqlTypeName.UNKNOWN.equals(typeName)) {
           String value = literal.getValueAs(String.class);
@@ -386,6 +388,16 @@ public class FilterUtils {
           datetime = getLocalDateTime(timestampString.toString());
         } else {
           throw new IllegalArgumentException("Unexpected timestamp type: " + literal.getTypeName());
+        }
+        if (type == TypeID.TIMESTAMP_NANO) {
+          // a Long literal on a nanos column would read as micros
+          return Expressions.nanos(DateTimeUtil.nanosFromTimestamp(datetime));
+        }
+        if (!datetime.truncatedTo(ChronoUnit.MICROS).equals(datetime)) {
+          throw new IllegalArgumentException(
+              String.format(
+                  "Filter value %s is more precise than field '%s', which holds microseconds.",
+                  datetime, field));
         }
         return DateTimeUtil.microsFromTimestamp(datetime);
       default:
