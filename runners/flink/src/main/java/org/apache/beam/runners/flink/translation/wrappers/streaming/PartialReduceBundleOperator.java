@@ -41,7 +41,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ArrayListMultimap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Multimap;
 import org.apache.flink.api.common.state.ListState;
@@ -70,7 +69,7 @@ public class PartialReduceBundleOperator<K, InputT, OutputT, AccumT>
   public PartialReduceBundleOperator(
       CombineFnBase.GlobalCombineFn<InputT, AccumT, OutputT> combineFn,
       String stepName,
-      Coder<WindowedValue<KV<K, InputT>>> windowedInputCoder,
+      KvCoder<K, InputT> inputKvCoder,
       TupleTag<KV<K, AccumT>> mainOutputTag,
       List<TupleTag<?>> additionalOutputTags,
       OutputManagerFactory<KV<K, AccumT>> outputManagerFactory,
@@ -81,7 +80,8 @@ public class PartialReduceBundleOperator<K, InputT, OutputT, AccumT>
     super(
         null,
         stepName,
-        windowedInputCoder,
+        WindowedValues.getFullCoder(
+            Objects.requireNonNull(inputKvCoder), windowingStrategy.getWindowFn().windowCoder()),
         Collections.emptyMap(),
         mainOutputTag,
         additionalOutputTags,
@@ -96,23 +96,9 @@ public class PartialReduceBundleOperator<K, InputT, OutputT, AccumT>
         Collections.emptyMap());
 
     this.combineFn = combineFn;
-    this.bundleKeyCoder = keyCoder(windowedInputCoder);
+    this.bundleKeyCoder = inputKvCoder.getKeyCoder();
     this.state = ArrayListMultimap.create();
     this.checkpointedState = null;
-  }
-
-  @SuppressWarnings("unchecked")
-  private static <K, InputT> Coder<K> keyCoder(
-      Coder<WindowedValue<KV<K, InputT>>> windowedInputCoder) {
-    Preconditions.checkArgument(
-        windowedInputCoder instanceof WindowedValues.WindowedValueCoder,
-        "Expected a WindowedValueCoder, got %s",
-        windowedInputCoder);
-    Coder<KV<K, InputT>> valueCoder =
-        ((WindowedValues.WindowedValueCoder<KV<K, InputT>>) windowedInputCoder).getValueCoder();
-    Preconditions.checkArgument(
-        valueCoder instanceof KvCoder, "Expected a KvCoder, got %s", valueCoder);
-    return ((KvCoder<K, InputT>) valueCoder).getKeyCoder();
   }
 
   private void bufferElement(WindowedValue<KV<K, InputT>> element) {

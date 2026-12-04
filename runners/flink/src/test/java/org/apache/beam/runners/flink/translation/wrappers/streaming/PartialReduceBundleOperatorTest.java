@@ -101,14 +101,15 @@ public class PartialReduceBundleOperatorTest {
     options.setMaxBundleSize(maxBundleSize);
 
     Coder<W> windowCoder = windowingStrategy.getWindowFn().windowCoder();
+    KvCoder<K, Long> kvCoder = KvCoder.of(keyCoder, VarLongCoder.of());
     Coder<WindowedValue<KV<K, Long>>> windowedCoder =
-        WindowedValues.getFullCoder(KvCoder.of(keyCoder, VarLongCoder.of()), windowCoder);
+        WindowedValues.getFullCoder(kvCoder, windowCoder);
     TupleTag<KV<K, Long>> mainTag = new TupleTag<>("main-output");
 
     return new PartialReduceBundleOperator<>(
         new SumLongs(),
         "stepName",
-        windowedCoder,
+        kvCoder,
         mainTag,
         emptyList(),
         new DoFnOperator.MultiOutputOutputManagerFactory<>(
@@ -133,9 +134,7 @@ public class PartialReduceBundleOperatorTest {
       for (KV<K, Long> element : input) {
         testHarness.processElement(new StreamRecord<>(WindowedValues.valueInGlobalWindow(element)));
       }
-      for (WindowedValue<KV<K, Long>> value :
-          StreamRecordStripper.<KV<K, Long>>stripStreamRecordFromWindowedValue(
-              testHarness.getOutput())) {
+      for (WindowedValue<KV<K, Long>> value : testHarness.extractOutputValues()) {
         output.add(value.getValue());
       }
     }
@@ -210,16 +209,12 @@ public class PartialReduceBundleOperatorTest {
     testHarness.processElement(
         new StreamRecord<>(WindowedValues.valueInGlobalWindow(KV.of(new byte[] {1, 2}, 5L))));
 
-    assertThat(
-        StreamRecordStripper.stripStreamRecordFromWindowedValue(testHarness.getOutput()),
-        emptyIterable());
+    assertThat(testHarness.extractOutputValues(), emptyIterable());
 
     testHarness.close();
 
     List<KV<String, Long>> output = new ArrayList<>();
-    for (WindowedValue<KV<byte[], Long>> value :
-        StreamRecordStripper.<KV<byte[], Long>>stripStreamRecordFromWindowedValue(
-            testHarness.getOutput())) {
+    for (WindowedValue<KV<byte[], Long>> value : testHarness.extractOutputValues()) {
       output.add(KV.of(Arrays.toString(value.getValue().getKey()), value.getValue().getValue()));
     }
     assertThat(output, containsInAnyOrder(KV.of("[1, 2]", 6L), KV.of("[3]", 10L)));
@@ -245,9 +240,7 @@ public class PartialReduceBundleOperatorTest {
       testHarness.processElement(
           new StreamRecord<>(windowedElement(windowFn, new byte[] {3}, 20L, 3L)));
 
-      for (WindowedValue<KV<byte[], Long>> value :
-          StreamRecordStripper.<KV<byte[], Long>>stripStreamRecordFromWindowedValue(
-              testHarness.getOutput())) {
+      for (WindowedValue<KV<byte[], Long>> value : testHarness.extractOutputValues()) {
         IntervalWindow w = (IntervalWindow) Iterables.getOnlyElement(value.getWindows());
         output.add(
             KV.of(
@@ -283,9 +276,7 @@ public class PartialReduceBundleOperatorTest {
       testHarness.processElement(
           new StreamRecord<>(windowedElement(windowFn, new byte[] {3}, 20L, 3L)));
 
-      for (WindowedValue<KV<byte[], Long>> value :
-          StreamRecordStripper.<KV<byte[], Long>>stripStreamRecordFromWindowedValue(
-              testHarness.getOutput())) {
+      for (WindowedValue<KV<byte[], Long>> value : testHarness.extractOutputValues()) {
         IntervalWindow w = (IntervalWindow) Iterables.getOnlyElement(value.getWindows());
         output.add(
             KV.of(

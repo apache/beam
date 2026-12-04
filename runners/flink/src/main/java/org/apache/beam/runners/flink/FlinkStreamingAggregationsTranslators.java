@@ -318,7 +318,7 @@ public class FlinkStreamingAggregationsTranslators {
         new PartialReduceBundleOperator<>(
             combineFn,
             fullName,
-            context.getWindowedInputCoder(input),
+            inputKvCoder,
             mainTag,
             Collections.emptyList(),
             new DoFnOperator.MultiOutputOutputManagerFactory<>(
