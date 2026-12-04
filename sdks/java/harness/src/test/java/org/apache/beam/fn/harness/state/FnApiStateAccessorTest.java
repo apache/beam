@@ -40,6 +40,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
+import java.util.function.IntSupplier;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.fn.harness.state.FnApiStateAccessor.MutatingStateContext;
@@ -1102,6 +1104,115 @@ public class FnApiStateAccessorTest {
     skKey.set(ShardedKey.of(freshString("u1"), utf8("s1")));
     assertSame(skState1, skAccessor.bindValue("v", spec, StringUtf8Coder.of()));
     assertEquals(2, shardedCounter.encodeCount.get());
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void testMemoizedEncodedSupplierBoundsL2CacheWithLru() {
+    MemoizedEncodedSupplier.EncodingBuffer encodingBuffer =
+        new MemoizedEncodedSupplier.EncodingBuffer();
+
+    // 1. BYTE_ARRAY mode
+    AtomicReference<byte[]> byteKey = new AtomicReference<>();
+    AtomicInteger byteEncodeCount = new AtomicInteger();
+    MemoizedEncodedSupplier<byte[]> byteSupplier =
+        new MemoizedEncodedSupplier<>(
+            byteKey::get,
+            ByteArrayCoder.of(),
+            bytes -> {
+              byteEncodeCount.incrementAndGet();
+              return encodingBuffer.encode(
+                  out -> ByteArrayCoder.of().encode(bytes, out, Coder.Context.NESTED));
+            });
+    assertL2CacheBoundedWithLru(
+        byteSupplier, i -> byteKey.set(utf8("ba-key-" + i)), byteEncodeCount::get);
+
+    // 2. CONSISTENT_WITH_EQUALS mode (via MemoizedEncodedSupplier.forKey)
+    CountingCoder<String> countingStringCoder = new CountingCoder<>(StringUtf8Coder.of());
+    AtomicReference<String> stringKey = new AtomicReference<>();
+    MemoizedEncodedSupplier<String> stringSupplier =
+        MemoizedEncodedSupplier.forKey(stringKey::get, countingStringCoder, encodingBuffer);
+    assertL2CacheBoundedWithLru(
+        stringSupplier,
+        i -> stringKey.set(freshString("str-key-" + i)),
+        countingStringCoder.encodeCount::get);
+
+    // 3. STRUCTURAL_COMPOSITE mode
+    CountingCoder<String> compositeValueCounter = new CountingCoder<>(StringUtf8Coder.of());
+    KvCoder<byte[], String> kvCoder = KvCoder.of(ByteArrayCoder.of(), compositeValueCounter);
+    AtomicReference<KV<byte[], String>> kvKey = new AtomicReference<>();
+    MemoizedEncodedSupplier<KV<byte[], String>> kvSupplier =
+        MemoizedEncodedSupplier.forKey(kvKey::get, kvCoder, encodingBuffer);
+    assertL2CacheBoundedWithLru(
+        kvSupplier,
+        i -> kvKey.set(KV.of(utf8("k-" + i), freshString("v-" + i))),
+        compositeValueCounter.encodeCount::get);
+  }
+
+  private static void assertL2CacheBoundedWithLru(
+      MemoizedEncodedSupplier<?> supplier, IntConsumer setKey, IntSupplier encodeCount) {
+    int cap = MemoizedEncodedSupplier.MAX_CACHED_ENTRIES;
+    int totalKeys = cap + 36;
+
+    ByteString entry0 = null;
+    ByteString entry1 = null;
+    for (int i = 0; i < cap; i++) {
+      setKey.accept(i);
+      ByteString encoded = supplier.get();
+      if (i == 0) {
+        entry0 = encoded;
+      } else if (i == 1) {
+        entry1 = encoded;
+      }
+      assertTrue(supplier.getL2CacheSize() <= cap);
+    }
+    assertEquals(cap, supplier.getL2CacheSize());
+    assertEquals(cap, encodeCount.getAsInt());
+
+    // Hit key 0 in L2 to promote it to MRU so inserting key cap evicts key 1 (the true LRU)
+    setKey.accept(0);
+    assertSame(entry0, supplier.get());
+    assertEquals(cap, encodeCount.getAsInt());
+
+    setKey.accept(cap);
+    supplier.get();
+    assertEquals(cap, supplier.getL2CacheSize());
+    assertEquals(cap + 1, encodeCount.getAsInt());
+
+    setKey.accept(0);
+    assertSame(entry0, supplier.get());
+    assertEquals(cap + 1, encodeCount.getAsInt());
+
+    setKey.accept(1);
+    ByteString entry1Again = supplier.get();
+    assertNotSame(entry1, entry1Again);
+    assertEquals(cap + 2, encodeCount.getAsInt());
+    assertEquals(cap, supplier.getL2CacheSize());
+
+    // Shifting working set keeps the active window hot in L2 while staying capped
+    ByteString entry80 = null;
+    ByteString entryLast = null;
+    for (int i = cap + 1; i < totalKeys; i++) {
+      setKey.accept(i);
+      ByteString encoded = supplier.get();
+      if (i == 80) {
+        entry80 = encoded;
+      } else if (i == totalKeys - 1) {
+        entryLast = encoded;
+      }
+      assertTrue(supplier.getL2CacheSize() <= cap);
+    }
+    assertEquals(cap, supplier.getL2CacheSize());
+    assertEquals(totalKeys + 1, encodeCount.getAsInt());
+
+    setKey.accept(80);
+    assertSame(entry80, supplier.get());
+    setKey.accept(totalKeys - 1);
+    assertSame(entryLast, supplier.get());
+    assertEquals(totalKeys + 1, encodeCount.getAsInt());
+
+    supplier.reset();
+    assertEquals(0, supplier.getL2CacheSize());
   }
 
   private StateKey multimapKeysStateKey() throws IOException {

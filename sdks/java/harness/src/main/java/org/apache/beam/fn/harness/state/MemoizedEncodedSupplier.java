@@ -19,7 +19,7 @@ package org.apache.beam.fn.harness.state;
 
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
@@ -35,6 +35,7 @@ import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -50,18 +51,19 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *       #memoizedResult} and its mode-specific match state). Serves single-key and run-grouped
  *       bundles with zero map allocation/lookup overhead and, for {@code byte[]}, zero defensive
  *       cloning.
- *   <li><b>L2 (lazy {@code HashMap}, {@link #encodedValuesCache}):</b> Allocated only after a
- *       second distinct value appears in a bundle so interleaved keys or sliding windows do not
- *       repeatedly miss L1. On the first L1 miss of a bundle, the previous L1 entry is seeded into
- *       L2 before inserting the new entry; L2 hits promote the matched entry back into L1. {@link
- *       Mode#IDENTITY_FALLBACK} uses L1 only.
+ *   <li><b>L2 (lazy bounded LRU {@code LinkedHashMap}, {@link #encodedValuesCache}):</b> Allocated
+ *       only after a second distinct value appears in a bundle and bounded to {@link
+ *       #MAX_CACHED_ENTRIES} entries via access-ordered LRU eviction so interleaved keys or sliding
+ *       windows avoid repeated L1 misses without unbounded growth in high-cardinality bundles. On
+ *       the first L1 miss of a bundle, the previous L1 entry is seeded into L2 before inserting the
+ *       new entry; L2 hits promote the matched entry back into L1. {@link Mode#IDENTITY_FALLBACK}
+ *       uses L1 only.
  * </ul>
  *
- * <p>At bundle end, {@link #reset()} clears L1 and either clears L2 or drops it if it exceeded
- * {@link #MAX_RETAINED_CACHE_ENTRIES}.
+ * <p>At bundle end, {@link #reset()} clears L1 and clears L2.
  */
 final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
-  private static final int MAX_RETAINED_CACHE_ENTRIES = 64;
+  @VisibleForTesting static final int MAX_CACHED_ENTRIES = 64;
   private static final Object NULL_SENTINEL = new Object();
 
   private enum Mode {
@@ -171,8 +173,9 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
   private int memoizedByteArrayLength;
   private boolean initialized;
 
-  // L2 bundle-scoped cache, allocated lazily when a second distinct value appears in a bundle,
-  // paired with a reusable zero-allocation lookup key for probing byte[] keys.
+  // L2 bundle-scoped LRU cache, allocated lazily when a second distinct value appears in a bundle
+  // and bounded to MAX_CACHED_ENTRIES, paired with a reusable zero-allocation lookup key for
+  // probing byte[] keys.
   private @Nullable Map<Object, ByteString> encodedValuesCache;
   private @Nullable MutableByteArrayLookupKey byteArrayLookupProbe;
 
@@ -207,6 +210,20 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
   private static <K> void encodeNested(Coder<K> coder, K value, ByteStringOutputStream out)
       throws IOException {
     coder.encode(value, out, Coder.Context.NESTED);
+  }
+
+  private static Map<Object, ByteString> createL2Cache() {
+    return new LinkedHashMap<Object, ByteString>(16, 0.75f, true) {
+      @Override
+      protected boolean removeEldestEntry(Map.Entry<Object, ByteString> eldest) {
+        return size() > MAX_CACHED_ENTRIES;
+      }
+    };
+  }
+
+  @VisibleForTesting
+  int getL2CacheSize() {
+    return encodedValuesCache == null ? 0 : encodedValuesCache.size();
   }
 
   MemoizedEncodedSupplier(
@@ -288,7 +305,7 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     ByteString encoded = encodeFn.apply(currentArg);
     Map<Object, ByteString> l2Cache;
     if (existingCache == null) {
-      l2Cache = new HashMap<>();
+      l2Cache = createL2Cache();
       this.encodedValuesCache = l2Cache;
     } else {
       l2Cache = existingCache;
@@ -346,7 +363,7 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     ByteString encoded = encodeFn.apply(currentArg);
     Map<Object, ByteString> l2Cache;
     if (existingCache == null) {
-      l2Cache = new HashMap<>();
+      l2Cache = createL2Cache();
       this.encodedValuesCache = l2Cache;
     } else {
       l2Cache = existingCache;
@@ -403,7 +420,7 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
     Object immutableKey = toStructuralKey(localCoder, currentArg, true);
     Map<Object, ByteString> l2Cache;
     if (existingCache == null) {
-      l2Cache = new HashMap<>();
+      l2Cache = createL2Cache();
       this.encodedValuesCache = l2Cache;
     } else {
       l2Cache = existingCache;
@@ -450,12 +467,8 @@ final class MemoizedEncodedSupplier<T> implements Supplier<ByteString> {
       probe.reset();
     }
     @Nullable Map<Object, ByteString> existingCache = this.encodedValuesCache;
-    if (existingCache != null) {
-      if (existingCache.size() > MAX_RETAINED_CACHE_ENTRIES) {
-        this.encodedValuesCache = null;
-      } else if (!existingCache.isEmpty()) {
-        existingCache.clear();
-      }
+    if (existingCache != null && !existingCache.isEmpty()) {
+      existingCache.clear();
     }
   }
 
