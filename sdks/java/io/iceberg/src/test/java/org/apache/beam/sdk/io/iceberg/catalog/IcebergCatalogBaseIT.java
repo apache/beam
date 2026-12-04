@@ -115,6 +115,7 @@ import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.encryption.InputFilesDecryptor;
 import org.apache.iceberg.exceptions.ForbiddenException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileIO;
@@ -1048,6 +1049,9 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
    */
   @Test
   public void testWriteReadNanosTimestamps() throws IOException {
+    // Hive can't create timestamp_ns columns, and Google lists them as unsupported in BigQuery
+    // and Lakehouse.
+    assumeTrue(catalog instanceof HadoopCatalog);
     Schema nanosSchema =
         Schema.builder()
             .addInt64Field("id")

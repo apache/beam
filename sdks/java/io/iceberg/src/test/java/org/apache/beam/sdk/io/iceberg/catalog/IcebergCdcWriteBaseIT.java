@@ -97,6 +97,7 @@ import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.encryption.EncryptedFiles;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Types;
@@ -894,6 +895,8 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
    */
   @Test
   public void nanosTimestampKeysStayDistinctAcrossCommits() {
+    // Hive can't create timestamp_ns columns, and Google lists them as unsupported in Lakehouse.
+    assumeTrue(catalog instanceof HadoopCatalog);
     TableIdentifier id =
         createTable(
             "nanos",
