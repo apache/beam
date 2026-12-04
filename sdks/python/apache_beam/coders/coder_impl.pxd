@@ -150,13 +150,17 @@ cdef class SingletonCoderImpl(CoderImpl):
 
 cdef class AbstractComponentCoderImpl(StreamCoderImpl):
   cdef tuple _coder_impls
+  cdef int _num_coders
+  cdef bint _is_kv
+  cdef CoderImpl _coder_0
+  cdef CoderImpl _coder_1
 
   cpdef _extract_components(self, value)
   cpdef _construct_from_components(self, components)
 
-  @cython.locals(c=CoderImpl)
+  @cython.locals(c=CoderImpl, i=int, last=int)
   cpdef encode_to_stream(self, value, OutputStream stream, bint nested)
-  @cython.locals(c=CoderImpl)
+  @cython.locals(c=CoderImpl, i=int, last=int)
   cpdef decode_from_stream(self, InputStream stream, bint nested)
 
   @cython.locals(c=CoderImpl)
@@ -231,6 +235,8 @@ cdef class PaneInfoCoderImpl(StreamCoderImpl):
 cdef libc.stdint.uint64_t _TIME_SHIFT
 cdef libc.stdint.int64_t MIN_TIMESTAMP_micros
 cdef libc.stdint.int64_t MAX_TIMESTAMP_micros
+cdef libc.stdint.int64_t MIN_TIMESTAMP_millis
+cdef libc.stdint.int64_t MAX_TIMESTAMP_millis
 
 
 cdef class _OrderedUnionCoderImpl(StreamCoderImpl):
@@ -249,6 +255,7 @@ cdef class WindowedValueCoderImpl(StreamCoderImpl):
   """A coder for windowed values."""
   cdef CoderImpl _value_coder
   cdef CoderImpl _timestamp_coder
+  cdef int _timestamp_encoded_size
   cdef CoderImpl _windows_coder
   cdef CoderImpl _pane_info_coder
 

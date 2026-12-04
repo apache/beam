@@ -124,6 +124,8 @@ _LOGGER = logging.getLogger(__name__)
 _TIME_SHIFT = 1 << 63
 MIN_TIMESTAMP_micros = MIN_TIMESTAMP.micros
 MAX_TIMESTAMP_micros = MAX_TIMESTAMP.micros
+MIN_TIMESTAMP_millis = -(abs(MIN_TIMESTAMP_micros) // 1000)
+MAX_TIMESTAMP_millis = MAX_TIMESTAMP_micros // 1000
 
 IterableStateReader = Callable[[bytes, 'CoderImpl'], Iterable]
 IterableStateWriter = Callable[[Iterable, 'CoderImpl'], bytes]
@@ -1189,6 +1191,17 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
     for c in coder_impls:
       assert isinstance(c, CoderImpl), c
     self._coder_impls = tuple(coder_impls)
+    self._num_coders = len(self._coder_impls)
+    # Unroll 2-component (KV) coders for performance since this is the most
+    # common usage of AbstractComponentCoderImpl; there is no functional
+    # difference in how components are encoded or decoded.
+    self._is_kv = self._num_coders == 2
+    if self._is_kv:
+      self._coder_0 = self._coder_impls[0]
+      self._coder_1 = self._coder_impls[1]
+    else:
+      self._coder_0 = None
+      self._coder_1 = None
 
   def _extract_components(self, value):
     raise NotImplementedError
@@ -1199,18 +1212,26 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
   def encode_to_stream(self, value, out, nested):
     # type: (Any, create_OutputStream, bool) -> None
     values = self._extract_components(value)
-    if len(self._coder_impls) != len(values):
+    if self._num_coders != len(values):
       raise ValueError('Number of components does not match number of coders.')
-    for i in range(0, len(self._coder_impls)):
+    if self._is_kv:
+      self._coder_0.encode_to_stream(values[0], out, True)
+      self._coder_1.encode_to_stream(values[1], out, nested)
+      return
+    last = self._num_coders - 1
+    for i in range(0, self._num_coders):
       c = self._coder_impls[i]  # type cast
-      c.encode_to_stream(
-          values[i], out, nested or i + 1 < len(self._coder_impls))
+      c.encode_to_stream(values[i], out, nested or i < last)
 
   def decode_from_stream(self, in_stream, nested):
     # type: (create_InputStream, bool) -> Any
+    if self._is_kv:
+      return self._construct_from_components((
+          self._coder_0.decode_from_stream(in_stream, True),
+          self._coder_1.decode_from_stream(in_stream, nested)))
+    last = self._num_coders - 1
     return self._construct_from_components([
-        c.decode_from_stream(
-            in_stream, nested or i + 1 < len(self._coder_impls))
+        c.decode_from_stream(in_stream, nested or i < last)
         for i, c in enumerate(self._coder_impls)
     ])
 
@@ -1653,6 +1674,8 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # TODO(lcwik): Remove the timestamp coder field
     self._value_coder = value_coder
     self._timestamp_coder = timestamp_coder
+    self._timestamp_encoded_size = timestamp_coder.estimate_size(
+        Timestamp(0), nested=True)
     self._windows_coder = TupleSequenceCoderImpl(window_coder)
     self._pane_info_coder = PaneInfoCoderImpl()
 
@@ -1686,9 +1709,9 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # were indeed MIN/MAX timestamps.
     # TODO(https://github.com/apache/beam/issues/18190): Clean this up once we
     # have a BEAM wide consensus on precision of timestamps.
-    if timestamp <= -(abs(MIN_TIMESTAMP_micros) // 1000):
+    if timestamp <= MIN_TIMESTAMP_millis:
       timestamp = MIN_TIMESTAMP_micros
-    elif timestamp >= MAX_TIMESTAMP_micros // 1000:
+    elif timestamp >= MAX_TIMESTAMP_millis:
       timestamp = MAX_TIMESTAMP_micros
     else:
       timestamp *= 1000
@@ -1711,18 +1734,14 @@ class WindowedValueCoderImpl(StreamCoderImpl):
       # Should never be here.
       # TODO(robertwb): Remove when coders are set correctly.
       return 0, [(value, self._value_coder)]
-    estimated_size = 0
-    observables = []  # type: Observables
-    value_estimated_size, value_observables = (
+    value_estimated_size, observables = (
         self._value_coder.get_estimated_size_and_observables(
             value.value, nested=nested))
-    estimated_size += value_estimated_size
-    observables += value_observables
-    estimated_size += (
-        self._timestamp_coder.estimate_size(value.timestamp, nested=True))
-    estimated_size += (
-        self._windows_coder.estimate_size(value.windows, nested=True))
-    estimated_size += (
+    # Timestamp has a fixed encoded size; reuse the size computed in __init__
+    # to avoid accessing value.timestamp (which lazily allocates a Timestamp).
+    estimated_size = (
+        value_estimated_size + self._timestamp_encoded_size +
+        self._windows_coder.estimate_size(value.windows, nested=True) +
         self._pane_info_coder.estimate_size(value.pane_info, nested=True))
     return estimated_size, observables
 
@@ -2205,8 +2224,11 @@ class DecimalCoderImpl(StreamCoderImpl):
 
   def encode_to_stream(self, value, out, nested):
     # type: (decimal.Decimal, create_OutputStream, bool) -> None
-    scale = -value.as_tuple().exponent  # type: ignore[operator]
-    int_value = int(value.scaleb(scale))
+    # Built from the digits rather than with scaleb(), which rounds to the
+    # thread's decimal context (28 significant digits by default).
+    sign, digits, exponent = value.as_tuple()
+    scale = -exponent  # type: ignore[operator]
+    int_value = int(decimal.Decimal((sign, digits, 0)))
     out.write_var_int64(scale)
     self.BIG_INT_CODER_IMPL.encode_to_stream(int_value, out, nested)
 
@@ -2214,5 +2236,5 @@ class DecimalCoderImpl(StreamCoderImpl):
     # type: (create_InputStream, bool) -> decimal.Decimal
     scale = in_stream.read_var_int64()
     int_value = self.BIG_INT_CODER_IMPL.decode_from_stream(in_stream, nested)
-    value = decimal.Decimal(int_value).scaleb(-scale)
-    return value
+    sign, digits, _ = decimal.Decimal(int_value).as_tuple()
+    return decimal.Decimal((sign, digits, -scale))
