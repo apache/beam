@@ -72,6 +72,10 @@ import com.google.api.services.dataflow.model.ListJobsResponse;
 import com.google.api.services.dataflow.model.SdkHarnessContainerImage;
 import com.google.api.services.storage.model.StorageObject;
 import com.google.auto.service.AutoService;
+import com.google.cloud.storage.BucketInfo.LifecycleRule;
+import com.google.cloud.storage.BucketInfo.LifecycleRule.LifecycleAction;
+import com.google.cloud.storage.BucketInfo.LifecycleRule.LifecycleCondition;
+import com.google.cloud.storage.StorageClass;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -365,6 +369,25 @@ public class DataflowRunnerTest implements Serializable {
     doNothing().when(mockGcsUtil).verifyBucketAccessible(GcsPath.fromUri("gs://bucket/object"));
 
     return mockGcsUtil;
+  }
+
+  private static LifecycleRule deleteRule(Integer age, String... prefixes) {
+    LifecycleCondition.Builder condition = LifecycleCondition.newBuilder();
+    if (age == null) {
+      condition.setIsLive(true);
+    } else {
+      condition.setAge(age);
+    }
+    if (prefixes.length > 0) {
+      condition.setMatchesPrefix(Arrays.asList(prefixes));
+    }
+    return new LifecycleRule(LifecycleAction.newDeleteAction(), condition.build());
+  }
+
+  private static LifecycleRule setStorageClassRule(Integer age) {
+    return new LifecycleRule(
+        LifecycleAction.newSetStorageClassAction(StorageClass.NEARLINE),
+        LifecycleCondition.newBuilder().setAge(age).build());
   }
 
   private DataflowPipelineOptions buildPipelineOptions() throws IOException {
@@ -1040,6 +1063,92 @@ public class DataflowRunnerTest implements Serializable {
     DataflowRunner.fromOptions(options);
 
     assertNotNull(options.getStagingLocation());
+  }
+
+  @Test
+  public void testWarnIfStagingBucketHasTtl() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/temp/staging", () -> ImmutableList.of(deleteRule(7)));
+
+    expectedLogs.verifyWarn("deletes objects after 7 days");
+  }
+
+  @Test
+  public void testWarnIfStagingBucketTtlAppliesToStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(7, "staging/")));
+
+    expectedLogs.verifyWarn("deletes objects after 7 days");
+  }
+
+  @Test
+  public void testWarnIfStagingBucketLifecycleRuleDeletesImmediately() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(0)));
+
+    expectedLogs.verifyWarn("deletes objects after 0 days");
+  }
+
+  @Test
+  public void testNoWarningIfStagingBucketTtlDoesNotApplyToStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(7, "other/")));
+
+    expectedLogs.verifyNotLogged("deletes objects after");
+  }
+
+  @Test
+  public void testNoWarningForSimilarStagingPrefix() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        VALID_STAGING_BUCKET, () -> ImmutableList.of(deleteRule(7, "staging-other/")));
+
+    expectedLogs.verifyNotLogged("deletes objects after");
+  }
+
+  @Test
+  public void testNoWarningIfStagingBucketHasNoLifecycleRules() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of());
+
+    expectedLogs.verifyNotLogged("deletes objects after");
+  }
+
+  @Test
+  public void testNoWarningIfStagingBucketLifecycleRuleHasNoAge() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(deleteRule(null)));
+
+    expectedLogs.verifyNotLogged("deletes objects after");
+  }
+
+  @Test
+  public void testNoWarningIfStagingBucketLifecycleRuleIsNotDelete() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/", () -> ImmutableList.of(setStorageClassRule(7)));
+
+    expectedLogs.verifyNotLogged("deletes objects after");
+  }
+
+  @Test
+  public void testStagingBucketLifecycleCheckFailureDoesNotFailSubmission() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "gs://valid-bucket/staging/",
+        () -> {
+          throw new IOException("access denied");
+        });
+
+    expectedLogs.verifyDebug("Unable to check lifecycle rules of staging bucket");
+  }
+
+  @Test
+  public void testLocalStagingLocationSkipsLifecycleCheck() {
+    DataflowRunner.warnIfStagingBucketHasTtl(
+        "/tmp/staging",
+        () -> {
+          throw new AssertionError("Lifecycle rules should not be fetched for a local path");
+        });
+
+    expectedLogs.verifyNotLogged("deletes objects after");
   }
 
   @Test
