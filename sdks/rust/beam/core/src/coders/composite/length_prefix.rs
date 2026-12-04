@@ -19,22 +19,37 @@
 
 //! Coders that write a varint byte length before the value.
 
-use std::io::Write;
+use std::fmt;
+use std::io::{ErrorKind, Write};
 
 use crate::coders::URN_LENGTH_PREFIX;
-use crate::coders::standard::{VarIntCoder, take_bytes};
+use crate::coders::standard::{VarIntCoder, read_varint_len, take_bytes};
 use crate::coders::traits::{
     Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap,
 };
 
 /// Coder that writes a varint byte length before the encoded value.
-#[derive(Clone, Debug)]
 pub struct LengthPrefixCoder<T, C: Coder<T>> {
     inner: C,
     _marker: std::marker::PhantomData<T>,
 }
 
+impl<T, C: Coder<T> + Clone> Clone for LengthPrefixCoder<T, C> {
+    fn clone(&self) -> Self {
+        Self::new(self.inner.clone())
+    }
+}
+
+impl<T, C: Coder<T> + fmt::Debug> fmt::Debug for LengthPrefixCoder<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LengthPrefixCoder")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
 impl<T, C: Coder<T>> LengthPrefixCoder<T, C> {
+    /// Creates a length-prefix coder that wraps `inner`.
     pub fn new(inner: C) -> Self {
         Self {
             inner,
@@ -49,7 +64,7 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C>
     }
 
     fn encode(&self, value: &T, writer: &mut Vec<u8>, _context: Context) -> Result<(), CoderError> {
-        // Because writer is not seekable, buf stages the payload to compute its varint length.
+        // Because a varint length takes 1 to 10 bytes, buf stages the payload first.
         let mut buf = Vec::new();
         self.inner.encode(value, &mut buf, Context::WholeStream)?;
         VarIntCoder::encode_varint(buf.len() as i64, writer)?;
@@ -59,19 +74,23 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C>
 
     fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<T, CoderError> {
         let mut frame = read_length_prefixed_frame(reader)?;
-        self.inner.decode(&mut frame, Context::WholeStream)
+        self.inner
+            .decode(&mut frame, Context::WholeStream)
+            .map_err(map_inner_eof)
     }
 }
 
 /// Wrapper that marks the inner value for encoding with a length prefix.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct LengthPrefixed<T>(pub T);
 
 impl<T> LengthPrefixed<T> {
+    /// Wraps `inner` so it encodes with a varint length prefix.
     pub fn new(inner: T) -> Self {
         Self(inner)
     }
 
+    /// Unwraps and returns the inner value.
     pub fn into_inner(self) -> T {
         self.0
     }
@@ -98,10 +117,22 @@ impl<T> From<T> for LengthPrefixed<T> {
 }
 
 /// Coder for [`LengthPrefixed<T>`].
-#[derive(Clone, Debug)]
-pub struct LengthPrefixedCoder<T, C: Coder<T>>(pub LengthPrefixCoder<T, C>);
+pub struct LengthPrefixedCoder<T, C: Coder<T>>(LengthPrefixCoder<T, C>);
+
+impl<T, C: Coder<T> + Clone> Clone for LengthPrefixedCoder<T, C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T, C: Coder<T> + fmt::Debug> fmt::Debug for LengthPrefixedCoder<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LengthPrefixedCoder").field(&self.0).finish()
+    }
+}
 
 impl<T, C: Coder<T>> LengthPrefixedCoder<T, C> {
+    /// Creates a coder for [`LengthPrefixed<T>`] from the inner value coder.
     pub fn new(inner: C) -> Self {
         Self(LengthPrefixCoder::new(inner))
     }
@@ -133,13 +164,24 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<LengthPrefixed<T>> for LengthP
 
 /// Reads a length-prefixed payload. A negative length is an error, not a huge `usize`.
 fn read_length_prefixed_frame<'a>(reader: &mut &'a [u8]) -> Result<&'a [u8], CoderError> {
-    let len = usize::try_from(VarIntCoder::decode_varint(reader)?)
-        .map_err(|_| CoderError::Format("Negative length prefix".to_string()))?;
+    let len = read_varint_len(reader)?;
     Ok(take_bytes(reader, len)?)
+}
+
+/// Converts EOF inside a complete frame to a format error so page streams do not buffer more
+/// pages expecting a split element.
+fn map_inner_eof(err: CoderError) -> CoderError {
+    match err {
+        CoderError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            CoderError::Format(format!("truncated length-prefixed payload: {e}"))
+        }
+        other => other,
+    }
 }
 
 impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
     type Coder = LengthPrefixedCoder<T, T::Coder>;
+    const CANONICAL_BYTES: bool = T::CANONICAL_BYTES;
 
     fn coder() -> Self::Coder {
         LengthPrefixedCoder::new(T::coder())
@@ -150,7 +192,11 @@ impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
     }
 
     fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::coder().decode(reader, Context::Nested)
+        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    }
+
+    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
+        read_length_prefixed_frame(reader).map(|_| ())
     }
 
     /// The frame has the same bytes in each context.
@@ -160,7 +206,9 @@ impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         let mut frame = read_length_prefixed_frame(reader)?;
-        T::decode_in_context(&mut frame, Context::WholeStream, decode_cx).map(LengthPrefixed)
+        T::decode_in_context(&mut frame, Context::WholeStream, decode_cx)
+            .map(LengthPrefixed)
+            .map_err(map_inner_eof)
     }
 
     fn resolve_field_map(

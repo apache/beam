@@ -19,20 +19,39 @@
 
 //! Coder for `KV<K, V>` pairs.
 
+use std::fmt;
+
 use crate::coders::URN_KV;
 use crate::coders::traits::{
     Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap,
 };
 
 /// Coder for `KV<K, V>` pairs, represented as `(K, V)`.
-#[derive(Clone, Debug)]
 pub struct KvCoder<K, V, KC: Coder<K>, VC: Coder<V>> {
     key_coder: KC,
     value_coder: VC,
     _marker: std::marker::PhantomData<(K, V)>,
 }
 
+impl<K, V, KC: Coder<K> + Clone, VC: Coder<V> + Clone> Clone for KvCoder<K, V, KC, VC> {
+    fn clone(&self) -> Self {
+        Self::new(self.key_coder.clone(), self.value_coder.clone())
+    }
+}
+
+impl<K, V, KC: Coder<K> + fmt::Debug, VC: Coder<V> + fmt::Debug> fmt::Debug
+    for KvCoder<K, V, KC, VC>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KvCoder")
+            .field("key_coder", &self.key_coder)
+            .field("value_coder", &self.value_coder)
+            .finish()
+    }
+}
+
 impl<K, V, KC: Coder<K>, VC: Coder<V>> KvCoder<K, V, KC, VC> {
+    /// Creates a KV coder from its key and value coders.
     pub fn new(key_coder: KC, value_coder: VC) -> Self {
         Self {
             key_coder,
@@ -96,13 +115,12 @@ impl<K: DefaultCoder, V: DefaultCoder> DefaultCoder for (K, V) {
         context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
-        let key_cx = decode_cx.nested();
-        let k = K::decode_in_context(reader, Context::Nested, &key_cx)?;
+        let k = K::decode_in_context(reader, Context::Nested, decode_cx)?;
         let v = V::decode_in_context(reader, context, decode_cx)?;
         Ok((k, v))
     }
 
-    /// Key and value see the same schema. The map of the one component that has a map wins.
+    /// Returns the single field map when key and value agree or only one has a map, or `None`.
     fn resolve_field_map(
         schema: &crate::schema::Schema,
     ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {

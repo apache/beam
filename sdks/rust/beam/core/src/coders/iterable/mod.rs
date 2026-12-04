@@ -22,13 +22,14 @@
 
 mod state;
 
-pub use state::{
-    PageStreamReader, StateElementIterator, decode_beam_iterable, decode_iterable_with_state,
-};
+pub(super) use state::skip_iterable;
+pub use state::{decode_beam_iterable, decode_iterable_with_state};
 
 use std::fmt;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::iter::FusedIterator;
+use std::sync::Mutex;
+
+use state::{open_beam_iterable_suffix, read_iterable_prefix};
 
 use crate::coders::URN_ITERABLE;
 use crate::coders::composite::IterableCoder;
@@ -39,9 +40,6 @@ use crate::coders::traits::{
 /// Iterator over raw byte pages from runner state.
 pub type PageStream = Box<dyn Iterator<Item = Result<Vec<u8>, CoderError>> + Send>;
 
-/// Closure that decodes one element from a byte reader.
-pub type ElementDecoder<T> = Arc<dyn Fn(&mut &[u8]) -> Result<T, CoderError> + Send + Sync>;
-
 /// Single-pass iterator over the state-backed suffix of an iterable.
 pub type StreamingSuffix<T> = Box<dyn Iterator<Item = Result<T, CoderError>> + Send>;
 
@@ -51,7 +49,7 @@ pub trait StateStreamReader: Send + Sync {
     fn stream_runner_pages(&self, token: &[u8]) -> Result<PageStream, CoderError>;
 }
 
-/// Beam elements with an in-memory prefix and an optional suffix that is read lazily from
+/// Beam elements with an in-memory prefix and an optional suffix that reads lazily from
 /// runner state when the runner sends a continuation token.
 ///
 /// The suffix can be read once, so `BeamIterable` is not `Clone`. For two passes, collect
@@ -66,6 +64,7 @@ pub struct BeamIterable<T> {
 type OwnedSuffix<T> = Mutex<StreamingSuffix<T>>;
 
 impl<T> BeamIterable<T> {
+    /// Creates an in-memory iterable from `elements`.
     pub fn from_vec(elements: Vec<T>) -> Self {
         Self {
             prefix: elements,
@@ -81,10 +80,14 @@ impl<T> BeamIterable<T> {
         }
     }
 
+    /// Returns `true` when all elements are already in memory.
+    #[must_use]
     pub fn is_in_memory(&self) -> bool {
         self.suffix.is_none()
     }
 
+    /// Returns the elements that arrived inline before any state suffix.
+    #[must_use]
     pub fn inlined_prefix(&self) -> &[T] {
         &self.prefix
     }
@@ -106,26 +109,6 @@ impl<T> BeamIterable<T> {
                 elements.push(item?);
                 Ok(elements)
             }),
-        }
-    }
-
-    /// An iterable with a state suffix is never empty: the runner sends a continuation token
-    /// only when more elements exist.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.prefix.is_empty() && self.suffix.is_none()
-    }
-
-    #[must_use]
-    pub fn has_state_suffix(&self) -> bool {
-        self.suffix.is_some()
-    }
-
-    /// Converts the iterable into an iterator that yields `Result<T, CoderError>`.
-    pub fn try_into_iter(self) -> BeamIterableTryIntoIter<T> {
-        BeamIterableTryIntoIter {
-            prefix: self.prefix.into_iter(),
-            suffix: self.suffix,
         }
     }
 }
@@ -171,45 +154,47 @@ impl<T> FromIterator<T> for BeamIterable<T> {
     }
 }
 
-/// Fallible iterator over elements of a [`BeamIterable`].
-pub struct BeamIterableTryIntoIter<T> {
-    prefix: std::vec::IntoIter<T>,
-    suffix: Option<OwnedSuffix<T>>,
-}
-
 /// The suffix mutex is never locked, so it cannot be poisoned; report it rather than stop.
 fn poisoned() -> CoderError {
     CoderError::Format("state-backed iterable suffix mutex was poisoned".to_string())
-}
-
-impl<T> Iterator for BeamIterableTryIntoIter<T> {
-    type Item = Result<T, CoderError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.prefix.next() {
-            return Some(Ok(item));
-        }
-        match self.suffix.as_mut()?.get_mut() {
-            Ok(suffix) => suffix.next(),
-            Err(_) => Some(Err(poisoned())),
-        }
-    }
 }
 
 /// Consuming iterator over the elements of a [`BeamIterable`]. A state fetch or decode
 /// failure is an `Err` item, so `for v in values { let v = v?; .. }` fails the bundle and the
 /// runner retries it.
 pub struct BeamIterableIntoIter<T> {
-    inner: BeamIterableTryIntoIter<T>,
+    prefix: std::vec::IntoIter<T>,
+    suffix: Option<OwnedSuffix<T>>,
 }
 
 impl<T> Iterator for BeamIterableIntoIter<T> {
     type Item = Result<T, CoderError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        if let Some(item) = self.prefix.next() {
+            return Some(Ok(item));
+        }
+        let next = match self.suffix.as_mut()?.get_mut() {
+            Ok(suffix) => suffix.next(),
+            Err(_) => {
+                self.suffix = None;
+                return Some(Err(poisoned()));
+            }
+        };
+        if next.is_none() {
+            self.suffix = None;
+        }
+        next
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let lower = self.prefix.len();
+        let upper = self.suffix.is_none().then_some(lower);
+        (lower, upper)
     }
 }
+
+impl<T> FusedIterator for BeamIterableIntoIter<T> {}
 
 impl<T> IntoIterator for BeamIterable<T> {
     type Item = Result<T, CoderError>;
@@ -217,7 +202,8 @@ impl<T> IntoIterator for BeamIterable<T> {
 
     fn into_iter(self) -> Self::IntoIter {
         BeamIterableIntoIter {
-            inner: self.try_into_iter(),
+            prefix: self.prefix.into_iter(),
+            suffix: self.suffix,
         }
     }
 }
@@ -231,19 +217,13 @@ impl<T: DefaultCoder> DefaultCoder for BeamIterable<T> {
 
     fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
         // Encoding only the prefix would write a wrong count and lose the suffix elements.
-        if self.has_state_suffix() {
+        if !self.is_in_memory() {
             return Err(CoderError::Format(
                 "cannot encode a state-backed BeamIterable: drain it with `into_vec` first"
                     .to_string(),
             ));
         }
-        let count = i32::try_from(self.prefix.len()).map_err(|_| {
-            CoderError::Format(format!(
-                "iterable length {} exceeds the i32 wire limit",
-                self.prefix.len()
-            ))
-        })?;
-        writer.write_all(&count.to_be_bytes())?;
+        crate::coders::standard::write_count(self.prefix.len(), writer)?;
         self.prefix
             .iter()
             .try_for_each(|item| item.encode_element(writer))
@@ -253,19 +233,30 @@ impl<T: DefaultCoder> DefaultCoder for BeamIterable<T> {
         Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
     }
 
+    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
+        skip_iterable(reader, T::skip_nested)
+    }
+
     /// The elements are nested in each context.
     fn decode_in_context(
         reader: &mut &[u8],
         _context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
+        let (prefix, token) = read_iterable_prefix(reader, |r| {
+            T::decode_in_context(r, Context::Nested, decode_cx)
+        })?;
+        let Some(token) = token else {
+            return Ok(Self::from_vec(prefix));
+        };
         // The suffix decoder outlives this call, so it owns its context. Each clone is an
-        // `Arc` clone.
+        // `Arc` clone and runs only when a continuation token arrives.
         let schema = decode_cx.schema.cloned();
         let field_map = decode_cx.field_map.cloned();
         let suffix_state_reader = decode_cx.state_reader.cloned();
-        decode_beam_iterable(
-            reader,
+        open_beam_iterable_suffix(
+            prefix,
+            &token,
             move |r| {
                 let cx = DecodeContext {
                     schema: schema.as_ref(),

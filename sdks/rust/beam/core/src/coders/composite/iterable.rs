@@ -19,7 +19,7 @@
 
 //! Coder for in-memory iterables (`beam:coder:iterable:v1`).
 
-use std::sync::Arc;
+use std::fmt;
 
 use crate::coders::URN_ITERABLE;
 use crate::coders::standard::{decode_iterable, write_count};
@@ -28,16 +28,30 @@ use crate::coders::traits::{
 };
 
 /// Coder for iterables as `Vec<T>`: a 32-bit big-endian count, then each element nested.
-#[derive(Clone, Debug)]
 pub struct IterableCoder<T, C: Coder<T>> {
-    element_coder: Arc<C>,
+    element_coder: C,
     _marker: std::marker::PhantomData<T>,
 }
 
+impl<T, C: Coder<T> + Clone> Clone for IterableCoder<T, C> {
+    fn clone(&self) -> Self {
+        Self::new(self.element_coder.clone())
+    }
+}
+
+impl<T, C: Coder<T> + fmt::Debug> fmt::Debug for IterableCoder<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IterableCoder")
+            .field("element_coder", &self.element_coder)
+            .finish()
+    }
+}
+
 impl<T, C: Coder<T>> IterableCoder<T, C> {
+    /// Creates an iterable coder from its element coder.
     pub fn new(element_coder: C) -> Self {
         Self {
-            element_coder: Arc::new(element_coder),
+            element_coder,
             _marker: std::marker::PhantomData,
         }
     }
@@ -80,16 +94,19 @@ impl<T: DefaultCoder> DefaultCoder for Vec<T> {
         Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
     }
 
+    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
+        crate::coders::iterable::skip_iterable(reader, T::skip_nested)
+    }
+
     /// The elements are nested in each context.
     fn decode_in_context(
         reader: &mut &[u8],
         _context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
-        let elem_cx = decode_cx.nested();
         crate::coders::iterable::decode_iterable_with_state(
             reader,
-            |r| T::decode_in_context(r, Context::Nested, &elem_cx),
+            |r| T::decode_in_context(r, Context::Nested, decode_cx),
             decode_cx.state_reader.map(|r| r.as_ref()),
         )
     }
@@ -115,8 +132,8 @@ impl<T: DefaultCoder> DefaultCoder for Vec<T> {
     }
 }
 
-impl<T: Send + Sync + 'static, C: Coder<T> + 'static>
-    Coder<crate::coders::iterable::BeamIterable<T>> for IterableCoder<T, C>
+impl<T: Send + Sync + 'static, C: Coder<T>> Coder<crate::coders::iterable::BeamIterable<T>>
+    for IterableCoder<T, C>
 {
     /// The in-memory encoding is `beam:coder:iterable:v1`, the URN that `register_coder` also
     /// writes. Only a runner sends `beam:coder:state_backed_iterable:v1`, for its state streams.
@@ -131,7 +148,7 @@ impl<T: Send + Sync + 'static, C: Coder<T> + 'static>
         _context: Context,
     ) -> Result<(), CoderError> {
         // Encoding only the prefix would write a wrong count and lose the suffix elements.
-        if value.has_state_suffix() {
+        if !value.is_in_memory() {
             return Err(CoderError::Format(
                 "cannot encode a state-backed BeamIterable: drain it with `into_vec` first"
                     .to_string(),
@@ -149,12 +166,7 @@ impl<T: Send + Sync + 'static, C: Coder<T> + 'static>
         reader: &mut &[u8],
         _context: Context,
     ) -> Result<crate::coders::iterable::BeamIterable<T>, CoderError> {
-        // Cheap: Arc clone on element_coder for potential state-backed suffix.
-        let element_coder = Arc::clone(&self.element_coder);
-        crate::coders::iterable::decode_beam_iterable(
-            reader,
-            move |r| element_coder.decode(r, Context::Nested),
-            None,
-        )
+        decode_iterable(reader, |r| self.element_coder.decode(r, Context::Nested))
+            .map(crate::coders::iterable::BeamIterable::from_vec)
     }
 }

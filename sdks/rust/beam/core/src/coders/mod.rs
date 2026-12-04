@@ -40,8 +40,13 @@ pub const URN_STRING_UTF8: &str = "beam:coder:string_utf8:v1";
 pub const URN_VARINT: &str = "beam:coder:varint:v1";
 /// Standard Runner API URN for the 64-bit IEEE 754 double coder.
 pub const URN_DOUBLE: &str = "beam:coder:double:v1";
+/// Standard Runner API URN for the key-value pair coder.
 pub const URN_KV: &str = "beam:coder:kv:v1";
+/// Standard Runner API URN for the iterable coder.
 pub const URN_ITERABLE: &str = "beam:coder:iterable:v1";
+/// Standard Runner API URN for the length-prefix wrapper coder.
 pub const URN_LENGTH_PREFIX: &str = "beam:coder:length_prefix:v1";
+/// Standard Runner API URN for the nullable wrapper coder.
 pub const URN_NULLABLE: &str = "beam:coder:nullable:v1";
+/// Standard Runner API URN for the state-backed iterable coder.
 pub const URN_STATE_BACKED_ITERABLE: &str = "beam:coder:state_backed_iterable:v1";

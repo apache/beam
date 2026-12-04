@@ -93,11 +93,6 @@ impl<'a> DecodeContext<'a> {
         self.state_reader = Some(state_reader);
         self
     }
-
-    /// Returns a copy for decoding a non-trailing component.
-    pub(crate) const fn nested(self) -> Self {
-        self
-    }
 }
 
 impl fmt::Debug for DecodeContext<'_> {

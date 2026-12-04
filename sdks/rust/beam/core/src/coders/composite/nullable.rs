@@ -19,6 +19,7 @@
 
 //! Coder for `Option<T>` (`beam:coder:nullable:v1`).
 
+use std::fmt;
 use std::io::Write;
 
 use crate::coders::URN_NULLABLE;
@@ -40,13 +41,27 @@ fn decode_nullable<T>(
 }
 
 /// Coder for `Option<T>`: `0x00` for `None`, or `0x01` and then the value for `Some`.
-#[derive(Clone, Debug)]
 pub struct NullableCoder<T, C: Coder<T>> {
     inner: C,
     _marker: std::marker::PhantomData<T>,
 }
 
+impl<T, C: Coder<T> + Clone> Clone for NullableCoder<T, C> {
+    fn clone(&self) -> Self {
+        Self::new(self.inner.clone())
+    }
+}
+
+impl<T, C: Coder<T> + fmt::Debug> fmt::Debug for NullableCoder<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NullableCoder")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
 impl<T, C: Coder<T>> NullableCoder<T, C> {
+    /// Creates a nullable coder that wraps `inner`.
     pub fn new(inner: C) -> Self {
         Self {
             inner,
@@ -103,12 +118,7 @@ impl<T: DefaultCoder> DefaultCoder for Option<T> {
     }
 
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        let [tag] = read_array(reader)?;
-        match tag {
-            0x00 => Ok(()),
-            0x01 => T::skip_nested(reader),
-            other => Err(CoderError::Format(format!("Invalid nullable tag: {other}"))),
-        }
+        decode_nullable(reader, T::skip_nested).map(|_| ())
     }
 
     fn decode_in_context(

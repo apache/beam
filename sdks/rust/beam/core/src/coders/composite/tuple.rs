@@ -19,9 +19,11 @@
 
 //! Coder for tuples of 3 to 6 values, written as right-nested KVs.
 
+use std::fmt;
+
 use crate::coders::URN_KV;
 use crate::coders::traits::{
-    Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder,
+    Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap,
 };
 
 /// Coder for tuples of 3 to 6 values. `(K, V)` uses [`KvCoder`](super::KvCoder).
@@ -30,10 +32,23 @@ use crate::coders::traits::{
 /// except the last is nested, and the last takes the enclosing context. The pipeline proto
 /// records the nested `beam:coder:kv:v1` coders, so runners decode the tuple without a
 /// length prefix. The coder reads and writes the flat tuple and builds no nested pairs.
-#[derive(Clone, Debug)]
 pub struct TupleCoder<T, C> {
     coders: C,
     _marker: std::marker::PhantomData<T>,
+}
+
+impl<T, C: Clone> Clone for TupleCoder<T, C> {
+    fn clone(&self) -> Self {
+        Self::new(self.coders.clone())
+    }
+}
+
+impl<T, C: fmt::Debug> fmt::Debug for TupleCoder<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TupleCoder")
+            .field("coders", &self.coders)
+            .finish()
+    }
 }
 
 impl<T, C> TupleCoder<T, C> {
@@ -56,6 +71,14 @@ fn register_nested_kv<R: CoderRegistry + ?Sized, const N: usize>(
     init.into_iter().rev().fold(last, |inner, outer| {
         registry.register_coder(URN_KV, vec![outer, inner])
     })
+}
+
+/// Returns the single field map when all components that have one agree, or `None` when none
+/// has a map or two disagree.
+fn merge_field_maps<const N: usize>(maps: [Option<FieldMap>; N]) -> Option<FieldMap> {
+    let mut maps = maps.into_iter().flatten();
+    let first = maps.next()?;
+    maps.all(|map| map == first).then_some(first)
 }
 
 /// Implements [`Coder`] for [`TupleCoder`] and [`DefaultCoder`] for one tuple arity. The
@@ -124,11 +147,19 @@ macro_rules! tuple_coder {
                 context: Context,
                 decode_cx: &DecodeContext<'_>,
             ) -> Result<Self, CoderError> {
-                let nested_cx = decode_cx.nested();
                 Ok((
-                    $($T::decode_in_context(reader, Context::Nested, &nested_cx)?,)+
+                    $($T::decode_in_context(reader, Context::Nested, decode_cx)?,)+
                     $L::decode_in_context(reader, context, decode_cx)?,
                 ))
+            }
+
+            fn resolve_field_map(
+                schema: &crate::schema::Schema,
+            ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
+                Ok(merge_field_maps([
+                    $($T::resolve_field_map(schema)?,)+
+                    $L::resolve_field_map(schema)?,
+                ]))
             }
 
             fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
