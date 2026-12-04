@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java/YAML) The Spanner read SchemaTransform (`spanner_read:v1`, YAML `ReadFromSpanner`) now accepts a timestamp bound (`timestamp_bound_mode` with `read_timestamp`, or `staleness` and `time_unit`) for point-in-time and stale reads, plus `host` and `emulator_host`, like the legacy Python `ReadFromSpanner` ([#22480](https://github.com/apache/beam/issues/22480)).
 
 ## Improvements
 

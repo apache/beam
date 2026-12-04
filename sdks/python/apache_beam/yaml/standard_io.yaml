@@ -544,6 +544,12 @@
         index: 'index'
         batching: 'batching'
         error_handling: 'error_handling'
+        timestamp_bound_mode: 'timestamp_bound_mode'
+        read_timestamp: 'read_timestamp'
+        staleness: 'staleness'
+        time_unit: 'time_unit'
+        host: 'host'
+        emulator_host: 'emulator_host'
       'WriteToSpanner':
         project: 'project_id'
         instance: 'instance_id'
