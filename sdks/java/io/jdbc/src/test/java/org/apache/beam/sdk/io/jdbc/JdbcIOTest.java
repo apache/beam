@@ -635,6 +635,27 @@ public class JdbcIOTest implements Serializable {
   }
 
   @Test
+  public void testReadWithPartitionsAcceptsMySqlStreamingFetchSize() {
+    JdbcIO.ReadWithPartitions<TestRow, Long> read =
+        JdbcIO.<TestRow>readWithPartitions().withFetchSize(Integer.MIN_VALUE);
+    assertEquals(Integer.MIN_VALUE, read.getFetchSize());
+  }
+
+  @Test
+  public void testReadWithPartitionsRejectsZeroFetchSize() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("fetchSize must be greater than 0 or equal to Integer.MIN_VALUE");
+    JdbcIO.<TestRow>readWithPartitions().withFetchSize(0);
+  }
+
+  @Test
+  public void testReadWithPartitionsRejectsNegativeFetchSize() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("fetchSize must be greater than 0 or equal to Integer.MIN_VALUE");
+    JdbcIO.<TestRow>readWithPartitions().withFetchSize(-1);
+  }
+
+  @Test
   public void testLowerBoundIsMoreThanUpperBound() {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage(

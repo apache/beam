@@ -75,6 +75,7 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.WindowingStrategy;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
@@ -123,10 +124,13 @@ public class PAssert {
       Metrics.counter(PAssert.class, PAssert.FAILURE_COUNTER);
 
   // Atomic so that PAssert transforms constructed concurrently (e.g. by tests running under
-  // BeamParallelJunit4Runner) never receive duplicate names within a pipeline.
+  // BeamParallelJunit4Runner) never receive duplicate names within a pipeline. With a plain int a
+  // lost update can move the counter backwards, so a single thread can be handed a name it already
+  // used in its own pipeline, which stableUniqueNames=ERROR then rejects.
   private static final AtomicInteger assertCount = new AtomicInteger(0);
 
-  private static String nextAssertionName() {
+  @VisibleForTesting
+  static String nextAssertionName() {
     return "PAssert$" + assertCount.getAndIncrement();
   }
 
@@ -1320,6 +1324,12 @@ public class PAssert {
   private static class GroupGlobally<T>
       extends PTransform<PCollection<T>, PCollection<Iterable<ValueInSingleWindow<T>>>>
       implements Serializable {
+    /**
+     * The single key all elements are grouped under so the assertion sees them together. It is a
+     * descriptive string so that it is recognizable when inspecting a running pipeline.
+     */
+    private static final String SINGLETON_KEY = "PAssert-global-key";
+
     private final AssertionWindows rewindowingStrategy;
 
     public GroupGlobally(AssertionWindows rewindowingStrategy) {
@@ -1328,8 +1338,6 @@ public class PAssert {
 
     @Override
     public PCollection<Iterable<ValueInSingleWindow<T>>> expand(PCollection<T> input) {
-      final int combinedKey = 42;
-
       if (input.getWindowingStrategy().equals(WindowingStrategy.globalDefault())
           && rewindowingStrategy instanceof IntoGlobalWindow) {
         // If we don't have to worry about complicated triggering semantics we can generate
@@ -1359,7 +1367,7 @@ public class PAssert {
                         .triggering(Never.ever())
                         .discardingFiredPanes()
                     : Window.<Iterable<ValueInSingleWindow<T>>>configure())
-            .apply(WithKeys.of(combinedKey))
+            .apply(WithKeys.of(SINGLETON_KEY))
             .apply(GroupByKey.create())
             .apply(Values.create())
             .apply(ParDo.of(new ConcatFn<>()));
@@ -1367,33 +1375,33 @@ public class PAssert {
 
       // Remove the triggering on both
       PTransform<
-              PCollection<KV<Integer, Iterable<ValueInSingleWindow<T>>>>,
-              PCollection<KV<Integer, Iterable<ValueInSingleWindow<T>>>>>
+              PCollection<KV<String, Iterable<ValueInSingleWindow<T>>>>,
+              PCollection<KV<String, Iterable<ValueInSingleWindow<T>>>>>
           removeTriggering =
-              Window.<KV<Integer, Iterable<ValueInSingleWindow<T>>>>configure()
+              Window.<KV<String, Iterable<ValueInSingleWindow<T>>>>configure()
                   .triggering(Never.ever())
                   .discardingFiredPanes()
                   .withAllowedLateness(input.getWindowingStrategy().getAllowedLateness());
       // Group the contents by key. If it is empty, this PCollection will be empty, too.
       // Then key it again with a dummy key.
-      PCollection<KV<Integer, Iterable<ValueInSingleWindow<T>>>> groupedContents =
+      PCollection<KV<String, Iterable<ValueInSingleWindow<T>>>> groupedContents =
           // TODO: Split the filtering from the rewindowing, and apply filtering before the Gather
           // if the grouping of extra records
           input
               .apply(rewindowingStrategy.prepareActuals())
               .apply("GatherAllOutputs", GatherAllPanes.globally())
               .apply("RewindowActuals", rewindowingStrategy.windowActuals())
-              .apply("KeyForDummy", WithKeys.of(combinedKey))
+              .apply("KeyForDummy", WithKeys.of(SINGLETON_KEY))
               .apply("RemoveActualsTriggering", removeTriggering);
 
       // Create another non-empty PCollection that is keyed with a distinct dummy key
-      PCollection<KV<Integer, Iterable<ValueInSingleWindow<T>>>> keyedDummy =
+      PCollection<KV<String, Iterable<ValueInSingleWindow<T>>>> keyedDummy =
           input
               .getPipeline()
               .apply(
                   Create.of(
                           KV.of(
-                              combinedKey,
+                              SINGLETON_KEY,
                               (Iterable<ValueInSingleWindow<T>>)
                                   Collections.<ValueInSingleWindow<T>>emptyList()))
                       .withCoder(groupedContents.getCoder()))
@@ -1401,13 +1409,13 @@ public class PAssert {
               .apply("RemoveDummyTriggering", removeTriggering);
 
       // Flatten them together and group by the combined key to get a single element
-      PCollection<KV<Integer, Iterable<Iterable<ValueInSingleWindow<T>>>>> dummyAndContents =
+      PCollection<KV<String, Iterable<Iterable<ValueInSingleWindow<T>>>>> dummyAndContents =
           PCollectionList.of(groupedContents)
               .and(keyedDummy)
               .apply("FlattenDummyAndContents", Flatten.pCollections())
               .apply(
                   "NeverTrigger",
-                  Window.<KV<Integer, Iterable<ValueInSingleWindow<T>>>>configure()
+                  Window.<KV<String, Iterable<ValueInSingleWindow<T>>>>configure()
                       .triggering(Never.ever())
                       .withAllowedLateness(input.getWindowingStrategy().getAllowedLateness())
                       .discardingFiredPanes())

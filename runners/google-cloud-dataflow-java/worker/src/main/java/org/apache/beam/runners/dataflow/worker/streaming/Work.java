@@ -25,9 +25,7 @@ import java.util.EnumMap;
 import java.util.IntSummaryStatistics;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -178,8 +176,7 @@ public final class Work implements RefreshableWork {
       }
       stepBuilder.setUserStepName(activeMessage.get().userStepName());
       ActiveElementMetadata.Builder activeElementBuilder = ActiveElementMetadata.newBuilder();
-      activeElementBuilder.setProcessingTimeMillis(
-          activeMessage.get().stopwatch().elapsed(TimeUnit.MILLISECONDS));
+      activeElementBuilder.setProcessingTimeMillis(activeMessage.get().elapsedMillis());
       stepBuilder.setActiveMessageMetadata(activeElementBuilder);
       latencyAttribution.addActiveLatencyBreakdown(stepBuilder.build());
       return latencyAttribution;
@@ -554,7 +551,7 @@ public final class Work implements RefreshableWork {
 
     @Override
     public int hashCode() {
-      return Objects.hash(high, low);
+      return 31 * Long.hashCode(high) + Long.hashCode(low);
     }
 
     @Override

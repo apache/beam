@@ -27,6 +27,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import org.apache.beam.sdk.io.iceberg.SchemaChange.Kind;
@@ -126,6 +127,17 @@ public class SchemaDeltaTest {
         "file schema needs changes that are not allowed: "
             + "relax id to optional (absent from file) (pinned as required)",
         delta.disallowedReason(pinned("id")));
+  }
+
+  /** As for a file under id=7/ in a table partitioned by id: required id is not made optional. */
+  @Test
+  public void testAbsentRequiredColumnSuppliedByThePathIsNoChange() {
+    Schema file = new Schema(optional(1, "name", Types.StringType.get()));
+    assertEquals(Arrays.asList("id"), classify(file).absentRequiredPaths());
+    Table created = checkStateNotNull(table);
+    int id = created.schema().findField("id").fieldId();
+
+    assertTrue(SchemaDelta.classify(created, file, Collections.singleton(id)).isEmpty());
   }
 
   @Test
@@ -470,6 +482,31 @@ public class SchemaDeltaTest {
     assertFalse(delta.allowedBy(ALL));
     String reason = delta.disallowedReason(ALL);
     assertTrue(reason, reason.startsWith("file schema conflicts with the table schema: "));
+  }
+
+  /**
+   * Iceberg's format-version check runs on the union: a v2 table cannot take a v3-only column, and
+   * AddFiles never upgrades it. A v3 table takes the same column as a plain addition.
+   */
+  @Test
+  public void testColumnTheFormatVersionCannotHoldIsConflict() {
+    Schema file =
+        new Schema(
+            required(1, "id", Types.LongType.get()),
+            optional(2, "ts_ns", Types.TimestampNanoType.withoutZone()));
+    SchemaDelta delta = classify(file);
+    assertEquals(delta.toString(), EnumSet.of(Kind.CONFLICT), delta.kinds());
+    String reason = delta.disallowedReason(ALL);
+    assertTrue(reason, reason.contains("format-version 2"));
+    assertTrue(reason, reason.contains("ts_ns"));
+
+    Table v3 =
+        warehouse.createTable(
+            TableIdentifier.of("default", testName.getMethodName() + "_v3"),
+            TABLE,
+            null,
+            Collections.singletonMap("format-version", "3"));
+    assertEquals(EnumSet.of(Kind.FIELD_ADDITION), SchemaDelta.classify(v3, file).kinds());
   }
 
   /**

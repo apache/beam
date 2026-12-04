@@ -621,15 +621,20 @@ class BeamModulePlugin implements Plugin<Project> {
     def dbcp2_version = "2.9.0"
     def errorprone_version = "2.31.0"
     // [bomupgrader] determined by: com.google.api:gax, consistent with: google_cloud_platform_libraries_bom
-    def gax_version = "2.84.0"
+    def gax_version = "2.91.0"
     def google_ads_version = "33.0.0"
-    def google_clients_version = "2.0.0"
+    // [bomupgrader] determined by: com.google.api-client:google-api-client, consistent with: google_cloud_platform_libraries_bom
+    def google_api_client_version = "2.9.2"
+    // Suffix of the generated com.google.apis:google-api-services-* artifact versions
+    // (e.g. v1b3-rev20260503-2.0.0). This is NOT the google-api-client version.
+    def google_api_services_version_suffix = "2.0.0"
     def google_cloud_bigdataoss_version = "3.1.16"
     def google_code_gson_version = "2.10.1"
     def google_oauth_clients_version = "1.34.1"
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
-    def grpc_version = "1.82.4"
-    def guava_version = "33.1.0-jre"
+    def grpc_version = "1.85.1"
+    // [bomupgrader] determined by: com.google.guava:guava, consistent with: google_cloud_platform_libraries_bom
+    def guava_version = "33.7.2-jre"
     def hadoop_version = "3.4.2"
     def hamcrest_version = "2.1"
     def influxdb_version = "2.19"
@@ -644,9 +649,9 @@ class BeamModulePlugin implements Plugin<Project> {
     def log4j2_version = "2.25.4"
     def nemo_version = "0.1"
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
-    def netty_version = "4.1.133.Final"
+    def netty_version = "4.2.17.Final"
     // [bomupgrader] determined by: io.opentelemetry:opentelemetry-sdk, consistent with: google_cloud_platform_libraries_bom
-    def opentelemetry_version = "1.62.0"
+    def opentelemetry_version = "1.67.0"
     def opentelemetry_contrib_version = "1.52.0"
     def postgres_version = "42.6.2"
     // [bomupgrader] determined by: com.google.protobuf:protobuf-java, consistent with: google_cloud_platform_libraries_bom
@@ -750,15 +755,17 @@ class BeamModulePlugin implements Plugin<Project> {
         gax_grpc                                    : "com.google.api:gax-grpc", // google_cloud_platform_libraries_bom sets version
         gax_grpc_test                               : "com.google.api:gax-grpc:$gax_version:testlib", // google_cloud_platform_libraries_bom sets version
         gax_httpjson                                : "com.google.api:gax-httpjson", // google_cloud_platform_libraries_bom sets version
-        google_api_client                           : "com.google.api-client:google-api-client:$google_clients_version", // for the libraries using $google_clients_version below.
-        google_api_client_gson                      : "com.google.api-client:google-api-client-gson:$google_clients_version",
-        google_api_client_java6                     : "com.google.api-client:google-api-client-java6:$google_clients_version",
+        google_api_client                           : "com.google.api-client:google-api-client:$google_api_client_version",
+        google_api_client_gson                      : "com.google.api-client:google-api-client-gson:$google_api_client_version",
+        google_api_client_java6                     : "com.google.api-client:google-api-client-java6:$google_api_client_version",
         google_api_common                           : "com.google.api:api-common", // google_cloud_platform_libraries_bom sets version
         google_api_services_bigquery                : "com.google.apis:google-api-services-bigquery:v2-rev20260731-2.0.0",  // [bomupgrader] sets version
         google_api_services_cloudresourcemanager    : "com.google.apis:google-api-services-cloudresourcemanager:v1-rev20250606-2.0.0",  // [bomupgrader] sets version
-        google_api_services_dataflow                : "com.google.apis:google-api-services-dataflow:v1b3-rev20260503-$google_clients_version",
-        google_api_services_healthcare              : "com.google.apis:google-api-services-healthcare:v1-rev20240130-$google_clients_version",
-        google_api_services_pubsub                  : "com.google.apis:google-api-services-pubsub:v1-rev20220904-$google_clients_version",
+        // libraries-bom does not pin the following THREE google-api-services-* artifacts (no library
+        // in the BOM depends on them), so bomupgrader cannot upgrade them. Upgrade them manually.
+        google_api_services_dataflow                : "com.google.apis:google-api-services-dataflow:v1b3-rev20260503-$google_api_services_version_suffix",
+        google_api_services_healthcare              : "com.google.apis:google-api-services-healthcare:v1-rev20240130-$google_api_services_version_suffix",
+        google_api_services_pubsub                  : "com.google.apis:google-api-services-pubsub:v1-rev20220904-$google_api_services_version_suffix",
         google_api_services_storage                 : "com.google.apis:google-api-services-storage:v1-rev20260524-2.0.0",  // [bomupgrader] sets version
         google_auth_library_credentials             : "com.google.auth:google-auth-library-credentials", // google_cloud_platform_libraries_bom sets version
         google_auth_library_oauth2_http             : "com.google.auth:google-auth-library-oauth2-http", // google_cloud_platform_libraries_bom sets version
@@ -770,16 +777,15 @@ class BeamModulePlugin implements Plugin<Project> {
         google_cloud_core                           : "com.google.cloud:google-cloud-core", // google_cloud_platform_libraries_bom sets version
         google_cloud_core_grpc                      : "com.google.cloud:google-cloud-core-grpc", // google_cloud_platform_libraries_bom sets version
         google_cloud_core_http                      : "com.google.cloud:google-cloud-core-http", // google_cloud_platform_libraries_bom sets version
-        google_cloud_datacatalog_v1beta1            : "com.google.cloud:google-cloud-datacatalog", // google_cloud_platform_libraries_bom sets version
         google_cloud_dataflow_java_proto_library_all: "com.google.cloud.dataflow:google-cloud-dataflow-java-proto-library-all:0.5.160304",
-        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.4.0",   // [bomupgrader] sets version
+        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.11.0",   // [bomupgrader] sets version
         google_cloud_firestore                      : "com.google.cloud:google-cloud-firestore", // google_cloud_platform_libraries_bom sets version
         google_cloud_kms                            : "com.google.cloud:google-cloud-kms", // google_cloud_platform_libraries_bom sets version
         google_cloud_logging                        : "com.google.cloud:google-cloud-logging", // google_cloud_platform_libraries_bom sets version
         google_cloud_pubsub                         : "com.google.cloud:google-cloud-pubsub", // google_cloud_platform_libraries_bom sets version
         // [bomupgrader] the BOM version is set by scripts/tools/bomupgrader.py. If update manually, also update
         // libraries-bom version on sdks/java/container/license_scripts/dep_urls_java.yaml
-        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.87.0",
+        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.94.0",
         google_cloud_secret_manager                 : "com.google.cloud:google-cloud-secretmanager", // google_cloud_platform_libraries_bom sets version
         google_cloud_spanner                        : "com.google.cloud:google-cloud-spanner", // google_cloud_platform_libraries_bom sets version
         google_cloud_storage                        : "com.google.cloud:google-cloud-storage", // google_cloud_platform_libraries_bom sets version
@@ -893,7 +899,6 @@ class BeamModulePlugin implements Plugin<Project> {
         proto_google_cloud_bigquery_storage_v1      : "com.google.api.grpc:proto-google-cloud-bigquerystorage-v1", // google_cloud_platform_libraries_bom sets version
         proto_google_cloud_bigtable_admin_v2        : "com.google.api.grpc:proto-google-cloud-bigtable-admin-v2", // google_cloud_platform_libraries_bom sets version
         proto_google_cloud_bigtable_v2              : "com.google.api.grpc:proto-google-cloud-bigtable-v2", // google_cloud_platform_libraries_bom sets version
-        proto_google_cloud_datacatalog_v1beta1      : "com.google.api.grpc:proto-google-cloud-datacatalog-v1beta1", // google_cloud_platform_libraries_bom sets version
         proto_google_cloud_datastore_v1             : "com.google.api.grpc:proto-google-cloud-datastore-v1", // google_cloud_platform_libraries_bom sets version
         proto_google_cloud_firestore_v1             : "com.google.api.grpc:proto-google-cloud-firestore-v1", // google_cloud_platform_libraries_bom sets version
         proto_google_cloud_kms_v1                   : "com.google.api.grpc:proto-google-cloud-kms-v1", // google_cloud_platform_libraries_bom sets version
@@ -1643,6 +1648,7 @@ class BeamModulePlugin implements Plugin<Project> {
           "StringCaseLocaleUsage",
           // DoFn methods are executed reflectively at pipeline runtime
           "UnusedMethod",
+          "PatternMatchingInstanceof"
         ]
         disabledChecks.each {
           options.errorprone.errorproneArgs.add("-Xep:${it}:OFF")
@@ -1927,7 +1933,11 @@ class BeamModulePlugin implements Plugin<Project> {
           // Allow jmhTest to run concurrently with other jmhTest instances
           systemProperties(['jmh.ignoreLock' : 'true'])
         }
-        project.check.dependsOn jmhTest
+        // Only run single-shot JMH smoke checks during default `check`/`build` when requested.
+        // Direct invocation (e.g. `:sdks:java:harness:jmh:jmhTest`) always runs.
+        if (project.hasProperty("runJmhTest")) {
+          project.check.dependsOn jmhTest
+        }
       }
 
       project.ext.includeInJavaBom = configuration.publish
@@ -2379,7 +2389,7 @@ class BeamModulePlugin implements Plugin<Project> {
 
       // This sets the whole project Go version.
       // The latest stable Go version can be checked at https://go.dev/dl/
-      project.ext.goVersion = "go1.26.2"
+      project.ext.goVersion = "go1.26.10"
 
       // Minor TODO: Figure out if we can pull out the GOCMD env variable after goPrepare script
       // completion, and avoid this GOBIN substitution.
@@ -3171,12 +3181,9 @@ class BeamModulePlugin implements Plugin<Project> {
           }
           project.exec {
             executable 'sh'
-            // TODO: https://github.com/apache/beam/issues/29022
-            // pip 23.3 is failing due to Hash mismatch between expected SHA of the packaged and actual SHA.
-            // until it is resolved on pip's side, don't use pip's cache.
-            // pip 25.1 casues :sdks:python:installGcpTest stuck. Pin to 25.0.1 for now.
+            // Pin pip after emSign root CA vulnerability fix.
             args '-c', ". ${project.ext.envdir}/bin/activate && " +
-                "python -m pip install --pre --retries 10 --upgrade pip==25.0.1 --no-cache-dir && " +
+                "python -m pip install --pre --retries 10 --upgrade pip==26.2.2 --no-cache-dir && " +
                 "python -m pip install --pre --retries 10 --upgrade tox --no-cache-dir && " +
                 "python -m pip install --pre --retries 10 --upgrade setuptools build --no-cache-dir"
           }
@@ -3263,8 +3270,9 @@ class BeamModulePlugin implements Plugin<Project> {
         }
         return argList.join(' ')
       }
-      project.ext.toxTask = { name, tox_env, posargs='' ->
-        project.tasks.register(name) {
+      project.ext.toxTask = { name, tox_env, posargs='', cleanupToxEnv=false ->
+        project.tasks.register(name) { task ->
+          task.ext.cleanupToxEnv = cleanupToxEnv
           dependsOn setupVirtualenv
           dependsOn ':sdks:python:sdist'
 
@@ -3298,6 +3306,9 @@ class BeamModulePlugin implements Plugin<Project> {
                 if (testJavaHome) {
                   environment "JAVA_HOME", testJavaHome
                 }
+                if (task.ext.cleanupToxEnv && System.getenv("CLEANUP_TOX_ENV") == null) {
+                  environment "CLEANUP_TOX_ENV", "1"
+                }
                 executable 'sh'
                 args '-c', ". ${project.ext.envdir}/bin/activate && cd ${copiedPyRoot} && scripts/run_tox.sh $actualToxEnv ${packageFilename} '$posargs' "
               }
@@ -3310,6 +3321,9 @@ class BeamModulePlugin implements Plugin<Project> {
               project.exec {
                 if (testJavaHome) {
                   environment "JAVA_HOME", testJavaHome
+                }
+                if (task.ext.cleanupToxEnv && System.getenv("CLEANUP_TOX_ENV") == null) {
+                  environment "CLEANUP_TOX_ENV", "1"
                 }
                 executable 'sh'
                 args '-c', ". ${project.ext.envdir}/bin/activate && cd ${copiedPyRoot} && scripts/run_tox.sh $actualToxEnv '$posargs'"

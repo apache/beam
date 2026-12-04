@@ -31,6 +31,7 @@ from apache_beam.runners import common
 from apache_beam.runners.portability.fn_api_runner.worker_handlers import StateServicer
 from apache_beam.runners.worker import bundle_processor
 from apache_beam.runners.worker import operations
+from apache_beam.runners.worker import sdk_worker
 from apache_beam.runners.worker.bundle_processor import BeamTransformFactory
 from apache_beam.runners.worker.bundle_processor import BundleProcessor
 from apache_beam.runners.worker.bundle_processor import DataInputOperation
@@ -428,6 +429,295 @@ class EnvironmentCompatibilityTest(unittest.TestCase):
         bundle_processor._environments_compatible(
             "beam:version:sdk_base:apache/beam_python3.5_sdk:2.1.0-custom",
             "beam:version:sdk_base:apache/beam_python3.5_sdk:2.1.0-custom"))
+
+
+class RuntimeStateCommitTest(unittest.TestCase):
+  STATE_TYPES = (
+      bundle_processor.SynchronousBagRuntimeState,
+      bundle_processor.SynchronousSetRuntimeState,
+      SynchronousOrderedListRuntimeState)
+
+  def setUp(self):
+    # Keep set compaction deterministic; it is exercised separately below.
+    patcher = mock.patch.object(random, 'random', return_value=0)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def _create_state(self, state_type, append_errors=('', ), clear_error=''):
+    futures = []
+
+    def response_future(error):
+      future = sdk_worker._Future().set(
+          beam_fn_api_pb2.StateResponse(error=error))
+      future.get = mock.Mock(wraps=future.get)
+      futures.append(future)
+      return future
+
+    append_errors = iter(append_errors)
+    underlying = mock.Mock(spec=sdk_worker.StateHandler)
+    underlying.append_raw.side_effect = (
+        lambda *args: response_future(next(append_errors)))
+    underlying.clear.side_effect = lambda *args: response_future(clear_error)
+    underlying.get_raw.return_value = (b'', None)
+    handler = GlobalCachingStateHandler(StateCache(0), underlying)
+    if state_type is SynchronousOrderedListRuntimeState:
+      key = beam_fn_api_pb2.StateKey(
+          ordered_list_user_state=beam_fn_api_pb2.StateKey.OrderedListUserState(
+          ))
+    else:
+      key = beam_fn_api_pb2.StateKey(
+          bag_user_state=beam_fn_api_pb2.StateKey.BagUserState())
+    return state_type(handler, key, StrUtf8Coder()), futures
+
+  def _add(self, state, value):
+    if isinstance(state, SynchronousOrderedListRuntimeState):
+      state.add((timestamp.Timestamp(1), value))
+    else:
+      state.add(value)
+
+  def test_commit_rejects_failed_append(self):
+    for state_type in self.STATE_TYPES:
+      with self.subTest(state_type=state_type):
+        state, _ = self._create_state(
+            state_type, append_errors=('append failed', ))
+        self._add(state, 'value')
+        with self.assertRaisesRegex(RuntimeError, 'append failed'):
+          state.commit()
+
+  def test_commit_rejects_failed_clear(self):
+    for state_type in self.STATE_TYPES:
+      with self.subTest(state_type=state_type):
+        state, _ = self._create_state(state_type, clear_error='clear failed')
+        state.clear()
+        with self.assertRaisesRegex(RuntimeError, 'clear failed'):
+          state.commit()
+
+  def test_clear_then_append_checks_every_response(self):
+    for state_type in self.STATE_TYPES:
+      for clear_error, append_error in (
+          ('', ''), ('clear failed', ''), ('clear failed', 'append failed')):
+        with self.subTest(state_type=state_type,
+                          clear_error=clear_error,
+                          append_error=append_error):
+          state, futures = self._create_state(
+              state_type, (append_error, ), clear_error)
+          state.clear()
+          self._add(state, 'replacement')
+          if clear_error:
+            with self.assertRaises(RuntimeError) as raised:
+              state.commit()
+            self.assertEqual(
+                str(raised.exception),
+                '\n'.join(
+                    error for error in (clear_error, append_error) if error))
+          else:
+            state.commit()
+          self.assertEqual(len(futures), 2)
+          for future in futures:
+            future.get.assert_called_once()
+
+  def test_commit_rejects_failure_in_earlier_append_chunk(self):
+    state, futures = self._create_state(
+        bundle_processor.SynchronousBagRuntimeState,
+        append_errors=('first append failed', ''))
+    state.add('first')
+    state.add('second')
+    with mock.patch.object(sdk_worker.data_plane,
+                           '_DEFAULT_SIZE_FLUSH_THRESHOLD',
+                           1):
+      with self.assertRaisesRegex(RuntimeError, 'first append failed'):
+        state.commit()
+    self.assertEqual(len(futures), 2)
+    for future in futures:
+      future.get.assert_called_once()
+
+  def test_commit_rejects_failed_set_compaction(self):
+    state, futures = self._create_state(
+        bundle_processor.SynchronousSetRuntimeState, clear_error='clear failed')
+    with mock.patch.object(random, 'random', return_value=1):
+      state.add('value')
+    with self.assertRaisesRegex(RuntimeError, 'clear failed'):
+      state.commit()
+    self.assertEqual(len(futures), 2)
+
+  def test_combining_value_state_per_bundle_accumulator_and_read(self):
+    state_handler = mock.Mock(spec=sdk_worker.CachingStateHandler)
+    state_handler.blocking_get.return_value = [10]
+    state_handler.clear.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+    state_handler.extend.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+
+    state_key = beam_fn_api_pb2.StateKey(
+        bag_user_state=beam_fn_api_pb2.StateKey.BagUserState())
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+
+    for i in range(1, 101):
+      combining_state.add(1)
+      self.assertEqual(combining_state.read(), 10 + i)
+
+    self.assertEqual(state_handler.blocking_get.call_count, 1)
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 0)
+
+    combining_state.commit()
+    self.assertEqual(state_handler.blocking_get.call_count, 1)
+    self.assertEqual(state_handler.clear.call_count, 1)
+    self.assertEqual(state_handler.extend.call_count, 1)
+    self.assertEqual(state_handler.extend.call_args[0][2], [110])
+
+  def test_combining_value_state_blind_write_and_clear(self):
+    state_handler = mock.Mock(spec=sdk_worker.CachingStateHandler)
+    state_handler.blocking_get.return_value = [10, 20]
+    state_handler.clear.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+    state_handler.extend.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+
+    state_key = beam_fn_api_pb2.StateKey(
+        bag_user_state=beam_fn_api_pb2.StateKey.BagUserState())
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+
+    with mock.patch.object(random, 'random', return_value=0.5):
+      for _ in range(100):
+        combining_state.add(1)
+      combining_state.commit()
+
+    self.assertEqual(state_handler.blocking_get.call_count, 0)
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 1)
+    self.assertEqual(state_handler.extend.call_args[0][2], [100])
+
+    # Blind write when random.random() < _BLIND_WRITE_COMPACT_PROBABILITY
+    # (setUp defaults random.random to 0) folds persisted [10, 20], clears the
+    # underlying bag, and writes the merged accumulator [130].
+    state_handler.clear.reset_mock()
+    state_handler.extend.reset_mock()
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+    for _ in range(100):
+      combining_state.add(1)
+    combining_state.commit()
+    self.assertEqual(state_handler.blocking_get.call_count, 1)
+    self.assertEqual(state_handler.clear.call_count, 1)
+    self.assertEqual(state_handler.extend.call_count, 1)
+    self.assertEqual(state_handler.extend.call_args[0][2], [130])
+
+    # Clear followed by read returns empty accumulator output without reading
+    # underlying state.
+    state_handler.blocking_get.reset_mock()
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+    combining_state.add(1)
+    combining_state.clear()
+    self.assertEqual(combining_state.read(), 0)
+    self.assertEqual(state_handler.blocking_get.call_count, 0)
+
+  def test_combining_value_state_read_only_and_mutating_extract_output(self):
+    state_handler = mock.Mock(spec=sdk_worker.CachingStateHandler)
+    state_handler.clear.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+    state_handler.extend.side_effect = (
+        lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
+    state_key = beam_fn_api_pb2.StateKey(
+        bag_user_state=beam_fn_api_pb2.StateKey.BagUserState())
+
+    # 1. Read-only on empty state sends no clear or extend on commit.
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+    self.assertEqual(combining_state.read(), 0)
+    combining_state.commit()
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 0)
+
+    # 2. Read-only on single compacted accumulator sends no clear or extend.
+    state_handler.blocking_get.return_value = [10]
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+    self.assertEqual(combining_state.read(), 10)
+    combining_state.commit()
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 0)
+
+    # 3. add() + read() on empty persisted state sends extend without clear.
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, beam.coders.VarIntCoder())
+    combining_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.CountCombineFn())
+    combining_state.add(1)
+    self.assertEqual(combining_state.read(), 1)
+    combining_state.commit()
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 1)
+    self.assertEqual(state_handler.extend.call_args[0][2], [1])
+
+    # 4. CombineFn with in-place mutating extract_output (TopCombineFn).
+    state_handler.clear.reset_mock()
+    state_handler.extend.reset_mock()
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    top_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.TopCombineFn(3))
+    for v in [10, 30, 20]:
+      top_state.add(v)
+    self.assertEqual(top_state.read(), [30, 20, 10])
+    top_state.add(25)
+    self.assertEqual(top_state.read(), [30, 25, 20])
+    top_state.add(5)
+    self.assertEqual(top_state.read(), [30, 25, 20])
+    top_state.commit()
+    self.assertEqual(state_handler.clear.call_count, 0)
+    self.assertEqual(state_handler.extend.call_count, 1)
+    persisted_acc, = state_handler.extend.call_args[0][2]
+    self.assertEqual(
+        beam.transforms.combiners.TopCombineFn(3).extract_output(persisted_acc),
+        [30, 25, 20])
+
+    # 5. CombineFns relying on compact() (SmallestComparableValue unwrapping and
+    # CallableWrapperCombineFn buffer reduction).
+    state_handler.clear.reset_mock()
+    state_handler.extend.reset_mock()
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    smallest_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.Smallest(2))
+    for v in [30, 10, 20]:
+      smallest_state.add(v)
+    self.assertEqual(smallest_state.read(), [10, 20])
+    smallest_state.add(5)
+    self.assertEqual(smallest_state.read(), [5, 10])
+    smallest_state.commit()
+    persisted_smallest, = state_handler.extend.call_args[0][2]
+    self.assertEqual(persisted_smallest[0], False)
+    self.assertCountEqual(persisted_smallest[1], [5, 10])
+
+    state_handler.extend.reset_mock()
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    callable_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.CombineFn.from_callable(sum))
+    for v in [1, 2, 3]:
+      callable_state.add(v)
+    callable_state.commit()
+    self.assertEqual(state_handler.extend.call_args[0][2], [[6]])
 
 
 class OrderedListStateTest(unittest.TestCase):

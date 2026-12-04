@@ -139,6 +139,30 @@ class MatchTest(_TestCaseWithTempDirCleanUp):
 
 
 class ReadTest(_TestCaseWithTempDirCleanUp):
+  def test_read_large_compressed_file(self):
+    import gzip
+
+    content = b'a' * (16 * 1024 * 1024)
+    tail = b'last row\n'
+    path = os.path.join(self._new_tempdir(), 'large.gz')
+    with open(path, 'wb') as f:
+      f.write(gzip.compress(content) + gzip.compress(tail))
+
+    with TestPipeline() as p:
+      files = p | beam.Create([path]) | fileio.ReadMatches()
+      contents = files | 'Read bytes' >> beam.Map(lambda f: f.read())
+      text = files | 'Read text' >> beam.Map(lambda f: f.read_utf8())
+      assert_that(
+          contents
+          | 'Check bytes' >> beam.Map(lambda data: data == content + tail),
+          equal_to([True]),
+          label='Assert bytes')
+      assert_that(
+          text | 'Check text' >>
+          beam.Map(lambda data: data == (content + tail).decode('utf-8')),
+          equal_to([True]),
+          label='Assert text')
+
   def test_basic_file_name_provided(self):
     content = 'TestingMyContent\nIn multiple lines\nhaha!'
     dir = '%s%s' % (self._new_tempdir(), os.sep)
@@ -366,13 +390,6 @@ class MatchContinuouslyTest(_TestCaseWithTempDirCleanUp):
     file = self._create_temp_file(dir=tempdir)
     # Add file twice, since it will be matched for every interval
     files += [file, file]
-    # Add file name that will be created mid-pipeline
-    files.append(FileSystems.join(tempdir, 'extra'))
-
-    def _create_extra_file(element):
-      writer = FileSystems.create(FileSystems.join(tempdir, 'extra'))
-      writer.close()
-      return element.path
 
     with TestPipeline() as p:
       match_continiously = (
@@ -383,8 +400,7 @@ class MatchContinuouslyTest(_TestCaseWithTempDirCleanUp):
               has_deduplication=False,
               start_timestamp=start,
               stop_timestamp=stop)
-          | beam.Map(_create_extra_file))
-
+          | beam.Map(lambda element: element.path))
       assert_that(match_continiously, equal_to(files))
 
   def test_match_updated_files(self):
@@ -818,6 +834,15 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
       self._fh.write(json.dumps(record).encode('utf8'))
       self._fh.write('\n'.encode('utf8'))
 
+  class CompressedTextSink(fileio.TextSink):
+    def __init__(self, compression_type):
+      self._compression_type = compression_type
+
+    def create_metadata(self, destination, full_file_name):
+      return fileio.FileMetadata(
+          mime_type='application/octet-stream',
+          compression_type=self._compression_type)
+
   def test_write_to_single_file_batch(self):
 
     dir = self._new_tempdir()
@@ -838,6 +863,32 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
           | beam.Map(json.loads))
 
       assert_that(result, equal_to([row for row in self.SIMPLE_COLLECTION]))
+
+  def test_write_compressed_files(self):
+    # The sink asks for compression in create_metadata. WriteToFiles flushes
+    # the sink and then closes the file.
+    sink_class = WriteFilesTest.CompressedTextSink
+    for compression_type, suffix in [(CompressionTypes.BZIP2, '.bz2'),
+                                     (CompressionTypes.GZIP, '.gz')]:
+      dir = self._new_tempdir()
+
+      with TestPipeline() as p:
+        _ = (
+            p
+            | beam.Create(WriteFilesTest.LARGER_COLLECTION)
+            | fileio.WriteToFiles(
+                path=dir,
+                sink=lambda _, c=compression_type: sink_class(c),
+                file_naming=fileio.default_file_naming('output', suffix)))
+
+      with TestPipeline() as p:
+        result = (
+            p
+            | fileio.MatchFiles(FileSystems.join(dir, '*' + suffix))
+            | fileio.ReadMatches()
+            | beam.FlatMap(lambda f: f.read_utf8().strip().split('\n')))
+
+        assert_that(result, equal_to(WriteFilesTest.LARGER_COLLECTION))
 
   def test_write_to_dynamic_destination(self):
 

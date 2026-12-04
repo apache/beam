@@ -486,6 +486,17 @@ class Job(object):
     return (Job, (self.options, ))
 
 
+_NON_RETRYABLE_FOR_CANCEL_STATES = frozenset({
+    dataflow.JobState.JOB_STATE_DONE,
+    dataflow.JobState.JOB_STATE_FAILED,
+    dataflow.JobState.JOB_STATE_CANCELLED,
+    dataflow.JobState.JOB_STATE_CANCELLING,
+    dataflow.JobState.JOB_STATE_UPDATED,
+    dataflow.JobState.JOB_STATE_DRAINED,
+    dataflow.JobState.JOB_STATE_RESOURCE_CLEANING_UP,
+})
+
+
 class DataflowApplicationClient(object):
   _HASH_CHUNK_SIZE = 1024 * 8
   _GCS_CACHE_PREFIX = "artifact_cache"
@@ -599,6 +610,8 @@ class DataflowApplicationClient(object):
     resources = []
     staged_paths = {}
     staged_hashes = {}
+    # remote_name -> sha256, to detect different content staged under one name.
+    staged_names = {}
     for _, env in sorted(pipeline.components.environments.items(),
                          key=lambda kv: kv[0]):
       for dep in env.dependencies:
@@ -611,10 +624,8 @@ class DataflowApplicationClient(object):
           remote_name = (
               beam_runner_api_pb2.ArtifactStagingToRolePayload.FromString(
                   dep.role_payload)).staged_name
-          is_staged_role = True
         else:
           remote_name = os.path.basename(type_payload.path)
-          is_staged_role = False
         # compute sha256 even if caching is disabled.
         # This is used to check the payload integrity along with caching.
         if not type_payload.sha256:
@@ -626,31 +637,31 @@ class DataflowApplicationClient(object):
               type_payload.path,
               type_payload.sha256)
           remote_name = staged_hashes[type_payload.sha256]
-          if is_staged_role:
-            # We should not be overriding this, as dep.role_payload.staged_name
-            # refers to the desired name on the worker, whereas staged_name
-            # refers to its placement in a distributed filesystem.
-            # TODO(heejong): Clean this up.
-            dep.role_payload = beam_runner_api_pb2.ArtifactStagingToRolePayload(
-                staged_name=remote_name).SerializeToString()
         elif type_payload.path and type_payload.path in staged_paths:
           _LOGGER.info(
               'Found duplicated artifact path: %s (%s)',
               type_payload.path,
               type_payload.sha256)
           remote_name = staged_paths[type_payload.path]
-          if is_staged_role:
-            # We should not be overriding this, as dep.role_payload.staged_name
-            # refers to the desired name on the worker, whereas staged_name
-            # refers to its placement in a distributed filesystem.
-            # TODO(heejong): Clean this up.
-            dep.role_payload = beam_runner_api_pb2.ArtifactStagingToRolePayload(
-                staged_name=remote_name).SerializeToString()
         else:
+          if staged_names.get(remote_name,
+                              type_payload.sha256) != (type_payload.sha256):
+            # Different content already staged under this name (e.g. each
+            # Python environment stages its own requirements.txt).  Stage this
+            # one as <name>-<sha256><ext> instead of overwriting it.  The
+            # worker-local name (role_payload.staged_name) is unaffected.
+            stem, ext = os.path.splitext(remote_name)
+            remote_name = '%s-%s%s' % (stem, type_payload.sha256, ext)
+            _LOGGER.info(
+                'Artifact %s collides with a staged artifact of the same name '
+                'and different content; staging it as %s.',
+                type_payload.path,
+                remote_name)
           resources.append(
               (type_payload.path, remote_name, type_payload.sha256))
           staged_paths[type_payload.path] = remote_name
           staged_hashes[type_payload.sha256] = remote_name
+          staged_names[remote_name] = type_payload.sha256
 
         if FileSystems.get_scheme(
             google_cloud_options.staging_location) == GCSFileSystem.scheme():
@@ -789,7 +800,8 @@ class DataflowApplicationClient(object):
     return None
 
   @staticmethod
-  def _update_container_image_for_dataflow(beam_container_image_url):
+  def _update_container_image_for_dataflow(
+      beam_container_image_url, pipeline_options=None):
     # By default Dataflow pipelines use containers hosted in Dataflow GCR
     # instead of Docker Hub.
     image_suffix = beam_container_image_url.rsplit('/', 1)[1]
@@ -799,7 +811,9 @@ class DataflowApplicationClient(object):
     if len(check_rc) == 2:
       image_suffix = image_suffix[:-2 - len(check_rc[1])]
 
-    return names.DATAFLOW_CONTAINER_IMAGE_REPOSITORY + '/' + image_suffix
+    return (
+        get_container_base_repository_from_options(pipeline_options) + '/' +
+        image_suffix)
 
   @staticmethod
   def _apply_sdk_environment_overrides(
@@ -831,7 +845,7 @@ class DataflowApplicationClient(object):
           new_container_image != current_sdk_container_image):
         new_container_image = (
             DataflowApplicationClient._update_container_image_for_dataflow(
-                docker_payload.container_image))
+                docker_payload.container_image, pipeline_options))
 
       if not new_container_image:
         raise ValueError(
@@ -927,7 +941,6 @@ class DataflowApplicationClient(object):
 
     return response
 
-  @retry.with_exponential_backoff()  # Using retry defaults from utils/retry.py
   def modify_job_state(self, job_id, new_state) -> bool:
     """Modify the run state of the job.
 
@@ -940,11 +953,11 @@ class DataflowApplicationClient(object):
       True if the job was modified successfully.
     """
     if new_state == 'JOB_STATE_DONE':
-      new_state = dataflow.JobState.JOB_STATE_DONE
+      requested_state = dataflow.JobState.JOB_STATE_DONE
     elif new_state == 'JOB_STATE_CANCELLED':
-      new_state = dataflow.JobState.JOB_STATE_CANCELLED
+      requested_state = dataflow.JobState.JOB_STATE_CANCELLED
     elif new_state == 'JOB_STATE_DRAINING':
-      new_state = dataflow.JobState.JOB_STATE_DRAINING
+      requested_state = dataflow.JobState.JOB_STATE_DRAINING
     else:
       # Other states could only be set by the service.
       return False
@@ -953,9 +966,35 @@ class DataflowApplicationClient(object):
     request.job_id = job_id
     request.project_id = self.google_cloud_options.project
     request.location = self.google_cloud_options.region
-    request.job = dataflow.Job(requested_state=new_state)
+    request.job = dataflow.Job(requested_state=requested_state)
 
-    self._jobs_client.update_job(request=request)
+    def _should_retry(exception):
+      if retry.retry_on_server_errors_filter(exception):
+        return True
+      if (requested_state == dataflow.JobState.JOB_STATE_CANCELLED and
+          isinstance(exception, exceptions.FailedPrecondition)):
+        try:
+          current_state = self.get_job(job_id).current_state
+        except Exception as get_job_exn:  # pylint: disable=broad-except
+          _LOGGER.warning(
+              'Unable to fetch job %s state after FailedPrecondition on '
+              'cancel; will not retry: %s',
+              job_id,
+              get_job_exn)
+          return False
+        return current_state not in _NON_RETRYABLE_FOR_CANCEL_STATES
+      return False
+
+    @retry.with_exponential_backoff(
+        num_retries=10,
+        initial_delay_secs=5.0,
+        max_delay_secs=30.0,
+        stop_after_secs=180.0,
+        retry_filter=_should_retry)
+    def _update_job():
+      self._jobs_client.update_job(request=request)
+
+    _update_job()
     return True
 
   @retry.with_exponential_backoff(
@@ -1200,6 +1239,26 @@ def _get_container_image_tag():
   return base_version
 
 
+def get_container_base_repository_from_options(pipeline_options):
+  """For internal use only; no backwards-compatibility guarantees.
+
+    Args:
+      pipeline_options (PipelineOptions): A container for pipeline options.
+        May be None, in which case the default repository is returned.
+
+    Returns:
+      str: Base repository of the default Dataflow container images, without
+        a trailing slash.
+  """
+  base_repository = None
+  if pipeline_options is not None:
+    base_repository = pipeline_options.view_as(
+        WorkerOptions).dataflow_container_base_repository
+  if base_repository:
+    base_repository = base_repository.strip().rstrip('/')
+  return base_repository or names.DATAFLOW_CONTAINER_IMAGE_REPOSITORY
+
+
 def get_container_image_from_options(pipeline_options):
   """For internal use only; no backwards-compatibility guarantees.
 
@@ -1215,7 +1274,7 @@ def get_container_image_from_options(pipeline_options):
 
   # Dataflow Legacy and Portable Runner exist in different repositories.
   # Set to legacy format, override if Dataflow Portable Runner
-  container_repo = names.DATAFLOW_CONTAINER_IMAGE_REPOSITORY
+  container_repo = get_container_base_repository_from_options(pipeline_options)
   image_name = '{repository}/beam_python{major}.{minor}_sdk'.format(
       repository=container_repo,
       major=sys.version_info[0],
