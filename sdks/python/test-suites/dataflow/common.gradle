@@ -408,6 +408,76 @@ task validatesContainerARM() {
   }
 }
 
+// Candidate US regions with NVIDIA T4 GPU quota for Dataflow GPU ITs.
+// us-west1 has the largest dedicated T4 quota (32), with us-east1/us-east4/us-west2
+// (4 T4 quota each) as fallbacks when us-west1 hits GCE zone stockouts or quota limits.
+def gpuDataflowFallbackRegions = ['us-west1', 'us-east1', 'us-east4', 'us-west2']
+
+def isDataflowWorkerCapacityError = { String output ->
+  output.readLines().any { line ->
+    (line.contains('Startup of the worker pool') &&
+        !line.contains('The service will retry') &&
+        (line.contains('RESOURCE_POOL_EXHAUSTED') ||
+            line.contains('STOCKOUT') ||
+            line.contains('QUOTA_EXCEEDED') ||
+            line.contains('Quota '))) ||
+        line.contains("Quota 'NVIDIA_T4_GPUS' exceeded") ||
+        line.contains("Quota 'GPUS_ALL_REGIONS' exceeded")
+  }
+}
+
+def runGpuDataflowWithRegionFallback = { List<String> regions, Closure<String> buildCommand ->
+  for (int i = 0; i < regions.size(); i++) {
+    String region = regions[i]
+    def captured = new ByteArrayOutputStream()
+    def makeTee = { OutputStream target ->
+      new OutputStream() {
+        @Override
+        void write(int b) {
+          target.write(b)
+          synchronized (captured) {
+            captured.write(b)
+          }
+        }
+
+        @Override
+        void write(byte[] b, int off, int len) {
+          target.write(b, off, len)
+          synchronized (captured) {
+            captured.write(b, off, len)
+          }
+        }
+
+        @Override
+        void flush() {
+          target.flush()
+        }
+      }
+    }
+    def result = exec {
+      executable 'sh'
+      args '-c', buildCommand(region)
+      ignoreExitValue = true
+      standardOutput = makeTee(System.out)
+      errorOutput = makeTee(System.err)
+    }
+    if (result.exitValue == 0) {
+      return region
+    }
+    String output
+    synchronized (captured) {
+      output = captured.toString('UTF-8')
+    }
+    if (i + 1 < regions.size() && isDataflowWorkerCapacityError(output)) {
+      logger.lifecycle(
+          "Dataflow GPU worker pool startup failed in ${region} due to capacity/quota; " +
+              "retrying in fallback region ${regions[i + 1]}.")
+      continue
+    }
+    result.assertNormalExitValue()
+  }
+}
+
 def tensorRTTests = tasks.create("tensorRTtests") {
   dependsOn 'installGcpTest'
   dependsOn ':sdks:python:sdist'
@@ -422,7 +492,7 @@ def tensorRTTests = tasks.create("tensorRTtests") {
     "sdk_container_image": "us.gcr.io/apache-beam-testing/python-postcommit-it/tensor_rt:latest",
     "sdk_location": files(configurations.distTarBall.files).singleFile,
     "project": "apache-beam-testing",
-    "region": "us-west1",
+    "region": gpuDataflowFallbackRegions.first(),
     "staging_location": "gs://temp-storage-for-end-to-end-tests/staging-it",
     "temp_location": "gs://temp-storage-for-end-to-end-tests/temp-it",
     "input": "gs://apache-beam-ml/testing/inputs/tensorrt_image_file_names.txt",
@@ -430,10 +500,13 @@ def tensorRTTests = tasks.create("tensorRTtests") {
     "engine_path":  "gs://apache-beam-ml/models/ssd_mobilenet_v2_320x320_coco17_tpu-8_trt11.trt",
     "disk_size_gb": 75
   ]
-  def cmdArgs = mapToArgString(argMap)
   exec {
     executable 'sh'
-    args '-c', ". ${envdir}/bin/activate && pip install pillow && python -m apache_beam.examples.inference.tensorrt_object_detection $cmdArgs --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:latest' --experiment=no_use_multiple_sdk_containers"
+    args '-c', ". ${envdir}/bin/activate && pip install pillow"
+  }
+  runGpuDataflowWithRegionFallback(gpuDataflowFallbackRegions) { String region ->
+    def cmdArgs = mapToArgString(argMap + ["region": region])
+    ". ${envdir}/bin/activate && python -m apache_beam.examples.inference.tensorrt_object_detection $cmdArgs --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:latest' --experiment=no_use_multiple_sdk_containers"
   }
  }
 }
@@ -448,7 +521,7 @@ def vllmBaseArgMap = [
   "sdk_container_image": "us.gcr.io/apache-beam-testing/python-postcommit-it/vllm:latest",
   "sdk_location": files(configurations.distTarBall.files).singleFile,
   "project": "apache-beam-testing",
-  "region": "us-west1",
+  "region": gpuDataflowFallbackRegions.first(),
   "staging_location": "gs://temp-storage-for-end-to-end-tests/staging-it",
   "temp_location": "gs://temp-storage-for-end-to-end-tests/temp-it",
   "disk_size_gb": 75
@@ -463,16 +536,31 @@ def vllmTests = tasks.create("vllmTests") {
     "model": "facebook/opt-125m",
     "output": "gs://apache-beam-ml/outputs/vllm_predictions.txt",
   ]
-  def cmdArgs = mapToArgString(argMap)
+  exec {
+    executable 'sh'
+    args '-c', ". ${envdir}/bin/activate && pip install openai"
+  }
+  def candidateRegions = new ArrayList<>(gpuDataflowFallbackRegions)
+  def runVllmStep = { Map stepArgs, String extraFlags ->
+    String succeededRegion = runGpuDataflowWithRegionFallback(candidateRegions) { String region ->
+      def cmdArgs = mapToArgString(stepArgs + ["region": region])
+      ". ${envdir}/bin/activate && python -m apache_beam.examples.inference.vllm_text_completion $cmdArgs $extraFlags"
+    }
+    // Prefer the region that just succeeded for subsequent vLLM jobs in this task
+    // to avoid repeating stockout timeouts on earlier regions.
+    int idx = candidateRegions.indexOf(succeededRegion)
+    if (idx > 0) {
+      candidateRegions = candidateRegions.subList(idx, candidateRegions.size()) +
+          candidateRegions.subList(0, idx)
+    }
+  }
   // Exec one version with and one version without the chat option
-  exec {
-    executable 'sh'
-    args '-c', ". ${envdir}/bin/activate && pip install openai && python -m apache_beam.examples.inference.vllm_text_completion $cmdArgs --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'"
-  }
-  exec {
-    executable 'sh'
-    args '-c', ". ${envdir}/bin/activate && pip install openai && python -m apache_beam.examples.inference.vllm_text_completion $cmdArgs --chat true --chat_template 'gs://apache-beam-ml/additional_files/sample_chat_template.jinja' --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'"
-  }
+  runVllmStep(
+      argMap,
+      "--experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'")
+  runVllmStep(
+      argMap,
+      "--chat true --chat_template 'gs://apache-beam-ml/additional_files/sample_chat_template.jinja' --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'")
   // Embedded NVIDIA Dynamo path. Reuses the same sdk_container_image
   // (vllm.dockerfile.old now installs etcd and ai-dynamo[vllm]) and the
   // same nvidia-tesla-t4 accelerator as the native vLLM ITs above.
@@ -481,11 +569,9 @@ def vllmTests = tasks.create("vllmTests") {
     "model": "Qwen/Qwen3-0.6B",
     "output": "gs://apache-beam-ml/outputs/vllm_dynamo_predictions.txt",
   ]
-  def dynamoCmdArgs = mapToArgString(dynamoArgMap)
-  exec {
-    executable 'sh'
-    args '-c', ". ${envdir}/bin/activate && pip install openai && python -m apache_beam.examples.inference.vllm_text_completion $dynamoCmdArgs --use_dynamo --max_tokens 8 --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'"
-  }
+  runVllmStep(
+      dynamoArgMap,
+      "--use_dynamo --max_tokens 8 --experiment='worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx'")
  }
 }
 
