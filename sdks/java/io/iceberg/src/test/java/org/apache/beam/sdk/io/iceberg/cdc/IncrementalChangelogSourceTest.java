@@ -55,22 +55,35 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Immuta
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericFileWriterFactory;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.BaseDVFileWriter;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.io.OutputFileFactory;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -689,6 +702,127 @@ public class IncrementalChangelogSourceTest {
   }
 
   /**
+   * A delete on a table partitioned by a transform, whose partition value (a bucket, a month, a
+   * year) is not a value of the source column. Also a delete in a file written under an earlier
+   * partition spec.
+   */
+  @Test
+  public void deleteIsReportedOnTransformedPartitions() throws Exception {
+    org.apache.iceberg.Schema schema = keyAnd(Types.DateType.get());
+    Record row = keyAndRecord(schema, 1L, LocalDate.of(2024, 3, 5));
+    Map<String, PartitionSpec> specs =
+        ImmutableMap.of(
+            "bucket", PartitionSpec.builderFor(schema).bucket("id", 16).build(),
+            "month", PartitionSpec.builderFor(schema).month("d").build(),
+            "year", PartitionSpec.builderFor(schema).year("d").build());
+    for (Map.Entry<String, PartitionSpec> spec : specs.entrySet()) {
+      for (boolean equalityDelete : ImmutableList.of(true, false)) {
+        String name = spec.getKey() + (equalityDelete ? "_equality" : "_position");
+        TableIdentifier tableId =
+            TableIdentifier.of("default", testName.getMethodName() + "_" + name);
+        Table table = warehouse.createTable(tableId, schema, spec.getValue(), tableProperties());
+        DataFile file = commitPartitionedAppend(table, name, row);
+        if (equalityDelete) {
+          commitEqualityDelete(table, file.partition(), row);
+        } else {
+          commitPositionDelete(table, file, 0L);
+        }
+        PAssert.that(name, allChanges(name, table, tableId))
+            .containsInAnyOrder("INSERT:[1, 2024-03-05]", "DELETE:[1, 2024-03-05]");
+      }
+    }
+
+    // a row written under bucket(16, id), deleted after the spec moved to month(d)
+    TableIdentifier evolvedId =
+        TableIdentifier.of("default", testName.getMethodName() + "_evolved");
+    Table evolved =
+        warehouse.createTable(evolvedId, schema, specs.get("bucket"), tableProperties());
+    DataFile oldSpecFile = commitPartitionedAppend(evolved, "old-spec", row);
+    evolved.updateSpec().removeField("id_bucket").addField(Expressions.month("d")).commit();
+    evolved.refresh();
+    commitPartitionedAppend(
+        evolved, "new-spec", keyAndRecord(schema, 2L, LocalDate.of(2024, 4, 1)));
+    commitPositionDelete(evolved, oldSpecFile, 0L);
+    PAssert.that("evolved", allChanges("evolved", evolved, evolvedId))
+        .containsInAnyOrder(
+            "INSERT:[1, 2024-03-05]", "INSERT:[2, 2024-04-01]", "DELETE:[1, 2024-03-05]");
+    // a read that starts after the new-spec append: only the old spec has an affected partition
+    PAssert.that(
+            "evolved from delete",
+            changesFrom(
+                "evolved from delete", evolved, evolvedId, evolved.currentSnapshot().snapshotId()))
+        .containsInAnyOrder("DELETE:[1, 2024-03-05]");
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** A deletion vector on a bucket-partitioned table. */
+  @Test
+  public void deletionVectorIsReportedOnBucketPartition() throws Exception {
+    TableIdentifier tableId = tableId();
+    org.apache.iceberg.Schema schema = keyAnd(Types.DateType.get());
+    Table table =
+        warehouse.createTable(
+            tableId,
+            schema,
+            PartitionSpec.builderFor(schema).bucket("id", 16).build(),
+            tablePropertiesV3());
+    DataFile file =
+        commitPartitionedAppend(
+            table, "bucket", keyAndRecord(schema, 1L, LocalDate.of(2024, 3, 5)));
+    commitDeletionVector(table, file, 0L);
+
+    PAssert.that(allChanges("dv", table, tableId))
+        .containsInAnyOrder("INSERT:[1, 2024-03-05]", "DELETE:[1, 2024-03-05]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** A delete in an identity partition whose value is NaN. */
+  @Test
+  public void deleteIsReportedInNaNPartition() throws Exception {
+    TableIdentifier tableId = tableId();
+    org.apache.iceberg.Schema schema = keyAnd(Types.DoubleType.get());
+    Table table =
+        warehouse.createTable(
+            tableId,
+            schema,
+            PartitionSpec.builderFor(schema).identity("d").build(),
+            tableProperties());
+    DataFile file = commitPartitionedAppend(table, "nan", keyAndRecord(schema, 1L, Double.NaN));
+    commitPositionDelete(table, file, 0L);
+
+    PAssert.that(allChanges("nan", table, tableId))
+        .containsInAnyOrder("INSERT:[1, NaN]", "DELETE:[1, NaN]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** One snapshot deletes a row in the null partition and a row in another partition. */
+  @Test
+  public void deleteIsReportedInNullPartitionBesideAnother() throws Exception {
+    TableIdentifier tableId = tableId();
+    org.apache.iceberg.Schema schema = keyAnd(Types.StringType.get());
+    Table table =
+        warehouse.createTable(
+            tableId,
+            schema,
+            PartitionSpec.builderFor(schema).identity("d").build(),
+            tableProperties());
+    DataFile nullFile = commitPartitionedAppend(table, "null", keyAndRecord(schema, 1L, null));
+    DataFile xFile = commitPartitionedAppend(table, "x", keyAndRecord(schema, 2L, "x"));
+    table
+        .newRowDelta()
+        .addDeletes(writePositionDelete(table, nullFile, 0L))
+        .addDeletes(writePositionDelete(table, xFile, 0L))
+        .commit();
+    table.refresh();
+
+    PAssert.that(allChanges("null", table, tableId))
+        .containsInAnyOrder(
+            "INSERT:[1, null]", "INSERT:[2, x]", "DELETE:[1, null]", "DELETE:[2, x]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
    * Bi-directional rows are windowed per snapshot with zero allowed lateness, so a record that
    * reaches the CoGroupByKey after the watermark has passed its snapshot's window is dropped
    * silently. Drive several consecutive snapshots through the shuffle path and assert that
@@ -865,6 +999,96 @@ public class IncrementalChangelogSourceTest {
     return ImmutableMap.of(TableProperties.FORMAT_VERSION, "3");
   }
 
+  /** A key {@code id} and an optional column {@code d} of the given type. */
+  private static org.apache.iceberg.Schema keyAnd(Type type) {
+    return new org.apache.iceberg.Schema(
+        ImmutableList.of(required(1, "id", Types.LongType.get()), optional(2, "d", type)),
+        ImmutableSet.of(1));
+  }
+
+  private static Record keyAndRecord(
+      org.apache.iceberg.Schema schema, long id, @Nullable Object d) {
+    Record record = GenericRecord.create(schema);
+    record.setField("id", id);
+    record.setField("d", d);
+    return record;
+  }
+
+  /** Appends the row in a data file of its partition under the table's current spec. */
+  private DataFile commitPartitionedAppend(Table table, String fileName, Record row)
+      throws IOException {
+    PartitionKey partition = new PartitionKey(table.spec(), table.schema());
+    partition.partition(new InternalRecordWrapper(table.schema().asStruct()).wrap(row));
+    DataFile file =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-" + fileName + ".parquet",
+            table.schema(),
+            table.spec(),
+            partition.copy(),
+            ImmutableList.of(row));
+    table.newFastAppend().appendFile(file).commit();
+    table.refresh();
+    return file;
+  }
+
+  /** Commits an equality delete of the row's key in the given partition of the current spec. */
+  private void commitEqualityDelete(Table table, @Nullable StructLike partition, Record row)
+      throws IOException {
+    org.apache.iceberg.Schema keySchema =
+        table.schema().select(table.schema().identifierFieldNames());
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(Ints.toArray(table.schema().identifierFieldIds()))
+            .equalityDeleteRowSchema(keySchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table
+                        .io()
+                        .newOutputFile(
+                            table
+                                .locationProvider()
+                                .newDataLocation(
+                                    testName.getMethodName() + "-eq-deletes.parquet"))),
+                table.spec(),
+                partition);
+    Record key = GenericRecord.create(keySchema);
+    for (Types.NestedField field : keySchema.columns()) {
+      key.setField(field.name(), row.getField(field.name()));
+    }
+    try (writer) {
+      writer.write(key);
+    }
+    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+    table.refresh();
+  }
+
+  /** Every change from the first snapshot to the current one. */
+  private PCollection<String> allChanges(String name, Table table, TableIdentifier tableId) {
+    return formattedChanges(
+        name,
+        baseConfigBuilder(table, tableId)
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build());
+  }
+
+  /** Every change from the given snapshot to the current one. */
+  private PCollection<String> changesFrom(
+      String name, Table table, TableIdentifier tableId, long fromSnapshotInclusive) {
+    return formattedChanges(
+        name,
+        baseConfigBuilder(table, tableId)
+            .setFromSnapshotInclusive(fromSnapshotInclusive)
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build());
+  }
+
+  private PCollection<String> formattedChanges(String name, IcebergScanConfig scanConfig) {
+    return pipeline
+        .apply("Read " + name, new IncrementalChangelogSource(scanConfig))
+        .apply("Format " + name, ParDo.of(new FormatValueKindAndValues()));
+  }
+
   private DataFile commitAppend(Table table, String fileName, List<Record> records)
       throws IOException {
     DataFile file =
@@ -875,18 +1099,40 @@ public class IncrementalChangelogSourceTest {
   }
 
   private void commitPositionDelete(Table table, DataFile file, long position) throws IOException {
+    table.newRowDelta().addDeletes(writePositionDelete(table, file, position)).commit();
+    table.refresh();
+  }
+
+  /** A position delete file for the position, in the data file's own spec and partition. */
+  private DeleteFile writePositionDelete(Table table, DataFile file, long position)
+      throws IOException {
     PositionDeleteWriter<Record> writer =
         new GenericFileWriterFactory.Builder(table)
             .build()
             .newPositionDeleteWriter(
                 EncryptedFiles.plainAsEncryptedOutput(
                     table.io().newOutputFile(file.location() + ".deletes.parquet")),
-                table.spec(),
+                table.specs().get(file.specId()),
                 file.partition());
     try (writer) {
       writer.write(PositionDelete.<Record>create().set(file.location(), position));
     }
-    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+    return writer.toDeleteFile();
+  }
+
+  /** Commits a deletion vector for the position, in the data file's own spec and partition. */
+  private void commitDeletionVector(Table table, DataFile file, long position) throws IOException {
+    OutputFileFactory files =
+        OutputFileFactory.builderFor(table, 1, 1).format(FileFormat.PUFFIN).build();
+    BaseDVFileWriter writer = new BaseDVFileWriter(files, path -> null);
+    try (writer) {
+      writer.delete(file.location(), position, table.specs().get(file.specId()), file.partition());
+    }
+    RowDelta rowDelta = table.newRowDelta();
+    for (DeleteFile dv : writer.result().deleteFiles()) {
+      rowDelta.addDeletes(dv);
+    }
+    rowDelta.commit();
     table.refresh();
   }
 
