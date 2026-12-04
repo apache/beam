@@ -338,7 +338,7 @@ final class ComputationWorkExecutorFactory {
                 NameContext.forStage(mapTask.getStageName()),
                 "other",
                 null,
-                ScopedProfiler.INSTANCE.emptyScope()),
+                ScopedProfiler.fromOptions(options).emptyScope()),
         stageInfo.deltaCounters(),
         options,
         workLatencyTrackingId);

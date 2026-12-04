@@ -40,8 +40,9 @@ public class OutputObjectAndByteCounter implements ElementCounter {
   private final ElementByteSizeObservable<Object> elementByteSizeObservable;
   private final CounterFactory counterFactory;
 
-  // Lowest sampling probability: 0.001%.
-  private static final int SAMPLING_TOKEN_UPPER_BOUND = 1000000;
+  /** Default upper bound for adaptive byte-size sampling (lowest probability: 0.001%). */
+  @VisibleForTesting public static final int SAMPLING_TOKEN_UPPER_BOUND = 1000000;
+
   private static final int SAMPLING_CUTOFF = 10;
   private int samplingToken = 0;
 
@@ -112,6 +113,15 @@ public class OutputObjectAndByteCounter implements ElementCounter {
 
   @Override
   public void update(Object elem) throws Exception {
+    update(elem, 1L);
+  }
+
+  /**
+   * Updates object, byte, and mean byte counters for {@code elem}, associating {@code
+   * meanByteWeight} with the {@code meanByteCount} sample (e.g. when {@code elem} bundles multiple
+   * logical elements).
+   */
+  public void update(Object elem, long meanByteWeight) throws Exception {
     // Increment object counter.
     if (objectCount != null) {
       objectCount.addValue(1L);
@@ -126,6 +136,7 @@ public class OutputObjectAndByteCounter implements ElementCounter {
         elementByteSizeObservable.registerByteSizeObserver(elem, byteCountObserver);
       }
       if (meanByteCountObserver != null) {
+        meanByteCountObserver.setNextCount(meanByteWeight);
         elementByteSizeObservable.registerByteSizeObserver(elem, meanByteCountObserver);
       }
 
