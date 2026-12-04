@@ -46,6 +46,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apache-beam-io-gcp-googleapis"
+version = "2.79.0-SNAPSHOT"
+dependencies = [
+ "prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "apache-beam-model"
 version = "2.79.0-SNAPSHOT"
 dependencies = [
