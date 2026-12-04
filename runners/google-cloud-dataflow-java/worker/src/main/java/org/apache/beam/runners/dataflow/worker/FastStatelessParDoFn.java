@@ -45,13 +45,12 @@ import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.Timer;
 import org.apache.beam.sdk.state.TimerMap;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnOutputReceivers;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
-import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
-import org.apache.beam.sdk.transforms.ProcessFunction;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvokers;
@@ -83,8 +82,8 @@ import org.joda.time.format.PeriodFormat;
  * Specialized flat-stack {@link ParDoFn} for stateless, non-side-input, non-window-observing {@link
  * DoFn}s. Collapses the 12-to-16-frame {@code SimpleParDoFn -> SimpleDoFnRunner ->
  * DoFnProcessContext -> WindowedContextOutputReceiver -> SimpleParDoFnHelpers} adapter chain down
- * to a reusable context with direct receiver dispatch (and 1-frame direct function invocation for
- * pure {@link InlineableFunctionProvider} {@code MapElements}/{@code Filter} transforms).
+ * to a reusable context with direct receiver dispatch (and direct element invocation for pure
+ * {@link DirectWindowedElementFn} {@code MapElements}/{@code Filter} transforms).
  */
 @SuppressWarnings({"rawtypes", "unchecked", "nullness"})
 final class FastStatelessParDoFn<InputT, OutputT>
@@ -101,6 +100,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
   private final DoFnSchemaInformation doFnSchemaInformation;
   private final boolean isStreaming;
   private final boolean hasBundleLifecycle;
+  private final int frameWeight;
   private final @Nullable Counter<Long, CounterFactory.CounterDistribution> outputsPerElemCounter;
   private long currentElemOutputs;
 
@@ -114,8 +114,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
   private boolean isSystemDoFn;
   private boolean bundleStarted;
   private @Nullable SchemaCoder<OutputT> mainOutputSchemaCoder;
-  private @Nullable ProcessFunction<InputT, OutputT> directMapFn;
-  private @Nullable ProcessFunction<InputT, Boolean> directFilterFn;
+  private @Nullable DirectWindowedElementFn<InputT, OutputT> directFn;
   private @Nullable FastProcessContext processContext;
 
   static boolean canUse(
@@ -180,6 +179,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
     } else {
       this.outputsPerElemCounter = null;
     }
+
+    boolean isDirect = peekInfo.getDoFn() instanceof DirectWindowedElementFn;
+    this.frameWeight = isDirect ? 3 : 5;
   }
 
   @Override
@@ -211,18 +213,11 @@ final class FastStatelessParDoFn<InputT, OutputT>
       mainOutputSchemaCoder = null;
     }
 
-    directMapFn = null;
-    directFilterFn = null;
-    if (fn instanceof InlineableFunctionProvider && mainOutputSchemaCoder == null) {
-      InlineableFunctionProvider<InputT, OutputT> provider =
-          (InlineableFunctionProvider<InputT, OutputT>) fn;
-      if (provider.kind() == InlineableFunctionProvider.Kind.MAP) {
-        directMapFn = (ProcessFunction<InputT, OutputT>) provider.function();
-      } else if (provider.kind() == InlineableFunctionProvider.Kind.FILTER) {
-        directFilterFn = (ProcessFunction<InputT, Boolean>) provider.function();
-      }
-    }
-    if (directMapFn == null && directFilterFn == null) {
+    directFn =
+        (fn instanceof DirectWindowedElementFn && mainOutputSchemaCoder == null)
+            ? (DirectWindowedElementFn<InputT, OutputT>) fn
+            : null;
+    if (directFn == null) {
       processContext = new FastProcessContext();
     }
 
@@ -259,10 +254,8 @@ final class FastStatelessParDoFn<InputT, OutputT>
     Context otel = elem.getOpenTelemetryContext();
     if (otel != null && otel != Context.current()) {
       processElementWithOtel(elem, otel);
-    } else if (directMapFn != null) {
-      processDirectMap(elem);
-    } else if (directFilterFn != null) {
-      processDirectFilter(elem);
+    } else if (directFn != null) {
+      processDirect(elem);
     } else {
       FastProcessContext ctx = processContext;
       WindowedValue<InputT> prev = ctx.elem;
@@ -293,10 +286,8 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
   private void processElementWithOtel(WindowedValue<InputT> elem, Context otel) throws Exception {
     try (Scope ignore = otel.makeCurrent()) {
-      if (directMapFn != null) {
-        processDirectMap(elem);
-      } else if (directFilterFn != null) {
-        processDirectFilter(elem);
+      if (directFn != null) {
+        processDirect(elem);
       } else {
         FastProcessContext ctx = processContext;
         WindowedValue<InputT> prev = ctx.elem;
@@ -312,10 +303,10 @@ final class FastStatelessParDoFn<InputT, OutputT>
     }
   }
 
-  private void processDirectMap(WindowedValue<InputT> elem) throws Exception {
-    OutputT mapped;
+  private void processDirect(WindowedValue<InputT> elem) throws Exception {
+    WindowedValue<OutputT> outVal;
     try {
-      mapped = directMapFn.apply(elem.getValue());
+      outVal = directFn.processElementDirect(elem);
     } catch (OutOfMemoryError oom) {
       throw oom;
     } catch (Throwable t) {
@@ -324,32 +315,12 @@ final class FastStatelessParDoFn<InputT, OutputT>
       }
       throw UserCodeException.wrapIf(!isSystemDoFn, t);
     }
-    WindowedValue<OutputT> outVal =
-        hasChangedOtel(elem)
-            ? WindowedValues.builder(elem).withValue(mapped).build()
-            : elem.withValue(mapped);
-    dispatchMain(outVal);
-  }
-
-  private void processDirectFilter(WindowedValue<InputT> elem) throws Exception {
-    boolean keep;
-    try {
-      keep = directFilterFn.apply(elem.getValue());
-    } catch (OutOfMemoryError oom) {
-      throw oom;
-    } catch (Throwable t) {
-      if (t instanceof Error && isSystemDoFn) {
-        throw (Error) t;
-      }
-      throw UserCodeException.wrapIf(!isSystemDoFn, t);
-    }
-    if (!keep) {
+    if (outVal == null) {
       return;
     }
-    WindowedValue<OutputT> outVal =
-        hasChangedOtel(elem)
-            ? (WindowedValue<OutputT>) WindowedValues.builder(elem).build()
-            : (WindowedValue<OutputT>) elem;
+    if (hasChangedOtel(elem)) {
+      outVal = WindowedValues.builder(outVal).build();
+    }
     dispatchMain(outVal);
   }
 
@@ -382,6 +353,10 @@ final class FastStatelessParDoFn<InputT, OutputT>
     resetBundleState();
   }
 
+  int estimatedFrameWeight() {
+    return frameWeight;
+  }
+
   @Override
   public DoFnInfo<?, ?> getDoFnInfo() throws Exception {
     DoFnInfo<InputT, OutputT> current = fnInfo;
@@ -393,8 +368,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
     fn = null;
     invoker = null;
     processContext = null;
-    directMapFn = null;
-    directFilterFn = null;
+    directFn = null;
     undeclaredOutputs = null;
     bundleStarted = false;
   }

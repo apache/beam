@@ -56,9 +56,9 @@ import org.apache.beam.sdk.extensions.gcp.util.Transport;
 import org.apache.beam.sdk.fn.IdGenerators;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
-import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
 import org.apache.beam.sdk.transforms.ProcessFunction;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
@@ -119,7 +119,7 @@ public class FastStatelessParDoFnTest {
   }
 
   private static final class InlineMapTestDoFn extends DoFn<String, String>
-      implements InlineableFunctionProvider<String, String> {
+      implements DirectWindowedElementFn<String, String> {
     private final ProcessFunction<String, String> fn;
 
     InlineMapTestDoFn(ProcessFunction<String, String> fn) {
@@ -132,13 +132,8 @@ public class FastStatelessParDoFnTest {
     }
 
     @Override
-    public Kind kind() {
-      return Kind.MAP;
-    }
-
-    @Override
-    public ProcessFunction<String, ?> function() {
-      return fn;
+    public WindowedValue<String> processElementDirect(WindowedValue<String> elem) throws Exception {
+      return elem.withValue(fn.apply(elem.getValue()));
     }
   }
 
@@ -201,7 +196,7 @@ public class FastStatelessParDoFnTest {
     OutputReceiver out2 = new OutputReceiver();
     out2.addOutput(flatten);
 
-    // Step 2: InlineableFunctionProvider MAP
+    // Step 2: DirectWindowedElementFn MAP
     ParDoOperation mapOp =
         createStatelessOp(
             options, counters, "map2", new InlineMapTestDoFn(s -> s + "-mapped"), out2);
@@ -285,14 +280,14 @@ public class FastStatelessParDoFnTest {
     flatten.finish();
     leafOp.finish();
 
-    // rootOp (ParDoOperation + FastStatelessParDoFn + processDirectMap) -> OutputReceiver ->
+    // rootOp (ParDoOperation + FastStatelessParDoFn + processDirect) -> OutputReceiver ->
     // FlattenOperation -> OutputReceiver -> leafOp <= 12 frames total
     assertEquals(1, StackDepthProbeDoFn.LAST_FLATTEN_FRAMES.get());
     assertThat(StackDepthProbeDoFn.LAST_FRAMES.get(), lessThanOrEqualTo(12));
   }
 
   private static final class InlineFilterTestDoFn extends DoFn<String, String>
-      implements InlineableFunctionProvider<String, String> {
+      implements DirectWindowedElementFn<String, String> {
     private final ProcessFunction<String, Boolean> pred;
 
     InlineFilterTestDoFn(ProcessFunction<String, Boolean> pred) {
@@ -307,13 +302,8 @@ public class FastStatelessParDoFnTest {
     }
 
     @Override
-    public Kind kind() {
-      return Kind.FILTER;
-    }
-
-    @Override
-    public ProcessFunction<String, ?> function() {
-      return pred;
+    public WindowedValue<String> processElementDirect(WindowedValue<String> elem) throws Exception {
+      return pred.apply(elem.getValue()) ? elem : null;
     }
   }
 

@@ -83,8 +83,8 @@ import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.metrics.MetricsEnvironment.MetricsEnvironmentState;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
-import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
@@ -999,7 +999,7 @@ public class ProcessBundleHandler {
             && !payload.getRequestsFinalization()
             && pTransform.getOutputsCount() == 1) {
           org.apache.beam.sdk.transforms.DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
-          if (fn instanceof InlineableFunctionProvider) {
+          if (fn instanceof DirectWindowedElementFn) {
             return 2;
           }
         }

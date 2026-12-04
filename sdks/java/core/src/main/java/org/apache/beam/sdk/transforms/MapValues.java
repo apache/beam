@@ -49,7 +49,7 @@ public class MapValues<K, V1, V2>
     extends PTransform<PCollection<KV<K, V1>>, PCollection<KV<K, V2>>> {
 
   private final transient TypeDescriptor<V2> outputType;
-  private final @Nullable Contextful<Fn<KV<K, V1>, KV<K, V2>>> fn;
+  private final @Nullable ProcessFunction<KV<K, V1>, KV<K, V2>> fn;
 
   /**
    * Returns a {@link MapValues} transform for a {@code ProcessFunction<NewV1, V2>} with predefined
@@ -61,10 +61,7 @@ public class MapValues<K, V1, V2>
   public <NewKeyT, NewValueT> MapValues<NewKeyT, NewValueT, V2> via(
       SerializableFunction<NewValueT, V2> fn) {
     return new MapValues<>(
-        Contextful.fn(
-            (element, c) -> KV.of(element.getKey(), fn.apply(element.getValue())),
-            Requirements.empty()),
-        outputType);
+        element -> KV.of(element.getKey(), fn.apply(element.getValue())), outputType);
   }
 
   /**
@@ -76,7 +73,7 @@ public class MapValues<K, V1, V2>
   }
 
   private MapValues(
-      @Nullable Contextful<Fn<KV<K, V1>, KV<K, V2>>> fn, TypeDescriptor<V2> outputType) {
+      @Nullable ProcessFunction<KV<K, V1>, KV<K, V2>> fn, TypeDescriptor<V2> outputType) {
     this.fn = fn;
     this.outputType = outputType;
   }
@@ -107,7 +104,11 @@ public class MapValues<K, V1, V2>
   public <FailureT> SimpleMapWithFailures<KV<K, V1>, KV<K, V2>, FailureT> exceptionsInto(
       TypeDescriptor<FailureT> failureTypeDescriptor) {
     return new SimpleMapWithFailures<>(
-        "MapValuesWithFailures", fn, getKvTypeDescriptor(), null, failureTypeDescriptor);
+        "MapValuesWithFailures",
+        asContextful(),
+        getKvTypeDescriptor(),
+        null,
+        failureTypeDescriptor);
   }
 
   /**
@@ -144,10 +145,16 @@ public class MapValues<K, V1, V2>
       InferableFunction<ExceptionElement<KV<K, V1>>, FailureT> exceptionHandler) {
     return new SimpleMapWithFailures<>(
         "MapValuesWithFailures",
-        fn,
+        asContextful(),
         getKvTypeDescriptor(),
         exceptionHandler,
         exceptionHandler.getOutputTypeDescriptor());
+  }
+
+  @RequiresNonNull("fn")
+  private Contextful<Fn<KV<K, V1>, KV<K, V2>>> asContextful() {
+    ProcessFunction<KV<K, V1>, KV<K, V2>> mapFn = this.fn;
+    return Contextful.fn((element, c) -> mapFn.apply(element), Requirements.empty());
   }
 
   @Override
