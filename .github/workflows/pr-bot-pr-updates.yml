@@ -34,7 +34,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-bot-labels-${{ github.event.workflow_run.head_sha || github.event.issue.number || inputs.pr_number || 'schedule' }}
+  group: pr-bot-state-writer
   cancel-in-progress: false
 
 jobs:
