@@ -382,6 +382,71 @@ class KmsKeyTest(unittest.TestCase):
           kms_key=self._KMS_KEY)
     self.assertEqual(mock_init.call_args.kwargs['kms_key'], self._KMS_KEY)
 
+  _SOURCE_KEY = 'projects/p/locations/us/keyRings/r/cryptoKeys/source'
+
+  def _run_transform_query_fn(self, source_key, **kwargs):
+    """Runs the transform's query DoFn against a source table with source_key.
+
+    Returns (temp dataset key, query destination key, mocked wrapper).
+    """
+    p = TestPipeline(options=PipelineOptions(['--no_pipeline_type_check']))
+    init = bqch._ExecuteQueryFn.__init__
+    with mock.patch.object(bqch._ExecuteQueryFn,
+                           '__init__',
+                           autospec=True,
+                           side_effect=init) as mock_init:
+      _ = p | ReadBigQueryChangeHistory(
+          table='proj:dataset.table', project='p', start_time=0, **kwargs)
+    fn = mock_init.call_args.args[0]
+    source = bigquery.Table(location='US')
+    if source_key:
+      source.encryptionConfiguration = bigquery.EncryptionConfiguration(
+          kmsKeyName=source_key)
+    with mock.patch.object(bigquery_tools, 'BigQueryWrapper') as mock_wrapper:
+      wrapper = mock_wrapper.return_value
+      wrapper.get_table.return_value = source
+      wrapper.get_table_location.return_value = source.location
+      fn.setup()
+      list(fn.process(bqch._QueryRange(Timestamp(0), Timestamp(60))))
+    query = wrapper._start_job.call_args.args[0].job.configuration.query
+    destination = query.destinationEncryptionConfiguration
+    return (
+        wrapper.get_or_create_dataset.call_args.kwargs.get('kms_key'),
+        destination.kmsKeyName if destination else None,
+        wrapper)
+
+  def test_auto_temp_dataset_inherits_source_kms_key(self):
+    dataset_key, query_key, wrapper = self._run_transform_query_fn(
+        self._SOURCE_KEY)
+    self.assertEqual(dataset_key, self._SOURCE_KEY)
+    self.assertEqual(query_key, self._SOURCE_KEY)
+    # One source table lookup serves both location and key.
+    wrapper.get_table.assert_called_once()
+
+  def test_source_kms_key_not_inherited(self):
+    """Regression guard: explicit key, user temp_dataset, non-CMEK source."""
+    cases = [
+        (
+            'explicit_key_wins',
+            self._SOURCE_KEY, {
+                'kms_key': self._KMS_KEY, 'location': 'US'
+            },
+            self._KMS_KEY),
+        ('user_temp_dataset', self._SOURCE_KEY, {
+            'temp_dataset': 'tmp'
+        }, None),
+        ('non_cmek_source', None, {}, None),
+    ]
+    for name, source_key, kwargs, expected in cases:
+      with self.subTest(name):
+        dataset_key, query_key, wrapper = self._run_transform_query_fn(
+            source_key, **kwargs)
+        self.assertEqual(dataset_key, expected)
+        self.assertEqual(query_key, expected)
+        if name == 'explicit_key_wins':
+          # Location and key are both known, so no source table lookup.
+          wrapper.get_table.assert_not_called()
+
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
 class CleanupSignalTest(unittest.TestCase):
