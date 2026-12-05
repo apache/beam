@@ -569,37 +569,74 @@ class GenericMergingWindowFn(window.WindowFn):
       return coder_id
 
     bytes_coder_id = make_coder(common_urns.coders.BYTES.urn)
-    window_coder_id = self._windowing_strategy_proto.window_coder_id
     global_window_coder_id = make_coder(common_urns.coders.GLOBAL_WINDOW.urn)
-    iter_window_coder_id = make_coder(
-        common_urns.coders.ITERABLE.urn, window_coder_id)
-    input_coder_id = make_coder(
-        common_urns.coders.KV.urn, bytes_coder_id, iter_window_coder_id)
-    output_coder_id = make_coder(
-        common_urns.coders.KV.urn,
-        bytes_coder_id,
-        make_coder(
-            common_urns.coders.KV.urn,
-            iter_window_coder_id,
-            make_coder(
-                common_urns.coders.ITERABLE.urn,
-                make_coder(
-                    common_urns.coders.KV.urn,
-                    window_coder_id,
-                    iter_window_coder_id))))
-    windowed_input_coder_id = make_coder(
-        common_urns.coders.WINDOWED_VALUE.urn,
-        input_coder_id,
-        global_window_coder_id)
-    windowed_output_coder_id = make_coder(
-        common_urns.coders.WINDOWED_VALUE.urn,
-        output_coder_id,
-        global_window_coder_id)
+
+    def make_io_coders(window_coder_id: str) -> tuple[str, str, str, str]:
+      """Returns the (input, output, windowed input, windowed output) coders."""
+      iter_window_coder_id = make_coder(
+          common_urns.coders.ITERABLE.urn, window_coder_id)
+      input_coder_id = make_coder(
+          common_urns.coders.KV.urn, bytes_coder_id, iter_window_coder_id)
+      output_coder_id = make_coder(
+          common_urns.coders.KV.urn,
+          bytes_coder_id,
+          make_coder(
+              common_urns.coders.KV.urn,
+              iter_window_coder_id,
+              make_coder(
+                  common_urns.coders.ITERABLE.urn,
+                  make_coder(
+                      common_urns.coders.KV.urn,
+                      window_coder_id,
+                      iter_window_coder_id))))
+      return (
+          input_coder_id,
+          output_coder_id,
+          make_coder(
+              common_urns.coders.WINDOWED_VALUE.urn,
+              input_coder_id,
+              global_window_coder_id),
+          make_coder(
+              common_urns.coders.WINDOWED_VALUE.urn,
+              output_coder_id,
+              global_window_coder_id))
+
+    window_coder_id = self._windowing_strategy_proto.window_coder_id
+    execution_context = self._execution_context_ref()
+    known_coder_urns = translations.TransformContext.known_coder_urns(
+        execution_context.pipeline_components)
+    if (execution_context.pipeline_components.coders[window_coder_id].spec.urn
+        in known_coder_urns):
+      (
+          input_coder_id,
+          output_coder_id,
+          windowed_input_coder_id,
+          windowed_output_coder_id) = make_io_coders(window_coder_id)
+      runner_windowed_input_coder_id = windowed_input_coder_id
+      runner_windowed_output_coder_id = windowed_output_coder_id
+    else:
+      # The runner does not understand this window coder, so it holds these
+      # windows as opaque timestamp-prefixed bytes (see
+      # TransformContext.timestamped_prefixed_window_coder). Exchange them with
+      # the SDK in that same wire format: the SDK decodes the real windows and
+      # the runner keeps treating them as opaque.
+      (
+          input_coder_id,
+          output_coder_id,
+          windowed_input_coder_id,
+          windowed_output_coder_id) = make_io_coders(
+              make_coder(
+                  common_urns.coders.CUSTOM_WINDOW.urn,
+                  make_coder(
+                      common_urns.coders.LENGTH_PREFIX.urn, window_coder_id)))
+      _, _, runner_windowed_input_coder_id, runner_windowed_output_coder_id = (
+          make_io_coders(
+              make_coder(python_urns.TIMESTAMP_PREFIXED_OPAQUE_WINDOW_CODER)))
 
     self.windowed_input_coder_impl = pipeline_context.coders[
-        windowed_input_coder_id].get_impl()
+        runner_windowed_input_coder_id].get_impl()
     self.windowed_output_coder_impl = pipeline_context.coders[
-        windowed_output_coder_id].get_impl()
+        runner_windowed_output_coder_id].get_impl()
 
     self._bundle_processor_id = self.uid('merge_windows')
     return beam_fn_api_pb2.ProcessBundleDescriptor(
