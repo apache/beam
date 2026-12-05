@@ -54,23 +54,42 @@ import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
+import org.apache.iceberg.BeamBaseIncrementalChangelogScan;
 import org.apache.iceberg.ChangelogOperation;
+import org.apache.iceberg.ChangelogScanTask;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.DeletedRowsScanTask;
+import org.apache.iceberg.ExpireSnapshots;
+import org.apache.iceberg.FileContent;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.data.GenericFileWriterFactory;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.BaseDVFileWriter;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.DeleteFileSet;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -117,6 +136,8 @@ public class IncrementalChangelogSourceTest {
   @Rule public TestDataWarehouse warehouse = new TestDataWarehouse(TEMPORARY_FOLDER, "default");
   @Rule public TestName testName = new TestName();
   @Rule public TestPipeline pipeline = TestPipeline.create();
+
+  private int deleteFiles = 0;
 
   @Test
   public void boundedSnapshotRangeEmitsOnlyRequestedSnapshotsWithProjectedSchema()
@@ -573,6 +594,254 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  /** A position delete of a row that an earlier equality delete removed adds no DELETE. */
+  @Test
+  public void positionDeleteOfRowRemovedByEqualityDeleteIsNotReportedAgain() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    DataFile file = commitAppend(table, "data.parquet", records(1L, "a"));
+    commitEqualityDelete(table, record(1L, "a"));
+    commitPositionDelete(table, file, 0L);
+
+    PAssert.that(allChanges(table, tableId)).containsInAnyOrder("INSERT:[1, a]", "DELETE:[1, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** A second position delete of a row adds no DELETE. */
+  @Test
+  public void secondPositionDeleteOfSameRowIsNotReportedAgain() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    DataFile file = commitAppend(table, "data.parquet", records(3L, "a"));
+    commitPositionDelete(table, file, 0L);
+    commitPositionDelete(table, file, 0L);
+
+    PAssert.that(allChanges(table, tableId)).containsInAnyOrder("INSERT:[3, a]", "DELETE:[3, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Format v3 keeps one deletion vector per data file, so a new vector also holds the positions of
+   * the one it replaces. Only the positions it adds are new deletes.
+   */
+  @Test
+  public void deletionVectorReportsOnlyTheRowsItAdds() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tablePropertiesV3());
+    DataFile file =
+        commitAppend(table, "data.parquet", ImmutableList.of(record(2L, "a"), record(3L, "a")));
+    commitDeletionVector(table, file, 0L);
+    commitDeletionVector(table, file, 1L);
+
+    PAssert.that(allChanges(table, tableId))
+        .containsInAnyOrder("INSERT:[2, a]", "INSERT:[3, a]", "DELETE:[2, a]", "DELETE:[3, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Two merge-on-read updates of rows in one data file of a format v3 table. The second update's
+   * deletion vector repeats the first one's position, which must not come out as a DELETE beside
+   * the update.
+   */
+  @Test
+  public void deletionVectorUpdateReportsOnlyTheRowItUpdates() throws Exception {
+    // SPLIT_SIZE=1 resolves the update through the CoGroupByKey, the default resolves it locally.
+    for (String splitSize :
+        ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+      TableIdentifier tableId =
+          TableIdentifier.of("default", testName.getMethodName() + "_" + splitSize);
+      Table table =
+          warehouse.createTable(
+              tableId,
+              CDC_SCHEMA,
+              null,
+              ImmutableMap.of(
+                  TableProperties.FORMAT_VERSION, "3", TableProperties.SPLIT_SIZE, splitSize));
+      DataFile file =
+          commitAppend(
+              table,
+              splitSize + "-old.parquet",
+              ImmutableList.of(record(1L, "a"), record(2L, "a")));
+      commitDeletionVector(table, file, 0L, record(1L, "b"));
+      commitDeletionVector(table, file, 1L, record(2L, "b"));
+      IcebergScanConfig scanConfig =
+          baseConfigBuilder(table, tableId)
+              .setFromSnapshotInclusive(table.currentSnapshot().snapshotId())
+              .setToSnapshot(table.currentSnapshot().snapshotId())
+              .build();
+      PAssert.that(
+              "split size " + splitSize,
+              pipeline
+                  .apply("Read " + splitSize, new IncrementalChangelogSource(scanConfig))
+                  .apply("Format " + splitSize, ParDo.of(new FormatValueKindAndValues())))
+          .containsInAnyOrder("UPDATE_BEFORE:[2, a]", "UPDATE_AFTER:[2, b]");
+    }
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * A format v2 writer with file-granularity deletes, such as Spark's, merges a data file's
+   * position deletes into a new file that repeats the positions of the file it replaces.
+   */
+  @Test
+  public void mergedPositionDeleteFileReportsOnlyTheRowsItAdds() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    DataFile file =
+        commitAppend(table, "data.parquet", ImmutableList.of(record(1L, "a"), record(2L, "a")));
+    DeleteFile first = commitPositionDelete(table, file, 0L);
+    table
+        .newRowDelta()
+        .addDeletes(writePositionDeletes(table, file, 0L, 1L))
+        .removeDeletes(first)
+        .commit();
+    table.refresh();
+
+    IcebergScanConfig scanConfig =
+        baseConfigBuilder(table, tableId)
+            .setFromSnapshotInclusive(table.currentSnapshot().snapshotId())
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build();
+    PAssert.that(
+            pipeline
+                .apply(new IncrementalChangelogSource(scanConfig))
+                .apply(ParDo.of(new FormatValueKindAndValues())))
+        .containsInAnyOrder("DELETE:[2, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Earlier deletes are pruned to the partitions of the new ones, and the vector being replaced
+   * must survive that beside another partition's vector.
+   */
+  @Test
+  public void deletionVectorOnPartitionedTableReportsOnlyTheRowsItAdds() throws Exception {
+    TableIdentifier tableId = tableId();
+    PartitionSpec spec = PartitionSpec.builderFor(CDC_SCHEMA).identity("data").build();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, spec, tablePropertiesV3());
+    DataFile fileA =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-a.parquet",
+            table.schema(),
+            spec,
+            DataFiles.data(spec, "data=a"),
+            ImmutableList.of(record(1L, "a"), record(2L, "a")));
+    DataFile fileB =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-b.parquet",
+            table.schema(),
+            spec,
+            DataFiles.data(spec, "data=b"),
+            ImmutableList.of(record(3L, "b"), record(4L, "b")));
+    table.newFastAppend().appendFile(fileA).appendFile(fileB).commit();
+    commitDeletionVector(table, fileA, 0L);
+    commitDeletionVector(table, fileB, 0L);
+    commitDeletionVector(table, fileA, 1L);
+
+    PAssert.that(allChanges(table, tableId))
+        .containsInAnyOrder(
+            "INSERT:[1, a]",
+            "INSERT:[2, a]",
+            "INSERT:[3, b]",
+            "INSERT:[4, b]",
+            "DELETE:[1, a]",
+            "DELETE:[3, b]",
+            "DELETE:[2, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * After an upgrade to format v3, a data file's first deletion vector takes in its v2 position
+   * deletes.
+   */
+  @Test
+  public void deletionVectorAfterUpgradeToV3ReportsOnlyTheRowsItAdds() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    DataFile file =
+        commitAppend(table, "data.parquet", ImmutableList.of(record(1L, "a"), record(2L, "a")));
+    commitPositionDelete(table, file, 0L);
+    table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+    commitDeletionVector(table, file, 1L);
+
+    PAssert.that(allChanges(table, tableId))
+        .containsInAnyOrder("INSERT:[1, a]", "INSERT:[2, a]", "DELETE:[1, a]", "DELETE:[2, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Maintenance can expire the parent of the oldest snapshot read, which a scan still names as its
+   * exclusive start. The deletes committed before it are gone, so the deletion vector's older
+   * position comes out again.
+   */
+  @Test
+  public void deletionVectorWhoseParentSnapshotExpiredIsRead() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tablePropertiesV3());
+    DataFile file =
+        commitAppend(table, "data.parquet", ImmutableList.of(record(2L, "a"), record(3L, "a")));
+    long append = table.currentSnapshot().snapshotId();
+    commitDeletionVector(table, file, 0L);
+    long firstVector = table.currentSnapshot().snapshotId();
+    commitDeletionVector(table, file, 1L);
+    expireSnapshots(table, append, firstVector);
+
+    PAssert.that(allChanges(table, tableId)).containsInAnyOrder("DELETE:[2, a]", "DELETE:[3, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** The same for a snapshot that removes a data file, whose earlier deletes are read lazily. */
+  @Test
+  public void fileDeletionWhoseParentSnapshotExpiredIsRead() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    DataFile file = commitAppend(table, "a.parquet", records(1L, "a"));
+    long first = table.currentSnapshot().snapshotId();
+    commitAppend(table, "b.parquet", records(2L, "b"));
+    long second = table.currentSnapshot().snapshotId();
+    table.newDelete().deleteFile(file).commit();
+    expireSnapshots(table, first, second);
+
+    PAssert.that(allChanges(table, tableId)).containsInAnyOrder("DELETE:[1, a]");
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * The source scans one snapshot at a time, but the scan is public. Over several snapshots, a
+   * deletion vector is read against the one it replaces and not against the vectors before it.
+   */
+  @Test
+  public void scanOverSeveralSnapshotsDropsReplacedDeletionVectors() throws Exception {
+    Table table = warehouse.createTable(tableId(), CDC_SCHEMA, null, tablePropertiesV3());
+    DataFile file =
+        commitAppend(
+            table,
+            "data.parquet",
+            ImmutableList.of(record(1L, "a"), record(2L, "a"), record(3L, "a")));
+    commitDeletionVector(table, file, 0L);
+    long start = table.currentSnapshot().snapshotId();
+    DeleteFile firstVector =
+        Iterables.getOnlyElement(table.currentSnapshot().addedDeleteFiles(table.io()));
+    commitDeletionVector(table, file, 1L);
+    DeleteFile secondVector =
+        Iterables.getOnlyElement(table.currentSnapshot().addedDeleteFiles(table.io()));
+    commitDeletionVector(table, file, 2L);
+
+    List<String> existingDeletes = Lists.newArrayList();
+    try (CloseableIterable<ChangelogScanTask> tasks =
+        new BeamBaseIncrementalChangelogScan(table).fromSnapshotExclusive(start).planFiles()) {
+      for (ChangelogScanTask task : tasks) {
+        for (DeleteFile delete : ((DeletedRowsScanTask) task).existingDeletes()) {
+          existingDeletes.add(delete.location());
+        }
+      }
+    }
+
+    assertEquals(
+        ImmutableList.of(firstVector.location(), secondVector.location()), existingDeletes);
+  }
+
   @Test
   public void watermarkColumnRestampsProjectedRows() throws Exception {
     TableIdentifier tableId = tableId();
@@ -838,6 +1107,98 @@ public class IncrementalChangelogSourceTest {
     return file;
   }
 
+  /** Every change from the first snapshot to the current one. */
+  private PCollection<String> allChanges(Table table, TableIdentifier tableId) {
+    IcebergScanConfig scanConfig =
+        baseConfigBuilder(table, tableId)
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build();
+    return pipeline
+        .apply(new IncrementalChangelogSource(scanConfig))
+        .apply(ParDo.of(new FormatValueKindAndValues()));
+  }
+
+  /** Commits an equality delete of the row's key. */
+  private void commitEqualityDelete(Table table, Record row) throws IOException {
+    org.apache.iceberg.Schema keySchema =
+        table.schema().select(table.schema().identifierFieldNames());
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(Ints.toArray(table.schema().identifierFieldIds()))
+            .equalityDeleteRowSchema(keySchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table
+                        .io()
+                        .newOutputFile(
+                            table
+                                .locationProvider()
+                                .newDataLocation(
+                                    testName.getMethodName()
+                                        + "-"
+                                        + deleteFiles++
+                                        + ".eq-deletes.parquet"))),
+                table.spec(),
+                null);
+    Record key = GenericRecord.create(keySchema);
+    for (Types.NestedField field : keySchema.columns()) {
+      key.setField(field.name(), row.getField(field.name()));
+    }
+    try (writer) {
+      writer.write(key);
+    }
+    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+    table.refresh();
+  }
+
+  /**
+   * Commits a deletion vector for the position, with the rows to add in the same row delta. As
+   * engines do, the new vector also holds the positions of the file's current position deletes and
+   * replaces the current vector or file-scoped position delete files.
+   */
+  private void commitDeletionVector(Table table, DataFile file, long position, Record... added)
+      throws IOException {
+    table.refresh();
+    DeleteFileSet current = DeleteFileSet.create();
+    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+      for (FileScanTask task : tasks) {
+        if (task.file().location().equals(file.location())) {
+          for (DeleteFile delete : task.deletes()) {
+            if (delete.content() == FileContent.POSITION_DELETES) {
+              current.add(delete);
+            }
+          }
+        }
+      }
+    }
+    @Nullable PositionDeleteIndex currentPositions = null;
+    if (!current.isEmpty()) {
+      BaseDeleteLoader loader = new BaseDeleteLoader(f -> table.io().newInputFile(f.location()));
+      currentPositions = loader.loadPositionDeletes(current, file.location());
+    }
+    @Nullable PositionDeleteIndex previous = currentPositions;
+    BaseDVFileWriter writer =
+        new BaseDVFileWriter(
+            OutputFileFactory.builderFor(table, 1, deleteFiles++).format(FileFormat.PUFFIN).build(),
+            path -> previous);
+    try (writer) {
+      writer.delete(file.location(), position, table.spec(), file.partition());
+    }
+    RowDelta delta = table.newRowDelta().validateFromSnapshot(table.currentSnapshot().snapshotId());
+    writer.result().deleteFiles().forEach(delta::addDeletes);
+    writer.result().rewrittenDeleteFiles().forEach(delta::removeDeletes);
+    if (added.length > 0) {
+      delta.addRows(
+          warehouse.writeRecords(
+              testName.getMethodName() + "-" + deleteFiles++ + "-added.parquet",
+              table.schema(),
+              Arrays.asList(added)));
+    }
+    delta.commit();
+    table.refresh();
+  }
+
   private TableIdentifier tableId() {
     return TableIdentifier.of("default", testName.getMethodName());
   }
@@ -874,20 +1235,42 @@ public class IncrementalChangelogSourceTest {
     return file;
   }
 
-  private void commitPositionDelete(Table table, DataFile file, long position) throws IOException {
+  /** Expires the snapshots and keeps their files, so that later snapshots can still be read. */
+  private static void expireSnapshots(Table table, long... snapshotIds) {
+    ExpireSnapshots expire = table.expireSnapshots().cleanExpiredFiles(false);
+    for (long snapshotId : snapshotIds) {
+      expire = expire.expireSnapshotId(snapshotId);
+    }
+    expire.commit();
+    table.refresh();
+  }
+
+  private DeleteFile commitPositionDelete(Table table, DataFile file, long position)
+      throws IOException {
+    DeleteFile deletes = writePositionDeletes(table, file, position);
+    table.newRowDelta().addDeletes(deletes).commit();
+    table.refresh();
+    return deletes;
+  }
+
+  private DeleteFile writePositionDeletes(Table table, DataFile file, long... positions)
+      throws IOException {
     PositionDeleteWriter<Record> writer =
         new GenericFileWriterFactory.Builder(table)
             .build()
             .newPositionDeleteWriter(
                 EncryptedFiles.plainAsEncryptedOutput(
-                    table.io().newOutputFile(file.location() + ".deletes.parquet")),
+                    table
+                        .io()
+                        .newOutputFile(file.location() + "-" + deleteFiles++ + ".deletes.parquet")),
                 table.spec(),
                 file.partition());
     try (writer) {
-      writer.write(PositionDelete.<Record>create().set(file.location(), position));
+      for (long position : positions) {
+        writer.write(PositionDelete.<Record>create().set(file.location(), position));
+      }
     }
-    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
-    table.refresh();
+    return writer.toDeleteFile();
   }
 
   private static List<Record> records(long id, String data) {
