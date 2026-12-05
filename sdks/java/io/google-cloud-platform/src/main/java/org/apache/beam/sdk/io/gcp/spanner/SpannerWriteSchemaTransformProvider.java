@@ -63,6 +63,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.Vi
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.joda.time.Duration;
 
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
@@ -220,6 +221,39 @@ public class SpannerWriteSchemaTransformProvider
       Boolean excludeTxnFromChangeStreams = configuration.getExcludeTxnFromChangeStreams();
       if (excludeTxnFromChangeStreams != null) {
         write = write.withExcludeTxnFromChangeStreams(excludeTxnFromChangeStreams);
+      }
+      Long maxBatchSizeBytes = configuration.getMaxBatchSizeBytes();
+      if (maxBatchSizeBytes != null) {
+        write = write.withBatchSizeBytes(maxBatchSizeBytes);
+      }
+      Long maxNumberMutations = configuration.getMaxNumberMutations();
+      if (maxNumberMutations != null) {
+        write = write.withMaxNumMutations(maxNumberMutations);
+      }
+      Long maxNumberRows = configuration.getMaxNumberRows();
+      if (maxNumberRows != null) {
+        write = write.withMaxNumRows(maxNumberRows);
+      }
+      Long groupingFactor = configuration.getGroupingFactor();
+      if (groupingFactor != null) {
+        write = write.withGroupingFactor(Math.toIntExact(groupingFactor));
+      }
+      Long commitDeadlineSeconds = configuration.getCommitDeadlineSeconds();
+      if (commitDeadlineSeconds != null) {
+        write = write.withCommitDeadline(Duration.standardSeconds(commitDeadlineSeconds));
+      }
+      Long maxCumulativeBackoffSeconds = configuration.getMaxCumulativeBackoffSeconds();
+      if (maxCumulativeBackoffSeconds != null) {
+        write =
+            write.withMaxCumulativeBackoff(Duration.standardSeconds(maxCumulativeBackoffSeconds));
+      }
+      String host = configuration.getHost();
+      if (!Strings.isNullOrEmpty(host)) {
+        write = write.withHost(host);
+      }
+      String emulatorHost = configuration.getEmulatorHost();
+      if (!Strings.isNullOrEmpty(emulatorHost)) {
+        write = write.withEmulatorHost(emulatorHost);
       }
       if (serviceFactory != null) {
         write = write.withServiceFactory(serviceFactory);
@@ -394,6 +428,58 @@ public class SpannerWriteSchemaTransformProvider
     @Nullable
     public abstract Boolean getExcludeTxnFromChangeStreams();
 
+    @SchemaFieldDescription(
+        "The maximum size, in bytes, of the mutations in one batch committed to Cloud Spanner. "
+            + "Defaults to 1048576 (1 MiB). A value of 0 or 1 disables batching, so each row is "
+            + "written in its own transaction.")
+    @Nullable
+    public abstract Long getMaxBatchSizeBytes();
+
+    @SchemaFieldDescription(
+        "The maximum number of mutated cells in one batch committed to Cloud Spanner. Defaults "
+            + "to 5000. A value of 0 or 1 disables batching.")
+    @Nullable
+    public abstract Long getMaxNumberMutations();
+
+    @SchemaFieldDescription(
+        "The maximum number of mutated rows in one batch committed to Cloud Spanner. Defaults to "
+            + "500. A value of 0 or 1 disables batching.")
+    @Nullable
+    public abstract Long getMaxNumberRows();
+
+    @SchemaFieldDescription(
+        "How many batches' worth of mutations are gathered and sorted by key before they are "
+            + "split into batches, so that each batch touches few splits. The gathered mutations "
+            + "are held in worker memory. 1 turns off the sorting. Defaults to 1000 for bounded "
+            + "input and 1 for unbounded input.")
+    @Nullable
+    public abstract Long getGroupingFactor();
+
+    @SchemaFieldDescription(
+        "The deadline, in seconds, for each commit call to Cloud Spanner. Commits that fail with "
+            + "DEADLINE_EXCEEDED are retried with backoff, up to max_cumulative_backoff_seconds. "
+            + "Defaults to 15.")
+    @Nullable
+    public abstract Long getCommitDeadlineSeconds();
+
+    @SchemaFieldDescription(
+        "The maximum total time, in seconds, spent backing off and retrying a batch after "
+            + "DEADLINE_EXCEEDED errors. After that, the batch fails and is handled according to "
+            + "error_handling. Defaults to 900 (15 minutes).")
+    @Nullable
+    public abstract Long getMaxCumulativeBackoffSeconds();
+
+    @SchemaFieldDescription(
+        "The Cloud Spanner host to connect to. Defaults to https://batch-spanner.googleapis.com/.")
+    @Nullable
+    public abstract String getHost();
+
+    @SchemaFieldDescription(
+        "The host and port of a Cloud Spanner emulator to write to instead of Cloud Spanner, for "
+            + "example localhost:9010.")
+    @Nullable
+    public abstract String getEmulatorHost();
+
     public static Builder builder() {
       return new AutoValue_SpannerWriteSchemaTransformProvider_SpannerWriteSchemaTransformConfiguration
           .Builder();
@@ -420,6 +506,22 @@ public class SpannerWriteSchemaTransformProvider
       public abstract Builder setTransactionTag(String transactionTag);
 
       public abstract Builder setExcludeTxnFromChangeStreams(Boolean excludeTxnFromChangeStreams);
+
+      public abstract Builder setMaxBatchSizeBytes(Long maxBatchSizeBytes);
+
+      public abstract Builder setMaxNumberMutations(Long maxNumberMutations);
+
+      public abstract Builder setMaxNumberRows(Long maxNumberRows);
+
+      public abstract Builder setGroupingFactor(Long groupingFactor);
+
+      public abstract Builder setCommitDeadlineSeconds(Long commitDeadlineSeconds);
+
+      public abstract Builder setMaxCumulativeBackoffSeconds(Long maxCumulativeBackoffSeconds);
+
+      public abstract Builder setHost(String host);
+
+      public abstract Builder setEmulatorHost(String emulatorHost);
 
       public abstract SpannerWriteSchemaTransformConfiguration build();
     }
@@ -450,6 +552,42 @@ public class SpannerWriteSchemaTransformProvider
           maxCommitDelayMillis == null || maxCommitDelayMillis >= 0,
           invalidConfigMessage + "max_commit_delay_millis must not be negative, but was %s.",
           maxCommitDelayMillis);
+
+      checkNotNegative(invalidConfigMessage, "max_batch_size_bytes", this.getMaxBatchSizeBytes());
+      checkNotNegative(invalidConfigMessage, "max_number_mutations", this.getMaxNumberMutations());
+      checkNotNegative(invalidConfigMessage, "max_number_rows", this.getMaxNumberRows());
+
+      Long groupingFactor = this.getGroupingFactor();
+      checkArgument(
+          groupingFactor == null || (groupingFactor >= 1 && groupingFactor <= Integer.MAX_VALUE),
+          invalidConfigMessage + "grouping_factor must be between 1 and %s, but was %s.",
+          Integer.MAX_VALUE,
+          groupingFactor);
+
+      checkPositive(
+          invalidConfigMessage, "commit_deadline_seconds", this.getCommitDeadlineSeconds());
+      checkPositive(
+          invalidConfigMessage,
+          "max_cumulative_backoff_seconds",
+          this.getMaxCumulativeBackoffSeconds());
+    }
+
+    private static void checkNotNegative(
+        String invalidConfigMessage, String field, @Nullable Long value) {
+      checkArgument(
+          value == null || value >= 0,
+          invalidConfigMessage + "%s must not be negative, but was %s.",
+          field,
+          value);
+    }
+
+    private static void checkPositive(
+        String invalidConfigMessage, String field, @Nullable Long value) {
+      checkArgument(
+          value == null || value > 0,
+          invalidConfigMessage + "%s must be positive, but was %s.",
+          field,
+          value);
     }
   }
 }
