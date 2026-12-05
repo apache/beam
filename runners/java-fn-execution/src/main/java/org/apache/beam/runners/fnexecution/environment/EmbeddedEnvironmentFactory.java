@@ -27,6 +27,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.fn.harness.FnHarness;
+import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.pipeline.v1.Endpoints.ApiServiceDescriptor;
 import org.apache.beam.model.pipeline.v1.RunnerApi.Environment;
 import org.apache.beam.model.pipeline.v1.RunnerApi.StandardRunnerProtocols;
@@ -117,8 +118,9 @@ public class EmbeddedEnvironmentFactory implements EnvironmentFactory {
                     loggingServer.getApiServiceDescriptor(),
                     controlServer.getApiServiceDescriptor(),
                     null,
-                    ManagedChannelFactory.createInProcess(),
-                    OutboundObserverFactory.clientDirect(),
+                    HarnessStreamFactories.uniform(
+                        ManagedChannelFactory.createInProcess(),
+                        OutboundObserverFactory.clientDirect()),
                     Caches.fromOptions(options));
               } catch (NoClassDefFoundError e) {
                 // TODO: https://github.com/apache/beam/issues/18762 load the FnHarness in a
