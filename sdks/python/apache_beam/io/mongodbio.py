@@ -44,6 +44,11 @@ Example usage::
                              coll='input',
                              bucket_auto=True)
 
+The collection is split into bundles by ranges of the ``_id`` field, which
+requires every ``_id`` in the collection to be an ``ObjectId``, an integer or a
+string. If the ``_id`` values have other types, or a mix of types, the whole
+collection is read in a single bundle.
+
 
 Write to MongoDB:
 -----------------
@@ -78,6 +83,7 @@ from apache_beam.io import iobase
 from apache_beam.io.range_trackers import LexicographicKeyRangeTracker
 from apache_beam.io.range_trackers import OffsetRangeTracker
 from apache_beam.io.range_trackers import OrderedPositionRangeTracker
+from apache_beam.io.range_trackers import UnsplittableRangeTracker
 from apache_beam.transforms import DoFn
 from apache_beam.transforms import PTransform
 from apache_beam.transforms import Reshuffle
@@ -208,6 +214,16 @@ class _ObjectIdRangeTracker(OrderedPositionRangeTracker):
     return _ObjectIdHelper.int_to_id(pos)
 
 
+class _UnsplittableIdRangeTracker(UnsplittableRangeTracker):
+  """RangeTracker for reading a whole collection whose _id values can't be
+  split into ranges, for example because they are of different types.
+
+  Positions are the indexes of the documents in the order they are read.
+  """
+  def __init__(self):
+    super().__init__(OffsetRangeTracker(0, OffsetRangeTracker.OFFSET_INFINITY))
+
+
 class _BoundedMongoSource(iobase.BoundedSource):
   """A MongoDB source that reads a finite amount of input records.
 
@@ -307,9 +323,30 @@ class _BoundedMongoSource(iobase.BoundedSource):
     desired_bundle_size_in_mb = max(desired_bundle_size_in_mb, 1)
 
     is_initial_split = start_position is None and stop_position is None
+    range_start, range_stop = start_position, stop_position
     start_position, stop_position = self._replace_none_positions(
       start_position, stop_position
     )
+
+    if not self._is_splittable_id_range(start_position, stop_position):
+      # MongoDB only matches range queries against values of the same BSON
+      # type, so a collection with _id values of mixed or unsupported types
+      # can't be read by _id ranges.
+      _LOGGER.info(
+          "Not splitting MongoDB collection %s.%s: _id values range from %r "
+          "to %r, which is not a range of a single supported type (ObjectId, "
+          "int or str). Reading it in a single bundle.",
+          self.db,
+          self.coll,
+          start_position,
+          stop_position)
+      yield iobase.SourceBundle(
+          weight=1,
+          source=self,
+          start_position=range_start,
+          stop_position=range_stop,
+      )
+      return
 
     if self.bucket_auto:
       # Use $bucketAuto for bundling
@@ -373,6 +410,9 @@ class _BoundedMongoSource(iobase.BoundedSource):
       start_position, stop_position
     )
 
+    if not self._is_splittable_id_range(start_position, stop_position):
+      return _UnsplittableIdRangeTracker()
+
     if isinstance(start_position, ObjectId):
       return _ObjectIdRangeTracker(start_position, stop_position)
 
@@ -412,6 +452,10 @@ class _BoundedMongoSource(iobase.BoundedSource):
     Returns:
       an iterator of data read by the source.
     """
+    if isinstance(range_tracker, _UnsplittableIdRangeTracker):
+      yield from self._read_all(range_tracker)
+      return
+
     with MongoClient(self.uri, **self.spec) as client:
       all_filters = self._merge_id_filter(
           range_tracker.start_position(), range_tracker.stop_position())
@@ -424,6 +468,17 @@ class _BoundedMongoSource(iobase.BoundedSource):
           return
         yield doc
 
+  def _read_all(self, range_tracker):
+    with MongoClient(self.uri, **self.spec) as client:
+      docs_cursor = (
+          client[self.db][self.coll].find(
+              filter=self.filter,
+              projection=self.projection).sort([("_id", ASCENDING)]))
+      for index, doc in enumerate(docs_cursor):
+        if not range_tracker.try_claim(index):
+          return
+        yield doc
+
   def display_data(self):
     """Returns the display data associated to a pipeline component."""
     res = super().display_data()
@@ -433,6 +488,28 @@ class _BoundedMongoSource(iobase.BoundedSource):
     res["projection"] = str(self.projection)
     res["bucket_auto"] = self.bucket_auto
     return res
+
+  @staticmethod
+  def _id_range_type(_id):
+    """Returns the type used to split ranges of the given _id, or None if
+    ranges of it can't be split."""
+    if isinstance(_id, ObjectId):
+      return ObjectId
+    if isinstance(_id, bool):
+      return None
+    if isinstance(_id, int):
+      return int
+    if isinstance(_id, str):
+      return str
+    return None
+
+  @classmethod
+  def _is_splittable_id_range(cls, start_pos, end_pos):
+    """Return `True` if both ends of the range are of the same type, which
+    can be split into ranges, Return `False` otherwise.
+    """
+    start_type = cls._id_range_type(start_pos)
+    return start_type is not None and start_type is cls._id_range_type(end_pos)
 
   @staticmethod
   def _range_is_not_splittable(

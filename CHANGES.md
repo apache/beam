@@ -167,6 +167,7 @@
 
 ## Bugfixes
 
+* (Python) Fixed `ReadFromMongoDB` failing with a `TypeError` on collections whose `_id` values have different types, such as strings and `ObjectId`s. Such collections, and those with `_id` types that can't be split by range, are now read in a single bundle ([#30472](https://github.com/apache/beam/issues/30472)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
