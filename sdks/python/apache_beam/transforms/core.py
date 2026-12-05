@@ -24,6 +24,7 @@ import concurrent.futures.process
 import copy
 import inspect
 import logging
+import pickle
 import random
 import sys
 import time
@@ -33,6 +34,7 @@ import typing
 from collections import defaultdict
 from functools import wraps
 from itertools import dropwhile
+from multiprocessing.reduction import ForkingPickler
 
 from apache_beam import coders
 from apache_beam import pvalue
@@ -2686,7 +2688,12 @@ class _SubprocessDoFn(DoFn):
     pass
 
   def process(self, *args, **kwargs):
-    return self._call_remote(self._remote_process, *args, **kwargs)
+    # Pickle the arguments here instead of leaving it to the pool's queue
+    # feeder thread. Lazy, state-backed arguments (such as AsIter side inputs
+    # or large grouped values) read their contents through the state API when
+    # pickled, and that only works on the thread that is processing the bundle.
+    serialized_args = bytes(ForkingPickler.dumps((args, kwargs)))
+    return self._call_remote(self._remote_process, serialized_args)
 
   def finish_bundle(self):
     self._call_remote(self._remote_finish_bundle)
@@ -2740,7 +2747,8 @@ class _SubprocessDoFn(DoFn):
     cls._started = False
 
   @classmethod
-  def _remote_process(cls, *args, **kwargs):
+  def _remote_process(cls, serialized_args):
+    args, kwargs = pickle.loads(serialized_args)
     if cls._fn is None:
       cls._fn = pickler.loads(cls._serialized_fn)
       cls._fn.setup()

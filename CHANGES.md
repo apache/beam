@@ -167,6 +167,7 @@
 
 ## Bugfixes
 
+* (Python) Fixed `with_exception_handling(use_subprocess=True)` sending every element to the dead-letter output when the transform has an `AsIter` side input or receives large grouped values ([#25374](https://github.com/apache/beam/issues/25374)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
