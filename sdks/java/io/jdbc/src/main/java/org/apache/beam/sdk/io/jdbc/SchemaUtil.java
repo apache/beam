@@ -32,9 +32,11 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 import java.io.Serializable;
 import java.sql.Array;
 import java.sql.JDBCType;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.ZoneOffset;
@@ -175,6 +177,29 @@ public class SchemaUtil {
   }
 
   /** Infers the Beam {@link Schema} from {@link ResultSetMetaData}. */
+  /**
+   * Infers the Beam {@link Schema} of the results of a prepared statement.
+   *
+   * <p>Uses {@link PreparedStatement#getMetaData()} when the driver supports it. Some drivers, such
+   * as the Hive JDBC driver, don't, in which case the statement is executed with a limit of one row
+   * to read the metadata of its result set.
+   */
+  static Schema toBeamSchema(PreparedStatement statement) throws SQLException {
+    ResultSetMetaData metadata;
+    try {
+      metadata = statement.getMetaData();
+    } catch (SQLFeatureNotSupportedException e) {
+      metadata = null;
+    }
+    if (metadata != null) {
+      return toBeamSchema(metadata);
+    }
+    statement.setMaxRows(1);
+    try (ResultSet resultSet = statement.executeQuery()) {
+      return toBeamSchema(resultSet.getMetaData());
+    }
+  }
+
   public static Schema toBeamSchema(ResultSetMetaData md) throws SQLException {
     Schema.Builder schemaBuilder = Schema.builder();
 

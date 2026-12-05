@@ -167,6 +167,7 @@
 
 ## Bugfixes
 
+* (Java) Fixed `JdbcIO.readRows()`, `readWithPartitions()` with row output, and `write()` with a table and no statement failing with JDBC drivers that don't support `PreparedStatement.getMetaData()`, such as the Hive driver ([#26536](https://github.com/apache/beam/issues/26536)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
