@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.concurrent.ThreadSafe;
+import org.apache.beam.runners.dataflow.DataflowRunner;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.DataflowExecutionStateSampler;
 import org.apache.beam.runners.dataflow.worker.DataflowMapTaskExecutorFactory;
@@ -61,6 +62,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.fn.IdGenerator;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -78,6 +80,10 @@ public class StreamingWorkScheduler {
 
   private static final Logger LOG = LoggerFactory.getLogger(StreamingWorkScheduler.class);
 
+  @VisibleForTesting
+  static final String STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT =
+      "streaming_engine_getwork_budgeting";
+
   private final Supplier<Instant> clock;
   private final ComputationWorkExecutorFactory computationWorkExecutorFactory;
   private final WorkFailureProcessor workFailureProcessor;
@@ -87,6 +93,7 @@ public class StreamingWorkScheduler {
   private final DataflowExecutionStateSampler sampler;
   private final BoundedQueueExecutor workExecutor;
   private final MultiKeyBundleOptions multiKeyBundleOptions;
+  private final boolean useWorkReservation;
 
   public StreamingWorkScheduler(
       Supplier<Instant> clock,
@@ -98,6 +105,30 @@ public class StreamingWorkScheduler {
       ConcurrentMap<String, StageInfo> stageInfoMap,
       DataflowExecutionStateSampler sampler,
       MultiKeyBundleOptions multiKeyBundleOptions) {
+    this(
+        clock,
+        workExecutor,
+        computationWorkExecutorFactory,
+        workFailureProcessor,
+        commitFinalizer,
+        streamingCounters,
+        stageInfoMap,
+        sampler,
+        multiKeyBundleOptions,
+        /* useWorkReservation= */ false);
+  }
+
+  private StreamingWorkScheduler(
+      Supplier<Instant> clock,
+      BoundedQueueExecutor workExecutor,
+      ComputationWorkExecutorFactory computationWorkExecutorFactory,
+      WorkFailureProcessor workFailureProcessor,
+      StreamingCommitFinalizer commitFinalizer,
+      StreamingCounters streamingCounters,
+      ConcurrentMap<String, StageInfo> stageInfoMap,
+      DataflowExecutionStateSampler sampler,
+      MultiKeyBundleOptions multiKeyBundleOptions,
+      boolean useWorkReservation) {
     this.clock = clock;
     this.workExecutor = workExecutor;
     this.computationWorkExecutorFactory = computationWorkExecutorFactory;
@@ -107,6 +138,7 @@ public class StreamingWorkScheduler {
     this.stageInfoMap = stageInfoMap;
     this.sampler = sampler;
     this.multiKeyBundleOptions = multiKeyBundleOptions;
+    this.useWorkReservation = useWorkReservation;
   }
 
   public static StreamingWorkScheduler create(
@@ -144,6 +176,10 @@ public class StreamingWorkScheduler {
             sideInputStateFetcherFactory,
             multiKeyBundleOptions);
 
+    boolean useWorkReservation =
+        options.isEnableStreamingEngine()
+            && DataflowRunner.hasExperiment(options, STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT);
+
     return new StreamingWorkScheduler(
         clock,
         workExecutor,
@@ -153,7 +189,8 @@ public class StreamingWorkScheduler {
         streamingCounters,
         stageInfoMap,
         sampler,
-        multiKeyBundleOptions);
+        multiKeyBundleOptions,
+        useWorkReservation);
   }
 
   private static long computeShuffleBytesRead(Windmill.WorkItem workItem) {
@@ -195,7 +232,7 @@ public class StreamingWorkScheduler {
       ImmutableList<LatencyAttribution> getWorkStreamLatencies) {
     // Before any processing starts, call any pending OnCommit callbacks
     commitFinalizer.finalizeCommits(workItem.getSourceState().getFinalizeIdsList());
-    computationState.activateWork(
+    ExecutableWork executableWork =
         ExecutableWork.create(
             Work.create(
                 workItem,
@@ -205,7 +242,12 @@ public class StreamingWorkScheduler {
                 drainMode,
                 clock,
                 getWorkStreamLatencies),
-            (work, handle) -> processWork(computationState, work, handle)));
+            (work, handle) -> processWork(computationState, work, handle));
+    if (useWorkReservation) {
+      computationState.tryActivateWork(executableWork);
+    } else {
+      computationState.activateWork(executableWork);
+    }
   }
 
   /** Adds any applied finalize ids to the commit finalizer to have their callbacks executed. */

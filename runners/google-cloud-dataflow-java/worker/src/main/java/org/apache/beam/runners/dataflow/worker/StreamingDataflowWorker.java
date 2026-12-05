@@ -1055,12 +1055,16 @@ public final class StreamingDataflowWorker {
       DataflowWorkerHarnessOptions options, MultiKeyBundleOptions multiKeyBundleOptions) {
     boolean useFairMonitor =
         DataflowRunner.hasExperiment(options, BOUNDED_QUEUE_EXECUTOR_USE_FAIR_MONITOR_EXPERIMENT);
+    int targetElements = chooseMaxBundlesOutstanding(options);
+    long targetBytes = chooseMaxBytesOutstanding(options);
     return new BoundedQueueExecutor(
         chooseMaxThreads(options),
         THREAD_EXPIRATION_TIME_SEC,
         TimeUnit.SECONDS,
-        chooseMaxBundlesOutstanding(options),
-        chooseMaxBytesOutstanding(options),
+        targetElements,
+        targetBytes,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1,
         new ThreadFactoryBuilder().setNameFormat("DataflowWorkUnits-%d").setDaemon(true).build(),
         useFairMonitor,
         multiKeyBundleOptions.multiKeyBundleEnabled());
