@@ -1,0 +1,62 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Keeps scripts/tools/ml_dependency_bounds.yaml matched to setup.py / tox.ini
+# and runs the updater unit tests on PRs that touch those files.
+
+name: PreCommit ML Dependency Bounds
+
+on:
+  pull_request:
+    branches: ['master', 'release-*']
+    paths:
+      - 'scripts/tools/update_ml_dependency_bounds.py'
+      - 'scripts/tools/update_ml_dependency_bounds_test.py'
+      - 'scripts/tools/ml_dependency_bounds.yaml'
+      - 'scripts/tools/README_ml_dependency_bounds.md'
+      - 'sdks/python/setup.py'
+      - 'sdks/python/tox.ini'
+      - 'sdks/python/test-suites/tox/py311/build.gradle'
+      - 'sdks/python/test-suites/tox/py314/build.gradle'
+      - 'sdks/python/apache_beam/ml/inference/xgboost_tests_requirements.txt'
+      - '.github/workflows/beam_PreCommit_ML_Dependency_Bounds.yml'
+      - 'release/trigger_all_tests.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.sha || github.head_ref || github.ref }}'
+  cancel-in-progress: true
+
+jobs:
+  ml_dependency_bounds_tests:
+    name: ML dependency bounds script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install test dependencies
+        run: pip install packaging pyyaml pytest
+      - name: Run updater tests
+        run: python -m pytest scripts/tools/update_ml_dependency_bounds_test.py
