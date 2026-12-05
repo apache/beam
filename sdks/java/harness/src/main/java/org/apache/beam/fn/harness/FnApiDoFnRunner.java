@@ -23,6 +23,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.auto.service.AutoService;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,6 +75,7 @@ import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.TimerMap;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
@@ -166,6 +168,9 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public final void addRunnerForPTransform(Context context) throws IOException {
+      if (tryAddDirectWindowedElementRunner(context)) {
+        return;
+      }
 
       FnApiStateAccessor<Object> stateAccessor =
           FnApiStateAccessor.Factory.factoryForPTransformContext(context).create();
@@ -204,6 +209,102 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
               localName, coder, timer -> runner.processTimer(localName, timeDomain, timer));
         }
       }
+    }
+
+    @SuppressWarnings({"unchecked", "nullness"})
+    private boolean tryAddDirectWindowedElementRunner(Context context) throws IOException {
+      PTransform pTransform = context.getPTransform();
+      if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
+          || pTransform.getOutputsCount() != 1) {
+        return false;
+      }
+      ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
+      if (!payload.getSideInputsMap().isEmpty()
+          || !payload.getStateSpecsMap().isEmpty()
+          || !payload.getTimerFamilySpecsMap().isEmpty()
+          || payload.getRequestsFinalization()) {
+        return false;
+      }
+      DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
+      if (!(fn instanceof DirectWindowedElementFn)) {
+        return false;
+      }
+      DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
+      if (sig.processElement().observesWindow()
+          || sig.processElement().isSplittable()
+          || sig.setup() != null
+          || sig.startBundle() != null
+          || sig.finishBundle() != null
+          || sig.teardown() != null
+          || sig.onWindowExpiration() != null) {
+        return false;
+      }
+      RehydratedComponents rehydrated =
+          RehydratedComponents.forComponents(context.getComponents())
+              .withPipeline(Pipeline.create());
+      TupleTag<?> mainOutputTag = ParDoTranslation.getMainOutputTag(payload);
+      String outPCollectionId = pTransform.getOutputsMap().get(mainOutputTag.getId());
+      if (outPCollectionId == null) {
+        return false;
+      }
+      Coder<?> outCoder =
+          rehydrated.getCoder(
+              context.getComponents().getPcollectionsOrThrow(outPCollectionId).getCoderId());
+      if (outCoder instanceof WindowedValueCoder) {
+        outCoder = ((WindowedValueCoder<?>) outCoder).getValueCoder();
+      }
+      if (outCoder instanceof SchemaCoder) {
+        return false;
+      }
+
+      String inPCollectionId = Iterables.getOnlyElement(pTransform.getInputsMap().values());
+      final DirectWindowedElementFn<InputT, OutputT> directFn =
+          (DirectWindowedElementFn<InputT, OutputT>) fn;
+      final FnDataReceiver<WindowedValue<OutputT>> downstream =
+          (FnDataReceiver<WindowedValue<OutputT>>)
+              (FnDataReceiver) context.getPCollectionConsumer(outPCollectionId);
+      context.addPCollectionConsumer(
+          inPCollectionId,
+          (WindowedValue<InputT> elem) -> {
+            io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
+            if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+              try (Scope ignored = otel.makeCurrent()) {
+                invokeDirectElementFn(directFn, elem, downstream);
+              }
+            } else {
+              invokeDirectElementFn(directFn, elem, downstream);
+            }
+          });
+      return true;
+    }
+
+    private static boolean hasChangedOtel(WindowedValue<?> elem) {
+      io.opentelemetry.context.Context curOtel = io.opentelemetry.context.Context.current();
+      io.opentelemetry.context.Context elemOtel = elem.getOpenTelemetryContext();
+      return curOtel != elemOtel
+          && !(curOtel == io.opentelemetry.context.Context.root() && elemOtel == null);
+    }
+
+    private void invokeDirectElementFn(
+        DirectWindowedElementFn<InputT, OutputT> directFn,
+        WindowedValue<InputT> elem,
+        FnDataReceiver<WindowedValue<OutputT>> downstream)
+        throws Exception {
+      WindowedValue<OutputT> out;
+      try {
+        out = directFn.processElementDirect(elem);
+      } catch (OutOfMemoryError oom) {
+        throw oom;
+      } catch (Throwable t) {
+        throw UserCodeException.wrap(t);
+      }
+      if (out == null) {
+        return;
+      }
+      if (hasChangedOtel(elem)) {
+        out = WindowedValues.builder(out).build();
+      }
+      downstream.accept(out);
     }
   }
 
@@ -429,19 +530,10 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     ImmutableMap.Builder<String, FnDataReceiver<WindowedValue<?>>> localNameToConsumerBuilder =
         ImmutableMap.builder();
-    for (Map.Entry<String, String> entry : pTransform.getOutputsMap().entrySet()) {
-      localNameToConsumerBuilder.put(
-          entry.getKey(), getPCollectionConsumer.apply(entry.getValue()));
-    }
-    localNameToConsumer = localNameToConsumerBuilder.build();
     this.splitListener = splitListener;
     this.bundleFinalizer = bundleFinalizer;
     this.onTimerContext = new OnTimerContext();
     this.onWindowExpirationContext = new OnWindowExpirationContext<>();
-
-    this.mainOutputConsumer =
-        (FnDataReceiver<WindowedValue<OutputT>>)
-            (FnDataReceiver) localNameToConsumer.get(mainOutputTag.getId());
     this.doFnSchemaInformation = ParDoTranslation.getSchemaInformation(parDoPayload);
     this.sideInputMapping = ParDoTranslation.getSideInputMapping(parDoPayload);
     this.doFnInvoker = DoFnInvokers.tryInvokeSetupFor(doFn, pipelineOptions);
@@ -455,6 +547,15 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     } catch (IOException e) {
       throw new RuntimeException(e);
     }
+    String mainInPcId = pTransform.getInputsOrThrow(mainInput);
+    for (Map.Entry<String, String> entry : pTransform.getOutputsMap().entrySet()) {
+      localNameToConsumerBuilder.put(
+          entry.getKey(), getPCollectionConsumer.apply(entry.getValue()));
+    }
+    localNameToConsumer = localNameToConsumerBuilder.build();
+    this.mainOutputConsumer =
+        (FnDataReceiver<WindowedValue<OutputT>>)
+            (FnDataReceiver) localNameToConsumer.get(mainOutputTag.getId());
     final FnDataReceiver<WindowedValue> mainInputConsumer;
     switch (pTransform.getSpec().getUrn()) {
       case PTransformTranslation.PAR_DO_TRANSFORM_URN:
@@ -481,7 +582,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       default:
         throw new IllegalStateException("Unknown urn: " + pTransform.getSpec().getUrn());
     }
-    addPCollectionConsumer.accept(pTransform.getInputsOrThrow(mainInput), mainInputConsumer);
+    addPCollectionConsumer.accept(mainInPcId, mainInputConsumer);
 
     this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
     addFinishFunction.accept(this::finishBundle);
@@ -595,8 +696,15 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private void processElementForParDo(WindowedValue<InputT> elem) {
     currentElement = elem;
     causedByDrain = currentElement.causedByDrain();
+    io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
     try {
-      doFnInvoker.invokeProcessElement(processContext);
+      if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+        try (Scope ignored = otel.makeCurrent()) {
+          doFnInvoker.invokeProcessElement(processContext);
+        }
+      } else {
+        doFnInvoker.invokeProcessElement(processContext);
+      }
     } finally {
       currentElement = null;
       causedByDrain = null;
@@ -606,12 +714,24 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private void processElementForWindowObservingParDo(WindowedValue<InputT> elem) {
     currentElement = elem;
     causedByDrain = currentElement.causedByDrain();
+    io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
     try {
-      Iterator<BoundedWindow> windowIterator =
-          (Iterator<BoundedWindow>) elem.getWindows().iterator();
-      while (windowIterator.hasNext()) {
-        currentWindow = windowIterator.next();
-        doFnInvoker.invokeProcessElement(processContext);
+      if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+        try (Scope ignored = otel.makeCurrent()) {
+          Iterator<BoundedWindow> windowIterator =
+              (Iterator<BoundedWindow>) elem.getWindows().iterator();
+          while (windowIterator.hasNext()) {
+            currentWindow = windowIterator.next();
+            doFnInvoker.invokeProcessElement(processContext);
+          }
+        }
+      } else {
+        Iterator<BoundedWindow> windowIterator =
+            (Iterator<BoundedWindow>) elem.getWindows().iterator();
+        while (windowIterator.hasNext()) {
+          currentWindow = windowIterator.next();
+          doFnInvoker.invokeProcessElement(processContext);
+        }
       }
     } finally {
       currentElement = null;
@@ -1308,6 +1428,17 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
   }
 
+  private <T> void outputToNonSdf(
+      FnDataReceiver<WindowedValue<T>> consumer, WindowedValue<T> output) {
+    try {
+      consumer.accept(output);
+    } catch (OutOfMemoryError oom) {
+      throw oom;
+    } catch (Throwable t) {
+      throw UserCodeException.wrap(t);
+    }
+  }
+
   private final class FnApiTimer<K> implements org.apache.beam.sdk.state.Timer {
     private final String timerIdOrFamily;
     private final K userKey;
@@ -1568,11 +1699,15 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
   }
 
-  @SuppressWarnings("deprecation") // Allowed Skew is deprecated for users, but must be respected
   private void checkTimestamp(Instant timestamp) {
+    checkTimestamp(currentElement.getTimestamp(), timestamp);
+  }
+
+  @SuppressWarnings("deprecation") // Allowed Skew is deprecated for users, but must be respected
+  private void checkTimestamp(Instant elemTimestamp, Instant timestamp) {
     Instant lowerBound;
     try {
-      lowerBound = currentElement.getTimestamp().minus(doFn.getAllowedTimestampSkew());
+      lowerBound = elemTimestamp.minus(doFn.getAllowedTimestampSkew());
     } catch (ArithmeticException e) {
       lowerBound = BoundedWindow.TIMESTAMP_MIN_VALUE;
     }
@@ -1585,7 +1720,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                   + "than %s. See the DoFn#getAllowedTimestampSkew() Javadoc for details on "
                   + "changing the allowed skew.",
               timestamp,
-              currentElement.getTimestamp(),
+              elemTimestamp,
               doFn.getAllowedTimestampSkew().getMillis() >= Integer.MAX_VALUE
                   ? doFn.getAllowedTimestampSkew()
                   : PeriodFormat.getDefault().print(doFn.getAllowedTimestampSkew().toPeriod()),
@@ -1880,6 +2015,13 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
               });
     }
 
+    private boolean hasChangedOtel() {
+      io.opentelemetry.context.Context curOtel = io.opentelemetry.context.Context.current();
+      io.opentelemetry.context.Context elemOtel = currentElement.getOpenTelemetryContext();
+      return curOtel != elemOtel
+          && !(curOtel == io.opentelemetry.context.Context.root() && elemOtel == null);
+    }
+
     @Override
     public void output(OutputT output) {
       // Don't need to check timestamp since we can always output using the input timestamp.
@@ -1887,7 +2029,11 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
         throw new IllegalStateException(
             "Attempting to emit an element outside of a @ProcessElement context.");
       }
-      outputTo(mainOutputConsumer, currentElement.withValue(output));
+      if (hasChangedOtel()) {
+        builder(output).output();
+        return;
+      }
+      outputToNonSdf(mainOutputConsumer, currentElement.withValue(output));
     }
 
     @Override
@@ -1897,13 +2043,33 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       if (consumer == null) {
         throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
       }
+      if (hasChangedOtel()) {
+        outputToNonSdf(consumer, WindowedValues.builder(currentElement).withValue(output).build());
+        return;
+      }
       // Don't need to check timestamp since we can always output using the input timestamp.
-      outputTo(consumer, currentElement.withValue(output));
+      outputToNonSdf(consumer, currentElement.withValue(output));
     }
 
     @Override
     public void outputWithTimestamp(OutputT output, Instant timestamp) {
-      builder(output).setValue(output).setTimestamp(timestamp).output();
+      checkTimestamp(timestamp);
+      if (hasChangedOtel()) {
+        builder(output).setValue(output).setTimestamp(timestamp).output();
+        return;
+      }
+      outputToNonSdf(
+          mainOutputConsumer,
+          WindowedValues.of(
+              output,
+              timestamp,
+              currentElement.getWindows(),
+              currentElement.getPaneInfo(),
+              currentElement.getRecordId(),
+              currentElement.getRecordOffset(),
+              currentElement.causedByDrain(),
+              currentElement.getOpenTelemetryContext(),
+              currentElement.getValueKind()));
     }
 
     @Override
@@ -1923,10 +2089,22 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       if (consumer == null) {
         throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
       }
-      outputTo(
+      io.opentelemetry.context.Context otelToUse =
+          hasChangedOtel()
+              ? io.opentelemetry.context.Context.current()
+              : currentElement.getOpenTelemetryContext();
+      outputToNonSdf(
           consumer,
           WindowedValues.of(
-              output, timestamp, currentElement.getWindows(), currentElement.getPaneInfo()));
+              output,
+              timestamp,
+              currentElement.getWindows(),
+              currentElement.getPaneInfo(),
+              currentElement.getRecordId(),
+              currentElement.getRecordOffset(),
+              currentElement.causedByDrain(),
+              otelToUse,
+              currentElement.getValueKind()));
     }
 
     @Override
@@ -2106,6 +2284,17 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                   mainOutputSchemaCoder.getFromRowFunction();
 
               @Override
+              public void output(Row value) {
+                ProcessBundleContextBase.this.output(fromRowFunction.apply(value));
+              }
+
+              @Override
+              public void outputWithTimestamp(Row value, Instant timestamp) {
+                ProcessBundleContextBase.this.outputWithTimestamp(
+                    fromRowFunction.apply(value), timestamp);
+              }
+
+              @Override
               public OutputBuilder<Row> builder(Row value) {
                 return WindowedValues.builder(currentElement)
                     .withValue(value)
@@ -2141,6 +2330,16 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
             }
             return new OutputReceiver<T>() {
               @Override
+              public void output(T value) {
+                ProcessBundleContextBase.this.output(tag, value);
+              }
+
+              @Override
+              public void outputWithTimestamp(T value, Instant timestamp) {
+                ProcessBundleContextBase.this.outputWithTimestamp(tag, value, timestamp);
+              }
+
+              @Override
               public OutputBuilder<T> builder(T value) {
                 return WindowedValues.builder(currentElement)
                     .withValue(value)
@@ -2172,6 +2371,17 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
             return new OutputReceiver<Row>() {
               private SerializableFunction<Row, T> fromRowFunction =
                   ((SchemaCoder) outputCoder).getFromRowFunction();
+
+              @Override
+              public void output(Row value) {
+                ProcessBundleContextBase.this.output(tag, fromRowFunction.apply(value));
+              }
+
+              @Override
+              public void outputWithTimestamp(Row value, Instant timestamp) {
+                ProcessBundleContextBase.this.outputWithTimestamp(
+                    tag, fromRowFunction.apply(value), timestamp);
+              }
 
               @Override
               public OutputBuilder<Row> builder(Row value) {

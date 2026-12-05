@@ -28,11 +28,14 @@ import com.google.api.services.dataflow.model.Source;
 import com.google.api.services.dataflow.model.WriteInstruction;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import org.apache.beam.runners.core.ElementByteSizeObservable;
 import org.apache.beam.runners.core.SplittableParDoViaKeyedWorkItems.ProcessFn;
+import org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions;
 import org.apache.beam.runners.dataflow.util.CloudObject;
 import org.apache.beam.runners.dataflow.util.CloudObjects;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
@@ -59,6 +62,7 @@ import org.apache.beam.runners.dataflow.worker.util.common.worker.ParDoOperation
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ReadOperation;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Receiver;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Sink;
+import org.apache.beam.runners.dataflow.worker.util.common.worker.StageTrampoline;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.WriteOperation;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
@@ -140,9 +144,12 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
 
     // Collect all the operations within the network and attach all the operations as receivers
     // to preceding output receivers.
+    List<Node> topoOrder = new ArrayList<>();
+    for (Node node : Networks.topologicalOrder(network)) {
+      topoOrder.add(node);
+    }
     List<Operation> topoSortedOperations = new ArrayList<>();
-    for (OperationNode node :
-        Iterables.filter(Networks.topologicalOrder(network), OperationNode.class)) {
+    for (OperationNode node : Iterables.filter(topoOrder, OperationNode.class)) {
       topoSortedOperations.add(node.getOperation());
 
       for (OutputReceiverNode predecessor :
@@ -155,8 +162,168 @@ public class IntrinsicMapTaskExecutorFactory implements DataflowMapTaskExecutorF
       LOG.info("Map task network: {}", Networks.toDot(network));
     }
 
-    return IntrinsicMapTaskExecutor.withSharedCounterSet(
-        topoSortedOperations, counterSet, executionContext.getExecutionStateTracker());
+    IntrinsicMapTaskExecutor executor =
+        IntrinsicMapTaskExecutor.withSharedCounterSet(
+            topoSortedOperations, counterSet, executionContext.getExecutionStateTracker());
+    installStageTrampolineIfNeeded(network, topoOrder, topoSortedOperations, executor, options);
+    return executor;
+  }
+
+  static final int DEFAULT_TRAMPOLINE_FUSION_THRESHOLD = 90;
+  private static final String TRAMPOLINE_THRESHOLD_PREFIX = "trampoline_fusion_threshold=";
+  private static final String DISABLE_TRAMPOLINE_EXPERIMENT = "disable_fusion_trampoline";
+
+  static int resolveTrampolineThreshold(PipelineOptions options) {
+    List<String> experiments = options.as(DataflowPipelineDebugOptions.class).getExperiments();
+    if (experiments != null) {
+      if (experiments.contains(DISABLE_TRAMPOLINE_EXPERIMENT)) {
+        return 0;
+      }
+      for (String exp : experiments) {
+        if (exp != null && exp.startsWith(TRAMPOLINE_THRESHOLD_PREFIX)) {
+          return Integer.parseInt(exp.substring(TRAMPOLINE_THRESHOLD_PREFIX.length()));
+        }
+      }
+    }
+    return DEFAULT_TRAMPOLINE_FUSION_THRESHOLD;
+  }
+
+  @SuppressWarnings("nullness")
+  private static void installStageTrampolineIfNeeded(
+      Network<Node, Edge> network,
+      List<Node> topoOrder,
+      List<Operation> topoSortedOperations,
+      IntrinsicMapTaskExecutor executor,
+      PipelineOptions options) {
+    int threshold = resolveTrampolineThreshold(options);
+    if (threshold <= 0) {
+      return;
+    }
+
+    Map<Node, Integer> depthAtNode = new HashMap<>(topoOrder.size() * 2);
+    List<OutputReceiver> cutReceivers = new ArrayList<>();
+
+    for (Node node : topoOrder) {
+      if (node instanceof OperationNode) {
+        OperationNode opNode = (OperationNode) node;
+        Operation op = opNode.getOperation();
+        int inDepth = 0;
+        for (Node pred : network.predecessors(node)) {
+          Integer d = depthAtNode.get(pred);
+          if (d != null && d > inDepth) {
+            inDepth = d;
+          }
+        }
+        depthAtNode.put(node, inDepth + estimateOperationFrameWeight(op));
+      } else if (node instanceof OutputReceiverNode) {
+        OutputReceiverNode outNode = (OutputReceiverNode) node;
+        int producerDepth = 0;
+        boolean producerIsFlatten = false;
+        for (Node pred : network.predecessors(outNode)) {
+          Integer d = depthAtNode.get(pred);
+          if (d != null && d > producerDepth) {
+            producerDepth = d;
+          }
+          if (pred instanceof OperationNode
+              && ((OperationNode) pred).getOperation() instanceof FlattenOperation) {
+            producerIsFlatten = true;
+          }
+        }
+        if (producerIsFlatten) {
+          // Never cut immediately after Flatten so predecessor OutputReceiver lazy byte observers
+          // remain atomic across Flatten into the consuming operation.
+          depthAtNode.put(outNode, producerDepth + 1);
+        } else {
+          int edgeWeight = network.outDegree(outNode) > 1 ? 2 : 1;
+          int consumerWeight = maxNonFlattenConsumerWeight(network, outNode);
+          if (consumerWeight > 0
+              && !isWriteOnlyEdge(network, outNode)
+              && producerDepth + edgeWeight + consumerWeight > threshold) {
+            cutReceivers.add(outNode.getOutputReceiver());
+            depthAtNode.put(outNode, 1);
+          } else {
+            depthAtNode.put(outNode, producerDepth + edgeWeight);
+          }
+        }
+      }
+    }
+
+    if (cutReceivers.isEmpty()) {
+      return;
+    }
+
+    StageTrampoline trampoline = new StageTrampoline(cutReceivers);
+    executor.setStageTrampoline(trampoline);
+    for (Operation op : topoSortedOperations) {
+      if (op instanceof ReadOperation) {
+        ((ReadOperation) op).setStageTrampoline(trampoline);
+      } else if (op instanceof ParDoOperation) {
+        try {
+          ParDoFn fn = ((ParDoOperation) op).getFn();
+          if (fn instanceof BatchModeUngroupingParDoFn) {
+            ((BatchModeUngroupingParDoFn<?, ?>) fn).setStageTrampoline(trampoline);
+          }
+        } catch (Exception ignored) {
+          // ParDoOperation.getFn() simply returns the field
+        }
+      }
+    }
+  }
+
+  private static int maxNonFlattenConsumerWeight(
+      Network<Node, Edge> network, OutputReceiverNode outNode) {
+    int maxWeight = 0;
+    for (Node succ : network.successors(outNode)) {
+      if (succ instanceof OperationNode) {
+        Operation op = ((OperationNode) succ).getOperation();
+        if (op instanceof FlattenOperation) {
+          for (Node flatOut : network.successors(succ)) {
+            if (flatOut instanceof OutputReceiverNode) {
+              maxWeight =
+                  Math.max(
+                      maxWeight,
+                      maxNonFlattenConsumerWeight(network, (OutputReceiverNode) flatOut));
+            }
+          }
+        } else {
+          maxWeight = Math.max(maxWeight, estimateOperationFrameWeight(op));
+        }
+      }
+    }
+    return maxWeight;
+  }
+
+  private static boolean isWriteOnlyEdge(Network<Node, Edge> network, OutputReceiverNode outNode) {
+    boolean sawWrite = false;
+    for (Node succ : network.successors(outNode)) {
+      if (!(succ instanceof OperationNode)
+          || !(((OperationNode) succ).getOperation() instanceof WriteOperation)) {
+        return false;
+      }
+      sawWrite = true;
+    }
+    return sawWrite;
+  }
+
+  private static int estimateOperationFrameWeight(Operation op) {
+    if (op instanceof FlattenOperation) {
+      return 1;
+    }
+    if (op instanceof ReadOperation || op instanceof WriteOperation) {
+      return 2;
+    }
+    if (op instanceof ParDoOperation) {
+      try {
+        ParDoFn fn = ((ParDoOperation) op).getFn();
+        if (fn instanceof FastStatelessParDoFn) {
+          return ((FastStatelessParDoFn<?, ?>) fn).estimatedFrameWeight();
+        }
+      } catch (Exception ignored) {
+        // fall through
+      }
+      return 8;
+    }
+    return 6;
   }
 
   /**
