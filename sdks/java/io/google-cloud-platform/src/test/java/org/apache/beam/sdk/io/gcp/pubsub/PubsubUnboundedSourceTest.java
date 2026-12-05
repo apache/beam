@@ -185,6 +185,43 @@ public class PubsubUnboundedSourceTest {
   }
 
   @Test
+  public void maxInFlightHoldsBackPulls() throws Exception {
+    // One more message than a pull returns, so reading them all takes two pulls.
+    int n = 1001;
+    List<IncomingMessage> incoming = new ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      incoming.add(
+          IncomingMessage.of(
+              com.google.pubsub.v1.PubsubMessage.newBuilder()
+                  .setData(ByteString.copyFromUtf8(String.format("data_%d", i)))
+                  .build(),
+              TIMESTAMP,
+              0,
+              String.format("ackid_%d", i),
+              String.format("recordid_%d", i)));
+    }
+    setupOneMessage(incoming);
+    PubsubOptions options = p.getOptions().as(PubsubOptions.class);
+    options.setPubsubReadMaxInFlight(1);
+    PubsubReader reader = primSource.createReader(options, null);
+
+    // The first pull returns a full batch.
+    assertTrue(reader.start());
+    for (int i = 1; i < n - 1; i++) {
+      assertTrue(reader.advance());
+    }
+    // The first batch is still unacked, so the reader doesn't pull the last message.
+    assertFalse(reader.advance());
+
+    // Once the checkpoint acks the first batch, the reader pulls again.
+    reader.getCheckpointMark().finalizeCheckpoint();
+    assertTrue(reader.advance());
+    assertFalse(reader.advance());
+    reader.getCheckpointMark().finalizeCheckpoint();
+    reader.close();
+  }
+
+  @Test
   public void extendAck() throws Exception {
     setupOneMessage();
     PubsubReader reader = primSource.createReader(p.getOptions(), null);
@@ -419,6 +456,15 @@ public class PubsubUnboundedSourceTest {
     }
 
     assertThat(splits.get(0).subscriptionPath, not(nullValue()));
+  }
+
+  @Test
+  public void splitScalesOutByPubsubReadScaleOut() throws Exception {
+    setupOneMessage(ImmutableList.of());
+    PubsubOptions options = PipelineOptionsFactory.create().as(PubsubOptions.class);
+    options.setPubsubReadScaleOut(1);
+    List<PubsubSource> splits = primSource.split(3, options);
+    assertThat(splits, hasSize(3));
   }
 
   @Test

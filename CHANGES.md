@@ -99,6 +99,7 @@
 * Upgraded Iceberg dependency to 1.12.0 ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` now emits Debezium transaction metadata with `provide.transaction.metadata=true` (Python/Go via `connection_properties`) ([#40784](https://github.com/apache/beam/issues/40784)).
 * (Python) Made `beam.managed.ICEBERG_CDC` public, for reading an Iceberg table's inserts, updates and deletes with `beam.managed.Read` ([#41654](https://github.com/apache/beam/pull/41654)).
+* (Java) PubsubIO: the unbounded source's reader count per split and its cap on unacked messages per reader can now be set with the `pubsubReadScaleOut` (default 4) and `pubsubReadMaxInFlight` (default 20000) pipeline options. They have no effect on Dataflow, which replaces this source with its own Pub/Sub read ([#41940](https://github.com/apache/beam/issues/41940)).
 * (Java) `HL7v2Message` now exposes the parsed content of an HL7v2 message through `getParsedData()`, so HL7v2IO users who do not use schematized parsing can read it ([#20452](https://github.com/apache/beam/issues/20452)).
 * (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) can emit each committed batch's mutation count and commit timestamp on a `write_results` output (`emit_write_results`), and now accepts `priority`, `max_commit_delay_millis`, `transaction_tag` and `exclude_txn_from_change_streams` ([#22480](https://github.com/apache/beam/issues/22480)).
 
