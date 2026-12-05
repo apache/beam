@@ -19,8 +19,7 @@
 # pytype: skip-file
 
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that

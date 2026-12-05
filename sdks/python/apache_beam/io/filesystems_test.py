@@ -26,8 +26,7 @@ import os
 import shutil
 import tempfile
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io import localfilesystem
 from apache_beam.io.aws import s3filesystem

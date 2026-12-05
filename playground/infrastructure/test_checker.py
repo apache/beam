@@ -14,8 +14,8 @@
 # limitations under the License.
 
 from pathlib import PurePath
+from unittest import mock
 
-import mock
 import pytest
 
 import checker

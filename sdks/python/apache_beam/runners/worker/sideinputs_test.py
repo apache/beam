@@ -22,8 +22,7 @@
 import logging
 import time
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.coders import observable
 from apache_beam.runners.worker import sideinputs

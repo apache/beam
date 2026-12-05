@@ -19,8 +19,7 @@
 # pytype: skip-file
 
 import unittest
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 import apache_beam.transforms as ptransform

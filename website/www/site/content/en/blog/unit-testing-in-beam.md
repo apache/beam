@@ -154,13 +154,9 @@ with beam.Pipeline() as p3:
 This test checks whether the API response is a record of the wrong length and throws the expected error if the test fails.
 
 ```python
-!pip install mock  # Install the 'mock' module.
-```
-```python
 # Import the mock package for mocking functionality.
 from unittest.mock import Mock,patch
 # from MyApiCall import get_data
-import mock
 
 
 # MyApiCall is a function that calls get_data to fetch some data by using an API call.

@@ -20,9 +20,9 @@
 # pytype: skip-file
 
 import unittest
+from unittest import mock
 
 import apache_beam as beam
-import mock
 from apache_beam.io import iobase
 from apache_beam.io import range_trackers
 from apache_beam.io.concat_source import ConcatSource

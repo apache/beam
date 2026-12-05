@@ -23,8 +23,7 @@
 import json
 import os
 import unittest
-
-from mock import patch
+from unittest.mock import patch
 
 import apache_beam as beam
 from apache_beam.io import fileio

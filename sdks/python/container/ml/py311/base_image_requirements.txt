@@ -140,7 +140,6 @@ mdurl==0.1.2
 memray==1.19.3
 ml_dtypes==0.7.0
 mmh3==5.3.1
-mock==5.2.0
 more-itertools==11.2.1
 mpmath==1.3.0
 multidict==7.2.1

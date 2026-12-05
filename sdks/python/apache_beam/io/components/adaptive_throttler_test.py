@@ -18,8 +18,7 @@
 # pytype: skip-file
 
 import unittest
-
-from mock import patch
+from unittest.mock import patch
 
 from apache_beam.io.components.adaptive_throttler import AdaptiveThrottler
 

@@ -17,9 +17,8 @@
 # pytype: skip-file
 
 import unittest
-
-from mock import call
-from mock import patch
+from unittest.mock import call
+from unittest.mock import patch
 
 import apache_beam as beam
 from apache_beam.runners.portability import expansion_service

@@ -17,8 +17,7 @@ otherwise, test on pure python module
 # pytype: skip-file
 
 import unittest
-
-from mock import Mock
+from unittest.mock import Mock
 
 from apache_beam.transforms import DataflowDistributionCounter
 

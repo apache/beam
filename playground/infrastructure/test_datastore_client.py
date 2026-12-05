@@ -13,11 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from unittest.mock import MagicMock, ANY
+from unittest import mock
+from unittest.mock import MagicMock, ANY, call
 
-import mock
 import pytest
-from mock.mock import call
 from google.cloud import datastore
 
 from config import Origin, Config

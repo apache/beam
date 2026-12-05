@@ -17,9 +17,9 @@
 import collections
 import logging
 import typing
-import unittest.mock
+import unittest
+from unittest import mock
 
-import mock
 import numpy as np
 
 import apache_beam as beam

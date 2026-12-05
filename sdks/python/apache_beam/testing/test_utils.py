@@ -104,8 +104,8 @@ def patch_retry(testcase, module):
       clock and logger in test.
   """
   # Import mock here to avoid execution time errors for other utilities
-  from mock import Mock
-  from mock import patch
+  from unittest.mock import Mock
+  from unittest.mock import patch
 
   real_retry_with_exponential_backoff = retry.with_exponential_backoff
 

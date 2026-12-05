@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import mock
+from unittest import mock
+from unittest.mock import AsyncMock
+
 import pytest
-from mock.mock import AsyncMock
 
 from api.v1.api_pb2 import (
     SDK_JAVA,

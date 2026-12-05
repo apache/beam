@@ -22,9 +22,9 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import fastavro
-import mock
 
 import apache_beam as beam
 from apache_beam.coders.row_coder import RowCoder

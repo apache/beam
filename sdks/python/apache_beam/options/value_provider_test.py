@@ -21,8 +21,7 @@
 
 import logging
 import unittest
-
-from mock import Mock
+from unittest.mock import Mock
 
 from apache_beam.options.pipeline_options import DebugOptions
 from apache_beam.options.pipeline_options import PipelineOptions
