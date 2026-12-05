@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import ast
 import logging
 import re
 import time
@@ -88,18 +89,59 @@ class MilvusHelpers:
     return {int(idx): float(val) for idx, val in zip(indices, values)}
 
 
+# Constructors allowed in chunk strings; EmbeddableItem is Chunk's repr name.
+_CHUNK_CONSTRUCTORS = {
+    'Chunk': Chunk,
+    'EmbeddableItem': Chunk,
+    'Content': Content,
+    'Embedding': Embedding,
+    'defaultdict': defaultdict,
+}
+
+
+def _chunk_value(node: ast.AST) -> Any:
+  """Builds a value from literals and calls to the allowed constructors.
+
+  Raises ValueError for any other expression.
+  """
+  if isinstance(node, ast.Constant):
+    return node.value
+  if isinstance(node, ast.List):
+    return [_chunk_value(e) for e in node.elts]
+  if isinstance(node, ast.Tuple):
+    return tuple(_chunk_value(e) for e in node.elts)
+  if isinstance(node, ast.Set):
+    return {_chunk_value(e) for e in node.elts}
+  if isinstance(node, ast.Dict) and None not in node.keys:
+    return {
+        _chunk_value(k): _chunk_value(v)
+        for k, v in zip(node.keys, node.values)
+    }
+  if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and
+      isinstance(node.operand, ast.Constant) and
+      type(node.operand.value) in (int, float)):
+    return -node.operand.value
+  if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+      node.func.id in _CHUNK_CONSTRUCTORS and
+      all(kw.arg is not None for kw in node.keywords)):
+    args = list(node.args)
+    factory = []
+    # 'list' is only accepted as the defaultdict factory.
+    if (node.func.id == 'defaultdict' and args and
+        isinstance(args[0], ast.Name) and args[0].id == 'list'):
+      factory, args = [list], args[1:]
+    return _CHUNK_CONSTRUCTORS[node.func.id](
+        *factory,
+        *(_chunk_value(a) for a in args),
+        **{
+            kw.arg: _chunk_value(kw.value)
+            for kw in node.keywords
+        })
+  raise ValueError(f'Unsupported expression: {type(node).__name__}')
+
+
 def parse_chunk_strings(chunk_str_list: list[str]) -> list[Chunk]:
   parsed_chunks = []
-
-  # Define safe globals and disable built-in functions for safety.
-  safe_globals = {
-      'Chunk': Chunk,
-      'Content': Content,
-      'Embedding': Embedding,
-      'defaultdict': defaultdict,
-      'list': list,
-      '__builtins__': {}
-  }
 
   for raw_str in chunk_str_list:
     try:
@@ -107,8 +149,7 @@ def parse_chunk_strings(chunk_str_list: list[str]) -> list[Chunk]:
       cleaned_str = re.sub(
           r"defaultdict\(<class 'list'>", "defaultdict(list", raw_str)
 
-      # Evaluate string in restricted environment.
-      chunk = eval(cleaned_str, safe_globals)  # pylint: disable=eval-used
+      chunk = _chunk_value(ast.parse(cleaned_str, mode='eval').body)
       if isinstance(chunk, Chunk):
         parsed_chunks.append(chunk)
       else:
