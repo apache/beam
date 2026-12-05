@@ -31,6 +31,7 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.junit.Rule;
 import org.junit.Test;
@@ -96,11 +97,17 @@ public class DropFieldsTest {
     pipeline.run();
   }
 
+  private static final Schema FIELD2_SCHEMA = Schema.builder().addStringField("field2").build();
+
+  private static Row field2Row(String field2) {
+    return Row.withSchema(FIELD2_SCHEMA).addValue(field2).build();
+  }
+
   @Test
   @Category(NeedsRunner.class)
   public void testDropNestedField() {
     Schema expectedSchema =
-        Schema.builder().addStringField("string").addStringField("field2").build();
+        Schema.builder().addRowField("nested", FIELD2_SCHEMA).addStringField("string").build();
 
     PCollection<Row> result =
         pipeline
@@ -115,9 +122,9 @@ public class DropFieldsTest {
 
     List<Row> expectedRows =
         Lists.newArrayList(
-            Row.withSchema(expectedSchema).addValues("foo", "one").build(),
-            Row.withSchema(expectedSchema).addValues("foo", "two").build(),
-            Row.withSchema(expectedSchema).addValues("foo", "three").build());
+            Row.withSchema(expectedSchema).addValues(field2Row("one"), "foo").build(),
+            Row.withSchema(expectedSchema).addValues(field2Row("two"), "foo").build(),
+            Row.withSchema(expectedSchema).addValues(field2Row("three"), "foo").build());
 
     PAssert.that(result).containsInAnyOrder(expectedRows);
     pipeline.run();
@@ -126,7 +133,7 @@ public class DropFieldsTest {
   @Test
   @Category(NeedsRunner.class)
   public void testDropNestedFieldKeepingOnlyNested() {
-    Schema expectedSchema = Schema.builder().addStringField("field2").build();
+    Schema expectedSchema = Schema.builder().addRowField("nested", FIELD2_SCHEMA).build();
 
     PCollection<Row> result =
         pipeline
@@ -141,19 +148,59 @@ public class DropFieldsTest {
 
     List<Row> expectedRows =
         Lists.newArrayList(
-            Row.withSchema(expectedSchema).addValue("one").build(),
-            Row.withSchema(expectedSchema).addValue("two").build(),
-            Row.withSchema(expectedSchema).addValue("three").build());
+            Row.withSchema(expectedSchema).addValue(field2Row("one")).build(),
+            Row.withSchema(expectedSchema).addValue(field2Row("two")).build(),
+            Row.withSchema(expectedSchema).addValue(field2Row("three")).build());
     PAssert.that(result).containsInAnyOrder(expectedRows);
     pipeline.run();
   }
 
-  // drop making sure a nested field remains.
+  @Test
+  @Category(NeedsRunner.class)
+  public void testDropNestedFieldKeepsOtherNestedRows() {
+    Schema inputSchema =
+        Schema.builder()
+            .addRowField("a", SIMPLE_SCHEMA)
+            .addRowField("b", SIMPLE_SCHEMA)
+            .addNullableField("c", FieldType.row(SIMPLE_SCHEMA))
+            .build();
+    Schema expectedSchema =
+        Schema.builder()
+            .addRowField("a", FIELD2_SCHEMA)
+            .addRowField("b", SIMPLE_SCHEMA)
+            .addNullableField("c", FieldType.row(FIELD2_SCHEMA))
+            .build();
+
+    PCollection<Row> result =
+        pipeline
+            .apply(
+                Create.of(
+                        Row.withSchema(inputSchema)
+                            .addValues(simpleRow(1, "a1"), simpleRow(2, "b2"), simpleRow(3, "c3"))
+                            .build(),
+                        Row.withSchema(inputSchema)
+                            .addValues(simpleRow(4, "a4"), simpleRow(5, "b5"), null)
+                            .build())
+                    .withRowSchema(inputSchema))
+            .apply(DropFields.fields("a.field1", "c.field1"));
+    assertEquals(expectedSchema, result.getSchema());
+
+    PAssert.that(result)
+        .containsInAnyOrder(
+            Row.withSchema(expectedSchema)
+                .addValues(field2Row("a1"), simpleRow(2, "b2"), field2Row("c3"))
+                .build(),
+            Row.withSchema(expectedSchema)
+                .addValues(field2Row("a4"), simpleRow(5, "b5"), null)
+                .build());
+    pipeline.run();
+  }
 
   @Test
   @Category(NeedsRunner.class)
   public void testDropNestedArrayField() {
-    Schema expectedSchema = Schema.builder().addArrayField("field2", FieldType.STRING).build();
+    Schema expectedSchema =
+        Schema.builder().addArrayField("array", FieldType.row(FIELD2_SCHEMA)).build();
 
     PCollection<Row> result =
         pipeline
@@ -168,10 +215,41 @@ public class DropFieldsTest {
 
     List<Row> expectedRows =
         Lists.newArrayList(
-            Row.withSchema(expectedSchema).addArray("one1", "one2").build(),
-            Row.withSchema(expectedSchema).addArray("two1", "two2").build(),
-            Row.withSchema(expectedSchema).addArray("three1", "three2").build());
+            Row.withSchema(expectedSchema).addArray(field2Row("one1"), field2Row("one2")).build(),
+            Row.withSchema(expectedSchema).addArray(field2Row("two1"), field2Row("two2")).build(),
+            Row.withSchema(expectedSchema)
+                .addArray(field2Row("three1"), field2Row("three2"))
+                .build());
     PAssert.that(result).containsInAnyOrder(expectedRows);
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testDropNestedMapField() {
+    Schema inputSchema =
+        Schema.builder().addMapField("map", FieldType.STRING, FieldType.row(SIMPLE_SCHEMA)).build();
+    Schema expectedSchema =
+        Schema.builder().addMapField("map", FieldType.STRING, FieldType.row(FIELD2_SCHEMA)).build();
+
+    PCollection<Row> result =
+        pipeline
+            .apply(
+                Create.of(
+                        Row.withSchema(inputSchema)
+                            .addValue(
+                                ImmutableMap.of(
+                                    "k1", simpleRow(1, "one"), "k2", simpleRow(2, "two")))
+                            .build())
+                    .withRowSchema(inputSchema))
+            .apply(DropFields.fields("map{}.field1"));
+    assertEquals(expectedSchema, result.getSchema());
+
+    PAssert.that(result)
+        .containsInAnyOrder(
+            Row.withSchema(expectedSchema)
+                .addValue(ImmutableMap.of("k1", field2Row("one"), "k2", field2Row("two")))
+                .build());
     pipeline.run();
   }
 

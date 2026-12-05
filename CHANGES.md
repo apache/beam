@@ -167,6 +167,7 @@
 
 ## Bugfixes
 
+* (Java) `DropFields` no longer moves the remaining fields of a nested row to the top level when some of its fields are dropped. For example, dropping `nested.a` from a row with fields `nested.a` and `nested.b` now yields a row with field `nested.b` instead of `b`. This changes the output schema of pipelines that drop nested fields ([#21640](https://github.com/apache/beam/issues/21640)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
