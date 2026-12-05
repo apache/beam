@@ -407,6 +407,22 @@ class TransformContext(object):
       common_urns.coders.CUSTOM_WINDOW.urn,
   ])
 
+  @classmethod
+  def known_coder_urns(cls,
+                       components: beam_runner_api_pb2.Components) -> set[str]:
+    """Returns the coder URNs the runner can decode for these components.
+
+    Coders with any other URN are treated as opaque bytes by the runner.
+    """
+    return set.union(
+        # Those which are required.
+        cls._REQUIRED_CODER_URNS,
+        # Those common coders which are understood by many environments.
+        cls._COMMON_CODER_URNS.intersection(
+            *(
+                set(env.capabilities)
+                for env in components.environments.values())))
+
   def __init__(
       self,
       components,  # type: beam_runner_api_pb2.Components
@@ -417,14 +433,7 @@ class TransformContext(object):
     self.known_runner_urns = known_runner_urns
     self.runner_only_urns = known_runner_urns - frozenset(
         [common_urns.primitives.FLATTEN.urn])
-    self._known_coder_urns = set.union(
-        # Those which are required.
-        self._REQUIRED_CODER_URNS,
-        # Those common coders which are understood by many environments.
-        self._COMMON_CODER_URNS.intersection(
-            *(
-                set(env.capabilities)
-                for env in self.components.environments.values())))
+    self._known_coder_urns = self.known_coder_urns(components)
     self.use_state_iterables = use_state_iterables
     self.is_drain = is_drain
     # ok to pass None for context because BytesCoder has no components
