@@ -74,7 +74,8 @@ public class TriggerStateMachineRunner<W extends BoundedWindow> {
     this.rootTrigger = rootTrigger;
     this.contextFactory = contextFactory;
     this.useNewWindowOptimization = useNewWindowOptimization;
-    this.finishedSetNeeded = useNewWindowOptimization || !canElideFinishedSet(rootTrigger);
+    this.finishedSetNeeded =
+        useNewWindowOptimization || !rootTrigger.getSpec().canElideFinishedBits();
   }
 
   private FinishedTriggersBitSet readFinishedBits(ValueState<BitSet> state) {
@@ -236,51 +237,5 @@ public class TriggerStateMachineRunner<W extends BoundedWindow> {
     // Don't need to clone, because we'll be clearing the finished bits anyways.
     FinishedTriggers finishedSet = readFinishedBits(state.access(FINISHED_BITS_TAG));
     rootTrigger.invokeClear(contextFactory.base(window, timers, rootTrigger, finishedSet));
-  }
-
-  private static boolean canElideFinishedSet(ExecutableTriggerStateMachine trigger) {
-    TriggerStateMachine spec = trigger.getSpec();
-    if (neverTracksFinishedBits(spec)) {
-      return true;
-    }
-    if (spec instanceof RepeatedlyStateMachine) {
-      return canElideRepeatedSubtree(trigger.subTriggers().get(0));
-    }
-    return false;
-  }
-
-  private static boolean canElideRepeatedSubtree(ExecutableTriggerStateMachine trigger) {
-    if (isOnceStyleTrigger(trigger)) {
-      return true;
-    }
-    if (trigger.getSpec() instanceof RepeatedlyStateMachine) {
-      return canElideRepeatedSubtree(trigger.subTriggers().get(0));
-    }
-    return false;
-  }
-
-  private static boolean isOnceStyleTrigger(ExecutableTriggerStateMachine trigger) {
-    TriggerStateMachine spec = trigger.getSpec();
-    if (spec instanceof AfterPaneStateMachine
-        || spec instanceof AfterDelayFromFirstElementStateMachine
-        || spec instanceof AfterWatermarkStateMachine.FromEndOfWindow
-        || neverTracksFinishedBits(spec)) {
-      return true;
-    }
-    if (spec instanceof AfterFirstStateMachine || spec instanceof AfterAllStateMachine) {
-      for (ExecutableTriggerStateMachine subTrigger : trigger.subTriggers()) {
-        if (!isOnceStyleTrigger(subTrigger)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    return false;
-  }
-
-  private static boolean neverTracksFinishedBits(TriggerStateMachine spec) {
-    return spec instanceof DefaultTriggerStateMachine
-        || spec instanceof NeverStateMachine
-        || spec instanceof ReshuffleTriggerStateMachine;
   }
 }

@@ -266,6 +266,11 @@ public class AfterWatermarkStateMachine {
       super(null);
     }
 
+    @Override
+    public boolean isOnceStyle() {
+      return true;
+    }
+
     /**
      * Creates a new {@code Trigger} like the this, except that it fires repeatedly whenever the
      * given {@code Trigger} fires before the watermark has passed the end of the window.
