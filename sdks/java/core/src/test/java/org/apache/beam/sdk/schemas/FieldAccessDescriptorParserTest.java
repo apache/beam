@@ -17,7 +17,12 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.junit.Assert.assertThrows;
+
 import org.apache.beam.sdk.schemas.parser.FieldAccessDescriptorParser;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Test;
 
 /** Tests for {@link FieldAccessDescriptorParser}. */
@@ -25,5 +30,26 @@ public class FieldAccessDescriptorParserTest {
   @Test
   public void testSmoke() {
     FieldAccessDescriptorParser.parse("a.b[][*].c.*");
+  }
+
+  @Test
+  public void testInvalidTokenThrowsIllegalArgumentException() {
+    IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("\""));
+    assertThat(e.getMessage(), containsString("Invalid field access expression '\"'"));
+  }
+
+  @Test
+  public void testIncompleteExpressionThrowsIllegalArgumentException() {
+    IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a."));
+    assertThat(e.getMessage(), containsString("Invalid field access expression 'a.'"));
+  }
+
+  @Test
+  public void testWithFieldNamesAsInvalidExpressionThrowsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FieldAccessDescriptor.withFieldNamesAs(ImmutableMap.of("\"", "\"")));
   }
 }
