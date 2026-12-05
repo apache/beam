@@ -31,7 +31,6 @@ import java.net.URLClassLoader;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -978,9 +977,7 @@ public class JdbcIO {
           PreparedStatement statement =
               conn.prepareStatement(
                   query, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-        ResultSetMetaData metadata =
-            checkStateNotNull(statement.getMetaData(), "could not get statement metadata");
-        return SchemaUtil.toBeamSchema(metadata);
+        return SchemaUtil.toBeamSchema(statement);
       } catch (SQLException e) {
         throw new BeamSchemaInferenceException("Failed to infer Beam schema", e);
       }
@@ -2540,9 +2537,7 @@ public class JdbcIO {
               checkStateNotNull(getDataSourceProviderFn()).apply(null).getConnection();
           PreparedStatement statement =
               connection.prepareStatement(String.format("SELECT * FROM %s", getTable()))) {
-        ResultSetMetaData metadata =
-            checkStateNotNull(statement.getMetaData(), "could not get statement metadata");
-        tableSchema = SchemaUtil.toBeamSchema(metadata);
+        tableSchema = SchemaUtil.toBeamSchema(statement);
       } catch (SQLException e) {
         throw new RuntimeException("Error while determining columns from table: " + getTable(), e);
       }

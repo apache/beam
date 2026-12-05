@@ -38,6 +38,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.Serializable;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.Charset;
@@ -49,6 +51,7 @@ import java.sql.JDBCType;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -124,6 +127,14 @@ public class JdbcIOTest implements Serializable {
       DataSourceConfiguration.create(
           "org.apache.derby.jdbc.EmbeddedDriver", "jdbc:derby:memory:testDB;create=true");
   private static final DataSource DATA_SOURCE = DATA_SOURCE_CONFIGURATION.buildDatasource();
+
+  /**
+   * A data source whose prepared statements don't support {@link PreparedStatement#getMetaData()},
+   * like those of the Hive JDBC driver.
+   */
+  private static final DataSource DATA_SOURCE_WITHOUT_STATEMENT_METADATA =
+      withoutStatementMetadata(DataSource.class, DATA_SOURCE);
+
   private static final int EXPECTED_ROW_COUNT = 1000;
   private static final String READ_TABLE_NAME = DatabaseTestHelper.getTestTableName("UT_READ");
 
@@ -981,6 +992,93 @@ public class JdbcIOTest implements Serializable {
     } finally {
       DatabaseTestHelper.deleteTable(DATA_SOURCE, writeTableName);
     }
+  }
+
+  @Test
+  public void testReadRowsWithoutStatementMetadata() {
+    SerializableFunction<Void, DataSource> dataSourceProvider =
+        ignored -> DATA_SOURCE_WITHOUT_STATEMENT_METADATA;
+    PCollection<Row> rows =
+        pipeline.apply(
+            JdbcIO.readRows()
+                .withDataSourceProviderFn(dataSourceProvider)
+                .withQuery(
+                    String.format(
+                        "select name,id from %s where name = '%s'",
+                        READ_TABLE_NAME, TestRow.getNameForSeed(1))));
+
+    Schema expectedSchema =
+        Schema.of(
+            Schema.Field.of("NAME", LogicalTypes.variableLengthString(JDBCType.VARCHAR, 500))
+                .withNullable(true),
+            Schema.Field.of("ID", Schema.FieldType.INT32).withNullable(true));
+    assertEquals(expectedSchema, rows.getSchema());
+
+    PAssert.that(rows)
+        .containsInAnyOrder(
+            ImmutableList.of(Row.withSchema(expectedSchema).addValues("Testval1", 1).build()));
+    pipeline.run();
+  }
+
+  @Test
+  public void testWriteWithoutPreparedStatementWithoutStatementMetadata() throws Exception {
+    SerializableFunction<Void, DataSource> dataSourceProvider =
+        ignored -> DATA_SOURCE_WITHOUT_STATEMENT_METADATA;
+    Schema schema =
+        Schema.of(
+            Schema.Field.of("name", Schema.FieldType.STRING),
+            Schema.Field.of("id", Schema.FieldType.INT32));
+
+    String tableName = DatabaseTestHelper.getTestTableName("UT_WRITE_NO_METADATA");
+    DatabaseTestHelper.createTable(DATA_SOURCE, tableName);
+    try {
+      pipeline
+          .apply(
+              Create.of(
+                  Row.withSchema(schema).addValues("a", 1).build(),
+                  Row.withSchema(schema).addValues("b", 2).build()))
+          .setRowSchema(schema)
+          .apply(
+              JdbcIO.<Row>write()
+                  .withDataSourceProviderFn(dataSourceProvider)
+                  .withBatchSize(10L)
+                  .withTable(tableName));
+      pipeline.run();
+      assertRowCount(DATA_SOURCE, tableName, 2);
+    } finally {
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, tableName);
+    }
+  }
+
+  /**
+   * Wraps a JDBC object, and the connections and prepared statements it creates, so that {@link
+   * PreparedStatement#getMetaData()} is not supported.
+   */
+  @SuppressWarnings("unchecked")
+  private static <T> T withoutStatementMetadata(Class<T> iface, T delegate) {
+    return (T)
+        Proxy.newProxyInstance(
+            JdbcIOTest.class.getClassLoader(),
+            new Class<?>[] {iface},
+            (proxy, method, args) -> {
+              if (iface.equals(PreparedStatement.class) && method.getName().equals("getMetaData")) {
+                throw new SQLFeatureNotSupportedException("Method not supported");
+              }
+              Object result;
+              try {
+                result = method.invoke(delegate, args);
+              } catch (InvocationTargetException e) {
+                throw e.getCause();
+              }
+              if (result instanceof PreparedStatement) {
+                return withoutStatementMetadata(
+                    PreparedStatement.class, (PreparedStatement) result);
+              }
+              if (result instanceof Connection) {
+                return withoutStatementMetadata(Connection.class, (Connection) result);
+              }
+              return result;
+            });
   }
 
   @Test
