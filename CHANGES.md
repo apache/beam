@@ -144,6 +144,7 @@
 * (Python) Datatable support in the XGBoost model handler has been removed. ([#41586](https://github.com/apache/beam/issues/41586)).
 * (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
+* (Java) `ServerFactory.create` now listens on the host in the service descriptor. Java job servers, including Flink and Spark, listen on `localhost` by default. To accept remote connections or use published container ports, use fixed job and artifact ports and set `--job-host=0.0.0.0` ([#41006](https://github.com/apache/beam/pull/41006)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ### Package upgrades
