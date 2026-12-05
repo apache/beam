@@ -101,6 +101,7 @@
 * (Python) Made `beam.managed.ICEBERG_CDC` public, for reading an Iceberg table's inserts, updates and deletes with `beam.managed.Read` ([#41654](https://github.com/apache/beam/pull/41654)).
 * (Java) `HL7v2Message` now exposes the parsed content of an HL7v2 message through `getParsedData()`, so HL7v2IO users who do not use schematized parsing can read it ([#20452](https://github.com/apache/beam/issues/20452)).
 * (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) can emit each committed batch's mutation count and commit timestamp on a `write_results` output (`emit_write_results`), and now accepts `priority`, `max_commit_delay_millis`, `transaction_tag` and `exclude_txn_from_change_streams` ([#22480](https://github.com/apache/beam/issues/22480)).
+* (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) now accepts the batching, retry and host options of the legacy Python Spanner write transforms: `max_batch_size_bytes`, `max_number_mutations`, `max_number_rows`, `grouping_factor`, `commit_deadline_seconds`, `max_cumulative_backoff_seconds`, `host` and `emulator_host` ([#22480](https://github.com/apache/beam/issues/22480)).
 
 ## Improvements
 
