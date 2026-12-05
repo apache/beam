@@ -21,6 +21,7 @@
 
 import collections
 import datetime
+import logging
 import operator
 import os
 import pickle
@@ -2787,6 +2788,25 @@ class DeadLettersTest(unittest.TestCase):
       cls.die(x)
     else:
       return x, bound
+
+  @classmethod
+  def log_and_die_if_negative(cls, x):
+    logging.getLogger(__name__).info('Processing element %s', x)
+    return cls.die_if_negative(x)
+
+  def test_logging(self):
+    with self.assertLogs(level='INFO') as logs:
+      with TestPipeline() as p:
+        good, bad = (
+            p
+            | beam.Create([-1, 10])
+            | beam.Map(self.log_and_die_if_negative).with_exception_handling(
+                use_subprocess=self.use_subprocess))
+        assert_that(good, equal_to([10]), label='CheckGood')
+        assert_that(bad | beam.Keys(), equal_to([-1]), label='CheckBad')
+    messages = [record.getMessage() for record in logs.records]
+    self.assertIn('Processing element 10', messages)
+    self.assertIn('Processing element -1', messages)
 
   def test_error_messages(self):
     with TestPipeline() as p:

@@ -24,6 +24,8 @@ import concurrent.futures.process
 import copy
 import inspect
 import logging
+import logging.handlers
+import multiprocessing
 import random
 import sys
 import time
@@ -2662,6 +2664,17 @@ class _MaybePValueWithErrors(object):
       return self._pvalue
 
 
+_SUBPROCESS_LOG_POLL_INTERVAL_SECS = 0.1
+
+
+class _SubprocessLogHandler(logging.handlers.QueueHandler):
+  """Sends log records from a subprocess back to the parent process."""
+  def enqueue(self, record):
+    # A SimpleQueue, unlike a multiprocessing.Queue, writes the record before
+    # returning rather than in a background thread.
+    self.queue.put(record)
+
+
 class _SubprocessDoFn(DoFn):
   """Process method run in a subprocess, turning hard crashes into exceptions.
   """
@@ -2698,27 +2711,75 @@ class _SubprocessDoFn(DoFn):
   def _call_remote(self, method, *args, **kwargs):
     if self._pool is None:
       for attempt in range(3):
-        self._pool = concurrent.futures.ProcessPoolExecutor(1)
+        self._start_pool()
         try:
-          self._pool.submit(self._remote_init, self._serialized_fn).result()
+          self._wait_for(
+              self._pool.submit(self._remote_init, self._serialized_fn))
           break
         except concurrent.futures.process.BrokenProcessPool:
           self._terminate_pool()
           if attempt == 2:
             raise
     try:
-      return self._pool.submit(method, *args, **kwargs).result(
+      return self._wait_for(
+          self._pool.submit(method, *args, **kwargs),
           self._timeout if method == self._remote_process else None)
-    except (concurrent.futures.process.BrokenProcessPool,
-            TimeoutError,
-            concurrent.futures._base.TimeoutError):
+    except (concurrent.futures.process.BrokenProcessPool, TimeoutError):
       self._terminate_pool()
       raise
+
+  def _start_pool(self):
+    # Log records emitted in the subprocess are sent back over this queue and
+    # re-emitted here, as the subprocess can't use the worker's log handlers
+    # (e.g. the Fn API logging channel does not survive a fork).
+    context = multiprocessing.get_context()
+    self._log_queue = context.SimpleQueue()
+    self._pool = concurrent.futures.ProcessPoolExecutor(
+        1,
+        mp_context=context,
+        initializer=_SubprocessDoFn._remote_init_logging,
+        initargs=(self._log_queue, logging.getLogger().getEffectiveLevel()))
+
+  def _wait_for(self, future, timeout=None):
+    """Waits for the result of future, forwarding any subprocess logs.
+
+    Logs are forwarded from this thread, rather than a background one, so that
+    they are attributed to the bundle and transform currently being processed.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+      self._forward_logs()
+      wait = _SUBPROCESS_LOG_POLL_INTERVAL_SECS
+      if deadline is not None:
+        wait = max(0, min(wait, deadline - time.monotonic()))
+      try:
+        result = future.result(wait)
+      except TimeoutError:
+        if future.done() or (deadline is not None and
+                             time.monotonic() >= deadline):
+          raise
+        continue
+      except BaseException:
+        self._forward_logs()
+        raise
+      # Records are written synchronously in the subprocess, so all logs
+      # emitted by this call are available by the time its result is.
+      self._forward_logs()
+      return result
+
+  def _forward_logs(self):
+    log_queue = getattr(self, '_log_queue', None)
+    while log_queue is not None and not log_queue.empty():
+      record = log_queue.get()
+      logger = logging.getLogger(record.name)
+      if logger.isEnabledFor(record.levelno):
+        logger.handle(record)
 
   def _terminate_pool(self):
     """Forcibly terminate the pool, not leaving any live subprocesses."""
     pool = self._pool
     self._pool = None
+    log_queue, self._log_queue = self._log_queue, None
     processes = list(pool._processes.values())
     pool.shutdown(wait=False)
     for p in processes:
@@ -2728,10 +2789,26 @@ class _SubprocessDoFn(DoFn):
     for p in processes:
       if p.is_alive():
         p.terminate()
+    log_queue.close()
 
   # These are classmethods to avoid picking the state of self.
   # They should only be called in an isolated process, so there's no concern
   # about sharing state or thread safety.
+
+  @staticmethod
+  def _remote_init_logging(log_queue, level):
+    # Replace any handlers inherited from the parent (which may hold
+    # connections that are unusable here) with one sending records back.
+    # Records are re-emitted through the parent's logger hierarchy, so every
+    # record is propagated to this single root handler.
+    root = logging.getLogger()
+    for logger in [root] + list(root.manager.loggerDict.values()):
+      if isinstance(logger, logging.Logger):
+        for handler in list(logger.handlers):
+          logger.removeHandler(handler)
+        logger.propagate = True
+    root.addHandler(_SubprocessLogHandler(log_queue))
+    root.setLevel(level)
 
   @classmethod
   def _remote_init(cls, serialized_fn):
