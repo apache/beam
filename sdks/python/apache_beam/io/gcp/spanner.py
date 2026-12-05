@@ -17,27 +17,10 @@
 
 """PTransforms for supporting Spanner in Python pipelines.
 
-    **Cross-language setup**
-
-    The transforms in this module are cross-language transforms implemented in
-    the Beam Java SDK. During pipeline construction, the Python SDK starts the
-    module's default Java expansion service automatically. A Java runtime must
-    be available on the machine that constructs the pipeline. The SDK downloads
-    the published expansion-service JAR for a released Beam version or builds
-    it from a Beam source checkout. To use a separately managed service, pass
-    its address with the `expansion_service` parameter.
-
-    The default expansion service for this module uses the
-    `beam-sdks-java-io-google-cloud-platform-expansion-service` JAR.
-
-    If you use Flink's Job Server, its built-in expansion service is available
-    on port 8097. Set `expansion_service` to a different address when needed.
-
-    For more information, see the `Use cross-language transforms
-    <https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
-    and `Multi-language pipelines
-    <https://beam.apache.org/documentation/programming-guide/#multi-language-pipelines>`__
-    sections of the Beam Programming Guide."""
+These are cross-language transforms implemented in the Beam Java SDK. For
+expansion-service setup, see the `Use cross-language transforms
+<https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+section of the Beam Programming Guide."""
 
 # pytype: skip-file
 

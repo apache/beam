@@ -16,46 +16,29 @@
 #
 
 """Unbounded source and sink transforms for
-    `Kafka <https://kafka.apache.org/>`_.
+`Kafka <https://kafka.apache.org/>`_.
 
-    **Cross-language setup**
+These are cross-language transforms implemented in the Beam Java SDK. For
+expansion-service setup, see the `Use cross-language transforms
+<https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+section of the Beam Programming Guide.
 
-    The transforms in this module are cross-language transforms implemented in
-    the Beam Java SDK. During pipeline construction, the Python SDK starts the
-    module's default Java expansion service automatically. A Java runtime must
-    be available on the machine that constructs the pipeline. The SDK downloads
-    the published expansion-service JAR for a released Beam version or builds
-    it from a Beam source checkout. To use a separately managed service, pass
-    its address with the `expansion_service` parameter.
+The KafkaIO read transform supports two modes:
 
-    The default expansion service for this module uses the
-    `beam-sdks-java-io-expansion-service` JAR.
+* `ReadFromKafkaViaUnbounded` (legacy)
+* `ReadFromKafkaViaSDF` (default)
 
-    If you use Flink's Job Server, its built-in expansion service is available
-    on port 8097. Set `expansion_service` to a different address when needed.
+To use the legacy mode, set the `use_deprecated_read` flag in the IO
+expansion service. For example:
 
-    For more information, see the `Use cross-language transforms
-    <https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
-    and `Multi-language pipelines
-    <https://beam.apache.org/documentation/programming-guide/#multi-language-pipelines>`__
-    sections of the Beam Programming Guide.
+    kafka.default_io_expansion_service(
+        append_args=["--experiments=use_deprecated_read"])
 
-    The KafkaIO read transform supports two modes:
+To use the legacy mode with Dataflow, set the `use_unbounded_sdf_wrapper`
+flag in the IO expansion service. For example:
 
-    * `ReadFromKafkaViaUnbounded` (legacy)
-    * `ReadFromKafkaViaSDF` (default)
-
-    To use the legacy mode, set the `use_deprecated_read` flag in the IO
-    expansion service. For example:
-
-        kafka.default_io_expansion_service(
-            append_args=["--experiments=use_deprecated_read"])
-
-    To use the legacy mode with Dataflow, set the `use_unbounded_sdf_wrapper`
-    flag in the IO expansion service. For example:
-
-        kafka.default_io_expansion_service(
-            append_args=["--experiments=use_unbounded_sdf_wrapper"])"""
+    kafka.default_io_expansion_service(
+        append_args=["--experiments=use_unbounded_sdf_wrapper"])"""
 
 # pytype: skip-file
 
