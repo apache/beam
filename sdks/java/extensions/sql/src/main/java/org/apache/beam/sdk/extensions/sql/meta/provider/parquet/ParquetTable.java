@@ -35,7 +35,6 @@ import org.apache.beam.sdk.extensions.sql.meta.Table;
 import org.apache.beam.sdk.io.FileIO;
 import org.apache.beam.sdk.io.parquet.ParquetIO;
 import org.apache.beam.sdk.io.parquet.ParquetIO.Read;
-import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.transforms.Convert;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.values.PBegin;
@@ -63,43 +62,49 @@ class ParquetTable extends SchemaBaseBeamTable implements Serializable {
     final Schema schema = AvroUtils.toAvroSchema(table.getSchema());
     String filePattern = resolveFilePattern(checkArgumentNotNull(table.getLocation()));
     Read read = ParquetIO.read(schema).withBeamSchemas(true).from(filePattern);
-    return toRows(begin.apply("ParquetIORead", read), schema);
+    return toRows(begin.apply("ParquetIORead", read), table.getSchema());
   }
 
   @Override
   public PCollection<Row> buildIOReader(
       PBegin begin, BeamSqlTableFilter filters, List<String> fieldNames) {
     final Schema schema = AvroUtils.toAvroSchema(table.getSchema());
-    Schema readSchema = schema;
     String filePattern = resolveFilePattern(checkArgumentNotNull(table.getLocation()));
     Read read = ParquetIO.read(schema).withBeamSchemas(true).from(filePattern);
+    org.apache.beam.sdk.schemas.Schema rowSchema = table.getSchema();
     if (!fieldNames.isEmpty()) {
-      readSchema = projectSchema(schema, fieldNames);
-      LOG.info("Projecting fields schema: {}", readSchema);
-      read = read.withProjection(readSchema, readSchema);
+      Schema projectionSchema = projectSchema(schema, fieldNames);
+      LOG.info("Projecting fields schema: {}", projectionSchema);
+      read = read.withProjection(projectionSchema, projectionSchema);
+      rowSchema = projectBeamSchema(rowSchema, fieldNames);
     }
-    return toRows(begin.apply("ParquetIORead", read), readSchema);
+    return toRows(begin.apply("ParquetIORead", read), rowSchema);
   }
 
-  private PCollection<Row> toRows(PCollection<GenericRecord> records, Schema avroSchema) {
-    org.apache.beam.sdk.schemas.Schema inferredSchema = AvroUtils.toBeamSchema(avroSchema);
-    org.apache.beam.sdk.schemas.Schema.Builder builder =
-        org.apache.beam.sdk.schemas.Schema.builder();
-    for (org.apache.beam.sdk.schemas.Schema.Field field : inferredSchema.getFields()) {
-      org.apache.beam.sdk.schemas.Schema.FieldType tableFieldType =
-          table.getSchema().getField(field.getName()).getType();
-      builder.addField(
-          tableFieldType.isLogicalType(SqlTypes.TIME.getIdentifier())
-              ? field.toBuilder().setType(tableFieldType).build()
-              : field);
-    }
-    org.apache.beam.sdk.schemas.Schema readSchema = builder.build();
+  /**
+   * Converts the records to rows of the table's own (possibly projected) schema. A schema inferred
+   * from the Avro schema doesn't round-trip every SQL type: for example, it reads an Avro {@code
+   * date} as {@code DATETIME} rather than as the SQL {@code DATE} type.
+   */
+  private static PCollection<Row> toRows(
+      PCollection<GenericRecord> records, org.apache.beam.sdk.schemas.Schema rowSchema) {
     return records
         .apply(
             "ToRows",
             MapElements.into(TypeDescriptors.rows())
-                .via(AvroUtils.getGenericRecordToRowFunction(readSchema)))
-        .setRowSchema(readSchema);
+                .via(AvroUtils.getGenericRecordToRowFunction(rowSchema)))
+        .setRowSchema(rowSchema);
+  }
+
+  /** Returns a Beam schema with only the fieldNames fields, in the order given. */
+  private static org.apache.beam.sdk.schemas.Schema projectBeamSchema(
+      org.apache.beam.sdk.schemas.Schema schema, List<String> fieldNames) {
+    org.apache.beam.sdk.schemas.Schema.Builder builder =
+        org.apache.beam.sdk.schemas.Schema.builder();
+    for (String fieldName : fieldNames) {
+      builder.addField(schema.getField(fieldName));
+    }
+    return builder.build();
   }
 
   /** Returns a copy of the {@link Schema} with only the fieldNames fields. */

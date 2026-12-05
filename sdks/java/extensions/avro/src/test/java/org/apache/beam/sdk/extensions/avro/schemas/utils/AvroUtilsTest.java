@@ -20,6 +20,7 @@ package org.apache.beam.sdk.extensions.avro.schemas.utils;
 import static org.apache.beam.sdk.extensions.avro.schemas.utils.AvroUtils.VERSION_AVRO;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -53,6 +54,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -679,6 +681,68 @@ public class AvroUtilsTest {
   }
 
   @Test
+  public void testBeamNanosInstantLogicalTypeToAvroSchema() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    // Expected Avro schema with timestamp-nanos
+    String expectedJson =
+        "{\"type\": \"record\", \"name\": \"topLevelRecord\", "
+            + "\"fields\": [{\"name\": \"nanosInstant\", "
+            + "\"type\": {\"type\": \"long\", \"logicalType\": \"timestamp-nanos\"}}]}";
+
+    org.apache.avro.Schema expectedAvroSchema =
+        new org.apache.avro.Schema.Parser().parse(expectedJson);
+
+    assertEquals(expectedAvroSchema, AvroUtils.toAvroSchema(beamSchema));
+  }
+
+  @Test
+  public void testBeamNanosInstantToGenericRecord() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    java.time.Instant instant = java.time.Instant.parse("2000-01-01T01:02:03.123456789Z");
+    Row beamRow = Row.withSchema(beamSchema).addValue(instant).build();
+
+    // Expected nanos since epoch
+    long expectedNanos = TimeUnit.SECONDS.toNanos(instant.getEpochSecond()) + instant.getNano();
+
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+    GenericRecord avroRecord = AvroUtils.toGenericRecord(beamRow, avroSchema);
+
+    assertEquals(expectedNanos, avroRecord.get("nanosInstant"));
+  }
+
+  @Test
+  public void testNanosInstantRoundTrip() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    // Test various nanosecond precisions
+    java.time.Instant[] testInstants = {
+      java.time.Instant.parse("2000-01-01T00:00:00.000000001Z"), // 1 nano
+      java.time.Instant.parse("2000-01-01T00:00:00.123456789Z"), // full nanos
+      java.time.Instant.parse("2000-01-01T00:00:00.999999999Z"), // max nanos
+      java.time.Instant.ofEpochSecond(0L, Long.MAX_VALUE), // max supported
+      java.time.Instant.parse("1677-09-21T00:12:43.145224192Z"), // min supported by an int64
+    };
+
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+
+    for (java.time.Instant instant : testInstants) {
+      Row originalRow = Row.withSchema(beamSchema).addValue(instant).build();
+      GenericRecord avroRecord = AvroUtils.toGenericRecord(originalRow, avroSchema);
+      Row roundTripRow = AvroUtils.toBeamRowStrict(avroRecord, beamSchema);
+
+      assertEquals(originalRow, roundTripRow);
+      java.time.Instant roundTripInstant =
+          (java.time.Instant) roundTripRow.getValue("nanosInstant");
+      assertEquals(instant, roundTripInstant);
+    }
+  }
+
+  @Test
   public void testAvroSchemaFromBeamSchemaCanBeParsed() {
     org.apache.avro.Schema convertedSchema = AvroUtils.toAvroSchema(getBeamSchema());
     org.apache.avro.Schema validatedSchema =
@@ -1169,6 +1233,67 @@ public class AvroUtilsTest {
     Row expected = Row.withSchema(beamSchema).addValue(timeMicros).build();
 
     assertEquals(expected, AvroUtils.toBeamRowStrict(record, beamSchema));
+  }
+
+  @Test
+  public void testGenericRecordToRowWithSqlDateAndSmallIntegers() {
+    // toAvroSchema writes SqlTypes.DATE as an Avro date and BYTE and INT16 as Avro ints. A record
+    // converted back with the same Beam schema gets the original values and types back.
+    Schema beamSchema =
+        Schema.builder()
+            .addField(Field.of("local_date", FieldType.logicalType(SqlTypes.DATE)))
+            .addField(Field.nullable("nullable_date", FieldType.logicalType(SqlTypes.DATE)))
+            .addByteField("byte_field")
+            .addInt16Field("int16_field")
+            .addField(Field.nullable("nullable_byte", FieldType.BYTE))
+            .build();
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+
+    Row row =
+        Row.withSchema(beamSchema)
+            .addValues(
+                java.time.LocalDate.of(1979, 3, 14),
+                java.time.LocalDate.of(1969, 12, 31),
+                (byte) -128,
+                (short) 32767,
+                (byte) 127)
+            .build();
+    GenericRecord record = AvroUtils.toGenericRecord(row, avroSchema);
+    assertEquals((int) java.time.LocalDate.of(1979, 3, 14).toEpochDay(), record.get("local_date"));
+    assertEquals(row, AvroUtils.toBeamRowStrict(record, beamSchema));
+
+    Row withNulls =
+        Row.withSchema(beamSchema)
+            .addValues(java.time.LocalDate.of(1979, 3, 14), null, (byte) 0, (short) 0, null)
+            .build();
+    assertEquals(
+        withNulls, AvroUtils.toBeamRowStrict(AvroUtils.toGenericRecord(withNulls), beamSchema));
+  }
+
+  @Test
+  public void testGenericRecordToRowRejectsOutOfRangeSmallIntegers() {
+    Schema beamSchema =
+        Schema.builder().addByteField("byte_field").addInt16Field("int16_field").build();
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+
+    GenericRecord tooBigForByte =
+        new GenericRecordBuilder(avroSchema).set("byte_field", 128).set("int16_field", 0).build();
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AvroUtils.toBeamRowStrict(tooBigForByte, beamSchema));
+    assertEquals("Can't convert 'int' value 128 to BYTE: out of range", e.getMessage());
+
+    GenericRecord tooSmallForInt16 =
+        new GenericRecordBuilder(avroSchema)
+            .set("byte_field", 0)
+            .set("int16_field", -32769)
+            .build();
+    e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AvroUtils.toBeamRowStrict(tooSmallForInt16, beamSchema));
+    assertEquals("Can't convert 'int' value -32769 to INT16: out of range", e.getMessage());
   }
 
   @Test

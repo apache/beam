@@ -80,6 +80,7 @@ import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -1241,6 +1242,12 @@ public class AvroUtils {
           }
           baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
           baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
+        } else if (NanosInstant.IDENTIFIER.equals(identifier)) {
+          // NanosInstant carries nanosecond values like Timestamp.NANOS, but has no
+          // precision argument. Avro has no timestamp-nanos logical type before 1.12,
+          // so the logical type is recorded as a schema property, as for Timestamp.NANOS.
+          baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
+          baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
         } else {
           throw new RuntimeException(
               "Unhandled logical type " + checkNotNull(fieldType.getLogicalType()).getIdentifier());
@@ -1398,7 +1405,8 @@ public class AvroUtils {
           java.time.Instant instant = (java.time.Instant) value;
           return TimeUnit.SECONDS.toMicros(instant.getEpochSecond())
               + TimeUnit.NANOSECONDS.toMicros(instant.getNano());
-        } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+        } else if (Timestamp.IDENTIFIER.equals(identifier)
+            || NanosInstant.IDENTIFIER.equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
           // Use BigInteger to work around long overflows so that epochNanos = Long.MIN_VALUE can be
           // supported. Instant always stores nanos as positive adjustment so the math will silently
@@ -1460,10 +1468,13 @@ public class AvroUtils {
     if (TIMESTAMP_NANOS_LOGICAL_TYPE.equals(type.type.getProp("logicalType"))) {
       if (type.type.getType() == org.apache.avro.Schema.Type.LONG) {
         long nanos = (Long) value;
-        // Check if Beam expects Timestamp logical type
+        // Check if Beam expects a nanosecond timestamp logical type (Timestamp.NANOS
+        // or NanosInstant).
         if (fieldType.getTypeName() == TypeName.LOGICAL_TYPE
-            && org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
-                checkNotNull(fieldType.getLogicalType()).getIdentifier())) {
+            && (org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier())
+                || NanosInstant.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier()))) {
           long seconds = Math.floorDiv(nanos, 1_000_000_000L);
           long nanoAdjustment = Math.floorMod(nanos, 1_000_000_000L);
           return java.time.Instant.ofEpochSecond(seconds, nanoAdjustment);
@@ -1660,8 +1671,25 @@ public class AvroUtils {
   }
 
   private static Object convertIntStrict(Integer value, FieldType fieldType) {
-    checkTypeName(fieldType.getTypeName(), TypeName.INT32, "int");
-    return value;
+    // toAvroSchema writes BYTE and INT16 fields as Avro ints, so they can be read back into
+    // those types as long as the value fits.
+    switch (fieldType.getTypeName()) {
+      case BYTE:
+        checkArgument(
+            value.intValue() == value.byteValue(),
+            "Can't convert 'int' value %s to BYTE: out of range",
+            value);
+        return value.byteValue();
+      case INT16:
+        checkArgument(
+            value.intValue() == value.shortValue(),
+            "Can't convert 'int' value %s to INT16: out of range",
+            value);
+        return value.shortValue();
+      default:
+        checkTypeName(fieldType.getTypeName(), TypeName.INT32, "int");
+        return value;
+    }
   }
 
   private static Object convertLongStrict(Long value, FieldType fieldType) {
@@ -1675,6 +1703,13 @@ public class AvroUtils {
   }
 
   private static Object convertDateStrict(Integer epochDays, FieldType fieldType) {
+    // toAvroSchema writes SqlTypes.DATE fields, backed by java.time.LocalDate, as Avro dates.
+    if (fieldType.getTypeName() == TypeName.LOGICAL_TYPE
+        && SqlTypes.DATE
+            .getIdentifier()
+            .equals(checkNotNull(fieldType.getLogicalType()).getIdentifier())) {
+      return java.time.LocalDate.ofEpochDay(epochDays);
+    }
     checkTypeName(fieldType.getTypeName(), TypeName.DATETIME, "date");
     return Instant.EPOCH.plus(Duration.standardDays(epochDays));
   }

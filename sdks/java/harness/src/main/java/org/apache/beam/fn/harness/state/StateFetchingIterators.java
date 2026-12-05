@@ -17,11 +17,10 @@
  */
 package org.apache.beam.fn.harness.state;
 
+import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,7 +48,6 @@ import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.AbstractIterator;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 
@@ -128,58 +126,9 @@ public class StateFetchingIterators {
 
     @Override
     public PrefetchableIterator<T> createIterator() {
-      return new DecodingIterator<T>(
-          new LazyBlockingStateFetchingIterator(beamFnStateClient, stateRequestForFirstChunk),
-          valueCoder);
-    }
-
-    private static class DecodingIterator<T> extends AbstractIterator<T>
-        implements PrefetchableIterator<T> {
-      private final PrefetchableIterator<ByteString> chunkIterator;
-      private final Coder<T> valueCoder;
-      private InputStream currentChunk;
-
-      public DecodingIterator(PrefetchableIterator<ByteString> chunkIterator, Coder<T> valueCoder) {
-        this.chunkIterator = chunkIterator;
-        this.valueCoder = valueCoder;
-        this.currentChunk = ByteString.EMPTY.newInput();
-      }
-
-      @Override
-      protected @Nullable T computeNext() {
-        try {
-          while (currentChunk.available() == 0) {
-            if (chunkIterator.hasNext()) {
-              currentChunk = chunkIterator.next().newInput();
-            } else {
-              return endOfData();
-            }
-          }
-          return valueCoder.decode(currentChunk);
-        } catch (IOException exn) {
-          // Should never get here as ByteString.newInput() returns InputStreams
-          // that don't do actual IO operations.
-          throw new IllegalStateException(exn);
-        }
-      }
-
-      @Override
-      public boolean isReady() {
-        try {
-          return currentChunk.available() > 0 || chunkIterator.isReady();
-        } catch (IOException exn) {
-          // Should never get here as ByteString.newInput() returns InputStreams
-          // that don't do actual IO operations.
-          throw new IllegalStateException(exn);
-        }
-      }
-
-      @Override
-      public void prefetch() {
-        if (!isReady()) {
-          chunkIterator.prefetch();
-        }
-      }
+      return new DataStreamDecoder<>(
+          valueCoder,
+          new LazyBlockingStateFetchingIterator(beamFnStateClient, stateRequestForFirstChunk));
     }
   }
 
@@ -310,19 +259,34 @@ public class StateFetchingIterators {
 
         void addAndWeighAll(List<T> addedValues) {
           values.addAll(addedValues);
+          weight =
+              LongMath.saturatedAdd(
+                  weight, LongMath.saturatedMultiply(addedValues.size(), Caches.REFERENCE_SIZE));
           for (@Nullable T v : addedValues) {
             weight = LongMath.saturatedAdd(weight, Caches.weigh(v));
           }
         }
 
+        /**
+         * Adds {@code addedValues} with a pre-computed weight that already includes {@code
+         * addedValues.size() * Caches.REFERENCE_SIZE}.
+         */
         void addAllWithWeight(List<T> addedValues, long addedWeight) {
           values.addAll(addedValues);
           weight = LongMath.saturatedAdd(weight, addedWeight);
         }
 
         void addBlock(Block<T> b) {
+          if (b.getValues().isEmpty()) {
+            return;
+          }
           values.addAll(b.getValues());
-          weight = LongMath.saturatedAdd(weight, b.getWeight());
+          long blockWeight = b.getWeight();
+          // Non-empty blocks already include ARRAY_LIST_OVERHEAD and per-element REFERENCE_SIZE.
+          if (blockWeight != Long.MAX_VALUE && blockWeight >= ARRAY_LIST_OVERHEAD) {
+            blockWeight -= ARRAY_LIST_OVERHEAD;
+          }
+          weight = LongMath.saturatedAdd(weight, blockWeight);
         }
 
         // The builder should not be used after this method.
@@ -330,7 +294,6 @@ public class StateFetchingIterators {
           if (values.isEmpty()) {
             return emptyBlock();
           }
-          weight = LongMath.saturatedAdd(values.size() * Caches.REFERENCE_SIZE, weight);
           return new Block<>(values, null, weight);
         }
 
@@ -355,8 +318,12 @@ public class StateFetchingIterators {
         return fromValues(values, null);
       }
 
+      static <T> Block<T> mutatedBlock(List<T> values, long valuesWeight) {
+        return copyValues(values, valuesWeight, null);
+      }
+
       public static <T> Block<T> fromValues(List<T> values, @Nullable ByteString nextToken) {
-        long listWeight = values.size() * Caches.REFERENCE_SIZE;
+        long listWeight = LongMath.saturatedMultiply(values.size(), Caches.REFERENCE_SIZE);
         for (@Nullable T value : values) {
           listWeight = LongMath.saturatedAdd(listWeight, Caches.weigh(value));
         }
@@ -499,10 +466,21 @@ public class StateFetchingIterators {
      * requesting data from the state cache.
      */
     public void clearAndAppend(WeightedList<T> values) {
+      clearAndAppend(values.getBacking(), values.getWeight());
+    }
+
+    /**
+     * Clears the cached iterable and appends {@code values} with a pre-computed weight (including
+     * {@code values.size() * Caches.REFERENCE_SIZE}), avoiding a {@link WeightedList} wrapper.
+     */
+    void clearAndAppend(List<T> values, long valuesWeight) {
+      checkArgument(valuesWeight >= 0, "valuesWeight must be non-negative, got %s", valuesWeight);
       if (values.isEmpty()) {
         cache.put(IterableCacheKey.INSTANCE, new EmptyBlocks<>());
       } else {
-        cache.put(IterableCacheKey.INSTANCE, new MutatedBlocks<>(Block.mutatedBlock(values)));
+        cache.put(
+            IterableCacheKey.INSTANCE,
+            new MutatedBlocks<>(Block.mutatedBlock(values, valuesWeight)));
       }
     }
 
@@ -532,7 +510,16 @@ public class StateFetchingIterators {
      * cache.
      */
     public void append(WeightedList<T> values) {
-      appendHelper(values.getBacking(), values.getWeight());
+      append(values.getBacking(), values.getWeight());
+    }
+
+    /**
+     * Appends {@code values} to the cached iterable with a pre-computed weight (including {@code
+     * values.size() * Caches.REFERENCE_SIZE}), avoiding a {@link WeightedList} wrapper.
+     */
+    void append(List<T> values, long valuesWeight) {
+      checkArgument(valuesWeight >= 0, "valuesWeight must be non-negative, got %s", valuesWeight);
+      appendHelper(values, valuesWeight);
     }
 
     /**
@@ -605,8 +592,8 @@ public class StateFetchingIterators {
           @Nullable Blocks<T> existing = cache.peek(IterableCacheKey.INSTANCE);
           boolean isFirstBlock = ByteString.EMPTY.equals(nextToken);
           if (existing == null) {
-            // If there is nothing cached and we are on the first block then we are not ready.
-            return false;
+            underlyingStateFetchingIterator.seekToContinuationToken(nextToken);
+            return underlyingStateFetchingIterator.isReady();
           } else {
             if (isFirstBlock) {
               currentBlock = existing.getBlocks().get(0);
@@ -625,7 +612,8 @@ public class StateFetchingIterators {
                 currentCachedBlockValueIndex = 0;
               } else {
                 // If not found, then we need to load it.
-                return false;
+                underlyingStateFetchingIterator.seekToContinuationToken(nextToken);
+                return underlyingStateFetchingIterator.isReady();
               }
             }
           }
@@ -695,7 +683,7 @@ public class StateFetchingIterators {
                   && Objects.equals(
                       nextToken,
                       existing.getBlocks().get(existing.getBlocks().size() - 1).getNextToken())) {
-                List<Block<T>> newBlocks = new ArrayList<>(currentBlockIndex + 1);
+                List<Block<T>> newBlocks = new ArrayList<>(existing.getBlocks().size() + 1);
                 newBlocks.addAll(existing.getBlocks());
                 newBlocks.add(currentBlock);
                 cache.put(IterableCacheKey.INSTANCE, new BlocksPrefix<>(newBlocks));
