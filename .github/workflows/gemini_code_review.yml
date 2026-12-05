@@ -54,6 +54,7 @@ jobs:
     permissions:
       checks: read
       contents: read
+      issues: write
       pull-requests: write
 
     steps:
@@ -67,19 +68,24 @@ jobs:
           retries: 3
           script: |
             const prNumber = Number(process.env.PR_NUMBER);
+            const hasReadyForHumanLabel = (context.payload.pull_request?.labels || []).some(
+              l => l && l.name === 'ready-for-human'
+            );
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: prNumber,
               per_page: 100,
             });
-            const reviewedInDraft = reviews.some(
-              r =>
-                r.user &&
-                r.user.login === 'github-actions[bot]' &&
-                typeof r.body === 'string' &&
-                r.body.includes('/gemini review')
-            );
+            const reviewedInDraft =
+              hasReadyForHumanLabel ||
+              reviews.some(
+                r =>
+                  r.user &&
+                  r.user.login === 'github-actions[bot]' &&
+                  typeof r.body === 'string' &&
+                  r.body.includes('/gemini review')
+              );
             if (reviewedInDraft) {
               core.info(`PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`);
             }

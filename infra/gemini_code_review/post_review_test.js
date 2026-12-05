@@ -1,0 +1,290 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const postReview = require('./post_review.js');
+
+function withTempWorkspace(files, fn) {
+  const origCwd = process.cwd();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-post-review-'));
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    }
+    process.chdir(dir);
+    return Promise.resolve(fn(dir)).finally(() => {
+      process.chdir(origCwd);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  } catch (err) {
+    process.chdir(origCwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function makeHarness({ removeNotFound = false } = {}) {
+  const reviews = [];
+  const addedLabels = [];
+  const removedLabels = [];
+  const logs = [];
+  const warnings = [];
+  const github = {
+    rest: {
+      pulls: {
+        createReview: async (payload) => {
+          reviews.push(payload);
+        },
+      },
+      issues: {
+        addLabels: async ({ issue_number, labels }) => {
+          addedLabels.push({ issue_number, labels });
+        },
+        removeLabel: async ({ issue_number, name }) => {
+          if (removeNotFound) {
+            const err = new Error('Not Found');
+            err.status = 404;
+            throw err;
+          }
+          removedLabels.push({ issue_number, name });
+        },
+      },
+    },
+  };
+  const core = {
+    info: (m) => logs.push(m),
+    warning: (m) => warnings.push(m),
+  };
+  const context = { repo: { owner: 'apache', repo: 'beam' } };
+  return { github, core, context, reviews, addedLabels, removedLabels, logs, warnings };
+}
+
+test('postReview: stays silent and applies ready-for-human when 0 findings', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'No issues found.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '101', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 0);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 101, labels: ['ready-for-human'] },
+      ]);
+      assert.deepEqual(h.removedLabels, []);
+    }
+  );
+});
+
+test('postReview: posts COMMENT and applies ready-for-human when only Medium/Low findings exist', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'One minor note.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 10,
+            side: 'RIGHT',
+            severity: '🟡 Medium',
+            body: 'Consider adding a docstring.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '102', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.equal(h.reviews[0].comments.length, 1);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 102, labels: ['ready-for-human'] },
+      ]);
+      assert.deepEqual(h.removedLabels, []);
+    }
+  );
+});
+
+test('postReview: removes ready-for-human when Critical or High findings exist', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Found a bug.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 12,
+            side: 'RIGHT',
+            severity: '🟠 High',
+            body: 'Null dereference on empty batch.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '103', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.match(h.reviews[0].body, /ready-for-human/);
+      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.removedLabels, [
+        { issue_number: 103, name: 'ready-for-human' },
+      ]);
+    }
+  );
+});
+
+test('postReview: keeps ready-for-human removed if prior Critical/High bot thread is unresolved', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'No new findings.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'dddddddddddddddddddddddddddddddddddddddd',
+      'pr_context/valid_lines.json': '{}',
+      'verifier_only/threads.json': JSON.stringify({
+        review_comments: [
+          {
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🔴 Critical**: Race condition still unaddressed.',
+          },
+        ],
+      }),
+    },
+    async () => {
+      const h = makeHarness({ removeNotFound: true });
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '104', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 0);
+      assert.deepEqual(h.addedLabels, []);
+    }
+  );
+});
+
+test('postReview: applies ready-for-human when prior Critical/High bot thread is resolved', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'All clean.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+      'pr_context/valid_lines.json': '{}',
+      'verifier_only/threads.json': JSON.stringify({
+        review_comments: [
+          {
+            user: 'github-actions[bot]',
+            isResolved: true,
+            isOutdated: false,
+            body: '**🔴 Critical**: Fixed in follow-up commit.',
+          },
+        ],
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '105', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 0);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 105, labels: ['ready-for-human'] },
+      ]);
+    }
+  );
+});
+
+test('postReview: does not apply ready-for-human on JSON parse failure and performs no mutations in DRY_RUN', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': 'Unstructured non-JSON fallback text',
+      'pr_context/head_sha.txt': 'ffffffffffffffffffffffffffffffffffffffff',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h1 = makeHarness();
+      await postReview({
+        github: h1.github,
+        context: h1.context,
+        core: h1.core,
+        env: { PR_NUMBER: '106', DRY_RUN: 'false' },
+      });
+      assert.equal(h1.reviews.length, 1);
+      assert.deepEqual(h1.addedLabels, []);
+
+      const h2 = makeHarness();
+      await postReview({
+        github: h2.github,
+        context: h2.context,
+        core: h2.core,
+        env: { PR_NUMBER: '106', DRY_RUN: 'true' },
+      });
+      assert.equal(h2.reviews.length, 0);
+      assert.deepEqual(h2.addedLabels, []);
+      assert.deepEqual(h2.removedLabels, []);
+    }
+  );
+});
