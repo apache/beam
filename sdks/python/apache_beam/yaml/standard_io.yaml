@@ -555,6 +555,14 @@
         max_commit_delay_millis: 'max_commit_delay_millis'
         transaction_tag: 'transaction_tag'
         exclude_txn_from_change_streams: 'exclude_txn_from_change_streams'
+        max_batch_size_bytes: 'max_batch_size_bytes'
+        max_number_mutations: 'max_number_mutations'
+        max_number_rows: 'max_number_rows'
+        grouping_factor: 'grouping_factor'
+        commit_deadline_seconds: 'commit_deadline_seconds'
+        max_cumulative_backoff_seconds: 'max_cumulative_backoff_seconds'
+        host: 'host'
+        emulator_host: 'emulator_host'
     underlying_provider:
       type: beamJar
       transforms:

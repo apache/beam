@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) now accepts the batching, retry and host options of the legacy Python Spanner write transforms: `max_batch_size_bytes`, `max_number_mutations`, `max_number_rows`, `grouping_factor`, `commit_deadline_seconds`, `max_cumulative_backoff_seconds`, `host` and `emulator_host` ([#22480](https://github.com/apache/beam/issues/22480)).
 
 ## Improvements
 
