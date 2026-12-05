@@ -22,6 +22,7 @@ import re
 import string
 from collections import defaultdict
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 from typing import Callable
 from typing import Optional
@@ -30,7 +31,6 @@ from typing import Union
 from google.cloud import bigquery
 
 from apache_beam.ml.rag.types import EmbeddableItem
-from apache_beam.ml.rag.types import Embedding
 from apache_beam.transforms.enrichment import EnrichmentSourceHandler
 
 _LOGGER = logging.getLogger(__name__)
@@ -504,6 +504,5 @@ class BigQueryVectorSearchEnrichmentHandler(
     return self._batching_kwargs
 
 
-def join_fn(left: Embedding, right: dict[str, Any]) -> Embedding:
-  left.metadata['enrichment_data'] = right
-  return left
+def join_fn(left: EmbeddableItem, right: dict[str, Any]) -> EmbeddableItem:
+  return replace(left, metadata={**left.metadata, 'enrichment_data': right})

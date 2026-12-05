@@ -18,6 +18,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from enum import Enum
 from typing import Any
 from typing import Optional
@@ -585,5 +586,4 @@ class MilvusSearchEnrichmentHandler(EnrichmentSourceHandler[InputT, OutputT]):
 
 
 def join_fn(left: EmbeddableItem, right: dict[str, Any]) -> EmbeddableItem:
-  left.metadata['enrichment_data'] = right
-  return left
+  return replace(left, metadata={**left.metadata, 'enrichment_data': right})
