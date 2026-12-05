@@ -86,6 +86,11 @@ public abstract class AfterDelayFromFirstElementStateMachine extends TriggerStat
     this.timeDomain = timeDomain;
   }
 
+  @Override
+  public boolean isOnceStyle() {
+    return true;
+  }
+
   private Instant getTargetTimestamp(OnElementContext c) {
     return computeTargetTimestamp(c.currentProcessingTime());
   }
