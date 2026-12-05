@@ -265,6 +265,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     }
     Preconditions.checkNotNull(getWorkerMetadataStream).shutdown();
     workerMetadataConsumer.shutdownNow();
+    // Both shutdown() and consumeWindmillWorkerEndpoints() are synchronized on this, so no
+    // metadata update can be in flight here, and any queued task that acquires this later will
+    // observe isShutdown and return immediately.
     // Close all the streams blocking until this completes to not leak resources.
     closeStreamsNotIn(backends.get(), WindmillEndpoints.none()).join();
     channelCachingStubFactory.shutdown();
@@ -334,14 +337,6 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     ImmutableMap<String, GlobalDataStreamSender> newGlobalDataStreams =
         createNewGlobalDataStreams(
             previousBackends.globalDataStreams(), newWindmillEndpoints.globalDataEndpoints());
-    // Publish the new global data senders before closing displaced ones so concurrent side-input
-    // fetches do not hit a closed stream while endpoints are rotating.
-    backends.set(
-        StreamingEngineBackends.builder()
-            .setWindmillStreams(previousBackends.windmillStreams())
-            .setGlobalDataStreams(newGlobalDataStreams)
-            .build());
-    closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
     ImmutableMap<Endpoint, WindmillStreamSender> newStreams =
         createAndStartNewStreams(
                 previousBackends.windmillStreams(), newWindmillEndpoints.windmillEndpoints())
@@ -351,10 +346,14 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
             .setWindmillStreams(newStreams)
             .setGlobalDataStreams(newGlobalDataStreams)
             .build();
+    // Publish the new work and global data senders and distribute budget before closing displaced
+    // streams so concurrent callers do not hit closed streams and replacement streams are not
+    // stalled waiting on old stream teardown.
     backends.set(newBackends);
     getWorkBudgetDistributor.distributeBudget(newStreams.values(), totalGetWorkBudget);
     activeMetadataVersion = newWindmillEndpoints.version();
     activeMetadataType = newWindmillEndpoints.type();
+    closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
   }
 
   /** Close the streams that are no longer valid asynchronously. */

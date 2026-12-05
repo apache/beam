@@ -89,6 +89,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
 
   private GrpcWindmillStreamFactory mockStreamFactory;
   private ChannelCachingStubFactory mockStubFactory;
+  private GetWorkBudgetDistributor mockBudgetDistributor;
   private AtomicReference<Consumer<WindmillEndpoints>> metadataConsumerRef;
   private Map<String, GetWorkStream> workStreamsByToken;
   private FanOutStreamingEngineWorkerHarness harness;
@@ -97,6 +98,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
   public void setUp() {
     mockStreamFactory = mock(GrpcWindmillStreamFactory.class);
     mockStubFactory = mock(ChannelCachingStubFactory.class);
+    mockBudgetDistributor = mock(GetWorkBudgetDistributor.class);
     metadataConsumerRef = new AtomicReference<>();
     workStreamsByToken = new ConcurrentHashMap<>();
 
@@ -130,7 +132,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
             mockStreamFactory,
             noOpScheduler,
             mockStubFactory,
-            mock(GetWorkBudgetDistributor.class),
+            mockBudgetDistributor,
             mock(GrpcDispatcherClient.class),
             ignored -> mock(WorkCommitter.class),
             new ThrottlingGetDataMetricTracker(mock(MemoryMonitor.class)));
@@ -346,6 +348,53 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     assertThat(senderSeenDuringShutdown.get()).isNotSameInstanceAs(oldReassignedSender);
     assertThat(senderSeenDuringShutdown.get().endpoint()).isEqualTo(endpoint2);
     assertThat(removedTagPresentDuringShutdown.get()).isFalse();
+  }
+
+  @Test
+  public void testWorkEndpointUpdatePublishesNewBackendsBeforeClosingDisplacedStreams() {
+    Endpoint oldEndpoint =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
+            .setWorkerToken("old_worker")
+            .build();
+    Endpoint newEndpoint =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_2)
+            .setWorkerToken("new_worker")
+            .build();
+
+    AtomicInteger budgetDistributions = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              budgetDistributions.incrementAndGet();
+              return null;
+            })
+        .when(mockBudgetDistributor)
+        .distributeBudget(any(), any());
+
+    deliverMetadata(
+        1L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(oldEndpoint), ImmutableMap.of());
+
+    GetWorkStream oldWorkStream = workStreamsByToken.get("old_worker");
+    AtomicReference<ImmutableSet<Endpoint>> workEndpointsSeenDuringShutdown =
+        new AtomicReference<>();
+    AtomicInteger budgetDistributionsAtShutdown = new AtomicInteger(-1);
+    doAnswer(
+            invocation -> {
+              workEndpointsSeenDuringShutdown.set(
+                  harness.currentBackends().windmillStreams().keySet());
+              budgetDistributionsAtShutdown.set(budgetDistributions.get());
+              return null;
+            })
+        .when(oldWorkStream)
+        .shutdown();
+
+    deliverMetadata(
+        2L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(newEndpoint), ImmutableMap.of());
+
+    verify(oldWorkStream, times(1)).shutdown();
+    assertThat(workEndpointsSeenDuringShutdown.get()).containsExactly(newEndpoint);
+    assertThat(budgetDistributionsAtShutdown.get()).isEqualTo(2);
   }
 
   @Test
