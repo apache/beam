@@ -90,7 +90,12 @@ public class BeamBuiltinAggregations {
               .put("COUNTIF", typeName -> CountIf.combineFn())
               .build();
 
-  private static MathContext mc = new MathContext(10, RoundingMode.HALF_UP);
+  /**
+   * The precision of a DECIMAL average, the 34 digits of IEEE 754 decimal128. Integer averages are
+   * divided exactly instead, see {@link Avg#prepareIntegralOutput}.
+   */
+  private static final MathContext DECIMAL_AVG_CONTEXT =
+      new MathContext(MathContext.DECIMAL128.getPrecision(), RoundingMode.HALF_UP);
 
   public static CombineFn<?, ?, ?> create(String functionName, Schema.FieldType fieldType) {
 
@@ -466,7 +471,19 @@ public class BeamBuiltinAggregations {
     }
 
     protected BigDecimal prepareOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getValue().divide(new BigDecimal(accumulator.getKey()), mc);
+      return accumulator
+          .getValue()
+          .divide(new BigDecimal(accumulator.getKey()), DECIMAL_AVG_CONTEXT);
+    }
+
+    /**
+     * Divides the exact sum of integer inputs to an integral average, truncating toward zero as
+     * integer division does, so the average of any values of an integer type fits that type.
+     */
+    protected BigDecimal prepareIntegralOutput(KV<Integer, BigDecimal> accumulator) {
+      return accumulator
+          .getValue()
+          .divide(new BigDecimal(accumulator.getKey()), 0, RoundingMode.DOWN);
     }
 
     @Override
@@ -478,7 +495,7 @@ public class BeamBuiltinAggregations {
   static class IntegerAvg extends Avg<Integer> {
     @Override
     public @Nullable Integer extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).intValue();
+      return accumulator.getKey() == 0 ? null : prepareIntegralOutput(accumulator).intValueExact();
     }
 
     @Override
@@ -490,7 +507,7 @@ public class BeamBuiltinAggregations {
   static class LongAvg extends Avg<Long> {
     @Override
     public @Nullable Long extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).longValue();
+      return accumulator.getKey() == 0 ? null : prepareIntegralOutput(accumulator).longValueExact();
     }
 
     @Override
@@ -502,7 +519,9 @@ public class BeamBuiltinAggregations {
   static class ShortAvg extends Avg<Short> {
     @Override
     public @Nullable Short extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).shortValue();
+      return accumulator.getKey() == 0
+          ? null
+          : prepareIntegralOutput(accumulator).shortValueExact();
     }
 
     @Override
@@ -514,7 +533,7 @@ public class BeamBuiltinAggregations {
   static class ByteAvg extends Avg<Byte> {
     @Override
     public @Nullable Byte extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).byteValue();
+      return accumulator.getKey() == 0 ? null : prepareIntegralOutput(accumulator).byteValueExact();
     }
 
     @Override
