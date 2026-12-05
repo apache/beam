@@ -18,19 +18,25 @@
 package org.apache.beam.sdk.schemas.transforms;
 
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists.newArrayList;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
+import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor;
+import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor.Qualifier;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.Schema.TypeName;
+import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A transform to drop fields from a schema.
@@ -83,66 +89,182 @@ public class DropFields {
       this.fieldsToDrop = fieldsToDrop;
     }
 
-    FieldAccessDescriptor complement(Schema inputSchema, FieldAccessDescriptor input) {
-      // Create a FieldAccessDescriptor that select all fields _not_ selected in the input
-      // descriptor. Maintain the original order of the schema.
-      List<String> fieldNamesToSelect = newArrayList();
-      Map<FieldAccessDescriptor.FieldDescriptor, FieldAccessDescriptor> nestedFieldsToSelect =
-          Maps.newHashMap();
-      for (int i = 0; i < inputSchema.getFieldCount(); ++i) {
-        if (input.fieldIdsAccessed().contains(i)) {
-          // This field is selected, so exclude it from the complement.
-          continue;
-        }
-        Field field = inputSchema.getField(i);
-        Map<Integer, FieldAccessDescriptor.FieldDescriptor> nestedFields =
-            input.getNestedFieldsAccessed().keySet().stream()
-                .collect(Collectors.toMap(k -> k.getFieldId(), k -> k));
-
-        FieldAccessDescriptor.FieldDescriptor fieldDescriptor = nestedFields.get(i);
-        if (fieldDescriptor != null) {
-          // Some subfields are selected, so recursively calculate the complementary subfields to
-          // select.
-          FieldType fieldType = inputSchema.getField(i).getType();
-          for (FieldAccessDescriptor.FieldDescriptor.Qualifier qualifier :
-              fieldDescriptor.getQualifiers()) {
-            switch (qualifier.getKind()) {
-              case LIST:
-                fieldType = fieldType.getCollectionElementType();
-                break;
-              case MAP:
-                fieldType = fieldType.getMapValueType();
-                break;
-              default:
-                throw new RuntimeException("Unexpected field descriptor type.");
-            }
-          }
-          checkArgument(fieldType.getTypeName().isCompositeType());
-          FieldAccessDescriptor nestedDescriptor =
-              input.getNestedFieldsAccessed().get(fieldDescriptor);
-          nestedFieldsToSelect.put(
-              fieldDescriptor, complement(fieldType.getRowSchema(), nestedDescriptor));
-        } else {
-          // Neither the field nor the subfield is selected. This means we should select it.
-          fieldNamesToSelect.add(field.getName());
-        }
-      }
-
-      FieldAccessDescriptor fieldAccess = FieldAccessDescriptor.withFieldNames(fieldNamesToSelect);
-      for (Map.Entry<FieldAccessDescriptor.FieldDescriptor, FieldAccessDescriptor> entry :
-          nestedFieldsToSelect.entrySet()) {
-        fieldAccess = fieldAccess.withNestedField(entry.getKey(), entry.getValue());
-      }
-      return fieldAccess.resolve(inputSchema);
-    }
-
     @Override
     public PCollection<Row> expand(PCollection<T> input) {
       Schema inputSchema = input.getSchema();
-      FieldAccessDescriptor selectDescriptor =
-          complement(inputSchema, fieldsToDrop.resolve(inputSchema));
+      FieldAccessDescriptor resolved = fieldsToDrop.resolve(inputSchema);
+      Schema outputSchema = dropFields(inputSchema, resolved);
 
-      return input.apply(Select.fieldAccess(selectDescriptor));
+      return input
+          .apply(ParDo.of(new DropFieldsDoFn<>(resolved, outputSchema)))
+          .setRowSchema(outputSchema);
     }
+  }
+
+  private static class DropFieldsDoFn<T> extends DoFn<T, Row> {
+    private final FieldAccessDescriptor fieldsToDrop;
+    private final Schema outputSchema;
+
+    @SuppressWarnings("unused")
+    @FieldAccess("allFields")
+    final FieldAccessDescriptor fieldAccess = FieldAccessDescriptor.withAllFields();
+
+    DropFieldsDoFn(FieldAccessDescriptor fieldsToDrop, Schema outputSchema) {
+      this.fieldsToDrop = fieldsToDrop;
+      this.outputSchema = outputSchema;
+    }
+
+    @ProcessElement
+    public void process(@FieldAccess("allFields") @Element Row row, OutputReceiver<Row> o) {
+      o.output(dropFields(row, outputSchema, fieldsToDrop));
+    }
+  }
+
+  /**
+   * Returns the schema with the given fields removed. Rows that only have some of their fields
+   * dropped keep their position and nesting in the schema.
+   */
+  private static Schema dropFields(Schema schema, FieldAccessDescriptor fieldsToDrop) {
+    Map<Integer, FieldDescriptor> nestedFieldsToDrop = nestedFieldsById(fieldsToDrop);
+    Schema.Builder builder = Schema.builder().setOptions(schema.getOptions());
+    for (int i = 0; i < schema.getFieldCount(); ++i) {
+      if (fieldsToDrop.fieldIdsAccessed().contains(i)) {
+        continue;
+      }
+      Field field = schema.getField(i);
+      FieldDescriptor nestedField = nestedFieldsToDrop.get(i);
+      if (nestedField != null) {
+        field =
+            field.withType(
+                dropFields(
+                    field.getType(),
+                    nestedField.getQualifiers(),
+                    0,
+                    fieldsToDrop.getNestedFieldsAccessed().get(nestedField)));
+      }
+      builder.addField(field);
+    }
+    return builder.build();
+  }
+
+  private static FieldType dropFields(
+      FieldType fieldType,
+      List<Qualifier> qualifiers,
+      int qualifierIndex,
+      FieldAccessDescriptor fieldsToDrop) {
+    FieldType newType;
+    if (qualifierIndex == qualifiers.size()) {
+      checkArgument(
+          fieldType.getTypeName().isCompositeType(),
+          "Cannot drop subfields of a field of type %s",
+          fieldType);
+      newType = FieldType.row(dropFields(fieldType.getRowSchema(), fieldsToDrop));
+    } else {
+      switch (qualifiers.get(qualifierIndex).getKind()) {
+        case LIST:
+          FieldType elementType =
+              dropFields(
+                  fieldType.getCollectionElementType(),
+                  qualifiers,
+                  qualifierIndex + 1,
+                  fieldsToDrop);
+          newType =
+              fieldType.getTypeName() == TypeName.ITERABLE
+                  ? FieldType.iterable(elementType)
+                  : FieldType.array(elementType);
+          break;
+        case MAP:
+          newType =
+              FieldType.map(
+                  fieldType.getMapKeyType(),
+                  dropFields(
+                      fieldType.getMapValueType(), qualifiers, qualifierIndex + 1, fieldsToDrop));
+          break;
+        default:
+          throw new IllegalArgumentException(
+              "Unexpected qualifier " + qualifiers.get(qualifierIndex).getKind());
+      }
+    }
+    return newType.withNullable(fieldType.getNullable()).withMetadata(fieldType.getAllMetadata());
+  }
+
+  /** Returns the row with the given fields removed, matching {@code outputSchema}. */
+  private static @Nullable Row dropFields(
+      @Nullable Row row, Schema outputSchema, FieldAccessDescriptor fieldsToDrop) {
+    if (row == null) {
+      return null;
+    }
+    Map<Integer, FieldDescriptor> nestedFieldsToDrop = nestedFieldsById(fieldsToDrop);
+    List<@Nullable Object> values = new ArrayList<>(outputSchema.getFieldCount());
+    int outputFieldIndex = 0;
+    for (int i = 0; i < row.getFieldCount(); ++i) {
+      if (fieldsToDrop.fieldIdsAccessed().contains(i)) {
+        continue;
+      }
+      Object value = row.getValue(i);
+      FieldDescriptor nestedField = nestedFieldsToDrop.get(i);
+      if (nestedField != null) {
+        value =
+            dropFields(
+                value,
+                outputSchema.getField(outputFieldIndex).getType(),
+                nestedField.getQualifiers(),
+                0,
+                fieldsToDrop.getNestedFieldsAccessed().get(nestedField));
+      }
+      values.add(value);
+      ++outputFieldIndex;
+    }
+    return Row.withSchema(outputSchema).addValues(values).build();
+  }
+
+  private static @Nullable Object dropFields(
+      @Nullable Object value,
+      FieldType outputType,
+      List<Qualifier> qualifiers,
+      int qualifierIndex,
+      FieldAccessDescriptor fieldsToDrop) {
+    if (value == null) {
+      return null;
+    }
+    if (qualifierIndex == qualifiers.size()) {
+      return dropFields((Row) value, outputType.getRowSchema(), fieldsToDrop);
+    }
+    switch (qualifiers.get(qualifierIndex).getKind()) {
+      case LIST:
+        List<@Nullable Object> list = new ArrayList<>();
+        for (Object element : (Iterable<?>) value) {
+          list.add(
+              dropFields(
+                  element,
+                  outputType.getCollectionElementType(),
+                  qualifiers,
+                  qualifierIndex + 1,
+                  fieldsToDrop));
+        }
+        return list;
+      case MAP:
+        Map<Object, @Nullable Object> map = new HashMap<>();
+        for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+          map.put(
+              entry.getKey(),
+              dropFields(
+                  entry.getValue(),
+                  outputType.getMapValueType(),
+                  qualifiers,
+                  qualifierIndex + 1,
+                  fieldsToDrop));
+        }
+        return map;
+      default:
+        throw new IllegalArgumentException(
+            "Unexpected qualifier " + qualifiers.get(qualifierIndex).getKind());
+    }
+  }
+
+  private static Map<Integer, FieldDescriptor> nestedFieldsById(
+      FieldAccessDescriptor fieldsToDrop) {
+    return fieldsToDrop.getNestedFieldsAccessed().keySet().stream()
+        .collect(Collectors.toMap(FieldDescriptor::getFieldId, f -> f));
   }
 }
