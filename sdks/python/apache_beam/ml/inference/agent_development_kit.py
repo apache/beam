@@ -227,8 +227,12 @@ class ADKAgentModelHandler(ModelHandler[str | genai_Content,
     agent_invocations = []
     elements_with_sessions = []
 
+    provided_session_id: Optional[str] = inference_args.get("session_id")
     for element in batch:
-      session_id: str = inference_args.get("session_id", str(uuid.uuid4()))
+      ephemeral_session = provided_session_id is None
+      session_id: str = (
+          provided_session_id if provided_session_id is not None else str(
+              uuid.uuid4()))
 
       # Wrap plain strings in a Content object
       if isinstance(element, str):
@@ -240,7 +244,12 @@ class ADKAgentModelHandler(ModelHandler[str | genai_Content,
 
       agent_invocations.append(
           self._invoke_agent(
-              model, user_id, session_id, self._app_name, message))
+              model,
+              user_id,
+              session_id,
+              self._app_name,
+              message,
+              cleanup_session=ephemeral_session))
       elements_with_sessions.append(element)
 
     # Run all agent invocations concurrently
@@ -267,6 +276,7 @@ class ADKAgentModelHandler(ModelHandler[str | genai_Content,
       session_id: str,
       app_name: str,
       message: genai_Content,
+      cleanup_session: bool = False,
   ) -> Optional[str]:
     """Drives the ADK event loop and returns the final response text.
 
@@ -296,19 +306,31 @@ class ADKAgentModelHandler(ModelHandler[str | genai_Content,
         # Another invocation in the same batch created this session first.
         pass
 
-    async for event in runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=message,
-    ):
-      if event.is_final_response():
-        if event.content and event.content.parts:
-          return "".join([p.text for p in event.content.parts])
-        raise ValueError(
-            f"Agent {runner.agent.name} did not return a response, "
-            f"final event: {event}")
+    try:
+      async for event in runner.run_async(
+          user_id=user_id,
+          session_id=session_id,
+          new_message=message,
+      ):
+        if event.is_final_response():
+          if event.content and event.content.parts:
+            text_parts = [
+                p.text for p in event.content.parts if p.text is not None
+            ]
+            if text_parts:
+              return "".join(text_parts)
+          raise ValueError(
+              f"Agent {runner.agent.name} did not return a response, "
+              f"final event: {event}")
 
-    raise ValueError(f"Agent {runner.agent.name} did not return a response")
+      raise ValueError(f"Agent {runner.agent.name} did not return a response")
+    finally:
+      if cleanup_session:
+        await runner.session_service.delete_session(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+        )
 
   def get_metrics_namespace(self) -> str:
     return "ADKAgentModelHandler"
