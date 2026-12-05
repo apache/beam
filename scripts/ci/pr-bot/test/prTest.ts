@@ -55,4 +55,27 @@ describe("Pr", function () {
       assert.equal(testPr.reviewersAssignedAt, timestamp);
     });
   });
+
+  describe("event and head SHA tracking fields", function () {
+    it("should default tracking fields when not provided", function () {
+      let testPr = new Pr({});
+      assert.equal(testPr.lastProcessedEventId, 0);
+      assert.equal(testPr.lastHeadSha, "");
+      assert.equal(testPr.lastActionAt, 0);
+    });
+
+    it("should retain tracking fields when provided in dictionary", function () {
+      let testPr = new Pr({
+        lastProcessedEventId: 12345,
+        lastHeadSha: "0123456789abcdef0123456789abcdef01234567",
+        lastActionAt: 1700000001234,
+      });
+      assert.equal(testPr.lastProcessedEventId, 12345);
+      assert.equal(
+        testPr.lastHeadSha,
+        "0123456789abcdef0123456789abcdef01234567"
+      );
+      assert.equal(testPr.lastActionAt, 1700000001234);
+    });
+  });
 });
