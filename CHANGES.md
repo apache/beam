@@ -90,8 +90,9 @@
 
 ## I/Os
 
+* Added CouchbaseIO for reading with SQL++ queries and writing documents (Java) ([#18381](https://github.com/apache/beam/issues/18381)).
+* (Java) SpannerIO change streams can store metadata in a different project using `withMetadataProjectId` ([#41863](https://github.com/apache/beam/issues/41863)).
 * ClickHouseIO: added bounded SQL and partitioned table reads with schema-aware Row output (Java) ([#40048](https://github.com/apache/beam/issues/40048)).
-
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.
@@ -99,6 +100,7 @@
 * (Java/Python/Go) DebeziumIO: `readAsJson()` now emits Debezium transaction metadata with `provide.transaction.metadata=true` (Python/Go via `connection_properties`) ([#40784](https://github.com/apache/beam/issues/40784)).
 * (Python) Made `beam.managed.ICEBERG_CDC` public, for reading an Iceberg table's inserts, updates and deletes with `beam.managed.Read` ([#41654](https://github.com/apache/beam/pull/41654)).
 * (Java) `HL7v2Message` now exposes the parsed content of an HL7v2 message through `getParsedData()`, so HL7v2IO users who do not use schematized parsing can read it ([#20452](https://github.com/apache/beam/issues/20452)).
+* (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) can emit each committed batch's mutation count and commit timestamp on a `write_results` output (`emit_write_results`), and now accepts `priority`, `max_commit_delay_millis`, `transaction_tag` and `exclude_txn_from_change_streams` ([#22480](https://github.com/apache/beam/issues/22480)).
 
 ## Improvements
 
@@ -107,7 +109,7 @@
 ### New Feature
 
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
-* (Python) Added an experimental `beam` command. `beam run FILE.yaml` runs a Beam YAML pipeline like `python -m apache_beam.yaml.main --yaml_pipeline_file=FILE.yaml`, with documented exit codes, and Ctrl-C cancels the pipeline. `beam pipe --from SOURCE --to SINK` reads and writes CSV, JSON, Parquet or Avro files, and `--dry-run` prints the equivalent pipeline to save and run with `beam run` ([#40891](https://github.com/apache/beam/issues/40891)).
+* (Python) Added an experimental `beam` command. `beam run FILE.yaml` runs a Beam YAML pipeline like `python -m apache_beam.yaml.main --yaml_pipeline_file=FILE.yaml`, with documented exit codes, and Ctrl-C cancels the pipeline. `beam pipe --from SOURCE --to SINK` reads and writes CSV, JSON, Parquet or Avro files, and `--dry-run` prints the equivalent pipeline to save and run with `beam run`. `beam sql` launches the Beam SQL shell (`BeamSqlLine`) sharing `~/.beam/cache/` with `scripts/beam-sql.sh` ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Added support for Protobuf 7.x ([#40580](https://github.com/apache/beam/issues/40580)).
 * (Go) Added the standard `millis_instant` and `decimal` logical types for cross-language rows ([#39684](https://github.com/apache/beam/issues/39684)).
 * [Beam SQL] Added `PRIMARY KEY (...) NOT ENFORCED` to `CREATE EXTERNAL TABLE`, and `ALTER TABLE ... ADD/DROP PRIMARY KEY` ([#40826](https://github.com/apache/beam/issues/40826)).
@@ -140,6 +142,8 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 * (Java) Flink runner: batch pipelines now assign source splits to readers statically by default instead of lazily. Set `--sourceStaticSplitThresholdMb=0` to restore lazy assignment ([#40607](https://github.com/apache/beam/issues/40607)).
 * (Python) Datatable support in the XGBoost model handler has been removed. ([#41586](https://github.com/apache/beam/issues/41586)).
+* (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
+* (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
 * (Java) `ServerFactory.create` now listens on the host in the service descriptor. Java job servers, including Flink and Spark, listen on `localhost` by default. To accept remote connections or use published container ports, use fixed job and artifact ports and set `--job-host=0.0.0.0` ([#41006](https://github.com/apache/beam/pull/41006)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
@@ -166,7 +170,9 @@
 
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
+* (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
+* (Java) Fixed the JDBC read schema transform (`ReadFromJdbc` and `ReadFromMySql` in YAML, Managed MySQL) dropping `fetch_size: -2147483648`, the value MySQL needs to stream results, allowed `useCursorFetch=true` in `connection_properties` for `ReadFromMySql`, and allowed `Integer.MIN_VALUE` in `JdbcIO.readWithPartitions()`. Other negative `fetch_size` values (and `-2147483648` on non-MySQL `jdbc_type` providers), which were previously ignored, are now rejected ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).
 * (Python) Fixed `WatchFilePattern` comparing model files only against their own path, so an older model could be chosen and a poll that saw several models could crash `RunInference` (`AsSingleton` requires one value). Workers compare file times with the pipeline construction time sent with the job, so a model uploaded after submission is not treated as a file that already existed ([#40638](https://github.com/apache/beam/issues/40638)).
@@ -196,6 +202,8 @@
 * (Java/Python) The SQL `SqlTransformSchemaTransformProvider` configuration schema (`schematransform:org.apache.beam:sql_transform:v1`) now uses only portable types so it can be discovered from Python: `dialect` is a string, `tableproviders` is an array of strings, and the unused `parameters` field was removed. Invalid dialects and unknown table providers are rejected with a clear error ([#34613](https://github.com/apache/beam/issues/34613)).
 * (Python) An unknown pipeline option is no longer given the value of a later argument that does not directly follow it, which made `Pipeline.run()` and `get_all_options(retain_unknown_options=True)` fail with `expected one argument` for flags like `--unknown_flag --job_name=foo bar` ([#22434](https://github.com/apache/beam/issues/22434)).
 * (Python) Fixed `WriteToJson` silently rounding floats to 10 decimal places: it now defaults pandas' `double_precision` to 15, so values such as `0.1234567890123` and `1e-11` are written correctly. Floats that need 16-17 significant digits may still be rounded ([#41102](https://github.com/apache/beam/issues/41102)).
+* (Java) [IcebergIO] Writes that use the side input table cache now preserve vended storage credentials instead of default to worker credentials ([#41248](https://github.com/apache/beam/issues/41248)).
+* Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) Fixed the DataFrame API losing the names of the group keys in the index of `groupby(...).describe()`, so that the result can be converted with `to_pcollection(..., include_indexes=True)` ([#20967](https://github.com/apache/beam/issues/20967)).
 * (Python) Fixed `to_pcollection` failing with a `TypeError` on the result of a DataFrame `groupby(...).skew()` over integer or boolean columns, whose schema was inferred as integer although the result is a float ([#41305](https://github.com/apache/beam/issues/41305)).
 * (Java) Makes some fixes to IcebergIO's hash distribution mode, which sometimes wrote incorrect partition values. ([#41012](https://github.com/apache/beam/issues/41012)).
@@ -217,6 +225,7 @@
 * (Python/YAML) Fixed Beam YAML `Combine` instantiating zero-arg `CombineFn` classes when `config` is omitted and inferring concrete output schema types for builtin (`count`, `mean`, `group`, `concat`) and custom `CombineFn`s instead of `Any` (preserving `Any` when `--update_compatibility_version` is prior to `2.79.0`) ([#41350](https://github.com/apache/beam/issues/41350)).
 * (Python) Fixed the DataFrame API `idxmin()` and `idxmax()` failing with `ValueError` when a partition is empty, for example after a filter, or when a datetime column has only `NaT` in a partition ([#41662](https://github.com/apache/beam/issues/41662)).
 * (Python) Fixed local file patterns that use `/`, such as `data/*.txt`, matching no files on Windows: `ReadFromText` raised "No files found", and `ReadAllFromText` and `fileio.MatchFiles` returned nothing ([#41618](https://github.com/apache/beam/issues/41618)).
+* (Python) Fixed `WriteToAvro` without an explicit schema (also Beam YAML `WriteToAvro`) failing on rows with a map field, a nullable array, map or row field, or two fields of the same row type ([#41735](https://github.com/apache/beam/issues/41735)).
 * (Go) `register.Combiner1`, `Combiner2` and `Combiner3` now accept CombineFns whose methods take a leading `context.Context`, instead of panicking with "Failed to optimize" ([#23550](https://github.com/apache/beam/issues/23550)).
 * (Python) Fixed `WriteToCsv` and `WriteToJson` ignoring `num_shards` when the input arrives as a single DataFrame batch, so they wrote one file instead of `num_shards` ([#41702](https://github.com/apache/beam/issues/41702)).
 * (Python) Fixed the DataFrame API `min()` and `max()` raising `TypeError` on timedelta, tz-aware datetime, `string` and nullable columns when a partition has only missing values, and returning NaN with `skipna=False` when a partition is empty ([#41732](https://github.com/apache/beam/issues/41732)).

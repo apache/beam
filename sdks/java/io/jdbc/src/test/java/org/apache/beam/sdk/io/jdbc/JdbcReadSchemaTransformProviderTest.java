@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.jdbc;
 
 import static org.apache.beam.sdk.io.jdbc.JdbcUtil.JDBC_DRIVER_MAP;
 import static org.apache.beam.sdk.io.jdbc.JdbcUtil.registerJdbcDriver;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 
@@ -26,19 +27,27 @@ import com.google.auto.service.AutoService;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import javax.sql.DataSource;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.common.DatabaseTestHelper;
 import org.apache.beam.sdk.io.common.TestRow;
+import org.apache.beam.sdk.io.jdbc.providers.ReadFromOracleSchemaTransformProvider;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Count;
+import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
@@ -153,6 +162,52 @@ public class JdbcReadSchemaTransformProviderTest {
               .build()
               .validate();
         });
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> {
+          JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+              .setDriverClassName("ClassName")
+              .setJdbcUrl("JdbcUrl")
+              .setLocation("Location")
+              .setFetchSize(-1)
+              .build()
+              .validate();
+        });
+    for (String nonMySqlType : new String[] {"postgres", "mssql", "oracle"}) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> {
+            JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                .setJdbcUrl("JdbcUrl")
+                .setLocation("Location")
+                .setJdbcType(nonMySqlType)
+                .setFetchSize(Integer.MIN_VALUE)
+                .build()
+                .validate();
+          });
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> {
+            JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                .setJdbcUrl("JdbcUrl")
+                .setLocation("Location")
+                .setJdbcType(nonMySqlType)
+                .setFetchSize(-1)
+                .build()
+                .validate();
+          });
+    }
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> {
+          new ReadFromOracleSchemaTransformProvider()
+              .from(
+                  JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                      .setJdbcUrl("jdbc:oracle:thin:@host:1521/db")
+                      .setLocation("Location")
+                      .setFetchSize(Integer.MIN_VALUE)
+                      .build());
+        });
   }
 
   @Test
@@ -165,6 +220,13 @@ public class JdbcReadSchemaTransformProviderTest {
           .build()
           .validate();
     }
+    JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+        .setJdbcUrl("JdbcUrl")
+        .setLocation("Location")
+        .setJdbcType("mysql")
+        .setFetchSize(Integer.MIN_VALUE)
+        .build()
+        .validate();
   }
 
   @Test
@@ -299,6 +361,65 @@ public class JdbcReadSchemaTransformProviderTest {
     Long expected = Long.valueOf(EXPECTED_ROW_COUNT);
     PAssert.that(output.apply(Count.globally())).containsInAnyOrder(expected);
     pipeline.run();
+  }
+
+  @Test
+  public void testMySqlStreamingFetchSizeReachesRead() {
+    applyReadWithFetchSize(Integer.MIN_VALUE, null);
+    assertEquals(Collections.singletonList(Integer.MIN_VALUE), appliedFetchSizes());
+  }
+
+  @Test
+  public void testMySqlStreamingFetchSizeReachesReadWithPartitions() {
+    applyReadWithFetchSize(Integer.MIN_VALUE, "Id");
+    assertEquals(Collections.singletonList(Integer.MIN_VALUE), appliedFetchSizes());
+  }
+
+  @Test
+  public void testZeroFetchSizeKeepsDefault() {
+    applyReadWithFetchSize(0, null);
+    assertEquals(Collections.singletonList(JdbcIO.readRows().getFetchSize()), appliedFetchSizes());
+  }
+
+  /** Applies the read without running it, so the test only checks how it was configured. */
+  private void applyReadWithFetchSize(int fetchSize, @Nullable String partitionColumn) {
+    pipeline.enableAbandonedNodeEnforcement(false);
+    JdbcReadSchemaTransformProvider provider = null;
+    for (SchemaTransformProvider p : ServiceLoader.load(SchemaTransformProvider.class)) {
+      if (p.getClass().equals(JdbcReadSchemaTransformProvider.class)) {
+        provider = (JdbcReadSchemaTransformProvider) p;
+        break;
+      }
+    }
+    assertNotNull(provider);
+    PCollectionRowTuple.empty(pipeline)
+        .apply(
+            provider.from(
+                JdbcReadSchemaTransformProvider.JdbcReadSchemaTransformConfiguration.builder()
+                    .setDriverClassName(DATA_SOURCE_CONFIGURATION.getDriverClassName().get())
+                    .setJdbcUrl(DATA_SOURCE_CONFIGURATION.getUrl().get())
+                    .setLocation(READ_TABLE_NAME)
+                    .setPartitionColumn(partitionColumn)
+                    .setFetchSize(fetchSize)
+                    .build()));
+  }
+
+  private List<Integer> appliedFetchSizes() {
+    List<Integer> fetchSizes = new ArrayList<>();
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            PTransform<?, ?> transform = node.getTransform();
+            if (transform instanceof JdbcIO.ReadRows) {
+              fetchSizes.add(((JdbcIO.ReadRows) transform).getFetchSize());
+            } else if (transform instanceof JdbcIO.ReadWithPartitions) {
+              fetchSizes.add(((JdbcIO.ReadWithPartitions<?, ?>) transform).getFetchSize());
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+        });
+    return fetchSizes;
   }
 
   /** Create test data that is consistent with that generated by TestRow. */
