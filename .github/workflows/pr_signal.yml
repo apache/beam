@@ -1,0 +1,41 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Unprivileged signal workflow for PR metadata automation (LabelPrs, pr-bot-pr-updates).
+# Per ASF Infra policy (https://infra.apache.org/github-actions-policy.html),
+# pull_request_target is disabled on ASF repositories; this workflow holds zero
+# permissions, checks nothing out, and signals privileged workflow_run workflows
+# running from the default branch.
+
+name: PR Signal
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - converted_to_draft
+      - ready_for_review
+      - review_requested
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.repository == 'apache/beam'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "PR signal completed"
