@@ -47,6 +47,17 @@ from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 
 
+def _bson_sort_key(value):
+  """Sort key ordering values of different types as MongoDB does."""
+  if isinstance(value, (int, float)):
+    return (0, value)
+  if isinstance(value, str):
+    return (1, value)
+  if isinstance(value, ObjectId):
+    return (2, value)
+  raise TypeError('Unsupported type %s' % type(value))
+
+
 class _MockMongoColl(object):
   """Fake mongodb collection cursor."""
   def __init__(self, docs):
@@ -77,6 +88,9 @@ class _MockMongoColl(object):
 
     def func(doc):
       for field, op, value in checks:
+        # Like MongoDB, only compare values of the same type.
+        if _bson_sort_key(doc[field])[0] != _bson_sort_key(value)[0]:
+          return False
         if not getattr(doc[field], op)(value):
           return False
       return True
@@ -116,7 +130,9 @@ class _MockMongoColl(object):
   def sort(self, sort_items):
     key, order = sort_items[0]
     self.docs = sorted(
-        self.docs, key=lambda x: x[key], reverse=(order != ASCENDING))
+        self.docs,
+        key=lambda x: _bson_sort_key(x[key]),
+        reverse=(order != ASCENDING))
     return self
 
   def limit(self, num):
@@ -592,6 +608,68 @@ class ReadFromMongoDBTest(unittest.TestCase):
           projection=projection,
           bucket_auto=self.bucket_auto)
       assert_that(docs, equal_to(projected_documents))
+
+
+@parameterized_class(('bucket_auto', ), [(False, ), (True, )])
+class MixedIdTypesTest(unittest.TestCase):
+  """Collections whose _id values are of different types."""
+  def setUp(self):
+    self._docs = [
+        {
+            '_id': 7, 'x': 0
+        },
+        {
+            '_id': 'abc', 'x': 1
+        },
+        {
+            '_id': 'xyz', 'x': 2
+        },
+        {
+            '_id': OBJECT_IDS[0], 'x': 3
+        },
+        {
+            '_id': OBJECT_IDS[1], 'x': 4
+        },
+    ]
+
+  def _create_source(self, **kwargs):
+    return _BoundedMongoSource(
+        'mongodb://test',
+        'testdb',
+        'testcoll',
+        bucket_auto=self.bucket_auto,
+        **kwargs)
+
+  @mock.patch('apache_beam.io.mongodbio.MongoClient')
+  def test_split_reads_single_bundle(self, mock_client):
+    mock_client.return_value = _MockMongoClient(self._docs)
+    source = self._create_source()
+    bundles = list(source.split(desired_bundle_size=1024 * 1024))
+    self.assertEqual(1, len(bundles))
+    self.assertIsNone(bundles[0].start_position)
+    self.assertIsNone(bundles[0].stop_position)
+
+    range_tracker = source.get_range_tracker(None, None)
+    self.assertIsNone(range_tracker.try_split(2))
+    self.assertListEqual(self._docs, list(source.read(range_tracker)))
+
+  @mock.patch('apache_beam.io.mongodbio.MongoClient')
+  def test_read_filtered(self, mock_client):
+    mock_client.return_value = _MockMongoClient(self._docs)
+    source = self._create_source(filter={'x': 2})
+    range_tracker = source.get_range_tracker(None, None)
+    self.assertListEqual([self._docs[2]], list(source.read(range_tracker)))
+
+  @mock.patch('apache_beam.io.mongodbio.MongoClient')
+  def test_read_from_mongodb(self, mock_client):
+    mock_client.return_value = _MockMongoClient(self._docs)
+    with TestPipeline() as p:
+      docs = p | ReadFromMongoDB(
+          uri='mongodb://test',
+          db='db',
+          coll='collection',
+          bucket_auto=self.bucket_auto)
+      assert_that(docs, equal_to(self._docs))
 
 
 class GenerateObjectIdFnTest(unittest.TestCase):
