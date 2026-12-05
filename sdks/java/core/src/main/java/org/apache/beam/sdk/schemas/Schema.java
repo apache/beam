@@ -36,7 +36,9 @@ import java.util.UUID;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.Immutable;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithGettersCachePlan;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.BiMap;
@@ -44,7 +46,6 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashBi
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableBiMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -110,6 +111,110 @@ public class Schema implements Serializable {
   private @Nullable UUID uuid = null;
 
   private final Options options;
+
+  // Lazy transient immutable metadata holder derived solely from immutable fields/options.
+  // Published via a single volatile reference so concurrent post-deserialization init has zero
+  // data races under JLS §17.4.5.
+  private static final int FLAG_HAS_NULLABLE_FIELDS = 1;
+  private static final int FLAG_HAS_LOGICAL_TYPES = 1 << 1;
+  private static final int FLAG_STATIC_ENCODING = 1 << 2;
+  private static final String OPTION_STATIC_ENCODING = "beam:option:row:static_encoding";
+
+  /** Precomputed summary flags and nullability bitmask for fast coder and row access checks. */
+  private static final class SchemaMetadata {
+    final int flags;
+    // Bit i is set iff top-level field i (0 <= i < 64) is nullable.
+    final long nullableFieldMask;
+
+    SchemaMetadata(int flags, long nullableFieldMask) {
+      this.flags = flags;
+      this.nullableFieldMask = nullableFieldMask;
+    }
+  }
+
+  private transient volatile @Nullable SchemaMetadata metadata;
+  private transient volatile @Nullable List<@NonNull String> cachedFieldNames;
+
+  // Lazily computed container-field cache layout for RowWithGetters, cached on this immutable
+  // Schema so all RowWithGetters instances sharing the schema reuse one plan.
+  private transient volatile @Nullable RowWithGettersCachePlan rowWithGettersCachePlan;
+
+  private SchemaMetadata ensureMetadata() {
+    SchemaMetadata md = metadata;
+    if (md != null) {
+      return md;
+    }
+    int computed = 0;
+    long nullableMask = 0L;
+    List<Field> localFields = this.fields;
+    int count = localFields.size();
+    for (int i = 0; i < count; i++) {
+      FieldType type = localFields.get(i).getType();
+      if (type.getNullable()) {
+        computed |= FLAG_HAS_NULLABLE_FIELDS;
+        if (i < 64) {
+          nullableMask |= (1L << i);
+        }
+      }
+      if (type.getTypeName() == TypeName.LOGICAL_TYPE) {
+        computed |= FLAG_HAS_LOGICAL_TYPES;
+      }
+    }
+    if (options.hasOptions()
+        && Boolean.TRUE.equals(options.getValueOrDefault(OPTION_STATIC_ENCODING, false))) {
+      computed |= FLAG_STATIC_ENCODING;
+    }
+    md = new SchemaMetadata(computed, nullableMask);
+    this.metadata = md;
+    return md;
+  }
+
+  /** Returns whether any top-level field of this schema is nullable. */
+  @Internal
+  public boolean hasNullableFields() {
+    return (ensureMetadata().flags & FLAG_HAS_NULLABLE_FIELDS) != 0;
+  }
+
+  /** Returns whether any top-level field of this schema is a {@link TypeName#LOGICAL_TYPE}. */
+  @Internal
+  public boolean hasLogicalTypes() {
+    return (ensureMetadata().flags & FLAG_HAS_LOGICAL_TYPES) != 0;
+  }
+
+  /** Returns whether this schema has static encoding enabled. */
+  @Internal
+  public boolean isStaticEncoding() {
+    return (ensureMetadata().flags & FLAG_STATIC_ENCODING) != 0;
+  }
+
+  /**
+   * Returns whether field {@code index} is nullable, using an O(1) bitmask for {@code index < 64}.
+   */
+  @Internal
+  public boolean isFieldNullable(int index) {
+    SchemaMetadata md = ensureMetadata();
+    if (index >= 0 && index < 64 && index < fields.size()) {
+      return (md.nullableFieldMask & (1L << index)) != 0L;
+    }
+    return fields.get(index).getType().getNullable();
+  }
+
+  /**
+   * Returns the precomputed container-field cache plan used by {@link
+   * org.apache.beam.sdk.values.RowWithGetters}.
+   *
+   * <p>Cached lazily on {@link Schema} so {@code RowWithGetters} instances share a single immutable
+   * slot layout without per-row map overhead or per-read field-type scans.
+   */
+  @Internal
+  public RowWithGettersCachePlan getRowWithGettersCachePlan() {
+    RowWithGettersCachePlan plan = rowWithGettersCachePlan;
+    if (plan == null) {
+      plan = RowWithGettersCachePlan.forSchema(this);
+      rowWithGettersCachePlan = plan;
+    }
+    return plan;
+  }
 
   /** Builder class for building {@link Schema} objects. */
   public static class Builder {
@@ -420,24 +525,34 @@ public class Schema implements Serializable {
     if (this.hashCode != other.hashCode) {
       return false;
     }
-    return Objects.equals(fieldIndices, other.fieldIndices)
-        && Objects.equals(getFields(), other.getFields())
-        && Objects.equals(getOptions(), other.getOptions());
+    // Same ordered fields strictly implies same fieldIndices (built solely from fields in ctor).
+    int count = this.fields.size();
+    if (count != other.fields.size()) {
+      return false;
+    }
+    for (int i = 0; i < count; i++) {
+      if (!this.fields.get(i).equals(other.fields.get(i))) {
+        return false;
+      }
+    }
+    return Objects.equals(this.options, other.options);
   }
 
   /** Returns true if two schemas are equal ignoring field names and descriptions. */
+  @SuppressWarnings("ReferenceEquality")
   public boolean typesEqual(Schema other) {
+    if (this == other) {
+      return true;
+    }
     if (uuid != null && other.uuid != null && Objects.equals(uuid, other.uuid)) {
       return true;
     }
-    if (getFieldCount() != other.getFieldCount()) {
+    int count = getFieldCount();
+    if (count != other.getFieldCount()) {
       return false;
     }
-    if (!Objects.equals(fieldIndices.values(), other.fieldIndices.values())) {
-      return false;
-    }
-    for (int i = 0; i < getFieldCount(); ++i) {
-      if (!getField(i).typesEqual(other.getField(i))) {
+    for (int i = 0; i < count; ++i) {
+      if (!fields.get(i).typesEqual(other.fields.get(i))) {
         return false;
       }
     }
@@ -466,24 +581,42 @@ public class Schema implements Serializable {
     return equivalent(other, EquivalenceNullablePolicy.IGNORE);
   }
 
+  @SuppressWarnings("ReferenceEquality")
   private boolean equivalent(Schema other, EquivalenceNullablePolicy nullablePolicy) {
-    if (other.getFieldCount() != getFieldCount()) {
+    if (this == other) {
+      return true;
+    }
+    if (uuid != null && other.uuid != null && uuid.equals(other.uuid)) {
+      return true;
+    }
+    int count = fields.size();
+    if (other.fields.size() != count) {
       return false;
     }
 
-    List<Field> otherFields =
-        other.getFields().stream()
-            .sorted(Comparator.comparing(Field::getName))
-            .collect(Collectors.toList());
-    List<Field> actualFields =
-        getFields().stream()
-            .sorted(Comparator.comparing(Field::getName))
-            .collect(Collectors.toList());
-
-    for (int i = 0; i < otherFields.size(); ++i) {
-      Field otherField = otherFields.get(i);
-      Field actualField = actualFields.get(i);
-      if (!actualField.equivalent(otherField, nullablePolicy)) {
+    // Fast path: fields in matching order (zero allocations).
+    // Falls back to O(1) index lookup for reordered fields once a name mismatch is observed.
+    // Because field names within a Schema are unique and counts match, checking every field of
+    // this schema against other.fieldIndices verifies a full bijection in O(N) time without
+    // sorting.
+    int i = 0;
+    for (; i < count; ++i) {
+      Field actualField = fields.get(i);
+      Field otherField = other.fields.get(i);
+      if (!actualField.getName().equals(otherField.getName())) {
+        break;
+      }
+      if (!actualField.getType().equivalent(otherField.getType(), nullablePolicy)) {
+        return false;
+      }
+    }
+    for (; i < count; ++i) {
+      Field actualField = fields.get(i);
+      Integer otherIdx = other.fieldIndices.get(actualField.getName());
+      if (otherIdx == null) {
+        return false;
+      }
+      if (!actualField.getType().equivalent(other.fields.get(otherIdx).getType(), nullablePolicy)) {
         return false;
       }
     }
@@ -532,44 +665,47 @@ public class Schema implements Serializable {
     ROW, // The field is itself a nested row.
     LOGICAL_TYPE;
 
-    public static final Set<TypeName> NUMERIC_TYPES =
-        ImmutableSet.of(BYTE, INT16, INT32, INT64, DECIMAL, FLOAT, DOUBLE);
-    public static final Set<TypeName> STRING_TYPES = ImmutableSet.of(STRING);
-    public static final Set<TypeName> DATE_TYPES = ImmutableSet.of(DATETIME);
-    public static final Set<TypeName> COLLECTION_TYPES = ImmutableSet.of(ARRAY, ITERABLE);
-    public static final Set<TypeName> MAP_TYPES = ImmutableSet.of(MAP);
-    public static final Set<TypeName> COMPOSITE_TYPES = ImmutableSet.of(ROW);
-
     public boolean isPrimitiveType() {
       return !isCollectionType() && !isMapType() && !isCompositeType() && !isLogicalType();
     }
 
     public boolean isNumericType() {
-      return NUMERIC_TYPES.contains(this);
+      switch (this) {
+        case BYTE:
+        case INT16:
+        case INT32:
+        case INT64:
+        case DECIMAL:
+        case FLOAT:
+        case DOUBLE:
+          return true;
+        default:
+          return false;
+      }
     }
 
     public boolean isStringType() {
-      return STRING_TYPES.contains(this);
+      return this == STRING;
     }
 
     public boolean isDateType() {
-      return DATE_TYPES.contains(this);
+      return this == DATETIME;
     }
 
     public boolean isCollectionType() {
-      return COLLECTION_TYPES.contains(this);
+      return this == ARRAY || this == ITERABLE;
     }
 
     public boolean isMapType() {
-      return MAP_TYPES.contains(this);
+      return this == MAP;
     }
 
     public boolean isCompositeType() {
-      return COMPOSITE_TYPES.contains(this);
+      return this == ROW;
     }
 
     public boolean isLogicalType() {
-      return this.equals(LOGICAL_TYPE);
+      return this == LOGICAL_TYPE;
     }
 
     public boolean isSubtypeOf(TypeName other) {
@@ -796,6 +932,8 @@ public class Schema implements Serializable {
     /** The type of datetime fields. */
     public static final FieldType DATETIME = FieldType.of(TypeName.DATETIME);
 
+    private transient int cachedHashCode;
+
     /** Create an array type for the given field type. */
     public static FieldType array(FieldType elementType) {
       return FieldType.forTypeName(TypeName.ARRAY).setCollectionElementType(elementType).build();
@@ -928,46 +1066,58 @@ public class Schema implements Serializable {
 
     @Override
     public final boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
       if (!(o instanceof FieldType)) {
         return false;
       }
 
       FieldType other = (FieldType) o;
-      if (getTypeName().isLogicalType()) {
-        if (!other.getTypeName().isLogicalType()) {
-          return false;
-        }
-        if (!Objects.equals(
-            getLogicalType().getIdentifier(), other.getLogicalType().getIdentifier())) {
-          return false;
-        }
-        if (getLogicalType().getArgument() == null) {
-          if (other.getLogicalType().getArgument() != null) {
-            return false;
-          }
-        } else {
-          if (!getLogicalType()
-              .getArgumentType()
-              .equals(other.getLogicalType().getArgumentType())) {
-            return false;
-          }
-          // Only check argument equality if argument type is non-null. null indicates argument is
-          // ignored.
-          if (!Row.Equals.deepEquals(
-              getLogicalType().getArgument(),
-              other.getLogicalType().getArgument(),
-              getLogicalType().getArgumentType())) {
-            return false;
-          }
-        }
+      TypeName tn = getTypeName();
+      if (tn != other.getTypeName() || getNullable() != other.getNullable()) {
+        return false;
       }
-      return Objects.equals(getTypeName(), other.getTypeName())
-          && getNullable() == other.getNullable()
-          && Objects.equals(getCollectionElementType(), other.getCollectionElementType())
-          && Objects.equals(getMapKeyType(), other.getMapKeyType())
-          && Objects.equals(getMapValueType(), other.getMapValueType())
-          && Objects.equals(getRowSchema(), other.getRowSchema())
-          && Objects.equals(getMetadata(), other.getMetadata());
+      switch (tn) {
+        case LOGICAL_TYPE:
+          LogicalType<?, ?> thisLt = getLogicalType();
+          LogicalType<?, ?> otherLt = other.getLogicalType();
+          if (thisLt != otherLt) {
+            if (!Objects.equals(thisLt.getIdentifier(), otherLt.getIdentifier())) {
+              return false;
+            }
+            Object thisArg = thisLt.getArgument();
+            Object otherArg = otherLt.getArgument();
+            if (thisArg == null) {
+              if (otherArg != null) {
+                return false;
+              }
+            } else {
+              if (!Objects.equals(thisLt.getArgumentType(), otherLt.getArgumentType())) {
+                return false;
+              }
+              // Only check argument equality if argument type is non-null. null indicates argument
+              // is ignored.
+              if (!Row.Equals.deepEquals(thisArg, otherArg, thisLt.getArgumentType())) {
+                return false;
+              }
+            }
+          }
+          return Objects.equals(getMetadata(), other.getMetadata());
+        case ARRAY:
+        case ITERABLE:
+          return Objects.equals(getCollectionElementType(), other.getCollectionElementType())
+              && Objects.equals(getMetadata(), other.getMetadata());
+        case MAP:
+          return Objects.equals(getMapKeyType(), other.getMapKeyType())
+              && Objects.equals(getMapValueType(), other.getMapValueType())
+              && Objects.equals(getMetadata(), other.getMetadata());
+        case ROW:
+          return Objects.equals(getRowSchema(), other.getRowSchema())
+              && Objects.equals(getMetadata(), other.getMetadata());
+        default:
+          return Objects.equals(getMetadata(), other.getMetadata());
+      }
     }
 
     /** Returns true if two FieldTypes are equal. */
@@ -1017,7 +1167,11 @@ public class Schema implements Serializable {
     }
 
     /** Check whether two types are equivalent. */
+    @SuppressWarnings("ReferenceEquality")
     public boolean equivalent(FieldType other, EquivalenceNullablePolicy nullablePolicy) {
+      if (this == other) {
+        return true;
+      }
       if (nullablePolicy == EquivalenceNullablePolicy.SAME
           && other.getNullable() != getNullable()) {
         return false;
@@ -1027,7 +1181,7 @@ public class Schema implements Serializable {
         }
       }
 
-      if (!getTypeName().equals(other.getTypeName())) {
+      if (getTypeName() != other.getTypeName()) {
         return false;
       }
 
@@ -1058,16 +1212,20 @@ public class Schema implements Serializable {
 
     @Override
     public final int hashCode() {
-      return Arrays.deepHashCode(
-          new Object[] {
-            getTypeName(),
-            getNullable(),
-            getCollectionElementType(),
-            getMapKeyType(),
-            getMapValueType(),
-            getRowSchema(),
-            getMetadata()
-          });
+      int h = cachedHashCode;
+      if (h != 0) {
+        return h;
+      }
+      int result = 1;
+      result = 31 * result + Objects.hashCode(getTypeName());
+      result = 31 * result + Boolean.hashCode(getNullable());
+      result = 31 * result + Objects.hashCode(getCollectionElementType());
+      result = 31 * result + Objects.hashCode(getMapKeyType());
+      result = 31 * result + Objects.hashCode(getMapValueType());
+      result = 31 * result + Objects.hashCode(getRowSchema());
+      result = 31 * result + Objects.hashCode(getMetadata());
+      cachedHashCode = result;
+      return result;
     }
 
     @Override
@@ -1198,15 +1356,20 @@ public class Schema implements Serializable {
       return withOptions(optionsBuilder.build());
     }
 
+    private transient int cachedHashCode;
+
     @Override
     public final boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
       if (!(o instanceof Field)) {
         return false;
       }
       Field other = (Field) o;
       return Objects.equals(getName(), other.getName())
-          && Objects.equals(getDescription(), other.getDescription())
           && Objects.equals(getType(), other.getType())
+          && Objects.equals(getDescription(), other.getDescription())
           && Objects.equals(getOptions(), other.getOptions());
     }
 
@@ -1215,18 +1378,23 @@ public class Schema implements Serializable {
       return getType().typesEqual(other.getType());
     }
 
-    private boolean equivalent(Field otherField, EquivalenceNullablePolicy nullablePolicy) {
-      return getName().equals(otherField.getName())
-          && getType().equivalent(otherField.getType(), nullablePolicy);
-    }
-
     @Override
     public final int hashCode() {
-      return Objects.hash(getName(), getDescription(), getType());
+      int h = cachedHashCode;
+      if (h != 0) {
+        return h;
+      }
+      int result = 1;
+      result = 31 * result + Objects.hashCode(getName());
+      result = 31 * result + Objects.hashCode(getDescription());
+      result = 31 * result + Objects.hashCode(getType());
+      cachedHashCode = result;
+      return result;
     }
   }
 
   public static class Options implements Serializable {
+    private static final Options NONE = new Options(Collections.emptyMap());
     private final Map<String, Option> options;
 
     @Override
@@ -1260,6 +1428,12 @@ public class Schema implements Serializable {
         return false;
       }
       Options options1 = (Options) o;
+      if (options.isEmpty() && options1.options.isEmpty()) {
+        return true;
+      }
+      if (options.size() != options1.options.size()) {
+        return false;
+      }
       if (!options.keySet().equals(options1.options.keySet())) {
         return false;
       }
@@ -1328,7 +1502,7 @@ public class Schema implements Serializable {
       }
 
       Builder() {
-        this(new HashMap<>());
+        this.options = new HashMap<>();
       }
 
       public Builder setOption(String optionName, Row value) {
@@ -1352,7 +1526,10 @@ public class Schema implements Serializable {
       }
 
       public Options build() {
-        return new Options(this.options);
+        if (this.options.isEmpty()) {
+          return NONE;
+        }
+        return new Options(new HashMap<>(this.options));
       }
 
       public Builder addOptions(Options options) {
@@ -1370,7 +1547,7 @@ public class Schema implements Serializable {
     }
 
     Options.Builder toBuilder() {
-      return new Builder(new HashMap<>(this.options));
+      return this.options.isEmpty() ? new Builder() : new Builder(this.options);
     }
 
     public static Options.Builder builder() {
@@ -1378,7 +1555,7 @@ public class Schema implements Serializable {
     }
 
     public static Options none() {
-      return new Options();
+      return NONE;
     }
 
     /** Get the value of an option. If the option is not found null is returned. */
@@ -1441,9 +1618,19 @@ public class Schema implements Serializable {
     return new Schema(fields);
   }
 
-  /** Return the list of all field names. */
+  /** Return an unmodifiable list of all field names. */
   public List<@NonNull String> getFieldNames() {
-    return getFields().stream().map(Schema.Field::getName).collect(Collectors.toList());
+    List<@NonNull String> names = cachedFieldNames;
+    if (names == null) {
+      ImmutableList.Builder<@NonNull String> builder =
+          ImmutableList.builderWithExpectedSize(fields.size());
+      for (int i = 0; i < fields.size(); i++) {
+        builder.add(fields.get(i).getName());
+      }
+      names = builder.build();
+      cachedFieldNames = names;
+    }
+    return names;
   }
 
   /** Return a field by index. */
@@ -1470,9 +1657,10 @@ public class Schema implements Serializable {
 
   /** Return the name of field by index. */
   public String nameOf(int fieldIndex) {
-    String name = fieldIndices.inverse().get(fieldIndex);
-    Preconditions.checkArgument(name != null, "Cannot find field %s", fieldIndex);
-    return name;
+    if (fieldIndex < 0 || fieldIndex >= fields.size()) {
+      throw new IllegalArgumentException("Cannot find field " + fieldIndex);
+    }
+    return fields.get(fieldIndex).getName();
   }
 
   /** Return the count of fields. */
