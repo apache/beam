@@ -73,6 +73,8 @@ public class ActiveWorkRefresherTest {
         TimeUnit.SECONDS,
         1,
         10000000,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1,
         new ThreadFactoryBuilder().setNameFormat("DataflowWorkUnits-%d").setDaemon(true).build(),
         /* useFairMonitor= */ false,
         /* multiKeyBundleEnabled= */ false);
@@ -203,7 +205,8 @@ public class ActiveWorkRefresherTest {
                         && h.getCacheToken() == w.getWorkItem().getWorkToken()
                         && h.getShardingKey() == w.getWorkItem().getShardingKey();
                   },
-                  "heartbeatRequest's and Work's workTokens, cacheTokens, and shardingKeys should be equal."))
+                  "heartbeatRequest's and Work's workTokens, cacheTokens, and shardingKeys should"
+                      + " be equal."))
           .containsExactlyElementsIn(work);
     }
 

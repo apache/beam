@@ -35,6 +35,8 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
@@ -185,10 +187,19 @@ public class FanOutStreamingEngineWorkerHarnessTest {
       GetWorkBudgetDistributor getWorkBudgetDistributor,
       WorkItemScheduler workItemScheduler)
       throws InterruptedException {
+    return newFanOutStreamingEngineWorkerHarness(
+        () -> getWorkBudget, getWorkBudgetDistributor, workItemScheduler);
+  }
+
+  private FanOutStreamingEngineWorkerHarness newFanOutStreamingEngineWorkerHarness(
+      Supplier<GetWorkBudget> getWorkBudgetSupplier,
+      GetWorkBudgetDistributor getWorkBudgetDistributor,
+      WorkItemScheduler workItemScheduler)
+      throws InterruptedException {
     FanOutStreamingEngineWorkerHarness harness =
         FanOutStreamingEngineWorkerHarness.forTesting(
             JOB_HEADER,
-            getWorkBudget,
+            getWorkBudgetSupplier,
             streamFactory,
             workItemScheduler,
             stubFactory,
@@ -484,6 +495,80 @@ public class FanOutStreamingEngineWorkerHarnessTest {
     assertThat(directPathTokens)
         .containsNoneIn(java.util.Arrays.asList(workerToken + "1", workerToken + "2"));
     assertThat(directPathTokens).contains(workerToken + "3");
+  }
+
+  @Test
+  public void testRefreshBudget_distributesBudgetToCurrentStreams() throws InterruptedException {
+    GetWorkBudget totalBudget = GetWorkBudget.builder().setItems(20L).setBytes(2000L).build();
+    ArrayList<Integer> observedStreamCounts = new ArrayList<>();
+    ArrayList<GetWorkBudget> observedBudgets = new ArrayList<>();
+    GetWorkBudgetDistributor capturingDistributor =
+        new GetWorkBudgetDistributor() {
+          @Override
+          public <T extends GetWorkBudgetSpender> void distributeBudget(
+              ImmutableCollection<T> streams, GetWorkBudget getWorkBudget) {
+            observedStreamCounts.add(streams.size());
+            observedBudgets.add(getWorkBudget);
+            streams.forEach(stream -> stream.setBudget(getWorkBudget));
+          }
+        };
+
+    fanOutStreamingEngineWorkProvider =
+        newFanOutStreamingEngineWorkerHarness(
+            totalBudget, capturingDistributor, noOpProcessWorkItemFn());
+
+    // Calling refreshBudget before any endpoints arrive should safely pass 0 streams.
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedStreamCounts).containsExactly(0);
+    assertThat(observedBudgets).containsExactly(totalBudget);
+
+    // Inject 2 endpoints -> triggers distribution #2 from consumeWindmillWorkerEndpoints.
+    fakeGetWorkerMetadataStub.injectWorkerMetadata(
+        WorkerMetadataResponse.newBuilder()
+            .setMetadataVersion(1)
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken2"))
+            .putAllGlobalDataEndpoints(DEFAULT)
+            .build());
+    assertThat(observedStreamCounts).containsExactly(0, 2).inOrder();
+
+    // Explicit refreshBudget() redistributes totalBudget across all active streams.
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedStreamCounts).containsExactly(0, 2, 2).inOrder();
+    assertThat(observedBudgets).containsExactly(totalBudget, totalBudget, totalBudget);
+  }
+
+  @Test
+  public void testRefreshBudget_usesUpdatedBudgetFromSupplier() throws InterruptedException {
+    GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(10).setBytes(1000).build();
+    GetWorkBudget resizedBudget = GetWorkBudget.builder().setItems(25).setBytes(2500).build();
+    AtomicReference<GetWorkBudget> liveBudget = new AtomicReference<>(initialBudget);
+    ArrayList<GetWorkBudget> observedBudgets = new ArrayList<>();
+    GetWorkBudgetDistributor capturingDistributor =
+        new GetWorkBudgetDistributor() {
+          @Override
+          public <T extends GetWorkBudgetSpender> void distributeBudget(
+              ImmutableCollection<T> streams, GetWorkBudget getWorkBudget) {
+            observedBudgets.add(getWorkBudget);
+            streams.forEach(stream -> stream.setBudget(getWorkBudget));
+          }
+        };
+
+    fanOutStreamingEngineWorkProvider =
+        newFanOutStreamingEngineWorkerHarness(
+            liveBudget::get, capturingDistributor, noOpProcessWorkItemFn());
+
+    fakeGetWorkerMetadataStub.injectWorkerMetadata(
+        WorkerMetadataResponse.newBuilder()
+            .setMetadataVersion(1)
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+            .putAllGlobalDataEndpoints(DEFAULT)
+            .build());
+    assertThat(observedBudgets).containsExactly(initialBudget);
+
+    liveBudget.set(resizedBudget);
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedBudgets).containsExactly(initialBudget, resizedBudget).inOrder();
   }
 
   private static class WindmillServiceFakeStub

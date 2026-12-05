@@ -4112,6 +4112,8 @@ public class StreamingDataflowWorkerTest {
             TimeUnit.SECONDS,
             maxThreads,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
@@ -4174,6 +4176,8 @@ public class StreamingDataflowWorkerTest {
             TimeUnit.SECONDS,
             maxThreads,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
@@ -4245,6 +4249,8 @@ public class StreamingDataflowWorkerTest {
             TimeUnit.SECONDS,
             maxThreads,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
@@ -4320,6 +4326,8 @@ public class StreamingDataflowWorkerTest {
             TimeUnit.SECONDS,
             maxThreads,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)

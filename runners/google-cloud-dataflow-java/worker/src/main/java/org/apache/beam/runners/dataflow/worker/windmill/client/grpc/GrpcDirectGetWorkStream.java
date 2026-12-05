@@ -51,6 +51,7 @@ import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -85,6 +86,7 @@ final class GrpcDirectGetWorkStream
   private final AtomicReference<StreamingGetWorkRequest> lastRequest;
 
   private final boolean requestBatchedGetWorkResponse;
+  private final boolean autoExtendOnReceive;
 
   private GrpcDirectGetWorkStream(
       String backendWorkerToken,
@@ -98,6 +100,7 @@ final class GrpcDirectGetWorkStream
       Set<AbstractWindmillStream<?, ?>> streamRegistry,
       int logEveryNStreamFailures,
       boolean requestBatchedGetWorkResponse,
+      boolean autoExtendOnReceive,
       HeartbeatSender heartbeatSender,
       GetDataClient getDataClient,
       WorkCommitter workCommitter,
@@ -127,6 +130,7 @@ final class GrpcDirectGetWorkStream
                 .setBytes(requestHeader.getMaxBytes())
                 .build());
     this.requestBatchedGetWorkResponse = requestBatchedGetWorkResponse;
+    this.autoExtendOnReceive = autoExtendOnReceive;
   }
 
   static GrpcDirectGetWorkStream create(
@@ -147,6 +151,43 @@ final class GrpcDirectGetWorkStream
       WorkItemScheduler workItemScheduler,
       Duration halfClosePhysicalStreamAfter,
       ScheduledExecutorService executor) {
+    return create(
+        backendWorkerToken,
+        startGetWorkRpcFn,
+        request,
+        backoff,
+        streamObserverFactory,
+        streamRegistry,
+        logEveryNStreamFailures,
+        requestBatchedGetWorkResponse,
+        /* autoExtendOnReceive= */ true,
+        heartbeatSender,
+        getDataClient,
+        workCommitter,
+        workItemScheduler,
+        halfClosePhysicalStreamAfter,
+        executor);
+  }
+
+  static GrpcDirectGetWorkStream create(
+      String backendWorkerToken,
+      Function<
+              StreamObserver<StreamingGetWorkResponseChunk>,
+              StreamObserver<StreamingGetWorkRequest>>
+          startGetWorkRpcFn,
+      GetWorkRequest request,
+      BackOff backoff,
+      StreamObserverFactory streamObserverFactory,
+      Set<AbstractWindmillStream<?, ?>> streamRegistry,
+      int logEveryNStreamFailures,
+      boolean requestBatchedGetWorkResponse,
+      boolean autoExtendOnReceive,
+      HeartbeatSender heartbeatSender,
+      GetDataClient getDataClient,
+      WorkCommitter workCommitter,
+      WorkItemScheduler workItemScheduler,
+      Duration halfClosePhysicalStreamAfter,
+      ScheduledExecutorService executor) {
     return new GrpcDirectGetWorkStream(
         backendWorkerToken,
         startGetWorkRpcFn,
@@ -156,6 +197,7 @@ final class GrpcDirectGetWorkStream
         streamRegistry,
         logEveryNStreamFailures,
         requestBatchedGetWorkResponse,
+        autoExtendOnReceive,
         heartbeatSender,
         getDataClient,
         workCommitter,
@@ -287,6 +329,7 @@ final class GrpcDirectGetWorkStream
 
   private void consumeAssembledWorkItem(
       AssembledWorkItem assembledWorkItem, DirectGetWorkPhysicalStreamHandler responseStream) {
+    budgetTracker.recordBudgetReceived(assembledWorkItem.bufferedSize(), responseStream);
     WorkItem workItem = assembledWorkItem.workItem();
     GetWorkResponseChunkAssembler.ComputationMetadata metadata =
         assembledWorkItem.computationMetadata();
@@ -298,10 +341,10 @@ final class GrpcDirectGetWorkStream
         metadata.drainMode(),
         assembledWorkItem.appliedFinalizeIds(),
         assembledWorkItem.latencyAttributions());
-    GetWorkBudget extension =
-        budgetTracker.recordReceivedAndComputeExtension(
-            assembledWorkItem.bufferedSize(), responseStream);
-    maybeSendRequestExtension(responseStream, extension);
+    if (autoExtendOnReceive) {
+      GetWorkBudget extension = budgetTracker.consumeBudgetExtension(responseStream);
+      maybeSendRequestExtension(responseStream, extension);
+    }
   }
 
   private Work.ProcessingContext createProcessingContext(String computationId) {
@@ -395,20 +438,29 @@ final class GrpcDirectGetWorkStream
       return new BudgetExtension(stream, computeAndRecordBudgetExtension());
     }
 
+    private synchronized void recordBudgetRequested(GetWorkBudget budgetRequested) {
+      itemsRequested = LongMath.saturatedAdd(itemsRequested, budgetRequested.items());
+      bytesRequested = LongMath.saturatedAdd(bytesRequested, budgetRequested.bytes());
+    }
+
     @SuppressWarnings("ReferenceEquality")
-    private synchronized GetWorkBudget recordReceivedAndComputeExtension(
+    private synchronized void recordBudgetReceived(
         long returnedBudget, DirectGetWorkPhysicalStreamHandler responseStream) {
       // Draining items from a half-closed stream must not count toward the active stream's budget.
       if (responseStream != activeStream) {
-        return GetWorkBudget.noBudget();
+        return;
       }
-      recordBudgetReceived(returnedBudget);
-      return computeAndRecordBudgetExtension();
+      itemsReceived++;
+      bytesReceived = LongMath.saturatedAdd(bytesReceived, returnedBudget);
     }
 
-    private synchronized void recordBudgetReceived(long returnedBudget) {
-      itemsReceived++;
-      bytesReceived += returnedBudget;
+    @SuppressWarnings("ReferenceEquality")
+    private synchronized GetWorkBudget consumeBudgetExtension(
+        DirectGetWorkPhysicalStreamHandler responseStream) {
+      if (responseStream != activeStream) {
+        return GetWorkBudget.noBudget();
+      }
+      return computeAndRecordBudgetExtension();
     }
 
     /**
@@ -419,28 +471,40 @@ final class GrpcDirectGetWorkStream
     private synchronized GetWorkBudget computeAndRecordBudgetExtension() {
       // Expected items and bytes can go negative here, since WorkItems returned might be larger
       // than the initially requested budget.
-      long inFlightItems = itemsRequested - itemsReceived;
-      long inFlightBytes = bytesRequested - bytesReceived;
-
-      // Don't send negative budget extensions.
-      long requestBytes = Math.max(0, maxGetWorkBudget.bytes() - inFlightBytes);
-      long requestItems = Math.max(0, maxGetWorkBudget.items() - inFlightItems);
+      long signedInFlightItems = itemsRequested - itemsReceived;
+      long signedInFlightBytes = bytesRequested - bytesReceived;
+      long inFlightItems = Math.max(0, signedInFlightItems);
+      long inFlightBytes = Math.max(0, signedInFlightBytes);
+      long requestItems = topUp(maxGetWorkBudget.items(), signedInFlightItems);
+      long requestBytes = topUp(maxGetWorkBudget.bytes(), signedInFlightBytes);
 
       if (inFlightItems > requestItems / 2 && inFlightBytes > requestBytes / 2) {
         return GetWorkBudget.noBudget();
       }
       GetWorkBudget extension =
           GetWorkBudget.builder().setItems(requestItems).setBytes(requestBytes).build();
-      // Record synchronously before returning so queued sends cannot cause duplicate extensions.
-      itemsRequested += extension.items();
-      bytesRequested += extension.bytes();
+      if (extension.items() > 0 || extension.bytes() > 0) {
+        // Record synchronously before returning so queued sends cannot cause duplicate extensions.
+        recordBudgetRequested(extension);
+      }
       return extension;
+    }
+
+    /**
+     * Returns the extension that tops the server back up to {@code max}, or 0 if in-flight already
+     * covers it. Windmill's remaining budget is signed (an oversized item overdraws it), so the
+     * extension subtracts the signed in-flight value to repay any overdraft.
+     */
+    private static long topUp(long max, long signedInFlight) {
+      return max > Math.max(0, signedInFlight)
+          ? LongMath.saturatedSubtract(max, signedInFlight)
+          : 0;
     }
 
     private synchronized GetWorkBudget inFlightBudget() {
       return GetWorkBudget.builder()
-          .setItems(itemsRequested - itemsReceived)
-          .setBytes(bytesRequested - bytesReceived)
+          .setItems(Math.max(0, itemsRequested - itemsReceived))
+          .setBytes(Math.max(0, bytesRequested - bytesReceived))
           .build();
     }
 

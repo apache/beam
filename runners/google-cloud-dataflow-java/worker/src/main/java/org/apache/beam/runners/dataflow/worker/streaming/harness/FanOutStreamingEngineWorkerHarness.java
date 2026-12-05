@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.CheckReturnValue;
@@ -93,7 +94,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private final ChannelCachingStubFactory channelCachingStubFactory;
   private final GrpcDispatcherClient dispatcherClient;
   private final GetWorkBudgetDistributor getWorkBudgetDistributor;
-  private final GetWorkBudget totalGetWorkBudget;
+  private final Supplier<GetWorkBudget> totalGetWorkBudgetSupplier;
   private final Function<WindmillStream.CommitWorkStream, WorkCommitter> workCommitterFactory;
   private final ThrottlingGetDataMetricTracker getDataMetricTracker;
   private final ExecutorService windmillStreamManager;
@@ -123,7 +124,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
 
   private FanOutStreamingEngineWorkerHarness(
       JobHeader jobHeader,
-      GetWorkBudget totalGetWorkBudget,
+      Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
       GrpcWindmillStreamFactory streamFactory,
       WorkItemScheduler workItemScheduler,
       ChannelCachingStubFactory channelCachingStubFactory,
@@ -145,7 +146,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
             new ThreadFactoryBuilder().setNameFormat(STREAM_MANAGER_THREAD_NAME).build());
     this.workerMetadataConsumer = workerMetadataConsumer;
     this.getWorkBudgetDistributor = getWorkBudgetDistributor;
-    this.totalGetWorkBudget = totalGetWorkBudget;
+    this.totalGetWorkBudgetSupplier = totalGetWorkBudgetSupplier;
     this.activeMetadataVersion = Long.MIN_VALUE;
     this.activeMetadataType = WindmillEndpoints.Type.UNKNOWN;
     this.pendingMetadataType = WindmillEndpoints.Type.UNKNOWN;
@@ -159,7 +160,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
    */
   public static FanOutStreamingEngineWorkerHarness create(
       JobHeader jobHeader,
-      GetWorkBudget totalGetWorkBudget,
+      Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
       GrpcWindmillStreamFactory streamingEngineStreamFactory,
       WorkItemScheduler processWorkItem,
       ChannelCachingStubFactory channelCachingStubFactory,
@@ -169,7 +170,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
       ThrottlingGetDataMetricTracker getDataMetricTracker) {
     return new FanOutStreamingEngineWorkerHarness(
         jobHeader,
-        totalGetWorkBudget,
+        totalGetWorkBudgetSupplier,
         streamingEngineStreamFactory,
         processWorkItem,
         channelCachingStubFactory,
@@ -186,7 +187,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   @VisibleForTesting
   static FanOutStreamingEngineWorkerHarness forTesting(
       JobHeader jobHeader,
-      GetWorkBudget totalGetWorkBudget,
+      Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
       GrpcWindmillStreamFactory streamFactory,
       WorkItemScheduler processWorkItem,
       ChannelCachingStubFactory stubFactory,
@@ -197,7 +198,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     FanOutStreamingEngineWorkerHarness fanOutStreamingEngineWorkProvider =
         new FanOutStreamingEngineWorkerHarness(
             jobHeader,
-            totalGetWorkBudget,
+            totalGetWorkBudgetSupplier,
             streamFactory,
             processWorkItem,
             stubFactory,
@@ -322,7 +323,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
                 createNewGlobalDataStreams(newWindmillEndpoints.globalDataEndpoints()))
             .build();
     backends.set(newBackends);
-    getWorkBudgetDistributor.distributeBudget(newStreams.values(), totalGetWorkBudget);
+    getWorkBudgetDistributor.distributeBudget(
+        newStreams.values(), totalGetWorkBudgetSupplier.get());
     activeMetadataVersion = newWindmillEndpoints.version();
     activeMetadataType = newWindmillEndpoints.type();
   }
@@ -458,5 +460,11 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         .directEndpoint()
         .map(channelCachingStubFactory::createWindmillServiceStub)
         .orElseGet(dispatcherClient::getWindmillServiceStub);
+  }
+
+  @Override
+  public void refreshBudget() {
+    getWorkBudgetDistributor.distributeBudget(
+        backends.get().windmillStreams().values(), totalGetWorkBudgetSupplier.get());
   }
 }

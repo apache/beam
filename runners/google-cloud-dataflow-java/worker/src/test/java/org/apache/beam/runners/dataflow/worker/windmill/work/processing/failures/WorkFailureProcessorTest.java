@@ -66,6 +66,8 @@ public class WorkFailureProcessorTest {
             TimeUnit.SECONDS,
             1,
             10000000,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
