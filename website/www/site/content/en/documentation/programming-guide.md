@@ -3738,26 +3738,43 @@ interface which associates a logical type's URN with its representation
 and its conversion to and from this representation.
 {{< /paragraph >}}
 
+{{< paragraph class="language-py">}}
+In Python, a logical type is specified as a subclass of `LogicalType` from `apache_beam.typehints.schemas`, or of
+`NoArgumentLogicalType` if the logical type takes no argument. The class names the Python type that the logical type
+represents (the language type) and the type used to store it (the representation type), and converts between the two.
+Registering the class with `LogicalType.register_logical_type` makes schema inference use it for fields of the language
+type. For example, a logical type representing nanosecond timestamps as NumPy `datetime64` values might be implemented
+as follows
+{{< /paragraph >}}
+
 {{< highlight java >}}
 // A Logical type using java.time.Instant to represent the logical type.
 public class TimestampNanos implements LogicalType<Instant, Row> {
   // The underlying schema used to represent rows.
-  private final Schema SCHEMA = Schema.builder().addInt64Field("seconds").addInt32Field("nanos").build();
+  private static final Schema SCHEMA = Schema.builder().addInt64Field("seconds").addInt32Field("nanos").build();
   @Override public String getIdentifier() { return "timestampNanos"; }
-  @Override public FieldType getBaseType() { return schema; }
+  @Override public FieldType getBaseType() { return FieldType.row(SCHEMA); }
 
   // Convert the representation type to the underlying Row type. Called by Beam when necessary.
   @Override public Row toBaseType(Instant instant) {
-    return Row.withSchema(schema).addValues(instant.getEpochSecond(), instant.getNano()).build();
+    return Row.withSchema(SCHEMA).addValues(instant.getEpochSecond(), instant.getNano()).build();
   }
 
   // Convert the underlying Row type to an Instant. Called by Beam when necessary.
   @Override public Instant toInputType(Row base) {
-    return Instant.of(row.getInt64("seconds"), row.getInt32("nanos"));
+    return Instant.ofEpochSecond(base.getInt64("seconds"), base.getInt32("nanos"));
   }
 
      ...
 }
+{{< /highlight >}}
+
+{{< highlight py >}}
+# Define and register a logical type:
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets_test.py" schema_logical_type >}}
+
+# And use it as follows:
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets_test.py" schema_logical_type_use >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
@@ -3779,8 +3796,17 @@ public class TimestampNanos implements LogicalType<Instant, Row> {
 #### 6.4.2. Useful logical types {#built-in-logical-types}
 
 {{< paragraph class="language-py" >}}
-Currently the Python SDK provides minimal convenience logical types,
-other than to handle `MicrosInstant`.
+When the Python SDK infers a schema from type hints, it uses built-in logical types for some Python types. A
+`Timestamp` field (`apache_beam.utils.timestamp.Timestamp`) uses `MicrosInstant`
+(`beam:logical_type:micros_instant:v1`), a `datetime.date` field uses `beam:logical_type:date:v1`, and a
+`decimal.Decimal` field uses `beam:logical_type:decimal:v1`.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+To encode `Timestamp` fields with the millisecond-precision `MillisInstant` (`beam:logical_type:millis_instant:v1`)
+instead, for example for a cross-language transform that expects it, re-register it with
+`LogicalType.register_logical_type(MillisInstant)`. This changes the mapping for every schema inferred afterwards in the
+same process.
 {{< /paragraph >}}
 
 {{< paragraph class="language-go">}}
