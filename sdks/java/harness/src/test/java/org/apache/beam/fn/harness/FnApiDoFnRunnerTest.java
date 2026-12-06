@@ -38,6 +38,8 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
@@ -132,6 +134,7 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
@@ -2932,6 +2935,79 @@ public class FnApiDoFnRunnerTest implements Serializable {
       @Override
       public void accept(WindowedValue input) throws Exception {
         mainOutputValues.add(input);
+      }
+    }
+
+    private static final ContextKey<String> OTEL_TEST_KEY = ContextKey.named("fnapi-otel-test");
+
+    private static class OtelReadingDoFn extends DoFn<String, String> {
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem + ":" + Context.current().get(OTEL_TEST_KEY));
+      }
+    }
+
+    private static class WindowObservingOtelReadingDoFn extends DoFn<String, String> {
+      @ProcessElement
+      public void processElement(
+          @Element String elem, BoundedWindow window, OutputReceiver<String> out) {
+        out.output(elem + ":" + Context.current().get(OTEL_TEST_KEY));
+      }
+    }
+
+    @Test
+    public void testProcessElementActivatesOpenTelemetryContext() throws Exception {
+      for (DoFn<String, String> fn :
+          ImmutableList.of(new OtelReadingDoFn(), new WindowObservingOtelReadingDoFn())) {
+        Pipeline p = Pipeline.create();
+        PCollection<String> in = p.apply(Create.of("x"));
+        PCollection<String> out = in.apply(TEST_TRANSFORM_ID, ParDo.of(fn));
+
+        SdkComponents sdkComponents = SdkComponents.create(p.getOptions());
+        RunnerApi.Pipeline pProto = PipelineTranslation.toProto(p, sdkComponents);
+        String inId = sdkComponents.registerPCollection(in);
+        String outId = sdkComponents.registerPCollection(out);
+        RunnerApi.PTransform pTransform =
+            pProto
+                .getComponents()
+                .getTransformsOrThrow(
+                    pProto
+                        .getComponents()
+                        .getTransformsOrThrow(TEST_TRANSFORM_ID)
+                        .getSubtransforms(0));
+
+        PTransformRunnerFactoryTestContext context =
+            PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+                .processBundleInstructionId("61")
+                .components(pProto.getComponents())
+                .build();
+        List<WindowedValue<String>> outputs = new ArrayList<>();
+        context.addPCollectionConsumer(outId, (FnDataReceiver) new OutputFnDataReceiver(outputs));
+
+        new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
+        FnDataReceiver<WindowedValue<?>> consumer = context.getPCollectionConsumer(inId);
+
+        Context outer = Context.current();
+        Context elemOtel = Context.root().with(OTEL_TEST_KEY, "span-456");
+        WindowedValue<String> withOtel =
+            WindowedValues.of(
+                "v",
+                Instant.EPOCH,
+                GlobalWindow.INSTANCE,
+                PaneInfo.NO_FIRING,
+                null,
+                null,
+                CausedByDrain.NORMAL,
+                elemOtel,
+                ValueKind.INSERT);
+        consumer.accept(withOtel);
+        assertEquals(outer, Context.current());
+        consumer.accept(valueInGlobalWindow("plain"));
+        assertEquals(outer, Context.current());
+
+        assertThat(outputs, hasSize(2));
+        assertEquals("v:span-456", outputs.get(0).getValue());
+        assertEquals("plain:null", outputs.get(1).getValue());
       }
     }
 

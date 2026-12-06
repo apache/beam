@@ -44,7 +44,7 @@ public class DoFnOutputReceivers {
     private final @Nullable TupleTag<T> tag;
     private final DoFn<?, ?>.WindowedContext context;
     private final OutputBuilderSupplier builderSupplier;
-    SchemaCoder<T> schemaCoder;
+    private final SerializableFunction<Row, T> fromRowFunction;
 
     private RowOutputReceiver(
         DoFn<?, ?>.WindowedContext context,
@@ -54,7 +54,7 @@ public class DoFnOutputReceivers {
       this.context = context;
       this.builderSupplier = builderSupplier;
       this.tag = outputTag;
-      this.schemaCoder = schemaCoder;
+      this.fromRowFunction = schemaCoder.getFromRowFunction();
     }
 
     @Override
@@ -71,7 +71,7 @@ public class DoFnOutputReceivers {
                   ((DoFn<?, T>.WindowedContext) context)
                       .outputWindowedValue(
                           rowWithMetadata.withValue(
-                              schemaCoder.getFromRowFunction().apply(rowWithMetadata.getValue())));
+                              fromRowFunction.apply(rowWithMetadata.getValue())));
                 });
 
       } else {
@@ -82,8 +82,7 @@ public class DoFnOutputReceivers {
                 rowWithMetadata -> {
                   context.outputWindowedValue(
                       tag,
-                      rowWithMetadata.withValue(
-                          schemaCoder.getFromRowFunction().apply(rowWithMetadata.getValue())));
+                      rowWithMetadata.withValue(fromRowFunction.apply(rowWithMetadata.getValue())));
                 });
       }
     }

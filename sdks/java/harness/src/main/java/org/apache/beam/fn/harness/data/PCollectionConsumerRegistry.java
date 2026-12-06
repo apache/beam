@@ -21,9 +21,11 @@ import com.google.auto.value.AutoValue;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import javax.annotation.Nullable;
 import org.apache.beam.fn.harness.HandlesSplits;
@@ -41,6 +43,7 @@ import org.apache.beam.fn.harness.state.WorkCancelledException;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleDescriptor;
 import org.apache.beam.model.pipeline.v1.MetricsApi.MonitoringInfo;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
+import org.apache.beam.model.pipeline.v1.RunnerApi.PTransform;
 import org.apache.beam.runners.core.metrics.MonitoringInfoConstants;
 import org.apache.beam.runners.core.metrics.MonitoringInfoConstants.Labels;
 import org.apache.beam.runners.core.metrics.MonitoringInfoConstants.TypeUrns;
@@ -52,6 +55,7 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
 import org.apache.beam.sdk.metrics.Distribution;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
+import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -83,8 +87,17 @@ public class PCollectionConsumerRegistry {
         String pTransformId,
         ExecutionState state,
         ExecutionStateTracker stateTracker) {
+      return forConsumer(consumer, pTransformId, state, stateTracker, 5);
+    }
+
+    public static ConsumerAndMetadata forConsumer(
+        FnDataReceiver consumer,
+        String pTransformId,
+        ExecutionState state,
+        ExecutionStateTracker stateTracker,
+        int downstreamFrameDepth) {
       return new AutoValue_PCollectionConsumerRegistry_ConsumerAndMetadata(
-          consumer, pTransformId, state, stateTracker);
+          consumer, pTransformId, state, stateTracker, downstreamFrameDepth);
     }
 
     public abstract FnDataReceiver getConsumer();
@@ -94,6 +107,8 @@ public class PCollectionConsumerRegistry {
     public abstract ExecutionState getExecutionState();
 
     public abstract ExecutionStateTracker getExecutionStateTracker();
+
+    public abstract int getDownstreamFrameDepth();
   }
 
   @AutoValue
@@ -112,11 +127,15 @@ public class PCollectionConsumerRegistry {
   private final ShortIdMap shortIdMap;
   private final Map<String, List<ConsumerAndMetadata>> pCollectionIdsToConsumers = new HashMap<>();
   private final Map<String, FnDataReceiver> pCollectionIdsToWrappedConsumer = new HashMap<>();
+  private final Map<String, Integer> pCollectionIdsToEffectiveDepth = new HashMap<>();
+  private final Set<String> flattenOutputPCollections = new HashSet<>();
   private final Map<ExecutionStateKey, ExecutionState> executionStates = new HashMap<>();
   private final BundleProgressReporter.Registrar bundleProgressReporterRegistrar;
   private final ProcessBundleDescriptor processBundleDescriptor;
   private final RehydratedComponents rehydratedComponents;
   private final @Nullable DataSampler dataSampler;
+  private final @Nullable HarnessStageTrampoline stageTrampoline;
+  private final int trampolineThreshold;
   private static final Logger LOG = LoggerFactory.getLogger(PCollectionConsumerRegistry.class);
 
   public PCollectionConsumerRegistry(
@@ -133,6 +152,24 @@ public class PCollectionConsumerRegistry {
       BundleProgressReporter.Registrar bundleProgressReporterRegistrar,
       ProcessBundleDescriptor processBundleDescriptor,
       @Nullable DataSampler dataSampler) {
+    this(
+        stateTracker,
+        shortIdMap,
+        bundleProgressReporterRegistrar,
+        processBundleDescriptor,
+        dataSampler,
+        null,
+        0);
+  }
+
+  public PCollectionConsumerRegistry(
+      ExecutionStateTracker stateTracker,
+      ShortIdMap shortIdMap,
+      BundleProgressReporter.Registrar bundleProgressReporterRegistrar,
+      ProcessBundleDescriptor processBundleDescriptor,
+      @Nullable DataSampler dataSampler,
+      @Nullable HarnessStageTrampoline stageTrampoline,
+      int trampolineThreshold) {
     this.stateTracker = stateTracker;
     this.shortIdMap = shortIdMap;
     this.bundleProgressReporterRegistrar = bundleProgressReporterRegistrar;
@@ -145,6 +182,13 @@ public class PCollectionConsumerRegistry {
                 .putAllWindowingStrategies(processBundleDescriptor.getWindowingStrategiesMap())
                 .build());
     this.dataSampler = dataSampler;
+    this.stageTrampoline = stageTrampoline;
+    this.trampolineThreshold = trampolineThreshold;
+    for (PTransform pTransform : processBundleDescriptor.getTransformsMap().values()) {
+      if (PTransformTranslation.FLATTEN_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())) {
+        this.flattenOutputPCollections.addAll(pTransform.getOutputsMap().values());
+      }
+    }
   }
 
   /**
@@ -168,6 +212,15 @@ public class PCollectionConsumerRegistry {
       String pTransformId,
       String pTransformUniqueName,
       FnDataReceiver<WindowedValue<T>> consumer) {
+    register(pCollectionId, pTransformId, pTransformUniqueName, consumer, 5);
+  }
+
+  public <T> void register(
+      String pCollectionId,
+      String pTransformId,
+      String pTransformUniqueName,
+      FnDataReceiver<WindowedValue<T>> consumer,
+      int downstreamFrameDepth) {
     // Just save these consumers for now, but package them up later with an
     // ElementCountFnDataReceiver and possibly a MultiplexingFnDataReceiver
     // if there are multiple consumers.
@@ -184,7 +237,13 @@ public class PCollectionConsumerRegistry {
             consumer,
             pTransformId,
             getProcessingExecutionState(pTransformId, pTransformUniqueName),
-            stateTracker));
+            stateTracker,
+            downstreamFrameDepth));
+  }
+
+  public int getEffectiveDepth(String pCollectionId) {
+    Integer depth = pCollectionIdsToEffectiveDepth.get(pCollectionId);
+    return depth != null ? depth : 1;
   }
 
   /**
@@ -226,18 +285,54 @@ public class PCollectionConsumerRegistry {
               pCollectionIdsToConsumers.computeIfAbsent(
                   pCollectionId, (unused) -> new ArrayList<>());
 
+          int maxConsumerDepth = 0;
+          boolean hasHandlesSplits = false;
+          for (ConsumerAndMetadata cm : consumerAndMetadatas) {
+            maxConsumerDepth = Math.max(maxConsumerDepth, cm.getDownstreamFrameDepth());
+            if (cm.getConsumer() instanceof HandlesSplits) {
+              hasHandlesSplits = true;
+            }
+          }
+
+          boolean shouldCut =
+              !hasHandlesSplits
+                  && !flattenOutputPCollections.contains(pcId)
+                  && stageTrampoline != null
+                  && trampolineThreshold > 0
+                  && maxConsumerDepth + 1 > trampolineThreshold;
+
+          // Never cut immediately after Flatten so predecessor PCollection lazy byte-size observers
+          // remain atomic across FlattenRunner into the consuming PTransform.
+          // Subclassing MetricTrackingFnDataReceiver keeps upstream FnDataReceiver call sites
+          // within
+          // the MetricTrackingFnDataReceiver class hierarchy instead of introducing a third
+          // receiver
+          // implementation.
           if (consumerAndMetadatas.size() == 1) {
             ConsumerAndMetadata consumerAndMetadata = consumerAndMetadatas.get(0);
             if (consumerAndMetadata.getConsumer() instanceof HandlesSplits) {
+              pCollectionIdsToEffectiveDepth.put(pcId, maxConsumerDepth + 1);
               return new SplittingMetricTrackingFnDataReceiver(
                   pcId, coder, consumerAndMetadata, sampler);
             }
+            if (shouldCut) {
+              pCollectionIdsToEffectiveDepth.put(pcId, 1);
+              return new CutMetricTrackingFnDataReceiver(
+                  pcId, coder, consumerAndMetadata, sampler, stageTrampoline);
+            }
+            pCollectionIdsToEffectiveDepth.put(pcId, maxConsumerDepth + 1);
             return new MetricTrackingFnDataReceiver(pcId, coder, consumerAndMetadata, sampler);
           } else {
             /* TODO(SDF), Consider supporting splitting each consumer individually. This would never
             come up in the existing SDF expansion, but might be useful to support fused SDF nodes.
             This would require dedicated delivery of the split results to each of the consumers
             separately. */
+            if (shouldCut) {
+              pCollectionIdsToEffectiveDepth.put(pcId, 1);
+              return new CutMultiplexingMetricTrackingFnDataReceiver(
+                  pcId, coder, consumerAndMetadatas, sampler, stageTrampoline);
+            }
+            pCollectionIdsToEffectiveDepth.put(pcId, maxConsumerDepth + 2);
             return new MultiplexingMetricTrackingFnDataReceiver(
                 pcId, coder, consumerAndMetadatas, sampler);
           }
@@ -510,6 +605,45 @@ public class PCollectionConsumerRegistry {
     @Override
     public double getProgress() {
       return delegate.getProgress();
+    }
+  }
+
+  private class CutMetricTrackingFnDataReceiver<T> extends MetricTrackingFnDataReceiver<T> {
+    private final FnDataReceiver<WindowedValue<T>> cut;
+
+    public CutMetricTrackingFnDataReceiver(
+        String pCollection,
+        Coder<T> coder,
+        ConsumerAndMetadata consumerAndMetadata,
+        @Nullable OutputSampler<T> outputSampler,
+        HarnessStageTrampoline trampoline) {
+      super(pCollection, coder, consumerAndMetadata, outputSampler);
+      this.cut = trampoline.createCut(super::accept);
+    }
+
+    @Override
+    public void accept(WindowedValue<T> input) throws Exception {
+      this.cut.accept(input);
+    }
+  }
+
+  private class CutMultiplexingMetricTrackingFnDataReceiver<T>
+      extends MultiplexingMetricTrackingFnDataReceiver<T> {
+    private final FnDataReceiver<WindowedValue<T>> cut;
+
+    public CutMultiplexingMetricTrackingFnDataReceiver(
+        String pCollection,
+        Coder<T> coder,
+        List<ConsumerAndMetadata> consumerAndMetadatas,
+        @Nullable OutputSampler<T> outputSampler,
+        HarnessStageTrampoline trampoline) {
+      super(pCollection, coder, consumerAndMetadatas, outputSampler);
+      this.cut = trampoline.createCut(super::accept);
+    }
+
+    @Override
+    public void accept(WindowedValue<T> input) throws Exception {
+      this.cut.accept(input);
     }
   }
 
