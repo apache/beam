@@ -21,6 +21,7 @@
 
 """RAG-specific embedding implementations using Vertex AI models."""
 
+import functools
 from collections.abc import Sequence
 from typing import Optional
 
@@ -104,8 +105,16 @@ class VertexAITextEmbeddings(EmbeddingsManager):
         inference_args=self.inference_args).with_output_types(EmbeddableItem)
 
 
-def _extract_images(items: Sequence[EmbeddableItem]) -> list:
-  """Extract images from items and convert to vertexai Image objects."""
+_GCS_PREFIXES = ('gs://', 'https://storage.googleapis.com/')
+
+
+def _extract_images(
+    items: Sequence[EmbeddableItem], allow_local_paths: bool = False) -> list:
+  """Extract images from items and convert to vertexai Image objects.
+
+  String values must be GCS URIs unless ``allow_local_paths`` is True, in
+  which case other strings are read as local file paths.
+  """
   images = []
   for item in items:
     if not item.content.image:
@@ -117,23 +126,37 @@ def _extract_images(items: Sequence[EmbeddableItem]) -> list:
     if isinstance(img_data, bytes):
       images.append(Image(image_bytes=img_data))
     else:
+      # Strings without a GCS prefix are read from the local filesystem.
+      if not allow_local_paths and not img_data.startswith(_GCS_PREFIXES):
+        raise ValueError(
+            f"Image for {type(item).__name__} {item.id} must be image bytes "
+            f"or a GCS URI (gs://...), got {img_data!r}. Set "
+            "allow_local_paths=True to read local file paths.")
       images.append(Image.load_from_file(img_data))
   return images
 
 
 def _create_image_adapter(
+    allow_local_paths: bool = False
 ) -> EmbeddingTypeAdapter[EmbeddableItem, EmbeddableItem]:
   """Creates adapter for Vertex AI image embedding.
 
   Extracts content.image from EmbeddableItems and converts
-  to vertexai.vision_models.Image objects. Supports both
-  raw bytes and file paths/URIs.
+  to vertexai.vision_models.Image objects. Supports raw bytes
+  and GCS URIs, and local file paths if ``allow_local_paths``
+  is True.
+
+  Args:
+      allow_local_paths: Whether to read string values that are
+          not GCS URIs as local file paths.
 
   Returns:
       EmbeddingTypeAdapter for Vertex AI image embedding.
   """
   return EmbeddingTypeAdapter(
-      input_fn=_extract_images, output_fn=_add_embedding_fn)
+      input_fn=functools.partial(
+          _extract_images, allow_local_paths=allow_local_paths),
+      output_fn=_add_embedding_fn)
 
 
 class VertexAIImageEmbeddings(EmbeddingsManager):
@@ -145,11 +168,14 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
       project: Optional[str] = None,
       location: Optional[str] = None,
       credentials: Optional[Credentials] = None,
+      allow_local_paths: bool = False,
       **kwargs):
     """Vertex AI image embeddings for RAG pipelines.
 
     Generates embeddings for images using Vertex AI
-    multimodal embedding models.
+    multimodal embedding models. Each item's ``content.image``
+    must be image bytes or a GCS URI (``gs://...``); local file
+    paths require ``allow_local_paths=True``.
 
     Args:
         model_name: Name of the Vertex AI model.
@@ -158,6 +184,9 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
         project: GCP project ID.
         location: GCP location.
         credentials: Optional GCP credentials.
+        allow_local_paths: Whether to read string image values that
+            are not GCS URIs as local file paths on the worker.
+            Defaults to False.
         **kwargs: Additional arguments passed to
             :class:`~apache_beam.ml.transforms.base.EmbeddingsManager`.
     """
@@ -172,7 +201,8 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
       raise ValueError("dimension must be one of "
                        "128, 256, 512, or 1408")
 
-    super().__init__(type_adapter=_create_image_adapter(), **kwargs)
+    super().__init__(
+        type_adapter=_create_image_adapter(allow_local_paths), **kwargs)
     self.model_name = model_name
     self.dimension = dimension
     self.project = project
