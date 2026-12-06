@@ -157,7 +157,8 @@ public class ValueAndCoderLazySerializableTest {
 
   @Test
   public void computeBufferSizeTest() {
-    assertEquals(4, ValueAndCoderLazySerializable.computeBufferSize(42, BigEndianIntegerCoder.of()));
+    assertEquals(
+        4, ValueAndCoderLazySerializable.computeBufferSize(42, BigEndianIntegerCoder.of()));
 
     CustomCoder<Integer> nonCheapCoder =
         new CustomCoder<Integer>() {
