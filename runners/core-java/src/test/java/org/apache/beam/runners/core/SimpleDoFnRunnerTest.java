@@ -36,15 +36,20 @@ import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
+import io.opentelemetry.context.ContextStorage;
 import io.opentelemetry.context.Scope;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.InstantCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
@@ -73,6 +78,7 @@ import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -677,6 +683,7 @@ public class SimpleDoFnRunnerTest {
   public void testProcessElementPropagatesOpenTelemetryContext() {
     ContextKey<String> testKey = ContextKey.named("beam-test-key");
     List<String> observedValues = new ArrayList<>();
+    List<Context> observedStorageContexts = new ArrayList<>();
     TupleTag<String> mainTag = new TupleTag<>("main");
     ListOutputManager outputManager = new ListOutputManager();
     DoFn<String, String> recordingFn =
@@ -684,6 +691,7 @@ public class SimpleDoFnRunnerTest {
           @ProcessElement
           public void processElement(@Element String elem, OutputReceiver<String> out) {
             observedValues.add(Context.current().get(testKey));
+            observedStorageContexts.add(ContextStorage.get().current());
             out.output(elem);
           }
         };
@@ -711,6 +719,20 @@ public class SimpleDoFnRunnerTest {
     }
     assertNull(untraced.getOpenTelemetryContext());
 
+    // Explicit Context.root() element (e.g. custom WindowedValue or explicit factory call).
+    WindowedValue<String> explicitRoot =
+        WindowedValues.of(
+            "explicit-root",
+            BoundedWindow.TIMESTAMP_MIN_VALUE,
+            GlobalWindow.INSTANCE,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            Context.root(),
+            ValueKind.INSERT);
+    assertSame(Context.root(), explicitRoot.getOpenTelemetryContext());
+
     Context ambientCtx = Context.root().with(testKey, "ambient");
     Context elemCtx = Context.root().with(testKey, "element");
     WindowedValue<String> traced =
@@ -725,32 +747,65 @@ public class SimpleDoFnRunnerTest {
             elemCtx,
             ValueKind.INSERT);
 
-    // Explicit element context activates during @ProcessElement and restores ambientCtx afterward.
+    // 0. Explicit element context activates during @ProcessElement and restores ambientCtx.
     try (Scope ignored = ambientCtx.makeCurrent()) {
       runner.processElement(traced);
       assertSame(ambientCtx, Context.current());
     }
 
-    // Untraced element under normal root thread context emits null openTelemetryContext.
+    // 1. Untraced (null) element under normal root/null thread context takes fast path.
+    assertNull(ContextStorage.get().current());
     runner.processElement(untraced);
-    assertSame(Context.root(), Context.current());
+    assertNull(ContextStorage.get().current());
 
-    // Already-active elemCtx hits the desired == current fast path without altering scope.
+    // 2. Already-active elemCtx hits the desired == current fast path without altering scope.
     try (Scope ignored = elemCtx.makeCurrent()) {
       runner.processElement(traced);
       assertSame(elemCtx, Context.current());
     }
 
-    assertEquals(3, observedValues.size());
+    // 3. Untraced (null) element under active ambientCtx isolates to Context.root() and restores
+    // ambientCtx afterward (no cross-element trace leak).
+    try (Scope ignored = ambientCtx.makeCurrent()) {
+      runner.processElement(untraced);
+      assertSame(ambientCtx, Context.current());
+    }
+
+    // 4. Explicit Context.root() element on untraced thread (storage current == null) takes fast
+    // path without attaching Context.root().
+    assertNull(ContextStorage.get().current());
+    runner.processElement(explicitRoot);
+    assertNull(ContextStorage.get().current());
+
+    // 5. Explicit Context.root() element under active ambientCtx isolates to Context.root() and
+    // restores ambientCtx afterward.
+    try (Scope ignored = ambientCtx.makeCurrent()) {
+      runner.processElement(explicitRoot);
+      assertSame(ambientCtx, Context.current());
+    }
+
+    assertEquals(6, observedValues.size());
     assertEquals("element", observedValues.get(0));
     assertNull(observedValues.get(1));
     assertEquals("element", observedValues.get(2));
+    assertNull(observedValues.get(3));
+    assertNull(observedValues.get(4));
+    assertNull(observedValues.get(5));
+
+    // Verify fast-path storage state: null on untraced thread for both null and Context.root().
+    assertNull(observedStorageContexts.get(1));
+    assertSame(Context.root(), observedStorageContexts.get(3));
+    assertNull(observedStorageContexts.get(4));
+    assertSame(Context.root(), observedStorageContexts.get(5));
 
     List<WindowedValue<?>> emitted = outputManager.outputs.get(mainTag);
-    assertEquals(3, emitted.size());
+    assertEquals(6, emitted.size());
     assertSame(elemCtx, emitted.get(0).getOpenTelemetryContext());
     assertNull(emitted.get(1).getOpenTelemetryContext());
     assertSame(elemCtx, emitted.get(2).getOpenTelemetryContext());
+    assertNull(emitted.get(3).getOpenTelemetryContext());
+    assertNull(emitted.get(4).getOpenTelemetryContext());
+    assertNull(emitted.get(5).getOpenTelemetryContext());
 
     // ProcessContext.output() preserves the input element's openTelemetryContext via withValue().
     ListOutputManager pcOut = new ListOutputManager();
@@ -784,20 +839,35 @@ public class SimpleDoFnRunnerTest {
   @Test
   public void testProcessElementOutputPreservesEmptyWindows() throws Exception {
     TupleTag<String> mainTag = new TupleTag<>("main");
-    ListOutputManager outputManager = new ListOutputManager();
-    DoFn<String, String> doFn =
+
+    // 1. Custom empty-window WindowedValue (models Dataflow ValueInEmptyWindows).
+    WindowedValue<String> emptyWrapper = new EmptyWindowedValue<>("v1", new Instant(1000L));
+
+    // 2. Legacy zero-window stream decoded via FullWindowedValueCoder.
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    InstantCoder.of().encode(new Instant(2000L), baos);
+    baos.write(new byte[] {0, 0, 0, 0}); // numWindows == 0
+    PaneInfo.PaneInfoCoder.INSTANCE.encode(PaneInfo.NO_FIRING, baos);
+    StringUtf8Coder.of().encode("v2", baos);
+    WindowedValue<String> decodedZero =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE)
+            .decode(new ByteArrayInputStream(baos.toByteArray()));
+
+    // Path A: ProcessContext.output(...)
+    ListOutputManager pcOutputManager = new ListOutputManager();
+    DoFn<String, String> pcDoFn =
         new DoFn<String, String>() {
           @ProcessElement
           public void processElement(ProcessContext c) {
-            c.output("out:" + c.element());
+            c.output("pc:" + c.element());
           }
         };
-    DoFnRunner<String, String> runner =
+    DoFnRunner<String, String> pcRunner =
         new SimpleDoFnRunner<>(
             null,
-            doFn,
+            pcDoFn,
             NullSideInputReader.empty(),
-            outputManager,
+            pcOutputManager,
             mainTag,
             Collections.emptyList(),
             mockStepContext,
@@ -806,33 +876,93 @@ public class SimpleDoFnRunnerTest {
             WindowingStrategy.of(new GlobalWindows()),
             DoFnSchemaInformation.create(),
             Collections.emptyMap());
+    pcRunner.processElement(emptyWrapper);
+    pcRunner.processElement(decodedZero);
 
-    // 1. Custom empty-window WindowedValue (models Dataflow ValueInEmptyWindows).
-    WindowedValue<String> emptyWrapper = new EmptyWindowedValue<>("v1", new Instant(1000L));
-    runner.processElement(emptyWrapper);
+    List<WindowedValue<?>> pcEmitted = pcOutputManager.outputs.get(mainTag);
+    assertEquals(2, pcEmitted.size());
+    assertEquals("pc:v1", pcEmitted.get(0).getValue());
+    assertEquals(0, pcEmitted.get(0).getWindows().size());
+    assertEquals("pc:v2", pcEmitted.get(1).getValue());
+    assertEquals(0, pcEmitted.get(1).getWindows().size());
 
-    // 2. Legacy zero-window stream decoded via FullWindowedValueCoder.
-    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-    org.apache.beam.sdk.coders.InstantCoder.of().encode(new Instant(2000L), baos);
-    baos.write(new byte[] {0, 0, 0, 0}); // numWindows == 0
-    org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder.INSTANCE.encode(
-        PaneInfo.NO_FIRING, baos);
-    org.apache.beam.sdk.coders.StringUtf8Coder.of().encode("v2", baos);
-    WindowedValue<String> decodedZero =
-        WindowedValues.getFullCoder(
-                org.apache.beam.sdk.coders.StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE)
-            .decode(new java.io.ByteArrayInputStream(baos.toByteArray()));
+    // Path B: OutputReceiver<String>.output(...) — exercises DirectOutputReceiver.output ->
+    // outputValueWithCurrentContext empty-window fallback (including with an active span).
     Context activeCtx = Context.root().with(ContextKey.named("k"), "active");
-    try (Scope ignored = activeCtx.makeCurrent()) {
-      runner.processElement(decodedZero);
-    }
+    ListOutputManager outReceiverManager = new ListOutputManager();
+    DoFn<String, String> outReceiverFn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement(@Element String elem, OutputReceiver<String> out) {
+            try (Scope ignored = activeCtx.makeCurrent()) {
+              out.output("out:" + elem);
+            }
+          }
+        };
+    DoFnRunner<String, String> outReceiverRunner =
+        new SimpleDoFnRunner<>(
+            null,
+            outReceiverFn,
+            NullSideInputReader.empty(),
+            outReceiverManager,
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            Collections.emptyMap(),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    outReceiverRunner.processElement(emptyWrapper);
+    outReceiverRunner.processElement(decodedZero);
 
-    List<WindowedValue<?>> emitted = outputManager.outputs.get(mainTag);
-    assertEquals(2, emitted.size());
-    assertEquals("out:v1", emitted.get(0).getValue());
-    assertEquals(0, emitted.get(0).getWindows().size());
-    assertEquals("out:v2", emitted.get(1).getValue());
-    assertEquals(0, emitted.get(1).getWindows().size());
+    List<WindowedValue<?>> outEmitted = outReceiverManager.outputs.get(mainTag);
+    assertEquals(2, outEmitted.size());
+    assertEquals("out:v1", outEmitted.get(0).getValue());
+    assertEquals(0, outEmitted.get(0).getWindows().size());
+    assertEquals("out:v2", outEmitted.get(1).getValue());
+    assertEquals(0, outEmitted.get(1).getWindows().size());
+
+    // Path C: OutputReceiver<Row>.output(...) — exercises RowOutputReceiver.output ->
+    // DoFnProcessContext.build -> outputValueWithCurrentContext empty-window fallback.
+    Schema schema = Schema.builder().addStringField("s").build();
+    SchemaCoder<String> stringSchemaCoder =
+        SchemaCoder.of(
+            schema,
+            TypeDescriptors.strings(),
+            s -> Row.withSchema(schema).addValue(s).build(),
+            r -> r.getString("s"));
+    ListOutputManager rowOutputManager = new ListOutputManager();
+    DoFn<String, String> rowReceiverFn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement(@Element String elem, OutputReceiver<Row> out) {
+            out.output(Row.withSchema(schema).addValue("row:" + elem).build());
+          }
+        };
+    DoFnRunner<String, String> rowRunner =
+        new SimpleDoFnRunner<>(
+            null,
+            rowReceiverFn,
+            NullSideInputReader.empty(),
+            rowOutputManager,
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            ImmutableMap.of(mainTag, stringSchemaCoder),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    rowRunner.processElement(emptyWrapper);
+    rowRunner.processElement(decodedZero);
+
+    List<WindowedValue<?>> rowEmitted = rowOutputManager.outputs.get(mainTag);
+    assertEquals(2, rowEmitted.size());
+    assertEquals("row:v1", rowEmitted.get(0).getValue());
+    assertEquals(0, rowEmitted.get(0).getWindows().size());
+    assertEquals("row:v2", rowEmitted.get(1).getValue());
+    assertEquals(0, rowEmitted.get(1).getWindows().size());
   }
 
   private static final class EmptyWindowedValue<T> implements WindowedValue<T> {
@@ -855,7 +985,7 @@ public class SimpleDoFnRunnerTest {
     }
 
     @Override
-    public java.util.Collection<? extends BoundedWindow> getWindows() {
+    public Collection<? extends BoundedWindow> getWindows() {
       return Collections.emptyList();
     }
 
@@ -1428,6 +1558,64 @@ public class SimpleDoFnRunnerTest {
     assertEquals(Instant.ofEpochMilli(100), manager.outputs.get(sideTag).get(0).getTimestamp());
     assertEquals(Instant.ofEpochMilli(10_100), manager.outputs.get(sideTag).get(1).getTimestamp());
 
+    // Equal-but-distinct mainTag copy must resolve to the same main RowOutputReceiver instance
+    // regardless of whether getRowReceiver(mainCopy) is called before get(mainCopy) or
+    // getRowReceiver(mainTag) is called after get(mainCopy).
+    TupleTag<Row> mainCopy = new TupleTag<>("main");
+    DoFn<String, Row> copyBeforeGetFn =
+        new DoFn<String, Row>() {
+          @ProcessElement
+          public void processElement(MultiOutputReceiver multiOut) {
+            OutputReceiver<Row> viaCopy = multiOut.getRowReceiver(mainCopy);
+            OutputReceiver<Row> viaMain = multiOut.getRowReceiver(mainTag);
+            assertSame(viaCopy, viaMain);
+            multiOut.get(mainCopy);
+            assertSame(viaCopy, multiOut.getRowReceiver(mainTag));
+            assertSame(viaCopy, multiOut.getRowReceiver(mainCopy));
+          }
+        };
+    DoFnRunner<String, Row> copyBeforeGetRunner =
+        new SimpleDoFnRunner<>(
+            null,
+            copyBeforeGetFn,
+            NullSideInputReader.empty(),
+            new ListOutputManager(),
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            ImmutableMap.of(mainTag, schemaCoder),
+            WindowingStrategy.globalDefault(),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    copyBeforeGetRunner.processElement(WindowedValues.valueInGlobalWindow("x"));
+
+    DoFn<String, Row> getBeforeRowFn =
+        new DoFn<String, Row>() {
+          @ProcessElement
+          public void processElement(MultiOutputReceiver multiOut) {
+            multiOut.get(mainCopy);
+            OutputReceiver<Row> viaMain = multiOut.getRowReceiver(mainTag);
+            OutputReceiver<Row> viaCopy = multiOut.getRowReceiver(mainCopy);
+            assertSame(viaMain, viaCopy);
+          }
+        };
+    DoFnRunner<String, Row> getBeforeRowRunner =
+        new SimpleDoFnRunner<>(
+            null,
+            getBeforeRowFn,
+            NullSideInputReader.empty(),
+            new ListOutputManager(),
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            ImmutableMap.of(mainTag, schemaCoder),
+            WindowingStrategy.globalDefault(),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    getBeforeRowRunner.processElement(WindowedValues.valueInGlobalWindow("x"));
+
     // DirectOutputReceiver outputWithTimestamp, 4-arg and 5-arg outputWindowedValue, builder().
     TupleTag<String> strTag = new TupleTag<>("str");
     ListOutputManager strMgr = new ListOutputManager();
@@ -1551,6 +1739,57 @@ public class SimpleDoFnRunnerTest {
                 negRunner.processElement(
                     WindowedValues.timestampedValueInGlobalWindow("x", Instant.ofEpochMilli(100))));
     assertThat(negEx.getCause(), isA(IllegalArgumentException.class));
+
+    // Skew initialized during @StartBundle is picked up when startBundle() refreshes cached skew.
+    DoFn<String, String> startBundleSkewFn =
+        new DoFn<String, String>() {
+          private Duration skew = Duration.ZERO;
+
+          @Override
+          @SuppressWarnings("deprecation")
+          public Duration getAllowedTimestampSkew() {
+            return skew;
+          }
+
+          @StartBundle
+          public void startBundle() {
+            skew = Duration.millis(500);
+          }
+
+          @ProcessElement
+          public void processElement(
+              @Element String elem, @Timestamp Instant ts, OutputReceiver<String> out) {
+            long backshift = Long.parseLong(elem);
+            out.outputWithTimestamp(elem, ts.minus(Duration.millis(backshift)));
+          }
+        };
+    ListOutputManager sbMgr = new ListOutputManager();
+    DoFnRunner<String, String> sbRunner =
+        new SimpleDoFnRunner<>(
+            null,
+            startBundleSkewFn,
+            NullSideInputReader.empty(),
+            sbMgr,
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            Collections.emptyMap(),
+            WindowingStrategy.globalDefault(),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    sbRunner.startBundle();
+    sbRunner.processElement(
+        WindowedValues.timestampedValueInGlobalWindow("400", Instant.ofEpochMilli(1000)));
+    assertEquals(1, sbMgr.outputs.get(mainTag).size());
+    UserCodeException sbEx =
+        assertThrows(
+            UserCodeException.class,
+            () ->
+                sbRunner.processElement(
+                    WindowedValues.timestampedValueInGlobalWindow(
+                        "600", Instant.ofEpochMilli(1000))));
+    assertThat(sbEx.getCause(), isA(IllegalArgumentException.class));
 
     // Timestamp past TIMESTAMP_MAX_VALUE rejected by output() on DirectOutputReceiver.
     DoFn<String, String> normalFn =
