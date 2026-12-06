@@ -128,9 +128,11 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
 
   private final Duration allowedLateness;
 
-  private final Duration allowedTimestampSkew;
+  // Cached on construction and refreshed in startBundle() (assumes skew is invariant within a
+  // bundle).
+  private Duration allowedTimestampSkew;
 
-  private final long allowedTimestampSkewMillis;
+  private long allowedTimestampSkewMillis;
 
   // Because of setKey(Object), we really must refresh stateInternals() at each access
   private final StepContext stepContext;
@@ -215,10 +217,14 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
   }
 
   @Override
+  @SuppressWarnings("deprecation") // Allowed Skew is deprecated for users, but must be respected
   public void startBundle() {
     // This can contain user code. Wrap it in case it throws an exception.
     try {
       invoker.invokeStartBundle(new DoFnStartBundleArgumentProvider());
+      Duration rawSkew = fn.getAllowedTimestampSkew();
+      this.allowedTimestampSkew = rawSkew != null ? rawSkew : Duration.ZERO;
+      this.allowedTimestampSkewMillis = this.allowedTimestampSkew.getMillis();
     } catch (Exception e) {
       throw wrapUserCodeException(e);
     }
@@ -227,7 +233,14 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
   @Override
   public void processElement(WindowedValue<InputT> compressedElem) {
     @Nullable Context desired = compressedElem.getOpenTelemetryContext();
-    if (desired == null) {
+    @Nullable Context current = ContextStorage.get().current();
+    if (desired == null || desired == Context.root()) {
+      if (current == null || current == Context.root()) {
+        processElementInternal(compressedElem);
+      } else {
+        processElementWithContext(compressedElem, Context.root());
+      }
+    } else if (desired == current) {
       processElementInternal(compressedElem);
     } else {
       processElementWithContext(compressedElem, desired);
@@ -235,12 +248,8 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
   }
 
   private void processElementWithContext(WindowedValue<InputT> compressedElem, Context desired) {
-    if (desired == ContextStorage.get().current()) {
+    try (Scope ignore = desired.makeCurrent()) {
       processElementInternal(compressedElem);
-    } else {
-      try (Scope ignore = desired.makeCurrent()) {
-        processElementInternal(compressedElem);
-      }
     }
   }
 
@@ -979,6 +988,10 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
           if (cached != null) {
             return cached;
           }
+        }
+        if (mainOutputSchemaCoder != null && Objects.equals(cachedMainTag, tag)) {
+          cachedMainTag = tag;
+          return outputRowReceiver(fn);
         }
         Coder<T> outputCoder = (Coder<T>) coders.get(tag);
         checkStateNotNull(outputCoder, "No output tag for %s ", tag);
