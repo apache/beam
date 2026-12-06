@@ -29,6 +29,9 @@ writing any code.
 
 For a full transform API reference, see https://beam.apache.org/releases/yamldoc/current/
 
+For event-time joins between two streams, see the
+[IntervalJoin documentation](yaml-interval-join/).
+
 ## Overview
 
 Beam provides a powerful model for creating sophisticated data processing
