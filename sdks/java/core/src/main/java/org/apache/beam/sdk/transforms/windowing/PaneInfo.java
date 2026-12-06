@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Objects;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -31,8 +32,6 @@ import org.apache.beam.sdk.transforms.DoFn.WindowedContext;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -129,6 +128,8 @@ public final class PaneInfo {
     // the encoding.
   }
 
+  // Packs isFirst (bit 0), isLast (bit 1), and timing.ordinal() (bits 2..3) into a value in
+  // [0, 16), which directly indexes the 16-entry PANE_INFOS tables below.
   private static byte encodedByte(boolean isFirst, boolean isLast, Timing timing) {
     byte result = 0b00;
     if (isFirst) {
@@ -141,22 +142,30 @@ public final class PaneInfo {
     return result;
   }
 
-  private static final ImmutableMap<Byte, PaneInfo> BYTE_TO_PANE_INFO;
+  private static final PaneInfo[] PANE_INFOS = new PaneInfo[16];
+  private static final PaneInfo[] PANE_INFOS_WITH_METADATA = new PaneInfo[16];
 
   static {
-    ImmutableMap.Builder<Byte, PaneInfo> decodingBuilder = ImmutableMap.builder();
     for (Timing timing : Timing.values()) {
       long onTimeIndex = timing == Timing.EARLY ? -1 : 0;
-      register(decodingBuilder, new PaneInfo(true, true, timing, 0, onTimeIndex, false));
-      register(decodingBuilder, new PaneInfo(true, false, timing, 0, onTimeIndex, false));
-      register(decodingBuilder, new PaneInfo(false, true, timing, -1, onTimeIndex, false));
-      register(decodingBuilder, new PaneInfo(false, false, timing, -1, onTimeIndex, false));
+      register(new PaneInfo(true, true, timing, 0, onTimeIndex, false));
+      register(new PaneInfo(true, false, timing, 0, onTimeIndex, false));
+      register(new PaneInfo(false, true, timing, -1, onTimeIndex, false));
+      register(new PaneInfo(false, false, timing, -1, onTimeIndex, false));
+      register(new PaneInfo(true, true, timing, 0, onTimeIndex, true));
+      register(new PaneInfo(true, false, timing, 0, onTimeIndex, true));
+      register(new PaneInfo(false, true, timing, -1, onTimeIndex, true));
+      register(new PaneInfo(false, false, timing, -1, onTimeIndex, true));
     }
-    BYTE_TO_PANE_INFO = decodingBuilder.build();
   }
 
-  private static void register(ImmutableMap.Builder<Byte, PaneInfo> builder, PaneInfo info) {
-    builder.put(info.encodedByte, info);
+  private static void register(PaneInfo info) {
+    int idx = info.encodedByte & 0x0F;
+    if (info.containsElementMetadata) {
+      PANE_INFOS_WITH_METADATA[idx] = info;
+    } else {
+      PANE_INFOS[idx] = info;
+    }
   }
 
   private final byte encodedByte;
@@ -214,14 +223,18 @@ public final class PaneInfo {
       long onTimeIndex,
       boolean containsElementMetadata) {
     if (isFirst || timing == Timing.UNKNOWN) {
-      return checkNotNull(BYTE_TO_PANE_INFO.get(encodedByte(isFirst, isLast, timing)));
+      int idx = encodedByte(isFirst, isLast, timing) & 0x0F;
+      return containsElementMetadata ? PANE_INFOS_WITH_METADATA[idx] : PANE_INFOS[idx];
     } else {
       return new PaneInfo(isFirst, isLast, timing, index, onTimeIndex, containsElementMetadata);
     }
   }
 
   public static PaneInfo decodePane(byte encodedPane) {
-    return checkNotNull(BYTE_TO_PANE_INFO.get(encodedPane));
+    if ((encodedPane & ~0x0F) != 0) {
+      throw new NullPointerException("Invalid encoded PaneInfo byte: " + encodedPane);
+    }
+    return checkNotNull(PANE_INFOS[encodedPane]);
   }
 
   /**
@@ -243,6 +256,16 @@ public final class PaneInfo {
   }
 
   public PaneInfo withElementMetadata(boolean elementMetadata) {
+    if (this.containsElementMetadata == elementMetadata) {
+      return this;
+    }
+    if (this.isFirst || this.timing == Timing.UNKNOWN) {
+      int idx = this.encodedByte & 0x0F;
+      PaneInfo interned = elementMetadata ? PANE_INFOS_WITH_METADATA[idx] : PANE_INFOS[idx];
+      if (interned.equals(this)) {
+        return interned;
+      }
+    }
     return new PaneInfo(
         this.isFirst, this.isLast, this.timing, index, nonSpeculativeIndex, elementMetadata);
   }
@@ -340,14 +363,6 @@ public final class PaneInfo {
         assert ordinal() < 16;
         tag = (byte) (ordinal() << 4);
       }
-
-      public static Encoding fromTag(byte b) throws CoderException {
-        int index = b >> 4;
-        if (index < 0 || index >= values().length) {
-          throw new CoderException("Invalid pane encoding " + index);
-        }
-        return Encoding.values()[b >> 4];
-      }
     }
 
     private Encoding chooseEncoding(PaneInfo value) {
@@ -371,9 +386,20 @@ public final class PaneInfo {
     @Override
     public void encode(PaneInfo value, final OutputStream outStream)
         throws CoderException, IOException {
+      encode(value, value.containsElementMetadata, outStream);
+    }
+
+    /**
+     * Encodes {@code value} with the {@code 0x80} element-metadata bit forced to {@code
+     * includeElementMetadata}, avoiding intermediate {@link PaneInfo#withElementMetadata(boolean)}
+     * allocation for non-interned panes.
+     */
+    @Internal
+    public void encode(PaneInfo value, boolean includeElementMetadata, final OutputStream outStream)
+        throws CoderException, IOException {
       Encoding encoding = chooseEncoding(value);
-      byte elementMetadata = value.containsElementMetadata ? ELEMENT_METADATA_MASK : 0x00;
-      switch (chooseEncoding(value)) {
+      byte elementMetadata = includeElementMetadata ? ELEMENT_METADATA_MASK : 0x00;
+      switch (encoding) {
         case FIRST:
           outStream.write(value.encodedByte | elementMetadata);
           break;
@@ -408,26 +434,29 @@ public final class PaneInfo {
 
     @Override
     public PaneInfo decode(final InputStream inStream) throws CoderException, IOException {
-      byte keyAndTag = (byte) inStream.read();
-      PaneInfo base = Preconditions.checkNotNull(BYTE_TO_PANE_INFO.get((byte) (keyAndTag & 0x0F)));
-      long index, onTimeIndex;
-      boolean elementMetadata = (keyAndTag & ELEMENT_METADATA_MASK) != 0;
-      switch (Encoding.fromTag((byte) (keyAndTag & ~ELEMENT_METADATA_MASK))) {
-        case FIRST:
-          return base.withElementMetadata(elementMetadata);
-        case ONE_INDEX:
-          index = VarInt.decodeLong(inStream);
-          onTimeIndex = base.timing == Timing.EARLY ? -1 : index;
-          break;
-        case TWO_INDICES:
-          index = VarInt.decodeLong(inStream);
-          onTimeIndex = VarInt.decodeLong(inStream);
-          break;
-        default:
-          throw new CoderException("Unknown encoding " + (keyAndTag & 0xF0));
+      int keyAndTag = inStream.read();
+      if (keyAndTag < 0) {
+        throw new CoderException("Unexpected end of stream decoding PaneInfo");
       }
-      return new PaneInfo(
-          base.isFirst, base.isLast, base.timing, index, onTimeIndex, elementMetadata);
+      boolean elementMetadata = (keyAndTag & ELEMENT_METADATA_MASK) != 0;
+      int lowNibble = keyAndTag & 0x0F;
+      PaneInfo base = PANE_INFOS[lowNibble];
+      int encodingTag = (keyAndTag & 0x70) >>> 4;
+      switch (encodingTag) {
+        case 0: // Encoding.FIRST
+          return elementMetadata ? PANE_INFOS_WITH_METADATA[lowNibble] : base;
+        case 1: // Encoding.ONE_INDEX
+          long index = VarInt.decodeLong(inStream);
+          long onTimeIndex = base.timing == Timing.EARLY ? -1 : index;
+          return new PaneInfo(
+              base.isFirst, base.isLast, base.timing, index, onTimeIndex, elementMetadata);
+        case 2: // Encoding.TWO_INDICES
+          long idx = VarInt.decodeLong(inStream);
+          long otIdx = VarInt.decodeLong(inStream);
+          return new PaneInfo(base.isFirst, base.isLast, base.timing, idx, otIdx, elementMetadata);
+        default:
+          throw new CoderException("Unknown encoding " + encodingTag);
+      }
     }
 
     @Override
