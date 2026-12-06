@@ -404,15 +404,34 @@ class SqlJoinQueryTest(unittest.TestCase):
     self.assertEqual(equalities_str, [{'left': 'id', 'right': 'id'}])
 
     # Mapping equality should validate successfully
-    equalities_dict = yaml_join._validate_equalities(
-        [{'left': 'id', 'right': 'id'}], pcolls)
+    equalities_dict = yaml_join._validate_equalities([{
+        'left': 'id', 'right': 'id'
+    }],
+                                                     pcolls)
     self.assertEqual(equalities_dict, [{'left': 'id', 'right': 'id'}])
 
     # Invalid field in dataclass should raise ValueError
-    with self.assertRaisesRegex(
-        ValueError, '"nonexistent" is not a valid field in "left"'):
-      yaml_join._validate_equalities(
-          [{'left': 'nonexistent', 'right': 'id'}], pcolls)
+    with self.assertRaisesRegex(ValueError,
+                                '"nonexistent" is not a valid field in "left"'):
+      yaml_join._validate_equalities([{
+          'left': 'nonexistent', 'right': 'id'
+      }],
+                                     pcolls)
+
+    # Dynamic dataclass with leading underscore fields (e.g. CDC columns)
+    DynamicLeft = dataclasses.make_dataclass(
+        'DynamicLeft', [('_change_type', str), ('id', int)])
+    dyn_left_pcoll = MagicMock()
+    dyn_left_pcoll.element_type = DynamicLeft
+    dyn_pcolls = {'left': dyn_left_pcoll, 'right': right_pcoll}
+    self.assertEqual(
+        yaml_join._validate_equalities([{
+            'left': '_change_type', 'right': 'id'
+        }],
+                                       dyn_pcolls),
+        [{
+            'left': '_change_type', 'right': 'id'
+        }])
 
   def test_validate_equalities_untyped(self):
     from unittest.mock import MagicMock
@@ -422,13 +441,42 @@ class SqlJoinQueryTest(unittest.TestCase):
     left_pcoll.element_type = Any
     right_pcoll = MagicMock()
     right_pcoll.element_type = None
+    int_pcoll = MagicMock()
+    int_pcoll.element_type = int
 
     pcolls = {'left': left_pcoll, 'right': right_pcoll}
 
     # Should not raise for untyped inputs
-    equalities = yaml_join._validate_equalities(
-        [{'left': 'colA', 'right': 'colB'}], pcolls)
+    equalities = yaml_join._validate_equalities([{
+        'left': 'colA', 'right': 'colB'
+    }],
+                                                pcolls)
     self.assertEqual(equalities, [{'left': 'colA', 'right': 'colB'}])
+
+    # Concrete non-schema element_type should also skip static field validation
+    self.assertEqual(
+        yaml_join._validate_equalities([{
+            'left': 'colA', 'right': 'colB'
+        }], {
+            'left': int_pcoll, 'right': right_pcoll
+        }), [{
+            'left': 'colA', 'right': 'colB'
+        }])
+
+    # _SqlJoinTransform should still emit valid SELECT * SQL for untyped inputs
+    captured_queries = []
+
+    def mock_sql(query):
+      captured_queries.append(query)
+      return pcolls
+
+    _ = _SqlJoinTransform(
+        mock_sql, equalities=[{
+            'left': 'colA', 'right': 'colB'
+        }], type='inner').expand(pcolls)
+    self.assertEqual(
+        captured_queries,
+        ['SELECT * FROM left INNER JOIN right ON left.colA = right.colB'])
 
 
 if __name__ == '__main__':

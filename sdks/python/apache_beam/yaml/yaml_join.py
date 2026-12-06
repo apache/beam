@@ -64,7 +64,7 @@ def _extract_field_names(pcoll):
   try:
     from apache_beam.typehints.schemas import named_fields_from_element_type
     return {name for name, _ in named_fields_from_element_type(element_type)}
-  except Exception:
+  except (TypeError, ValueError, KeyError):
     pass
   raw_fields = getattr(element_type, '_fields', None)
   if raw_fields:
