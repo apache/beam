@@ -334,6 +334,54 @@ class AnthropicModelHandlerTest(unittest.TestCase):
     self.assertEqual(kwargs['min_batch_size'], 2)
     self.assertEqual(kwargs['max_batch_size'], 10)
 
+  def test_default_max_batch_size(self):
+    for request_fn in (message_from_string, message_from_conversation):
+      handler = AnthropicModelHandler(
+          model_name=_TEST_MODEL, request_fn=request_fn, api_key='fake')
+      self.assertEqual(handler.batch_elements_kwargs(), {'max_batch_size': 32})
+
+  def test_default_max_batch_size_is_not_below_min_batch_size(self):
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=message_from_string,
+        api_key='fake',
+        min_batch_size=64)
+    self.assertEqual(
+        handler.batch_elements_kwargs(), {
+            'min_batch_size': 64, 'max_batch_size': 64
+        })
+
+  def test_no_default_max_batch_size_when_size_is_element_size_fn(self):
+    # Without max_batch_weight, max_batch_size is counted in element_size_fn
+    # units, so a default of 32 would mean 32 characters here.
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=message_from_string,
+        api_key='fake',
+        element_size_fn=len)
+    self.assertEqual(handler.batch_elements_kwargs(), {'element_size_fn': len})
+
+  def test_default_max_batch_size_with_max_batch_weight(self):
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=message_from_string,
+        api_key='fake',
+        element_size_fn=len,
+        max_batch_weight=1000)
+    self.assertEqual(
+        handler.batch_elements_kwargs(),
+        {
+            'max_batch_size': 32,
+            'max_batch_weight': 1000,
+            'element_size_fn': len
+        })
+
+  def test_no_default_max_batch_size_with_custom_request_fn(self):
+    # A custom request_fn may send the whole batch in one request.
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL, request_fn=_fake_request_fn, api_key='fake')
+    self.assertEqual(handler.batch_elements_kwargs(), {})
+
 
 def _fake_request_fn(model_name, batch, client, inference_args):
   """A picklable request function that returns fake responses."""
