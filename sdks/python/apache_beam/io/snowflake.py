@@ -15,63 +15,12 @@
 # limitations under the License.
 #
 
-"""Snowflake transforms tested against Flink portable runner.
+"""PTransforms for supporting Snowflake in Python pipelines.
 
-  **Setup**
-
-  Transforms provided in this module are cross-language transforms
-  implemented in the Beam Java SDK. During the pipeline construction, Python SDK
-  will connect to a Java expansion service to expand these transforms.
-  To facilitate this, a small amount of setup is needed before using these
-  transforms in a Beam Python pipeline.
-
-  There are several ways to setup cross-language Snowflake transforms.
-
-  * Option 1: use the default expansion service
-  * Option 2: specify a custom expansion service
-
-  See below for details regarding each of these options.
-
-  *Option 1: Use the default expansion service*
-
-  This is the recommended and easiest setup option for using Python Snowflake
-  transforms.This option requires following pre-requisites
-  before running the Beam pipeline.
-
-  * Install Java runtime in the computer from where the pipeline is constructed
-    and make sure that 'java' command is available or set JAVA_HOME environment
-    variable.
-
-  In this option, Python SDK will either download (for released Beam version) or
-  build (when running from a Beam Git clone) a expansion service jar and use
-  that to expand transforms. Currently Snowflake transforms use the
-  'beam-sdks-java-io-snowflake-expansion-service' jar for this purpose.
-
-  *Option 2: specify a custom expansion service*
-
-  In this option, you startup your own expansion service and provide that as
-  a parameter when using the transforms provided in this module.
-
-  This option requires following pre-requisites before running the Beam
-  pipeline.
-
-  * Startup your own expansion service.
-  * Update your pipeline to provide the expansion service address when
-    initiating Snowflake transforms provided in this module.
-
-  Flink Users can use the built-in Expansion Service of the Flink Runner's
-  Job Server. If you start Flink's Job Server, the expansion service will be
-  started on port 8097. For a different address, please set the
-  expansion_service parameter.
-
-  **More information**
-
-  For more information regarding cross-language transforms see:
-  - https://beam.apache.org/roadmap/portability/
-
-  For more information specific to Flink runner see:
-  - https://beam.apache.org/documentation/runners/flink/
-"""
+These are cross-language transforms implemented in the Beam Java SDK. For
+expansion-service setup, see the `Use cross-language transforms
+<https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+section of the Beam Programming Guide."""
 
 # pytype: skip-file
 
