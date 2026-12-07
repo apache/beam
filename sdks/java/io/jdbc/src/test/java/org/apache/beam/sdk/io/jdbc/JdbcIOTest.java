@@ -619,6 +619,188 @@ public class JdbcIOTest implements Serializable {
   }
 
   @Test
+  public void testReadWithPartitionsWithNullPartitionColumn() throws SQLException {
+    String tableName = DatabaseTestHelper.getTestTableName("UT_READ_PARTITIONS_NULL");
+    String allNullTableName = DatabaseTestHelper.getTestTableName("UT_READ_PARTITIONS_ALL_NULL");
+    DatabaseTestHelper.createTable(DATA_SOURCE, tableName);
+    DatabaseTestHelper.createTable(DATA_SOURCE, allNullTableName);
+    try {
+      try (Connection connection = DATA_SOURCE.getConnection();
+          Statement statement = connection.createStatement()) {
+        for (int i = 1; i <= 10; i++) {
+          statement.executeUpdate(
+              String.format("insert into %s values (%d, 'item %d')", tableName, i, i));
+        }
+        statement.executeUpdate(String.format("insert into %s values (NULL, 'no id')", tableName));
+        for (String name : Arrays.asList("a", "b", "c")) {
+          statement.executeUpdate(
+              String.format("insert into %s values (NULL, '%s')", allNullTableName, name));
+        }
+      }
+
+      PCollection<TestRow> rows =
+          pipeline.apply(
+              "Read without nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id"));
+      PAssert.thatSingleton(rows.apply("Count without nulls", Count.globally())).isEqualTo(10L);
+
+      PCollection<TestRow> rowsWithNulls =
+          pipeline.apply(
+              "Read with nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(rowsWithNulls.apply("Count with nulls", Count.globally()))
+          .isEqualTo(11L);
+
+      PCollection<TestRow> explicitBoundsRows =
+          pipeline.apply(
+              "Read explicit bounds with nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id")
+                  .withLowerBound(1L)
+                  .withUpperBound(5L)
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(explicitBoundsRows.apply("Count explicit bounds", Count.globally()))
+          .isEqualTo(6L);
+
+      PCollection<TestRow> allNullRows =
+          pipeline.apply(
+              "Read all null without nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id"));
+      PAssert.that(allNullRows).empty();
+
+      PCollection<TestRow> allNullRowsWithNulls =
+          pipeline.apply(
+              "Read all null with nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(allNullRowsWithNulls.apply("Count all null", Count.globally()))
+          .isEqualTo(3L);
+
+      pipeline.run();
+    } finally {
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, tableName);
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, allNullTableName);
+    }
+  }
+
+  @Test
+  public void testReadWithPartitionsDateTimeWithNullPartitionColumn() throws SQLException {
+    String tableName = DatabaseTestHelper.getTestTableName("UT_READ_PARTITIONS_DT_NULL");
+    String allNullTableName = DatabaseTestHelper.getTestTableName("UT_READ_PARTITIONS_DT_ALL_NULL");
+    String emptyTableName = DatabaseTestHelper.getTestTableName("UT_READ_PARTITIONS_DT_EMPTY");
+    List<KV<String, String>> fields =
+        ImmutableList.of(KV.of("ts", "TIMESTAMP"), KV.of("name", "VARCHAR(500)"));
+    DatabaseTestHelper.createTable(DATA_SOURCE, tableName, fields);
+    DatabaseTestHelper.createTable(DATA_SOURCE, allNullTableName, fields);
+    DatabaseTestHelper.createTable(DATA_SOURCE, emptyTableName, fields);
+    try {
+      try (Connection connection = DATA_SOURCE.getConnection();
+          Statement statement = connection.createStatement()) {
+        for (int i = 1; i <= 10; i++) {
+          statement.executeUpdate(
+              String.format(
+                  "insert into %s values ('2024-01-%02d 00:00:00', 'item %d')", tableName, i, i));
+        }
+        statement.executeUpdate(String.format("insert into %s values (NULL, 'no ts')", tableName));
+        for (String name : Arrays.asList("a", "b", "c")) {
+          statement.executeUpdate(
+              String.format("insert into %s values (NULL, '%s')", allNullTableName, name));
+        }
+      }
+
+      PCollection<Row> rows =
+          pipeline.apply(
+              "Read with nulls",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(rows.apply("Count with nulls", Count.globally())).isEqualTo(11L);
+
+      PCollection<Row> rowsWithoutNulls =
+          pipeline.apply(
+              "Read without nulls",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts"));
+      PAssert.thatSingleton(rowsWithoutNulls.apply("Count without nulls", Count.globally()))
+          .isEqualTo(10L);
+
+      PCollection<Row> allNullRows =
+          pipeline.apply(
+              "Read all null",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(allNullRows.apply("Count all null", Count.globally())).isEqualTo(3L);
+
+      PCollection<Row> allNullRowsWithoutNulls =
+          pipeline.apply(
+              "Read all null without nulls",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts"));
+      PAssert.that(allNullRowsWithoutNulls).empty();
+
+      PCollection<Row> emptyRows =
+          pipeline.apply(
+              "Read empty",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(emptyTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.that(emptyRows).empty();
+
+      pipeline.run();
+    } finally {
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, tableName);
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, allNullTableName);
+      DatabaseTestHelper.deleteTable(DATA_SOURCE, emptyTableName);
+    }
+  }
+
+  @Test
   public void testIfNumPartitionsIsZero() {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage("numPartitions can not be less than 1");
