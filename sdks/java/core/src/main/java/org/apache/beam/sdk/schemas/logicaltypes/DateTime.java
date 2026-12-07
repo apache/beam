@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.schemas.logicaltypes;
 
-import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;

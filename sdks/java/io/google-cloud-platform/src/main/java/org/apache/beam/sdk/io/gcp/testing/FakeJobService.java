@@ -42,6 +42,9 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.api.services.bigquery.model.TimePartitioning;
+import com.google.common.collect.HashBasedTable;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -83,9 +86,6 @@ import org.apache.beam.sdk.io.gcp.bigquery.TableRowJsonCoder;
 import org.apache.beam.sdk.util.FluentBackoff;
 import org.apache.beam.sdk.util.MimeTypes;
 import org.apache.beam.sdk.values.KV;
-import com.google.common.collect.HashBasedTable;
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -118,17 +118,11 @@ public class FakeJobService implements JobService, Serializable {
     }
   }
 
-  private static com.google.common.collect.Table<
-          String, String, JobInfo>
-      allJobs;
+  private static com.google.common.collect.Table<String, String, JobInfo> allJobs;
   private static int numExtractJobCalls;
 
-  private static com.google.common.collect.Table<
-          String, String, List<ResourceId>>
-      filesForLoadJobs;
-  private static com.google.common.collect.Table<
-          String, String, JobStatistics>
-      dryRunQueryResults;
+  private static com.google.common.collect.Table<String, String, List<ResourceId>> filesForLoadJobs;
+  private static com.google.common.collect.Table<String, String, JobStatistics> dryRunQueryResults;
 
   public FakeJobService() {
     this(0);

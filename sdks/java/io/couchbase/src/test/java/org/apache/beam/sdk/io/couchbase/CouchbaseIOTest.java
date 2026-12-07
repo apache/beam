@@ -30,6 +30,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.couchbase.client.java.json.JsonObject;
 import com.couchbase.client.java.query.QueryScanConsistency;
+import com.google.common.base.Throwables;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -47,7 +48,6 @@ import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import com.google.common.base.Throwables;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;

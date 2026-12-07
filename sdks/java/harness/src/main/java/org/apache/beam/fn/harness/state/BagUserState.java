@@ -20,6 +20,8 @@ package org.apache.beam.fn.harness.state;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.collect.Iterables;
+import com.google.common.math.LongMath;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -34,8 +36,6 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.fn.stream.PrefetchableIterable;
 import org.apache.beam.sdk.fn.stream.PrefetchableIterables;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
-import com.google.common.collect.Iterables;
-import com.google.common.math.LongMath;
 
 /**
  * An implementation of a bag user state that utilizes the Beam Fn State API to fetch, clear and
