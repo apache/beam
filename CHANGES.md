@@ -134,6 +134,7 @@
 * (Python) Optimized `DoFn`, batching, and SDK worker hot paths: grouped `HomogeneousWindowedBatch.from_windowed_values` on tuples instead of transient `WindowedValue`s ([#41111](https://github.com/apache/beam/pull/41111)); Cythonized `PerWindowInvoker._invoke_process_per_window` and skipped non-SDF allocations ([#41159](https://github.com/apache/beam/pull/41159)); hoisted `as_empty_windowed_value()` and fast-pathed `results is None` in `_OutputHandler` ([#41162](https://github.com/apache/beam/pull/41162)) while inlining `_handle_tagged_output` ([#41209](https://github.com/apache/beam/pull/41209)); and hoisted loop lookups and cached coder implementations in `DataInputOperation` and `FnApiUserStateContext` ([#41173](https://github.com/apache/beam/pull/41173)).
 * (Python) Optimized core combiners: `ToListCombineFn` and `ConcatListCombineFn` replace quadratic `sum(accumulators, [])` merges with linear `itertools.chain.from_iterable` (and in-place `extend()` in `ConcatListCombineFn.add_input`); `CountCombineFn.add_inputs` uses O(1) `len()` for `Sized` inputs; and `TopCombineFn`/`SampleCombineFn` operate directly on the underlying heap ([#41062](https://github.com/apache/beam/pull/41062)).
 * (Python) `WriteImpl._expand_bounded` (used by bounded file sinks such as `WriteToText`, `WriteToAvro`, `WriteToParquet`, and `WriteToTFRecord`) now skips the redundant per-element `WindowInto(GlobalWindows())` pass when the upstream `PCollection` already uses the default global windowing strategy ([#40911](https://github.com/apache/beam/pull/40911)).
+* (Python) `AnthropicModelHandler` sends the requests of a batch concurrently (up to 32 at a time) in `message_from_string` and `message_from_conversation`, like the OpenAI and Gemini handlers, instead of one after another ([#41714](https://github.com/apache/beam/issues/41714)).
 * (Java) Added support for `--experiments=java_gc=<GC>` (`UseParallelGC`, `UseG1GC`, or `UseZGC`; defaults to `UseParallelGC`) in the portable Java SDK harness container, enabling alternative JVM garbage collectors on memory-constrained workers ([#41029](https://github.com/apache/beam/pull/41029)).
 * (Java) Dataflow Streaming Java Runner: disabled per-step profiling attribute annotation by default to avoid per-element JNI overhead when profiling is enabled. These step annotations were not visible in Cloud Profiler, only present in downloaded profiles. Annotating the steps can be re-enabled via `--experiments=enable_per_step_profiling_attribute` if needed ([#41869](https://github.com/apache/beam/pull/41869)).
 
@@ -144,6 +145,7 @@
 * (Python) Datatable support in the XGBoost model handler has been removed. ([#41586](https://github.com/apache/beam/issues/41586)).
 * (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
+* (Python) RAG `HuggingfaceImageEmbeddings` now accepts only image bytes or remote URIs (for example `gs://`) by default. Set `allow_local_paths=True` to read local file paths ([#PRNUM](https://github.com/apache/beam/pull/PRNUM)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ### Package upgrades
@@ -171,6 +173,7 @@
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).
+* (Java) Fixed `ElasticsearchIO.write()` / `DocToBulk` generating invalid `_bulk` NDJSON payloads for valid multi-line (pretty-printed) JSON documents by compacting them onto a single line ([#41923](https://github.com/apache/beam/issues/41923)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Java) Fixed the JDBC read schema transform (`ReadFromJdbc` and `ReadFromMySql` in YAML, Managed MySQL) dropping `fetch_size: -2147483648`, the value MySQL needs to stream results, allowed `useCursorFetch=true` in `connection_properties` for `ReadFromMySql`, and allowed `Integer.MIN_VALUE` in `JdbcIO.readWithPartitions()`. Other negative `fetch_size` values (and `-2147483648` on non-MySQL `jdbc_type` providers), which were previously ignored, are now rejected ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
@@ -236,11 +239,13 @@
 * (Java) IcebergIO reads no longer need `hadoop-mapreduce-client-core` to be added by hand ([#41821](https://github.com/apache/beam/pull/41821)).
 * (Java) IcebergIO now accepts `timestamptz` strings that end with a space and a zone ID such as `UTC` or `America/New_York` instead of an offset, e.g. `2024-10-08 13:18:20.053 UTC` ([#41024](https://github.com/apache/beam/issues/41024)).
 * (Java) Fixed Beam SQL Parquet tables failing to read `DATE` columns (`DateTimeException` or `ClassCastException`), and projected `TINYINT` and `SMALLINT` columns (`ClassCastException`). Reads now return rows of the table's own schema ([#41017](https://github.com/apache/beam/issues/41017)).
+* (Java) Fixed the Flink runner's `MapState` and `SetState` comparing keys by `Object#equals` instead of their encoded value on heap and batch state backends (for example `byte[]` or Avro reflect POJOs), and rejecting `null` keys with `NullableCoder` ([#41616](https://github.com/apache/beam/pull/41616)).
 
 ## Security Fixes
 
 * Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
 * Updated the Go toolchain used to build the SDK container `boot` binaries and the Go SDK to go1.26.10, which fixes the Go standard library CVEs reported against go1.26.2 ([#41056](https://github.com/apache/beam/issues/41056)).
+* (Java) Hardened `ElasticsearchIO.DocToBulk` to validate each input record as a single JSON object with no trailing tokens (preventing `_bulk` NDJSON framing and JSON wrapper injection) and added `ErrorHandler<BadRecord, ?>` support via `withErrorHandler(...)` ([#41923](https://github.com/apache/beam/issues/41923)).
 
 ## Known Issues
 
