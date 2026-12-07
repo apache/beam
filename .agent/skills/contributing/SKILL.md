@@ -79,7 +79,6 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 - Follow [AI_POLICY.md](../../../AI_POLICY.md) and [AGENTS.md](../../../AGENTS.md):
   - **Open PRs as draft** when prepared by an agent; **never** check the `- [ ] I, the PR author, have personally reviewed every line of this PR.` attestation checkbox on behalf of the human author.
   - Keep PR descriptions **concise** (what changed, why, exact tests run, and caveats/unknowns—avoid verbose walls of text).
-  - Never check Beam-user impact checkboxes unless explicitly confirmed by the human author.
   - Contributors without write access are capped at **3 open non-draft PRs** at a time.
 - Link to the issue in PR description
 - Pre-commit tests run automatically (or after maintainer approval for external forks)
