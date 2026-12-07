@@ -63,6 +63,14 @@ github:
         - jk-shah
         - bvolpato
         - acrites
+        - arunpandianp
+        - tarun-google
+        - tkaymak
+        - junaiddshaukat
+        - sjvanrossum
+        - mutianf
+        - prodriguezdefino
+        - iht
 
   protected_branches:
     master: {}
