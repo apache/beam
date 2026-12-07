@@ -38,12 +38,9 @@ description: Guides Python SDK development in Apache Beam, including environment
 
 ### Configuration Files
 - `setup.py` - Package configuration
-- `pyproject.toml` - Build configuration
+- `pyproject.toml` - Build, linting (`[tool.ruff]` including import sorting), and type checking (`[tool.pyrefly]`) configuration
 - `tox.ini` - Test automation
 - `pytest.ini` - Pytest configuration
-- `ruff.toml` - Linting rules
-- `.isort.cfg` - Import sorting
-- `pyrefly.toml` - Type checking
 
 ## Environment Setup
 
@@ -175,15 +172,13 @@ Use `--requirements_file=requirements.txt` or custom containers.
 
 ## Code Quality Tools
 ```bash
-# Linting
+# Linting and import sorting (via ruff)
 ruff check apache_beam/
+ruff check --fix apache_beam/file.py
 
-# Type checking
+# Type checking (via pyrefly)
 pyrefly check apache_beam/
 
 # Formatting (via yapf)
 yapf -i apache_beam/file.py
-
-# Import sorting
-isort apache_beam/file.py
 ```
