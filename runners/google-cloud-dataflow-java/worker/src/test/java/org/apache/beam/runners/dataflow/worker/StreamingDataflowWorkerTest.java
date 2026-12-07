@@ -6419,7 +6419,7 @@ public class StreamingDataflowWorkerTest {
 
       @Override
       public void execute(Runnable command) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        command.run();
       }
 
       @Override

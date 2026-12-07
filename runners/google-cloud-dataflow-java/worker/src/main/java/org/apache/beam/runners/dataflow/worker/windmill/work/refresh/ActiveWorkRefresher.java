@@ -35,6 +35,7 @@ import org.apache.beam.runners.dataflow.worker.DataflowExecutionStateSampler;
 import org.apache.beam.runners.dataflow.worker.streaming.ComputationState;
 import org.apache.beam.runners.dataflow.worker.streaming.RefreshableWork;
 import org.apache.beam.sdk.annotations.Internal;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -70,18 +71,36 @@ public final class ActiveWorkRefresher {
       DataflowExecutionStateSampler sampler,
       ScheduledExecutorService activeWorkRefreshExecutor,
       HeartbeatTracker heartbeatTracker) {
+    this(
+        clock,
+        activeWorkRefreshPeriodMillis,
+        computations,
+        sampler,
+        activeWorkRefreshExecutor,
+        heartbeatTracker,
+        Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder()
+                .setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME)
+                .setDaemon(true)
+                .build()));
+  }
+
+  @VisibleForTesting
+  public ActiveWorkRefresher(
+      Supplier<Instant> clock,
+      int activeWorkRefreshPeriodMillis,
+      Supplier<Collection<ComputationState>> computations,
+      DataflowExecutionStateSampler sampler,
+      ScheduledExecutorService activeWorkRefreshExecutor,
+      HeartbeatTracker heartbeatTracker,
+      ExecutorService fanOutActiveWorkRefreshExecutor) {
     this.clock = clock;
     this.activeWorkRefreshPeriodMillis = activeWorkRefreshPeriodMillis;
     this.computations = computations;
     this.sampler = sampler;
     this.activeWorkRefreshExecutor = activeWorkRefreshExecutor;
     this.heartbeatTracker = heartbeatTracker;
-    this.fanOutActiveWorkRefreshExecutor =
-        Executors.newCachedThreadPool(
-            new ThreadFactoryBuilder()
-                .setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME)
-                .setDaemon(true)
-                .build());
+    this.fanOutActiveWorkRefreshExecutor = fanOutActiveWorkRefreshExecutor;
   }
 
   @SuppressWarnings("FutureReturnValueIgnored")
