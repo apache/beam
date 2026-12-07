@@ -43,6 +43,8 @@ public class OutputReceiver implements Receiver {
 
   /** Adds a new receiver that this OutputReceiver forwards to. */
   public void addOutput(@Nullable Receiver receiver) {
+    // Preserve all registered entries (including null) in outputs for getReceiverCount() /
+    // getOnlyReceiver() compatibility, while omitting nulls from the dispatch fast-path fields.
     outputs.add(receiver);
     if (receiver == null) {
       return;
@@ -79,7 +81,7 @@ public class OutputReceiver implements Receiver {
 
   @Override
   public void process(Object elem) throws Exception {
-    ElementCounter counter = this.singleCounter;
+    @Nullable ElementCounter counter = this.singleCounter;
     ElementCounter @Nullable [] counters = null;
     if (counter != null) {
       counter.update(elem);
@@ -91,11 +93,11 @@ public class OutputReceiver implements Receiver {
     }
 
     // Fan-out.
-    Receiver out = this.singleOutput;
+    @Nullable Receiver out = this.singleOutput;
     if (out != null) {
       out.process(elem);
     } else {
-      Receiver[] outs = this.multipleOutputs;
+      Receiver @Nullable [] outs = this.multipleOutputs;
       if (outs != null) {
         processMultipleOutputs(outs, elem);
       }
