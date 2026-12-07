@@ -23,6 +23,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.auto.service.AutoService;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -595,8 +596,15 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private void processElementForParDo(WindowedValue<InputT> elem) {
     currentElement = elem;
     causedByDrain = currentElement.causedByDrain();
+    io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
     try {
-      doFnInvoker.invokeProcessElement(processContext);
+      if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+        try (Scope ignored = otel.makeCurrent()) {
+          doFnInvoker.invokeProcessElement(processContext);
+        }
+      } else {
+        doFnInvoker.invokeProcessElement(processContext);
+      }
     } finally {
       currentElement = null;
       causedByDrain = null;
@@ -606,12 +614,24 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private void processElementForWindowObservingParDo(WindowedValue<InputT> elem) {
     currentElement = elem;
     causedByDrain = currentElement.causedByDrain();
+    io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
     try {
-      Iterator<BoundedWindow> windowIterator =
-          (Iterator<BoundedWindow>) elem.getWindows().iterator();
-      while (windowIterator.hasNext()) {
-        currentWindow = windowIterator.next();
-        doFnInvoker.invokeProcessElement(processContext);
+      if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+        try (Scope ignored = otel.makeCurrent()) {
+          Iterator<BoundedWindow> windowIterator =
+              (Iterator<BoundedWindow>) elem.getWindows().iterator();
+          while (windowIterator.hasNext()) {
+            currentWindow = windowIterator.next();
+            doFnInvoker.invokeProcessElement(processContext);
+          }
+        }
+      } else {
+        Iterator<BoundedWindow> windowIterator =
+            (Iterator<BoundedWindow>) elem.getWindows().iterator();
+        while (windowIterator.hasNext()) {
+          currentWindow = windowIterator.next();
+          doFnInvoker.invokeProcessElement(processContext);
+        }
       }
     } finally {
       currentElement = null;
