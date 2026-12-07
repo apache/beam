@@ -143,28 +143,28 @@ class MessageFromStringTest(unittest.TestCase):
       self.assertEqual(c.kwargs['model'], _TEST_MODEL)
 
   def test_requests_run_concurrently_and_preserve_order(self):
-    lock = threading.Lock()
-    state = {'in_flight': 0, 'max_in_flight': 0}
-    completion_order = []
     prompts = [f'p{i}' for i in range(4)]
+    all_started = threading.Barrier(len(prompts), timeout=5)
+    last_done = threading.Event()
+    lock = threading.Lock()
+    completion_order = []
 
-    def slow_create(**kwargs):
+    def create(**kwargs):
       prompt = kwargs['messages'][-1]['content']
+      # Every request waits here until all prompts are in flight at once.
+      all_started.wait()
+      if prompt == prompts[0]:
+        self.assertTrue(last_done.wait(timeout=5))
       with lock:
-        state['in_flight'] += 1
-        state['max_in_flight'] = max(state['max_in_flight'], state['in_flight'])
-      # Earlier prompts sleep longer so they finish last.
-      time.sleep(0.05 * (len(prompts) - prompts.index(prompt)))
-      with lock:
-        state['in_flight'] -= 1
         completion_order.append(prompt)
+      if prompt == prompts[-1]:
+        last_done.set()
       return _make_fake_response(f"answer for: {prompt}")
 
     client = mock.MagicMock()
-    client.messages.create.side_effect = slow_create
+    client.messages.create.side_effect = create
     results = message_from_string(_TEST_MODEL, prompts, client, {})
 
-    self.assertGreater(state['max_in_flight'], 1)
     self.assertNotEqual(completion_order, prompts)
     self.assertEqual([r.content[0].text for r in results],
                      [f"answer for: {p}" for p in prompts])
@@ -369,8 +369,7 @@ class AnthropicModelHandlerTest(unittest.TestCase):
         element_size_fn=len,
         max_batch_weight=1000)
     self.assertEqual(
-        handler.batch_elements_kwargs(),
-        {
+        handler.batch_elements_kwargs(), {
             'max_batch_size': 32,
             'max_batch_weight': 1000,
             'element_size_fn': len
