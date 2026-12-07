@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -61,7 +62,7 @@ import org.junit.runners.JUnit4;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
-/** Unit tests for weighted {@link WindmillMap#entries} with local removals. */
+/** Unit tests for {@link WindmillMap}. */
 @RunWith(JUnit4.class)
 public class WindmillMapTest {
   @Rule public transient Timeout globalTimeout = Timeout.seconds(600);
@@ -86,6 +87,12 @@ public class WindmillMapTest {
       keyCoder.encode(tag, keyStream, Context.OUTER);
     }
     return keyStream.toByteString();
+  }
+
+  private static <T> ByteString encodeValue(T value, Coder<T> coder) throws IOException {
+    ByteStringOutputStream out = new ByteStringOutputStream();
+    coder.encode(value, out, Context.OUTER);
+    return out.toByteString();
   }
 
   @SafeVarargs
@@ -124,6 +131,102 @@ public class WindmillMapTest {
 
     when(mockReader.valuePrefixFuture(any(), any(), any()))
         .thenReturn(Futures.immediateFuture(Collections.emptyList()));
+  }
+
+  /** Tests that persistDirectly with no modifications produces no updates. */
+  @Test
+  public void testPersistDirectlyNoChangesReturnsEmpty() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    underTest.state(NAMESPACE, addr);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(0, commitBuilder.getValueUpdatesCount());
+    assertEquals(0, commitBuilder.getTagValuePrefixDeletesCount());
+  }
+
+  /** Tests that persistDirectly commits local additions correctly and clears localAdditions. */
+  @Test
+  public void testPersistDirectlyLocalAdditions() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.put("k1", 100);
+    mapState.put("k2", 200);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(2, commitBuilder.getValueUpdatesCount());
+    ByteString k1Key = protoKey("k1", StringUtf8Coder.of());
+    ByteString k2Key = protoKey("k2", StringUtf8Coder.of());
+    ByteString k1Val = encodeValue(100, VarIntCoder.of());
+    ByteString k2Val = encodeValue(200, VarIntCoder.of());
+
+    Map<ByteString, ByteString> updates = new HashMap<>();
+    for (Windmill.TagValue valUpdate : commitBuilder.getValueUpdatesList()) {
+      assertEquals(STATE_FAMILY, valUpdate.getStateFamily());
+      assertEquals(Long.MAX_VALUE, valUpdate.getValue().getTimestamp());
+      updates.put(valUpdate.getTag(), valUpdate.getValue().getData());
+    }
+    assertEquals(k1Val, updates.get(k1Key));
+    assertEquals(k2Val, updates.get(k2Key));
+
+    // A second persist should produce no new changes since localAdditions was cleared
+    Windmill.WorkItemCommitRequest.Builder secondCommit =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(secondCommit);
+    assertEquals(0, secondCommit.getValueUpdatesCount());
+  }
+
+  /** Tests that persistDirectly commits local removals with empty data (tag delete). */
+  @Test
+  public void testPersistDirectlyLocalRemovals() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.put("k1", 100);
+    mapState.remove("k1");
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getValueUpdatesCount());
+    Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
+    assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
+    assertEquals(STATE_FAMILY, valUpdate.getStateFamily());
+    assertTrue("Empty data indicates deletion", valUpdate.getValue().getData().isEmpty());
+  }
+
+  /** Tests that persistDirectly with clear() commits tag value prefix deletes and additions. */
+  @Test
+  public void testPersistDirectlyClearedAndLocalAdditions() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.clear();
+    mapState.put("k1", 42);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getTagValuePrefixDeletesCount());
+    assertEquals(STATE_FAMILY, commitBuilder.getTagValuePrefixDeletes(0).getStateFamily());
+    assertEquals(key(NAMESPACE, "map"), commitBuilder.getTagValuePrefixDeletes(0).getTagPrefix());
+
+    assertEquals(1, commitBuilder.getValueUpdatesCount());
+    Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
+    assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
+    assertEquals(encodeValue(42, VarIntCoder.of()), valUpdate.getValue().getData());
   }
 
   /**
