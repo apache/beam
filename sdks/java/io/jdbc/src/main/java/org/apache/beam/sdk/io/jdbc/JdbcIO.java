@@ -241,10 +241,11 @@ import org.slf4j.LoggerFactory;
  *       provided, but not upper or lower bounds.
  * </ul>
  *
- * <p>When the bounds are auto-inferred, rows where the partitioning column is {@code NULL} are read
- * with one additional query ({@code select * from table where column is null}), so the whole table
- * is read. When the bounds are provided, only rows with a partitioning column value between the
- * lower and upper bound (both inclusive) are read, and rows where it is {@code NULL} are not.
+ * <p>Only rows with a partitioning column value between the lower and upper bound (both inclusive)
+ * are read. Rows where the partitioning column is {@code NULL} are not read unless {@link
+ * ReadWithPartitions#withIncludeNullPartitionColumn(boolean)} is set, in which case they are read
+ * with one additional query ({@code select * from table where column is null}). Depending on the
+ * database, that query may need a full table scan when {@code NULL} values are not indexed.
  *
  * <p><b>Should I use this transform?</b> Consider using this transform in the following situations:
  *
@@ -413,6 +414,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -431,6 +433,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -1472,6 +1475,9 @@ public class JdbcIO {
     abstract boolean getDisableAutoCommit();
 
     @Pure
+    abstract boolean getIncludeNullPartitionColumn();
+
+    @Pure
     abstract Builder<T, PartitionColumnT> toBuilder();
 
     @AutoValue.Builder
@@ -1507,6 +1513,9 @@ public class JdbcIO {
           JdbcReadWithPartitionsHelper<PartitionColumnT> partitionsHelper);
 
       abstract Builder<T, PartitionColumnT> setDisableAutoCommit(boolean disableAutoCommit);
+
+      abstract Builder<T, PartitionColumnT> setIncludeNullPartitionColumn(
+          boolean includeNullPartitionColumn);
 
       abstract ReadWithPartitions<T, PartitionColumnT> build();
     }
@@ -1583,10 +1592,22 @@ public class JdbcIO {
     }
 
     /**
+     * Whether to also read rows where the partition column is {@code NULL}. Defaults to false.
+     *
+     * <p>These rows never match the range queries, so they are read with one additional query
+     * ({@code select * from table where column is null}). Depending on the database, that query may
+     * need a full table scan when {@code NULL} values are not indexed.
+     */
+    public ReadWithPartitions<T, PartitionColumnT> withIncludeNullPartitionColumn(
+        boolean includeNullPartitionColumn) {
+      return toBuilder().setIncludeNullPartitionColumn(includeNullPartitionColumn).build();
+    }
+
+    /**
      * The lowest value of the partition column to read, inclusive. Must be provided together with
-     * {@link #withUpperBound}. If neither is provided, the bounds are inferred from the table and
-     * rows where the partition column is {@code NULL} are read as well. If they are provided, rows
-     * outside of the bounds and rows where the partition column is {@code NULL} are not read.
+     * {@link #withUpperBound}. If neither is provided, the bounds are inferred from the table. Rows
+     * outside of the bounds are not read, and neither are rows where the partition column is {@code
+     * NULL} unless {@link #withIncludeNullPartitionColumn} is set.
      */
     public ReadWithPartitions<T, PartitionColumnT> withLowerBound(PartitionColumnT lowerBound) {
       return toBuilder().setLowerBound(lowerBound).build();
@@ -1655,18 +1676,21 @@ public class JdbcIO {
 
       PCollection<KV<Long, KV<PartitionColumnT, PartitionColumnT>>> params;
 
-      boolean inferBounds = getLowerBound() == null && getUpperBound() == null;
-      if (inferBounds) {
-        // min and max are NULL for an empty or all-NULL column. The HAVING clause skips range
-        // generation in that case, as there is no range to read.
+      if (getLowerBound() == null && getUpperBound() == null) {
+        // min and max are NULL for an empty or all-NULL column. The outer WHERE skips range
+        // generation in that case, as there is no range to read. HAVING is avoided here because
+        // not all databases support it without GROUP BY.
         String query =
             String.format(
-                "SELECT min(%1$s), max(%1$s) FROM %2$s HAVING min(%1$s) IS NOT NULL",
+                "SELECT min_val, max_val FROM (SELECT min(%1$s) AS min_val, max(%1$s) AS max_val"
+                    + " FROM %2$s) beam_bounds WHERE min_val IS NOT NULL",
                 partitionColumn, table);
         if (getNumPartitions() == null) {
           query =
               String.format(
-                  "SELECT min(%1$s), max(%1$s), count(*) FROM %2$s HAVING min(%1$s) IS NOT NULL",
+                  "SELECT min_val, max_val, row_count FROM (SELECT min(%1$s) AS min_val,"
+                      + " max(%1$s) AS max_val, count(*) AS row_count FROM %2$s) beam_bounds"
+                      + " WHERE min_val IS NOT NULL",
                   partitionColumn, table);
         }
         params =
@@ -1758,12 +1782,12 @@ public class JdbcIO {
       }
 
       PCollection<T> rangeRows = ranges.apply("Read ranges", readAll);
-      if (!inferBounds) {
+      if (!getIncludeNullPartitionColumn()) {
         return rangeRows;
       }
 
-      // NULL never matches the range condition, so when reading the whole table, rows with a NULL
-      // partition column are read with a separate query.
+      // NULL never matches the range condition, so rows with a NULL partition column are read
+      // with a separate query.
       JdbcIO.Read<T> readNulls =
           JdbcIO.<T>read()
               .withDataSourceProviderFn(dataSourceProviderFn)
@@ -1771,6 +1795,7 @@ public class JdbcIO {
                   String.format("select * from %1$s where %2$s is null", table, partitionColumn))
               .withRowMapper(rowMapper)
               .withFetchSize(getFetchSize())
+              .withOutputParallelization(false)
               .withDisableAutoCommit(getDisableAutoCommit());
       if (coder != null) {
         readNulls = readNulls.withCoder(coder);

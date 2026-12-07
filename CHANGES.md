@@ -167,7 +167,7 @@
 
 ## Bugfixes
 
-* (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) silently dropping rows whose partition column is NULL when bounds are auto-inferred, and failing or reading nothing when the partition column is empty or all NULL ([#41843](https://github.com/apache/beam/issues/41843)).
+* (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) failing or reading a bogus range when the partition column is empty or all NULL. Rows whose partition column is NULL can now be read in Java with `withIncludeNullPartitionColumn(true)` ([#41843](https://github.com/apache/beam/issues/41843)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
 * (Python) Fixed Vertex AI embedding transforms ignoring `project`, `location` and `credentials` on remote workers ([#41957](https://github.com/apache/beam/pull/41957)).

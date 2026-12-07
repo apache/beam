@@ -640,18 +640,31 @@ public class JdbcIOTest implements Serializable {
 
       PCollection<TestRow> rows =
           pipeline.apply(
-              "Read inferred bounds",
+              "Read without nulls",
               JdbcIO.<TestRow>readWithPartitions()
                   .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
                   .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
                   .withTable(tableName)
                   .withNumPartitions(4)
                   .withPartitionColumn("id"));
-      PAssert.thatSingleton(rows.apply("Count inferred bounds", Count.globally())).isEqualTo(11L);
+      PAssert.thatSingleton(rows.apply("Count without nulls", Count.globally())).isEqualTo(10L);
+
+      PCollection<TestRow> rowsWithNulls =
+          pipeline.apply(
+              "Read with nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(rowsWithNulls.apply("Count with nulls", Count.globally()))
+          .isEqualTo(11L);
 
       PCollection<TestRow> explicitBoundsRows =
           pipeline.apply(
-              "Read explicit bounds",
+              "Read explicit bounds with nulls",
               JdbcIO.<TestRow>readWithPartitions()
                   .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
                   .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
@@ -659,20 +672,34 @@ public class JdbcIOTest implements Serializable {
                   .withNumPartitions(4)
                   .withPartitionColumn("id")
                   .withLowerBound(1L)
-                  .withUpperBound(10L));
+                  .withUpperBound(5L)
+                  .withIncludeNullPartitionColumn(true));
       PAssert.thatSingleton(explicitBoundsRows.apply("Count explicit bounds", Count.globally()))
-          .isEqualTo(10L);
+          .isEqualTo(6L);
 
       PCollection<TestRow> allNullRows =
           pipeline.apply(
-              "Read all null",
+              "Read all null without nulls",
               JdbcIO.<TestRow>readWithPartitions()
                   .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
                   .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
                   .withTable(allNullTableName)
                   .withNumPartitions(4)
                   .withPartitionColumn("id"));
-      PAssert.thatSingleton(allNullRows.apply("Count all null", Count.globally())).isEqualTo(3L);
+      PAssert.that(allNullRows).empty();
+
+      PCollection<TestRow> allNullRowsWithNulls =
+          pipeline.apply(
+              "Read all null with nulls",
+              JdbcIO.<TestRow>readWithPartitions()
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowMapper(new JdbcTestHelper.CreateTestRowOfNameAndId())
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("id")
+                  .withIncludeNullPartitionColumn(true));
+      PAssert.thatSingleton(allNullRowsWithNulls.apply("Count all null", Count.globally()))
+          .isEqualTo(3L);
 
       pipeline.run();
     } finally {
@@ -714,8 +741,21 @@ public class JdbcIOTest implements Serializable {
                   .withRowOutput()
                   .withTable(tableName)
                   .withNumPartitions(4)
-                  .withPartitionColumn("ts"));
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
       PAssert.thatSingleton(rows.apply("Count with nulls", Count.globally())).isEqualTo(11L);
+
+      PCollection<Row> rowsWithoutNulls =
+          pipeline.apply(
+              "Read without nulls",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(tableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts"));
+      PAssert.thatSingleton(rowsWithoutNulls.apply("Count without nulls", Count.globally()))
+          .isEqualTo(10L);
 
       PCollection<Row> allNullRows =
           pipeline.apply(
@@ -725,8 +765,20 @@ public class JdbcIOTest implements Serializable {
                   .withRowOutput()
                   .withTable(allNullTableName)
                   .withNumPartitions(4)
-                  .withPartitionColumn("ts"));
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
       PAssert.thatSingleton(allNullRows.apply("Count all null", Count.globally())).isEqualTo(3L);
+
+      PCollection<Row> allNullRowsWithoutNulls =
+          pipeline.apply(
+              "Read all null without nulls",
+              JdbcIO.<Row, DateTime>readWithPartitions(TypeDescriptor.of(DateTime.class))
+                  .withDataSourceConfiguration(DATA_SOURCE_CONFIGURATION)
+                  .withRowOutput()
+                  .withTable(allNullTableName)
+                  .withNumPartitions(4)
+                  .withPartitionColumn("ts"));
+      PAssert.that(allNullRowsWithoutNulls).empty();
 
       PCollection<Row> emptyRows =
           pipeline.apply(
@@ -736,7 +788,8 @@ public class JdbcIOTest implements Serializable {
                   .withRowOutput()
                   .withTable(emptyTableName)
                   .withNumPartitions(4)
-                  .withPartitionColumn("ts"));
+                  .withPartitionColumn("ts")
+                  .withIncludeNullPartitionColumn(true));
       PAssert.that(emptyRows).empty();
 
       pipeline.run();
