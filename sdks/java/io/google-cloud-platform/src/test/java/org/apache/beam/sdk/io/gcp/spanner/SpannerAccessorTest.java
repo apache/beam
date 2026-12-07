@@ -18,10 +18,18 @@
 package org.apache.beam.sdk.io.gcp.spanner;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import com.google.cloud.spanner.DatabaseAdminClient;
 import com.google.cloud.spanner.DatabaseId;
 import com.google.cloud.spanner.SpannerOptions;
 import com.google.spanner.v1.DirectedReadOptions;
@@ -31,6 +39,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 
 @RunWith(JUnit4.class)
 public class SpannerAccessorTest {
@@ -289,5 +298,65 @@ public class SpannerAccessorTest {
             .getIncludeReplicas()
             .getReplicaSelections(0)
             .getLocation());
+  }
+
+  @Test
+  public void testDifferentProjectsWithSameDatabaseNames() {
+    serviceFactory = spy(serviceFactory);
+    FakeServiceFactory metadataService = new FakeServiceFactory();
+    DatabaseAdminClient sourceAdmin = mock(DatabaseAdminClient.class);
+    DatabaseAdminClient metadataAdmin = mock(DatabaseAdminClient.class);
+    when(serviceFactory.mockSpanner().getDatabaseAdminClient()).thenReturn(sourceAdmin);
+    when(metadataService.mockSpanner().getDatabaseAdminClient()).thenReturn(metadataAdmin);
+    doAnswer(
+            invocation -> {
+              String project = ((SpannerOptions) invocation.getArgument(0)).getProjectId();
+              if ("source-project".equals(project)) {
+                return serviceFactory.mockSpanner();
+              }
+              assertEquals("metadata-project", project);
+              return metadataService.mockSpanner();
+            })
+        .when(serviceFactory)
+        .create(any(SpannerOptions.class));
+    SpannerConfig source =
+        SpannerConfig.create()
+            .withProjectId("source-project")
+            .withInstanceId("instance")
+            .withDatabaseId("database")
+            .withServiceFactory(serviceFactory);
+    SpannerConfig metadata = source.withProjectId("metadata-project");
+    SpannerAccessor sourceAccessor = SpannerAccessor.getOrCreate(source);
+    SpannerAccessor metadataAccessor = SpannerAccessor.getOrCreate(metadata);
+    try {
+      assertNotSame(sourceAccessor, metadataAccessor);
+      assertSame(serviceFactory.mockDatabaseClient(), sourceAccessor.getDatabaseClient());
+      assertSame(metadataService.mockDatabaseClient(), metadataAccessor.getDatabaseClient());
+      assertSame(sourceAdmin, sourceAccessor.getDatabaseAdminClient());
+      assertSame(metadataAdmin, metadataAccessor.getDatabaseAdminClient());
+      assertEquals("source-project", SpannerAccessor.buildSpannerOptions(source).getProjectId());
+      assertEquals(
+          "metadata-project", SpannerAccessor.buildSpannerOptions(metadata).getProjectId());
+      SpannerAccessor reused = SpannerAccessor.getOrCreate(metadata);
+      try {
+        assertSame(metadataAccessor, reused);
+      } finally {
+        reused.close();
+      }
+      verify(serviceFactory.mockSpanner())
+          .getDatabaseClient(DatabaseId.of("source-project", "instance", "database"));
+      verify(metadataService.mockSpanner())
+          .getDatabaseClient(DatabaseId.of("metadata-project", "instance", "database"));
+      ArgumentCaptor<SpannerOptions> options = ArgumentCaptor.forClass(SpannerOptions.class);
+      verify(serviceFactory, times(2)).create(options.capture());
+      assertEquals("source-project", options.getAllValues().get(0).getProjectId());
+      assertEquals("metadata-project", options.getAllValues().get(1).getProjectId());
+      // Each accessor obtains administration from its own project-scoped Spanner service.
+      verify(serviceFactory.mockSpanner()).getDatabaseAdminClient();
+      verify(metadataService.mockSpanner()).getDatabaseAdminClient();
+    } finally {
+      sourceAccessor.close();
+      metadataAccessor.close();
+    }
   }
 }

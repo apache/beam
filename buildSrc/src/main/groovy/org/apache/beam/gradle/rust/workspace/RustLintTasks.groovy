@@ -15,9 +15,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.gradle.rust
+package org.apache.beam.gradle.rust.workspace
 
 import groovy.transform.CompileStatic
+import org.apache.beam.gradle.rust.CargoWorkspace
+import org.apache.beam.gradle.rust.RustSdkBuild
 import org.gradle.api.Action
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.PathSensitivity

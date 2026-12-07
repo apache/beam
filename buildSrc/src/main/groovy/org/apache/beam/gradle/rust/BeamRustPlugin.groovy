@@ -19,6 +19,8 @@ package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
 import org.apache.beam.gradle.BeamModulePlugin
+import org.apache.beam.gradle.rust.workspace.RustLintTasks
+import org.apache.beam.gradle.rust.workspace.RustTestTasks
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task

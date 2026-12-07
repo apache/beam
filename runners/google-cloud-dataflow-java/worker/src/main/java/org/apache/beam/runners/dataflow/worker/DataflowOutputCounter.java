@@ -112,26 +112,27 @@ public class DataflowOutputCounter implements ElementCounter {
 
   @Override
   public void update(Object elem) throws Exception {
-    objectAndByteCounter.update(elem);
     if (isKnownSingleWindowedValue(elem)) {
+      objectAndByteCounter.update(elem);
       elementCount.addValue(1L);
     } else {
       updateNonSingleWindow(elem);
     }
   }
 
-  private void updateNonSingleWindow(Object elem) {
+  private void updateNonSingleWindow(Object elem) throws Exception {
     WindowedValue<?> windowedValue = (WindowedValue<?>) elem;
     long windowsSize = windowedValue.getWindows().size();
     if (windowsSize == 0) {
       updateEmptyWindows(windowedValue);
     } else {
       // Standard WindowedValue.
+      objectAndByteCounter.update(elem);
       elementCount.addValue(windowsSize);
     }
   }
 
-  private void updateEmptyWindows(WindowedValue<?> elem) {
+  private void updateEmptyWindows(WindowedValue<?> elem) throws Exception {
     if (isStreaming) {
       Object value = elem.getValue();
       if (value instanceof KeyedWorkItem<?, ?>) {
@@ -139,9 +140,11 @@ public class DataflowOutputCounter implements ElementCounter {
         // (e.g. WindowingWindmillReader for Streaming GBK)
         KeyedWorkItem<?, ?> keyedWorkItem = (KeyedWorkItem<?, ?>) value;
         long totalElementCount = 0;
+        long physicalElementCount = 0;
         // Iterate through elementWindowsIterable and ignore timers in KeyedWorkItem.
         // Uses lightweight metadata-only iteration without payload deserialization overhead.
         for (WindowedValue<?> element : keyedWorkItem.elementWindowsIterable()) {
+          physicalElementCount++;
           if (isKnownSingleWindowedValue(element)) {
             totalElementCount += 1L;
           } else {
@@ -150,16 +153,24 @@ public class DataflowOutputCounter implements ElementCounter {
             totalElementCount += (elementWindowsSize == 0 ? 1L : elementWindowsSize);
           }
         }
-        elementCount.addValue(totalElementCount);
+        if (physicalElementCount > 0) {
+          // Weight meanByteCount by physicalElementCount so MeanByteCount stays per-element
+          // (consistent with standard WindowedValue), rather than per-WorkItem or diluted by
+          // window fanout. Skip timer-only WorkItems.
+          objectAndByteCounter.update(elem, physicalElementCount);
+          elementCount.addValue(totalElementCount);
+        }
       } else {
         // NOTE: in streaming mode, this should not normally happen.
         // Counting as 1 element serves as a fallback to maintain counter behavior without failing
         // execution.
+        objectAndByteCounter.update(elem);
         elementCount.addValue(1L);
       }
     } else {
       // Non-KeyedWorkItem wrapped in ValueInEmptyWindows
       // (e.g. GroupingShuffleReader KV output for Batch GBK)
+      objectAndByteCounter.update(elem);
       elementCount.addValue(1L);
     }
   }
