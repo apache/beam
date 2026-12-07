@@ -40,6 +40,10 @@ from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.utils.timestamp import TimestampTypes  # pylint: disable=unused-import
 
+_MIN_TIMESTAMP_MICROS = MIN_TIMESTAMP.micros
+_MAX_TIMESTAMP_MICROS = MAX_TIMESTAMP.micros
+_MAX_INT64_SECONDS = _MAX_TIMESTAMP_MICROS // 1000000
+
 if TYPE_CHECKING:
   from apache_beam.transforms.window import BoundedWindow
 
@@ -400,8 +404,15 @@ class _IntervalWindowBase(object):
   """
   def __init__(self, start, end):
     # type: (TimestampTypes, TimestampTypes) -> None
-    if start is not None:
-      self._start_object = Timestamp.of(start)  # type: Optional[Timestamp]
+    # Fast-path int seconds when start * 1_000_000 fits in int64_t micros.
+    # _start_object and _end_object can be lazily initialized as needed.
+    if (isinstance(start, int) and
+        -_MAX_INT64_SECONDS <= start <= _MAX_INT64_SECONDS):
+      self._start_micros = start * 1000000
+      self._start_object = None
+    elif start is not None:
+      self._start_object = (
+          start if isinstance(start, Timestamp) else Timestamp.of(start))
       try:
         self._start_micros = self._start_object.micros
       except OverflowError:
@@ -409,11 +420,15 @@ class _IntervalWindowBase(object):
             MIN_TIMESTAMP.micros
             if self._start_object.micros < 0 else MAX_TIMESTAMP.micros)
     else:
-      # Micros must be populated elsewhere.
       self._start_object = None
 
-    if end is not None:
-      self._end_object = Timestamp.of(end)  # type: Optional[Timestamp]
+    if (isinstance(end, int) and
+        -_MAX_INT64_SECONDS <= end <= _MAX_INT64_SECONDS):
+      self._end_micros = end * 1000000
+      self._end_object = None
+    elif end is not None:
+      self._end_object = (
+          end if isinstance(end, Timestamp) else Timestamp.of(end))
       try:
         self._end_micros = self._end_object.micros
       except OverflowError:
@@ -421,7 +436,6 @@ class _IntervalWindowBase(object):
             MIN_TIMESTAMP.micros
             if self._end_object.micros < 0 else MAX_TIMESTAMP.micros)
     else:
-      # Micros must be populated elsewhere.
       self._end_object = None
 
   @property
@@ -442,21 +456,26 @@ class _IntervalWindowBase(object):
     # Cut off window at start/end timestamps for comparison purposes since some
     # portable runners do this already, and timestamps outside of the bands of
     # Min/Max timestamps are functionally equal to Min/Max.
-    start = max(self._start_micros, MIN_TIMESTAMP.micros)
-    end = min(self._end_micros, MAX_TIMESTAMP.micros)
+    start = max(self._start_micros, _MIN_TIMESTAMP_MICROS)
+    end = min(self._end_micros, _MAX_TIMESTAMP_MICROS)
     return hash((start, end))
 
   def __eq__(self, other):
-    if type(self) != type(other):
+    if self is other:
+      return True
+    if type(self) is not type(other):
       return False
+    if (self._start_micros == other._start_micros and
+        self._end_micros == other._end_micros):
+      return True
 
     # Cut off window at start/end timestamps for comparison purposes since some
     # portable runners do this already, and timestamps outside of the bands of
     # Min/Max timestamps are functionally equal to Min/Max.
-    self_start = max(self._start_micros, MIN_TIMESTAMP.micros)
-    self_end = min(self._end_micros, MAX_TIMESTAMP.micros)
-    other_start = max(other._start_micros, MIN_TIMESTAMP.micros)
-    other_end = min(other._end_micros, MAX_TIMESTAMP.micros)
+    self_start = max(self._start_micros, _MIN_TIMESTAMP_MICROS)
+    self_end = min(self._end_micros, _MAX_TIMESTAMP_MICROS)
+    other_start = max(other._start_micros, _MIN_TIMESTAMP_MICROS)
+    other_end = min(other._end_micros, _MAX_TIMESTAMP_MICROS)
 
     return (self_start == other_start and self_end == other_end)
 
