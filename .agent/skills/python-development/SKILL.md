@@ -172,11 +172,11 @@ Use `--requirements_file=requirements.txt` or custom containers.
 
 ## Code Quality Tools
 ```bash
-# Linting and import sorting (via ruff)
+# Linting
 ruff check apache_beam/
 ruff check --fix apache_beam/file.py
 
-# Type checking (via pyrefly)
+# Type checking
 pyrefly check apache_beam/
 
 # Formatting (via yapf)
