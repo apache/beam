@@ -55,3 +55,5 @@ Because maintainer review capacity is finite:
 ## Large-Scale Agentic Changes (LSAC)
 
 For broad, multi-PR agent-assisted initiatives (e.g., repository-wide cleanups, performance sweeps, or automated maintenance), follow the [Large-Scale Agentic Changes (LSAC) standards](https://lists.apache.org/thread.html/2jm2m05l93zrxw3nlxv5zw1rqjktkj37): prototype and prune solo first, publish a concise tracking issue or methodology doc, pilot with 3–5 PRs, rate-limit rollout, and verify every PR in draft before requesting human review.
+
+Only committers or trusted contributors are permitted to perform a LSAC (other contributors are automatically capped to 3 concurrently open PRs).
