@@ -18,9 +18,9 @@
 --temp_location=gs://temp-storage-for-perf-tests/smoketests
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_dataflow_streaming_combine_5
---influx_measurement=python_streaming_combine_5
---input_options=''{\\"num_records\\":2500000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
+--metrics_table=python_dataflow_streaming_combine_5_r1
+--influx_measurement=python_streaming_combine_5_r1
+--input_options=''{\\"num_records\\":1500000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
 --num_workers=16
 --autoscaling_algorithm=NONE
 --fanout=8
