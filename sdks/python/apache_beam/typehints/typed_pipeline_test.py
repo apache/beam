@@ -673,6 +673,22 @@ class NativeTypesTest(unittest.TestCase):
     with self.assertRaises(typehints.TypeCheckError):
       [(5, 4), (3, 2)] | beam.Map(munge) | 'Again' >> beam.Map(munge)
 
+  def test_empty_tuple_output_type_not_widened(self):
+    # Tuple[()] must stay the empty tuple type rather than becoming
+    # Tuple[Any, ...] on the output PCollection.
+    slice_key = typing.Union[typing.Tuple[()],
+                             typing.Tuple[typing.Tuple[str, str], ...]]
+    p = TestPipeline()
+    result = (
+        p
+        | beam.Create(['a'])
+        | beam.Map(lambda s: ((('f', s), ), s)).with_output_types(
+            typing.Tuple[slice_key, str]))
+    pair = typehints.Tuple[str, str]
+    expected_key = typehints.Union[typehints.Tuple[()],
+                                   typehints.Tuple[pair, ...]]
+    self.assertEqual(typehints.Tuple[expected_key, str], result.element_type)
+
 
 class SideInputTest(unittest.TestCase):
   def _run_repeat_test(self, repeat):

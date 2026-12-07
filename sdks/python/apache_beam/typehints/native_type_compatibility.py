@@ -104,6 +104,18 @@ def _get_args(typ):
     return ()
 
 
+def _is_empty_tuple_hint(typ):
+  """Returns whether typ is an empty tuple hint: Tuple[()] or tuple[()].
+
+  A bare Tuple or tuple has no __args__, while an empty tuple hint has
+  __args__ == () on Python 3.11+ and ((),) on earlier versions.
+  """
+  if getattr(typ, '__origin__', None) is not tuple:
+    return False
+  args = getattr(typ, '__args__', None)
+  return args == () or args == ((), )
+
+
 def _safe_issubclass(derived, parent):
   """Like issubclass, but swallows TypeErrors.
 
@@ -265,6 +277,10 @@ def convert_typing_to_builtin(typ):
   # Typing types return the primitive type as the origin from 3.9 on
   if origin not in _BUILTINS:
     return typ
+  # Tuple[()] has empty args, unlike a bare Tuple, so check it before the
+  # bare-type return below.
+  if _is_empty_tuple_hint(typ):
+    return tuple[()]
   # Early return for bare types
   if not args:
     return origin
@@ -454,6 +470,11 @@ def convert_to_beam_type(typ):
     # Please add missing type support if you see this message.
     _LOGGER.info('Using Any for unsupported type: %s', typ)
     return typehints.Any
+
+  if _is_empty_tuple_hint(typ):
+    # Must be checked before the unsubscripted-type handling below, which
+    # would otherwise widen it to Tuple[T, ...].
+    return typehints.Tuple[()]
 
   args = _get_args(typ)
   len_args = len(args)
