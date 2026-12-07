@@ -220,7 +220,7 @@ Execute:
 
 4. When your change is ready to be reviewed and merged, create a pull request.
    - Contributors without write access may have at most **3 open non-draft pull requests** at a time (draft PRs do not count toward this cap; trusted repeat contributors may be added to the allowlist in `.asf.yaml`).
-   - All human authors must personally review every line of their PR and check the author review attestation checkbox in the PR template before a reviewer will be assigned.
+   - All human authors must personally review every line of their PR and check the author review attestation checkbox in the PR template.
    - See [AI_POLICY.md](AI_POLICY.md) for full expectations on AI-assisted code, concise human-edited PR descriptions, and human-written replies to review comments.
 
 5. Link to the issue you are addressing in your pull request.
@@ -243,13 +243,18 @@ manually and fix workflow issues, see the
 
 #### Get Reviewed
 
-Your pull request will automatically have reviewers assigned by `pr-bot` once the required PR template attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass. When area reviewers are temporarily at capacity, `pr-bot` places the PR in a priority review queue (`pending-review-queue`) and posts an update explaining what to expect.
+Your pull requests should automatically have reviewers assigned within a few hours of opening it.
+If that doesn't happen for some reason, you can also request a review yourself.
 
 1. Pull requests can only be merged by a
    [Beam committer](https://home.apache.org/phonebook.html?pmc=beam).
-   Do not directly request reviewers or comment `R: @username` on external PRs unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist—`pr-bot` automatically removes direct reviewer requests from other external accounts so reviewer load stays balanced.
+   To find a committer for your area, either:
+  - look for similar code merges, or
+  - ask on [dev@beam.apache.org](https://beam.apache.org/community/contact-us/)
 
-2. If your PR has been assigned a reviewer and you don't get any response in 3 business days, email the [dev@beam.apache.org mailing list](https://beam.apache.org/community/contact-us/) to ask for someone to look at your pull request.
+   Use `R: @username` in the pull request to notify a reviewer.
+
+2. If you don't get any response in 3 business days, email the [dev@beam.apache.org mailing list](https://beam.apache.org/community/contact-us/) to ask for someone to look at your pull request.
 
 #### Make the Reviewer’s Job Easier
 

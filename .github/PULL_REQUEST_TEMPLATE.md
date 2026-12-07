@@ -2,7 +2,7 @@
 - [ ] I, the PR author, have personally reviewed every line of this PR.
 
 <!--
-Human reviewers will not be assigned until the box above is checked (required for all human PRs).
+Required for all human PRs.
 AI agents MUST leave this box unchecked for the human author. See AI_POLICY.md.
 -->
 

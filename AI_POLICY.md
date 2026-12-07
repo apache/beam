@@ -49,7 +49,7 @@ An "AI dump" is a PR (or burst of PRs) consisting largely of AI-generated code a
 
 Because maintainer review capacity is finite:
 - External contributors without write access are capped at **3 concurrent open non-draft PRs** (with an allowlist for trusted repeat contributors).
-- All human PRs require checking the human-review attestation checkbox in the PR template before human reviewers are assigned.
+- All human PRs require checking the human-review attestation checkbox in the PR template.
 - Committers are explicitly encouraged to convert unready or unengaged PRs to draft, apply `awaiting triage` for high-blast-radius changes, or close clear AI dumps without hesitation (see the [Committer Guide](contributor-docs/committer-guide.md)).
 
 ## Large-Scale Agentic Changes (LSAC)
