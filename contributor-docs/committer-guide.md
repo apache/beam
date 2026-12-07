@@ -54,7 +54,6 @@ Maintainer review bandwidth is a limited shared resource. Committers are explici
 Recommended actions:
 
  - **Convert to draft** when a PR is not ready for human review—for example, when CI/lint or automated review findings are unresolved, the PR is missing required explanation/tests, or replies to review comments appear to be unedited LLM output lacking human engagement.
- - **Apply the `awaiting triage` label** when an open PR has a large blast radius or unclear risk/value and needs broader community or committer alignment before investing review time. (`pr-bot` automatically pauses reviewer assignment and slow-review pings while `awaiting triage` is present.)
  - **Close the PR** when it is clearly an unengaged "AI dump", appears to come from a fully autonomous external bot, does not address a real problem, or the author cannot explain and defend the change after follow-up.
 
 Feel free to use or adapt these short response templates:
