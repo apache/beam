@@ -82,7 +82,7 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 
 ### 6. Code Review
 - Reviewers are auto-assigned within a few hours
-- Use `R: @username` to request specific reviewer
+- Do **not** directly tag reviewers (`R: @username`) on external PRs (only committers and `trustedContributors` in `.github/REVIEWERS.yml` may request specific reviewers directly)
 - No response in 3 days? Email dev@beam.apache.org
 
 ## Code Review Best Practices
