@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -108,12 +109,12 @@ public class ActiveWorkRefresherTest {
   }
 
   private ExecutableWork createOldWork(int workIds, Consumer<Work> processWork) {
-    ShardedKey shardedKey = ShardedKey.create(ByteString.EMPTY, workIds);
-    return createOldWork(shardedKey, workIds, processWork);
+    return createOldWork(workIds, heartbeatSender, processWork);
   }
 
   private ExecutableWork createOldWork(
-      ShardedKey shardedKey, int workIds, Consumer<Work> processWork) {
+      int workIds, HeartbeatSender sender, Consumer<Work> processWork) {
+    ShardedKey shardedKey = ShardedKey.create(ByteString.EMPTY, workIds);
     WorkItem workItem =
         WorkItem.newBuilder()
             .setKey(shardedKey.key())
@@ -127,13 +128,21 @@ public class ActiveWorkRefresherTest {
             workItem.getSerializedSize(),
             Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build(),
             Work.createProcessingContext(
-                "computationId", new FakeGetDataClient(), ignored -> {}, heartbeatSender),
+                "computationId", new FakeGetDataClient(), ignored -> {}, sender),
             false,
             ActiveWorkRefresherTest::aLongTimeAgo,
             ImmutableList.of()),
-        (work, handle) -> {
-          processWork.accept(work);
-        });
+        (work, handle) -> processWork.accept(work));
+  }
+
+  private static Consumer<Work> awaitLatch(CountDownLatch latch) {
+    return ignored -> {
+      try {
+        latch.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
   }
 
   @Test
@@ -235,6 +244,95 @@ public class ActiveWorkRefresherTest {
     fakeClock.advance(Duration.millis(activeWorkRefreshPeriodMillis * 2));
     assertFalse(heartbeatsSent.await(500, TimeUnit.MILLISECONDS));
     activeWorkRefresher.stop();
+  }
+
+  @Test
+  public void testStalledSenderDoesNotBlockOtherSenders() throws InterruptedException {
+    int activeWorkRefreshPeriodMillis = 50;
+    CountDownLatch workIsProcessed = new CountDownLatch(1);
+    CountDownLatch stalledSenderEntered = new CountDownLatch(1);
+    CountDownLatch releaseStalledSender = new CountDownLatch(1);
+    CountDownLatch stalledSenderCalledAgain = new CountDownLatch(2);
+    CountDownLatch healthySenderCalledThreeTimes = new CountDownLatch(3);
+    AtomicInteger stalledCalls = new AtomicInteger(0);
+
+    HeartbeatSender stalledSender =
+        heartbeats -> {
+          stalledCalls.incrementAndGet();
+          stalledSenderEntered.countDown();
+          stalledSenderCalledAgain.countDown();
+          try {
+            releaseStalledSender.await(10, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        };
+    HeartbeatSender healthySender = heartbeats -> healthySenderCalledThreeTimes.countDown();
+
+    ComputationState comp0 = createComputationState(0);
+    comp0.activateWork(createOldWork(0, stalledSender, awaitLatch(workIsProcessed)));
+    ComputationState comp1 = createComputationState(1);
+    comp1.activateWork(createOldWork(1, healthySender, awaitLatch(workIsProcessed)));
+    ImmutableList<ComputationState> computations = ImmutableList.of(comp0, comp1);
+
+    TestClock fakeClock = new TestClock(Instant.now());
+    ActiveWorkRefresher activeWorkRefresher =
+        createActiveWorkRefresher(
+            fakeClock::now,
+            activeWorkRefreshPeriodMillis,
+            () -> computations,
+            heartbeats -> () -> {});
+
+    activeWorkRefresher.start();
+    fakeClock.advance(Duration.millis(activeWorkRefreshPeriodMillis * 2));
+    try {
+      assertTrue(stalledSenderEntered.await(5, TimeUnit.SECONDS));
+      assertTrue(healthySenderCalledThreeTimes.await(5, TimeUnit.SECONDS));
+      assertThat(stalledCalls.get()).isEqualTo(1);
+      releaseStalledSender.countDown();
+      assertTrue(stalledSenderCalledAgain.await(5, TimeUnit.SECONDS));
+    } finally {
+      releaseStalledSender.countDown();
+      activeWorkRefresher.stop();
+      workIsProcessed.countDown();
+    }
+  }
+
+  @Test
+  public void testSenderExceptionDoesNotBlockFutureRefreshes() throws InterruptedException {
+    int activeWorkRefreshPeriodMillis = 50;
+    CountDownLatch workIsProcessed = new CountDownLatch(1);
+    CountDownLatch recoveredOnSecondCycle = new CountDownLatch(2);
+    AtomicInteger calls = new AtomicInteger(0);
+
+    HeartbeatSender flakySender =
+        heartbeats -> {
+          recoveredOnSecondCycle.countDown();
+          if (calls.incrementAndGet() == 1) {
+            throw new RuntimeException("transient failure");
+          }
+        };
+
+    ComputationState comp = createComputationState(0);
+    comp.activateWork(createOldWork(0, flakySender, awaitLatch(workIsProcessed)));
+    ImmutableList<ComputationState> computations = ImmutableList.of(comp);
+
+    TestClock fakeClock = new TestClock(Instant.now());
+    ActiveWorkRefresher activeWorkRefresher =
+        createActiveWorkRefresher(
+            fakeClock::now,
+            activeWorkRefreshPeriodMillis,
+            () -> computations,
+            heartbeats -> () -> {});
+
+    activeWorkRefresher.start();
+    fakeClock.advance(Duration.millis(activeWorkRefreshPeriodMillis * 2));
+    try {
+      assertTrue(recoveredOnSecondCycle.await(5, TimeUnit.SECONDS));
+    } finally {
+      activeWorkRefresher.stop();
+      workIsProcessed.countDown();
+    }
   }
 
   static class TestClock implements Clock {

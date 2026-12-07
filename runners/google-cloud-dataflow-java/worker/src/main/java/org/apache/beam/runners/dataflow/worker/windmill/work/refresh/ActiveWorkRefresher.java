@@ -17,17 +17,16 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.work.refresh;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap.toImmutableMap;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -37,7 +36,6 @@ import org.apache.beam.runners.dataflow.worker.streaming.ComputationState;
 import org.apache.beam.runners.dataflow.worker.streaming.RefreshableWork;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -63,6 +61,7 @@ public final class ActiveWorkRefresher {
   private final HeartbeatTracker heartbeatTracker;
   private final ScheduledExecutorService activeWorkRefreshExecutor;
   private final ExecutorService fanOutActiveWorkRefreshExecutor;
+  private final Set<HeartbeatSender> inFlightSenders = ConcurrentHashMap.newKeySet();
 
   public ActiveWorkRefresher(
       Supplier<Instant> clock,
@@ -79,7 +78,10 @@ public final class ActiveWorkRefresher {
     this.heartbeatTracker = heartbeatTracker;
     this.fanOutActiveWorkRefreshExecutor =
         Executors.newCachedThreadPool(
-            new ThreadFactoryBuilder().setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME).build());
+            new ThreadFactoryBuilder()
+                .setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME)
+                .setDaemon(true)
+                .build());
   }
 
   @SuppressWarnings("FutureReturnValueIgnored")
@@ -101,40 +103,59 @@ public final class ActiveWorkRefresher {
 
   public void stop() {
     if (activeWorkRefreshPeriodMillis > 0) {
-      activeWorkRefreshExecutor.shutdown();
-      try {
-        activeWorkRefreshExecutor.awaitTermination(300, TimeUnit.SECONDS);
-      } catch (InterruptedException e) {
-        activeWorkRefreshExecutor.shutdownNow();
+      shutdownExecutor(activeWorkRefreshExecutor, 300, TimeUnit.SECONDS);
+    }
+    shutdownExecutor(fanOutActiveWorkRefreshExecutor, 5, TimeUnit.SECONDS);
+  }
+
+  private static void shutdownExecutor(ExecutorService executor, long timeout, TimeUnit unit) {
+    executor.shutdown();
+    try {
+      if (!executor.awaitTermination(timeout, unit)) {
+        executor.shutdownNow();
       }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      executor.shutdownNow();
     }
   }
 
   private void refreshActiveWork() {
     Instant refreshDeadline = clock.get().minus(Duration.millis(activeWorkRefreshPeriodMillis));
-    Map<HeartbeatSender, Heartbeats> heartbeatsBySender =
-        aggregateHeartbeatsBySender(refreshDeadline);
-    if (heartbeatsBySender.isEmpty()) {
-      return;
-    }
-
-    List<CompletableFuture<Void>> fanOutRefreshActiveWork = new ArrayList<>();
-
-    // Send the first heartbeat on the calling thread, and fan out the rest via the
-    // fanOutActiveWorkRefreshExecutor.
-    Map.@MonotonicNonNull Entry<HeartbeatSender, Heartbeats> firstHeartbeat = null;
-    for (Map.Entry<HeartbeatSender, Heartbeats> heartbeat : heartbeatsBySender.entrySet()) {
-      if (firstHeartbeat == null) {
-        firstHeartbeat = heartbeat;
-      } else {
-        fanOutRefreshActiveWork.add(
-            CompletableFuture.runAsync(
-                () -> sendHeartbeatSafely(heartbeat), fanOutActiveWorkRefreshExecutor));
+    for (Map.Entry<HeartbeatSender, Heartbeats> heartbeat :
+        aggregateHeartbeatsBySender(refreshDeadline).entrySet()) {
+      HeartbeatSender sender = heartbeat.getKey();
+      // Skip senders still busy from a prior cycle so a stalled blade cannot block or pile up
+      // threads.
+      if (!inFlightSenders.add(sender)) {
+        LOG.warn(
+            "Previous heartbeat refresh for {} is still in flight; skipping {} heartbeats.",
+            sender,
+            heartbeat.getValue().heartbeatRequests().size());
+        continue;
+      }
+      // Only remove on failed submission so an accepted task always owns its cleanup.
+      boolean submitted = false;
+      try {
+        fanOutActiveWorkRefreshExecutor.execute(
+            () -> {
+              try {
+                sendHeartbeatSafely(heartbeat);
+              } finally {
+                inFlightSenders.remove(sender);
+              }
+            });
+        submitted = true;
+      } catch (RejectedExecutionException e) {
+        LOG.debug(
+            "Fan-out heartbeat executor shut down while submitting refresh for {}.", sender, e);
+        return;
+      } finally {
+        if (!submitted) {
+          inFlightSenders.remove(sender);
+        }
       }
     }
-
-    sendHeartbeatSafely(checkNotNull(firstHeartbeat));
-    fanOutRefreshActiveWork.forEach(CompletableFuture::join);
   }
 
   /** Aggregate the heartbeats across computations by HeartbeatSender for correct fan out. */
