@@ -46,6 +46,12 @@ public class WindmillStateTestUtils {
         clazz.isAssignableFrom(thisClazz));
 
     visited.add(obj);
+    // Avoid traversing JVM class/classloader metadata internals (e.g. ClassValue/MethodHandle
+    // caches), which cannot hold per-WorkItem state references and trigger JDK module
+    // InaccessibleObjectExceptions when reflected on Java 17+.
+    if (obj instanceof Class || obj instanceof ClassLoader) {
+      return;
+    }
     if (obj instanceof Object[]) {
       Object[] arr = (Object[]) obj;
       for (int i = 0; i < arr.length; i++) {
