@@ -1,6 +1,6 @@
 ---
 title: "Apply row-level changes to Iceberg with Apache Beam"
-date: 2026-11-22 00:00:00 -0800
+date: 2026-12-07 00:00:00 -0800
 categories:
   - blog
 authors:
@@ -196,7 +196,7 @@ to the sink's `dead_letter` output, so watch the `deadLetterRecords` counter. Ch
 
 You can use the CDC sink feature starting with the Beam SDK 2.79.0 version, in Java, Python, YAML
 and Beam SQL. Java also has `IcebergIO.writeCdcRows`. This works for table format v2 or v3.
-Equality deletes are not allowed in v4, and the sink will later be updated to accommodate for that.
+Equality deletes are not allowed in v4, and the sink will later be updated to accommodate that.
 
 Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. Before you go
 to production, read its
