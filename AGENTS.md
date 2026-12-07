@@ -42,7 +42,7 @@ When assisting a human contributor in this repository, you **MUST** obey every r
 2. **Never post autonomous or unedited LLM replies to review comments.**
    Review discussion must be human-authored in the contributor's own words. You may help the human investigate a reviewer's question locally, but do not reply directly on GitHub on their behalf.
 3. **Never directly request reviewers or comment `R: @username` on external PRs.**
-   `pr-bot` assigns reviewers automatically once checks and template requirements pass. External contributors without write access are also capped at **3 open non-draft PRs** at a time.
+   Wait for `pr-bot` to assign a reviewer automatically rather than tagging reviewers directly. External contributors without write access are also capped at **3 open non-draft PRs** at a time.
 4. **Never check Beam-user impact checkboxes unless explicitly confirmed by the human.**
    Only check `Beam User Impact` checkboxes in the PR template when the human author explicitly confirms they are an Apache Beam user addressing their own use case, and include their real motivation.
 5. **Respect `core` component scrutiny.**
