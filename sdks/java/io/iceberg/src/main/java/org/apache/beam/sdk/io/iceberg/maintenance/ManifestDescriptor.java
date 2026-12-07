@@ -21,19 +21,13 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
 import java.nio.ByteBuffer;
-import java.util.HashSet;
-import java.util.Set;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
-import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.PartitionSpecParser;
-import org.apache.iceberg.SchemaParser;
-import org.apache.iceberg.types.TypeUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -151,20 +145,25 @@ public abstract class ManifestDescriptor {
    * @throws IllegalArgumentException if {@code spec} is not the spec the manifest was written with
    */
   public ManifestDescriptor withPartitionSpec(PartitionSpec spec) {
+    return withPartitionSpecJson(
+        spec.specId(), PartitionSpecJson.specJson(spec), PartitionSpecJson.schemaJson(spec));
+  }
+
+  /**
+   * Returns a copy of this descriptor that carries a spec already encoded with {@link
+   * PartitionSpecJson}, avoiding a parse and re-encode.
+   *
+   * @throws IllegalArgumentException if {@code specId} is not the spec the manifest was written
+   *     with
+   */
+  ManifestDescriptor withPartitionSpecJson(int specId, String specJson, String schemaJson) {
     checkArgument(
-        spec.specId() == getPartitionSpecId(),
+        specId == getPartitionSpecId(),
         "Partition spec %s does not match spec %s of manifest %s",
-        spec.specId(),
+        specId,
         getPartitionSpecId(),
         getPath());
-    Set<Integer> sourceIds = new HashSet<>();
-    for (PartitionField field : spec.fields()) {
-      sourceIds.add(field.sourceId());
-    }
-    return toBuilder()
-        .setPartitionSpecJson(PartitionSpecParser.toJson(spec))
-        .setPartitionSchemaJson(SchemaParser.toJson(TypeUtil.select(spec.schema(), sourceIds)))
-        .build();
+    return toBuilder().setPartitionSpecJson(specJson).setPartitionSchemaJson(schemaJson).build();
   }
 
   /**
@@ -177,7 +176,7 @@ public abstract class ManifestDescriptor {
     if (specJson == null || schemaJson == null) {
       return null;
     }
-    return PartitionSpecParser.fromJson(SchemaParser.fromJson(schemaJson), specJson);
+    return PartitionSpecJson.parse(specJson, schemaJson);
   }
 
   /**
