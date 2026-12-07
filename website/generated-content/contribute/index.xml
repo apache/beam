@@ -416,6 +416,35 @@ limitations under the License.
 &lt;li>Check the &lt;a href="https://cwiki.apache.org/confluence/display/BEAM/Contributor+FAQ" target="_blank">FAQ on our developers&amp;rsquo; wiki &lt;img src="/images/external-link-icon.png" alt="External link to Beam developers' Wiki" width="14px" height="14px">&lt;/a>.&lt;/li>
 &lt;li>Send email to the Beam developer community on &lt;a href="/community/contact-us">dev@beam.apache.org&lt;/a>&lt;/li>
 &lt;li>Find someone to chat with in realtime at &lt;a href="/community/contact-us">#beam on Slack&lt;/a>.&lt;/li>
+&lt;/ul></description></item><item><title>Contribute: Google Summer of Code (GSoC)</title><link>/contribute/gsoc/</link><pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate><guid>/contribute/gsoc/</guid><description>
+&lt;!--
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+&lt;h1 id="google-summer-of-code-gsoc-at-apache-beam">Google Summer of Code (GSoC) at Apache Beam&lt;/h1>
+&lt;p>Apache Beam participates in Google Summer of Code under the Apache Software Foundation umbrella. We welcome motivated students and new open-source contributors who are excited to learn distributed data processing and build with Beam.&lt;/p>
+&lt;h2 id="applicant-selection-policy-prior-beam-prs-are-not-a-selection-factor">Applicant Selection Policy: Prior Beam PRs Are Not a Selection Factor&lt;/h2>
+&lt;p>&lt;strong>Prior open or merged pull requests to &lt;code>apache/beam&lt;/code> will not be considered as a factor in GSoC applicant selection.&lt;/strong>&lt;/p>
+&lt;p>Because modern AI coding tools make it easy to generate high-volume pull requests without deeply using or understanding Apache Beam, prior PR counts are no longer a meaningful signal for GSoC readiness—and speculative PRs create significant review strain for project maintainers.&lt;/p>
+&lt;h2 id="how-to-strengthen-your-gsoc-application">How to Strengthen Your GSoC Application&lt;/h2>
+&lt;p>Instead of opening speculative pull requests on &lt;code>apache/beam&lt;/code>, demonstrate hands-on experience with Apache Beam in &lt;strong>your own public repository&lt;/strong> and link to it in your GSoC proposal. Strong examples include:&lt;/p>
+&lt;ul>
+&lt;li>Building a small end-to-end Apache Beam pipeline (Java, Python, Go, or Beam YAML) that solves a real problem on a public dataset.&lt;/li>
+&lt;li>Implementing a custom &lt;code>PTransform&lt;/code>, I/O wrapper, or ML/RunInference workflow using released Apache Beam packages.&lt;/li>
+&lt;li>Creating a reproducible benchmark or technical write-up comparing pipeline configurations or runners (e.g., Direct, Prism, Flink, or Spark).&lt;/li>
+&lt;/ul>
+&lt;h2 id="getting-involved">Getting Involved&lt;/h2>
+&lt;ul>
+&lt;li>Subscribe to and introduce yourself on &lt;a href="/community/contact-us/">dev@beam.apache.org&lt;/a> and the &lt;code>#beam&lt;/code> channel on ASF Slack.&lt;/li>
+&lt;li>Review open project ideas published under the Apache Software Foundation GSoC portal and discuss your proposal early with potential mentors on &lt;code>dev@beam.apache.org&lt;/code>.&lt;/li>
+&lt;li>Keep all communication and proposal writing in your own words (see &lt;a href="https://github.com/apache/beam/blob/master/AI_POLICY.md">AI_POLICY.md&lt;/a>).&lt;/li>
 &lt;/ul></description></item><item><title>Contribute: Issue Priorities</title><link>/contribute/issue-priorities/</link><pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate><guid>/contribute/issue-priorities/</guid><description>
 &lt;!--
 Licensed under the Apache License, Version 2.0 (the "License");
