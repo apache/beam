@@ -257,6 +257,29 @@ public final class Caches {
     return weight;
   }
 
+  /**
+   * Returns an estimate of the structural memory overhead in bytes of a default-initialized {@link
+   * java.util.HashMap} (initial capacity 16, load factor 0.75) containing {@code size} entries,
+   * excluding the weights of the keys and values themselves (assuming 64-bit compressed OOPs,
+   * 8-byte alignment).
+   */
+  public static long hashMapOverhead(int size) {
+    checkArgument(size >= 0, "size must be non-negative, got %s", size);
+    // 48B HashMap shell (table stays null until the first entry is inserted).
+    if (size == 0) {
+      return 48L;
+    }
+    // HashMap doubles its power-of-two table capacity (starting at 16, capped at 2^30) whenever
+    // size exceeds 0.75 * capacity. Since 4 * size and 3 * capacity are both multiples of 4 for
+    // capacity >= 16, floor(4 * size / 3) <= capacity iff size <= 3 * capacity / 4.
+    long maxCapacity = 1L << 30;
+    long minCapacity = Math.max(16L, (size * 4L) / 3L);
+    long tableCapacity =
+        minCapacity >= maxCapacity ? maxCapacity : Long.highestOneBit(minCapacity * 2L - 1L);
+    // 48B HashMap shell + 16B Node[] header + 4B compressed OOP slot per bucket + 32B per Node.
+    return 64L + alignObjectSize(4L * tableCapacity) + 32L * size;
+  }
+
   private static long measureDeepWithFallback(Object o) {
     try {
       return MEMORY_METER.measureDeep(o);

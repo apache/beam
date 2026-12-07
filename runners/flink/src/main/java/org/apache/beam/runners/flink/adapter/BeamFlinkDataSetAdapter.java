@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
@@ -193,7 +194,9 @@ public class BeamFlinkDataSetAdapter {
           FlinkBatchPortablePipelineTranslator.BatchTranslationContext context =
               FlinkBatchPortablePipelineTranslator.createTranslationContext(
                   JobInfo.create(
-                      "unusedJobId",
+                      // Unique per translation so sequential adapter jobs on the same TaskManager
+                      // do not share cached FlinkExecutableStageContextFactory entries.
+                      UUID.randomUUID().toString(),
                       "unusedJobName",
                       "unusedRetrievalToken",
                       PipelineOptionsTranslation.toProto(pipelineOptions)),

@@ -30,17 +30,26 @@ import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
+import java.util.Collections;
+import org.apache.beam.model.fnexecution.v1.BeamFnApi;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.InstantCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo.Timing;
 import org.apache.beam.sdk.values.CausedByDrain;
+import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -243,5 +252,298 @@ public class WindowedValueTest {
     WindowedValue<Integer> value = WindowedValues.of(1, now, w, PaneInfo.NO_FIRING);
     assertThat(value, instanceOf(WindowedValues.SingleWindowedValue.class));
     assertThat(((WindowedValues.SingleWindowedValue) value).getWindow(), equalTo(w));
+  }
+
+  @Test
+  public void testFullWindowedValueCoderOmitsDefaultElementMetadata() throws Exception {
+    Instant timestamp = new Instant(1234);
+    IntervalWindow window = new IntervalWindow(timestamp, timestamp.plus(Duration.millis(1000)));
+    WindowedValues.FullWindowedValueCoder<String> coder =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), IntervalWindow.getCoder());
+
+    WindowedValue<String> defaultNullCtx =
+        WindowedValues.of("abc", timestamp, window, PaneInfo.NO_FIRING);
+    WindowedValue<String> defaultRootCtxWithFlaggedPane =
+        WindowedValues.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING.withElementMetadata(true),
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            Context.root(),
+            ValueKind.INSERT);
+    Context nonRootWithoutSpan = Context.root().with(ContextKey.named("custom"), "val");
+    WindowedValue<String> defaultNonRootNoSpan =
+        WindowedValues.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            nonRootWithoutSpan,
+            ValueKind.INSERT);
+    WindowedValue<String> defaultInvalidSpan =
+        WindowedValues.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            Context.root().with(Span.getInvalid()),
+            ValueKind.INSERT);
+
+    WindowedValues.WindowedValueCoder.setMetadataNotSupported();
+    byte[] legacyBytes = CoderUtils.encodeToByteArray(coder, defaultNullCtx);
+
+    WindowedValues.WindowedValueCoder.setMetadataSupported();
+    byte[] supportedBytes = CoderUtils.encodeToByteArray(coder, defaultNullCtx);
+    byte[] rootCtxBytes = CoderUtils.encodeToByteArray(coder, defaultRootCtxWithFlaggedPane);
+    byte[] nonRootNoSpanBytes = CoderUtils.encodeToByteArray(coder, defaultNonRootNoSpan);
+    byte[] invalidSpanBytes = CoderUtils.encodeToByteArray(coder, defaultInvalidSpan);
+    Assert.assertArrayEquals(legacyBytes, supportedBytes);
+    Assert.assertArrayEquals(legacyBytes, rootCtxBytes);
+    Assert.assertArrayEquals(legacyBytes, nonRootNoSpanBytes);
+    Assert.assertArrayEquals(legacyBytes, invalidSpanBytes);
+
+    WindowedValue<String> decoded = CoderUtils.decodeFromByteArray(coder, supportedBytes);
+    Assert.assertEquals("abc", decoded.getValue());
+    Assert.assertEquals(timestamp, decoded.getTimestamp());
+    Assert.assertEquals(CausedByDrain.NORMAL, decoded.causedByDrain());
+    Assert.assertNull(decoded.getOpenTelemetryContext());
+    Assert.assertEquals(ValueKind.INSERT, decoded.getValueKind());
+    Assert.assertFalse(decoded.getPaneInfo().isElementMetadata());
+
+    // Byte-size observer must match encoded byte count for default, drain/CDC, and traced values.
+    Context tracedCtx =
+        Context.root()
+            .with(
+                Span.wrap(
+                    SpanContext.create(
+                        "ff000000000000000000000000000041",
+                        "ff00000000000041",
+                        TraceFlags.getSampled(),
+                        TraceState.builder().put("foo", "bar").build())));
+    WindowedValue<String> drainOnly =
+        WindowedValues.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.createPane(false, false, Timing.ON_TIME, 3, 2),
+            null,
+            null,
+            CausedByDrain.CAUSED_BY_DRAIN,
+            null,
+            ValueKind.INSERT);
+    WindowedValue<String> tracedOnly =
+        WindowedValues.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            tracedCtx,
+            ValueKind.INSERT);
+    CoderProperties.testByteCount(
+        coder, Coder.Context.NESTED, new WindowedValue[] {defaultNullCtx, drainOnly, tracedOnly});
+
+    WindowedValue<String> decodedTraced =
+        CoderUtils.decodeFromByteArray(coder, CoderUtils.encodeToByteArray(coder, tracedOnly));
+    Assert.assertNotNull(decodedTraced.getOpenTelemetryContext());
+    SpanContext decodedSpan =
+        Span.fromContext(decodedTraced.getOpenTelemetryContext()).getSpanContext();
+    Assert.assertEquals("ff000000000000000000000000000041", decodedSpan.getTraceId());
+    Assert.assertEquals("ff00000000000041", decodedSpan.getSpanId());
+    Assert.assertTrue(decodedSpan.isSampled());
+    Assert.assertEquals("bar", decodedSpan.getTraceState().get("foo"));
+    Assert.assertEquals(CausedByDrain.NORMAL, decodedTraced.causedByDrain());
+    Assert.assertEquals(ValueKind.INSERT, decodedTraced.getValueKind());
+  }
+
+  @Test
+  public void testFullWindowedValueCoderLegacyMetadataAndRollbackFraming() throws Exception {
+    Instant timestamp = new Instant(1234);
+    IntervalWindow window = new IntervalWindow(timestamp, timestamp.plus(Duration.millis(1000)));
+    WindowedValues.FullWindowedValueCoder<String> coder =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), IntervalWindow.getCoder());
+
+    // Build legacy wire bytes: 0x80 bit set with all-default proto, empty proto, and invalid trace.
+    ByteArrayOutputStream legacyDefaultStream = new ByteArrayOutputStream();
+    InstantCoder.of().encode(timestamp, legacyDefaultStream);
+    coder.getWindowsCoder().encode(Collections.singletonList(window), legacyDefaultStream);
+    PaneInfoCoder.INSTANCE.encode(PaneInfo.NO_FIRING, true, legacyDefaultStream);
+    ByteArrayCoder.of()
+        .encode(
+            BeamFnApi.Elements.ElementMetadata.newBuilder()
+                .setDrain(BeamFnApi.Elements.DrainMode.Enum.NOT_DRAINING)
+                .setValueKind(BeamFnApi.Elements.ValueKind.Enum.INSERT)
+                .build()
+                .toByteArray(),
+            legacyDefaultStream);
+    StringUtf8Coder.of().encode("legacy", legacyDefaultStream, Coder.Context.OUTER);
+
+    ByteArrayOutputStream emptyMetaStream = new ByteArrayOutputStream();
+    InstantCoder.of().encode(timestamp, emptyMetaStream);
+    coder.getWindowsCoder().encode(Collections.singletonList(window), emptyMetaStream);
+    PaneInfoCoder.INSTANCE.encode(PaneInfo.NO_FIRING, true, emptyMetaStream);
+    ByteArrayCoder.of().encode(new byte[0], emptyMetaStream);
+    StringUtf8Coder.of().encode("empty-meta", emptyMetaStream, Coder.Context.OUTER);
+
+    ByteArrayOutputStream malformedTraceStream = new ByteArrayOutputStream();
+    InstantCoder.of().encode(timestamp, malformedTraceStream);
+    coder.getWindowsCoder().encode(Collections.singletonList(window), malformedTraceStream);
+    PaneInfoCoder.INSTANCE.encode(PaneInfo.NO_FIRING, true, malformedTraceStream);
+    ByteArrayCoder.of()
+        .encode(
+            BeamFnApi.Elements.ElementMetadata.newBuilder()
+                .setTraceparent("not-a-valid-traceparent")
+                .build()
+                .toByteArray(),
+            malformedTraceStream);
+    StringUtf8Coder.of().encode("bad-trace", malformedTraceStream, Coder.Context.OUTER);
+
+    WindowedValues.WindowedValueCoder.setMetadataSupported();
+    WindowedValue<String> decodedLegacy =
+        CoderUtils.decodeFromByteArray(coder, legacyDefaultStream.toByteArray());
+    Assert.assertEquals("legacy", decodedLegacy.getValue());
+    Assert.assertEquals(CausedByDrain.NORMAL, decodedLegacy.causedByDrain());
+    Assert.assertNull(decodedLegacy.getOpenTelemetryContext());
+    Assert.assertEquals(ValueKind.INSERT, decodedLegacy.getValueKind());
+
+    WindowedValue<String> decodedEmpty =
+        CoderUtils.decodeFromByteArray(coder, emptyMetaStream.toByteArray());
+    Assert.assertEquals("empty-meta", decodedEmpty.getValue());
+    Assert.assertNull(decodedEmpty.getOpenTelemetryContext());
+
+    WindowedValue<String> decodedBadTrace =
+        CoderUtils.decodeFromByteArray(coder, malformedTraceStream.toByteArray());
+    Assert.assertEquals("bad-trace", decodedBadTrace.getValue());
+    Assert.assertNull(decodedBadTrace.getOpenTelemetryContext());
+
+    // Encode two elements with metadata ON (first has 0x80 + payload), then decode with metadata
+    // OFF (simulating rollback) to verify stream framing stays synchronized across elements.
+    ByteArrayOutputStream multiElem = new ByteArrayOutputStream();
+    WindowedValue<String> first =
+        WindowedValues.of(
+            "first-drain",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.CAUSED_BY_DRAIN,
+            null,
+            ValueKind.DELETE);
+    WindowedValue<String> second =
+        WindowedValues.of("second-normal", timestamp, window, PaneInfo.NO_FIRING);
+    coder.encode(first, multiElem);
+    coder.encode(second, multiElem);
+
+    WindowedValues.WindowedValueCoder.setMetadataNotSupported();
+    ByteArrayInputStream multiIn = new ByteArrayInputStream(multiElem.toByteArray());
+    WindowedValue<String> rolledBackFirst = coder.decode(multiIn);
+    WindowedValue<String> rolledBackSecond = coder.decode(multiIn);
+    Assert.assertEquals("first-drain", rolledBackFirst.getValue());
+    Assert.assertFalse(rolledBackFirst.getPaneInfo().isElementMetadata());
+    Assert.assertEquals(CausedByDrain.NORMAL, rolledBackFirst.causedByDrain());
+    Assert.assertEquals(ValueKind.INSERT, rolledBackFirst.getValueKind());
+    Assert.assertEquals("second-normal", rolledBackSecond.getValue());
+    Assert.assertEquals(0, multiIn.available());
+  }
+
+  @Test
+  public void testValueInSingleWindowCoderOmitsDefaultElementMetadataAndHandlesRollback()
+      throws Exception {
+    Instant timestamp = new Instant(1234);
+    IntervalWindow window = new IntervalWindow(timestamp, timestamp.plus(Duration.millis(1000)));
+    ValueInSingleWindow.Coder<String> coder =
+        ValueInSingleWindow.Coder.of(StringUtf8Coder.of(), IntervalWindow.getCoder());
+
+    ValueInSingleWindow<String> defaultVal =
+        ValueInSingleWindow.of("abc", timestamp, window, PaneInfo.NO_FIRING);
+    ValueInSingleWindow<String> nonRootNoSpan =
+        ValueInSingleWindow.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.NORMAL,
+            Context.root().with(ContextKey.named("k"), "v"),
+            ValueKind.INSERT);
+    Context tracedCtx =
+        Context.root()
+            .with(
+                Span.wrap(
+                    SpanContext.create(
+                        "ff000000000000000000000000000042",
+                        "ff00000000000042",
+                        TraceFlags.getSampled(),
+                        TraceState.getDefault())));
+    ValueInSingleWindow<String> drainTracedVal =
+        ValueInSingleWindow.of(
+            "abc",
+            timestamp,
+            window,
+            PaneInfo.NO_FIRING,
+            null,
+            null,
+            CausedByDrain.CAUSED_BY_DRAIN,
+            tracedCtx,
+            ValueKind.DELETE);
+
+    WindowedValues.WindowedValueCoder.setMetadataNotSupported();
+    byte[] legacyBytes = CoderUtils.encodeToByteArray(coder, defaultVal);
+
+    WindowedValues.WindowedValueCoder.setMetadataSupported();
+    byte[] supportedBytes = CoderUtils.encodeToByteArray(coder, defaultVal);
+    byte[] nonRootNoSpanBytes = CoderUtils.encodeToByteArray(coder, nonRootNoSpan);
+    Assert.assertArrayEquals(legacyBytes, supportedBytes);
+    Assert.assertArrayEquals(legacyBytes, nonRootNoSpanBytes);
+
+    ValueInSingleWindow<String> decodedDefault =
+        CoderUtils.decodeFromByteArray(coder, supportedBytes);
+    Assert.assertEquals("abc", decodedDefault.getValue());
+    Assert.assertEquals(CausedByDrain.NORMAL, decodedDefault.getCausedByDrain());
+    Assert.assertNull(decodedDefault.getOpenTelemetryContext());
+    Assert.assertEquals(ValueKind.INSERT, decodedDefault.getValueKind());
+    Assert.assertFalse(decodedDefault.getPaneInfo().isElementMetadata());
+
+    byte[] nonDefaultBytes = CoderUtils.encodeToByteArray(coder, drainTracedVal);
+    Assert.assertTrue(nonDefaultBytes.length > legacyBytes.length);
+    ValueInSingleWindow<String> decodedDrain =
+        CoderUtils.decodeFromByteArray(coder, nonDefaultBytes);
+    Assert.assertEquals(CausedByDrain.CAUSED_BY_DRAIN, decodedDrain.getCausedByDrain());
+    Assert.assertNotNull(decodedDrain.getOpenTelemetryContext());
+    Assert.assertEquals(
+        "ff000000000000000000000000000042",
+        Span.fromContext(decodedDrain.getOpenTelemetryContext()).getSpanContext().getTraceId());
+    Assert.assertEquals(ValueKind.DELETE, decodedDrain.getValueKind());
+
+    CoderProperties.testByteCount(
+        coder, Coder.Context.NESTED, new ValueInSingleWindow[] {defaultVal, drainTracedVal});
+
+    // Verify rollback framing across two elements in the same stream when metadata is disabled.
+    ByteArrayOutputStream multiElem = new ByteArrayOutputStream();
+    coder.encode(drainTracedVal, multiElem);
+    coder.encode(defaultVal, multiElem);
+    WindowedValues.WindowedValueCoder.setMetadataNotSupported();
+    ByteArrayInputStream multiIn = new ByteArrayInputStream(multiElem.toByteArray());
+    ValueInSingleWindow<String> first = coder.decode(multiIn);
+    ValueInSingleWindow<String> second = coder.decode(multiIn);
+    Assert.assertEquals("abc", first.getValue());
+    Assert.assertFalse(first.getPaneInfo().isElementMetadata());
+    Assert.assertEquals(CausedByDrain.NORMAL, first.getCausedByDrain());
+    Assert.assertEquals(ValueKind.INSERT, first.getValueKind());
+    Assert.assertEquals("abc", second.getValue());
+    Assert.assertEquals(0, multiIn.available());
   }
 }

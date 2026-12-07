@@ -17,15 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
-import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.runners.dataflow.util.Structs.getString;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.service.AutoService;
-import com.google.common.collect.ImmutableMap;
-import com.google.common.primitives.Longs;
-import io.opentelemetry.context.Context;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.HashMap;
@@ -34,22 +30,19 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.runners.dataflow.util.CloudObject;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Sink;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
-import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
-import org.apache.beam.sdk.transforms.windowing.PaneInfo;
-import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
-import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.ValueWithRecordId;
 import org.apache.beam.sdk.values.ValueWithRecordId.ValueWithRecordIdCoder;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Longs;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,73 +64,6 @@ class WindmillSink<T> extends Sink<WindowedValue<T>> {
     this.valueCoder = inputCoder.getValueCoder();
     this.windowsCoder = inputCoder.getWindowsCoder();
     this.context = context;
-  }
-
-  private static ByteString encodeMetadata(
-      ByteStringOutputStream stream,
-      Coder<Collection<? extends BoundedWindow>> windowsCoder,
-      Collection<? extends BoundedWindow> windows,
-      PaneInfo paneInfo,
-      BeamFnApi.Elements.ElementMetadata metadata)
-      throws IOException {
-    boolean resetNeeded = true;
-    try {
-      // element metadata is behind the experiment
-      boolean elementMetadata = WindowedValues.WindowedValueCoder.isMetadataSupported();
-      if (elementMetadata) {
-        PaneInfoCoder.INSTANCE.encode(paneInfo.withElementMetadata(true), stream);
-        windowsCoder.encode(windows, stream);
-        ByteArrayCoder.of().encode(metadata.toByteArray(), stream, Coder.Context.OUTER);
-      } else {
-        PaneInfoCoder.INSTANCE.encode(paneInfo, stream);
-        windowsCoder.encode(windows, stream, Coder.Context.OUTER);
-      }
-      ByteString result = stream.toByteStringAndReset();
-      resetNeeded = false;
-      return result;
-    } finally {
-      if (resetNeeded) {
-        stream.reset();
-      }
-    }
-  }
-
-  public static ByteString encodeMetadata(
-      Coder<Collection<? extends BoundedWindow>> windowsCoder,
-      Collection<? extends BoundedWindow> windows,
-      PaneInfo paneInfo,
-      BeamFnApi.Elements.ElementMetadata metadata)
-      throws IOException {
-    ByteStringOutputStream stream = new ByteStringOutputStream();
-    return encodeMetadata(stream, windowsCoder, windows, paneInfo, metadata);
-  }
-
-  public static PaneInfo decodeMetadataPane(ByteString metadata) throws IOException {
-    InputStream inStream = metadata.newInput();
-    return PaneInfoCoder.INSTANCE.decode(inStream);
-  }
-
-  public static BeamFnApi.Elements.ElementMetadata decodeAdditionalMetadata(
-      Coder<Collection<? extends BoundedWindow>> windowsCoder, ByteString metadata)
-      throws IOException {
-    InputStream inStream = metadata.newInput();
-    PaneInfo paneInfo = PaneInfoCoder.INSTANCE.decode(inStream);
-    windowsCoder.decode(inStream);
-    if (paneInfo.isElementMetadata()) {
-      return BeamFnApi.Elements.ElementMetadata.parseFrom(
-          ByteArrayCoder.of().decode(inStream, Coder.Context.OUTER));
-    } else {
-      // empty
-      return BeamFnApi.Elements.ElementMetadata.newBuilder().build();
-    }
-  }
-
-  public static Collection<? extends BoundedWindow> decodeMetadataWindows(
-      Coder<Collection<? extends BoundedWindow>> windowsCoder, ByteString metadata)
-      throws IOException {
-    InputStream inStream = metadata.newInput();
-    PaneInfoCoder.INSTANCE.decode(inStream);
-    return windowsCoder.decode(inStream);
   }
 
   /** A {@link SinkFactory.Registrar} for windmill sinks. */
@@ -185,9 +111,11 @@ class WindmillSink<T> extends Sink<WindowedValue<T>> {
     private final String destinationName;
     private final ByteStringOutputStream stream; // Kept across encodes for buffer reuse.
 
-    // Builders are reused to reduce GC overhead.
+    // Builders and scratch buffer are reused to reduce GC overhead.
     private final Windmill.Message.Builder messageBuilder;
     private final Windmill.OutputMessageBundle.Builder outputBuilder;
+    private final BeamFnApi.Elements.ElementMetadata.Builder elementMetadataBuilder;
+    private final byte[] metadataScratch;
 
     private WindmillStreamWriter(String destinationName) {
       this.destinationName = destinationName;
@@ -195,6 +123,8 @@ class WindmillSink<T> extends Sink<WindowedValue<T>> {
       stream = new ByteStringOutputStream();
       messageBuilder = Windmill.Message.newBuilder();
       outputBuilder = Windmill.OutputMessageBundle.newBuilder();
+      elementMetadataBuilder = BeamFnApi.Elements.ElementMetadata.newBuilder();
+      metadataScratch = new byte[128];
     }
 
     private <EncodeT> ByteString encode(Coder<EncodeT> coder, EncodeT object) throws IOException {
@@ -220,28 +150,9 @@ class WindmillSink<T> extends Sink<WindowedValue<T>> {
     public long add(WindowedValue<T> data) throws IOException {
       ByteString key, value;
       ByteString id = ByteString.EMPTY;
-      // todo #33176 specify additional metadata in the future
-      BeamFnApi.Elements.ElementMetadata.Builder additionalMetadataBuilder =
-          BeamFnApi.Elements.ElementMetadata.newBuilder();
-      additionalMetadataBuilder
-          .setDrain(
-              data.causedByDrain() == CausedByDrain.CAUSED_BY_DRAIN
-                  ? BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                  : BeamFnApi.Elements.DrainMode.Enum.NOT_DRAINING)
-          .setValueKind(WindmillValueKindHelper.toProto(data.getValueKind()));
-      Context openTelemetryContext = data.getOpenTelemetryContext();
-      if (openTelemetryContext != null) {
-        // TODO replace with OpenTelemetryContextPropagator
-        WindmillOpenTelemetryContextPropagator.set(openTelemetryContext, additionalMetadataBuilder);
-      }
-
       ByteString metadata =
-          encodeMetadata(
-              stream,
-              windowsCoder,
-              data.getWindows(),
-              data.getPaneInfo(),
-              additionalMetadataBuilder.build());
+          WindmillMetadataCodec.encodeWindowedValueMetadata(
+              stream, windowsCoder, data, elementMetadataBuilder, metadataScratch);
       if (valueCoder instanceof KvCoder) {
         KvCoder kvCoder = (KvCoder) valueCoder;
         KV kv = checkNotNull((KV) data.getValue());

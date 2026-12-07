@@ -131,7 +131,8 @@ public class ProjectionPushdownOptimizer {
                   newOutputPColl =
                       Preconditions.checkArgumentNotNull(
                           (PCollection<?>) newOutput.expand().get(oldOutput.getKey()),
-                          "No PCollection found for output tag %s. Were output tags changed in actuateProjectionPushdown?",
+                          "No PCollection found for output tag %s. "
+                              + "Were output tags changed in actuateProjectionPushdown?",
                           oldOutput.getKey());
                 }
                 return new SimpleEntry<>(

@@ -209,7 +209,8 @@ public class PipelineValidator {
     if (PTransformTranslation.RUNNER_IMPLEMENTED_TRANSFORMS.contains(urn)) {
       checkArgument(
           transform.getEnvironmentId().isEmpty(),
-          "Transform %s references environment %s when no environment should be specified since it is a required runner implemented transform %s.",
+          "Transform %s references environment %s when no environment should be specified "
+              + "since it is a required runner implemented transform %s.",
           id,
           transform.getEnvironmentId(),
           urn);

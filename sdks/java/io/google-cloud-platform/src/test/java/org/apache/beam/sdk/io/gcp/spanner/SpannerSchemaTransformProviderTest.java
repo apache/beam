@@ -21,28 +21,56 @@ import static org.apache.beam.sdk.io.gcp.spanner.SpannerReadSchemaTransformProvi
 import static org.apache.beam.sdk.io.gcp.spanner.SpannerWriteSchemaTransformProvider.SpannerWriteSchemaTransformConfiguration;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import com.google.cloud.Timestamp;
+import com.google.cloud.spanner.CommitResponse;
+import com.google.cloud.spanner.ErrorCode;
+import com.google.cloud.spanner.InstanceConfigId;
+import com.google.cloud.spanner.Mutation;
+import com.google.cloud.spanner.Options;
+import com.google.cloud.spanner.Options.ReadQueryUpdateTransactionOption;
+import com.google.cloud.spanner.Options.RpcPriority;
+import com.google.cloud.spanner.OptionsImposter;
+import com.google.cloud.spanner.ReadOnlyTransaction;
+import com.google.cloud.spanner.SpannerExceptionFactory;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Value;
-import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.ServiceLoader;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
+import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.FailureMode;
+import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteSchemaTransformProvider.SpannerSchemaTransformWrite;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
+import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
+import org.joda.time.Duration;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -100,6 +128,34 @@ public class SpannerSchemaTransformProviderTest {
         .setInstanceId("validInstance")
         .setDatabaseId("validDatabase")
         .setTableId("validTable")
+        .build()
+        .validate();
+
+    // Unknown priority should throw IllegalArgumentException
+    IllegalArgumentException badPriority =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> writeConfig().setPriority("URGENT").build().validate());
+    assertTrue(badPriority.getMessage().contains("'URGENT'"));
+
+    // Negative max commit delay should throw IllegalArgumentException
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> writeConfig().setMaxCommitDelayMillis(-1L).build().validate());
+
+    // The transform validates its configuration when it's built
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new SpannerWriteSchemaTransformProvider().from(writeConfig().setPriority("").build()));
+
+    // Valid write options, with the priority in any case
+    writeConfig()
+        .setEmitWriteResults(true)
+        .setPriority("low")
+        .setMaxCommitDelayMillis(0L)
+        .setTransactionTag("tag")
+        .setExcludeTxnFromChangeStreams(true)
         .build()
         .validate();
   }
@@ -256,10 +312,21 @@ public class SpannerSchemaTransformProviderTest {
 
     // Typically write transforms output to 'output' and 'errors' collections (adjust if needed)
     assertEquals(
-        Lists.newArrayList("post-write", "errors"), spannerWriteProvider.outputCollectionNames());
+        Lists.newArrayList("post-write", "errors", "write_results"),
+        spannerWriteProvider.outputCollectionNames());
 
     assertEquals(
-        Sets.newHashSet("instance_id", "database_id", "table_id", "project_id", "error_handling"),
+        Sets.newHashSet(
+            "instance_id",
+            "database_id",
+            "table_id",
+            "project_id",
+            "error_handling",
+            "emit_write_results",
+            "priority",
+            "max_commit_delay_millis",
+            "transaction_tag",
+            "exclude_txn_from_change_streams"),
         spannerWriteProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));
@@ -312,5 +379,233 @@ public class SpannerSchemaTransformProviderTest {
             });
 
     pipeline.run().waitUntilFinish();
+  }
+
+  private static final Schema KEY_SCHEMA = Schema.builder().addInt64Field("key").build();
+
+  private static SpannerWriteSchemaTransformConfiguration.Builder writeConfig() {
+    return SpannerWriteSchemaTransformConfiguration.builder()
+        .setProjectId("test-project")
+        .setInstanceId("test-instance")
+        .setDatabaseId("test-database")
+        .setTableId("test-table");
+  }
+
+  private static Row keyRow(long key) {
+    return Row.withSchema(KEY_SCHEMA).addValue(key).build();
+  }
+
+  /** A fake Spanner database with one table, {@code test-table}, keyed by an INT64 column. */
+  private static FakeServiceFactory fakeSpannerWithKeyTable() {
+    FakeServiceFactory serviceFactory = new FakeServiceFactory();
+    ReadOnlyTransaction tx = mock(ReadOnlyTransaction.class);
+    when(serviceFactory.mockDatabaseClient().readOnlyTransaction()).thenReturn(tx);
+    when(serviceFactory.mockInstance().getInstanceConfigId())
+        .thenReturn(InstanceConfigId.of("test-project", "regional-us-central1"));
+    SpannerIOWriteTest.preparePkMetadata(
+        tx, Arrays.asList(SpannerIOWriteTest.pkMetadata("test-table", "key", "ASC")));
+    SpannerIOWriteTest.prepareColumnMetadata(
+        tx, Arrays.asList(SpannerIOWriteTest.columnMetadata("test-table", "key", "INT64", 1L)));
+    return serviceFactory;
+  }
+
+  private static CommitResponse commitResponse(
+      long mutationCount, Timestamp commitTimestamp, Timestamp snapshotTimestamp) {
+    return OptionsImposter.createCommitResponse(
+        com.google.spanner.v1.CommitResponse.newBuilder()
+            .setCommitTimestamp(commitTimestamp.toProto())
+            .setSnapshotTimestamp(snapshotTimestamp.toProto())
+            .setCommitStats(
+                com.google.spanner.v1.CommitResponse.CommitStats.newBuilder()
+                    .setMutationCount(mutationCount)
+                    .build())
+            .build());
+  }
+
+  private static Row writeResultsRow(long mutationCount, Instant commit, Instant snapshot) {
+    return Row.withSchema(SpannerWriteSchemaTransformProvider.WRITE_RESULTS_SCHEMA)
+        .withFieldValue("mutation_count", mutationCount)
+        .withFieldValue("commit_timestamp", commit)
+        .withFieldValue("snapshot_timestamp", snapshot)
+        .build();
+  }
+
+  @Test
+  public void testWriteDefaultsLeaveSpannerIOWriteUnchanged() {
+    SpannerSchemaTransformWrite transform = new SpannerSchemaTransformWrite(writeConfig().build());
+    SpannerIO.Write write = transform.buildWrite();
+
+    assertEquals(FailureMode.FAIL_FAST, write.getFailureMode());
+    assertFalse(write.getCommitStats());
+    SpannerConfig spannerConfig = write.getSpannerConfig();
+    assertEquals(RpcPriority.MEDIUM, spannerConfig.getRpcPriority().get());
+    assertNull(spannerConfig.getMaxCommitDelay());
+    assertNull(spannerConfig.getTransactionTag());
+    assertNull(spannerConfig.getExcludeTxnFromChangeStreams());
+
+    PCollectionRowTuple output =
+        PCollectionRowTuple.of(
+                "input", pipeline.apply(Create.of(keyRow(1L)).withRowSchema(KEY_SCHEMA)))
+            .apply(transform);
+    assertEquals(ImmutableSet.of("post-write"), output.getAll().keySet());
+  }
+
+  @Test
+  public void testWriteOptionsAreAppliedToSpannerIOWrite() {
+    SpannerIO.Write write =
+        new SpannerSchemaTransformWrite(
+                writeConfig()
+                    .setPriority("low")
+                    .setMaxCommitDelayMillis(50L)
+                    .setTransactionTag("beam-write")
+                    .setExcludeTxnFromChangeStreams(true)
+                    .build())
+            .buildWrite();
+
+    SpannerConfig spannerConfig = write.getSpannerConfig();
+    assertEquals(RpcPriority.LOW, spannerConfig.getRpcPriority().get());
+    assertEquals(Duration.millis(50), spannerConfig.getMaxCommitDelay().get());
+    assertEquals("beam-write", spannerConfig.getTransactionTag().get());
+    assertEquals(true, spannerConfig.getExcludeTxnFromChangeStreams().get());
+    assertFalse(write.getCommitStats());
+
+    assertEquals(
+        RpcPriority.HIGH,
+        new SpannerSchemaTransformWrite(writeConfig().setPriority("HIGH").build())
+            .buildWrite()
+            .getSpannerConfig()
+            .getRpcPriority()
+            .get());
+  }
+
+  @Test
+  public void testWriteEmitsWriteResults() {
+    FakeServiceFactory serviceFactory = fakeSpannerWithKeyTable();
+    // Spanner commit timestamps have microsecond granularity, but snapshot timestamps can carry
+    // nanoseconds, which the MicrosInstant fields truncate.
+    Timestamp commitTimestamp = Timestamp.ofTimeSecondsAndNanos(1700000000L, 123_456_000);
+    Timestamp snapshotTimestamp = Timestamp.ofTimeSecondsAndNanos(1699999990L, 654_321_987);
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                any(), any(ReadQueryUpdateTransactionOption.class), eq(Options.commitStats())))
+        .thenReturn(commitResponse(1L, commitTimestamp, snapshotTimestamp));
+
+    SpannerSchemaTransformWrite transform =
+        new SpannerSchemaTransformWrite(writeConfig().setEmitWriteResults(true).build());
+    transform.setServiceFactory(serviceFactory);
+    assertTrue(transform.buildWrite().getCommitStats());
+
+    PCollectionRowTuple output =
+        PCollectionRowTuple.of(
+                "input", pipeline.apply(Create.of(keyRow(1L)).withRowSchema(KEY_SCHEMA)))
+            .apply(transform);
+
+    assertEquals(ImmutableSet.of("post-write", "write_results"), output.getAll().keySet());
+    assertEquals(
+        SpannerWriteSchemaTransformProvider.WRITE_RESULTS_SCHEMA,
+        output.get("write_results").getSchema());
+    PAssert.that(output.get("write_results"))
+        .containsInAnyOrder(
+            writeResultsRow(
+                1L,
+                Instant.ofEpochSecond(1700000000L, 123_456_000),
+                Instant.ofEpochSecond(1699999990L, 654_321_000)));
+    pipeline.run().waitUntilFinish();
+
+    verify(serviceFactory.mockDatabaseClient(), times(1))
+        .writeAtLeastOnceWithOptions(
+            any(), any(ReadQueryUpdateTransactionOption.class), eq(Options.commitStats()));
+  }
+
+  @Test
+  public void testWriteEmitsWriteResultsAndErrorsTogether() {
+    FakeServiceFactory serviceFactory = fakeSpannerWithKeyTable();
+    Timestamp commitTimestamp = Timestamp.ofTimeSecondsAndNanos(1700000000L, 1_000);
+    Timestamp snapshotTimestamp = Timestamp.ofTimeSecondsAndNanos(1699999990L, 2_000);
+    // Writes fail for any batch that contains key 2, and succeed otherwise. With
+    // REPORT_FAILURES, a failed batch is retried one mutation group at a time, so key 1 is
+    // committed exactly once whether or not it was batched with key 2.
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                any(), any(ReadQueryUpdateTransactionOption.class), eq(Options.commitStats())))
+        .thenAnswer(
+            invocation -> {
+              Iterable<Mutation> mutations = invocation.getArgument(0);
+              for (Mutation mutation : mutations) {
+                if (mutation.asMap().get("key").getInt64() == 2L) {
+                  throw SpannerExceptionFactory.newSpannerException(
+                      ErrorCode.ALREADY_EXISTS, "simulated failure");
+                }
+              }
+              return commitResponse(1L, commitTimestamp, snapshotTimestamp);
+            });
+
+    SpannerSchemaTransformWrite transform =
+        new SpannerSchemaTransformWrite(
+            writeConfig()
+                .setEmitWriteResults(true)
+                .setErrorHandling(ErrorHandling.builder().setOutput("my_errors").build())
+                .build());
+    transform.setServiceFactory(serviceFactory);
+    SpannerIO.Write write = transform.buildWrite();
+    assertTrue(write.getCommitStats());
+    assertEquals(FailureMode.REPORT_FAILURES, write.getFailureMode());
+
+    PCollectionRowTuple output =
+        PCollectionRowTuple.of(
+                "input",
+                pipeline.apply(Create.of(keyRow(1L), keyRow(2L)).withRowSchema(KEY_SCHEMA)))
+            .apply(transform);
+
+    assertEquals(
+        ImmutableSet.of("post-write", "write_results", "my_errors"), output.getAll().keySet());
+    PAssert.that(output.get("write_results"))
+        .containsInAnyOrder(
+            writeResultsRow(
+                1L,
+                Instant.ofEpochSecond(1700000000L, 1_000),
+                Instant.ofEpochSecond(1699999990L, 2_000)));
+    Schema errorSchema = ErrorHandling.errorSchema(KEY_SCHEMA);
+    PAssert.that(output.get("my_errors"))
+        .containsInAnyOrder(
+            Row.withSchema(errorSchema)
+                .withFieldValue(
+                    "error_message",
+                    "INSERT_OR_UPDATE operation failed at instance: test-instance, "
+                        + "database: test-database, table: test-table")
+                .withFieldValue("failed_row", keyRow(2L))
+                .build());
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testWriteResultsRowTruncatesTimestampsToMicros() throws Exception {
+    Row row =
+        SpannerSchemaTransformWrite.writeResultsToRow(
+            WriteResults.create(
+                3L,
+                Timestamp.ofTimeSecondsAndNanos(1700000000L, 123_456_789),
+                Timestamp.ofTimeSecondsAndNanos(1699999990L, 1)));
+
+    Row expected =
+        writeResultsRow(
+            3L,
+            Instant.ofEpochSecond(1700000000L, 123_456_000),
+            Instant.ofEpochSecond(1699999990L));
+    assertEquals(expected, row);
+    // MicrosInstant rejects sub-microsecond values when the row is encoded.
+    assertEquals(
+        expected,
+        CoderUtils.clone(
+            RowCoder.of(SpannerWriteSchemaTransformProvider.WRITE_RESULTS_SCHEMA), row));
+  }
+
+  @Test
+  public void testWriteResultsRowWithoutTimestamps() {
+    assertEquals(
+        writeResultsRow(0L, null, null),
+        SpannerSchemaTransformWrite.writeResultsToRow(WriteResults.create(0L, null, null)));
   }
 }

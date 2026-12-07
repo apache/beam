@@ -39,7 +39,6 @@ import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 
@@ -69,16 +68,14 @@ import org.apache.iceberg.io.FileIO;
  * that need distinct paths must deduplicate.
  *
  * <p>Tables with format version 4 or later are rejected, because their manifests can reference
- * other manifests, which this transform does not follow. The check uses the worker's cached table
- * metadata, so the planning step must also reject such tables using current metadata.
+ * other manifests, which this transform does not follow. The check ({@link
+ * MaintenanceChecks#checkFormatVersionSupported}) uses the worker's cached table metadata, so the
+ * planning step must also run it on current metadata.
  */
 class ReadManifests extends PTransform<PCollection<ManifestDescriptor>, PCollection<FileInfo>> {
 
   static final String MANIFESTS_READ = "manifestsRead";
   static final String MANIFEST_ENTRIES_READ = "manifestEntriesRead";
-
-  /** The highest table format version whose manifests this transform can read. */
-  @VisibleForTesting static final int MAX_SUPPORTED_FORMAT_VERSION = 3;
 
   /** The only manifest entry columns needed to build a {@link FileInfo}. */
   private static final List<String> COLUMNS =
@@ -119,7 +116,7 @@ class ReadManifests extends PTransform<PCollection<ManifestDescriptor>, PCollect
       String tableIdentifier = descriptor.getTableIdentifier();
       Table table = TableCache.get(catalogConfig, tableIdentifier);
       Map<Integer, PartitionSpec> specs = resolveSpecs(table, descriptor);
-      checkFormatVersion(table, tableIdentifier);
+      MaintenanceChecks.checkFormatVersionSupported(table, "read manifests");
 
       long entries = 0;
       try (CloseableIterable<? extends ContentFile<?>> files =
@@ -171,17 +168,6 @@ class ReadManifests extends PTransform<PCollection<ManifestDescriptor>, PCollect
               "Cannot read manifest %s: partition spec %s is not in the metadata of table %s and "
                   + "was not attached to its descriptor",
               descriptor.getPath(), specId, descriptor.getTableIdentifier()));
-    }
-  }
-
-  private static void checkFormatVersion(Table table, String tableIdentifier) {
-    int formatVersion = TableUtil.formatVersion(table);
-    if (formatVersion > MAX_SUPPORTED_FORMAT_VERSION) {
-      throw new UnsupportedOperationException(
-          String.format(
-              "Cannot read manifests of table %s: format version %s is not supported. "
-                  + "The highest supported format version is %s.",
-              tableIdentifier, formatVersion, MAX_SUPPORTED_FORMAT_VERSION));
     }
   }
 

@@ -113,6 +113,15 @@ public class OutputObjectAndByteCounter implements ElementCounter {
 
   @Override
   public void update(Object elem) throws Exception {
+    update(elem, 1L);
+  }
+
+  /**
+   * Updates object, byte, and mean byte counters for {@code elem}, associating {@code
+   * meanByteWeight} with the {@code meanByteCount} sample (e.g. when {@code elem} bundles multiple
+   * logical elements).
+   */
+  public void update(Object elem, long meanByteWeight) throws Exception {
     // Increment object counter.
     if (objectCount != null) {
       objectCount.addValue(1L);
@@ -127,6 +136,7 @@ public class OutputObjectAndByteCounter implements ElementCounter {
         elementByteSizeObservable.registerByteSizeObserver(elem, byteCountObserver);
       }
       if (meanByteCountObserver != null) {
+        meanByteCountObserver.setNextCount(meanByteWeight);
         elementByteSizeObservable.registerByteSizeObserver(elem, meanByteCountObserver);
       }
 

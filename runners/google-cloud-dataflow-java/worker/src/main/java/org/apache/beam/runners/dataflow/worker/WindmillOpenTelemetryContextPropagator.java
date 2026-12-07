@@ -17,13 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
-import com.google.common.collect.Lists;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.propagation.TextMapGetter;
 import io.opentelemetry.context.propagation.TextMapSetter;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.sdk.annotations.Internal;
+import com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 @Internal
@@ -31,6 +31,8 @@ public class WindmillOpenTelemetryContextPropagator {
 
   public static final String TRACEPARENT = "traceparent";
   public static final String TRACESTATE = "tracestate";
+  private static final ImmutableList<String> KEYS = ImmutableList.of(TRACEPARENT, TRACESTATE);
+
   private static final TextMapSetter<BeamFnApi.Elements.ElementMetadata.Builder> SETTER =
       (carrier, key, value) -> {
         if (carrier == null) {
@@ -47,7 +49,7 @@ public class WindmillOpenTelemetryContextPropagator {
       new TextMapGetter<BeamFnApi.Elements.ElementMetadata>() {
         @Override
         public Iterable<String> keys(BeamFnApi.Elements.ElementMetadata carrier) {
-          return Lists.newArrayList(TRACEPARENT, TRACESTATE);
+          return KEYS;
         }
 
         @Override
@@ -56,9 +58,9 @@ public class WindmillOpenTelemetryContextPropagator {
           if (carrier == null) {
             return null;
           }
-          if (TRACEPARENT.equalsIgnoreCase(key)) {
+          if (TRACEPARENT.equals(key)) {
             return carrier.getTraceparent();
-          } else if (TRACESTATE.equalsIgnoreCase(key)) {
+          } else if (TRACESTATE.equals(key)) {
             return carrier.getTracestate();
           }
           return null;

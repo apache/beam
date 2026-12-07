@@ -17,17 +17,19 @@
  */
 package org.apache.beam.sdk.values;
 
-import com.google.common.collect.Lists;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.propagation.TextMapGetter;
 import io.opentelemetry.context.propagation.TextMapSetter;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.sdk.annotations.Internal;
+import com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 @Internal
 public class OpenTelemetryContextPropagator {
+
+  private static final ImmutableList<String> KEYS = ImmutableList.of("traceparent", "tracestate");
 
   private static final TextMapSetter<BeamFnApi.Elements.ElementMetadata.Builder> SETTER =
       (carrier, key, value) -> {
@@ -45,7 +47,7 @@ public class OpenTelemetryContextPropagator {
       new TextMapGetter<BeamFnApi.Elements.ElementMetadata>() {
         @Override
         public Iterable<String> keys(BeamFnApi.Elements.ElementMetadata carrier) {
-          return Lists.newArrayList("traceparent", "tracestate");
+          return KEYS;
         }
 
         @Override
