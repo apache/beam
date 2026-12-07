@@ -148,7 +148,7 @@
 * (Java) IcebergIO AddFiles follows Iceberg 1.12 on Parquet `TIMESTAMP(NANOS)` files: a column it creates from one is `timestamp_ns` or `timestamptz_ns`, which needs `format-version` 3, and with schema evolution such a file conflicts with an existing `timestamp` or `timestamptz` column ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
-* (Python) RAG `HuggingfaceImageEmbeddings` now accepts only image bytes or remote URIs (for example `gs://`) by default. Set `allow_local_paths=True` to read local file paths ([#PRNUM](https://github.com/apache/beam/pull/PRNUM)).
+* (Python) RAG `HuggingfaceImageEmbeddings` now accepts only image bytes or remote URIs (for example `gs://`) by default. Set `allow_local_paths=True` to read local file paths ([#42020](https://github.com/apache/beam/pull/42020)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ### Package upgrades
