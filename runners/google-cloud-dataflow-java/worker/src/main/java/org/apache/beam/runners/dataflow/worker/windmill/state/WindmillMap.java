@@ -349,8 +349,10 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
           // This is a known amount of data. Cache it all.
           transformedData.forEach(
               e -> {
-                // The cached data overrides what is read from state, so call putIfAbsent.
-                cachedValues.putIfAbsent(e.getKey(), e.getValue());
+                if (!localRemovals.contains(e.getKey())) {
+                  // The cached data overrides what is read from state, so call putIfAbsent.
+                  cachedValues.putIfAbsent(e.getKey(), e.getValue());
+                }
               });
           complete = true;
           return ImmutableMap.copyOf(cachedValues).entrySet();
