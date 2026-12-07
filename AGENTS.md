@@ -65,7 +65,7 @@ Before opening or updating a PR, run the relevant local checks and fix all failu
   - Every new source, doc, workflow, and config file MUST include the Apache 2.0 license header (see `.agent/skills/license-compliance/SKILL.md`).
   - Run `./gradlew :rat :whitespacePreCommit` (and `./gradlew :validateChanges` if `CHANGES.md` was modified).
 - **Java:** `./gradlew spotlessApply` and targeted module `:test` / `:checkstyleMain` / `:checkstyleTest`.
-- **Python:** Run `yapf` / `isort` / `pylint` / `pytest` on modified modules (see `.agent/skills/python-development/SKILL.md`).
+- **Python:** Run `yapf` / `ruff` / `pyrefly` / `pytest` on modified modules (see `.agent/skills/python-development/SKILL.md`).
 - **Go:** Run `gofmt`, `go vet`, and `go test ./...` on modified packages in `sdks/go/`.
 - **GitHub Actions / `pr-bot`:** Run `./gradlew :beam-test-gha:preCommit` for `.github/workflows/**` changes and `npm run build && npm test` in `scripts/ci/pr-bot/` for `pr-bot` changes.
 
