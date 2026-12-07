@@ -274,6 +274,88 @@ public class StateFetchingIteratorsTest {
     }
 
     @Test
+    public void testIsReadyBecomesTrueAfterPrefetch() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      // Chunk size 4 means 1 integer per chunk
+      CachingStateIterable<Integer> iterable = create(4, expected);
+      PrefetchableIterator<Integer> iterator = iterable.iterator();
+      assertFalse(iterator.isReady());
+      iterator.prefetch();
+      // After prefetch completes, isReady() must return true according to PrefetchableIterator
+      // contract
+      assertTrue(iterator.isReady());
+      assertEquals(0, (int) iterator.next());
+    }
+
+    @Test
+    public void testIsReadyRepositionsAfterAdvancingThroughCachedBlocks() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      CachingStateIterable<Integer> iterable = create(4, expected);
+      PrefetchableIterator<Integer> iterator1 = iterable.iterator();
+      // Loads block 0 (value 0) and eagerly prefetches chunk 1 on iterator1's underlying iterator
+      assertEquals(0, (int) iterator1.next());
+
+      // Another iterator reads block 0 from cache and loads block 1 (value 1) into cache
+      PrefetchableIterator<Integer> iterator2 = iterable.iterator();
+      assertEquals(0, (int) iterator2.next());
+      assertEquals(1, (int) iterator2.next());
+
+      // iterator1 advances through cached block 1; next is uncached block 2, so isReady() must
+      // seek past the stale prefetch for chunk 1 and report false until block 2 is prefetched
+      assertEquals(1, (int) iterator1.next());
+      assertFalse(iterator1.isReady());
+      iterator1.prefetch();
+      assertTrue(iterator1.isReady());
+      assertEquals(2, (int) iterator1.next());
+    }
+
+    @Test
+    public void testIsReadyRepositionsAfterCacheEviction() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      StateRequest requestForFirstChunk =
+          StateRequest.newBuilder()
+              .setStateKey(
+                  StateKey.newBuilder()
+                      .setBagUserState(
+                          StateKey.BagUserState.newBuilder()
+                              .setTransformId("transformId")
+                              .setUserStateId("stateId")
+                              .setKey(ByteString.copyFromUtf8("key"))
+                              .setWindow(ByteString.copyFromUtf8("window"))))
+              .setGet(StateGetRequest.getDefaultInstance())
+              .build();
+      FakeBeamFnStateClient fakeStateClient =
+          new FakeBeamFnStateClient(
+              BigEndianIntegerCoder.of(),
+              ImmutableMap.of(requestForFirstChunk.getStateKey(), Ints.asList(expected)),
+              4);
+      Cache<StateFetchingIterators.IterableCacheKey, Blocks<Integer>> cache = Caches.eternal();
+      CachingStateIterable<Integer> iterable =
+          new CachingStateIterable<>(
+              cache, fakeStateClient, requestForFirstChunk, BigEndianIntegerCoder.of());
+
+      PrefetchableIterator<Integer> iterator1 = iterable.iterator();
+      // Loads block 0 (value 0) and eagerly prefetches chunk 1 on iterator1's underlying iterator
+      assertEquals(0, (int) iterator1.next());
+
+      // Another iterator populates blocks 1 and 2 into the cache
+      PrefetchableIterator<Integer> iterator2 = iterable.iterator();
+      assertEquals(0, (int) iterator2.next());
+      assertEquals(1, (int) iterator2.next());
+      assertEquals(2, (int) iterator2.next());
+
+      // iterator1 reads block 1 from cache, then the cache is evicted
+      assertEquals(1, (int) iterator1.next());
+      cache.remove(StateFetchingIterators.IterableCacheKey.INSTANCE);
+
+      // Next element is uncached block 2, not stale prefetched chunk 1
+      assertFalse(iterator1.isReady());
+      iterator1.prefetch();
+      assertTrue(iterator1.isReady());
+      assertEquals(2, (int) iterator1.next());
+    }
+
+    @Test
     public void testBlocksPrefixShrinkage() throws Exception {
       List<Block<String>> originalBlocks =
           Arrays.asList(
@@ -308,6 +390,35 @@ public class StateFetchingIteratorsTest {
 
       BlocksPrefix<String> blocksOverflow = new BlocksPrefix<>(originalBlocks);
       assertEquals(Long.MAX_VALUE, blocksOverflow.getWeight());
+    }
+
+    @Test
+    public void testBlockBuilderWeightNoDoubleCount() {
+      Block<String> initial = Block.mutatedBlock(WeightedList.of(Arrays.asList("A", "B"), 100L));
+      // 100L values weight + ARRAY_LIST_OVERHEAD (3 * 8 = 24L).
+      assertEquals(124L, initial.getWeight());
+
+      Block.Builder<String> builder = Block.builder(4);
+      builder.addBlock(initial);
+      builder.addAllWithWeight(Arrays.asList("C", "D"), 200L);
+      Block<String> merged = builder.build();
+      // Expected: ARRAY_LIST_OVERHEAD (24) + initial values (100) + appended values (200) = 324.
+      // Must NOT re-add values.size() * REFERENCE_SIZE or a second ARRAY_LIST_OVERHEAD.
+      assertEquals(324L, merged.getWeight());
+
+      // Adding the merged block into another builder should stay 324L with no +8B/elem drift.
+      Block.Builder<String> again = Block.builder(4);
+      again.addBlock(Block.emptyBlock());
+      again.addBlock(Block.fromValues(Arrays.asList(), ByteString.copyFromUtf8("tok")));
+      again.addBlock(merged);
+      assertEquals(324L, again.build().getWeight());
+
+      // Unweighted addAndWeighAll includes REFERENCE_SIZE once per element.
+      Block.Builder<String> weighedBuilder = Block.builder(1);
+      weighedBuilder.addAndWeighAll(Arrays.asList("beam"));
+      assertEquals(
+          3 * Caches.REFERENCE_SIZE + Caches.REFERENCE_SIZE + Caches.weigh("beam"),
+          weighedBuilder.build().getWeight());
     }
 
     // Regression test: ensure null values are supported
