@@ -22,17 +22,36 @@
 # this run is skipped so reviewer edits on that branch are not overwritten.
 # Close that PR to get a fresh run.
 #
-# Behavior, holds, and an example generated PR body:
+# Behavior and holds:
 #   scripts/tools/README_ml_dependency_bounds.md
 #
 # Example PR body the script generates:
 #
 #   This PR was created by automation and has not been reviewed by a human yet.
-#   ...
+#   The workflow dispatches the Python PostCommit workflows on this branch, but
+#   GitHub Actions does not run the pull_request PreCommit checks (for example
+#   PreCommit Python and PreCommit Python ML) by default.
+#   To review: (1) check the bound changes look right, (2) close and reopen the
+#   PR so the PreCommit checks run, (3) approve/merge only if the PostCommit and
+#   PreCommit checks pass.
+#
+#   How this bot edits requirements:
+#   https://github.com/apache/beam/blob/master/scripts/tools/README_ml_dependency_bounds.md
+#
+#   Review is required. Do not merge this PR while tests are failing.
+#
 #   Bumped bounds:
 #   - setup_torch_torch_extra (sdks/python/setup.py): torch>=2.3.0,<2.15.0 -> torch>=2.3.0,<2.16.0
+#   - renamed pytorch factor 214 -> 215
+#
 #   Held:
-#   - setup_torch_ml_base_core: torch 2.12 requires triton 3.7, ...
+#   - setup_torch_ml_base_core: torch 2.12 requires triton 3.7, which aborts when
+#     imported after tensorflow, and ml_base_core installs tensorflow.
+#
+#   tokenizers is capped below 0.22/0.23 in ml_base_core because the CLIP
+#   tokenizer still passes cls= (see setup.py). transformers is installed in the
+#   same list, so if a transformers bump needs a newer tokenizers, hold the
+#   transformers bump instead of raising the tokenizers cap.
 
 name: Update ML Dependency Bounds
 
@@ -63,7 +82,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.13'
       - name: Install script dependencies
         run: pip install packaging pyyaml pytest
       - name: Check for an open pull request from this workflow

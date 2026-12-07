@@ -55,7 +55,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.13'
       - name: Install test dependencies
         run: pip install packaging pyyaml pytest
       - name: Run updater tests
