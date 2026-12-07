@@ -19,6 +19,7 @@ package org.apache.beam.runners.dataflow.worker;
 
 import static org.junit.Assert.assertFalse;
 
+import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -67,6 +68,11 @@ public class WindmillStateTestUtils {
       while (currClazz != null) {
         for (Field f : currClazz.getDeclaredFields()) {
           if (Modifier.isStatic(f.getModifiers())) {
+            continue;
+          }
+          // Skip HotSpot's GC-internal global pending-reference list pointer, which temporarily
+          // links unrelated Reference objects across the JVM heap during GC.
+          if (currClazz == Reference.class && "discovered".equals(f.getName())) {
             continue;
           }
 

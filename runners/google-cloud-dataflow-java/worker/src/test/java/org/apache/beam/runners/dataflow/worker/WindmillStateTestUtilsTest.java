@@ -23,6 +23,9 @@ import static org.junit.Assert.assertThrows;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -93,5 +96,31 @@ public class WindmillStateTestUtilsTest {
     assertThrows(
         AssertionError.class,
         () -> WindmillStateTestUtils.assertNoReference(String.class, Class.class));
+  }
+
+  @Test
+  public void testSkipsReferenceDiscoveredButStillChecksReferent() throws Exception {
+    Object benign = new Object();
+    Forbidden forbidden = new Forbidden();
+    WeakReference<Object> ref = new WeakReference<>(benign);
+    WeakReference<Forbidden> unrelatedRef = new WeakReference<>(forbidden);
+
+    // Direct referent leaks through WeakReference must still be caught.
+    assertThrows(
+        AssertionError.class,
+        () -> WindmillStateTestUtils.assertNoReference(unrelatedRef, Forbidden.class));
+
+    // Reference.discovered links unrelated references across the JVM heap during GC and must not
+    // be traversed.
+    Field discovered = Reference.class.getDeclaredField("discovered");
+    discovered.setAccessible(true);
+    try {
+      discovered.set(ref, unrelatedRef);
+      WindmillStateTestUtils.assertNoReference(ref, Forbidden.class);
+    } finally {
+      discovered.set(ref, null);
+      Reference.reachabilityFence(benign);
+      Reference.reachabilityFence(forbidden);
+    }
   }
 }
