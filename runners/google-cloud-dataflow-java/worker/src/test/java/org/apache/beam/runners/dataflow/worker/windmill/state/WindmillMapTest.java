@@ -17,7 +17,9 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -25,8 +27,11 @@ import static org.mockito.Mockito.when;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.core.StateNamespace;
@@ -46,6 +51,8 @@ import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.SettableFuture;
+import org.hamcrest.Matchers;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -55,7 +62,7 @@ import org.junit.runners.JUnit4;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
-/** Unit tests for {@link WindmillMap#persistDirectly}. */
+/** Unit tests for {@link WindmillMap}. */
 @RunWith(JUnit4.class)
 public class WindmillMapTest {
   @Rule public transient Timeout globalTimeout = Timeout.seconds(600);
@@ -86,6 +93,15 @@ public class WindmillMapTest {
     ByteStringOutputStream out = new ByteStringOutputStream();
     coder.encode(value, out, Context.OUTER);
     return out.toByteString();
+  }
+
+  @SafeVarargs
+  private static <T> List<T> weightedList(T... entries) {
+    WeightedList<T> list = new WeightedList<>(new ArrayList<>());
+    for (T entry : entries) {
+      list.addWeighted(entry, 1);
+    }
+    return list;
   }
 
   @Before
@@ -211,5 +227,72 @@ public class WindmillMapTest {
     Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
     assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
     assertEquals(encodeValue(42, VarIntCoder.of()), valUpdate.getValue().getData());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#entries} does not resurrect locally deleted entries when the
+   * response from Windmill storage is {@link org.apache.beam.sdk.util.Weighted}.
+   */
+  @Test
+  public void testEntriesDoesNotResurrectDeletedEntryWhenWeighted() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String tag1 = "tag1";
+    final String tag2 = "tag2";
+    SettableFuture<Iterable<Map.Entry<ByteString, Integer>>> prefixFuture = SettableFuture.create();
+    when(mockReader.valuePrefixFuture(
+            protoKey(null, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(prefixFuture);
+
+    // Delete tag1 locally before reading entries
+    mapState.remove(tag1);
+
+    // Windmill storage returns weighted list containing tag1 and tag2
+    prefixFuture.set(
+        weightedList(
+            new AbstractMap.SimpleEntry<>(protoKey(tag1, StringUtf8Coder.of()), 1),
+            new AbstractMap.SimpleEntry<>(protoKey(tag2, StringUtf8Coder.of()), 2)));
+
+    Iterable<Map.Entry<String, Integer>> entries = mapState.entries().read();
+
+    assertThat(entries, Matchers.not(Matchers.hasItem(new AbstractMap.SimpleEntry<>(tag1, 1))));
+    assertThat(entries, Matchers.hasItem(new AbstractMap.SimpleEntry<>(tag2, 2)));
+    assertNull(mapState.get(tag1).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#persistDirectly} succeeds and commits deletion of a removed key
+   * after a weighted entries read.
+   */
+  @Test
+  public void testPersistSucceedsAfterRemovalAndWeightedEntriesRead() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String tag1 = "tag1";
+    SettableFuture<Iterable<Map.Entry<ByteString, Integer>>> prefixFuture = SettableFuture.create();
+    when(mockReader.valuePrefixFuture(
+            protoKey(null, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(prefixFuture);
+
+    // 1. Remove tag1 locally (adds to localRemovals)
+    mapState.remove(tag1);
+
+    // 2. Read entries (weighted) -> does not resurrect tag1 into cachedValues
+    prefixFuture.set(
+        weightedList(new AbstractMap.SimpleEntry<>(protoKey(tag1, StringUtf8Coder.of()), 1)));
+    mapState.entries().read();
+
+    // 3. Persist state: persistDirectly commits tag1 deletion successfully
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getValueUpdatesCount());
+    assertEquals(protoKey(tag1, StringUtf8Coder.of()), commitBuilder.getValueUpdates(0).getTag());
+    assertTrue(commitBuilder.getValueUpdates(0).getValue().getData().isEmpty());
   }
 }
