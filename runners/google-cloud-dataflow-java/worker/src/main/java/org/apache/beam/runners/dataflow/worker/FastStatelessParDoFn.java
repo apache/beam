@@ -84,6 +84,9 @@ import org.joda.time.format.PeriodFormat;
  * DoFnProcessContext -> WindowedContextOutputReceiver -> SimpleParDoFnHelpers} adapter chain down
  * to a reusable context with direct receiver dispatch (and direct element invocation for pure
  * {@link DirectWindowedElementFn} {@code MapElements}/{@code Filter} transforms).
+ *
+ * <p>Rather than delegate through the usual chain of classes, here we directly invoke the elements as we don't
+ * need much of the funtionality in those classes for such simple functions.
  */
 @SuppressWarnings({"rawtypes", "unchecked", "nullness"})
 final class FastStatelessParDoFn<InputT, OutputT>
