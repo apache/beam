@@ -10,3 +10,11 @@ Thank you for your contribution! Follow this checklist to help us incorporate yo
 See [CONTRIBUTING.md]() for more details.
 
 -->
+
+### Beam User Impact (Optional — for reviewer prioritization)
+<!-- Check any that apply ONLY if you are an Apache Beam user addressing your own use case, and briefly describe your use case below. -->
+- [ ] I am a Beam user fixing a real production bug
+- [ ] I am a Beam user adding/exposing configuration to unblock my use case
+- [ ] I am a Beam user adding a feature to unblock my use case
+
+**Use case / motivation (if checked above):**
