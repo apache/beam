@@ -239,16 +239,11 @@ manually and fix workflow issues, see the
 
 #### Get Reviewed
 
-Your pull requests should automatically have reviewers assigned within a few hours of opening it.
-If that doesn't happen for some reason, you can also request a review yourself.
+Your pull request will automatically have reviewers assigned by `pr-bot` once the required PR template attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass.
 
 1. Pull requests can only be merged by a
    [Beam committer](https://home.apache.org/phonebook.html?pmc=beam).
-   To find a committer for your area, either:
-  - look for similar code merges, or
-  - ask on [dev@beam.apache.org](https://beam.apache.org/community/contact-us/)
-
-   Use `R: @username` in the pull request to notify a reviewer.
+   Do not directly request reviewers or comment `R: @username` on external PRs unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist—`pr-bot` automatically removes direct reviewer requests from other external accounts so reviewer load stays balanced.
 
 2. If you don't get any response in 3 business days, email the [dev@beam.apache.org mailing list](https://beam.apache.org/community/contact-us/) to ask for someone to look at your pull request.
 
