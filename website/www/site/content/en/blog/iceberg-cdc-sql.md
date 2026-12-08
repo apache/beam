@@ -69,7 +69,7 @@ Here's a Beam SQL pipeline that applies commits to a downstream table continuous
 INSERT INTO lakehouse.sales.orders_mirror
   WITH ('mode' = 'merge-on-read',
         'change_type_column' = '_change_type',
-        'triggering_frequency_seconds' = 15)
+        'triggering_frequency_seconds' = 5)
 SELECT *, _change_type, _commit_snapshot_sequence_number
 FROM CHANGES(lakehouse.sales.orders, 123)
   WITH ('streaming' = true, 'poll_interval_seconds' = 5);
@@ -95,7 +95,7 @@ cleans bronze into silver:
 INSERT INTO lakehouse.silver.customers
   WITH ('mode' = 'merge-on-read',
         'change_type_column' = '_change_type',
-        'triggering_frequency_seconds' = 15)
+        'triggering_frequency_seconds' = 5)
 SELECT id, name,
        '***' || SUBSTRING(email FROM POSITION('@' IN email)) AS email,
        country, _change_type, _commit_snapshot_sequence_number
