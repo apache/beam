@@ -28,6 +28,8 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.PeekingIterator;
 import com.google.common.io.Closeables;
 import com.google.common.primitives.UnsignedLong;
 import java.time.Duration;
@@ -290,8 +292,12 @@ abstract class ReadFromKafkaDoFn<K, V>
     final AtomicLong latestOffsetEstimator = new AtomicLong(Long.MIN_VALUE);
   }
 
+  private static final PeekingIterator<ConsumerRecord<byte[], byte[]>> EMPTY_PEEKING_ITERATOR =
+      Iterators.peekingIterator(Collections.emptyIterator());
+
   private static final class PartitionContext {
     final Consumer<byte[], byte[]> consumer;
+    PeekingIterator<ConsumerRecord<byte[], byte[]>> pendingRecords = EMPTY_PEEKING_ITERATOR;
 
     PartitionContext(Consumer<byte[], byte[]> consumer) {
       this.consumer = consumer;
@@ -483,6 +489,8 @@ abstract class ReadFromKafkaDoFn<K, V>
     try {
       // Stop processing current TopicPartition when it's time to stop.
       if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
+        partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
+        consumer.pause(Collections.singleton(topicPartition));
         // Attempt to claim the last element in the restriction, such that the restriction tracker
         // doesn't throw an exception when checkDone is called
         tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
@@ -500,53 +508,67 @@ abstract class ReadFromKafkaDoFn<K, V>
       Duration remainingTimeout = this.consumerPollingTimeout;
       long expectedOffset = tracker.currentRestriction().getFrom();
       consumer.resume(Collections.singleton(topicPartition));
-      consumer.seek(topicPartition, expectedOffset);
+      if (!partitionContext.pendingRecords.hasNext()
+          || partitionContext.pendingRecords.peek().offset() != expectedOffset) {
+        partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
+        long currentPosition = -1L;
+        try {
+          currentPosition = consumer.position(topicPartition);
+        } catch (KafkaException e) {
+          // Position is undefined or unavailable; fall through to seek.
+        }
+        if (currentPosition != expectedOffset) {
+          consumer.seek(topicPartition, expectedOffset);
+        }
+      }
       final Stopwatch pollTimer = Stopwatch.createUnstarted();
 
       while (Duration.ZERO.compareTo(remainingTimeout) < 0) {
-        // TODO: Remove this timer and use the existing fetch-latency-avg metric.
-        // A consumer will often have prefetches waiting to be returned immediately in which case
-        // this timer may contribute more latency than it measures.
-        // See https://shipilev.net/blog/2014/nanotrusting-nanotime/ for more information.
-        pollTimer.reset().start();
-        // Fetch the next records.
-        final ConsumerRecords<byte[], byte[]> rawRecords = consumer.poll(remainingTimeout);
-        final Duration elapsed = pollTimer.elapsed();
-        try {
-          final long position = consumer.position(topicPartition);
-          consumer
-              .currentLag(topicPartition)
-              .ifPresent(lag -> latestOffsetEstimator.lazySet(position + lag));
-        } catch (InvalidOffsetException e) {
-          // The position is undefined or out of range.
-          latestOffsetEstimator.lazySet(Long.MIN_VALUE);
-        } catch (KafkaException e) {
-          // Wakeups, interrupts, authentication failures, authorization failures, timeouts and
-          // unrecoverable errors can be ignored. This routine is reattempted on every iteration
-          // and fallback methods would likely trigger the same unrecoverable errors.
-        }
-
-        try {
-          remainingTimeout = remainingTimeout.minus(elapsed);
-        } catch (ArithmeticException e) {
-          remainingTimeout = Duration.ZERO;
-        }
-        kafkaMetrics.updateSuccessfulRpcMetrics(topicPartition.topic(), elapsed);
-
-        // No progress when the polling timeout expired.
-        // Self-checkpoint and move to process the next element.
-        if (rawRecords == ConsumerRecords.<byte[], byte[]>empty()) {
-          consumer.pause(Collections.singleton(topicPartition));
-
-          if (!topicPartitionExists(
-              kafkaSourceDescriptor.getTopicPartition(),
-              consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
-            return ProcessContinuation.stop();
+        if (!partitionContext.pendingRecords.hasNext()) {
+          // TODO: Remove this timer and use the existing fetch-latency-avg metric.
+          // A consumer will often have prefetches waiting to be returned immediately in which case
+          // this timer may contribute more latency than it measures.
+          // See https://shipilev.net/blog/2014/nanotrusting-nanotime/ for more information.
+          pollTimer.reset().start();
+          // Fetch the next records.
+          final ConsumerRecords<byte[], byte[]> rawRecords = consumer.poll(remainingTimeout);
+          final Duration elapsed = pollTimer.elapsed();
+          try {
+            final long position = consumer.position(topicPartition);
+            consumer
+                .currentLag(topicPartition)
+                .ifPresent(lag -> latestOffsetEstimator.lazySet(position + lag));
+          } catch (InvalidOffsetException e) {
+            // The position is undefined or out of range.
+            latestOffsetEstimator.lazySet(Long.MIN_VALUE);
+          } catch (KafkaException e) {
+            // Wakeups, interrupts, authentication failures, authorization failures, timeouts and
+            // unrecoverable errors can be ignored. This routine is reattempted on every iteration
+            // and fallback methods would likely trigger the same unrecoverable errors.
           }
-          if (timestampPolicy != null) {
-            updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+
+          try {
+            remainingTimeout = remainingTimeout.minus(elapsed);
+          } catch (ArithmeticException e) {
+            remainingTimeout = Duration.ZERO;
           }
-          return ProcessContinuation.resume();
+          kafkaMetrics.updateSuccessfulRpcMetrics(topicPartition.topic(), elapsed);
+
+          // No progress when the polling timeout expired.
+          // Self-checkpoint and move to process the next element.
+          if (rawRecords == ConsumerRecords.<byte[], byte[]>empty()) {
+            if (!topicPartitionExists(
+                kafkaSourceDescriptor.getTopicPartition(),
+                consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
+              consumer.pause(Collections.singleton(topicPartition));
+              return ProcessContinuation.stop();
+            }
+            if (timestampPolicy != null) {
+              updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+            }
+            return ProcessContinuation.resume();
+          }
+          partitionContext.pendingRecords = Iterators.peekingIterator(rawRecords.iterator());
         }
 
         // Visible progress within the consumer polling timeout.
@@ -555,14 +577,15 @@ abstract class ReadFromKafkaDoFn<K, V>
         long rawSizesCount = 0L;
         long rawSizesMin = Long.MAX_VALUE;
         long rawSizesMax = Long.MIN_VALUE;
+        final PeekingIterator<ConsumerRecord<byte[], byte[]>> pendingRecords =
+            partitionContext.pendingRecords;
         try {
-          for (ConsumerRecord<byte[], byte[]> rawRecord : rawRecords) {
+          while (pendingRecords.hasNext()) {
+            ConsumerRecord<byte[], byte[]> rawRecord = pendingRecords.peek();
             if (!tracker.tryClaim(rawRecord.offset())) {
-              consumer.seek(topicPartition, rawRecord.offset());
-              consumer.pause(Collections.singleton(topicPartition));
-
               return ProcessContinuation.stop();
             }
+            pendingRecords.next();
             expectedOffset = rawRecord.offset() + 1;
             try {
               KafkaRecord<K, V> kafkaRecord =
@@ -612,6 +635,7 @@ abstract class ReadFromKafkaDoFn<K, V>
               }
             }
           }
+          partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
         } finally {
           if (rawSizesCount > 0L) {
             avgRecordSize.update((double) rawSizesSum, rawSizesCount);
@@ -623,9 +647,6 @@ abstract class ReadFromKafkaDoFn<K, V>
         // Claim up to the current position.
         if (expectedOffset < (expectedOffset = consumer.position(topicPartition))) {
           if (!tracker.tryClaim(expectedOffset - 1)) {
-            consumer.seek(topicPartition, expectedOffset - 1);
-            consumer.pause(Collections.singleton(topicPartition));
-
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {

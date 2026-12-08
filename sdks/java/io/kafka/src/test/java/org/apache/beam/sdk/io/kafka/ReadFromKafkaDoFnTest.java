@@ -202,6 +202,8 @@ public class ReadFromKafkaDoFnTest {
     private KV<Long, Instant> startOffsetForTime = KV.of(0L, Instant.now());
     private KV<Long, Instant> stopOffsetForTime = KV.of(Long.MAX_VALUE, null);
     private long numOfRecordsPerPoll;
+    private int seekCount = 0;
+    private int pollCount = 0;
 
     public SimpleMockKafkaConsumer(
         OffsetResetStrategy offsetResetStrategy, TopicPartition topicPartition) {
@@ -218,6 +220,8 @@ public class ReadFromKafkaDoFnTest {
       this.startOffsetForTime = KV.of(0L, Instant.now());
       this.stopOffsetForTime = KV.of(Long.MAX_VALUE, null);
       this.numOfRecordsPerPoll = 0L;
+      this.seekCount = 0;
+      this.pollCount = 0;
       updateBeginningOffsets(ImmutableMap.of(topicPartition, 0L));
       updateEndOffsets(ImmutableMap.of(topicPartition, Long.MAX_VALUE));
     }
@@ -240,6 +244,14 @@ public class ReadFromKafkaDoFnTest {
 
     public void setStopOffsetForTime(long offset, Instant time) {
       this.stopOffsetForTime = KV.of(offset, time);
+    }
+
+    public int getSeekCount() {
+      return this.seekCount;
+    }
+
+    public int getPollCount() {
+      return this.pollCount;
     }
 
     @Override
@@ -274,12 +286,14 @@ public class ReadFromKafkaDoFnTest {
     @Override
     public synchronized void seek(TopicPartition partition, long offset) {
       assertTrue(partition.equals(this.topicPartition));
+      this.seekCount++;
       this.startOffset = offset;
       super.seek(partition, offset);
     }
 
     @Override
     public synchronized ConsumerRecords<byte[], byte[]> poll(Duration timeout) {
+      this.pollCount++;
       if (topicPartition == null) {
         return ConsumerRecords.empty();
       }
@@ -769,6 +783,63 @@ public class ReadFromKafkaDoFnTest {
     OffSetsVisitor visitor = new OffSetsVisitor();
     p.traverseTopologically(visitor);
     return visitor;
+  }
+
+  @Test
+  public void testProcessElementResumesFromPendingRecordsWithoutSeekOrPoll() throws Exception {
+    MockMultiOutputReceiver receiver = new MockMultiOutputReceiver();
+    consumer.setNumOfRecordsPerPoll(9L); // returns offsets [0..9]
+    consumer.setCurrentPos(0L);
+    KafkaSourceDescriptor descriptor =
+        KafkaSourceDescriptor.of(topicPartition, null, null, null, null, null);
+
+    // First invocation claims [0..3] and stops on offset 4, leaving [4..9] buffered.
+    ProcessContinuation firstResult =
+        dofnInstance.processElement(
+            descriptor, new OffsetRangeTracker(new OffsetRange(0L, 4L)), null, receiver);
+    assertEquals(ProcessContinuation.stop(), firstResult);
+    assertEquals(1, consumer.getPollCount());
+    assertEquals(0, consumer.getSeekCount());
+    assertEquals(
+        createExpectedRecords(descriptor, 0L, 4, "key", "value"), receiver.getGoodRecords());
+
+    // Second invocation resumes at offset 4 and should drain [4..7] purely from pendingRecords.
+    MockMultiOutputReceiver secondReceiver = new MockMultiOutputReceiver();
+    ProcessContinuation secondResult =
+        dofnInstance.processElement(
+            descriptor, new OffsetRangeTracker(new OffsetRange(4L, 8L)), null, secondReceiver);
+    assertEquals(ProcessContinuation.stop(), secondResult);
+    assertEquals(1, consumer.getPollCount());
+    assertEquals(0, consumer.getSeekCount());
+    assertEquals(
+        createExpectedRecords(descriptor, 4L, 4, "key", "value"), secondReceiver.getGoodRecords());
+  }
+
+  @Test
+  public void testProcessElementDiscardsPendingRecordsAndSeeksOnOffsetMismatch() throws Exception {
+    MockMultiOutputReceiver receiver = new MockMultiOutputReceiver();
+    consumer.setNumOfRecordsPerPoll(9L); // returns offsets [0..9]
+    consumer.setCurrentPos(0L);
+    KafkaSourceDescriptor descriptor =
+        KafkaSourceDescriptor.of(topicPartition, null, null, null, null, null);
+
+    // First invocation claims [0..3], leaving [4..9] buffered.
+    ProcessContinuation firstResult =
+        dofnInstance.processElement(
+            descriptor, new OffsetRangeTracker(new OffsetRange(0L, 4L)), null, receiver);
+    assertEquals(ProcessContinuation.stop(), firstResult);
+    assertEquals(0, consumer.getSeekCount());
+
+    // Second invocation starts at offset 6 (mismatch with buffered offset 4) and must seek.
+    MockMultiOutputReceiver secondReceiver = new MockMultiOutputReceiver();
+    ProcessContinuation secondResult =
+        dofnInstance.processElement(
+            descriptor, new OffsetRangeTracker(new OffsetRange(6L, 9L)), null, secondReceiver);
+    assertEquals(ProcessContinuation.stop(), secondResult);
+    assertEquals(1, consumer.getSeekCount());
+    assertEquals(2, consumer.getPollCount());
+    assertEquals(
+        createExpectedRecords(descriptor, 6L, 3, "key", "value"), secondReceiver.getGoodRecords());
   }
 
   static class OffSetsVisitor extends PipelineVisitor.Defaults {
