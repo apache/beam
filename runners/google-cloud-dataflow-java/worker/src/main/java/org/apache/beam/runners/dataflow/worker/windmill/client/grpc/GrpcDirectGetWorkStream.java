@@ -230,6 +230,7 @@ final class GrpcDirectGetWorkStream
               .computeIfAbsent(
                   response.getStreamId(), unused -> new GetWorkResponseChunkAssembler())
               .append(response);
+      // append() returns an empty list on partial chunks until a full WorkItem is assembled.
       if (assembledWorkItems.isEmpty()) {
         return;
       }

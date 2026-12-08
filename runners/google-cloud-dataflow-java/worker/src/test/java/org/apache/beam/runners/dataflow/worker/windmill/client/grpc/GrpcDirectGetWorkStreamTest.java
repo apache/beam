@@ -529,7 +529,7 @@ public class GrpcDirectGetWorkStreamTest {
       CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
       TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
       GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
-      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(3).setBytes(1000).build();
+      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(4).setBytes(1000).build();
       Set<Windmill.WorkItem> scheduledWorkItems = Collections.synchronizedSet(new HashSet<>());
       serviceRegistry.addService(testStub);
       stream =
@@ -550,13 +550,14 @@ public class GrpcDirectGetWorkStreamTest {
       Windmill.WorkItem workItem2 = createWorkItem("somewhat_long_key2", 2L);
       Windmill.WorkItem workItem3 = createWorkItem("somewhat_long_key3", 3L);
 
-      // Inject 3 items in a single response while async sends are deferred. Per-chunk accounting
-      // records all 3 items before sending a single +3 extension.
+      // Inject 3 of 4 items in a single response while async sends are deferred. Per-chunk
+      // accounting brings in-flight items to 1 (< 50% of 4) and records a single +3 extension
+      // refilling back up to initialBudget.
       executor.deferring = true;
       testStub.injectResponse(createResponse(workItem1, workItem2, workItem3));
 
       // Raise max budget before queued sends execute; delta must reflect the +3 extension already
-      // recorded for the chunk.
+      // recorded for the chunk (so only finalBudget - initialBudget is requested).
       GetWorkBudget finalBudget = GetWorkBudget.builder().setItems(10).setBytes(2000).build();
       stream.setBudget(finalBudget);
       executor.deferring = false;
@@ -569,10 +570,12 @@ public class GrpcDirectGetWorkStreamTest {
       assertThat(requests).hasSize(expectedRequests);
       assertHeader(requests.get(0), initialBudget);
       long itemSize = workItem1.getSerializedSize();
+      // First extension refills back up to initialBudget from the 3 received items.
       assertThat(requests.get(1).getRequestExtension())
           .isEqualTo(extension(GetWorkBudget.builder().setItems(3).setBytes(3 * itemSize).build()));
+      // Second extension is the delta between finalBudget and initialBudget.
       assertThat(requests.get(2).getRequestExtension())
-          .isEqualTo(extension(GetWorkBudget.builder().setItems(7).setBytes(1000).build()));
+          .isEqualTo(extension(finalBudget.subtract(initialBudget)));
     } finally {
       shutdownStreamAndExecutor(executor);
     }
