@@ -218,28 +218,26 @@ public class BeamSortRel extends Sort implements BeamRelNode {
           return upstream
               .apply("WithDummyKey", WithKeys.of("DummyKey"))
               .apply("GroupByKey", GroupByKey.create())
-              .apply("SortInMemory", ParDo.of(new SortInMemoryFn(comparator)))
+              .apply("SortInMemory", ParDo.of(new SortInMemoryFn(comparator, startIndex)))
               .setRowSchema(CalciteUtils.toSchema(getRowType()));
         }
 
         ReversedBeamSqlRowComparator comparator =
             new ReversedBeamSqlRowComparator(fieldIndices, orientation, nullsFirst);
 
+        int topCount = (int) Math.min((long) startIndex + count, Integer.MAX_VALUE);
+
         // first find the top (offset + count)
         PCollection<List<Row>> rawStream =
             upstream
-                .apply(
-                    "extractTopOffsetAndFetch",
-                    Top.of(startIndex + count, comparator).withoutDefaults())
+                .apply("extractTopOffsetAndFetch", Top.of(topCount, comparator).withoutDefaults())
                 .setCoder(ListCoder.of(upstream.getCoder()));
 
         // strip the `leading offset`
         if (startIndex > 0) {
           rawStream =
               rawStream
-                  .apply(
-                      "stripLeadingOffset",
-                      ParDo.of(new SubListFn<>(startIndex, startIndex + count)))
+                  .apply("stripLeadingOffset", ParDo.of(new SubListFn<>(startIndex, topCount)))
                   .setCoder(ListCoder.of(upstream.getCoder()));
         }
 
@@ -312,7 +310,10 @@ public class BeamSortRel extends Sort implements BeamRelNode {
 
     @ProcessElement
     public void processElement(ProcessContext ctx) {
-      ctx.output(ctx.element().subList(startIndex, endIndex));
+      List<T> list = ctx.element();
+      int from = Math.min(startIndex, list.size());
+      int to = Math.min(endIndex, list.size());
+      ctx.output(new ArrayList<>(list.subList(from, to)));
     }
   }
 
@@ -322,9 +323,11 @@ public class BeamSortRel extends Sort implements BeamRelNode {
    */
   private static class SortInMemoryFn extends DoFn<KV<String, Iterable<Row>>, Row> {
     private final BeamSqlRowComparator comparator;
+    private final int startIndex;
 
-    public SortInMemoryFn(BeamSqlRowComparator comparator) {
+    public SortInMemoryFn(BeamSqlRowComparator comparator, int startIndex) {
       this.comparator = comparator;
+      this.startIndex = startIndex;
     }
 
     @ProcessElement
@@ -335,8 +338,8 @@ public class BeamSortRel extends Sort implements BeamRelNode {
         list.add(r);
       }
       list.sort(comparator);
-      for (Row r : list) {
-        ctx.output(r);
+      for (int i = startIndex; i < list.size(); i++) {
+        ctx.output(list.get(i));
       }
     }
   }
