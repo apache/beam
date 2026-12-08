@@ -37,14 +37,13 @@ dependencies {
     implementation library.java.testcontainers_mysql
     implementation library.java.testcontainers_oracle
     implementation library.java.testcontainers_mssqlserver
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
 
     testImplementation project(":it:truthmatchers")
     // TODO: excluding Guava until Truth updates it to >32.1.x
     testImplementation(library.java.truth) {
         exclude group: 'com.google.guava', module: 'guava'
     }
-    testImplementation library.java.guava
     permitUsedUndeclared library.java.guava
     testImplementation library.java.mockito_core
     testImplementation library.java.mockito_inline

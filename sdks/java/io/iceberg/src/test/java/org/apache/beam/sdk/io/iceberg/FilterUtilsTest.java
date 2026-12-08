@@ -35,9 +35,18 @@ import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.apache.iceberg.util.DateTimeUtil.daysFromDate;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTimestamp;
+import static org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamp;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -48,12 +57,6 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
@@ -66,6 +69,8 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type;
@@ -593,6 +598,69 @@ public class FilterUtilsTest {
         .validate();
   }
 
+  /** A Long literal would read as micros on a nanos column, so these carry their unit. */
+  @Test
+  public void testNanosLiterals() {
+    Literal<Long> nanos =
+        Expressions.nanos(nanosFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456789")));
+    // a timestamptz_ns literal is read at UTC, as a timestamptz one is
+    for (Type type :
+        Arrays.asList(Types.TimestampNanoType.withoutZone(), Types.TimestampNanoType.withZone())) {
+      TestCase.expecting(lessThan("field_1", nanos))
+          .fromFilter("\"field_1\" < '2025-05-03T10:30:05.123456789'")
+          .withFieldType(type)
+          .validate();
+      TestCase.expecting(greaterThan("field_1", nanos))
+          .fromFilter("TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"")
+          .withFieldType(type)
+          .validate();
+      // IN stays IN, though Iceberg 1.12 can plan it wrong on identity-partitioned nanos columns
+      TestCase.expecting(in("field_1", nanos, Expressions.nanos(0L)))
+          .fromFilter("\"field_1\" IN ('2025-05-03T10:30:05.123456789', DATE '1970-01-01')")
+          .withFieldType(type)
+          .validate();
+      Schema schema = new Schema(required(1, "field_1", type));
+      assertThrows(RuntimeException.class, () -> convert("\"field_1\" < 5", schema));
+    }
+  }
+
+  /**
+   * A micros column holds nothing between the two microseconds around a finer literal, so the
+   * literal rounds to the one that keeps the same rows. No row equals it, and every row, null ones
+   * included as with {@code notEqual}, differs from it.
+   */
+  @Test
+  public void testLiteralFinerThanMicrosColumn() {
+    String finer = "'2025-05-03T10:30:05.123456789'";
+    long below = microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456"));
+    ImmutableMap<String, Expression> cases =
+        ImmutableMap.<String, Expression>builder()
+            .put("\"field_1\" < " + finer, lessThan("field_1", below + 1))
+            .put("\"field_1\" <= " + finer, lessThanOrEqual("field_1", below))
+            .put("\"field_1\" > " + finer, greaterThan("field_1", below))
+            .put("\"field_1\" >= " + finer, greaterThanOrEqual("field_1", below + 1))
+            .put(
+                "TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"",
+                greaterThan("field_1", below))
+            .put("\"field_1\" = " + finer, Expressions.alwaysFalse())
+            .put("\"field_1\" <> " + finer, Expressions.alwaysTrue())
+            .put(
+                "\"field_1\" IN ('2025-05-03', " + finer + ")",
+                in("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00"))))
+            .put("\"field_1\" IN (" + finer + ")", Expressions.alwaysFalse())
+            .put("\"field_1\" NOT IN (" + finer + ")", Expressions.alwaysTrue())
+            // floors toward the past, also before 1970
+            .put("\"field_1\" < '1969-12-31T23:59:59.999999500'", lessThan("field_1", 0L))
+            .build();
+    for (Type type :
+        Arrays.asList(Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
+      Schema schema = new Schema(required(1, "field_1", type));
+      cases.forEach(
+          (filter, expected) ->
+              TestCase.expecting(expected).fromFilter(filter).withSchema(schema).validate());
+    }
+  }
+
   @Test
   public void testAnd() {
     TestCase.expecting(
@@ -829,6 +897,9 @@ public class FilterUtilsTest {
     } else if (expectedExpr instanceof Or) {
       assertTrue(actualExpr instanceof Or);
       checkEqualsOr((Or) expectedExpr, (Or) actualExpr);
+      return;
+    } else {
+      assertEquals(expectedExpr, actualExpr);
       return;
     }
 

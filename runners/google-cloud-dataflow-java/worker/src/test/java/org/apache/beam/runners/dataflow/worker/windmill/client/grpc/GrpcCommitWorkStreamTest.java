@@ -26,18 +26,26 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Strings;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.beam.runners.dataflow.worker.windmill.CloudWindmillServiceV1Alpha1Grpc;
@@ -48,13 +56,16 @@ import org.apache.beam.runners.dataflow.worker.windmill.WindmillConnection;
 import org.apache.beam.runners.dataflow.worker.windmill.client.TriggeredScheduledExecutorService;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.observers.StreamObserverCancelledException;
+import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.observers.StreamObserverFactory;
+import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessChannelBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessServerBuilder;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -1484,6 +1495,218 @@ public class GrpcCommitWorkStreamTest {
         Windmill.StreamingCommitResponse.newBuilder().addRequestId(1).build());
     commitProcessed.await();
     assertThat(commitStatus.get()).isEqualTo(Windmill.CommitStatus.OK);
+  }
+
+  @Test
+  public void testShutdown_concurrentWithFlushDoesNotDoubleAbortCommit() throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    try {
+      for (int i = 0; i < 300; i++) {
+        boolean multiChunk = (i % 3 == 0);
+        boolean batched = (i % 3 == 1);
+        ScheduledExecutorService scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
+        try {
+          AtomicBoolean multiChunkShutdownTriggered = new AtomicBoolean();
+          AtomicReference<GrpcCommitWorkStream> streamRef = new AtomicReference<>();
+          GrpcCommitWorkStream commitWorkStream =
+              GrpcCommitWorkStream.create(
+                  "backend_worker_token",
+                  responseObserver ->
+                      new CallStreamObserver<Windmill.StreamingCommitWorkRequest>() {
+                        @Override
+                        public void onNext(Windmill.StreamingCommitWorkRequest value) {
+                          if (multiChunk
+                              && value.getCommitChunkCount() > 0
+                              && multiChunkShutdownTriggered.compareAndSet(false, true)) {
+                            executor.execute(() -> streamRef.get().shutdown());
+                          }
+                        }
+
+                        @Override
+                        public void onError(Throwable t) {
+                          responseObserver.onError(t);
+                        }
+
+                        @Override
+                        public void onCompleted() {
+                          responseObserver.onCompleted();
+                        }
+
+                        @Override
+                        public boolean isReady() {
+                          return true;
+                        }
+
+                        @Override
+                        public void setOnReadyHandler(Runnable onReadyHandler) {}
+
+                        @Override
+                        public void disableAutoInboundFlowControl() {}
+
+                        @Override
+                        public void request(int count) {}
+
+                        @Override
+                        public void setMessageCompression(boolean enable) {}
+                      },
+                  BackOff.ZERO_BACKOFF,
+                  StreamObserverFactory.direct(60, 1),
+                  ConcurrentHashMap.newKeySet(),
+                  10,
+                  TEST_JOB_HEADER,
+                  new AtomicLong(),
+                  60,
+                  Duration.ZERO,
+                  Duration.ZERO,
+                  scheduledExecutor);
+          streamRef.set(commitWorkStream);
+          commitWorkStream.start();
+
+          int numItems = batched ? 2 : 1;
+          AtomicInteger completionCount = new AtomicInteger();
+          CyclicBarrier barrier = new CyclicBarrier(2);
+          CompletableFuture<Void> flushFuture =
+              CompletableFuture.runAsync(
+                  () -> {
+                    try (WindmillStream.CommitWorkStream.RequestBatcher batcher =
+                        commitWorkStream.batcher()) {
+                      for (int item = 0; item < numItems; item++) {
+                        Windmill.WorkItemCommitRequest.Builder builder =
+                            workItemCommitRequest(item).toBuilder();
+                        if (multiChunk) {
+                          builder.addBagUpdates(
+                              Windmill.TagBag.newBuilder().setTag(LARGE_BYTE_STRING).build());
+                        }
+                        assertTrue(
+                            batcher.commitWorkItem(
+                                COMPUTATION_ID,
+                                builder.build(),
+                                status -> {
+                                  errorCollector.checkThat(
+                                      status, equalTo(Windmill.CommitStatus.ABORTED));
+                                  completionCount.incrementAndGet();
+                                }));
+                      }
+                      barrier.await();
+                    } catch (InterruptedException | BrokenBarrierException e) {
+                      throw new RuntimeException(e);
+                    }
+                  },
+                  executor);
+          CompletableFuture<Void> shutdownFuture =
+              CompletableFuture.runAsync(
+                  () -> {
+                    try {
+                      barrier.await();
+                    } catch (InterruptedException | BrokenBarrierException e) {
+                      throw new RuntimeException(e);
+                    }
+                    commitWorkStream.shutdown();
+                  },
+                  executor);
+
+          CompletableFuture.allOf(flushFuture, shutdownFuture).get();
+          assertEquals(numItems, completionCount.get());
+        } finally {
+          scheduledExecutor.shutdownNow();
+        }
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testShutdown_concurrentWithResponseDoesNotDoubleCompleteCommit() throws Exception {
+    ScheduledExecutorService scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
+    ExecutorService responseExecutor = Executors.newSingleThreadExecutor();
+    try {
+      AtomicReference<StreamObserver<StreamingCommitResponse>> responseObserverRef =
+          new AtomicReference<>();
+      GrpcCommitWorkStream commitWorkStream =
+          GrpcCommitWorkStream.create(
+              "backend_worker_token",
+              responseObserver -> {
+                responseObserverRef.set(responseObserver);
+                return new CallStreamObserver<Windmill.StreamingCommitWorkRequest>() {
+                  @Override
+                  public void onNext(Windmill.StreamingCommitWorkRequest value) {}
+
+                  @Override
+                  public void onError(Throwable t) {
+                    responseObserver.onError(t);
+                  }
+
+                  @Override
+                  public void onCompleted() {
+                    responseObserver.onCompleted();
+                  }
+
+                  @Override
+                  public boolean isReady() {
+                    return true;
+                  }
+
+                  @Override
+                  public void setOnReadyHandler(Runnable onReadyHandler) {}
+
+                  @Override
+                  public void disableAutoInboundFlowControl() {}
+
+                  @Override
+                  public void request(int count) {}
+
+                  @Override
+                  public void setMessageCompression(boolean enable) {}
+                };
+              },
+              BackOff.ZERO_BACKOFF,
+              StreamObserverFactory.direct(60, 1),
+              ConcurrentHashMap.newKeySet(),
+              10,
+              TEST_JOB_HEADER,
+              new AtomicLong(),
+              60,
+              Duration.ZERO,
+              Duration.ZERO,
+              scheduledExecutor);
+      commitWorkStream.start();
+
+      AtomicInteger completionCount = new AtomicInteger();
+      try (WindmillStream.CommitWorkStream.RequestBatcher batcher = commitWorkStream.batcher()) {
+        assertTrue(
+            batcher.commitWorkItem(
+                COMPUTATION_ID,
+                workItemCommitRequest(1),
+                status -> {
+                  completionCount.incrementAndGet();
+                  if (status == CommitStatus.ABORTED) {
+                    // Deliver an in-flight response for the same commit while shutdownInternal()
+                    // is executing; atomic removal must prevent double-completion.
+                    try {
+                      responseExecutor
+                          .submit(
+                              () ->
+                                  responseObserverRef
+                                      .get()
+                                      .onNext(
+                                          StreamingCommitResponse.newBuilder()
+                                              .addRequestId(1)
+                                              .build()))
+                          .get();
+                    } catch (InterruptedException | ExecutionException e) {
+                      throw new RuntimeException(e);
+                    }
+                  }
+                }));
+      }
+
+      commitWorkStream.shutdown();
+      assertEquals(1, completionCount.get());
+    } finally {
+      responseExecutor.shutdownNow();
+      scheduledExecutor.shutdownNow();
+    }
   }
 
   private FakeWindmillGrpcService.CommitStreamInfo waitForConnectionAndConsumeHeader() {

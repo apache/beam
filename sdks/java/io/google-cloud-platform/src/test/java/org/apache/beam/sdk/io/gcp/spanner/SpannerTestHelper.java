@@ -18,9 +18,9 @@
 package org.apache.beam.sdk.io.gcp.spanner;
 
 import com.google.cloud.spanner.SpannerOptions;
+import com.google.common.base.Strings;
 import org.apache.beam.sdk.extensions.gcp.options.GcpOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** Helper methods for Spanner IT tests to support Spanner Omni natively. */
 public class SpannerTestHelper {

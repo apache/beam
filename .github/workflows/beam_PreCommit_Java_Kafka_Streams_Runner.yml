@@ -71,6 +71,8 @@ jobs:
     runs-on: [self-hosted, ubuntu-24.04, main]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Setup repository
         uses: ./.github/actions/setup-action
       - name: Setup environment
@@ -79,6 +81,12 @@ jobs:
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :runners:kafka-streams:build
+          arguments: -Pwith-kafka-streams-runner
+          max-workers: 4
+      - name: run Kafka Streams runner validatesRunner script
+        uses: ./.github/actions/gradle-command-self-hosted-action
+        with:
+          gradle-command: :runners:kafka-streams:validatesRunner
           arguments: -Pwith-kafka-streams-runner
           max-workers: 4
       - name: Archive JUnit Test Results
