@@ -1,0 +1,62 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Recurring workflow that auto-approves pending "PR Signal" workflow runs for
+# external fork PRs so downstream workflow_run automation (LabelPrs, pr-bot,
+# Gemini code review) can execute without waiting for manual approval.
+#
+# Safety: Only approves .github/workflows/pr_signal.yml runs (never test/CI
+# workflows) and verifies the fork PR has not modified .github/workflows/pr_signal.yml.
+
+name: Approve PR Signal
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: approve-pr-signal
+  cancel-in-progress: false
+
+jobs:
+  approve:
+    if: github.repository == 'apache/beam'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout trusted signal workflow and approver script from master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          sparse-checkout: |
+            .github/workflows/pr_signal.yml
+            .test-infra/actions/*
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Approve safe pending PR Signal runs
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const approvePrSignal = require(path.resolve('.test-infra/actions/approve_pr_signal.js'));
+            await approvePrSignal({ github, context, core });
