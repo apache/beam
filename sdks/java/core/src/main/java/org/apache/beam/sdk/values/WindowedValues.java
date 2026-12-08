@@ -17,11 +17,16 @@
  */
 package org.apache.beam.sdk.values;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.io.ByteStreams;
+import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -49,11 +54,9 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
+import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.WindowedValueReceiver;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
@@ -1114,6 +1117,170 @@ public class WindowedValues {
       return new FullWindowedValueCoder<>(valueCoder, windowCoder);
     }
 
+    private static final int VALUE_KIND_COUNT = ValueKind.values().length;
+
+    private static final byte[] @Nullable [] NON_TRACED_LENGTH_PREFIXED_METADATA =
+        buildNonTracedLengthPrefixedMetadata();
+
+    private static byte[] @Nullable [] buildNonTracedLengthPrefixedMetadata() {
+      ValueKind[] valueKinds = ValueKind.values();
+      byte[] @Nullable [] table = new byte[VALUE_KIND_COUNT * 2][];
+      for (int drainBit = 0; drainBit <= 1; drainBit++) {
+        CausedByDrain drain = drainBit == 1 ? CausedByDrain.CAUSED_BY_DRAIN : CausedByDrain.NORMAL;
+        for (ValueKind vk : valueKinds) {
+          if (drain == CausedByDrain.NORMAL && vk == ValueKind.INSERT) {
+            continue;
+          }
+          BeamFnApi.Elements.ElementMetadata.Builder builder =
+              BeamFnApi.Elements.ElementMetadata.newBuilder();
+          if (drain == CausedByDrain.CAUSED_BY_DRAIN) {
+            builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+          }
+          if (vk != ValueKind.INSERT) {
+            builder.setValueKind(ValueKindUtil.toProto(vk));
+          }
+          ByteArrayOutputStream baos = new ByteArrayOutputStream(8);
+          try {
+            ByteArrayCoder.of().encode(builder.buildPartial().toByteArray(), baos);
+          } catch (IOException e) {
+            throw new ExceptionInInitializerError(e);
+          }
+          table[nonTracedMetadataIndex(drain, vk)] = baos.toByteArray();
+        }
+      }
+      return table;
+    }
+
+    private static int nonTracedMetadataIndex(CausedByDrain causedByDrain, ValueKind valueKind) {
+      return (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN ? VALUE_KIND_COUNT : 0)
+          + valueKind.ordinal();
+    }
+
+    /**
+     * Returns whether {@code openTelemetryContext} carries a valid W3C trace {@link Span} that
+     * {@link OpenTelemetryContextPropagator} will serialize.
+     */
+    @Internal
+    public static boolean hasValidTraceContext(
+        io.opentelemetry.context.@Nullable Context openTelemetryContext) {
+      return openTelemetryContext != null
+          && openTelemetryContext != io.opentelemetry.context.Context.root()
+          && Span.fromContext(openTelemetryContext).getSpanContext().isValid();
+    }
+
+    /**
+     * Returns whether any {@code ElementMetadata} field differs from its wire default ({@link
+     * CausedByDrain#NORMAL}, no valid OpenTelemetry trace {@link Span}, {@link ValueKind#INSERT}).
+     * When {@code false}, encoders omit the {@code ElementMetadata} payload and clear the {@code
+     * 0x80} metadata bit in {@link PaneInfo} per {@code beam:coder:windowed_value:v2}.
+     */
+    @Internal
+    public static boolean hasNonDefaultElementMetadata(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind) {
+      return causedByDrain == CausedByDrain.CAUSED_BY_DRAIN
+          || valueKind != ValueKind.INSERT
+          || hasValidTraceContext(openTelemetryContext);
+    }
+
+    static void encodeElementMetadata(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind,
+        OutputStream outStream)
+        throws IOException {
+      boolean hasNonDefaultDrainOrKind =
+          causedByDrain == CausedByDrain.CAUSED_BY_DRAIN || valueKind != ValueKind.INSERT;
+      // Callers already verified hasNonDefaultElementMetadata(...), so if drain and valueKind are
+      // both default, openTelemetryContext is guaranteed to carry a valid trace context.
+      boolean hasValidTrace =
+          !hasNonDefaultDrainOrKind || hasValidTraceContext(openTelemetryContext);
+      if (!hasValidTrace) {
+        byte @Nullable [] precomputed =
+            NON_TRACED_LENGTH_PREFIXED_METADATA[nonTracedMetadataIndex(causedByDrain, valueKind)];
+        if (precomputed != null) {
+          outStream.write(precomputed);
+          return;
+        }
+      }
+      BeamFnApi.Elements.ElementMetadata.Builder builder =
+          BeamFnApi.Elements.ElementMetadata.newBuilder();
+      if (hasValidTrace && openTelemetryContext != null) {
+        OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
+      }
+      if (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN) {
+        builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+      }
+      if (valueKind != ValueKind.INSERT) {
+        builder.setValueKind(ValueKindUtil.toProto(valueKind));
+      }
+      BeamFnApi.Elements.ElementMetadata metadata = builder.buildPartial();
+      VarInt.encode(metadata.getSerializedSize(), outStream);
+      metadata.writeTo(outStream);
+    }
+
+    private static int getEncodedElementMetadataByteSize(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind) {
+      boolean hasNonDefaultDrainOrKind =
+          causedByDrain == CausedByDrain.CAUSED_BY_DRAIN || valueKind != ValueKind.INSERT;
+      boolean hasValidTrace =
+          !hasNonDefaultDrainOrKind || hasValidTraceContext(openTelemetryContext);
+      if (!hasValidTrace) {
+        byte @Nullable [] precomputed =
+            NON_TRACED_LENGTH_PREFIXED_METADATA[nonTracedMetadataIndex(causedByDrain, valueKind)];
+        if (precomputed != null) {
+          return precomputed.length;
+        }
+      }
+      BeamFnApi.Elements.ElementMetadata.Builder builder =
+          BeamFnApi.Elements.ElementMetadata.newBuilder();
+      if (hasValidTrace && openTelemetryContext != null) {
+        OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
+      }
+      if (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN) {
+        builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+      }
+      if (valueKind != ValueKind.INSERT) {
+        builder.setValueKind(ValueKindUtil.toProto(valueKind));
+      }
+      int serializedSize = builder.buildPartial().getSerializedSize();
+      return VarInt.getLength(serializedSize) + serializedSize;
+    }
+
+    static BeamFnApi.Elements.@Nullable ElementMetadata decodeElementMetadata(
+        InputStream inStream, boolean metadataSupported) throws IOException {
+      int length = VarInt.decodeInt(inStream);
+      if (length < 0) {
+        throw new CoderException("Invalid negative ElementMetadata length: " + length);
+      }
+      if (length == 0) {
+        return null;
+      }
+      if (!metadataSupported) {
+        // Always consume framed metadata bytes even when metadata support is disabled so
+        // stream framing remains synchronized across rollbacks.
+        ByteStreams.skipFully(inStream, length);
+        return null;
+      }
+      byte[] bytes = new byte[length];
+      ByteStreams.readFully(inStream, bytes);
+      return BeamFnApi.Elements.ElementMetadata.parseFrom(bytes);
+    }
+
+    static io.opentelemetry.context.@Nullable Context extractOpenTelemetryContext(
+        BeamFnApi.Elements.ElementMetadata elementMetadata) {
+      if ((elementMetadata.hasTraceparent() && !elementMetadata.getTraceparent().isEmpty())
+          || (elementMetadata.hasTracestate() && !elementMetadata.getTracestate().isEmpty())) {
+        io.opentelemetry.context.Context extracted =
+            OpenTelemetryContextPropagator.read(elementMetadata);
+        return extracted == io.opentelemetry.context.Context.root() ? null : extracted;
+      }
+      return null;
+    }
+
     @Override
     public void encode(WindowedValue<T> windowedElem, OutputStream outStream)
         throws CoderException, IOException {
@@ -1125,27 +1292,19 @@ public class WindowedValues {
         throws CoderException, IOException {
       InstantCoder.of().encode(windowedElem.getTimestamp(), outStream);
       windowsCoder.encode(windowedElem.getWindows(), outStream);
-      boolean metadataSupported = isMetadataSupported();
-      PaneInfoCoder.INSTANCE.encode(
-          windowedElem.getPaneInfo().withElementMetadata(metadataSupported), outStream);
-      if (metadataSupported) {
-        BeamFnApi.Elements.ElementMetadata.Builder builder =
-            BeamFnApi.Elements.ElementMetadata.newBuilder();
-        io.opentelemetry.context.Context openTelemetryContext =
-            windowedElem.getOpenTelemetryContext();
-        if (openTelemetryContext != null) {
-          OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
-        }
-        BeamFnApi.Elements.ElementMetadata em =
-            builder
-                .setDrain(
-                    windowedElem.causedByDrain() == CausedByDrain.CAUSED_BY_DRAIN
-                        ? BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                        : BeamFnApi.Elements.DrainMode.Enum.NOT_DRAINING)
-                .setValueKind(ValueKindUtil.toProto(windowedElem.getValueKind()))
-                .build();
-
-        ByteArrayCoder.of().encode(em.toByteArray(), outStream);
+      boolean writeMetadata =
+          isMetadataSupported()
+              && hasNonDefaultElementMetadata(
+                  windowedElem.causedByDrain(),
+                  windowedElem.getOpenTelemetryContext(),
+                  windowedElem.getValueKind());
+      PaneInfoCoder.INSTANCE.encode(windowedElem.getPaneInfo(), writeMetadata, outStream);
+      if (writeMetadata) {
+        encodeElementMetadata(
+            windowedElem.causedByDrain(),
+            windowedElem.getOpenTelemetryContext(),
+            windowedElem.getValueKind(),
+            outStream);
       }
       valueCoder.encode(windowedElem.getValue(), outStream, context);
     }
@@ -1161,25 +1320,49 @@ public class WindowedValues {
       Instant timestamp = InstantCoder.of().decode(inStream);
       Collection<? extends BoundedWindow> windows = windowsCoder.decode(inStream);
       PaneInfo paneInfo = PaneInfoCoder.INSTANCE.decode(inStream);
-      CausedByDrain causedByDrain = CausedByDrain.NORMAL;
-      io.opentelemetry.context.Context openTelemetryContext = null;
-      ValueKind valueKind = ValueKind.INSERT;
-      if (isMetadataSupported() && paneInfo.isElementMetadata()) {
-        BeamFnApi.Elements.ElementMetadata elementMetadata =
-            BeamFnApi.Elements.ElementMetadata.parseFrom(ByteArrayCoder.of().decode(inStream));
-        causedByDrain =
-            elementMetadata.getDrain().equals(BeamFnApi.Elements.DrainMode.Enum.DRAINING)
-                ? CausedByDrain.CAUSED_BY_DRAIN
-                : CausedByDrain.NORMAL;
-        openTelemetryContext = OpenTelemetryContextPropagator.read(elementMetadata);
-        valueKind = ValueKindUtil.fromProto(elementMetadata.getValueKind());
+      // Fast path checks plain paneInfo field with zero volatile loads or metadata locals.
+      if (paneInfo.isElementMetadata()) {
+        return decodeWithElementMetadata(inStream, context, timestamp, windows, paneInfo);
       }
       T value = valueCoder.decode(inStream, context);
-
       // Because there are some remaining (incorrect) uses of WindowedValue with no windows,
       // we call this deprecated no-validation path when decoding
       return WindowedValues.createWithoutValidation(
-          value, timestamp, windows, paneInfo, causedByDrain, openTelemetryContext, valueKind);
+          value, timestamp, windows, paneInfo, CausedByDrain.NORMAL, null, ValueKind.INSERT);
+    }
+
+    private WindowedValue<T> decodeWithElementMetadata(
+        InputStream inStream,
+        Coder.Context context,
+        Instant timestamp,
+        Collection<? extends BoundedWindow> windows,
+        PaneInfo paneInfo)
+        throws IOException {
+      boolean metadataSupported = isMetadataSupported();
+      BeamFnApi.Elements.@Nullable ElementMetadata elementMetadata =
+          decodeElementMetadata(inStream, metadataSupported);
+      PaneInfo effectivePaneInfo =
+          metadataSupported ? paneInfo : paneInfo.withElementMetadata(false);
+      CausedByDrain causedByDrain = CausedByDrain.NORMAL;
+      io.opentelemetry.context.@Nullable Context openTelemetryContext = null;
+      ValueKind valueKind = ValueKind.INSERT;
+      if (elementMetadata != null) {
+        causedByDrain =
+            elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
+                ? CausedByDrain.CAUSED_BY_DRAIN
+                : CausedByDrain.NORMAL;
+        openTelemetryContext = extractOpenTelemetryContext(elementMetadata);
+        valueKind = ValueKindUtil.fromProto(elementMetadata.getValueKind());
+      }
+      T value = valueCoder.decode(inStream, context);
+      return WindowedValues.createWithoutValidation(
+          value,
+          timestamp,
+          windows,
+          effectivePaneInfo,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
     }
 
     @Override
@@ -1196,6 +1379,13 @@ public class WindowedValues {
       InstantCoder.of().registerByteSizeObserver(value.getTimestamp(), observer);
       windowsCoder.registerByteSizeObserver(value.getWindows(), observer);
       PaneInfoCoder.INSTANCE.registerByteSizeObserver(value.getPaneInfo(), observer);
+      if (isMetadataSupported()
+          && hasNonDefaultElementMetadata(
+              value.causedByDrain(), value.getOpenTelemetryContext(), value.getValueKind())) {
+        observer.update(
+            getEncodedElementMetadataByteSize(
+                value.causedByDrain(), value.getOpenTelemetryContext(), value.getValueKind()));
+      }
       valueCoder.registerByteSizeObserver(value.getValue(), observer);
     }
 

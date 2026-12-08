@@ -32,6 +32,7 @@ For internal use only; no backwards-compatibility guarantees.
 
 # ruff: noqa: UP006
 import dataclasses
+import datetime
 import decimal
 import enum
 import itertools
@@ -123,6 +124,8 @@ _LOGGER = logging.getLogger(__name__)
 _TIME_SHIFT = 1 << 63
 MIN_TIMESTAMP_micros = MIN_TIMESTAMP.micros
 MAX_TIMESTAMP_micros = MAX_TIMESTAMP.micros
+MIN_TIMESTAMP_millis = -(abs(MIN_TIMESTAMP_micros) // 1000)
+MAX_TIMESTAMP_millis = MAX_TIMESTAMP_micros // 1000
 
 IterableStateReader = Callable[[bytes, 'CoderImpl'], Iterable]
 IterableStateWriter = Callable[[Iterable, 'CoderImpl'], bytes]
@@ -353,6 +356,9 @@ NAMED_TUPLE_TYPE = 102
 ENUM_TYPE = 103
 NESTED_STATE_TYPE = 104
 DATACLASS_KW_ONLY_TYPE = 105
+DATE_TYPE = 106
+DATETIME_TYPE = 107
+TIMEDELTA_TYPE = 108
 
 # Types that can be encoded as iterables, but are not literally
 # lists, etc. due to being lazy.  The actual type is not preserved
@@ -548,6 +554,22 @@ class FastPrimitivesCoderImpl(StreamCoderImpl):
         self.encode_to_stream(state_value, stream, True)
       except Exception as e:
         raise TypeError(self._deterministic_encoding_error_msg(value)) from e
+    elif type(value) is datetime.date:
+      stream.write_byte(DATE_TYPE)
+      stream.write_var_int64(value.toordinal())
+    elif type(value) is datetime.timedelta:
+      stream.write_byte(TIMEDELTA_TYPE)
+      stream.write_var_int64(value.days)
+      stream.write_var_int64(value.seconds)
+      stream.write_var_int64(value.microseconds)
+    elif type(value) is datetime.datetime and (
+        value.tzinfo is None or value.tzinfo is datetime.timezone.utc):
+      stream.write_byte(DATETIME_TYPE)
+      stream.write_var_int64(value.toordinal())
+      stream.write_var_int64((
+          (value.hour * 60 + value.minute) * 60 + value.second) * 1000000 +
+                             value.microsecond)
+      stream.write_byte(value.fold | (value.tzinfo is not None) << 1)
     else:
       raise TypeError(self._deterministic_encoding_error_msg(value))
 
@@ -642,6 +664,27 @@ class FastPrimitivesCoderImpl(StreamCoderImpl):
       value = cls.__new__(cls)
       value.__setstate__(state)
       return value
+    elif t == DATE_TYPE:
+      return datetime.date.fromordinal(stream.read_var_int64())
+    elif t == DATETIME_TYPE:
+      day = datetime.date.fromordinal(stream.read_var_int64())
+      micros = stream.read_var_int64()
+      flags = stream.read_byte()
+      return datetime.datetime(
+          day.year,
+          day.month,
+          day.day,
+          micros // 3600000000,
+          micros // 60000000 % 60,
+          micros // 1000000 % 60,
+          micros % 1000000,
+          tzinfo=datetime.timezone.utc if flags & 2 else None,
+          fold=flags & 1)
+    elif t == TIMEDELTA_TYPE:
+      days = stream.read_var_int64()
+      seconds = stream.read_var_int64()
+      return datetime.timedelta(
+          days=days, seconds=seconds, microseconds=stream.read_var_int64())
     elif t == UNKNOWN_TYPE:
       return self.fallback_coder_impl.decode_from_stream(stream, nested)
     else:
@@ -709,6 +752,31 @@ class BytesCoderImpl(CoderImpl):
 
   def decode(self, encoded):
     return encoded
+
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value), nested)
+
+
+class StrUtf8CoderImpl(CoderImpl):
+  """For internal use only; no backwards-compatibility guarantees.
+
+  A coder for str objects encoded as UTF-8."""
+  def encode_to_stream(self, value, out, nested):
+    # type: (str, create_OutputStream, bool) -> None
+    out.write(value.encode('utf-8'), nested)
+
+  def decode_from_stream(self, in_stream, nested):
+    # type: (create_InputStream, bool) -> str
+    return in_stream.read_all(nested).decode('utf-8')
+
+  def encode(self, value):
+    return value.encode('utf-8')
+
+  def decode(self, encoded):
+    return encoded.decode('utf-8')
+
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value.encode('utf-8')), nested)
 
 
 class BooleanCoderImpl(CoderImpl):
@@ -1148,6 +1216,17 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
     for c in coder_impls:
       assert isinstance(c, CoderImpl), c
     self._coder_impls = tuple(coder_impls)
+    self._num_coders = len(self._coder_impls)
+    # Unroll 2-component (KV) coders for performance since this is the most
+    # common usage of AbstractComponentCoderImpl; there is no functional
+    # difference in how components are encoded or decoded.
+    self._is_kv = self._num_coders == 2
+    if self._is_kv:
+      self._coder_0 = self._coder_impls[0]
+      self._coder_1 = self._coder_impls[1]
+    else:
+      self._coder_0 = None
+      self._coder_1 = None
 
   def _extract_components(self, value):
     raise NotImplementedError
@@ -1158,18 +1237,26 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
   def encode_to_stream(self, value, out, nested):
     # type: (Any, create_OutputStream, bool) -> None
     values = self._extract_components(value)
-    if len(self._coder_impls) != len(values):
+    if self._num_coders != len(values):
       raise ValueError('Number of components does not match number of coders.')
-    for i in range(0, len(self._coder_impls)):
+    if self._is_kv:
+      self._coder_0.encode_to_stream(values[0], out, True)
+      self._coder_1.encode_to_stream(values[1], out, nested)
+      return
+    last = self._num_coders - 1
+    for i in range(0, self._num_coders):
       c = self._coder_impls[i]  # type cast
-      c.encode_to_stream(
-          values[i], out, nested or i + 1 < len(self._coder_impls))
+      c.encode_to_stream(values[i], out, nested or i < last)
 
   def decode_from_stream(self, in_stream, nested):
     # type: (create_InputStream, bool) -> Any
+    if self._is_kv:
+      return self._construct_from_components((
+          self._coder_0.decode_from_stream(in_stream, True),
+          self._coder_1.decode_from_stream(in_stream, nested)))
+    last = self._num_coders - 1
     return self._construct_from_components([
-        c.decode_from_stream(
-            in_stream, nested or i + 1 < len(self._coder_impls))
+        c.decode_from_stream(in_stream, nested or i < last)
         for i, c in enumerate(self._coder_impls)
     ])
 
@@ -1612,6 +1699,8 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # TODO(lcwik): Remove the timestamp coder field
     self._value_coder = value_coder
     self._timestamp_coder = timestamp_coder
+    self._timestamp_encoded_size = timestamp_coder.estimate_size(
+        Timestamp(0), nested=True)
     self._windows_coder = TupleSequenceCoderImpl(window_coder)
     self._pane_info_coder = PaneInfoCoderImpl()
 
@@ -1645,9 +1734,9 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # were indeed MIN/MAX timestamps.
     # TODO(https://github.com/apache/beam/issues/18190): Clean this up once we
     # have a BEAM wide consensus on precision of timestamps.
-    if timestamp <= -(abs(MIN_TIMESTAMP_micros) // 1000):
+    if timestamp <= MIN_TIMESTAMP_millis:
       timestamp = MIN_TIMESTAMP_micros
-    elif timestamp >= MAX_TIMESTAMP_micros // 1000:
+    elif timestamp >= MAX_TIMESTAMP_millis:
       timestamp = MAX_TIMESTAMP_micros
     else:
       timestamp *= 1000
@@ -1670,18 +1759,14 @@ class WindowedValueCoderImpl(StreamCoderImpl):
       # Should never be here.
       # TODO(robertwb): Remove when coders are set correctly.
       return 0, [(value, self._value_coder)]
-    estimated_size = 0
-    observables = []  # type: Observables
-    value_estimated_size, value_observables = (
+    value_estimated_size, observables = (
         self._value_coder.get_estimated_size_and_observables(
             value.value, nested=nested))
-    estimated_size += value_estimated_size
-    observables += value_observables
-    estimated_size += (
-        self._timestamp_coder.estimate_size(value.timestamp, nested=True))
-    estimated_size += (
-        self._windows_coder.estimate_size(value.windows, nested=True))
-    estimated_size += (
+    # Timestamp has a fixed encoded size; reuse the size computed in __init__
+    # to avoid accessing value.timestamp (which lazily allocates a Timestamp).
+    estimated_size = (
+        value_estimated_size + self._timestamp_encoded_size +
+        self._windows_coder.estimate_size(value.windows, nested=True) +
         self._pane_info_coder.estimate_size(value.pane_info, nested=True))
     return estimated_size, observables
 
@@ -1789,6 +1874,10 @@ class ShardedKeyCoderImpl(StreamCoderImpl):
     return estimated_size
 
 
+_TIMESTAMP_CODER_IMPL = TimestampCoderImpl()
+_TIMESTAMP_ENCODED_SIZE = _TIMESTAMP_CODER_IMPL.estimate_size(Timestamp(0))
+
+
 class TimestampPrefixingWindowCoderImpl(StreamCoderImpl):
   """For internal use only; no backwards-compatibility guarantees.
 
@@ -1803,16 +1892,17 @@ class TimestampPrefixingWindowCoderImpl(StreamCoderImpl):
     self._window_coder_impl = window_coder_impl
 
   def encode_to_stream(self, value, stream, nested):
-    TimestampCoderImpl().encode_to_stream(value.max_timestamp(), stream, nested)
+    _TIMESTAMP_CODER_IMPL.encode_to_stream(
+        value.max_timestamp(), stream, nested)
     self._window_coder_impl.encode_to_stream(value, stream, nested)
 
   def decode_from_stream(self, stream, nested):
-    TimestampCoderImpl().decode_from_stream(stream, nested)
+    _TIMESTAMP_CODER_IMPL.decode_from_stream(stream, nested)
     return self._window_coder_impl.decode_from_stream(stream, nested)
 
   def estimate_size(self, value: Any, nested: bool = False) -> int:
     return (
-        TimestampCoderImpl().estimate_size(value.max_timestamp()) +
+        _TIMESTAMP_ENCODED_SIZE +
         self._window_coder_impl.estimate_size(value, nested))
 
 
@@ -1858,18 +1948,16 @@ class TimestampPrefixingOpaqueWindowCoderImpl(StreamCoderImpl):
     pass
 
   def encode_to_stream(self, value, stream, nested):
-    TimestampCoderImpl().encode_to_stream(value.max_timestamp(), stream, True)
+    _TIMESTAMP_CODER_IMPL.encode_to_stream(value.max_timestamp(), stream, True)
     stream.write(value.encoded_window, True)
 
   def decode_from_stream(self, stream, nested):
-    max_timestamp = TimestampCoderImpl().decode_from_stream(stream, True)
+    max_timestamp = _TIMESTAMP_CODER_IMPL.decode_from_stream(stream, True)
     return _create_opaque_window(
         max_timestamp.successor(), stream.read_all(True))
 
   def estimate_size(self, value: Any, nested: bool = False) -> int:
-    return (
-        TimestampCoderImpl().estimate_size(value.max_timestamp()) +
-        len(value.encoded_window))
+    return _TIMESTAMP_ENCODED_SIZE + len(value.encoded_window)
 
 
 row_coders_registered = False
@@ -2161,8 +2249,11 @@ class DecimalCoderImpl(StreamCoderImpl):
 
   def encode_to_stream(self, value, out, nested):
     # type: (decimal.Decimal, create_OutputStream, bool) -> None
-    scale = -value.as_tuple().exponent  # type: ignore[operator]
-    int_value = int(value.scaleb(scale))
+    # Built from the digits rather than with scaleb(), which rounds to the
+    # thread's decimal context (28 significant digits by default).
+    sign, digits, exponent = value.as_tuple()
+    scale = -exponent  # type: ignore[operator]
+    int_value = int(decimal.Decimal((sign, digits, 0)))
     out.write_var_int64(scale)
     self.BIG_INT_CODER_IMPL.encode_to_stream(int_value, out, nested)
 
@@ -2170,5 +2261,5 @@ class DecimalCoderImpl(StreamCoderImpl):
     # type: (create_InputStream, bool) -> decimal.Decimal
     scale = in_stream.read_var_int64()
     int_value = self.BIG_INT_CODER_IMPL.decode_from_stream(in_stream, nested)
-    value = decimal.Decimal(int_value).scaleb(-scale)
-    return value
+    sign, digits, _ = decimal.Decimal(int_value).as_tuple()
+    return decimal.Decimal((sign, digits, -scale))

@@ -22,6 +22,8 @@ import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Enums;
+import com.google.common.base.Optional;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -39,8 +41,6 @@ import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Enums;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Optional;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -198,7 +198,8 @@ public class IcebergCdcReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "Column used to derive the source's output watermark. "
-            + "Must be an existing, required, top-level column of type 'long' or 'timestamp'. "
+            + "Must be an existing, required, top-level column of type 'long', 'timestamp', "
+            + "'timestamptz', 'timestamp_ns' or 'timestamptz_ns'. "
             + "If not set, the watermark advances according to snapshot commit timestamp.")
     abstract @Nullable String getWatermarkColumn();
 
@@ -208,7 +209,7 @@ public class IcebergCdcReadSchemaTransformProvider
     abstract @Nullable String getWatermarkColumnTimeUnit();
 
     @SchemaFieldDescription(
-        "List of top-level metadata columns to include with CDC output rows. Supported columns: \n"
+        "List of top-level metadata columns to include with CDC output rows. Supported columns:\n"
             + "- `_change_type`\n"
             + "- `_row_id`\n"
             + "- `_last_updated_sequence_number`\n"

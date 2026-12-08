@@ -18,9 +18,9 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.Range;
 import javax.annotation.Nullable;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Range;
 
 /**
  * When combined with a key and computationId, represents the unique address for state managed by
