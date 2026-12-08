@@ -75,6 +75,20 @@ class YamlDeduplicateTest(unittest.TestCase):
               beam.Row(tenant='b', event_id=1, value=30),
           ]))
 
+  def test_repeated_keys(self):
+    with beam.Pipeline(options=_options()) as p:
+      elements = p | beam.Create(DATA)
+      result = elements | YamlTransform(
+          '''
+          type: Deduplicate
+          config:
+            keys: [tenant, event_id, tenant]
+            duration: 10m
+          ''')
+      assert_that(
+          result | beam.Map(lambda x: (x.tenant, x.event_id)),
+          equal_to([('a', 1), ('a', 2), ('b', 1)]))
+
   def test_event_time(self):
     with beam.Pipeline(options=_options()) as p:
       elements = p | beam.Create(DATA)

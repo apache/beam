@@ -1310,9 +1310,9 @@ class YamlProviders:
         time_domain: Optional[str] = 'processing_time'):
       if isinstance(keys, str):
         keys = [keys]
-      if not keys:
+      self._keys = list(dict.fromkeys(keys))
+      if not self._keys:
         raise ValueError('Deduplicate requires at least one key field.')
-      self._keys = list(keys)
       seconds = YamlProviders.WindowInto._parse_duration(duration, 'duration')
       if seconds <= 0:
         raise ValueError(
