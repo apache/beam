@@ -229,7 +229,6 @@ public final class StreamingDataflowWorker {
       MemoryMonitor memoryMonitor,
       GrpcWindmillStreamFactory windmillStreamFactory,
       ScheduledExecutorService activeWorkRefreshExecutorFn,
-      ExecutorService fanOutActiveWorkRefreshExecutor,
       ConcurrentMap<String, StageInfo> stageInfoMap,
       @Nullable GrpcDispatcherClient dispatcherClient,
       MultiKeyBundleOptions multiKeyBundleOptions) {
@@ -320,8 +319,7 @@ public final class StreamingDataflowWorker {
             computationStateCache::getAllPresentComputations,
             sampler,
             activeWorkRefreshExecutorFn,
-            getDataMetricTracker::trackHeartbeats,
-            fanOutActiveWorkRefreshExecutor);
+            getDataMetricTracker::trackHeartbeats);
 
     this.statusPages.set(
         createStatusPageBuilder(
@@ -751,7 +749,6 @@ public final class StreamingDataflowWorker {
         configFetcherComputationStateCacheAndWindmillClient.windmillStreamFactory(),
         Executors.newSingleThreadScheduledExecutor(
             new ThreadFactoryBuilder().setNameFormat("RefreshWork").build()),
-        ActiveWorkRefresher.createDefaultFanOutExecutor(),
         stageInfo,
         configFetcherComputationStateCacheAndWindmillClient.windmillDispatcherClient(),
         multiKeyBundleOptions);
@@ -1022,7 +1019,6 @@ public final class StreamingDataflowWorker {
                 .build()
             : windmillStreamFactory.build(),
         executorSupplier.apply("RefreshWork"),
-        executorSupplier.apply("FanOutRefreshWork"),
         stageInfo,
         grpcDispatcherClient,
         multiKeyBundleOptions);

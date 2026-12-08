@@ -4815,7 +4815,9 @@ public class StreamingDataflowWorkerTest {
     StreamingDataflowWorker worker =
         makeWorker(
             defaultWorkerParams(
-                    "--activeWorkRefreshPeriodMillis=100",
+                    // 500ms fires a single async refresh at t=1000ms
+                    // (startTime.isBefore(refreshDeadline)).
+                    "--activeWorkRefreshPeriodMillis=500",
                     // A single-threaded worker processes work sequentially, leaving a second work
                     // item in state QUEUED until the first work item is committed.
                     "--numberOfWorkerHarnessThreads=1")
@@ -4834,10 +4836,11 @@ public class StreamingDataflowWorkerTest {
         .thenReturn(makeInput(workToken, 1 /* timestamp */));
     server.waitForAndGetCommits(2);
 
+    assertEquals(
+        Duration.millis(1000),
+        awrSink.awaitLatencyAttributionDuration(workToken, State.QUEUED, Duration.millis(1000)));
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.QUEUED));
     assertEquals(Duration.ZERO, awrSink.getLatencyAttributionDuration(workToken + 1, State.QUEUED));
   }
 
@@ -4856,7 +4859,10 @@ public class StreamingDataflowWorkerTest {
 
     StreamingDataflowWorker worker =
         makeWorker(
-            defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
+            defaultWorkerParams(
+                    // 500ms fires a single async refresh at t=1000ms
+                    // (startTime.isBefore(refreshDeadline)).
+                    "--activeWorkRefreshPeriodMillis=500")
                 .setInstructions(instructions)
                 .setClock(clock)
                 .setExecutorSupplier(clock::newFakeScheduledExecutor)
@@ -4869,10 +4875,10 @@ public class StreamingDataflowWorkerTest {
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
     server.waitForAndGetCommits(1);
 
-    worker.stop();
-
     assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.ACTIVE));
+        Duration.millis(1000),
+        awrSink.awaitLatencyAttributionDuration(workToken, State.ACTIVE, Duration.millis(1000)));
+    worker.stop();
   }
 
   @Test
@@ -4888,7 +4894,10 @@ public class StreamingDataflowWorkerTest {
 
     StreamingDataflowWorker worker =
         makeWorker(
-            defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
+            defaultWorkerParams(
+                    // 500ms fires a single async refresh at t=1000ms
+                    // (startTime.isBefore(refreshDeadline)).
+                    "--activeWorkRefreshPeriodMillis=500")
                 .setInstructions(instructions)
                 .setClock(clock)
                 .setExecutorSupplier(clock::newFakeScheduledExecutor)
@@ -4907,10 +4916,10 @@ public class StreamingDataflowWorkerTest {
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
     server.waitForAndGetCommits(1);
 
-    worker.stop();
-
     assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.READING));
+        Duration.millis(1000),
+        awrSink.awaitLatencyAttributionDuration(workToken, State.READING, Duration.millis(1000)));
+    worker.stop();
   }
 
   @Test
@@ -4935,7 +4944,10 @@ public class StreamingDataflowWorkerTest {
 
     StreamingDataflowWorker worker =
         makeWorker(
-            defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
+            defaultWorkerParams(
+                    // 500ms fires a single async refresh at t=1000ms
+                    // (startTime.isBefore(refreshDeadline)).
+                    "--activeWorkRefreshPeriodMillis=500")
                 .setInstructions(instructions)
                 .setClock(clock)
                 .setExecutorSupplier(clock::newFakeScheduledExecutor)
@@ -4948,10 +4960,11 @@ public class StreamingDataflowWorkerTest {
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0L /* microseconds */));
     server.waitForAndGetCommits(1);
 
-    worker.stop();
-
     assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.COMMITTING));
+        Duration.millis(1000),
+        awrSink.awaitLatencyAttributionDuration(
+            workToken, State.COMMITTING, Duration.millis(1000)));
+    worker.stop();
   }
 
   @Test
@@ -6419,7 +6432,7 @@ public class StreamingDataflowWorkerTest {
 
       @Override
       public void execute(Runnable command) {
-        command.run();
+        throw new UnsupportedOperationException("Not implemented yet");
       }
 
       @Override
@@ -6547,9 +6560,35 @@ public class StreamingDataflowWorkerTest {
       this.responder = responder;
     }
 
-    Duration getLatencyAttributionDuration(long workToken, LatencyAttribution.State state) {
+    synchronized Duration getLatencyAttributionDuration(
+        long workToken, LatencyAttribution.State state) {
       EnumMap<LatencyAttribution.State, Duration> durations = totalDurations.get(workToken);
       return durations == null ? Duration.ZERO : durations.getOrDefault(state, Duration.ZERO);
+    }
+
+    synchronized Duration awaitLatencyAttributionDuration(
+        long workToken, LatencyAttribution.State state, Duration expected)
+        throws InterruptedException {
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (getLatencyAttributionDuration(workToken, state).isShorterThan(expected)) {
+        long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (remainingMillis <= 0) {
+          break;
+        }
+        wait(remainingMillis);
+      }
+      return getLatencyAttributionDuration(workToken, state);
+    }
+
+    private synchronized void recordLatencyAttributions(
+        long workToken, List<LatencyAttribution> attributions) {
+      for (LatencyAttribution la : attributions) {
+        EnumMap<LatencyAttribution.State, Duration> durations =
+            totalDurations.computeIfAbsent(
+                workToken, unused -> new EnumMap<>(LatencyAttribution.State.class));
+        Duration cur = Duration.millis(la.getTotalDurationMillis());
+        durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+      }
     }
 
     boolean isActiveWorkRefresh(GetDataRequest request) {
@@ -6578,34 +6617,21 @@ public class StreamingDataflowWorkerTest {
       if (!isActiveWorkRefresh(request)) {
         return responder.apply(request);
       }
-      for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
-        for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
-          for (LatencyAttribution la : keyedRequest.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    keyedRequest.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+      synchronized (this) {
+        for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
+          for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
+            recordLatencyAttributions(
+                keyedRequest.getWorkToken(), keyedRequest.getLatencyAttributionList());
           }
         }
-      }
-      for (ComputationHeartbeatRequest heartbeatRequest :
-          request.getComputationHeartbeatRequestList()) {
-        for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
-          for (LatencyAttribution la : heartbeat.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    heartbeat.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+        for (ComputationHeartbeatRequest heartbeatRequest :
+            request.getComputationHeartbeatRequestList()) {
+          for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
+            recordLatencyAttributions(
+                heartbeat.getWorkToken(), heartbeat.getLatencyAttributionList());
           }
         }
+        notifyAll();
       }
       return emptyDataResponder(request);
     }

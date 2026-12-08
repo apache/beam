@@ -70,39 +70,18 @@ public final class ActiveWorkRefresher {
       DataflowExecutionStateSampler sampler,
       ScheduledExecutorService activeWorkRefreshExecutor,
       HeartbeatTracker heartbeatTracker) {
-    this(
-        clock,
-        activeWorkRefreshPeriodMillis,
-        computations,
-        sampler,
-        activeWorkRefreshExecutor,
-        heartbeatTracker,
-        createDefaultFanOutExecutor());
-  }
-
-  public ActiveWorkRefresher(
-      Supplier<Instant> clock,
-      int activeWorkRefreshPeriodMillis,
-      Supplier<Collection<ComputationState>> computations,
-      DataflowExecutionStateSampler sampler,
-      ScheduledExecutorService activeWorkRefreshExecutor,
-      HeartbeatTracker heartbeatTracker,
-      ExecutorService fanOutActiveWorkRefreshExecutor) {
     this.clock = clock;
     this.activeWorkRefreshPeriodMillis = activeWorkRefreshPeriodMillis;
     this.computations = computations;
     this.sampler = sampler;
     this.activeWorkRefreshExecutor = activeWorkRefreshExecutor;
     this.heartbeatTracker = heartbeatTracker;
-    this.fanOutActiveWorkRefreshExecutor = fanOutActiveWorkRefreshExecutor;
-  }
-
-  public static ExecutorService createDefaultFanOutExecutor() {
-    return Executors.newCachedThreadPool(
-        new ThreadFactoryBuilder()
-            .setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME)
-            .setDaemon(true)
-            .build());
+    this.fanOutActiveWorkRefreshExecutor =
+        Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder()
+                .setNameFormat(FAN_OUT_REFRESH_WORK_EXECUTOR_NAME)
+                .setDaemon(true)
+                .build());
   }
 
   @SuppressWarnings("FutureReturnValueIgnored")
