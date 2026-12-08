@@ -144,7 +144,9 @@ You can use the CDC source starting with the Beam SDK 2.79.0 version, in Java, P
 Beam SQL. It works with tables in format v2 or v3.
 
 Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. For the design
-details, see the [design doc](https://s.apache.org/beam-iceberg-incremental-cdc-source).
+details, see the [design doc](https://s.apache.org/beam-iceberg-incremental-cdc-source). To see the
+source and sink working together, read
+[Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/).
 
 We'd love to hear how you use this feature. Tell us on the
 [user mailing list](/community/contact-us/) or open an issue on

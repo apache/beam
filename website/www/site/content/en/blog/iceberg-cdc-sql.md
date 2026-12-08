@@ -1,6 +1,6 @@
 ---
 title: "Stream changes between Iceberg tables with Apache Beam"
-date: 2026-11-22 00:00:00 -0800
+date: 2026-12-08 00:00:00 -0800
 categories:
   - blog
 authors:
@@ -25,8 +25,6 @@ Beam's Iceberg change data capture (CDC) [source](/blog/iceberg-cdc-source/) rea
 and its merge-on-read [sink](/blog/iceberg-cdc-sink/) applies them downstream by primary key. Try it with this
 **[quickstart](/documentation/io/built-in/iceberg-cdc/)**.
 
-Most engines only stream appends out of an Iceberg table. **Beam streams updates and deletes too.**
-
 <!--more-->
 
 It's common for teams to keep a backup copy of their Iceberg table. This backup might be a replica
@@ -35,11 +33,11 @@ smaller table containing only the rows and columns the team needs, or a masked c
 sensitive data from teams that shouldn't see it. **The source data isn't static**,
 though. Orders get updated, erroneous records get fixed, and customers send GDPR requests to delete
 their data. Consequently, you need a process to let these updates reach the downstream copy in
-real-time.
+real time.
 
 If you're in this situation, one option you have is to **reload the entire table periodically**.
 However, this approach uses a lot of compute resources, and the downstream copy still becomes
-out-of-sync between reload operations. Alternatively, you could **write your own custom pipeline** to
+out of sync between reload operations. Alternatively, you could **write your own custom pipeline** to
 forward the change log downstream, but then you need to deal with all the mechanics yourself, such
 as applying changes in the correct order, handling deletes, and recovering from a failure without
 applying the same change twice.
@@ -121,12 +119,13 @@ Two shorter posts go into each half:
 
 ## Try it
 
-You can use the Iceberg CDC source and sink starting with the Beam SDK 2.79.0 version. This works for table format v2 or v3.
-Equality deletes are not allowed in v4, and the sink will later be updated to accommodate for
-that.
+You can use the Iceberg CDC source and sink starting with the Beam SDK 2.79.0 version. This works
+for table format v2 or v3. Equality deletes are not allowed in v4, and the sink will later be
+updated to accommodate that.
 
-Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. For the design details, see the
-[design doc](https://s.apache.org/beam-iceberg-cdc-sink).
+Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. For the
+design details, see the [source](https://s.apache.org/beam-iceberg-incremental-cdc-source) and
+[sink](https://s.apache.org/beam-iceberg-cdc-sink) design docs.
 
 We'd love to hear how you use this feature. Tell us on the
 [user mailing list](/community/contact-us/) or open an issue on
