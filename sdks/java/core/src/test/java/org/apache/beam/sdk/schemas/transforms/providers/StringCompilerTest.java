@@ -25,14 +25,24 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Rule;
@@ -111,31 +121,29 @@ public class StringCompilerTest {
     try (JarOutputStream os =
         new JarOutputStream(new FileOutputStream(pathingJar), pathingManifest)) {}
 
-    List<String> cp = StringCompiler.buildClasspath(null, pathingJar.getAbsolutePath());
-    assertTrue("Should contain pathing jar", cp.contains(pathingJar.getAbsolutePath()));
-    assertTrue("Should resolve dep1 via file: URL", cp.contains(dep1.getAbsolutePath()));
-    assertTrue("Should resolve dep2 via relative path", cp.contains(dep2.getAbsolutePath()));
+    List<File> cp = StringCompiler.buildClasspathFiles(null, pathingJar.getAbsolutePath());
+    assertTrue(
+        "Manifest-only pathing jar should be omitted after expansion",
+        !cp.contains(pathingJar.getAbsoluteFile()));
+    assertTrue("Should resolve dep1 via file: URL", cp.contains(dep1.getAbsoluteFile()));
+    assertTrue("Should resolve dep2 via relative path", cp.contains(dep2.getAbsoluteFile()));
   }
 
   @Test
   public void testBuildClasspathIncludesRowAndStringCompiler() throws Exception {
-    List<String> cp = StringCompiler.buildClasspath(null, "");
-    String joined = String.join(File.pathSeparator, cp);
+    List<File> cp = StringCompiler.buildClasspathFiles(null, "");
     // Code source of Row and StringCompiler must be included even with empty java.class.path
     URL rowLocation = Row.class.getProtectionDomain().getCodeSource().getLocation();
     URL compilerLocation = StringCompiler.class.getProtectionDomain().getCodeSource().getLocation();
     if (rowLocation != null) {
-      File rowFile = new File(rowLocation.toURI());
-      assertTrue(
-          "Classpath should include Row.class location: " + rowFile.getAbsolutePath(),
-          joined.contains(rowFile.getAbsolutePath()));
+      File rowFile = new File(rowLocation.toURI()).getAbsoluteFile();
+      assertTrue("Classpath should include Row.class location: " + rowFile, cp.contains(rowFile));
     }
     if (compilerLocation != null) {
-      File compilerFile = new File(compilerLocation.toURI());
+      File compilerFile = new File(compilerLocation.toURI()).getAbsoluteFile();
       assertTrue(
-          "Classpath should include StringCompiler.class location: "
-              + compilerFile.getAbsolutePath(),
-          joined.contains(compilerFile.getAbsolutePath()));
+          "Classpath should include StringCompiler.class location: " + compilerFile,
+          cp.contains(compilerFile));
     }
   }
 
@@ -151,12 +159,11 @@ public class StringCompilerTest {
         StringCompiler.CompileException.class,
         () ->
             StringCompiler.getClass(
-                "RowIdentity", ROW_IDENTITY_SOURCE, dummyJar.getAbsolutePath()));
+                "RowIdentity", ROW_IDENTITY_SOURCE, Collections.singletonList(dummyJar)));
 
-    // When classpath is built using buildClasspath, Row.class is automatically resolved
-    String expandedClasspath =
-        String.join(
-            File.pathSeparator, StringCompiler.buildClasspath(null, dummyJar.getAbsolutePath()));
+    // When classpath is built using buildClasspathFiles, Row.class is automatically resolved
+    List<File> expandedClasspath =
+        StringCompiler.buildClasspathFiles(null, dummyJar.getAbsolutePath());
     Class<?> clazz = StringCompiler.getClass("RowIdentity", ROW_IDENTITY_SOURCE, expandedClasspath);
     assertNotNull(clazz);
     Function<Row, Row> fn = (Function<Row, Row>) clazz.getDeclaredConstructor().newInstance();
@@ -247,9 +254,9 @@ public class StringCompilerTest {
     try (JarOutputStream os =
         new JarOutputStream(new FileOutputStream(pathingJar), pathingManifest)) {}
 
-    List<String> cp = StringCompiler.buildClasspath(null, pathingJar.getAbsolutePath());
+    List<File> cp = StringCompiler.buildClasspathFiles(null, pathingJar.getAbsolutePath());
     assertTrue(
-        "Should resolve percent-encoded dep with spaces", cp.contains(dep.getAbsolutePath()));
+        "Should resolve percent-encoded dep with spaces", cp.contains(dep.getAbsoluteFile()));
   }
 
   @Test
@@ -264,17 +271,16 @@ public class StringCompilerTest {
     parentManifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, "child.jar");
 
     File parentJar = new File(folder, "parent.jar");
-    try (JarOutputStream os =
-        new JarOutputStream(new FileOutputStream(parentJar), parentManifest)) {}
+    createJarWithEntry(parentJar, parentManifest, "Dummy.class");
 
     try (URLClassLoader ucl = new URLClassLoader(new URL[] {parentJar.toURI().toURL()})) {
-      List<String> cp = StringCompiler.buildClasspath(ucl, "");
+      List<File> cp = StringCompiler.buildClasspathFiles(ucl, "");
       assertTrue(
           "Should contain parent.jar from URLClassLoader",
-          cp.contains(parentJar.getAbsolutePath()));
+          cp.contains(parentJar.getAbsoluteFile()));
       assertTrue(
           "Should expand child.jar from manifest in URLClassLoader",
-          cp.contains(childJar.getAbsolutePath()));
+          cp.contains(childJar.getAbsoluteFile()));
     }
   }
 
@@ -292,8 +298,7 @@ public class StringCompilerTest {
     parentManifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, "child.jar");
 
     File parentJar = new File(folder, "parent.jar");
-    try (JarOutputStream os =
-        new JarOutputStream(new FileOutputStream(parentJar), parentManifest)) {}
+    createJarWithEntry(parentJar, parentManifest, "Dummy.class");
 
     // Construct a URL with unescaped space to intentionally trigger URISyntaxException in
     // url.toURI()
@@ -301,12 +306,12 @@ public class StringCompilerTest {
     assertThrows(Exception.class, unescapedUrl::toURI);
 
     try (URLClassLoader ucl = new URLClassLoader(new URL[] {unescapedUrl})) {
-      List<String> cp = StringCompiler.buildClasspath(ucl, "");
+      List<File> cp = StringCompiler.buildClasspathFiles(ucl, "");
       assertTrue(
-          "Should contain parent.jar via fallback", cp.contains(parentJar.getAbsolutePath()));
+          "Should contain parent.jar via fallback", cp.contains(parentJar.getAbsoluteFile()));
       assertTrue(
           "Should expand child.jar from manifest via fallback",
-          cp.contains(childJar.getAbsolutePath()));
+          cp.contains(childJar.getAbsoluteFile()));
     }
   }
 
@@ -324,13 +329,13 @@ public class StringCompilerTest {
     manifestB.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
     manifestB.getMainAttributes().put(Attributes.Name.CLASS_PATH, "cycleA.jar");
 
-    try (JarOutputStream osA = new JarOutputStream(new FileOutputStream(cycleA), manifestA);
-        JarOutputStream osB = new JarOutputStream(new FileOutputStream(cycleB), manifestB)) {}
+    createJarWithEntry(cycleA, manifestA, "DummyA.class");
+    createJarWithEntry(cycleB, manifestB, "DummyB.class");
 
-    List<String> cp = StringCompiler.buildClasspath(null, cycleA.getAbsolutePath());
-    assertTrue("Should contain cycleA.jar", cp.contains(cycleA.getAbsolutePath()));
+    List<File> cp = StringCompiler.buildClasspathFiles(null, cycleA.getAbsolutePath());
+    assertTrue("Should contain cycleA.jar", cp.contains(cycleA.getAbsoluteFile()));
     assertTrue(
-        "Should contain cycleB.jar without infinite loop", cp.contains(cycleB.getAbsolutePath()));
+        "Should contain cycleB.jar without infinite loop", cp.contains(cycleB.getAbsoluteFile()));
   }
 
   @Test
@@ -358,14 +363,276 @@ public class StringCompilerTest {
             + File.pathSeparator
             + pathingJar.getAbsolutePath();
 
-    List<String> cp = StringCompiler.buildClasspath(null, classPathProp);
+    List<File> cp = StringCompiler.buildClasspathFiles(null, classPathProp);
     assertEquals(
         "dep.jar should appear exactly once in classpath",
         1,
-        Collections.frequency(cp, dep.getAbsolutePath()));
-    assertEquals(
-        "pathing.jar should appear exactly once in classpath",
-        1,
-        Collections.frequency(cp, pathingJar.getAbsolutePath()));
+        Collections.frequency(cp, dep.getAbsoluteFile()));
+    assertTrue(
+        "Manifest-only pathing.jar should be omitted from classpath",
+        !cp.contains(pathingJar.getAbsoluteFile()));
+  }
+
+  @Test
+  public void testAddResourceLocation() throws Exception {
+    File folder = tmp.newFolder("res_loc");
+    File childJar = new File(folder, "child.jar");
+    try (JarOutputStream os =
+        new JarOutputStream(new FileOutputStream(childJar), new Manifest())) {}
+
+    Manifest parentManifest = new Manifest();
+    parentManifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    parentManifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, "child.jar");
+
+    File parentJar = new File(folder, "parent.jar");
+    createJarWithEntry(parentJar, parentManifest, "Dummy.class");
+
+    URL resourceUrl = new URL("jar:" + parentJar.toURI().toURL() + "!/dummy/resource.txt");
+    ClassLoader customClassLoader =
+        new ClassLoader(null) {
+          @Override
+          public URL getResource(String name) {
+            if ("dummy/resource.txt".equals(name)) {
+              return resourceUrl;
+            }
+            return null;
+          }
+        };
+
+    Set<File> cp = new LinkedHashSet<>();
+    Set<File> visitedJars = new HashSet<>();
+    StringCompiler.addResourceLocation(customClassLoader, "dummy/resource.txt", cp, visitedJars);
+
+    assertTrue(
+        "Classpath should contain parent.jar from resource location",
+        cp.contains(parentJar.getAbsoluteFile()));
+    assertTrue(
+        "Classpath should contain expanded child.jar from manifest",
+        cp.contains(childJar.getAbsoluteFile()));
+  }
+
+  @Test
+  public void testResolveManifestEntryFileUrlWithNullParent() {
+    File f1 = StringCompiler.resolveManifestEntry(null, "file:/C:/opt/beam/my%20lib.jar");
+    assertEquals(new File("C:/opt/beam/my lib.jar"), f1);
+
+    File f2 = StringCompiler.resolveManifestEntry(null, "file:/opt/beam/my%20lib.jar");
+    assertEquals(new File("/opt/beam/my lib.jar"), f2);
+
+    File f3 = StringCompiler.resolveManifestEntry(null, "file:/C:/opt/beam/raw space.jar");
+    assertEquals(new File("C:/opt/beam/raw space.jar"), f3);
+  }
+
+  @Test
+  public void testCompilePrismPathingJarWithBracketsAndColons() throws Exception {
+    // Skip on Windows where ':' is illegal in directory names on the filesystem
+    org.junit.Assume.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"));
+
+    // Simulate PrismRunner / boot.go staging path containing '[', ']', and ':'
+    Path prismStagedDir =
+        tmp.getRoot().toPath().resolve("job-001[BeamApp-yaml]_external_1beam:env:docker:v1/staged");
+    Files.createDirectories(prismStagedDir);
+
+    File helperJar = prismStagedDir.resolve("prism-helper.jar").toFile();
+    compileClassToJar(
+        "org.apache.beam.prism.test.PrismHelper",
+        "org/apache/beam/prism/test/PrismHelper.java",
+        "package org.apache.beam.prism.test;\n"
+            + "import org.apache.beam.sdk.values.Row;\n"
+            + "public class PrismHelper {\n"
+            + "  public static String describe(Row row) { return \"row:\" + row.getFieldCount(); }\n"
+            + "}\n",
+        helperJar);
+
+    // Build pathing.jar identically to sdks/java/container/pathingjar.go:
+    // unencoded "Class-Path: file:" + path
+    Manifest pathingManifest = new Manifest();
+    pathingManifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    pathingManifest
+        .getMainAttributes()
+        .put(Attributes.Name.CLASS_PATH, "file:" + helperJar.getAbsolutePath());
+
+    File pathingJar = tmp.newFile("pathing.jar");
+    try (JarOutputStream os =
+        new JarOutputStream(new FileOutputStream(pathingJar), pathingManifest)) {}
+
+    List<File> cp = StringCompiler.buildClasspathFiles(null, pathingJar.getAbsolutePath());
+    assertTrue(
+        "Expanded staged helper jar with brackets and colons should be included",
+        cp.contains(helperJar.getAbsoluteFile()));
+    assertTrue(
+        "Manifest-only pathing.jar should be excluded so javac does not fail parsing unencoded URI",
+        !cp.contains(pathingJar.getAbsoluteFile()));
+
+    String udfSource =
+        "import java.util.function.Function;\n"
+            + "import org.apache.beam.sdk.values.Row;\n"
+            + "import org.apache.beam.prism.test.PrismHelper;\n"
+            + "public class PrismUdf implements Function<Row, String> {\n"
+            + "  public String apply(Row row) { return PrismHelper.describe(row); }\n"
+            + "}\n";
+
+    try (URLClassLoader runtimeCl =
+        new URLClassLoader(
+            new URL[] {helperJar.toURI().toURL()}, StringCompiler.class.getClassLoader())) {
+      ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(runtimeCl);
+      try {
+        Class<?> compiled = StringCompiler.getClass("PrismUdf", udfSource, cp);
+        assertNotNull(compiled);
+        @SuppressWarnings("unchecked")
+        Function<Row, String> fn =
+            (Function<Row, String>) compiled.getDeclaredConstructor().newInstance();
+        Row row =
+            Row.withSchema(org.apache.beam.sdk.schemas.Schema.builder().addInt32Field("a").build())
+                .addValue(1)
+                .build();
+        assertEquals("row:1", fn.apply(row));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prevCl);
+      }
+    }
+  }
+
+  @Test
+  public void testBuildClasspathAndCompileWithParentAndCustomClassLoaders() throws Exception {
+    org.junit.Assume.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"));
+
+    Path base = tmp.getRoot().toPath().resolve("cl_chain[1]:v1");
+    Path dirA = base.resolve("dep_a[1]:v1");
+    Path dirB = base.resolve("dep_b[2]:v1");
+    Files.createDirectories(dirA);
+    Files.createDirectories(dirB);
+
+    File jarA = dirA.resolve("helper-a.jar").toFile();
+    File jarB = dirB.resolve("helper-b.jar").toFile();
+
+    compileClassToJar(
+        "org.apache.beam.cltest.HelperA",
+        "org/apache/beam/cltest/HelperA.java",
+        "package org.apache.beam.cltest;\n"
+            + "public class HelperA { public static int val() { return 10; } }\n",
+        jarA);
+    compileClassToJar(
+        "org.apache.beam.cltest.HelperB",
+        "org/apache/beam/cltest/HelperB.java",
+        "package org.apache.beam.cltest;\n"
+            + "public class HelperB { public static int val() { return 32; } }\n",
+        jarB);
+
+    // Parent URLClassLoader has jarA; custom non-URLClassLoader child exposes jarB via
+    // findResources
+    try (URLClassLoader parentUcl =
+            new URLClassLoader(
+                new URL[] {jarA.toURI().toURL()}, StringCompiler.class.getClassLoader());
+        URLClassLoader hiddenChildUcl =
+            new URLClassLoader(new URL[] {jarB.toURI().toURL()}, null)) {
+      ClassLoader customChildCl =
+          new ClassLoader(parentUcl) {
+            @Override
+            protected URL findResource(String name) {
+              return hiddenChildUcl.findResource(name);
+            }
+
+            @Override
+            protected java.util.Enumeration<URL> findResources(String name) throws IOException {
+              return hiddenChildUcl.findResources(name);
+            }
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+              String path = name.replace('.', '/') + ".class";
+              URL res = hiddenChildUcl.findResource(path);
+              if (res == null) {
+                throw new ClassNotFoundException(name);
+              }
+              try (java.io.InputStream is = res.openStream()) {
+                byte[] bytes = is.readAllBytes();
+                return defineClass(name, bytes, 0, bytes.length);
+              } catch (IOException e) {
+                throw new ClassNotFoundException(name, e);
+              }
+            }
+          };
+
+      List<File> cp = StringCompiler.buildClasspathFiles(customChildCl, "");
+      assertTrue("Should walk parent URLClassLoader for jarA", cp.contains(jarA.getAbsoluteFile()));
+      assertTrue(
+          "Should discover non-Row staged jarB from custom ClassLoader",
+          cp.contains(jarB.getAbsoluteFile()));
+
+      // Also test end-to-end StringCompiler.getClass(name, source) using Thread context ClassLoader
+      String udfSource =
+          "import java.util.function.Function;\n"
+              + "import org.apache.beam.sdk.values.Row;\n"
+              + "import org.apache.beam.cltest.HelperA;\n"
+              + "import org.apache.beam.cltest.HelperB;\n"
+              + "public class MultiDepUdf implements Function<Row, Integer> {\n"
+              + "  public Integer apply(Row row) { return HelperA.val() + HelperB.val(); }\n"
+              + "}\n";
+
+      ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(customChildCl);
+      try {
+        @SuppressWarnings("unchecked")
+        Function<Row, Integer> fn =
+            (Function<Row, Integer>) StringCompiler.getInstance("MultiDepUdf", udfSource);
+        assertEquals(Integer.valueOf(42), fn.apply(null));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prevCl);
+      }
+    }
+  }
+
+  private static void createJarWithEntry(File jarFile, Manifest manifest, String entryName)
+      throws IOException {
+    try (JarOutputStream os = new JarOutputStream(new FileOutputStream(jarFile), manifest)) {
+      os.putNextEntry(new JarEntry(entryName));
+      os.write(new byte[] {1});
+      os.closeEntry();
+    }
+  }
+
+  private void compileClassToJar(String fqn, String relSourcePath, String source, File targetJar)
+      throws Exception {
+    Path workDir = tmp.newFolder("helper_build_" + fqn.replace('.', '_')).toPath();
+    Path srcFile = workDir.resolve("src").resolve(relSourcePath);
+    Path outDir = workDir.resolve("out");
+    Files.createDirectories(srcFile.getParent());
+    Files.createDirectories(outDir);
+    Files.write(srcFile, source.getBytes(StandardCharsets.UTF_8));
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    try (javax.tools.StandardJavaFileManager sfm =
+        compiler.getStandardFileManager(null, null, null)) {
+      sfm.setLocation(
+          javax.tools.StandardLocation.CLASS_PATH,
+          StringCompiler.buildClasspathFiles(
+              StringCompilerTest.class.getClassLoader(), System.getProperty("java.class.path")));
+      sfm.setLocation(
+          javax.tools.StandardLocation.CLASS_OUTPUT, Collections.singletonList(outDir.toFile()));
+      boolean ok =
+          compiler
+              .getTask(
+                  null,
+                  sfm,
+                  null,
+                  null,
+                  null,
+                  sfm.getJavaFileObjectsFromFiles(Collections.singletonList(srcFile.toFile())))
+              .call();
+      assertTrue("Helper compilation should succeed for " + fqn, ok);
+    }
+
+    String relClassPath = fqn.replace('.', '/') + ".class";
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    try (JarOutputStream jos = new JarOutputStream(new FileOutputStream(targetJar), manifest)) {
+      jos.putNextEntry(new JarEntry(relClassPath));
+      jos.write(Files.readAllBytes(outDir.resolve(relClassPath)));
+      jos.closeEntry();
+    }
   }
 }
