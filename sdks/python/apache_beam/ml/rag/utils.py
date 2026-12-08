@@ -122,8 +122,12 @@ def _chunk_value(node: ast.AST) -> Any:
       type(node.operand.value) in (int, float)):
     return -node.operand.value
   if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
-      node.func.id in _CHUNK_CONSTRUCTORS and
-      all(kw.arg is not None for kw in node.keywords)):
+      node.func.id in _CHUNK_CONSTRUCTORS):
+    kwargs = {}
+    for kw in node.keywords:
+      if kw.arg is None:
+        raise ValueError('Unsupported expression: ** unpacking')
+      kwargs[kw.arg] = _chunk_value(kw.value)
     args = list(node.args)
     factory = []
     # 'list' is only accepted as the defaultdict factory.
@@ -131,12 +135,7 @@ def _chunk_value(node: ast.AST) -> Any:
         isinstance(args[0], ast.Name) and args[0].id == 'list'):
       factory, args = [list], args[1:]
     return _CHUNK_CONSTRUCTORS[node.func.id](
-        *factory,
-        *(_chunk_value(a) for a in args),
-        **{
-            kw.arg: _chunk_value(kw.value)
-            for kw in node.keywords
-        })
+        *factory, *(_chunk_value(a) for a in args), **kwargs)
   raise ValueError(f'Unsupported expression: {type(node).__name__}')
 
 
