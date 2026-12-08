@@ -17,9 +17,14 @@
  */
 package org.apache.beam.sdk.extensions.avro.schemas.utils;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.base.CaseFormat;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -100,11 +105,6 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNullIf;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -1226,6 +1226,10 @@ public class AvroUtils {
           baseType =
               LogicalTypes.timeMillis()
                   .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT));
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          baseType =
+              LogicalTypes.timeMicros()
+                  .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG));
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           baseType =
               LogicalTypes.timestampMicros()
@@ -1395,6 +1399,8 @@ public class AvroUtils {
           return (int) ((java.time.LocalDate) value).toEpochDay();
         } else if ("TIME".equals(identifier)) {
           return (int) ((Instant) value).getMillis();
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          return TimeUnit.NANOSECONDS.toMicros(((java.time.LocalTime) value).toNanoOfDay());
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
           return TimeUnit.SECONDS.toMicros(instant.getEpochSecond())
@@ -1507,6 +1513,12 @@ public class AvroUtils {
       case "time-millis":
         return checkRawType(Integer.class, value, logicalType, rawType, conversion, convertedType);
       case "time-micros":
+        long timeMicros =
+            checkRawType(Long.class, value, logicalType, rawType, conversion, convertedType);
+        if (fieldType.isLogicalType(SqlTypes.TIME.getIdentifier())) {
+          return java.time.LocalTime.ofNanoOfDay(TimeUnit.MICROSECONDS.toNanos(timeMicros));
+        }
+        return timeMicros;
       case "timestamp-micros":
       case "local-timestamp-millis":
       case "local-timestamp-micros":
