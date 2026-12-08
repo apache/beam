@@ -18,7 +18,7 @@
 
 'use strict';
 
-const findOpenPrsByHeadSha = require('./find_open_prs_by_head_sha.js');
+const AUTO_REVIEW_ACTIONS = new Set(['opened', 'reopened', 'ready_for_review']);
 
 function isGeminiReview(review) {
   return Boolean(
@@ -35,8 +35,10 @@ function isGeminiReview(review) {
  * Review should run for the triggering event (`workflow_run`, `issue_comment`,
  * or `workflow_dispatch`).
  *
- * For `workflow_run` (from PR Signal), skips draft PRs and PRs that already
- * have a Gemini review unless the PR was reopened after the latest review.
+ * For `workflow_run` (from PR Signal), reads the validated `PR_SIGNAL_*`
+ * environment variables populated from the signal artifact, restricts automatic
+ * review to non-draft `opened`/`reopened`/`ready_for_review` events, and skips
+ * `ready_for_review` if the PR was already reviewed by Gemini while in draft.
  */
 async function resolveGeminiReviewPr({
   github,
@@ -70,70 +72,56 @@ async function resolveGeminiReviewPr({
   }
 
   if (eventName === 'workflow_run') {
-    const headSha = (env.HEAD_SHA || '').trim();
-    if (!/^[0-9a-f]{40}$/.test(headSha)) {
-      core.setFailed(`Invalid head SHA: ${headSha}`);
-      return { prNumber: '', shouldReview: false };
-    }
+    const prNumber = (env.PR_SIGNAL_PR_NUMBER || '').trim();
+    const action = (env.PR_SIGNAL_ACTION || '').trim();
+    const isDraft = (env.PR_SIGNAL_DRAFT || '').trim() === 'true';
 
-    const openPrs = await findOpenPrsByHeadSha({
-      github,
-      owner,
-      repo,
-      headSha,
-    });
-    if (openPrs.length === 0) {
-      core.info(`No open PR found matching head SHA ${headSha}; skipping.`);
+    if (!/^[0-9]+$/.test(prNumber)) {
+      core.info('No valid PR number from PR Signal artifact; skipping.');
       core.setOutput('pr_number', '');
       core.setOutput('should_review', 'false');
       return { prNumber: '', shouldReview: false };
     }
 
-    const pr = openPrs[0];
-    if (pr.draft) {
-      core.info(`PR #${pr.number} is a draft; skipping automatic review.`);
-      core.setOutput('pr_number', String(pr.number));
+    if (!AUTO_REVIEW_ACTIONS.has(action)) {
+      core.info(
+        `PR #${prNumber} triggered on action '${action}'; skipping automatic review.`
+      );
+      core.setOutput('pr_number', prNumber);
       core.setOutput('should_review', 'false');
-      return { prNumber: String(pr.number), shouldReview: false };
+      return { prNumber, shouldReview: false };
     }
 
-    const reviews = await github.paginate(github.rest.pulls.listReviews, {
-      owner,
-      repo,
-      pull_number: pr.number,
-      per_page: 100,
-    });
-    const geminiReviews = reviews.filter(isGeminiReview);
+    if (isDraft) {
+      core.info(`PR #${prNumber} is a draft; skipping automatic review.`);
+      core.setOutput('pr_number', prNumber);
+      core.setOutput('should_review', 'false');
+      return { prNumber, shouldReview: false };
+    }
 
-    if (geminiReviews.length > 0) {
-      const latestReviewMs = Math.max(
-        ...geminiReviews.map((r) => Date.parse(r.submitted_at || 0) || 0)
-      );
-      const events = await github.paginate(github.rest.issues.listEvents, {
+    if (action === 'ready_for_review') {
+      const reviews = await github.paginate(github.rest.pulls.listReviews, {
         owner,
         repo,
-        issue_number: pr.number,
+        pull_number: Number(prNumber),
         per_page: 100,
       });
-      const reopenedAfterReview = events.some(
-        (e) =>
-          e.event === 'reopened' &&
-          Date.parse(e.created_at || 0) > latestReviewMs
-      );
-      if (!reopenedAfterReview) {
+      if (reviews.some(isGeminiReview)) {
         core.info(
-          `PR #${pr.number} was already reviewed by Gemini and has not been reopened since; skipping.`
+          `PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`
         );
-        core.setOutput('pr_number', String(pr.number));
+        core.setOutput('pr_number', prNumber);
         core.setOutput('should_review', 'false');
-        return { prNumber: String(pr.number), shouldReview: false };
+        return { prNumber, shouldReview: false };
       }
     }
 
-    core.info(`Scheduling automatic Gemini review for PR #${pr.number}.`);
-    core.setOutput('pr_number', String(pr.number));
+    core.info(
+      `Scheduling automatic Gemini review for PR #${prNumber} (action=${action}).`
+    );
+    core.setOutput('pr_number', prNumber);
     core.setOutput('should_review', 'true');
-    return { prNumber: String(pr.number), shouldReview: true };
+    return { prNumber, shouldReview: true };
   }
 
   core.info(`Unsupported event ${eventName}; skipping.`);

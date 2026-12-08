@@ -1,8 +1,9 @@
 # Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file distributed with
-# this work for additional information regarding copyright ownership.
-# The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
 # with the License.  You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
@@ -43,20 +44,24 @@ jobs:
     if: >-
       github.repository == 'apache/beam' &&
       (
-        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        ) ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/gemini review')) ||
         github.event_name == 'workflow_dispatch'
       )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
-      issues: read
       pull-requests: read
     outputs:
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       should_review: ${{ steps.resolve.outputs.should_review }}
     steps:
-      - name: Checkout resolver script from master
+      - name: Checkout resolver scripts from master
         uses: actions/checkout@v7
         with:
           ref: master
@@ -64,14 +69,36 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
+
       - name: Resolve target PR and check eligibility
         id: resolve
         uses: actions/github-script@v9
         env:
           EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           INPUT_PR: ${{ inputs.pr_number }}
+          PR_SIGNAL_PR_NUMBER: ${{ steps.signal.outputs.pr_number }}
+          PR_SIGNAL_ACTION: ${{ steps.signal.outputs.action }}
+          PR_SIGNAL_DRAFT: ${{ steps.signal.outputs.draft }}
         with:
           retries: 3
           script: |

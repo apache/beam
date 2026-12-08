@@ -22,6 +22,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const resolveGeminiReviewPr = require('./resolve_gemini_review_pr.js');
 
+const CONTEXT = { repo: { owner: 'apache', repo: 'beam' } };
+
 function makeCore() {
   const outputs = {};
   const failed = [];
@@ -30,154 +32,126 @@ function makeCore() {
     failed,
     info: () => {},
     warning: () => {},
-    setFailed: (m) => failed.push(m),
+    setFailed: (msg) => failed.push(msg),
     setOutput: (k, v) => {
       outputs[k] = v;
     },
   };
 }
 
-const CONTEXT = { repo: { owner: 'apache', repo: 'beam' } };
-const SHA_1 = '1111111111111111111111111111111111111111';
-
-test('resolveGeminiReviewPr: issue_comment enables review for issue number', async () => {
-  const core = makeCore();
-  const res = await resolveGeminiReviewPr({
+test('resolveGeminiReviewPr: issue_comment and workflow_dispatch enable review directly', async () => {
+  const core1 = makeCore();
+  const res1 = await resolveGeminiReviewPr({
     github: {},
     context: CONTEXT,
-    core,
-    env: { EVENT_NAME: 'issue_comment', ISSUE_NUMBER: '42000' },
+    core: core1,
+    env: { EVENT_NAME: 'issue_comment', ISSUE_NUMBER: '41860' },
   });
-  assert.deepEqual(res, { prNumber: '42000', shouldReview: true });
-  assert.equal(core.outputs.pr_number, '42000');
-  assert.equal(core.outputs.should_review, 'true');
-});
+  assert.deepEqual(res1, { prNumber: '41860', shouldReview: true });
+  assert.equal(core1.outputs.should_review, 'true');
 
-test('resolveGeminiReviewPr: workflow_dispatch enables review for input PR', async () => {
-  const core = makeCore();
-  const res = await resolveGeminiReviewPr({
+  const core2 = makeCore();
+  const res2 = await resolveGeminiReviewPr({
     github: {},
     context: CONTEXT,
-    core,
-    env: { EVENT_NAME: 'workflow_dispatch', INPUT_PR: '42001' },
+    core: core2,
+    env: { EVENT_NAME: 'workflow_dispatch', INPUT_PR: '41893' },
   });
-  assert.deepEqual(res, { prNumber: '42001', shouldReview: true });
+  assert.deepEqual(res2, { prNumber: '41893', shouldReview: true });
+  assert.equal(core2.outputs.should_review, 'true');
 });
 
-test('resolveGeminiReviewPr: workflow_run skips draft PRs', async () => {
-  const github = {
-    rest: {
-      pulls: {
-        list: async () => ({
-          data: [{ number: 100, draft: true, head: { sha: SHA_1 } }],
-        }),
-      },
+test('resolveGeminiReviewPr: workflow_run skips synchronize and draft PRs without API calls', async () => {
+  const core1 = makeCore();
+  const res1 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core1,
+    env: {
+      EVENT_NAME: 'workflow_run',
+      PR_SIGNAL_PR_NUMBER: '101',
+      PR_SIGNAL_ACTION: 'synchronize',
+      PR_SIGNAL_DRAFT: 'false',
     },
+  });
+  assert.deepEqual(res1, { prNumber: '101', shouldReview: false });
+
+  const core2 = makeCore();
+  const res2 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core2,
+    env: {
+      EVENT_NAME: 'workflow_run',
+      PR_SIGNAL_PR_NUMBER: '102',
+      PR_SIGNAL_ACTION: 'opened',
+      PR_SIGNAL_DRAFT: 'true',
+    },
+  });
+  assert.deepEqual(res2, { prNumber: '102', shouldReview: false });
+});
+
+test('resolveGeminiReviewPr: workflow_run enables opened and reopened non-draft PRs', async () => {
+  for (const action of ['opened', 'reopened']) {
+    const core = makeCore();
+    const res = await resolveGeminiReviewPr({
+      github: {},
+      context: CONTEXT,
+      core,
+      env: {
+        EVENT_NAME: 'workflow_run',
+        PR_SIGNAL_PR_NUMBER: '103',
+        PR_SIGNAL_ACTION: action,
+        PR_SIGNAL_DRAFT: 'false',
+      },
+    });
+    assert.deepEqual(res, { prNumber: '103', shouldReview: true });
+  }
+});
+
+test('resolveGeminiReviewPr: workflow_run skips ready_for_review if already reviewed in draft', async () => {
+  const github = {
+    rest: { pulls: { listReviews: 'listReviews' } },
+    paginate: async () => [
+      {
+        user: { login: 'github-actions[bot]' },
+        body: 'Review summary — re-run with `/gemini review`',
+      },
+    ],
   };
+
   const core = makeCore();
   const res = await resolveGeminiReviewPr({
     github,
     context: CONTEXT,
     core,
-    env: { EVENT_NAME: 'workflow_run', HEAD_SHA: SHA_1 },
+    env: {
+      EVENT_NAME: 'workflow_run',
+      PR_SIGNAL_PR_NUMBER: '104',
+      PR_SIGNAL_ACTION: 'ready_for_review',
+      PR_SIGNAL_DRAFT: 'false',
+    },
   });
-  assert.deepEqual(res, { prNumber: '100', shouldReview: false });
-  assert.equal(core.outputs.should_review, 'false');
+  assert.deepEqual(res, { prNumber: '104', shouldReview: false });
 });
 
-test('resolveGeminiReviewPr: workflow_run enables review for non-draft PR without prior Gemini review', async () => {
+test('resolveGeminiReviewPr: workflow_run reviews ready_for_review if not reviewed in draft', async () => {
   const github = {
-    rest: {
-      pulls: {
-        list: async () => ({
-          data: [{ number: 101, draft: false, head: { sha: SHA_1 } }],
-        }),
-        listReviews: 'listReviews',
-      },
-    },
+    rest: { pulls: { listReviews: 'listReviews' } },
     paginate: async () => [],
   };
-  const core = makeCore();
-  const res = await resolveGeminiReviewPr({
-    github,
-    context: CONTEXT,
-    core,
-    env: { EVENT_NAME: 'workflow_run', HEAD_SHA: SHA_1 },
-  });
-  assert.deepEqual(res, { prNumber: '101', shouldReview: true });
-});
 
-test('resolveGeminiReviewPr: workflow_run skips already-reviewed PR on synchronize/review_requested', async () => {
-  const github = {
-    rest: {
-      pulls: {
-        list: async () => ({
-          data: [{ number: 102, draft: false, head: { sha: SHA_1 } }],
-        }),
-        listReviews: 'listReviews',
-      },
-      issues: {
-        listEvents: 'listEvents',
-      },
-    },
-    paginate: async (endpoint) => {
-      if (endpoint === 'listReviews') {
-        return [
-          {
-            user: { login: 'github-actions[bot]' },
-            body: 'Review summary...\nComment `/gemini review` to re-run.',
-            submitted_at: '2026-12-08T20:00:00Z',
-          },
-        ];
-      }
-      return [];
-    },
-  };
   const core = makeCore();
   const res = await resolveGeminiReviewPr({
     github,
     context: CONTEXT,
     core,
-    env: { EVENT_NAME: 'workflow_run', HEAD_SHA: SHA_1 },
-  });
-  assert.deepEqual(res, { prNumber: '102', shouldReview: false });
-});
-
-test('resolveGeminiReviewPr: workflow_run re-reviews PR if reopened after last Gemini review', async () => {
-  const github = {
-    rest: {
-      pulls: {
-        list: async () => ({
-          data: [{ number: 103, draft: false, head: { sha: SHA_1 } }],
-        }),
-        listReviews: 'listReviews',
-      },
-      issues: {
-        listEvents: 'listEvents',
-      },
+    env: {
+      EVENT_NAME: 'workflow_run',
+      PR_SIGNAL_PR_NUMBER: '105',
+      PR_SIGNAL_ACTION: 'ready_for_review',
+      PR_SIGNAL_DRAFT: 'false',
     },
-    paginate: async (endpoint) => {
-      if (endpoint === 'listReviews') {
-        return [
-          {
-            user: { login: 'github-actions[bot]' },
-            body: 'Review summary...\nComment `/gemini review` to re-run.',
-            submitted_at: '2026-12-08T18:00:00Z',
-          },
-        ];
-      }
-      if (endpoint === 'listEvents') {
-        return [{ event: 'reopened', created_at: '2026-12-08T20:00:00Z' }];
-      }
-      return [];
-    },
-  };
-  const core = makeCore();
-  const res = await resolveGeminiReviewPr({
-    github,
-    context: CONTEXT,
-    core,
-    env: { EVENT_NAME: 'workflow_run', HEAD_SHA: SHA_1 },
   });
-  assert.deepEqual(res, { prNumber: '103', shouldReview: true });
+  assert.deepEqual(res, { prNumber: '105', shouldReview: true });
 });
