@@ -93,9 +93,11 @@ public class JavaRowUdf implements Serializable {
     public abstract String getPath();
 
     @SchemaFieldDescription(
-        "Fully qualified name of either a class implementing Function<Row, T> (e.g. com.pkg.MyFunction), "
+        "Fully qualified name of either a class implementing Function<Row, T> "
+            + "(e.g. com.pkg.MyFunction), "
             + "or a method taking a single Row argument (e.g. com.pkg.MyClass::methodName). "
-            + "If a method is passed, it must either be static or belong to a class with a public nullary constructor.")
+            + "If a method is passed, it must either be static or belong to a class with a "
+            + "public nullary constructor.")
     @Nullable
     public abstract String getName();
 
