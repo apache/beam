@@ -33,6 +33,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -47,6 +48,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
@@ -73,6 +75,10 @@ import org.junit.runners.JUnit4;
 /** Test class for {@link IcebergUtils}. */
 @RunWith(Enclosed.class)
 public class IcebergUtilsTest {
+  private static final Schema.FieldType TIMESTAMP_NANOS =
+      Schema.FieldType.logicalType(Timestamp.NANOS);
+  private static final Schema.FieldType DATETIME_NANOS =
+      Schema.FieldType.logicalType(org.apache.beam.sdk.schemas.logicaltypes.DateTime.NANOS);
 
   @RunWith(JUnit4.class)
   public static class TableIdentifierTests {
@@ -381,6 +387,72 @@ public class IcebergUtilsTest {
             DateTimeParseException.class,
             () -> toIcebergRecord(Types.TimestampType.withZone(), val));
       }
+    }
+
+    @Test
+    public void testTimestampNanos() {
+      OffsetDateTime nanos = OffsetDateTime.parse("2024-10-08T13:18:20.123456789Z");
+      LocalDateTime localNanos = nanos.toLocalDateTime();
+      Type timestamptzNs = Types.TimestampNanoType.withZone();
+      Type timestampNs = Types.TimestampNanoType.withoutZone();
+
+      // either nanos type keeps every digit, in either column
+      checkRowValueToRecordValue(TIMESTAMP_NANOS, nanos.toInstant(), timestamptzNs, nanos);
+      checkRowValueToRecordValue(TIMESTAMP_NANOS, nanos.toInstant(), timestampNs, localNanos);
+      checkRowValueToRecordValue(DATETIME_NANOS, localNanos, timestampNs, localNanos);
+      checkRowValueToRecordValue(DATETIME_NANOS, localNanos, timestamptzNs, nanos);
+      checkRowValueToRecordValue(
+          Schema.FieldType.STRING, "2024-10-08T13:18:20.123456789", timestampNs, localNanos);
+
+      // a micros type
+      checkRowValueToRecordValue(
+          Schema.FieldType.logicalType(SqlTypes.DATETIME),
+          localNanos.withNano(123_456_000),
+          timestamptzNs,
+          nanos.withNano(123_456_000));
+
+      // INT64 means micros, which a nanos column doesn't take
+      UnsupportedOperationException int64 =
+          assertThrows(
+              UnsupportedOperationException.class,
+              () -> checkRowValueToRecordValue(Schema.FieldType.INT64, 1L, timestampNs, null));
+      assertEquals(
+          "Cannot write field 'v': INT64 values are not supported for Iceberg type timestamp_ns. "
+              + "Use a timestamp type such as Timestamp.NANOS.",
+          int64.getMessage());
+
+      // a value outside the nanos range fails instead of wrapping, also inside a list
+      Instant max = Instant.parse("2262-04-11T23:47:16.854775807Z");
+      Instant min = Instant.parse("1677-09-21T00:12:43.145224192Z");
+      checkRowValueToRecordValue(TIMESTAMP_NANOS, max, timestamptzNs, max.atOffset(ZoneOffset.UTC));
+      checkRowValueToRecordValue(TIMESTAMP_NANOS, min, timestamptzNs, min.atOffset(ZoneOffset.UTC));
+      IllegalArgumentException outOfRange =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  checkRowValueToRecordValue(
+                      TIMESTAMP_NANOS, max.plusNanos(1), timestamptzNs, null));
+      assertEquals(
+          "Cannot write field 'v': 2262-04-11T23:47:16.854775808Z is outside the range of Iceberg"
+              + " type timestamptz_ns, 1677-09-21T00:12:43.145224192Z to"
+              + " 2262-04-11T23:47:16.854775807Z.",
+          outOfRange.getMessage());
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              checkRowValueToRecordValue(
+                  Schema.FieldType.array(DATETIME_NANOS),
+                  Arrays.asList(LocalDateTime.ofInstant(min.minusNanos(1), ZoneOffset.UTC)),
+                  Types.ListType.ofRequired(1, timestampNs),
+                  null));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              checkRowValueToRecordValue(
+                  Schema.FieldType.STRING,
+                  "2262-04-11T23:47:16.854775808 UTC",
+                  timestamptzNs,
+                  null));
     }
 
     @Test
@@ -703,6 +775,21 @@ public class IcebergUtilsTest {
     }
 
     @Test
+    public void testTimestampNanos() {
+      OffsetDateTime nanos = OffsetDateTime.parse("2024-10-08T13:18:20.123456789Z");
+      // a Long, such as an identity partition value or a key bound, is nanos too
+      long nanosLong = DateTimeUtil.nanosFromTimestamptz(nanos);
+      for (Object value : Arrays.asList(nanos, nanosLong)) {
+        checkRecordValueToRowValue(
+            Types.TimestampNanoType.withZone(), value, TIMESTAMP_NANOS, nanos.toInstant());
+      }
+      for (Object value : Arrays.asList(nanos.toLocalDateTime(), nanosLong)) {
+        checkRecordValueToRowValue(
+            Types.TimestampNanoType.withoutZone(), value, DATETIME_NANOS, nanos.toLocalDateTime());
+      }
+    }
+
+    @Test
     public void testUpdateCompatibilityVersionGatesTimestamptzMapping() {
       org.apache.iceberg.Schema icebergSchema =
           new org.apache.iceberg.Schema(required(0, "ts", Types.TimestampType.withZone()));
@@ -742,9 +829,11 @@ public class IcebergUtilsTest {
       ByteBuffer binary = ByteBuffer.wrap(new byte[] {1, 2, 3});
       UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
       OffsetDateTime timestamptz = OffsetDateTime.parse("9999-12-31T23:59:59.123456Z");
+      OffsetDateTime nanos = OffsetDateTime.parse("2024-10-08T13:18:20.123456789Z");
       Type binaryType = Types.BinaryType.get();
       Type uuidType = Types.UUIDType.get();
       Type timestamptzType = Types.TimestampType.withZone();
+      Type timestampNsType = Types.TimestampNanoType.withoutZone();
       Type stringType = Types.StringType.get();
       Types.StructType structType = Types.StructType.of(required(1, "uuid", uuidType));
       Record struct = GenericRecord.create(structType).copy("uuid", uuid);
@@ -761,6 +850,12 @@ public class IcebergUtilsTest {
               .put(
                   Types.MapType.ofRequired(2, 3, timestamptzType, timestamptzType),
                   ImmutableMap.of(timestamptz, timestamptz))
+              .put(
+                  Types.ListType.ofRequired(2, Types.TimestampNanoType.withZone()),
+                  Arrays.asList(nanos))
+              .put(
+                  Types.MapType.ofRequired(2, 3, timestampNsType, timestampNsType),
+                  ImmutableMap.of(nanos.toLocalDateTime(), nanos.toLocalDateTime()))
               .put(
                   Types.ListType.ofRequired(2, Types.ListType.ofRequired(3, structType)),
                   Arrays.asList(Arrays.asList(struct)))
@@ -1073,7 +1168,36 @@ public class IcebergUtilsTest {
               new BeamFieldTypeTestCase(10, Schema.FieldType.FLOAT, 9, Types.FloatType.get()),
               new BeamFieldTypeTestCase(7, Schema.FieldType.DOUBLE, 6, Types.DoubleType.get()),
               new BeamFieldTypeTestCase(11, Schema.FieldType.STRING, 10, Types.StringType.get()),
-              new BeamFieldTypeTestCase(15, Schema.FieldType.BYTES, 14, Types.BinaryType.get()));
+              new BeamFieldTypeTestCase(15, Schema.FieldType.BYTES, 14, Types.BinaryType.get()),
+              // as in Flink, precision 7 to 9 creates a nanos column, and 0 to 6 a micros one
+              new BeamFieldTypeTestCase(
+                  1,
+                  Schema.FieldType.logicalType(Timestamp.MILLIS),
+                  0,
+                  Types.TimestampType.withZone()),
+              new BeamFieldTypeTestCase(
+                  1,
+                  Schema.FieldType.logicalType(Timestamp.of(7)),
+                  0,
+                  Types.TimestampNanoType.withZone()),
+              new BeamFieldTypeTestCase(
+                  1,
+                  Schema.FieldType.logicalType(
+                      org.apache.beam.sdk.schemas.logicaltypes.DateTime.MILLIS),
+                  0,
+                  Types.TimestampType.withoutZone()),
+              new BeamFieldTypeTestCase(
+                  1,
+                  Schema.FieldType.logicalType(
+                      org.apache.beam.sdk.schemas.logicaltypes.DateTime.of(7)),
+                  0,
+                  Types.TimestampNanoType.withoutZone()),
+              // POJO java.time.Instant fields
+              new BeamFieldTypeTestCase(
+                  1,
+                  Schema.FieldType.logicalType(new NanosInstant()),
+                  0,
+                  Types.TimestampNanoType.withZone()));
 
       checkTypes(primitives);
     }
@@ -1151,7 +1275,7 @@ public class IcebergUtilsTest {
               new BeamFieldTypeTestCase(
                   1,
                   Schema.FieldType.row(BEAM_SCHEMA_PRIMITIVE),
-                  11,
+                  13,
                   Types.StructType.of(ICEBERG_SCHEMA_PRIMITIVE.columns())),
               new BeamFieldTypeTestCase(
                   15,
@@ -1267,6 +1391,8 @@ public class IcebergUtilsTest {
             .addLogicalTypeField("datetime", SqlTypes.DATETIME)
             .addLogicalTypeField("time", SqlTypes.TIME)
             .addLogicalTypeField("date", SqlTypes.DATE)
+            .addField("datetime_tz_ns", TIMESTAMP_NANOS)
+            .addField("datetime_ns", DATETIME_NANOS)
             .build();
 
     static final org.apache.iceberg.Schema ICEBERG_SCHEMA_PRIMITIVE =
@@ -1281,7 +1407,9 @@ public class IcebergUtilsTest {
             required(8, "datetime_tz", Types.TimestampType.withZone()),
             required(9, "datetime", Types.TimestampType.withoutZone()),
             required(10, "time", Types.TimeType.get()),
-            required(11, "date", Types.DateType.get()));
+            required(11, "date", Types.DateType.get()),
+            required(12, "datetime_tz_ns", Types.TimestampNanoType.withZone()),
+            required(13, "datetime_ns", Types.TimestampNanoType.withoutZone()));
 
     @Test
     public void testPrimitiveBeamSchemaToIcebergSchema() {

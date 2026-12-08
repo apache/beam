@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.iceberg.cdc;
 import static org.junit.Assert.assertEquals;
 
 import java.io.IOException;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
@@ -27,6 +28,7 @@ import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
+import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
@@ -34,6 +36,7 @@ import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.GenericRecord;
@@ -390,6 +393,45 @@ public class CdcReadUtilsTest {
         idsOf(CdcReadUtils.changelogRecordsForTask(task, table, scanConfig(table, tableId), true)));
   }
 
+  /**
+   * Iceberg reads a Long literal on a nanos column as micros, so the pushed down IN can't use one.
+   */
+  @Test
+  public void deletedRowsPushesDownNanosEqualityDeletes() throws IOException {
+    TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.required(2, "ts", Types.TimestampNanoType.withZone())),
+            ImmutableSet.of(2));
+    Table table =
+        warehouse.createTable(
+            tableId, schema, null, ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    OffsetDateTime ts = OffsetDateTime.parse("2024-01-01T00:00:00.123456789Z");
+    DataFile dataFile =
+        warehouse.writeRecords(
+            "cdc-nanos-eq.parquet",
+            schema,
+            ImmutableList.of(
+                TestFixtures.createRecord(schema, ImmutableMap.of("id", 0L, "ts", ts)),
+                TestFixtures.createRecord(
+                    schema, ImmutableMap.of("id", 1L, "ts", ts.plusNanos(1)))));
+    DeleteFile equalityDelete =
+        writeEqualityDelete(table, dataFile, "cdc-nanos-eq-delete.parquet", "ts", ts);
+    SerializableChangelogTask task =
+        task(
+            SerializableChangelogTask.Type.DELETED_ROWS,
+            dataFile,
+            ImmutableList.of(equalityDelete),
+            ImmutableList.of(),
+            table);
+
+    assertEquals(
+        ImmutableList.of(0L),
+        idsOf(CdcReadUtils.changelogRecordsForTask(task, table, scanConfig(table, tableId), true)));
+  }
+
   private static Record record(long id, String data) {
     GenericRecord record = GenericRecord.create(CDC_SCHEMA);
     record.setField("id", id);
@@ -424,10 +466,16 @@ public class CdcReadUtilsTest {
 
   private static DeleteFile writeEqualityDelete(
       Table table, DataFile dataFile, String filename, @Nullable String data) throws IOException {
-    org.apache.iceberg.Schema deleteSchema = table.schema().select("data");
+    return writeEqualityDelete(table, dataFile, filename, "data", data);
+  }
+
+  private static DeleteFile writeEqualityDelete(
+      Table table, DataFile dataFile, String filename, String column, @Nullable Object value)
+      throws IOException {
+    org.apache.iceberg.Schema deleteSchema = table.schema().select(column);
     GenericFileWriterFactory appenderFactory =
         new GenericFileWriterFactory.Builder(table)
-            .equalityFieldIds(new int[] {2})
+            .equalityFieldIds(new int[] {table.schema().findField(column).fieldId()})
             .equalityDeleteRowSchema(deleteSchema)
             .build();
     EqualityDeleteWriter<Record> writer =
@@ -438,7 +486,7 @@ public class CdcReadUtilsTest {
             null);
     try (writer) {
       GenericRecord deleteRecord = GenericRecord.create(deleteSchema);
-      deleteRecord.setField("data", data);
+      deleteRecord.setField(column, value);
       writer.write(deleteRecord);
     }
     return writer.toDeleteFile();

@@ -123,6 +123,7 @@
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
 * (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
 * (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
+* [Iceberg Java] Adds v3 nanosecond timestamps: `timestamptz_ns` (as `Timestamp.NANOS` or `Timestamp.of(7-9)`) and `timestamp_ns` (as `DateTime.NANOS` or `DateTime.of(7-9)`) ([#41912](https://github.com/apache/beam/pull/41912)).
 
 ### Performance
 
@@ -144,6 +145,7 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 * (Java) Flink runner: batch pipelines now assign source splits to readers statically by default instead of lazily. Set `--sourceStaticSplitThresholdMb=0` to restore lazy assignment ([#40607](https://github.com/apache/beam/issues/40607)).
 * (Python) Datatable support in the XGBoost model handler has been removed. ([#41586](https://github.com/apache/beam/issues/41586)).
+* (Java) IcebergIO AddFiles follows Iceberg 1.12 on Parquet `TIMESTAMP(NANOS)` files: a column it creates from one is `timestamp_ns` or `timestamptz_ns`, which needs `format-version` 3, and with schema evolution such a file conflicts with an existing `timestamp` or `timestamptz` column ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
 * (Python) RAG `HuggingfaceImageEmbeddings` now accepts only image bytes or remote URIs (for example `gs://`) by default. Set `allow_local_paths=True` to read local file paths ([#PRNUM](https://github.com/apache/beam/pull/PRNUM)).
@@ -210,6 +212,7 @@
 * (Python) An unknown pipeline option is no longer given the value of a later argument that does not directly follow it, which made `Pipeline.run()` and `get_all_options(retain_unknown_options=True)` fail with `expected one argument` for flags like `--unknown_flag --job_name=foo bar` ([#22434](https://github.com/apache/beam/issues/22434)).
 * (Python) Fixed `WriteToJson` silently rounding floats to 10 decimal places: it now defaults pandas' `double_precision` to 15, so values such as `0.1234567890123` and `1e-11` are written correctly. Floats that need 16-17 significant digits may still be rounded ([#41102](https://github.com/apache/beam/issues/41102)).
 * (Java) [IcebergIO] Writes that use the side input table cache now preserve vended storage credentials instead of default to worker credentials ([#41248](https://github.com/apache/beam/issues/41248)).
+* (Java) Fixed IcebergIO's `filter` truncating a value more precise than a microsecond, such as `ts < '2025-05-03T10:30:05.123456789'`, on a `timestamp` or `timestamptz` column, which could return the wrong rows. The comparison is now exact ([#41912](https://github.com/apache/beam/pull/41912)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) Fixed the DataFrame API losing the names of the group keys in the index of `groupby(...).describe()`, so that the result can be converted with `to_pcollection(..., include_indexes=True)` ([#20967](https://github.com/apache/beam/issues/20967)).
 * (Python) Fixed `to_pcollection` failing with a `TypeError` on the result of a DataFrame `groupby(...).skew()` over integer or boolean columns, whose schema was inferred as integer although the result is a float ([#41305](https://github.com/apache/beam/issues/41305)).

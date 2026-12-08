@@ -39,6 +39,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SingleValueParser;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.data.GenericDataUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
 import org.apache.iceberg.types.Type;
@@ -221,8 +222,13 @@ class PartitionUtils {
     for (int pos = 0; pos < fields.size(); pos += 1) {
       PartitionField field = fields.get(pos);
       if (field.transform().isIdentity()) {
+        Type type = partitionFields.get(pos).type();
+        Object value = partitionData.get(pos, Object.class);
+        // convertConstant has no nanos case, and filters fail on the Long it leaves
         Object converted =
-            convertConstant(partitionFields.get(pos).type(), partitionData.get(pos, Object.class));
+            type.typeId() == Type.TypeID.TIMESTAMP_NANO
+                ? GenericDataUtil.internalToGeneric(type, value)
+                : convertConstant(type, value);
         idToConstant.put(field.sourceId(), converted);
       }
     }

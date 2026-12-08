@@ -37,10 +37,14 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
@@ -393,6 +397,51 @@ public class AddFilesMetricsTest {
     pipeline.run().waitUntilFinish();
 
     assertEquals(EPOCH_DAY, onlyPartitionValue());
+  }
+
+  /** A NANOS file under nanos columns reads back through Beam at full precision. */
+  @Test
+  public void testNanosFileReadsBackUnderNanosColumns() throws IOException {
+    Schema schema =
+        new Schema(
+            Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "ts", Types.TimestampNanoType.withZone()),
+            Types.NestedField.optional(3, "local", Types.TimestampNanoType.withoutZone()));
+    catalog.createTable(
+        tableId,
+        schema,
+        PartitionSpec.builderFor(schema).identity("ts").build(),
+        ImmutableMap.of("format-version", "3", "write.metadata.metrics.default", "full"));
+    PrimitiveType localNanos =
+        column(
+            "local",
+            PrimitiveTypeName.INT64,
+            LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.NANOS));
+    long nanos = EPOCH_SECONDS * 1_000_000_000L + 123_456_789L;
+    String file =
+        files.write(
+            "nanos.parquet",
+            true,
+            Arrays.asList(ID, TS_NANOS, localNanos),
+            row(1, nanos, nanos + 1),
+            row(2, nanos, nanos - 1));
+
+    expectNoErrors(register(file));
+    pipeline.run().waitUntilFinish();
+
+    Pipeline read = Pipeline.create();
+    org.apache.beam.sdk.schemas.Schema beamSchema =
+        IcebergUtils.icebergSchemaToBeamSchema(catalog.loadTable(tableId).schema());
+    Instant ts = Instant.ofEpochSecond(EPOCH_SECONDS, 123_456_789L);
+    PAssert.that(read.apply(IcebergIO.readRows(catalogConfig).from(tableId)))
+        .containsInAnyOrder(
+            Row.withSchema(beamSchema)
+                .addValues(1, ts, LocalDateTime.ofInstant(ts.plusNanos(1), ZoneOffset.UTC))
+                .build(),
+            Row.withSchema(beamSchema)
+                .addValues(2, ts, LocalDateTime.ofInstant(ts.minusNanos(1), ZoneOffset.UTC))
+                .build());
+    read.run().waitUntilFinish();
   }
 
   @Test

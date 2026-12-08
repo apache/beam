@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.iceberg;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_TIME;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import java.math.BigDecimal;
@@ -29,6 +30,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -57,6 +59,8 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -299,7 +303,12 @@ public class FilterUtils {
     List<Object> values =
         list.stream()
             .map(o -> convertLiteral((SqlLiteral) o, name, type))
+            // no row equals a value finer than its column
+            .filter(v -> !isFinerThanMicros(type, v))
             .collect(Collectors.toList());
+    if (values.isEmpty()) {
+      return op == Operation.IN ? Expressions.alwaysFalse() : Expressions.alwaysTrue();
+    }
     return op == Operation.IN ? Expressions.in(name, values) : Expressions.notIn(name, values);
   }
 
@@ -321,16 +330,50 @@ public class FilterUtils {
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) right, name, type);
-      return convertLR.apply(name, value);
+      return roundToMicros(convertLR.apply(name, value), type, value);
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
       String caseInsensitiveName = getFieldName((SqlIdentifier) right);
       Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) left, name, type);
-      return convertRL.apply(name, value);
+      return roundToMicros(convertRL.apply(name, value), type, value);
     } else {
       throw new IllegalArgumentException("Unsupported operands for expression: " + call);
+    }
+  }
+
+  /** Whether {@code value} is a nanos literal for a micros column, which can't hold it. */
+  private static boolean isFinerThanMicros(TypeID type, Object value) {
+    return type == TypeID.TIMESTAMP && value instanceof Literal;
+  }
+
+  /**
+   * Rounds a finer value to the neighboring microsecond that keeps the same rows, since the column
+   * holds nothing between the two. No row equals the value, and every row differs from it, null
+   * ones included as with {@code notEqual}.
+   */
+  private static Expression roundToMicros(Expression comparison, TypeID type, Object value) {
+    if (!isFinerThanMicros(type, value)) {
+      return comparison;
+    }
+    String name = ((UnboundPredicate<?>) comparison).ref().name();
+    long below = Math.floorDiv((Long) checkStateNotNull(((Literal<?>) value).value()), 1000L);
+    switch (comparison.op()) {
+      case LT:
+        return Expressions.lessThan(name, below + 1);
+      case LT_EQ:
+        return Expressions.lessThanOrEqual(name, below);
+      case GT:
+        return Expressions.greaterThan(name, below);
+      case GT_EQ:
+        return Expressions.greaterThanOrEqual(name, below + 1);
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalStateException("Unexpected comparison: " + comparison);
     }
   }
 
@@ -374,6 +417,7 @@ public class FilterUtils {
         }
         return DateTimeUtil.microsFromTime(time);
       case TIMESTAMP:
+      case TIMESTAMP_NANO:
         LocalDateTime datetime;
         if (SqlTypeName.STRING_TYPES.contains(typeName) || SqlTypeName.UNKNOWN.equals(typeName)) {
           String value = literal.getValueAs(String.class);
@@ -386,6 +430,14 @@ public class FilterUtils {
           datetime = getLocalDateTime(timestampString.toString());
         } else {
           throw new IllegalArgumentException("Unexpected timestamp type: " + literal.getTypeName());
+        }
+        if (type == TypeID.TIMESTAMP_NANO) {
+          // a Long literal on a nanos column would read as micros
+          return Expressions.nanos(DateTimeUtil.nanosFromTimestamp(datetime));
+        }
+        if (!datetime.truncatedTo(ChronoUnit.MICROS).equals(datetime)) {
+          // finer than the column, so callers round it by operator (see isFinerThanMicros)
+          return Expressions.nanos(DateTimeUtil.nanosFromTimestamp(datetime));
         }
         return DateTimeUtil.microsFromTimestamp(datetime);
       default:

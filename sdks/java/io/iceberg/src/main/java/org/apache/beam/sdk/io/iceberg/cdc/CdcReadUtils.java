@@ -53,6 +53,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.ParquetMetricsRowGroupFilter;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.NaNUtil;
@@ -541,6 +542,8 @@ public final class CdcReadUtils {
     if (set.size() > IN_PREDICATE_LIMIT) {
       return EqualityPushdownResult.notApplicable(preloadedSets);
     }
+    // Iceberg reads a Long literal on a nanos column as micros
+    boolean nanos = field.type().typeId() == Type.TypeID.TIMESTAMP_NANO;
     List<Object> values = new ArrayList<>(set.size());
     for (StructLike s : set) {
       @Nullable Object v = accessor.get(s);
@@ -548,7 +551,7 @@ public final class CdcReadUtils {
         // IN-expressions can't match nulls or NaNs. pushing down would drop those deletions.
         return EqualityPushdownResult.notApplicable(preloadedSets);
       }
-      values.add(v);
+      values.add(nanos ? Expressions.nanos((Long) v) : v);
     }
     if (values.isEmpty()) {
       return EqualityPushdownResult.notApplicable(preloadedSets);
