@@ -259,6 +259,24 @@ message LogicalTypes {
     //     precision, a value can have any digits.
     DATETIME = 10 [(org.apache.beam.model.pipeline.v1.beam_urn) =
       "beam:logical_type:datetime:v1"];
+
+    // A URN for Geometry type
+    //   - Representation type: BYTES
+    //   - Argument type: STRING, the coordinate reference system (CRS), such
+    //     as "OGC:CRS84". It's always set.
+    //     A geometry in ISO well-known binary (WKB). Its edges are straight
+    //     lines in the CRS's coordinates.
+    GEOMETRY = 11 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:geometry:v1"];
+
+    // A URN for Geography type
+    //   - Representation type: BYTES
+    //   - Argument type: STRING, the coordinate reference system (CRS), such
+    //     as "OGC:CRS84". It's always set and has no comma.
+    //     A geography in ISO well-known binary (WKB). Its edges are
+    //     great-circle arcs on a sphere.
+    GEOGRAPHY = 12 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:geography:v1"];
   }
 }
 
