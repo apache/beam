@@ -578,6 +578,31 @@ public class ParDoTest implements Serializable {
     }
 
     @Test
+    public void testTimerDoFnDisplayData() {
+      DoFn<KV<String, String>, String> fn =
+          new DoFn<KV<String, String>, String>() {
+            @TimerId("timer")
+            private final TimerSpec timer = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+            @ProcessElement
+            public void processElement(ProcessContext c) {}
+
+            @OnTimer("timer")
+            public void onTimer() {}
+          };
+
+      DisplayData displayData = DisplayData.from(ParDo.of(fn));
+      assertThat(
+          displayData,
+          hasDisplayItem(
+              allOf(
+                  hasKey("timer_timer"),
+                  hasType(DisplayData.Type.STRING),
+                  hasValue("Timer"),
+                  hasLabel("Timer \"timer\""))));
+    }
+
+    @Test
     public void testRejectsWrongWindowType() {
 
       thrown.expect(IllegalArgumentException.class);

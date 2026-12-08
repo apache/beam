@@ -1078,8 +1078,16 @@ public class ParDo {
       DoFn<?, ?> fn,
       DisplayData.ItemSpec<? extends Class<?>> fnDisplayData) {
     builder.include("fn", fn).add(fnDisplayData);
-    for (DoFnSignature.StateDeclaration stateDeclaration :
-        DoFnSignatures.signatureForDoFn(fn).stateDeclarations().values()) {
+    DoFnSignature signature = DoFnSignatures.signatureForDoFn(fn);
+    for (DoFnSignature.TimerDeclaration timerDeclaration : signature.timerDeclarations().values()) {
+      builder.add(
+          DisplayData.item("timer_" + timerDeclaration.id(), "Timer")
+              .withLabel("Timer \"" + timerDeclaration.id() + "\""));
+    }
+    if (signature.processElement().isSplittable()) {
+      builder.add(DisplayData.item("splittable", true).withLabel("Splittable DoFn"));
+    }
+    for (DoFnSignature.StateDeclaration stateDeclaration : signature.stateDeclarations().values()) {
       try {
         StateSpec<?> stateSpec = (StateSpec<?>) stateDeclaration.field().get(fn);
         builder.add(
