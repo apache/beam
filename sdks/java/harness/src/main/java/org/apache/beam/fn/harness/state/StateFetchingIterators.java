@@ -683,7 +683,7 @@ public class StateFetchingIterators {
                   && Objects.equals(
                       nextToken,
                       existing.getBlocks().get(existing.getBlocks().size() - 1).getNextToken())) {
-                List<Block<T>> newBlocks = new ArrayList<>(currentBlockIndex + 1);
+                List<Block<T>> newBlocks = new ArrayList<>(existing.getBlocks().size() + 1);
                 newBlocks.addAll(existing.getBlocks());
                 newBlocks.add(currentBlock);
                 cache.put(IterableCacheKey.INSTANCE, new BlocksPrefix<>(newBlocks));
@@ -759,7 +759,10 @@ public class StateFetchingIterators {
         return;
       }
       this.continuationToken = continuationToken;
-      this.prefetchedResponse = null;
+      if (this.prefetchedResponse != null) {
+        this.prefetchedResponse.cancel(true);
+        this.prefetchedResponse = null;
+      }
     }
 
     @Override
