@@ -170,6 +170,7 @@
 
 ## Bugfixes
 
+* (Java) Fixed `DatastoreV1` `Write`/`DeleteEntity`/`DeleteKey` silently dropping the configured `databaseId` when any builder method was chained after `withDatabaseId()`, so mutations targeted the default database ([#41956](https://github.com/apache/beam/pull/41956)).
 * [Beam SQL] Fixed host lookups failing on Java 18+ when the Beam SQL JDBC JAR is used directly ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) failing or reading a bogus range when the partition column is empty or all NULL. Rows whose partition column is NULL can now be read in Java with `withIncludeNullPartitionColumn(true)` ([#41843](https://github.com/apache/beam/issues/41843)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
