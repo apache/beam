@@ -31,10 +31,19 @@ import java.io.Serializable;
 import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
+import org.apache.beam.sdk.coders.SerializableCoder;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.junit.Test;
 import software.amazon.awssdk.services.kinesis.model.ShardIteratorType;
 
 public class KinesisReaderCheckpointTest {
+
+  /**
+   * Checkpoint serialized with Beam's legacy vendored Guava ({@code
+   * org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList$SerializedForm}).
+   */
+  private static final String VENDORED_GUAVA_SERIALIZED_CHECKPOINT =
+      "rO0ABXNyADtvcmcuYXBhY2hlLmJlYW0uc2RrLmlvLmF3czIua2luZXNpcy5LaW5lc2lzUmVhZGVyQ2hlY2twb2ludKHLb3bO/6XJAgABTAAQc2hhcmRDaGVja3BvaW50c3QAEExqYXZhL3V0aWwvTGlzdDt4cHNyAF9vcmcuYXBhY2hlLmJlYW0udmVuZG9yLmd1YXZhLnYzMl8xXzJfanJlLmNvbS5nb29nbGUuY29tbW9uLmNvbGxlY3QuSW1tdXRhYmxlTGlzdCRTZXJpYWxpemVkRm9ybQAAAAAAAAAAAgABWwAIZWxlbWVudHN0ABNbTGphdmEvbGFuZy9PYmplY3Q7eHB1cgATW0xqYXZhLmxhbmcuT2JqZWN0O5DOWJ8QcylsAgAAeHAAAAABc3IAM29yZy5hcGFjaGUuYmVhbS5zZGsuaW8uYXdzMi5raW5lc2lzLlNoYXJkQ2hlY2twb2ludAFv1e9R2rUHAgAGTAAOc2VxdWVuY2VOdW1iZXJ0ABJMamF2YS9sYW5nL1N0cmluZztMAAdzaGFyZElkcQB+AAlMABFzaGFyZEl0ZXJhdG9yVHlwZXQAQUxzb2Z0d2FyZS9hbWF6b24vYXdzc2RrL3NlcnZpY2VzL2tpbmVzaXMvbW9kZWwvU2hhcmRJdGVyYXRvclR5cGU7TAAKc3RyZWFtTmFtZXEAfgAJTAARc3ViU2VxdWVuY2VOdW1iZXJ0ABBMamF2YS9sYW5nL0xvbmc7TAAJdGltZXN0YW1wdAAXTG9yZy9qb2RhL3RpbWUvSW5zdGFudDt4cHQAAjQydAAJc2hhcmQtMDAwfnIAP3NvZnR3YXJlLmFtYXpvbi5hd3NzZGsuc2VydmljZXMua2luZXNpcy5tb2RlbC5TaGFyZEl0ZXJhdG9yVHlwZQAAAAAAAAAAEgAAeHIADmphdmEubGFuZy5FbnVtAAAAAAAAAAASAAB4cHQAFUFGVEVSX1NFUVVFTkNFX05VTUJFUnQACXN0cmVhbS0wMXNyAA5qYXZhLmxhbmcuTG9uZzuL5JDMjyPfAgABSgAFdmFsdWV4cgAQamF2YS5sYW5nLk51bWJlcoaslR0LlOCLAgAAeHAAAAAAAAAADHA=";
 
   /** This was generated manually. */
   private static final String OLDER_VERSION_SERIALIZED_CHECKPOINT =
@@ -92,6 +101,17 @@ public class KinesisReaderCheckpointTest {
               serializedCheckpoint);
       throw new RuntimeException(errorMessage, e);
     }
+
+    SerializableCoder<KinesisReaderCheckpoint> coder =
+        SerializableCoder.of(KinesisReaderCheckpoint.class);
+    assertThat(
+            CoderUtils.decodeFromByteArray(
+                coder, Base64.getDecoder().decode(OLDER_VERSION_SERIALIZED_CHECKPOINT)))
+        .containsExactlyInAnyOrder(shardCheckpoint);
+    assertThat(
+            CoderUtils.decodeFromByteArray(
+                coder, Base64.getDecoder().decode(VENDORED_GUAVA_SERIALIZED_CHECKPOINT)))
+        .containsExactlyInAnyOrder(shardCheckpoint);
   }
 
   private void verifySplitInto(KinesisReaderCheckpoint checkpoint, int size) {

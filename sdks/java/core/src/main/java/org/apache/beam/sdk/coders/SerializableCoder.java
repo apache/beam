@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Method;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
 import org.apache.beam.sdk.PipelineRunner;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -196,7 +198,15 @@ public class SerializableCoder<T extends Serializable> extends CustomCoder<T> {
   @Override
   public T decode(InputStream inStream) throws IOException, CoderException {
     try {
-      ObjectInputStream ois = new ObjectInputStream(inStream);
+      ObjectInputStream ois =
+          new ObjectInputStream(inStream) {
+            @Override
+            protected ObjectStreamClass readClassDescriptor()
+                throws IOException, ClassNotFoundException {
+              return SerializableUtils.unvendorGuavaClassDescriptor(
+                  super.readClassDescriptor(), type.getClassLoader());
+            }
+          };
       return type.cast(ois.readObject());
     } catch (ClassNotFoundException e) {
       throw new CoderException("unable to deserialize record", e);

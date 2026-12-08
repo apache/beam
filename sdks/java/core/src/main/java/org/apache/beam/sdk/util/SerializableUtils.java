@@ -31,9 +31,11 @@ import java.io.ObjectStreamClass;
 import java.io.Serializable;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.xerial.snappy.SnappyInputStream;
 import org.xerial.snappy.SnappyOutputStream;
 
@@ -176,9 +178,37 @@ public class SerializableUtils {
     }
   }
 
+  private static final String VENDORED_GUAVA_PREFIX = "org.apache.beam.vendor.guava.v32_1_2_jre.";
+
+  /**
+   * Remaps an {@link ObjectStreamClass} for a legacy vendored Guava class to the corresponding
+   * unvendored class descriptor for backwards-compatible deserialization.
+   */
+  @Internal
+  public static ObjectStreamClass unvendorGuavaClassDescriptor(
+      ObjectStreamClass desc, @Nullable ClassLoader classLoader) throws ClassNotFoundException {
+    String name = desc.getName();
+    if (name.startsWith(VENDORED_GUAVA_PREFIX)) {
+      ClassLoader loader = classLoader != null ? classLoader : ReflectHelpers.findClassLoader();
+      ObjectStreamClass localDesc =
+          ObjectStreamClass.lookup(
+              Class.forName(name.substring(VENDORED_GUAVA_PREFIX.length()), false, loader));
+      if (localDesc != null) {
+        return localDesc;
+      }
+    }
+    return desc;
+  }
+
   private static final class ContextualObjectInputStream extends ObjectInputStream {
     private ContextualObjectInputStream(final InputStream in) throws IOException {
       super(in);
+    }
+
+    @Override
+    protected ObjectStreamClass readClassDescriptor() throws IOException, ClassNotFoundException {
+      return unvendorGuavaClassDescriptor(
+          super.readClassDescriptor(), ReflectHelpers.findClassLoader());
     }
 
     @Override

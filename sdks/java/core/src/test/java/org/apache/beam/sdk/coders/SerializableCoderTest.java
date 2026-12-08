@@ -23,6 +23,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -31,6 +32,7 @@ import java.io.OutputStream;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -361,5 +363,17 @@ public class SerializableCoderTest implements Serializable {
                 });
 
     coder.encode("", outputStream);
+  }
+
+  @Test
+  public void testDecodeVendoredGuavaImmutableList() throws Exception {
+    // Serialized ImmutableList.of("a", "b") using vendored Guava v32_1_2_jre.
+    byte[] vendoredBytes =
+        Base64.getDecoder()
+            .decode(
+                "rO0ABXNyAF9vcmcuYXBhY2hlLmJlYW0udmVuZG9yLmd1YXZhLnYzMl8xXzJfanJlLmNvbS5nb29nbGUuY29tbW9uLmNvbGxlY3QuSW1tdXRhYmxlTGlzdCRTZXJpYWxpemVkRm9ybQAAAAAAAAAAAgABWwAIZWxlbWVudHN0ABNbTGphdmEvbGFuZy9PYmplY3Q7eHB1cgATW0xqYXZhLmxhbmcuT2JqZWN0O5DOWJ8QcylsAgAAeHAAAAACdAABYXQAAWI=");
+    SerializableCoder<ImmutableList<String>> coder =
+        SerializableCoder.of(new TypeDescriptor<ImmutableList<String>>() {});
+    assertEquals(ImmutableList.of("a", "b"), CoderUtils.decodeFromByteArray(coder, vendoredBytes));
   }
 }

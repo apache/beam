@@ -21,11 +21,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotSame;
 
 import com.google.common.collect.ImmutableList;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.Coder;
@@ -36,6 +38,7 @@ import org.junit.Test;
 import org.junit.rules.ExpectedException;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.xerial.snappy.SnappyOutputStream;
 
 /** Tests for {@link SerializableUtils}. */
 @RunWith(JUnit4.class)
@@ -150,4 +153,20 @@ public class SerializableUtilsTest {
    * SerializableUtilsTest#customClassLoader}.
    */
   public static class Foo implements Serializable {}
+
+  @Test
+  public void testDeserializeVendoredGuavaImmutableList() throws Exception {
+    // Serialized ImmutableList.of("a", "b") using vendored Guava v32_1_2_jre.
+    byte[] vendoredBytes =
+        Base64.getDecoder()
+            .decode(
+                "rO0ABXNyAF9vcmcuYXBhY2hlLmJlYW0udmVuZG9yLmd1YXZhLnYzMl8xXzJfanJlLmNvbS5nb29nbGUuY29tbW9uLmNvbGxlY3QuSW1tdXRhYmxlTGlzdCRTZXJpYWxpemVkRm9ybQAAAAAAAAAAAgABWwAIZWxlbWVudHN0ABNbTGphdmEvbGFuZy9PYmplY3Q7eHB1cgATW0xqYXZhLmxhbmcuT2JqZWN0O5DOWJ8QcylsAgAAeHAAAAACdAABYXQAAWI=");
+    ByteArrayOutputStream snappyOut = new ByteArrayOutputStream();
+    try (SnappyOutputStream sos = new SnappyOutputStream(snappyOut)) {
+      sos.write(vendoredBytes);
+    }
+    assertEquals(
+        ImmutableList.of("a", "b"),
+        SerializableUtils.deserializeFromByteArray(snappyOut.toByteArray(), "vendored guava list"));
+  }
 }
