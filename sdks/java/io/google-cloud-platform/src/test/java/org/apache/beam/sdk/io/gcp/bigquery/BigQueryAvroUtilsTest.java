@@ -379,6 +379,51 @@ public class BigQueryAvroUtilsTest {
     }
 
     {
+      // fixed (GenericData.Fixed)
+      Schema fixedSchema = SchemaBuilder.fixed("uuid").size(16);
+      UUID uuid = UUID.randomUUID();
+      ByteBuffer bb = ByteBuffer.allocate(16);
+      bb.putLong(uuid.getMostSignificantBits());
+      bb.putLong(uuid.getLeastSignificantBits());
+      byte[] bytes = bb.array();
+      GenericData.Fixed fixed = new GenericData.Fixed(fixedSchema, bytes);
+      GenericRecord record =
+          new GenericRecordBuilder(avroSchema(f -> f.type(fixedSchema).noDefault()))
+              .set("value", fixed)
+              .build();
+      TableRow expected = new TableRow().set("value", BaseEncoding.base64().encode(bytes));
+      TableRow row = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+      assertEquals(expected, row);
+      assertEquals(expected, row.clone());
+    }
+
+    {
+      // nullable fixed (GenericData.Fixed)
+      Schema fixedSchema = SchemaBuilder.fixed("uuid").size(16);
+      byte[] bytes = new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+      GenericData.Fixed fixed = new GenericData.Fixed(fixedSchema, bytes);
+      GenericRecord record =
+          new GenericRecordBuilder(
+                  avroSchema(
+                      f ->
+                          f.type()
+                              .unionOf()
+                              .nullType()
+                              .and()
+                              .type(fixedSchema)
+                              .endUnion()
+                              .noDefault()))
+              .set("value", fixed)
+              .build();
+      TableRow expected = new TableRow().set("value", BaseEncoding.base64().encode(bytes));
+      TableRow row = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+      assertEquals(expected, row);
+      assertEquals(expected, row.clone());
+    }
+
+    {
       // null
       GenericRecord record =
           new GenericRecordBuilder(avroSchema(f -> f.type().optional().booleanType())).build();

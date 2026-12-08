@@ -45,6 +45,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.Schema.Field;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
@@ -459,6 +460,9 @@ class BigQueryAvroUtils {
       case FIXED:
         // SQL type BYTES
         // ideally byte[] but TableRowJsonCoder encodes as String
+        if (v instanceof GenericFixed) {
+          return BaseEncoding.base64().encode(((GenericFixed) v).bytes());
+        }
         return BaseEncoding.base64().encode(((ByteBuffer) v).array());
       case RECORD:
         // SQL types RECORD
