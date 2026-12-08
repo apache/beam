@@ -627,6 +627,18 @@ public class StateFetchingIteratorsTest {
       assertEquals(ByteString.copyFromUtf8("value" + 44), byteStrings.next());
     }
 
+    @Test
+    public void testSeekCancelsInFlightPrefetch() throws Exception {
+      CompletableFuture<StateResponse> future = new CompletableFuture<>();
+      BeamFnStateClient fakeStateClient = requestBuilder -> future;
+      LazyBlockingStateFetchingIterator byteStrings =
+          new LazyBlockingStateFetchingIterator(fakeStateClient, StateRequest.getDefaultInstance());
+      byteStrings.prefetch();
+      assertFalse(future.isCancelled());
+      byteStrings.seekToContinuationToken(ByteString.copyFromUtf8("other"));
+      assertTrue(future.isCancelled());
+    }
+
     private void testFetch(ByteString... expected) {
       AtomicInteger callCount = new AtomicInteger();
       BeamFnStateClient fakeStateClient = fakeStateClient(callCount, expected);
