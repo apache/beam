@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This workflow triages pull requests and applies path-based and size labels.
+# This workflow triages pull requests and applies path-based labels.
 # Triggered via workflow_run after "PR Signal" completes (auto-approved every
 # 5 minutes for external fork PRs by approve_pr_signal.yml).
 
@@ -78,15 +78,3 @@ jobs:
           configuration-path: '.github/autolabeler.yml'
           sync-labels: true # Remove labels when matching files are reverted
           pr-number: ${{ steps.resolve-prs.outputs.pr_numbers }}
-
-      - name: Assign labels based on the PR's size
-        if: steps.resolve-prs.outputs.pr_numbers != ''
-        uses: actions/github-script@v9
-        env:
-          PR_NUMBERS: ${{ steps.resolve-prs.outputs.pr_numbers }}
-        with:
-          retries: 3
-          script: |
-            const path = require('path');
-            const assignSizeLabels = require(path.resolve('.test-infra/actions/assign_pr_size_labels.js'));
-            await assignSizeLabels({ github, context, core });
