@@ -29,7 +29,8 @@ export async function processCommand(
   commentAuthor: string,
   commentText: string,
   stateClient: typeof StateClient,
-  reviewerConfig: typeof ReviewerConfig
+  reviewerConfig: typeof ReviewerConfig,
+  pull?: any
 ) {
   // Don't process any commands from our bot.
   if (commentAuthor === BOT_NAME) {
@@ -44,7 +45,13 @@ export async function processCommand(
   if (prState.stopReviewerNotifications) {
     // Notifications stopped, only "allow assign set of reviewers"
     if (commentText.indexOf("assign set of reviewers") > -1) {
-      await assignReviewerSet(payload, pullNumber, stateClient, reviewerConfig);
+      await assignReviewerSet(
+        payload,
+        pullNumber,
+        stateClient,
+        reviewerConfig,
+        pull
+      );
     } else {
       return false;
     }
@@ -57,7 +64,8 @@ export async function processCommand(
         commentAuthor,
         pullNumber,
         stateClient,
-        reviewerConfig
+        reviewerConfig,
+        pull
       );
     } else if (commentText.indexOf("stop reviewer notifications") > -1) {
       await stopReviewerNotifications(
@@ -68,9 +76,15 @@ export async function processCommand(
     } else if (commentText.indexOf("remind me after tests pass") > -1) {
       await remindAfterTestsPass(pullNumber, commentAuthor, stateClient);
     } else if (commentText.indexOf("waiting on author") > -1) {
-      await waitOnAuthor(payload, pullNumber, stateClient);
+      await waitOnAuthor(payload, pullNumber, stateClient, pull);
     } else if (commentText.indexOf("assign set of reviewers") > -1) {
-      await assignReviewerSet(payload, pullNumber, stateClient, reviewerConfig);
+      await assignReviewerSet(
+        payload,
+        pullNumber,
+        stateClient,
+        reviewerConfig,
+        pull
+      );
     } else {
       return false;
     }
@@ -83,7 +97,8 @@ async function assignToNextReviewer(
   commentAuthor: string,
   pullNumber: number,
   stateClient: typeof StateClient,
-  reviewerConfig: typeof ReviewerConfig
+  reviewerConfig: typeof ReviewerConfig,
+  pull?: any
 ) {
   let prState = await stateClient.getPrState(pullNumber);
   let labelOfReviewer = prState.getLabelForReviewer(payload.sender.login);
@@ -126,6 +141,10 @@ async function assignToNextReviewer(
     // Set next action to reviewer
     await github.nextActionReviewers(pullNumber, existingLabels);
     prState.nextAction = "Reviewers";
+    if (pull?.head?.sha) {
+      prState.lastHeadSha = pull.head.sha;
+    }
+    prState.lastActionAt = Date.now();
 
     // Persist state
     await stateClient.writePrState(pullNumber, prState);
@@ -184,12 +203,17 @@ async function remindAfterTestsPass(
 async function waitOnAuthor(
   payload: any,
   pullNumber: number,
-  stateClient: typeof StateClient
+  stateClient: typeof StateClient,
+  pull?: any
 ) {
   const existingLabels = payload.issue?.labels || payload.pull_request?.labels;
   await github.nextActionAuthor(pullNumber, existingLabels);
   let prState = await stateClient.getPrState(pullNumber);
   prState.nextAction = "Author";
+  if (pull?.head?.sha) {
+    prState.lastHeadSha = pull.head.sha;
+  }
+  prState.lastActionAt = Date.now();
   await stateClient.writePrState(pullNumber, prState);
 }
 
@@ -197,7 +221,8 @@ async function assignReviewerSet(
   payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
-  reviewerConfig: typeof ReviewerConfig
+  reviewerConfig: typeof ReviewerConfig,
+  pull?: any
 ) {
   let prState = await stateClient.getPrState(pullNumber);
   if (prState.stopReviewerNotifications) {
@@ -263,8 +288,12 @@ async function assignReviewerSet(
     Object.values(prState.reviewersAssignedForLabels)
   );
 
-  github.nextActionReviewers(pullNumber, existingLabels);
+  await github.nextActionReviewers(pullNumber, existingLabels);
   prState.nextAction = "Reviewers";
+  if (pull?.head?.sha) {
+    prState.lastHeadSha = pull.head.sha;
+  }
+  prState.lastActionAt = Date.now();
 
   await stateClient.writePrState(pullNumber, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
