@@ -198,7 +198,8 @@ public class IcebergCdcReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "Column used to derive the source's output watermark. "
-            + "Must be an existing, required, top-level column of type 'long' or 'timestamp'. "
+            + "Must be an existing, required, top-level column of type 'long', 'timestamp', "
+            + "'timestamptz', 'timestamp_ns' or 'timestamptz_ns'. "
             + "If not set, the watermark advances according to snapshot commit timestamp.")
     abstract @Nullable String getWatermarkColumn();
 

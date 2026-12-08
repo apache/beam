@@ -48,6 +48,10 @@ import org.apache.beam.sdk.io.iceberg.IcebergDestination;
 import org.apache.beam.sdk.io.iceberg.IcebergTableCreateConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
@@ -296,6 +300,10 @@ public class TableSetupTest {
             .addNullableField("amount", Schema.FieldType.DOUBLE)
             .addInt64Field("version")
             .addBooleanField("active")
+            .addLogicalTypeField("at", Timestamp.MILLIS)
+            .addLogicalTypeField("local", DateTime.MILLIS)
+            .addDateTimeField("joda")
+            .addArrayField("times", Schema.FieldType.logicalType(Timestamp.MILLIS))
             .build();
     TableIdentifier id = uniqueId("autocreate_types");
     CdcWriteConfig config = cfg().setEqualityColumns(ImmutableList.of("id", "code")).build();
@@ -311,12 +319,15 @@ public class TableSetupTest {
     assertFieldIs(created, "amount", Types.DoubleType.get(), /* required= */ false);
     assertFieldIs(created, "version", Types.LongType.get(), /* required= */ true);
     assertFieldIs(created, "active", Types.BooleanType.get(), /* required= */ true);
+    assertFieldIs(created, "at", Types.TimestampType.withZone(), /* required= */ true);
+    assertFieldIs(created, "local", Types.TimestampType.withoutZone(), /* required= */ true);
+    assertFieldIs(created, "joda", Types.TimestampType.withZone(), /* required= */ true);
     // Both equality columns became identifier fields.
     assertThat(
         created.identifierFieldIds(),
         containsInAnyOrder(created.findField("id").fieldId(), created.findField("code").fieldId()));
-    // The sink's own resolved view agrees with the table it just created.
-    assertThat(dest.cdcDataSchema(), equalTo(IcebergUtils.icebergSchemaToBeamSchema(created)));
+    // The sink keeps the input's types, which the columns it created take.
+    assertThat(dest.cdcDataSchema(), equalTo(inputSchema));
     assertThat(dest.pkSchema().getFieldNames(), contains("id", "code"));
   }
 
@@ -717,7 +728,8 @@ public class TableSetupTest {
     org.apache.iceberg.Schema schema =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.optional(2, "num", Types.LongType.get()));
+            Types.NestedField.optional(2, "num", Types.LongType.get()),
+            Types.NestedField.optional(3, "key", Types.FixedType.ofLength(16)));
     TableIdentifier id = uniqueId("type_mismatch");
     CdcSinkTestUtils.createTable(
         catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
@@ -726,6 +738,7 @@ public class TableSetupTest {
         Schema.builder()
             .addInt32Field("id")
             .addNullableField("num", Schema.FieldType.INT32)
+            .addNullableField("key", Schema.FieldType.BYTES)
             .build();
     TableSetup setup = tableSetup(cfg().build(), new TestDestinations(mismatched, null, null));
 
@@ -737,6 +750,96 @@ public class TableSetupTest {
     assertThat(error.getMessage(), containsString("INT32"));
     assertThat(error.getMessage(), containsString("INT64"));
     assertThat(error.getMessage(), containsString("Align the input schema with the table"));
+
+    // a UUID creates a uuid column, not the table's fixed(16), though both read as BYTES
+    Schema uuidKey =
+        Schema.builder()
+            .addInt32Field("id")
+            .addNullableField("num", Schema.FieldType.INT64)
+            .addNullableField("key", Schema.FieldType.logicalType(SqlTypes.UUID))
+            .build();
+    TableSetup.TableConfigException uuidError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(uuidKey, null, null))
+                    .get(id.toString(), uuidKey));
+    assertThat(uuidError.getMessage(), containsString("'key'"));
+
+    // INT16 creates a string column only because Iceberg has no type for it, and the writer can't
+    // put a Short in one
+    TableIdentifier strings = v2Table("string_default");
+    Schema shortName =
+        Schema.builder()
+            .addInt32Field("id")
+            .addNullableField("name", Schema.FieldType.INT16)
+            .addNullableField("data", Schema.FieldType.STRING)
+            .build();
+    TableSetup.TableConfigException shortError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(shortName, null, null))
+                    .get(strings.toString(), shortName));
+    assertThat(shortError.getMessage(), containsString("'name'"));
+  }
+
+  /**
+   * A timestamp fits a column with the same zone that is at least as precise, so no value is
+   * truncated: a coarser one resolves, also inside a list, and a finer or differently zoned one is
+   * rejected.
+   */
+  @Test
+  public void timestampFitsAColumnAtLeastAsPreciseWithTheSameZone() {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "micros", Types.TimestampType.withZone()),
+            Types.NestedField.optional(3, "nanos", Types.TimestampNanoType.withZone()),
+            Types.NestedField.optional(4, "local", Types.TimestampNanoType.withoutZone()),
+            Types.NestedField.optional(
+                5, "times", Types.ListType.ofRequired(6, Types.TimestampNanoType.withZone())));
+    TableIdentifier id = uniqueId("timestamp_fit");
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+
+    Schema coarser =
+        timestampInput(Timestamp.MILLIS, new NanosInstant(), SqlTypes.DATETIME, Timestamp.MILLIS);
+    tableSetup(cfg().build(), new TestDestinations(coarser, null, null))
+        .get(id.toString(), coarser);
+
+    Schema finer =
+        timestampInput(Timestamp.NANOS, Timestamp.NANOS, DateTime.NANOS, Timestamp.NANOS);
+    TableSetup.TableConfigException finerError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(finer, null, null))
+                    .get(id.toString(), finer));
+    assertThat(finerError.getMessage(), containsString("'micros'"));
+    Schema unzoned =
+        timestampInput(Timestamp.MICROS, DateTime.NANOS, DateTime.NANOS, Timestamp.NANOS);
+    TableSetup.TableConfigException unzonedError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(unzoned, null, null))
+                    .get(id.toString(), unzoned));
+    assertThat(unzonedError.getMessage(), containsString("'nanos'"));
+  }
+
+  private static Schema timestampInput(
+      Schema.LogicalType<?, ?> micros,
+      Schema.LogicalType<?, ?> nanos,
+      Schema.LogicalType<?, ?> local,
+      Schema.LogicalType<?, ?> times) {
+    return Schema.builder()
+        .addInt32Field("id")
+        .addLogicalTypeField("micros", micros)
+        .addLogicalTypeField("nanos", nanos)
+        .addLogicalTypeField("local", local)
+        .addArrayField("times", Schema.FieldType.logicalType(times))
+        .build();
   }
 
   /** A nullable-declared input column against a required table column is rejected. */
@@ -780,8 +883,7 @@ public class TableSetupTest {
 
     TableSetup.Dest dest = setup.get(id.toString(), nonNullName);
 
-    assertThat(
-        dest.cdcDataSchema(), equalTo(IcebergUtils.icebergSchemaToBeamSchema(ICEBERG_SCHEMA)));
+    assertThat(dest.cdcDataSchema(), equalTo(nonNullName));
   }
 
   /**
@@ -790,14 +892,14 @@ public class TableSetupTest {
    */
   @Test
   public void unconvertibleColumnTypeFailsResolution() {
-    org.apache.iceberg.Schema withTimestampNano =
+    org.apache.iceberg.Schema withUnknown =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.optional(2, "ts_ns", Types.TimestampNanoType.withoutZone()));
-    TableIdentifier id = uniqueId("ts_nano");
-    // timestamp_ns is a format-version 3 type.
+            Types.NestedField.optional(2, "nothing", Types.UnknownType.get()));
+    TableIdentifier id = uniqueId("unknown");
+    // unknown is a format-version 3 type.
     CdcSinkTestUtils.createTable(
-        catalog, id, withTimestampNano, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+        catalog, id, withUnknown, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
     TableSetup setup = tableSetup(cfg().build());
 
     TableSetup.TableConfigException error =
