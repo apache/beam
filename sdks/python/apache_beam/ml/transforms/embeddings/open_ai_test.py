@@ -171,7 +171,8 @@ class OpenAITextEmbeddingHandlerTest(unittest.TestCase):
 
   def test_create_client_fails_for_empty_api_key_secret(self):
     model_handler = OpenAITextEmbeddings(
-        model_name=_MODEL_NAME, columns=[_COLUMN],
+        model_name=_MODEL_NAME,
+        columns=[_COLUMN],
         api_key_secret=_FakeSecret(b'\n')).get_model_handler()
     # Fails instead of falling back to the OPENAI_API_KEY environment variable.
     with _fake_openai_module() as fake_openai:
