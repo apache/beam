@@ -45,6 +45,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosDuration;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
@@ -509,6 +511,8 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(DateTime.MILLIS))
           .add(FieldType.logicalType(DateTime.MICROS))
           .add(FieldType.logicalType(DateTime.NANOS))
+          .add(FieldType.logicalType(Geometry.of("EPSG:3857")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326")))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();

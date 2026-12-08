@@ -123,6 +123,7 @@
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
 * (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
 * (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
+* (Java) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB in a `byte[]`, and the type's argument is the CRS. Geography edges are spherical ([#42048](https://github.com/apache/beam/pull/42048)).
 
 ### Performance
 
