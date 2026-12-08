@@ -18,10 +18,28 @@
 package org.apache.beam.sdk.coders;
 
 import static com.google.common.base.Preconditions.checkState;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.CODER_DESC;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.IN_DESC;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.OUT_DESC;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.PACK_SUFFIX;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.ROW_TYPE;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.ROW_WIRE_CODEC;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.SCRATCH_POOL;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.SCRATCH_POOL_DESC;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.decodeField;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.emitFlush;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.emitPackCall;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.emitPackFieldValue;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.emitReadFieldValue;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.needsScratchForDecode;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.packField;
+import static org.apache.beam.sdk.coders.RowCoderGeneratorUtils.pushInt;
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
+import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.io.InputStream;
@@ -54,6 +72,7 @@ import net.bytebuddy.jar.asm.MethodVisitor;
 import net.bytebuddy.jar.asm.Opcodes;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.apache.beam.sdk.annotations.Internal;
+import org.apache.beam.sdk.coders.RowCoderGeneratorUtils.FieldKind;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
@@ -74,7 +93,6 @@ import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.RowWithStorage;
-import org.joda.time.ReadableInstant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -102,47 +120,6 @@ public abstract class RowCoderGenerator {
   // Weighted Metaspace budget: <= 64-field single-method shapes cost 1; wide chunked shapes cost
   // chunkCount (3..32) so wide generated classes cannot silently multiply Metaspace usage.
   private static final int MAX_GENERATED_FIELD_CODEC_WEIGHT = 512;
-
-  private static final String ROW_WIRE_CODEC = "org/apache/beam/sdk/coders/RowWireCodec";
-  private static final String SCRATCH_POOL = "org/apache/beam/sdk/coders/RowWireCodec$ScratchPool";
-  private static final String SCRATCH_POOL_DESC =
-      "Lorg/apache/beam/sdk/coders/RowWireCodec$ScratchPool;";
-  private static final String CODER_TYPE = "org/apache/beam/sdk/coders/Coder";
-  private static final String ROW_TYPE = "org/apache/beam/sdk/values/Row";
-  private static final String OUT_DESC = "Ljava/io/OutputStream;";
-  private static final String IN_DESC = "Ljava/io/InputStream;";
-  private static final String CODER_DESC = "Lorg/apache/beam/sdk/coders/Coder;";
-
-  // Compact type tags for fast switch fallback and ByteBuddy unrolled field codec dispatch.
-  private static final byte KIND_BYTE = 0;
-  private static final byte KIND_INT16 = 1;
-  private static final byte KIND_INT32 = 2;
-  private static final byte KIND_INT64 = 3;
-  private static final byte KIND_FLOAT = 4;
-  private static final byte KIND_DOUBLE = 5;
-  private static final byte KIND_BOOLEAN = 6;
-  private static final byte KIND_DATETIME = 7;
-  private static final byte KIND_STRING = 8;
-  private static final byte KIND_BYTES = 9;
-  private static final byte KIND_ROW = 10;
-  private static final byte KIND_DECIMAL = 11;
-  private static final byte KIND_OTHER = 12;
-  private static final byte KIND_DATE = 13;
-  private static final byte KIND_TIME = 14;
-  private static final byte KIND_LOCAL_DATETIME = 15;
-  private static final byte KIND_UUID = 16;
-  private static final byte KIND_MICROS_INSTANT = 17;
-  private static final byte KIND_NANOS_INSTANT = 18;
-  private static final byte KIND_NANOS_DURATION = 19;
-  private static final byte KIND_STRING_LIST = 20;
-  private static final byte KIND_INT32_LIST = 21;
-  private static final byte KIND_INT64_LIST = 22;
-  private static final byte KIND_DOUBLE_LIST = 23;
-  private static final byte KIND_ROW_LIST = 24;
-  private static final byte KIND_STRING_LONG_MAP = 25;
-  private static final byte KIND_STRING_STRING_MAP = 26;
-  private static final byte KIND_STRING_INT_MAP = 27;
-  private static final byte KIND_STRING_DOUBLE_MAP = 28;
 
   private static final ByteBuddy BYTE_BUDDY = new ByteBuddy();
 
@@ -225,47 +202,27 @@ public abstract class RowCoderGenerator {
     }
   }
 
-  private static final class CodecShapeKey {
-    final byte[] fieldKinds;
-    final int[] encodingPosToIndex;
-    final boolean includeNullableDecode;
-    final boolean includeRowBody;
-    final int hash;
+  @AutoValue
+  abstract static class CodecShapeKey {
+    abstract ImmutableList<FieldKind> getFieldKinds();
 
-    CodecShapeKey(
-        byte[] fieldKinds,
+    @SuppressWarnings("mutable")
+    abstract int[] getEncodingPosToIndex();
+
+    abstract boolean getIncludeNullableDecode();
+
+    abstract boolean getIncludeRowBody();
+
+    static CodecShapeKey create(
+        FieldKind[] fieldKinds,
         int[] encodingPosToIndex,
         boolean includeNullableDecode,
         boolean includeRowBody) {
-      this.fieldKinds = fieldKinds;
-      this.encodingPosToIndex = encodingPosToIndex;
-      this.includeNullableDecode = includeNullableDecode;
-      this.includeRowBody = includeRowBody;
-      int h = 31 * Arrays.hashCode(fieldKinds) + Arrays.hashCode(encodingPosToIndex);
-      h = 31 * h + (includeNullableDecode ? 1 : 0);
-      h = 31 * h + (includeRowBody ? 1 : 0);
-      this.hash = h;
-    }
-
-    @Override
-    public int hashCode() {
-      return hash;
-    }
-
-    @Override
-    public boolean equals(@Nullable Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (!(o instanceof CodecShapeKey)) {
-        return false;
-      }
-      CodecShapeKey that = (CodecShapeKey) o;
-      return hash == that.hash
-          && includeNullableDecode == that.includeNullableDecode
-          && includeRowBody == that.includeRowBody
-          && Arrays.equals(fieldKinds, that.fieldKinds)
-          && Arrays.equals(encodingPosToIndex, that.encodingPosToIndex);
+      return new AutoValue_RowCoderGenerator_CodecShapeKey(
+          ImmutableList.copyOf(fieldKinds),
+          encodingPosToIndex,
+          includeNullableDecode,
+          includeRowBody);
     }
   }
 
@@ -459,7 +416,7 @@ public abstract class RowCoderGenerator {
     Coder[] componentCoders;
     Coder[] elemCoders;
     boolean hasRowList;
-    byte[] fieldKinds;
+    FieldKind[] fieldKinds;
     long fixedPayloadSize;
 
     // Avoid using computeIfAbsent which may cause issues with nested schemas.
@@ -483,15 +440,15 @@ public abstract class RowCoderGenerator {
       componentCoders = new Coder[fieldCount];
       elemCoders = new Coder[fieldCount];
       hasRowList = false;
-      fieldKinds = new byte[fieldCount];
+      fieldKinds = new FieldKind[fieldCount];
       fixedPayloadSize = hasNullableFields ? -1L : 0L;
 
       for (int i = 0; i < fieldCount; ++i) {
         int rowIndex = encodingPosToRowIndex[i];
         FieldType fieldType = schema.getField(rowIndex).getType();
-        byte kind = fieldKindForFieldTypeLocked(fieldType);
+        FieldKind kind = fieldKindForFieldTypeLocked(fieldType);
         fieldKinds[i] = kind;
-        if (kind == KIND_ROW) {
+        if (kind == FieldKind.ROW) {
           Schema nestedRowSchema = fieldType.getRowSchema();
           if (nestedRowSchema != null && nestedRowSchema.getUUID() != null) {
             componentCoders[i] = generate(nestedRowSchema);
@@ -502,19 +459,19 @@ public abstract class RowCoderGenerator {
         } else {
           // Nulls are handled by RowCoderGenerator's null bitmap, so use withNullable(false).
           componentCoders[i] = SchemaCoder.coderForFieldType(fieldType.withNullable(false));
-          if (kind == KIND_ROW_LIST) {
+          if (kind == FieldKind.ROW_LIST) {
             Schema elemRowSchema = fieldType.getCollectionElementType().getRowSchema();
             if (elemRowSchema != null && elemRowSchema.getUUID() != null) {
               elemCoders[i] = generate(elemRowSchema);
               hasRowList = true;
             } else {
-              fieldKinds[i] = KIND_OTHER;
+              fieldKinds[i] = FieldKind.OTHER;
             }
           }
         }
 
         if (fixedPayloadSize >= 0L) {
-          int fixed = fixedByteSizeForKind(kind);
+          int fixed = kind.fixedByteSize;
           if (fixed >= 0) {
             fixedPayloadSize += fixed;
           } else {
@@ -563,87 +520,87 @@ public abstract class RowCoderGenerator {
   }
 
   @GuardedBy("cacheLock")
-  private static byte fieldKindForFieldTypeLocked(FieldType fieldType) {
+  private static FieldKind fieldKindForFieldTypeLocked(FieldType fieldType) {
     TypeName typeName = fieldType.getTypeName();
     switch (typeName) {
       case BYTE:
-        return KIND_BYTE;
+        return FieldKind.BYTE;
       case INT16:
-        return KIND_INT16;
+        return FieldKind.INT16;
       case INT32:
-        return KIND_INT32;
+        return FieldKind.INT32;
       case INT64:
-        return KIND_INT64;
+        return FieldKind.INT64;
       case FLOAT:
-        return KIND_FLOAT;
+        return FieldKind.FLOAT;
       case DOUBLE:
-        return KIND_DOUBLE;
+        return FieldKind.DOUBLE;
       case BOOLEAN:
-        return KIND_BOOLEAN;
+        return FieldKind.BOOLEAN;
       case DATETIME:
-        return KIND_DATETIME;
+        return FieldKind.DATETIME;
       case STRING:
-        return KIND_STRING;
+        return FieldKind.STRING;
       case BYTES:
-        return KIND_BYTES;
+        return FieldKind.BYTES;
       case ROW:
-        return KIND_ROW;
+        return FieldKind.ROW;
       case DECIMAL:
-        return KIND_DECIMAL;
+        return FieldKind.DECIMAL;
       case LOGICAL_TYPE:
         LogicalType<?, ?> logicalType = fieldType.getLogicalType();
         if (logicalType == null) {
-          return KIND_OTHER;
+          return FieldKind.OTHER;
         }
         Class<?> clazz = logicalType.getClass();
         if (clazz == Date.class) {
-          return KIND_DATE;
+          return FieldKind.DATE;
         }
         if (clazz == Time.class) {
-          return KIND_TIME;
+          return FieldKind.TIME;
         }
         if (clazz == DateTime.class && canUseDirectRowEncodingLocked(DateTime.DATETIME_SCHEMA)) {
           Object arg = logicalType.getArgument();
           if (!(arg instanceof Integer) || (Integer) arg == 9) {
-            return KIND_LOCAL_DATETIME;
+            return FieldKind.LOCAL_DATETIME;
           }
         }
         if (clazz == UuidLogicalType.class
             && canUseDirectRowEncodingLocked(UuidLogicalType.UUID_SCHEMA)) {
-          return KIND_UUID;
+          return FieldKind.UUID;
         }
         if (clazz == MicrosInstant.class
             && canUseDirectRowEncodingLocked(logicalType.getBaseType().getRowSchema())) {
-          return KIND_MICROS_INSTANT;
+          return FieldKind.MICROS_INSTANT;
         }
         if (clazz == NanosInstant.class
             && canUseDirectRowEncodingLocked(logicalType.getBaseType().getRowSchema())) {
-          return KIND_NANOS_INSTANT;
+          return FieldKind.NANOS_INSTANT;
         }
         if (clazz == NanosDuration.class
             && canUseDirectRowEncodingLocked(logicalType.getBaseType().getRowSchema())) {
-          return KIND_NANOS_DURATION;
+          return FieldKind.NANOS_DURATION;
         }
-        return KIND_OTHER;
+        return FieldKind.OTHER;
       case ARRAY:
       case ITERABLE:
         FieldType elemType = fieldType.getCollectionElementType();
         if (elemType == null || elemType.getNullable()) {
-          return KIND_OTHER;
+          return FieldKind.OTHER;
         }
         switch (elemType.getTypeName()) {
           case STRING:
-            return KIND_STRING_LIST;
+            return FieldKind.STRING_LIST;
           case INT32:
-            return KIND_INT32_LIST;
+            return FieldKind.INT32_LIST;
           case INT64:
-            return KIND_INT64_LIST;
+            return FieldKind.INT64_LIST;
           case DOUBLE:
-            return KIND_DOUBLE_LIST;
+            return FieldKind.DOUBLE_LIST;
           case ROW:
-            return elemType.getRowSchema() != null ? KIND_ROW_LIST : KIND_OTHER;
+            return elemType.getRowSchema() != null ? FieldKind.ROW_LIST : FieldKind.OTHER;
           default:
-            return KIND_OTHER;
+            return FieldKind.OTHER;
         }
       case MAP:
         FieldType keyType = fieldType.getMapKeyType();
@@ -653,49 +610,33 @@ public abstract class RowCoderGenerator {
             || keyType.getNullable()
             || valueType.getNullable()
             || keyType.getTypeName() != TypeName.STRING) {
-          return KIND_OTHER;
+          return FieldKind.OTHER;
         }
         switch (valueType.getTypeName()) {
           case INT64:
-            return KIND_STRING_LONG_MAP;
+            return FieldKind.STRING_LONG_MAP;
           case STRING:
-            return KIND_STRING_STRING_MAP;
+            return FieldKind.STRING_STRING_MAP;
           case INT32:
-            return KIND_STRING_INT_MAP;
+            return FieldKind.STRING_INT_MAP;
           case DOUBLE:
-            return KIND_STRING_DOUBLE_MAP;
+            return FieldKind.STRING_DOUBLE_MAP;
           default:
-            return KIND_OTHER;
+            return FieldKind.OTHER;
         }
       default:
-        return KIND_OTHER;
-    }
-  }
-
-  private static int fixedByteSizeForKind(byte kind) {
-    switch (kind) {
-      case KIND_BYTE:
-      case KIND_BOOLEAN:
-        return 1;
-      case KIND_INT16:
-        return 2;
-      case KIND_FLOAT:
-        return 4;
-      case KIND_DOUBLE:
-      case KIND_DATETIME:
-        return 8;
-      default:
-        return -1;
+        return FieldKind.OTHER;
     }
   }
 
   private static @Nullable RowFieldCodec getOrGenerateFieldCodec(
-      byte[] fieldKinds,
+      FieldKind[] fieldKinds,
       int[] encodingPosToRowIndex,
       boolean includeNullableDecode,
       boolean includeRowBody) {
     CodecShapeKey key =
-        new CodecShapeKey(fieldKinds, encodingPosToRowIndex, includeNullableDecode, includeRowBody);
+        CodecShapeKey.create(
+            fieldKinds, encodingPosToRowIndex, includeNullableDecode, includeRowBody);
     RowFieldCodec cached = FIELD_CODEC_CACHE.get(key);
     if (cached != null) {
       return cached;
@@ -716,7 +657,10 @@ public abstract class RowCoderGenerator {
           }
           try {
             return generateFieldCodec(
-                k.fieldKinds, k.encodingPosToIndex, k.includeNullableDecode, k.includeRowBody);
+                fieldKinds,
+                k.getEncodingPosToIndex(),
+                k.getIncludeNullableDecode(),
+                k.getIncludeRowBody());
           } catch (Exception | LinkageError e) {
             GENERATED_FIELD_CODEC_WEIGHT.addAndGet(-weight);
             LOG.warn("Falling back to interpreted RowFieldCodec due to generation failure", e);
@@ -732,7 +676,7 @@ public abstract class RowCoderGenerator {
   }
 
   private static RowFieldCodec generateFieldCodec(
-      byte[] fieldKinds,
+      FieldKind[] fieldKinds,
       int[] encodingPosToIndex,
       boolean includeNullableDecode,
       boolean includeRowBody)
@@ -769,7 +713,7 @@ public abstract class RowCoderGenerator {
   }
 
   private static RowFieldCodec generateChunkedFieldCodec(
-      byte[] fieldKinds,
+      FieldKind[] fieldKinds,
       int[] encodingPosToIndex,
       boolean includeNullableDecode,
       boolean includeRowBody)
@@ -869,579 +813,19 @@ public abstract class RowCoderGenerator {
         .newInstance();
   }
 
-  private static void pushInt(MethodVisitor mv, int value) {
-    if (value >= -1 && value <= 5) {
-      mv.visitInsn(Opcodes.ICONST_0 + value);
-    } else if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
-      mv.visitIntInsn(Opcodes.BIPUSH, value);
-    } else if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
-      mv.visitIntInsn(Opcodes.SIPUSH, value);
-    } else {
-      mv.visitLdcInsn(value);
-    }
-  }
-
-  private static final String PACK_SUFFIX = "[BI" + OUT_DESC + ")I";
-
-  /** Emits a buffered pack call for a non-null field value loaded in {@code valLocal}. */
-  private static void emitPackFieldValue(
-      MethodVisitor mv,
-      byte kind,
-      int pos,
-      int valLocal,
-      int outLocal,
-      int codersLocal,
-      int elemCodersLocal,
-      int bufLocal,
-      int posLocal) {
-    switch (kind) {
-      case KIND_BYTE:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Byte");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Byte", "byteValue", "()B", false);
-        emitPackCall(mv, "packByte", "(B" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_INT16:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Short");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Short", "shortValue", "()S", false);
-        emitPackCall(mv, "packInt16", "(S" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_INT32:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Integer");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false);
-        emitPackCall(mv, "packVarInt", "(I" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_INT64:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Long");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false);
-        emitPackCall(mv, "packVarLong", "(J" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_FLOAT:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Float");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Float", "floatValue", "()F", false);
-        emitPackCall(mv, "packFloat", "(F" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_DOUBLE:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Double");
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Double", "doubleValue", "()D", false);
-        emitPackCall(mv, "packDouble", "(D" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_BOOLEAN:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Boolean");
-        mv.visitMethodInsn(
-            Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
-        emitPackCall(mv, "packBoolean", "(Z" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_DATETIME:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "org/joda/time/ReadableInstant");
-        emitPackCall(
-            mv,
-            "packDateTime",
-            "(Lorg/joda/time/ReadableInstant;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_STRING:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String");
-        emitPackCall(
-            mv, "packString", "(Ljava/lang/String;" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_BYTES:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "[B");
-        emitPackCall(mv, "packBytes", "([B" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_DECIMAL:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/math/BigDecimal");
-        emitPackCall(
-            mv,
-            "packDecimal",
-            "(Ljava/math/BigDecimal;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_DATE:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/LocalDate");
-        emitPackCall(
-            mv,
-            "packLocalDate",
-            "(Ljava/time/LocalDate;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_TIME:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/LocalTime");
-        emitPackCall(
-            mv,
-            "packLocalTime",
-            "(Ljava/time/LocalTime;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_LOCAL_DATETIME:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/LocalDateTime");
-        emitPackCall(
-            mv,
-            "packLocalDateTime",
-            "(Ljava/time/LocalDateTime;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_UUID:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/UUID");
-        emitPackCall(
-            mv, "packUuid", "(Ljava/util/UUID;" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_MICROS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/Instant");
-        emitPackCall(
-            mv,
-            "packMicrosInstant",
-            "(Ljava/time/Instant;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_NANOS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/Instant");
-        emitPackCall(
-            mv,
-            "packNanosInstant",
-            "(Ljava/time/Instant;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_NANOS_DURATION:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/time/Duration");
-        emitPackCall(
-            mv,
-            "packNanosDuration",
-            "(Ljava/time/Duration;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case KIND_STRING_LIST:
-        emitPackIterableCall(
-            mv, "packStringIterable", pos, valLocal, bufLocal, posLocal, outLocal, codersLocal);
-        break;
-      case KIND_INT32_LIST:
-        emitPackIterableCall(
-            mv, "packInt32Iterable", pos, valLocal, bufLocal, posLocal, outLocal, codersLocal);
-        break;
-      case KIND_INT64_LIST:
-        emitPackIterableCall(
-            mv, "packInt64Iterable", pos, valLocal, bufLocal, posLocal, outLocal, codersLocal);
-        break;
-      case KIND_DOUBLE_LIST:
-        emitPackIterableCall(
-            mv, "packDoubleIterable", pos, valLocal, bufLocal, posLocal, outLocal, codersLocal);
-        break;
-      case KIND_ROW_LIST:
-        // Flush buffered bytes before calling nested row element coder.
-        emitFlush(mv, bufLocal, posLocal, outLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Iterable");
-        mv.visitVarInsn(Opcodes.ALOAD, elemCodersLocal);
-        pushInt(mv, pos);
-        mv.visitInsn(Opcodes.AALOAD);
-        mv.visitVarInsn(Opcodes.ALOAD, outLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, codersLocal);
-        pushInt(mv, pos);
-        mv.visitInsn(Opcodes.AALOAD);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "writeElementIterable",
-            "(Ljava/lang/Iterable;" + CODER_DESC + OUT_DESC + CODER_DESC + ")V",
-            false);
-        break;
-      case KIND_STRING_LONG_MAP:
-        emitPackMapCall(mv, "packStringLongMap", valLocal, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_STRING_STRING_MAP:
-        emitPackMapCall(mv, "packStringStringMap", valLocal, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_STRING_INT_MAP:
-        emitPackMapCall(mv, "packStringIntMap", valLocal, bufLocal, posLocal, outLocal);
-        break;
-      case KIND_STRING_DOUBLE_MAP:
-        emitPackMapCall(mv, "packStringDoubleMap", valLocal, bufLocal, posLocal, outLocal);
-        break;
-      default:
-        // Flush buffered bytes before invoking nested/arbitrary Coder.encode.
-        emitFlush(mv, bufLocal, posLocal, outLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, codersLocal);
-        pushInt(mv, pos);
-        mv.visitInsn(Opcodes.AALOAD);
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, outLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKEVIRTUAL,
-            CODER_TYPE,
-            "encode",
-            "(Ljava/lang/Object;" + OUT_DESC + ")V",
-            false);
-        break;
-    }
-  }
-
-  private static void emitPackCall(
-      MethodVisitor mv, String method, String desc, int bufLocal, int posLocal, int outLocal) {
-    mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-    mv.visitVarInsn(Opcodes.ILOAD, posLocal);
-    mv.visitVarInsn(Opcodes.ALOAD, outLocal);
-    mv.visitMethodInsn(Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, method, desc, false);
-    mv.visitVarInsn(Opcodes.ISTORE, posLocal);
-  }
-
-  private static void emitFlush(MethodVisitor mv, int bufLocal, int posLocal, int outLocal) {
-    mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-    mv.visitVarInsn(Opcodes.ILOAD, posLocal);
-    mv.visitVarInsn(Opcodes.ALOAD, outLocal);
-    mv.visitMethodInsn(
-        Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "flush", "([BI" + OUT_DESC + ")I", false);
-    mv.visitVarInsn(Opcodes.ISTORE, posLocal);
-  }
-
-  private static void emitPackIterableCall(
-      MethodVisitor mv,
-      String methodName,
-      int pos,
-      int valLocal,
-      int bufLocal,
-      int posLocal,
-      int outLocal,
-      int codersLocal) {
-    mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-    mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Iterable");
-    mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-    mv.visitVarInsn(Opcodes.ILOAD, posLocal);
-    mv.visitVarInsn(Opcodes.ALOAD, outLocal);
-    mv.visitVarInsn(Opcodes.ALOAD, codersLocal);
-    pushInt(mv, pos);
-    mv.visitInsn(Opcodes.AALOAD);
-    mv.visitMethodInsn(
-        Opcodes.INVOKESTATIC,
-        ROW_WIRE_CODEC,
-        methodName,
-        "(Ljava/lang/Iterable;[BI" + OUT_DESC + CODER_DESC + ")I",
-        false);
-    mv.visitVarInsn(Opcodes.ISTORE, posLocal);
-  }
-
-  private static void emitPackMapCall(
-      MethodVisitor mv, String methodName, int valLocal, int bufLocal, int posLocal, int outLocal) {
-    mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-    mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/Map");
-    emitPackCall(mv, methodName, "(Ljava/util/Map;" + PACK_SUFFIX, bufLocal, posLocal, outLocal);
-  }
-
-  /**
-   * Pushes the decoded boxed/object field value onto the operand stack using hoisted {@code
-   * bufLocal}.
-   */
-  private static void emitReadFieldValue(
-      MethodVisitor mv,
-      byte kind,
-      int pos,
-      int inLocal,
-      int codersLocal,
-      int elemCodersLocal,
-      int bufLocal) {
-    switch (kind) {
-      case KIND_BYTE:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readByte", "(" + IN_DESC + ")B", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;", false);
-        break;
-      case KIND_INT16:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readInt16", "(" + IN_DESC + "[B)S", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Short", "valueOf", "(S)Ljava/lang/Short;", false);
-        break;
-      case KIND_INT32:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readVarInt", "(" + IN_DESC + ")I", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
-        break;
-      case KIND_INT64:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readVarLong", "(" + IN_DESC + ")J", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false);
-        break;
-      case KIND_FLOAT:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readFloat", "(" + IN_DESC + "[B)F", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
-        break;
-      case KIND_DOUBLE:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readDouble", "(" + IN_DESC + "[B)D", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
-        break;
-      case KIND_BOOLEAN:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readBoolean", "(" + IN_DESC + ")Z", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
-        break;
-      case KIND_DATETIME:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readDateTime",
-            "(" + IN_DESC + "[B)Lorg/joda/time/Instant;",
-            false);
-        break;
-      case KIND_STRING:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readString",
-            "(" + IN_DESC + "[B)Ljava/lang/String;",
-            false);
-        break;
-      case KIND_BYTES:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, ROW_WIRE_CODEC, "readBytes", "(" + IN_DESC + ")[B", false);
-        break;
-      case KIND_DECIMAL:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readDecimal",
-            "(" + IN_DESC + "[B)Ljava/math/BigDecimal;",
-            false);
-        break;
-      case KIND_DATE:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readLocalDate",
-            "(" + IN_DESC + ")Ljava/time/LocalDate;",
-            false);
-        break;
-      case KIND_TIME:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readLocalTime",
-            "(" + IN_DESC + ")Ljava/time/LocalTime;",
-            false);
-        break;
-      case KIND_LOCAL_DATETIME:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readLocalDateTime",
-            "(" + IN_DESC + ")Ljava/time/LocalDateTime;",
-            false);
-        break;
-      case KIND_UUID:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readUuid",
-            "(" + IN_DESC + ")Ljava/util/UUID;",
-            false);
-        break;
-      case KIND_MICROS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readMicrosInstant",
-            "(" + IN_DESC + ")Ljava/time/Instant;",
-            false);
-        break;
-      case KIND_NANOS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readNanosInstant",
-            "(" + IN_DESC + ")Ljava/time/Instant;",
-            false);
-        break;
-      case KIND_NANOS_DURATION:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readNanosDuration",
-            "(" + IN_DESC + ")Ljava/time/Duration;",
-            false);
-        break;
-      case KIND_STRING_LIST:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readStringList",
-            "(" + IN_DESC + "[B)Ljava/util/List;",
-            false);
-        break;
-      case KIND_INT32_LIST:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readInt32List",
-            "(" + IN_DESC + "[B)Ljava/util/List;",
-            false);
-        break;
-      case KIND_INT64_LIST:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readInt64List",
-            "(" + IN_DESC + "[B)Ljava/util/List;",
-            false);
-        break;
-      case KIND_DOUBLE_LIST:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readDoubleList",
-            "(" + IN_DESC + "[B)Ljava/util/List;",
-            false);
-        break;
-      case KIND_ROW_LIST:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, elemCodersLocal);
-        pushInt(mv, pos);
-        mv.visitInsn(Opcodes.AALOAD);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readElementList",
-            "(" + IN_DESC + CODER_DESC + ")Ljava/util/List;",
-            false);
-        break;
-      case KIND_STRING_LONG_MAP:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readStringLongMap",
-            "(" + IN_DESC + "[B)Ljava/util/Map;",
-            false);
-        break;
-      case KIND_STRING_STRING_MAP:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readStringStringMap",
-            "(" + IN_DESC + "[B)Ljava/util/Map;",
-            false);
-        break;
-      case KIND_STRING_INT_MAP:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readStringIntMap",
-            "(" + IN_DESC + "[B)Ljava/util/Map;",
-            false);
-        break;
-      case KIND_STRING_DOUBLE_MAP:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitVarInsn(Opcodes.ALOAD, bufLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            ROW_WIRE_CODEC,
-            "readStringDoubleMap",
-            "(" + IN_DESC + "[B)Ljava/util/Map;",
-            false);
-        break;
-      default:
-        mv.visitVarInsn(Opcodes.ALOAD, codersLocal);
-        pushInt(mv, pos);
-        mv.visitInsn(Opcodes.AALOAD);
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKEVIRTUAL,
-            CODER_TYPE,
-            "decode",
-            "(" + IN_DESC + ")Ljava/lang/Object;",
-            false);
-        break;
-    }
-  }
-
   private enum SourceKind {
     ARRAY,
     ROW
   }
 
   private static final class EncodeFieldsImpl implements Implementation {
-    private final byte[] fieldKinds;
+    private final FieldKind[] fieldKinds;
     private final int[] encodingPosToIndex;
     private final SourceKind sourceKind;
     private final boolean emitNullableHeader;
 
     EncodeFieldsImpl(
-        byte[] fieldKinds,
+        FieldKind[] fieldKinds,
         int[] encodingPosToIndex,
         SourceKind sourceKind,
         boolean emitNullableHeader) {
@@ -1560,37 +944,12 @@ public abstract class RowCoderGenerator {
     }
   }
 
-  private static boolean needsScratchForDecode(byte[] fieldKinds) {
-    for (byte kind : fieldKinds) {
-      switch (kind) {
-        case KIND_INT16:
-        case KIND_FLOAT:
-        case KIND_DOUBLE:
-        case KIND_DATETIME:
-        case KIND_STRING:
-        case KIND_DECIMAL:
-        case KIND_STRING_LIST:
-        case KIND_INT32_LIST:
-        case KIND_INT64_LIST:
-        case KIND_DOUBLE_LIST:
-        case KIND_STRING_LONG_MAP:
-        case KIND_STRING_STRING_MAP:
-        case KIND_STRING_INT_MAP:
-        case KIND_STRING_DOUBLE_MAP:
-          return true;
-        default:
-          break;
-      }
-    }
-    return false;
-  }
-
   private static final class DecodeImpl implements Implementation {
-    private final byte[] fieldKinds;
+    private final FieldKind[] fieldKinds;
     private final int[] encodingPosToIndex;
     private final boolean nullable;
 
-    DecodeImpl(byte[] fieldKinds, int[] encodingPosToIndex, boolean nullable) {
+    DecodeImpl(FieldKind[] fieldKinds, int[] encodingPosToIndex, boolean nullable) {
       this.fieldKinds = fieldKinds;
       this.encodingPosToIndex = encodingPosToIndex;
       this.nullable = nullable;
@@ -1699,14 +1058,18 @@ public abstract class RowCoderGenerator {
   }
 
   private static final class EncodeChunkImpl implements Implementation {
-    private final byte[] fieldKinds;
+    private final FieldKind[] fieldKinds;
     private final int[] encodingPosToIndex;
     private final int start;
     private final int end;
     private final SourceKind sourceKind;
 
     EncodeChunkImpl(
-        byte[] fieldKinds, int[] encodingPosToIndex, int start, int end, SourceKind sourceKind) {
+        FieldKind[] fieldKinds,
+        int[] encodingPosToIndex,
+        int start,
+        int end,
+        SourceKind sourceKind) {
       this.fieldKinds = fieldKinds;
       this.encodingPosToIndex = encodingPosToIndex;
       this.start = start;
@@ -1792,14 +1155,14 @@ public abstract class RowCoderGenerator {
   }
 
   private static final class DecodeChunkImpl implements Implementation {
-    private final byte[] fieldKinds;
+    private final FieldKind[] fieldKinds;
     private final int[] encodingPosToIndex;
     private final int start;
     private final int end;
     private final boolean nullable;
 
     DecodeChunkImpl(
-        byte[] fieldKinds, int[] encodingPosToIndex, int start, int end, boolean nullable) {
+        FieldKind[] fieldKinds, int[] encodingPosToIndex, int start, int end, boolean nullable) {
       this.fieldKinds = fieldKinds;
       this.encodingPosToIndex = encodingPosToIndex;
       this.start = start;
@@ -1938,7 +1301,7 @@ public abstract class RowCoderGenerator {
     private final Schema schema;
     private final Coder[] coders;
     private final @Nullable Coder[] elemCoders;
-    private final byte[] fieldKinds;
+    private final FieldKind[] fieldKinds;
     private final int[] encodingPosToIndex;
     private final int fieldCount;
     private final boolean hasNullableFields;
@@ -1961,7 +1324,7 @@ public abstract class RowCoderGenerator {
         Schema schema,
         Coder[] coders,
         @Nullable Coder[] elemCoders,
-        byte[] fieldKinds,
+        FieldKind[] fieldKinds,
         int[] encodingPosToIndex,
         boolean hasNullableFields,
         boolean identityPositions,
@@ -1985,10 +1348,10 @@ public abstract class RowCoderGenerator {
       this.cheapCheckPositions = computeCheapCheckPositions(fieldKinds);
     }
 
-    private static @Nullable int[] computeCheapCheckPositions(byte[] fieldKinds) {
+    private static @Nullable int[] computeCheapCheckPositions(FieldKind[] fieldKinds) {
       int n = 0;
-      for (byte kind : fieldKinds) {
-        if (!isAlwaysCheapKind(kind)) {
+      for (FieldKind kind : fieldKinds) {
+        if (!kind.alwaysCheap) {
           n++;
         }
       }
@@ -1998,36 +1361,11 @@ public abstract class RowCoderGenerator {
       int[] positions = new int[n];
       int out = 0;
       for (int pos = 0; pos < fieldKinds.length; pos++) {
-        if (!isAlwaysCheapKind(fieldKinds[pos])) {
+        if (!fieldKinds[pos].alwaysCheap) {
           positions[out++] = pos;
         }
       }
       return positions;
-    }
-
-    private static boolean isAlwaysCheapKind(byte kind) {
-      switch (kind) {
-        case KIND_BYTE:
-        case KIND_INT16:
-        case KIND_INT32:
-        case KIND_INT64:
-        case KIND_FLOAT:
-        case KIND_DOUBLE:
-        case KIND_BOOLEAN:
-        case KIND_DATETIME:
-        case KIND_BYTES:
-        case KIND_DECIMAL:
-        case KIND_DATE:
-        case KIND_TIME:
-        case KIND_LOCAL_DATETIME:
-        case KIND_UUID:
-        case KIND_MICROS_INSTANT:
-        case KIND_NANOS_INSTANT:
-        case KIND_NANOS_DURATION:
-          return true;
-        default:
-          return false;
-      }
     }
 
     private Object readResolve() {
@@ -2112,7 +1450,7 @@ public abstract class RowCoderGenerator {
         if (codec != null && codec.supportsRowBody()) {
           bufPos = codec.encodeRowBody(value, out, localCoders, localElemCoders, buf, bufPos);
         } else {
-          byte[] kinds = fieldKinds;
+          FieldKind[] kinds = fieldKinds;
           int[] map = encodingPosToIndex;
           for (int pos = 0; pos < count; pos++) {
             Object fv = value.getValue(identityPositions ? pos : map[pos]);
@@ -2148,7 +1486,7 @@ public abstract class RowCoderGenerator {
         if (codec != null && chunkedFieldCodec) {
           bufPos = codec.encodeArrayBody(arr, out, localCoders, localElemCoders, buf, bufPos);
         } else {
-          byte[] kinds = fieldKinds;
+          FieldKind[] kinds = fieldKinds;
           int[] map = encodingPosToIndex;
           for (int pos = 0; pos < count; pos++) {
             Object fv = arr[identityPositions ? pos : map[pos]];
@@ -2183,7 +1521,7 @@ public abstract class RowCoderGenerator {
         if (codec != null && chunkedFieldCodec) {
           bufPos = codec.encodeArrayBody(arr, out, localCoders, localElemCoders, buf, bufPos);
         } else {
-          byte[] kinds = fieldKinds;
+          FieldKind[] kinds = fieldKinds;
           int[] map = encodingPosToIndex;
           for (int pos = 0; pos < count; pos++) {
             Object v = arr[identityPositions ? pos : map[pos]];
@@ -2307,7 +1645,7 @@ public abstract class RowCoderGenerator {
           }
           Object[] fieldValues = new Object[localFieldCount];
           int decodeCount = Math.min(streamFieldCount, localFieldCount);
-          byte[] kinds = fieldKinds;
+          FieldKind[] kinds = fieldKinds;
           Coder[] localCoders = coders;
           Coder[] localElemCoders = elemCoders;
           int[] map = encodingPosToIndex;
@@ -2345,7 +1683,7 @@ public abstract class RowCoderGenerator {
         }
         Object[] fieldValues = new Object[localFieldCount];
         int decodeCount = Math.min(streamFieldCount, localFieldCount);
-        byte[] kinds = fieldKinds;
+        FieldKind[] kinds = fieldKinds;
         Coder[] localCoders = coders;
         Coder[] localElemCoders = elemCoders;
         int[] map = encodingPosToIndex;
@@ -2371,7 +1709,7 @@ public abstract class RowCoderGenerator {
 
     private void decodeNoNullLoop(Object[] fieldValues, int decodeCount, InputStream inStream)
         throws IOException {
-      byte[] kinds = fieldKinds;
+      FieldKind[] kinds = fieldKinds;
       Coder[] localCoders = coders;
       Coder[] localElemCoders = elemCoders;
       int[] map = encodingPosToIndex;
@@ -2413,7 +1751,7 @@ public abstract class RowCoderGenerator {
       if (checkPositions == null) {
         return true;
       }
-      byte[] kinds = fieldKinds;
+      FieldKind[] kinds = fieldKinds;
       Coder[] localCoders = coders;
       int[] map = encodingPosToIndex;
       for (int pos : checkPositions) {
@@ -2421,7 +1759,7 @@ public abstract class RowCoderGenerator {
         if (fv == null) {
           continue;
         }
-        if (kinds[pos] == KIND_STRING) {
+        if (kinds[pos] == FieldKind.STRING) {
           if (((String) fv).length() > 1024) {
             return false;
           }
@@ -2451,7 +1789,7 @@ public abstract class RowCoderGenerator {
 
       long directBytes = 0L;
       int highestNullPos = -1;
-      byte[] kinds = fieldKinds;
+      FieldKind[] kinds = fieldKinds;
       Coder[] localCoders = coders;
       int[] map = encodingPosToIndex;
 
@@ -2471,97 +1809,99 @@ public abstract class RowCoderGenerator {
           continue;
         }
         switch (kinds[pos]) {
-          case KIND_BYTE:
-          case KIND_BOOLEAN:
+          case BYTE:
+          case BOOLEAN:
             directBytes += 1L;
             break;
-          case KIND_INT16:
+          case INT16:
             directBytes += 2L;
             break;
-          case KIND_FLOAT:
+          case FLOAT:
             directBytes += 4L;
             break;
-          case KIND_DOUBLE:
-          case KIND_DATETIME:
+          case DOUBLE:
+          case DATETIME:
             directBytes += 8L;
             break;
-          case KIND_INT32:
+          case INT32:
             directBytes += VarInt.getLength(((Integer) fv).intValue());
             break;
-          case KIND_INT64:
+          case INT64:
             directBytes += VarInt.getLength(((Long) fv).longValue());
             break;
-          case KIND_BYTES:
+          case BYTES:
             directBytes += RowWireCodec.sizeOfBytes((byte[]) fv);
             break;
-          case KIND_STRING:
+          case STRING:
             directBytes += RowWireCodec.sizeOfString((String) fv);
             break;
-          case KIND_DECIMAL:
+          case DECIMAL:
             directBytes += RowWireCodec.sizeOfDecimal((BigDecimal) fv);
             break;
-          case KIND_DATE:
+          case DATE:
             directBytes += RowWireCodec.sizeOfLocalDate((LocalDate) fv);
             break;
-          case KIND_TIME:
+          case TIME:
             directBytes += RowWireCodec.sizeOfLocalTime((LocalTime) fv);
             break;
-          case KIND_LOCAL_DATETIME:
+          case LOCAL_DATETIME:
             directBytes += RowWireCodec.sizeOfLocalDateTime((LocalDateTime) fv);
             break;
-          case KIND_UUID:
+          case UUID:
             directBytes += RowWireCodec.sizeOfUuid((UUID) fv);
             break;
-          case KIND_MICROS_INSTANT:
+          case MICROS_INSTANT:
             directBytes += RowWireCodec.sizeOfMicrosInstant((java.time.Instant) fv);
             break;
-          case KIND_NANOS_INSTANT:
+          case NANOS_INSTANT:
             directBytes += RowWireCodec.sizeOfNanosInstant((java.time.Instant) fv);
             break;
-          case KIND_NANOS_DURATION:
+          case NANOS_DURATION:
             directBytes += RowWireCodec.sizeOfNanosDuration((Duration) fv);
             break;
-          case KIND_STRING_LIST:
+          case STRING_LIST:
             if (fv instanceof Collection && !(fv instanceof ElementByteSizeObservableIterable)) {
               directBytes += RowWireCodec.sizeOfStringCollection((Collection<String>) fv);
             } else {
               localCoders[pos].registerByteSizeObserver(fv, observer);
             }
             break;
-          case KIND_INT32_LIST:
+          case INT32_LIST:
             if (fv instanceof Collection && !(fv instanceof ElementByteSizeObservableIterable)) {
               directBytes += RowWireCodec.sizeOfInt32Collection((Collection<Integer>) fv);
             } else {
               localCoders[pos].registerByteSizeObserver(fv, observer);
             }
             break;
-          case KIND_INT64_LIST:
+          case INT64_LIST:
             if (fv instanceof Collection && !(fv instanceof ElementByteSizeObservableIterable)) {
               directBytes += RowWireCodec.sizeOfInt64Collection((Collection<Long>) fv);
             } else {
               localCoders[pos].registerByteSizeObserver(fv, observer);
             }
             break;
-          case KIND_DOUBLE_LIST:
+          case DOUBLE_LIST:
             if (fv instanceof Collection && !(fv instanceof ElementByteSizeObservableIterable)) {
               directBytes += RowWireCodec.sizeOfDoubleCollection((Collection<Double>) fv);
             } else {
               localCoders[pos].registerByteSizeObserver(fv, observer);
             }
             break;
-          case KIND_STRING_LONG_MAP:
+          case STRING_LONG_MAP:
             directBytes += RowWireCodec.sizeOfStringLongMap((Map<String, Long>) fv);
             break;
-          case KIND_STRING_STRING_MAP:
+          case STRING_STRING_MAP:
             directBytes += RowWireCodec.sizeOfStringStringMap((Map<String, String>) fv);
             break;
-          case KIND_STRING_INT_MAP:
+          case STRING_INT_MAP:
             directBytes += RowWireCodec.sizeOfStringIntMap((Map<String, Integer>) fv);
             break;
-          case KIND_STRING_DOUBLE_MAP:
+          case STRING_DOUBLE_MAP:
             directBytes += RowWireCodec.sizeOfStringDoubleMap((Map<String, Double>) fv);
             break;
-          default:
+          case ROW:
+          case ROW_LIST:
+          case OTHER:
             localCoders[pos].registerByteSizeObserver(fv, observer);
             break;
         }
@@ -2584,148 +1924,6 @@ public abstract class RowCoderGenerator {
     @Override
     public boolean consistentWithEquals() {
       return true;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static int packField(
-        byte kind,
-        Coder coder,
-        @Nullable Coder elemCoder,
-        Object fieldValue,
-        byte[] buf,
-        int pos,
-        OutputStream out)
-        throws IOException {
-      switch (kind) {
-        case KIND_BYTE:
-          return RowWireCodec.packByte(((Byte) fieldValue).byteValue(), buf, pos, out);
-        case KIND_INT16:
-          return RowWireCodec.packInt16(((Short) fieldValue).shortValue(), buf, pos, out);
-        case KIND_INT32:
-          return RowWireCodec.packVarInt(((Integer) fieldValue).intValue(), buf, pos, out);
-        case KIND_INT64:
-          return RowWireCodec.packVarLong(((Long) fieldValue).longValue(), buf, pos, out);
-        case KIND_FLOAT:
-          return RowWireCodec.packFloat(((Float) fieldValue).floatValue(), buf, pos, out);
-        case KIND_DOUBLE:
-          return RowWireCodec.packDouble(((Double) fieldValue).doubleValue(), buf, pos, out);
-        case KIND_BOOLEAN:
-          return RowWireCodec.packBoolean(((Boolean) fieldValue).booleanValue(), buf, pos, out);
-        case KIND_DATETIME:
-          return RowWireCodec.packDateTime((ReadableInstant) fieldValue, buf, pos, out);
-        case KIND_STRING:
-          return RowWireCodec.packString((String) fieldValue, buf, pos, out);
-        case KIND_BYTES:
-          return RowWireCodec.packBytes((byte[]) fieldValue, buf, pos, out);
-        case KIND_DECIMAL:
-          return RowWireCodec.packDecimal((BigDecimal) fieldValue, buf, pos, out);
-        case KIND_DATE:
-          return RowWireCodec.packLocalDate((LocalDate) fieldValue, buf, pos, out);
-        case KIND_TIME:
-          return RowWireCodec.packLocalTime((LocalTime) fieldValue, buf, pos, out);
-        case KIND_LOCAL_DATETIME:
-          return RowWireCodec.packLocalDateTime((LocalDateTime) fieldValue, buf, pos, out);
-        case KIND_UUID:
-          return RowWireCodec.packUuid((UUID) fieldValue, buf, pos, out);
-        case KIND_MICROS_INSTANT:
-          return RowWireCodec.packMicrosInstant((java.time.Instant) fieldValue, buf, pos, out);
-        case KIND_NANOS_INSTANT:
-          return RowWireCodec.packNanosInstant((java.time.Instant) fieldValue, buf, pos, out);
-        case KIND_NANOS_DURATION:
-          return RowWireCodec.packNanosDuration((Duration) fieldValue, buf, pos, out);
-        case KIND_STRING_LIST:
-          return RowWireCodec.packStringIterable(
-              (Iterable<String>) fieldValue, buf, pos, out, coder);
-        case KIND_INT32_LIST:
-          return RowWireCodec.packInt32Iterable(
-              (Iterable<Integer>) fieldValue, buf, pos, out, coder);
-        case KIND_INT64_LIST:
-          return RowWireCodec.packInt64Iterable((Iterable<Long>) fieldValue, buf, pos, out, coder);
-        case KIND_DOUBLE_LIST:
-          return RowWireCodec.packDoubleIterable(
-              (Iterable<Double>) fieldValue, buf, pos, out, coder);
-        case KIND_ROW_LIST:
-          RowWireCodec.flush(buf, pos, out);
-          RowWireCodec.writeElementIterable((Iterable) fieldValue, elemCoder, out, coder);
-          return 0;
-        case KIND_STRING_LONG_MAP:
-          return RowWireCodec.packStringLongMap((Map<String, Long>) fieldValue, buf, pos, out);
-        case KIND_STRING_STRING_MAP:
-          return RowWireCodec.packStringStringMap((Map<String, String>) fieldValue, buf, pos, out);
-        case KIND_STRING_INT_MAP:
-          return RowWireCodec.packStringIntMap((Map<String, Integer>) fieldValue, buf, pos, out);
-        case KIND_STRING_DOUBLE_MAP:
-          return RowWireCodec.packStringDoubleMap((Map<String, Double>) fieldValue, buf, pos, out);
-        case KIND_ROW:
-        default:
-          RowWireCodec.flush(buf, pos, out);
-          coder.encode(fieldValue, out);
-          return 0;
-      }
-    }
-
-    private static Object decodeField(
-        byte kind, Coder coder, @Nullable Coder elemCoder, InputStream in, byte[] buf)
-        throws IOException {
-      switch (kind) {
-        case KIND_BYTE:
-          return RowWireCodec.readByte(in);
-        case KIND_INT16:
-          return RowWireCodec.readInt16(in, buf);
-        case KIND_INT32:
-          return RowWireCodec.readVarInt(in);
-        case KIND_INT64:
-          return RowWireCodec.readVarLong(in);
-        case KIND_FLOAT:
-          return RowWireCodec.readFloat(in, buf);
-        case KIND_DOUBLE:
-          return RowWireCodec.readDouble(in, buf);
-        case KIND_BOOLEAN:
-          return RowWireCodec.readBoolean(in) ? Boolean.TRUE : Boolean.FALSE;
-        case KIND_DATETIME:
-          return RowWireCodec.readDateTime(in, buf);
-        case KIND_STRING:
-          return RowWireCodec.readString(in, buf);
-        case KIND_BYTES:
-          return RowWireCodec.readBytes(in);
-        case KIND_DECIMAL:
-          return RowWireCodec.readDecimal(in, buf);
-        case KIND_DATE:
-          return RowWireCodec.readLocalDate(in);
-        case KIND_TIME:
-          return RowWireCodec.readLocalTime(in);
-        case KIND_LOCAL_DATETIME:
-          return RowWireCodec.readLocalDateTime(in);
-        case KIND_UUID:
-          return RowWireCodec.readUuid(in);
-        case KIND_MICROS_INSTANT:
-          return RowWireCodec.readMicrosInstant(in);
-        case KIND_NANOS_INSTANT:
-          return RowWireCodec.readNanosInstant(in);
-        case KIND_NANOS_DURATION:
-          return RowWireCodec.readNanosDuration(in);
-        case KIND_STRING_LIST:
-          return RowWireCodec.readStringList(in, buf);
-        case KIND_INT32_LIST:
-          return RowWireCodec.readInt32List(in, buf);
-        case KIND_INT64_LIST:
-          return RowWireCodec.readInt64List(in, buf);
-        case KIND_DOUBLE_LIST:
-          return RowWireCodec.readDoubleList(in, buf);
-        case KIND_ROW_LIST:
-          return RowWireCodec.readElementList(in, elemCoder);
-        case KIND_STRING_LONG_MAP:
-          return RowWireCodec.readStringLongMap(in, buf);
-        case KIND_STRING_STRING_MAP:
-          return RowWireCodec.readStringStringMap(in, buf);
-        case KIND_STRING_INT_MAP:
-          return RowWireCodec.readStringIntMap(in, buf);
-        case KIND_STRING_DOUBLE_MAP:
-          return RowWireCodec.readStringDoubleMap(in, buf);
-        case KIND_ROW:
-        default:
-          return coder.decode(in);
-      }
     }
   }
 }
