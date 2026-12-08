@@ -31,6 +31,8 @@ import static org.junit.Assert.assertEquals;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -40,6 +42,7 @@ import org.apache.beam.fn.harness.PrecombineGroupingTable.SamplingSizeEstimator;
 import org.apache.beam.fn.harness.PrecombineGroupingTable.SizeEstimator;
 import org.apache.beam.runners.core.GlobalCombineFnRunner;
 import org.apache.beam.runners.core.GlobalCombineFnRunners;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
@@ -48,8 +51,11 @@ import org.apache.beam.sdk.fn.test.TestExecutors.TestExecutorService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
+import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ArrayListMultimap;
 import org.hamcrest.Description;
 import org.hamcrest.TypeSafeDiagnosingMatcher;
@@ -63,8 +69,11 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class PrecombineGroupingTableTest {
 
+  private static final int NUM_WORKERS = 16;
+
   @Rule
-  public TestExecutorService executorService = TestExecutors.from(Executors.newCachedThreadPool());
+  public TestExecutorService executorService =
+      TestExecutors.from(Executors.newFixedThreadPool(NUM_WORKERS));
 
   private static class TestOutputReceiver<T> implements FnDataReceiver<T> {
     final List<T> outputElems = new ArrayList<>();
@@ -275,7 +284,7 @@ public class PrecombineGroupingTableTest {
             valueInGlobalWindow(KV.of("C", 1001L))));
   }
 
-  @Test
+  @Test(timeout = 120_000)
   public void testCombiningGroupingTableEmitsCorrectValuesUnderHighCacheContention()
       throws Exception {
     Long[] expectedKeys = new Long[1000];
@@ -283,13 +292,14 @@ public class PrecombineGroupingTableTest {
       expectedKeys[j - 1] = (long) j;
     }
 
-    int numThreads = 1000;
-    List<Future<?>> futures = new ArrayList<>(numThreads);
+    int numTables = 1000;
+    List<Future<?>> futures = new ArrayList<>(numTables);
     PipelineOptions options = PipelineOptionsFactory.create();
     GlobalCombineFnRunner<Integer, Long, Long> combineFnRunner =
         GlobalCombineFnRunners.create(COMBINE_FN);
-    Cache<Object, Object> cache = Caches.forMaximumBytes(numThreads * 50000);
-    for (int i = 0; i < numThreads; ++i) {
+    // Scale the cache budget with the number of active tables to keep eviction pressure high.
+    Cache<Object, Object> cache = Caches.forMaximumBytes(NUM_WORKERS * 50_000L);
+    for (int i = 0; i < numTables; ++i) {
       final int currentI = i;
       futures.add(
           executorService.submit(
@@ -328,6 +338,166 @@ public class PrecombineGroupingTableTest {
     }
     for (Future<?> future : futures) {
       future.get();
+    }
+  }
+
+  @Test
+  public void testGloballyWindowedCombiningAndHonorsKeyWeights() throws Exception {
+    PrecombineGroupingTable<String, Integer, Long> table =
+        new PrecombineGroupingTable<>(
+            PipelineOptionsFactory.create(),
+            Caches.forMaximumBytes(2500L),
+            StringUtf8Coder.of(),
+            GlobalCombineFnRunners.create(COMBINE_FN),
+            new TestSizeEstimator(),
+            true);
+
+    TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+
+    // Repeated puts for the same key should combine without eviction.
+    table.put(valueInGlobalWindow(KV.of("AAA", 1)), receiver);
+    table.put(valueInGlobalWindow(KV.of("AAA", 2)), receiver);
+    table.put(valueInGlobalWindow(KV.of("AAA", 4)), receiver);
+    assertThat(receiver.outputElems, empty());
+
+    // Inserting large keys triggers eviction respecting key weight.
+    table.put(valueInGlobalWindow(KV.of("BB", 509)), receiver);
+    table.put(valueInGlobalWindow(KV.of("CCC", 11)), receiver);
+    assertThat(
+        receiver.outputElems,
+        containsInAnyOrder(
+            valueInGlobalWindow(KV.of("AAA", 1L + 2 + 4)), valueInGlobalWindow(KV.of("BB", 509L))));
+
+    table.flush(receiver);
+    assertThat(
+        receiver.outputElems,
+        containsInAnyOrder(
+            valueInGlobalWindow(KV.of("AAA", 1L + 2 + 4)),
+            valueInGlobalWindow(KV.of("BB", 509L)),
+            valueInGlobalWindow(KV.of("CCC", 11L))));
+  }
+
+  @Test
+  public void testWindowedGroupingWithDistinctWindowCollections() throws Exception {
+    PrecombineGroupingTable<String, Integer, Long> table =
+        new PrecombineGroupingTable<>(
+            PipelineOptionsFactory.create(),
+            Caches.forMaximumBytes(100_000L),
+            StringUtf8Coder.of(),
+            GlobalCombineFnRunners.create(COMBINE_FN),
+            new TestSizeEstimator(),
+            false);
+
+    TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+    IntervalWindow w1 = new IntervalWindow(new Instant(0), new Instant(10));
+    IntervalWindow w2 = new IntervalWindow(new Instant(10), new Instant(20));
+
+    // Equal single windows in distinct List collections should group together.
+    table.put(
+        WindowedValues.of(
+            KV.of("A", 1), new Instant(1), Collections.singletonList(w1), PaneInfo.NO_FIRING),
+        receiver);
+    table.put(
+        WindowedValues.of(
+            KV.of("A", 2),
+            new Instant(2),
+            new ArrayList<>(Collections.singletonList(w1)),
+            PaneInfo.NO_FIRING),
+        receiver);
+    // Different window for same key should stay separate.
+    table.put(
+        WindowedValues.of(
+            KV.of("A", 9), new Instant(11), Collections.singletonList(w2), PaneInfo.NO_FIRING),
+        receiver);
+    // Multi-window collections with equal elements should group together.
+    table.put(
+        WindowedValues.of(KV.of("B", 3), new Instant(1), Arrays.asList(w1, w2), PaneInfo.NO_FIRING),
+        receiver);
+    table.put(
+        WindowedValues.of(
+            KV.of("B", 5),
+            new Instant(2),
+            new ArrayList<>(Arrays.asList(w1, w2)),
+            PaneInfo.NO_FIRING),
+        receiver);
+    // Non-List collections (e.g. Set) with equal elements should also group together.
+    table.put(
+        WindowedValues.of(
+            KV.of("C", 1),
+            new Instant(1),
+            new LinkedHashSet<>(Arrays.asList(w1, w2)),
+            PaneInfo.NO_FIRING),
+        receiver);
+    table.put(
+        WindowedValues.of(
+            KV.of("C", 4),
+            new Instant(2),
+            new LinkedHashSet<>(Arrays.asList(w1, w2)),
+            PaneInfo.NO_FIRING),
+        receiver);
+
+    table.flush(receiver);
+    assertThat(
+        receiver.outputElems,
+        containsInAnyOrder(
+            WindowedValues.of(
+                KV.of("A", 3L), new Instant(1), Collections.singletonList(w1), PaneInfo.NO_FIRING),
+            WindowedValues.of(
+                KV.of("A", 9L), new Instant(11), Collections.singletonList(w2), PaneInfo.NO_FIRING),
+            WindowedValues.of(
+                KV.of("B", 8L / 4), new Instant(1), Arrays.asList(w1, w2), PaneInfo.NO_FIRING),
+            WindowedValues.of(
+                KV.of("C", 5L),
+                new Instant(1),
+                new LinkedHashSet<>(Arrays.asList(w1, w2)),
+                PaneInfo.NO_FIRING)));
+  }
+
+  @Test
+  public void testGroupingByStructuralValueWhenItDiffersFromUserKey() throws Exception {
+    for (boolean globallyWindowed : new boolean[] {true, false}) {
+      PrecombineGroupingTable<byte[], Integer, Long> table =
+          PrecombineGroupingTable.combining(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(100_000L),
+              COMBINE_FN,
+              ByteArrayCoder.of(),
+              globallyWindowed);
+      TestOutputReceiver<WindowedValue<KV<byte[], Long>>> receiver = new TestOutputReceiver<>();
+      byte[] key = {1, 2};
+      table.put(valueInGlobalWindow(KV.of(key, 1)), receiver);
+      table.put(valueInGlobalWindow(KV.of(key.clone(), 2)), receiver);
+      table.flush(receiver);
+      assertThat(receiver.outputElems, containsInAnyOrder(valueInGlobalWindow(KV.of(key, 3L))));
+    }
+  }
+
+  @Test
+  public void testKeyWeightAndOutputCompactSkipRedundantSizing() throws Exception {
+    for (boolean globallyWindowed : new boolean[] {true, false}) {
+      TestSizeEstimator estimator = new TestSizeEstimator();
+      PrecombineGroupingTable<String, Integer, Long> table =
+          new PrecombineGroupingTable<>(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(100_000L),
+              StringUtf8Coder.of(),
+              GlobalCombineFnRunners.create(COMBINE_FN),
+              estimator,
+              globallyWindowed);
+      TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+
+      // First insert: 1 key estimate + 1 accumulator estimate (no duplicate estimate in ctor).
+      table.put(valueInGlobalWindow(KV.of("A", 1)), receiver);
+      assertEquals(2, estimator.calls);
+
+      // Hit: 0 key estimates + 1 accumulator estimate.
+      table.put(valueInGlobalWindow(KV.of("A", 2)), receiver);
+      assertEquals(3, estimator.calls);
+
+      // Flush outputs and discards entry: 0 accumulator re-estimates during output compaction.
+      table.flush(receiver);
+      assertEquals(3, estimator.calls);
+      assertThat(receiver.outputElems, containsInAnyOrder(valueInGlobalWindow(KV.of("A", 3L))));
     }
   }
 
@@ -474,10 +644,7 @@ public class PrecombineGroupingTableTest {
     @Override
     public long estimateSize(Object element) {
       calls++;
-      if (element instanceof PrecombineGroupingTable.GloballyWindowedTableGroupingKey) {
-        element =
-            ((PrecombineGroupingTable.GloballyWindowedTableGroupingKey) element).getStructuralKey();
-      } else if (element instanceof PrecombineGroupingTable.WindowedGroupingTableKey) {
+      if (element instanceof PrecombineGroupingTable.WindowedGroupingTableKey) {
         element = ((PrecombineGroupingTable.WindowedGroupingTableKey) element).getStructuralKey();
       } else if (element instanceof PrecombineGroupingTable.GroupingTableEntry) {
         element = ((PrecombineGroupingTable.GroupingTableEntry) element).getAccumulator();
