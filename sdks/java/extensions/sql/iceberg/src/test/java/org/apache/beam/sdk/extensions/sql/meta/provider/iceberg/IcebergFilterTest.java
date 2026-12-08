@@ -80,14 +80,17 @@ public class IcebergFilterTest {
         ImmutableList.of(
             Pair.of("select * from TEST where unused1=100", true),
             Pair.of("select * from TEST where unused1 in (100, 200)", true),
-            Pair.of("select * from TEST where unused1+10=110", true),
             Pair.of("select * from TEST where b", true),
             Pair.of(
                 "select * from TEST where unused1>100 and unused1<=200 and id<>1 and (name='two' or id=2)",
                 true),
-            Pair.of("select * from TEST where unused2=200", true),
-            // Functions involving more than one column are not supported yet.
-            Pair.of("select * from TEST where unused1=unused2 and id=2", false));
+            // Arithmetic, implicit CAST (for INT16), and multi-column predicates are not supported.
+            Pair.of("select * from TEST where unused2=200", false),
+            Pair.of("select * from TEST where unused1+10=110", false),
+            Pair.of("select * from TEST where unused1=unused2 and id=2", false),
+            Pair.of("select * from TEST where unused1=unused2 or id=2", false),
+            Pair.of("select * from TEST where UPPER(name)='one'", false),
+            Pair.of("select * from TEST where unused1+unused2=10", false));
 
     for (Pair<String, Boolean> query : sqlQueries) {
       String sql = query.getLeft();

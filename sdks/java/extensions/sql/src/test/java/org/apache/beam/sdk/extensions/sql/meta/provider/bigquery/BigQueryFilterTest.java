@@ -87,6 +87,8 @@ public class BigQueryFilterTest {
             Pair.of("select * from TEST where name like 'o%e'", true),
             // Functions involving more than one column are not supported yet.
             Pair.of("select * from TEST where unused1=unused2 and id=2", false),
+            Pair.of("select * from TEST where unused1=unused2 or id=2", false),
+            Pair.of("select * from TEST where TRIM(name)='one'", false),
             Pair.of("select * from TEST where unused1+unused2=10", false));
 
     for (Pair<String, Boolean> query : sqlQueries) {
