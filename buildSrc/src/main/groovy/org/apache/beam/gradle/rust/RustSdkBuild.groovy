@@ -19,9 +19,14 @@ package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
 import javax.inject.Inject
+import org.gradle.api.Action
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.ConfigurableFileTree
+import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.services.BuildServiceSpec
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.workers.WorkerExecutor
@@ -39,10 +44,15 @@ class RustSdkBuild {
     abstract WorkerExecutor getWorkerExecutor()
   }
 
+  /** Serializes tasks that invoke Cargo against the shared target directory. */
+  abstract static class RustCargoLockService implements BuildService<BuildServiceParameters.None> {}
+
   final Project project
   final RustSdkExtension extension
   final BeamVersions versions
   final WorkerExecutor workerExecutor
+  /** Limits concurrent Cargo commands on the shared target directory to one. */
+  final Provider<RustCargoLockService> cargoLock
   /** The root of the Cargo workspace. */
   final File rustDir
   final CargoWorkspace workspace
@@ -71,6 +81,12 @@ class RustSdkBuild {
     this.extension = extension
     versions = new BeamVersions(project)
     workerExecutor = project.objects.newInstance(RustWorkerAccess).workerExecutor
+    cargoLock = project.gradle.sharedServices.registerIfAbsent(
+        "rustCargoLock_${project.path.replace(':', '_')}".toString(),
+        RustCargoLockService.class,
+        { BuildServiceSpec<BuildServiceParameters.None> spec ->
+          spec.maxParallelUsages.set(1)
+        } as Action<BuildServiceSpec<BuildServiceParameters.None>>)
     rustDir = new File(project.rootDir, 'sdks/rust')
 
     selectedPkg = (project.findProperty('pkg') ?: project.findProperty('package'))?.toString()
@@ -118,12 +134,21 @@ class RustSdkBuild {
 
   /** The Cargo target directory, honoring {@code CARGO_TARGET_DIR} when set. */
   File cargoTargetDir() {
-    String envDir = System.getenv('CARGO_TARGET_DIR')?.trim()
+    return resolveCargoDir('CARGO_TARGET_DIR', new File(rustDir, 'target'))
+  }
+
+  /** The Cargo build directory for intermediate artifacts, honoring {@code CARGO_BUILD_BUILD_DIR}. */
+  File cargoBuildDir() {
+    return resolveCargoDir('CARGO_BUILD_BUILD_DIR', cargoTargetDir())
+  }
+
+  private File resolveCargoDir(String envVar, File fallback) {
+    String envDir = System.getenv(envVar)?.trim()
     if (envDir) {
       File dir = new File(envDir)
       return dir.isAbsolute() ? dir : new File(rustDir, envDir)
     }
-    return new File(rustDir, 'target')
+    return fallback
   }
 
   /** The crates of the default {@code test}: all but the benchmark crates. */
@@ -161,6 +186,14 @@ class RustSdkBuild {
   /** A file in the build directory of the project. */
   File buildFile(String path) {
     return new File(project.layout.buildDirectory.get().asFile, path)
+  }
+
+  /** Stops a subprocess and all of its descendant processes. */
+  static void destroyProcessTree(Process proc) {
+    proc.descendants().forEach { ProcessHandle h -> h.destroyForcibly() }
+    if (proc.alive) {
+      proc.destroyForcibly()
+    }
   }
 
   /** Writes the stamp file that marks a task with no other output as done. */
