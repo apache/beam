@@ -17,13 +17,13 @@
  */
 package org.apache.beam.runners.spark.translation;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /** Traverses the pipeline to populate the candidates for group by key. */
 public class GroupByKeyVisitor extends Pipeline.PipelineVisitor.Defaults {
