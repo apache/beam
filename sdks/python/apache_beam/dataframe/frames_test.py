@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -932,6 +933,38 @@ class DeferredFrameTest(_AbstractFrameTest):
     s = pd.Series([x**3 for x in range(1, 20)])
     self._run_test(lambda s: s.skew(), s, distributed=False)
     self._run_test(lambda s: s.kurtosis(), s, distributed=False)
+
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]),
+                             ('all_na', [np.nan] * 3), ]
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_nonfinite_and_controls(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([
+      ('fractions', [Fraction(1, 3), Fraction(2, 3), Fraction(4, 3)]),
+      ('large_ints', [10**30, 2 * 10**30, 3 * 10**30]),
+  ])
+  def test_variance_numeric_object(self, name, values):
+    s = pd.Series(values, dtype=object)
+    for distributed in (False, True):
+      self._run_test(lambda s: s.var(), s, distributed=distributed)
+      self._run_test(lambda s: s.std(), s, distributed=distributed)
+      self._run_test(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
 
   def test_dataframe_cov_corr(self):
     df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
@@ -2687,6 +2720,37 @@ class BeamSpecificTest(unittest.TestCase):
     self.assertTrue(result.isna().all().all())
     result = self._evaluate(lambda df: df.a.cov(df.b, ddof=2), df)
     self.assertTrue(np.isnan(result))
+
+  @parameterized.expand([(dtype, distributed)
+                         for dtype in (np.float64, np.longdouble)
+                         for distributed in (False, True)])
+  def test_variance_large_finite_constant(self, dtype, distributed):
+    # Intermediate sums or moments can overflow for a finite constant. The
+    # exact-zero correction must still apply, including for extended precision.
+    s = pd.Series([np.finfo(dtype).max / 4] * 3, dtype=dtype)
+    self.assertEqual(
+        self._evaluate(lambda s: s.var(), s, distributed=distributed), 0.0)
+    self.assertEqual(
+        self._evaluate(lambda s: s.std(), s, distributed=distributed), 0.0)
+    result = self._evaluate(
+        lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+    self.assertEqual(result.loc['x', 'x'], 0.0)
+
+  @parameterized.expand([(dtype, value) for dtype in ('Float32', 'Float64')
+                         for value in (np.inf, -np.inf)])
+  def test_variance_nullable_infinity(self, dtype, value):
+    s = pd.Series([value] * 3, dtype=dtype)
+    for distributed in (False, True):
+      for method in ('var', 'std'):
+        for skipna in (False, True):
+          result = self._evaluate(
+              lambda s: getattr(s, method)(skipna=skipna),
+              s,
+              distributed=distributed)
+          self.assertTrue(pd.isna(result))
+      result = self._evaluate(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+      self.assertTrue(pd.isna(result.loc['x', 'x']))
 
   def test_drop_duplicates_keep_any(self):
     df = pd.DataFrame({

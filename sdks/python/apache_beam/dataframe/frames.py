@@ -1666,9 +1666,19 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     def compute_moments(x):
       n = len(x)
       m = x.std(ddof=0)**2 * n
+      if m is pd.NA:
+        m = float('nan')
       s = x.sum()
+      lo, hi = x.min(), x.max()
+      # Check before constructing the frame, which can narrow float128 extrema.
+      # Empty partitions must not affect the finite-constant check.
+      try:
+        finite = n == 0 or (np.isfinite(lo) and np.isfinite(hi))
+      except TypeError:
+        # NumPy does not accept some numeric objects, e.g. Fraction or big ints.
+        finite = math.isfinite(lo) and math.isfinite(hi)
       return pd.DataFrame(
-          dict(m=[m], s=[s], n=[n], min=[x.min()], max=[x.max()]))
+          dict(m=[m], s=[s], n=[n], min=[lo], max=[hi], finite=[finite]))
 
     def combine_moments(data):
       m = s = n = 0.0
@@ -1687,9 +1697,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           lo, hi = min(lo, datum.min), max(hi, datum.max)
       if n <= ddof or n < (min_periods or 0):
         return float('nan')
-      elif lo == hi:
-        # Combining partitions can leave rounding error in m for a constant
-        # series, e.g. one of 0.1s, so return exactly 0.
+      elif n > 0 and lo == hi and data['finite'].all():
+        # Combining partitions can leave rounding error in m for a finite
+        # constant series, e.g. one of 0.1s, so return exactly 0.
         return 0.0
       else:
         return m / (n - ddof)
