@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.testing;
 
+import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -26,9 +27,11 @@ import static org.hamcrest.Matchers.not;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -37,7 +40,6 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.Pipeline.PipelineVisitor;
 import org.apache.beam.sdk.PipelineRunner;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.MapCoder;
@@ -530,7 +532,7 @@ public class PAssert {
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
     return new PCollectionViewAssert<>(
         actual,
-        View.asMultimap(),
+        new GroupedToMultimap<>(),
         MapCoder.of(kvCoder.getKeyCoder(), IterableCoder.of(kvCoder.getValueCoder())),
         PAssertionSite.capture(reason));
   }
@@ -559,7 +561,7 @@ public class PAssert {
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
     return new PCollectionViewAssert<>(
         actual,
-        View.asMap(),
+        new GroupedToMap<>(),
         MapCoder.of(kvCoder.getKeyCoder(), kvCoder.getValueCoder()),
         PAssertionSite.capture(reason));
   }
@@ -1091,7 +1093,7 @@ public class PAssert {
    */
   private static class PCollectionViewAssert<ElemT, ViewT> implements SingletonAssert<ViewT> {
     private final PCollection<ElemT> actual;
-    private final PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view;
+    private final SerializableFunction<Iterable<ElemT>, ViewT> view;
     private final AssertionWindows rewindowActuals;
     private final SimpleFunction<Iterable<ValueInSingleWindow<ElemT>>, Iterable<ElemT>>
         paneExtractor;
@@ -1100,7 +1102,7 @@ public class PAssert {
 
     protected PCollectionViewAssert(
         PCollection<ElemT> actual,
-        PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view,
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
         Coder<ViewT> coder,
         PAssertionSite site) {
       this(actual, view, IntoGlobalWindow.of(), PaneExtractors.allPanes(), coder, site);
@@ -1108,7 +1110,7 @@ public class PAssert {
 
     private PCollectionViewAssert(
         PCollection<ElemT> actual,
-        PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view,
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
         AssertionWindows rewindowActuals,
         SimpleFunction<Iterable<ValueInSingleWindow<ElemT>>, Iterable<ElemT>> paneExtractor,
         Coder<ViewT> coder,
@@ -1177,15 +1179,10 @@ public class PAssert {
     @Override
     public PCollectionViewAssert<ElemT, ViewT> satisfies(
         SerializableFunction<ViewT, Void> checkerFn) {
-      actual
-          .getPipeline()
-          .apply(
-              nextAssertionName(),
-              new OneSideInputAssert<>(
-                  CreateActual.from(actual, rewindowActuals, paneExtractor, view),
-                  rewindowActuals.windowDummy(),
-                  checkerFn,
-                  site));
+      actual.apply(
+          nextAssertionName(),
+          new GroupThenAssert<>(
+              new ViewCheckerFn<>(view, checkerFn), rewindowActuals, paneExtractor, site));
       return this;
     }
 
@@ -1230,53 +1227,49 @@ public class PAssert {
 
   ////////////////////////////////////////////////////////////////////////
 
-  private static class CreateActual<T, ActualT>
-      extends PTransform<PBegin, PCollectionView<ActualT>> {
+  /** Applies a checker to the view of the grouped contents built by {@code view}. */
+  private static class ViewCheckerFn<ElemT, ViewT>
+      implements SerializableFunction<Iterable<ElemT>, Void> {
+    private final SerializableFunction<Iterable<ElemT>, ViewT> view;
+    private final SerializableFunction<ViewT, Void> checkerFn;
 
-    private final transient PCollection<T> actual;
-    private final transient AssertionWindows rewindowActuals;
-    private final transient SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>>
-        extractPane;
-    private final transient PTransform<PCollection<T>, PCollectionView<ActualT>> actualView;
-
-    public static <T, ActualT> CreateActual<T, ActualT> from(
-        PCollection<T> actual,
-        AssertionWindows rewindowActuals,
-        SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>> extractPane,
-        PTransform<PCollection<T>, PCollectionView<ActualT>> actualView) {
-      return new CreateActual<>(actual, rewindowActuals, extractPane, actualView);
-    }
-
-    private CreateActual(
-        PCollection<T> actual,
-        AssertionWindows rewindowActuals,
-        SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>> extractPane,
-        PTransform<PCollection<T>, PCollectionView<ActualT>> actualView) {
-      this.actual = actual;
-      this.rewindowActuals = rewindowActuals;
-      this.extractPane = extractPane;
-      this.actualView = actualView;
+    ViewCheckerFn(
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
+        SerializableFunction<ViewT, Void> checkerFn) {
+      this.view = view;
+      this.checkerFn = checkerFn;
     }
 
     @Override
-    public PCollectionView<ActualT> expand(PBegin input) {
-      final Coder<T> coder = actual.getCoder();
-      return actual
-          .apply("FilterActuals", rewindowActuals.prepareActuals())
-          .apply("GatherPanes", GatherAllPanes.globally())
-          .apply("ExtractPane", MapElements.via(extractPane))
-          .setCoder(IterableCoder.of(actual.getCoder()))
-          .apply(Flatten.iterables())
-          .apply("RewindowActuals", rewindowActuals.windowActuals())
-          .apply(
-              ParDo.of(
-                  new DoFn<T, T>() {
-                    @ProcessElement
-                    public void processElement(ProcessContext context) throws CoderException {
-                      context.output(CoderUtils.clone(coder, context.element()));
-                    }
-                  }))
-          .apply(actualView);
+    public Void apply(Iterable<ElemT> contents) {
+      return checkerFn.apply(view.apply(contents));
+    }
+  }
+
+  /** Builds the map of the grouped contents, like {@link View#asMap()}. */
+  private static class GroupedToMap<K, V>
+      implements SerializableFunction<Iterable<KV<K, V>>, Map<K, V>> {
+    @Override
+    public Map<K, V> apply(Iterable<KV<K, V>> contents) {
+      Map<K, V> map = new HashMap<>();
+      for (KV<K, V> kv : contents) {
+        checkArgument(!map.containsKey(kv.getKey()), "Duplicate values for key %s", kv.getKey());
+        map.put(kv.getKey(), kv.getValue());
+      }
+      return map;
+    }
+  }
+
+  /** Builds the multimap of the grouped contents, like {@link View#asMultimap()}. */
+  private static class GroupedToMultimap<K, V>
+      implements SerializableFunction<Iterable<KV<K, V>>, Map<K, Iterable<V>>> {
+    @Override
+    public Map<K, Iterable<V>> apply(Iterable<KV<K, V>> contents) {
+      Map<K, List<V>> map = new HashMap<>();
+      for (KV<K, V> kv : contents) {
+        map.computeIfAbsent(kv.getKey(), k -> new ArrayList<>()).add(kv.getValue());
+      }
+      return new HashMap<>(map);
     }
   }
 
@@ -1518,6 +1511,7 @@ public class PAssert {
    * <p>This is generally useful for assertion functions that are serializable but whose underlying
    * data may not have a coder.
    */
+  @Deprecated
   public static class OneSideInputAssert<ActualT> extends PTransform<PBegin, PDone>
       implements Serializable {
     private final transient PTransform<PBegin, PCollectionView<ActualT>> createActual;
