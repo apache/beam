@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.util;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -187,5 +188,12 @@ public class AiAgentsTest {
   public void testApplicationNameWithoutAgentIsUnchanged() {
     assertEquals("MyPipeline", AiAgents.applicationName("MyPipeline", Map.of()));
     assertEquals("", AiAgents.applicationName("", Map.of()));
+  }
+
+  @Test
+  public void testNullApplicationName() {
+    assertEquals(
+        "agent-name/claude_code", AiAgents.applicationName(null, Map.of("CLAUDECODE", "1")));
+    assertNull(AiAgents.applicationName(null, Map.of()));
   }
 }

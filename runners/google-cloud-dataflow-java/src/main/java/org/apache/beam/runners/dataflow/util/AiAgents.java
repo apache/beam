@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.util;
 
 import com.google.common.base.CharMatcher;
+import com.google.common.base.Strings;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -127,7 +128,8 @@ public final class AiAgents {
       return appName;
     }
     String fragment = USER_AGENT_PREFIX + agent.get();
-    if (appName.isEmpty()) {
+    // getAppName() can return null, for example on mocked options.
+    if (Strings.isNullOrEmpty(appName)) {
       return fragment;
     }
     return appName + " " + fragment;
