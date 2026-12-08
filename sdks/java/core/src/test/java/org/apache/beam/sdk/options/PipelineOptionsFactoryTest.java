@@ -2407,4 +2407,97 @@ public class PipelineOptionsFactoryTest {
     assertEquals(PipelineOptionType.Enum.BOOLEAN, booleanWrapperDesc.getType());
     assertThat(booleanWrapperDesc.getDefaultValue(), equalTo("false"));
   }
+
+  public interface DatabaseOptionsTest extends PipelineOptions {
+    Integer getTimeout();
+
+    void setTimeout(Integer value);
+  }
+
+  public interface NetworkOptionsTest extends PipelineOptions {
+    Integer getTimeout();
+
+    void setTimeout(Integer value);
+  }
+
+  public interface StringTimeoutOptionsTest extends PipelineOptions {
+    String getTimeout();
+
+    void setTimeout(String value);
+  }
+
+  @Test
+  public void testQualifiedPipelineOptionsFromCommandLine() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(NetworkOptionsTest.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--DatabaseOptionsTest.timeout=1000", "--NetworkOptionsTest.timeout=5000")
+            .as(PipelineOptions.class);
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+    assertEquals(Integer.valueOf(5000), options.as(NetworkOptionsTest.class).getTimeout());
+  }
+
+  @Test
+  public void testDecapitalizedQualifiedPipelineOptions() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(NetworkOptionsTest.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--databaseOptionsTest.timeout=1000", "--networkOptionsTest.timeout=5000")
+            .as(PipelineOptions.class);
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+    assertEquals(Integer.valueOf(5000), options.as(NetworkOptionsTest.class).getTimeout());
+  }
+
+  @Test
+  public void testUnqualifiedFallbackAndQualifiedOverride() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(NetworkOptionsTest.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs("--timeout=2000", "--DatabaseOptionsTest.timeout=1000")
+            .as(PipelineOptions.class);
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+    assertEquals(Integer.valueOf(2000), options.as(NetworkOptionsTest.class).getTimeout());
+  }
+
+  @Test
+  public void testExplicitQualifiedOptionNotOverwrittenByOtherGroupSetter() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(NetworkOptionsTest.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs("--DatabaseOptionsTest.timeout=1000")
+            .as(PipelineOptions.class);
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+
+    options.as(NetworkOptionsTest.class).setTimeout(9999);
+    assertEquals(Integer.valueOf(9999), options.as(NetworkOptionsTest.class).getTimeout());
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+  }
+
+  @Test
+  public void testDisjointInterfacesWithDifferentReturnTypesCanBeRegistered() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(StringTimeoutOptionsTest.class);
+
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--DatabaseOptionsTest.timeout=1000", "--StringTimeoutOptionsTest.timeout=fast")
+            .as(PipelineOptions.class);
+    assertEquals(Integer.valueOf(1000), options.as(DatabaseOptionsTest.class).getTimeout());
+    assertEquals("fast", options.as(StringTimeoutOptionsTest.class).getTimeout());
+  }
+
+  @Test
+  public void testAmbiguousUnqualifiedOptionThrowsInformativeError() {
+    PipelineOptionsFactory.register(DatabaseOptionsTest.class);
+    PipelineOptionsFactory.register(StringTimeoutOptionsTest.class);
+
+    expectedException.expect(IllegalArgumentException.class);
+    expectedException.expectMessage(
+        "Option 'timeout' is ambiguous as it is defined with different types across interfaces");
+    expectedException.expectMessage("Please qualify the option with the group name");
+
+    PipelineOptionsFactory.fromArgs("--timeout=1000").as(PipelineOptions.class);
+  }
 }
