@@ -1,9 +1,8 @@
 # Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
+# or more contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance
 # with the License.  You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
@@ -17,8 +16,9 @@
 name: Gemini Enterprise Code Review
 
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["PR Signal"]
+    types: [completed]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -33,22 +33,59 @@ on:
         default: false
         type: boolean
 
-permissions: read-all
-
-concurrency:
-  group: gemini-code-review-${{ github.event_name }}-${{ github.actor }}-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
-  cancel-in-progress: true
+permissions: {}
 
 jobs:
-  gemini-review:
-    name: Gemini Enterprise PR Review
+  # Lightweight pre-check on ubuntu-latest so synchronize/draft/already-reviewed
+  # PR Signal events never spin up a self-hosted runner.
+  resolve:
+    name: Resolve PR for Gemini Review
     if: >-
       github.repository == 'apache/beam' &&
       (
-        (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/gemini review')) ||
         github.event_name == 'workflow_dispatch'
       )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      should_review: ${{ steps.resolve.outputs.should_review }}
+    steps:
+      - name: Checkout resolver script from master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          sparse-checkout: .test-infra/actions/*
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Resolve target PR and check eligibility
+        id: resolve
+        uses: actions/github-script@v9
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          INPUT_PR: ${{ inputs.pr_number }}
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const resolveGeminiReviewPr = require(path.resolve('.test-infra/actions/resolve_gemini_review_pr.js'));
+            await resolveGeminiReviewPr({ github, context, core });
+
+  gemini-review:
+    name: Gemini Enterprise PR Review
+    needs: resolve
+    if: needs.resolve.outputs.should_review == 'true'
+    concurrency:
+      group: gemini-code-review-${{ github.event_name }}-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: true
     runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 30
     permissions:
@@ -57,37 +94,8 @@ jobs:
       pull-requests: write
 
     steps:
-      - name: Check for existing Gemini review from draft
-        id: check_draft_review
-        if: github.event_name == 'pull_request_target' && github.event.action == 'ready_for_review'
-        uses: actions/github-script@v9
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        with:
-          retries: 3
-          script: |
-            const prNumber = Number(process.env.PR_NUMBER);
-            const reviews = await github.paginate(github.rest.pulls.listReviews, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              per_page: 100,
-            });
-            const reviewedInDraft = reviews.some(
-              r =>
-                r.user &&
-                r.user.login === 'github-actions[bot]' &&
-                typeof r.body === 'string' &&
-                r.body.includes('/gemini review')
-            );
-            if (reviewedInDraft) {
-              core.info(`PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`);
-            }
-            core.setOutput('reviewed_in_draft', reviewedInDraft ? 'true' : 'false');
-
       # Check out only the trusted default branch (master), never untrusted PR code.
       - name: Checkout trusted base branch
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/checkout@v7
         with:
           ref: 'master'
@@ -96,10 +104,9 @@ jobs:
           persist-credentials: false
 
       - name: Prepare read-only PR context
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
         with:
           retries: 3
           script: |
@@ -109,19 +116,16 @@ jobs:
 
       # Pure read-only git log + non-executing formatters/linters on copied head files (never imports or runs PR code).
       - name: Collect recent history and non-executing static checks
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         shell: bash
         run: bash repo/infra/gemini_code_review/collect_static_checks.sh
 
       - name: Setup Node.js
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Run Gemini Enterprise Code Review Agent
         id: gemini_review
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         shell: bash
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
@@ -130,16 +134,15 @@ jobs:
           GOOGLE_CLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID || 'apache-beam-testing' }}
           GOOGLE_CLOUD_LOCATION: 'global'
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-argon' }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
           REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
         run: bash repo/infra/gemini_code_review/run_review_agent.sh
 
       - name: Post PR Review to GitHub
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
         with:
           script: |
