@@ -17,9 +17,14 @@
  */
 package org.apache.beam.sdk.extensions.avro.schemas.utils;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.base.CaseFormat;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -80,6 +85,7 @@ import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -99,11 +105,6 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNullIf;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -1225,6 +1226,10 @@ public class AvroUtils {
           baseType =
               LogicalTypes.timeMillis()
                   .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT));
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          baseType =
+              LogicalTypes.timeMicros()
+                  .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG));
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           baseType =
               LogicalTypes.timestampMicros()
@@ -1235,6 +1240,12 @@ public class AvroUtils {
             throw new RuntimeException(
                 "Timestamp logical type precision not supported:" + precision);
           }
+          baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
+          baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
+        } else if (NanosInstant.IDENTIFIER.equals(identifier)) {
+          // NanosInstant carries nanosecond values like Timestamp.NANOS, but has no
+          // precision argument. Avro has no timestamp-nanos logical type before 1.12,
+          // so the logical type is recorded as a schema property, as for Timestamp.NANOS.
           baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
           baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
         } else {
@@ -1388,11 +1399,14 @@ public class AvroUtils {
           return (int) ((java.time.LocalDate) value).toEpochDay();
         } else if ("TIME".equals(identifier)) {
           return (int) ((Instant) value).getMillis();
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          return TimeUnit.NANOSECONDS.toMicros(((java.time.LocalTime) value).toNanoOfDay());
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
           return TimeUnit.SECONDS.toMicros(instant.getEpochSecond())
               + TimeUnit.NANOSECONDS.toMicros(instant.getNano());
-        } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+        } else if (Timestamp.IDENTIFIER.equals(identifier)
+            || NanosInstant.IDENTIFIER.equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
           // Use BigInteger to work around long overflows so that epochNanos = Long.MIN_VALUE can be
           // supported. Instant always stores nanos as positive adjustment so the math will silently
@@ -1454,10 +1468,13 @@ public class AvroUtils {
     if (TIMESTAMP_NANOS_LOGICAL_TYPE.equals(type.type.getProp("logicalType"))) {
       if (type.type.getType() == org.apache.avro.Schema.Type.LONG) {
         long nanos = (Long) value;
-        // Check if Beam expects Timestamp logical type
+        // Check if Beam expects a nanosecond timestamp logical type (Timestamp.NANOS
+        // or NanosInstant).
         if (fieldType.getTypeName() == TypeName.LOGICAL_TYPE
-            && org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
-                checkNotNull(fieldType.getLogicalType()).getIdentifier())) {
+            && (org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier())
+                || NanosInstant.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier()))) {
           long seconds = Math.floorDiv(nanos, 1_000_000_000L);
           long nanoAdjustment = Math.floorMod(nanos, 1_000_000_000L);
           return java.time.Instant.ofEpochSecond(seconds, nanoAdjustment);
@@ -1496,6 +1513,12 @@ public class AvroUtils {
       case "time-millis":
         return checkRawType(Integer.class, value, logicalType, rawType, conversion, convertedType);
       case "time-micros":
+        long timeMicros =
+            checkRawType(Long.class, value, logicalType, rawType, conversion, convertedType);
+        if (fieldType.isLogicalType(SqlTypes.TIME.getIdentifier())) {
+          return java.time.LocalTime.ofNanoOfDay(TimeUnit.MICROSECONDS.toNanos(timeMicros));
+        }
+        return timeMicros;
       case "timestamp-micros":
       case "local-timestamp-millis":
       case "local-timestamp-micros":

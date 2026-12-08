@@ -27,6 +27,7 @@ import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -43,7 +44,6 @@ import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.extensions.sql.impl.rel.LiveResult;
 import org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine;
 import org.apache.beam.sdk.extensions.sql.jdbc.LiveResultView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.jline.terminal.Size;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.impl.ExternalTerminal;

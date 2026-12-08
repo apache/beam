@@ -17,9 +17,10 @@
  */
 package org.apache.beam.sdk.io.aws2.sqs.providers;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableList;
 import java.util.List;
 import org.apache.beam.sdk.io.aws2.sqs.SqsIO;
 import org.apache.beam.sdk.io.aws2.sqs.SqsMessage;
@@ -32,7 +33,6 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Duration;
 
 /**

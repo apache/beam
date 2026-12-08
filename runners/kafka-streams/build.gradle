@@ -68,7 +68,7 @@ dependencies {
   implementation library.java.joda_time
   implementation library.java.slf4j_api
   implementation library.java.vendored_grpc_1_69_0
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation "org.apache.kafka:kafka-clients:$kafka_version"
   implementation "org.apache.kafka:kafka-streams:$kafka_version"
   permitUnusedDeclared "org.apache.kafka:kafka-clients:$kafka_version"
@@ -149,6 +149,10 @@ tasks.register("validatesRunner", Test) {
   outputs.upToDateWhen { false }
   systemProperty "beamTestPipelineOptions",
       JsonOutput.toJson(["--runner=org.apache.beam.runners.kafka.streams.TestKafkaStreamsRunner"])
+  // Tests running at the same time in one JVM can hang, since each pipeline starts an embedded SDK
+  // harness that takes over the JVM's log handlers. Run test methods one at a time, as the Flink and
+  // Spark runners do.
+  systemProperty "beam.validatesRunner.parallelThreads", "1"
   classpath = configurations.validatesRunner
   testClassesDirs = files(project(":sdks:java:core").sourceSets.test.output.classesDirs)
   maxParallelForks 2

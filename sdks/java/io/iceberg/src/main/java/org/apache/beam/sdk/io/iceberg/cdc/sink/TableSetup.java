@@ -19,6 +19,8 @@ package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.Hashing;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -37,8 +39,7 @@ import org.apache.beam.sdk.io.iceberg.IcebergTableCreateConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
+import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -52,6 +53,7 @@ import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -420,10 +422,10 @@ final class TableSetup implements Serializable {
   }
 
   /**
-   * Returns the table schema as a Beam {@link Schema}, validating that the data schema matches the
-   * table's top-level column names exactly AND in the same order. Order matters: the written rows
-   * and the shuffle coder are built positionally, so a column reorder would silently write values
-   * into the wrong columns.
+   * Returns the data schema, validating that it matches the table's top-level column names exactly
+   * AND in the same order, with types the columns take. Order matters: the written rows and the
+   * shuffle coder are built positionally, so a column reorder would silently write values into the
+   * wrong columns.
    */
   private Schema cdcDataSchema(
       String destString, Schema dataSchema, org.apache.iceberg.Schema tableSchema) {
@@ -433,22 +435,23 @@ final class TableSetup implements Serializable {
     if (!dataNames.equals(canonicalNames)) {
       throw new TableConfigException(schemaMismatchMessage(destString, canonicalNames, dataNames));
     }
-    requireMatchingColumnTypes(destString, canonical, dataSchema);
-    return canonical;
+    requireMatchingColumnTypes(destString, canonical, dataSchema, tableSchema.columns());
+    return dataSchema;
   }
 
   /**
-   * Column-by-column type and nullability check behind the name check: rows are encoded against the
-   * table-derived schema, so a mismatched type would only fail later as an opaque coder error. A
-   * non-null input column on an optional table column is fine; the reverse is not.
+   * Column-by-column type and nullability check behind the name check, so the writer can convert
+   * every value: see {@link #takes}. A non-null input column on an optional table column is fine;
+   * the reverse is not.
    */
   private static void requireMatchingColumnTypes(
-      String destString, Schema canonical, Schema dataSchema) {
+      String destString, Schema canonical, Schema dataSchema, List<Types.NestedField> columns) {
     for (int i = 0; i < canonical.getFieldCount(); i++) {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!tableType.withNullable(false).equals(inputType.withNullable(false))) {
+      if (!tableType.withNullable(false).equals(inputType.withNullable(false))
+          && !takes(columns.get(i).type(), icebergType(inputType))) {
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
                 + destString
@@ -469,6 +472,83 @@ final class TableSetup implements Serializable {
                 + "' is nullable in the input but required in the table. Align the input schema "
                 + "with the table.");
       }
+    }
+  }
+
+  /**
+   * Whether a column takes an input of another Beam type. Like Flink's sink, it compares Iceberg
+   * types: the input must create the same type, or the micros version of a nanos timestamp with the
+   * same zone, at any depth.
+   */
+  private static boolean takes(Type column, @Nullable Type input) {
+    if (input == null) {
+      return false;
+    }
+    if (column.typeId() == Type.TypeID.TIMESTAMP_NANO && input.typeId() == Type.TypeID.TIMESTAMP) {
+      return ((Types.TimestampNanoType) column).shouldAdjustToUTC()
+          == ((Types.TimestampType) input).shouldAdjustToUTC();
+    }
+    if (column.isPrimitiveType() || input.isPrimitiveType()) {
+      return column.equals(input);
+    }
+    List<Types.NestedField> columnFields = column.asNestedType().fields();
+    List<Types.NestedField> inputFields = input.asNestedType().fields();
+    if (column.typeId() != input.typeId() || columnFields.size() != inputFields.size()) {
+      return false;
+    }
+    for (int i = 0; i < columnFields.size(); i++) {
+      Types.NestedField columnField = columnFields.get(i);
+      Types.NestedField inputField = inputFields.get(i);
+      if (!columnField.name().equals(inputField.name())
+          || (columnField.isRequired() && inputField.isOptional())
+          || !takes(columnField.type(), inputField.type())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** The Iceberg type of a column created from {@code type}, or null if it creates none. */
+  private static @Nullable Type icebergType(Schema.FieldType type) {
+    if (defaultsToString(type)) {
+      return null;
+    }
+    try {
+      return IcebergUtils.beamSchemaToIcebergSchema(Schema.of(Schema.Field.of("f", type)))
+          .columns()
+          .get(0)
+          .type();
+    } catch (RuntimeException e) {
+      return null; // a type Iceberg has no column for
+    }
+  }
+
+  /**
+   * Whether {@code type} holds a {@code BYTE}, {@code INT16} or plain {@code DECIMAL}, at any
+   * depth. Beam creates a string column for these only because Iceberg has no type for them, and
+   * the writer can't put their values in one.
+   */
+  private static boolean defaultsToString(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BYTE:
+      case INT16:
+      case DECIMAL:
+        return true;
+      case ARRAY:
+      case ITERABLE:
+        return defaultsToString(checkStateNotNull(type.getCollectionElementType()));
+      case MAP:
+        return defaultsToString(checkStateNotNull(type.getMapKeyType()))
+            || defaultsToString(checkStateNotNull(type.getMapValueType()));
+      case ROW:
+        return checkStateNotNull(type.getRowSchema()).getFields().stream()
+            .anyMatch(field -> defaultsToString(field.getType()));
+      case LOGICAL_TYPE:
+        Schema.LogicalType<?, ?> logicalType = checkStateNotNull(type.getLogicalType());
+        return logicalType instanceof PassThroughLogicalType
+            && defaultsToString(logicalType.getBaseType());
+      default:
+        return false;
     }
   }
 
