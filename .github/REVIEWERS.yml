@@ -104,7 +104,6 @@ fallbackReviewers:
   - kennknowles
   - shunping
   - tvalentyn
-  # Temporary inclusions pending https://issues.apache.org/jira/browse/INFRA-28760
   - ahmedabu98
   - claudevdm
   - derrickaw
