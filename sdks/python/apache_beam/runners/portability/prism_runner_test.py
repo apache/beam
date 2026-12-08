@@ -17,10 +17,12 @@
 # pytype: skip-file
 
 import argparse
+import ipaddress
 import logging
 import os.path
 import queue
 import shlex
+import socket
 import threading
 import time
 import typing
@@ -37,6 +39,7 @@ from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import DebugOptions
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.options.pipeline_options import PortableOptions
 from apache_beam.options.pipeline_options import StandardOptions
 from apache_beam.options.pipeline_options import TypeOptions
@@ -226,6 +229,12 @@ class PrismRunnerTest(portable_runner_test.PortableRunnerTest):
   # The following tests require additional implementation in Prism.
 
   def test_custom_merging_window(self):
+    raise unittest.SkipTest(
+        "Requires Prism to support Custom Window " +
+        "Coders, and Merging Custom Windows. " +
+        "https://github.com/apache/beam/issues/31921")
+
+  def test_custom_merging_window_type(self):
     raise unittest.SkipTest(
         "Requires Prism to support Custom Window " +
         "Coders, and Merging Custom Windows. " +
@@ -585,6 +594,53 @@ class PrismRunnerSingletonTest(unittest.TestCase):
       servicer.StopWorker(
           beam_fn_api_pb2.StopWorkerRequest(worker_id="worker_2"), None)
       wait_for_workers(0)
+
+  def test_loopback_worker_binds_loopback_host(self):
+    runner = prism_runner.PrismRunner()
+    options = PipelineOptions()
+    p = beam.Pipeline(runner=runner, options=options)
+    _ = p | beam.Create([1])
+    proto_pipeline = p.to_runner_api(
+        default_environment=runner.default_environment(options))
+
+    bound_addresses = []
+    real_grpc_server = worker_pool_main.grpc.server
+
+    class _TrackingServer:
+      def __init__(self, inner):
+        self._inner = inner
+
+      def add_insecure_port(self, address):
+        bound_addresses.append(address)
+        return self._inner.add_insecure_port(address)
+
+      def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    cleanup_callbacks = []
+    try:
+      with mock.patch.object(worker_pool_main.grpc,
+                             'server',
+                             side_effect=lambda *a, **kw: _TrackingServer(
+                                 real_grpc_server(*a, **kw))):
+        cleanup_callbacks = runner.start_and_replace_loopback_environments(
+            proto_pipeline, options)
+    finally:
+      for callback in cleanup_callbacks:
+        callback()
+
+    self.assertEqual(len(bound_addresses), 1)
+    host, _ = bound_addresses[0].rsplit(':', 1)
+    host = host.strip('[]')
+    resolved_ips = {
+        info[4][0].split('%')[0]
+        for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    }
+    self.assertTrue(resolved_ips)
+    for ip in resolved_ips:
+      self.assertTrue(
+          ipaddress.ip_address(ip).is_loopback,
+          f'worker pool host {host!r} resolved to non-loopback IP {ip!r}')
 
 
 if __name__ == '__main__':

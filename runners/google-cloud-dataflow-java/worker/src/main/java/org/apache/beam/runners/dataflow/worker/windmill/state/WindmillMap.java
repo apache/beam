@@ -133,12 +133,6 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       ByteString keyBytes = keyStream.toByteString();
       // Leaving data blank means that we delete the tag.
       commitBuilder.addValueUpdatesBuilder().setTag(keyBytes).setStateFamily(stateFamily);
-
-      V cachedValue = cachedValues.remove(key);
-      if (cachedValue != null) {
-        ByteStringOutputStream valueStream = new ByteStringOutputStream();
-        valueCoder.encode(cachedValues.get(key), valueStream, Coder.Context.OUTER);
-      }
     }
     negativeCache.addAll(localRemovals);
     localRemovals.clear();
@@ -343,8 +337,10 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
           // This is a known amount of data. Cache it all.
           transformedData.forEach(
               e -> {
-                // The cached data overrides what is read from state, so call putIfAbsent.
-                cachedValues.putIfAbsent(e.getKey(), e.getValue());
+                if (!localRemovals.contains(e.getKey())) {
+                  // The cached data overrides what is read from state, so call putIfAbsent.
+                  cachedValues.putIfAbsent(e.getKey(), e.getValue());
+                }
               });
           complete = true;
           return ImmutableMap.copyOf(cachedValues).entrySet();
