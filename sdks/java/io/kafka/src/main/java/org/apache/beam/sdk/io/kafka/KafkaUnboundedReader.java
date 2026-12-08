@@ -618,7 +618,7 @@ class KafkaUnboundedReader<K, V> extends UnboundedReader<KafkaRecord<K, V>> {
         try {
           if (records.isEmpty()) {
             stopwatch.start();
-            records = consumer.poll(KAFKA_POLL_TIMEOUT);
+            records = consumer.poll(java.time.Duration.ofMillis(KAFKA_POLL_TIMEOUT.getMillis()));
             stopwatch.stop();
             for (String kafkaTopic : kafkaTopics) {
               kafkaResults.updateSuccessfulRpcMetrics(
