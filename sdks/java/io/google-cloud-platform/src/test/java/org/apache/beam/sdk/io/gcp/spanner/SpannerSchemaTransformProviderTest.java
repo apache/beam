@@ -49,6 +49,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.ServiceLoader;
 import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.FailureMode;
@@ -59,6 +60,7 @@ import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.FlatMapElements;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.PCollection;
@@ -67,6 +69,7 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
@@ -75,6 +78,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 
 /**
  * Tests for {@link org.apache.beam.sdk.io.gcp.spanner.SpannerReadSchemaTransformProvider} and
@@ -326,7 +330,15 @@ public class SpannerSchemaTransformProviderTest {
             "priority",
             "max_commit_delay_millis",
             "transaction_tag",
-            "exclude_txn_from_change_streams"),
+            "exclude_txn_from_change_streams",
+            "max_batch_size_bytes",
+            "max_number_mutations",
+            "max_number_rows",
+            "grouping_factor",
+            "commit_deadline_seconds",
+            "max_cumulative_backoff_seconds",
+            "host",
+            "emulator_host"),
         spannerWriteProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));
@@ -443,6 +455,20 @@ public class SpannerSchemaTransformProviderTest {
     assertNull(spannerConfig.getTransactionTag());
     assertNull(spannerConfig.getExcludeTxnFromChangeStreams());
 
+    // Batching, retries and the host keep SpannerIO's defaults.
+    SpannerIO.Write defaults = SpannerIO.write();
+    assertEquals(defaults.getBatchSizeBytes(), write.getBatchSizeBytes());
+    assertEquals(defaults.getMaxNumMutations(), write.getMaxNumMutations());
+    assertEquals(defaults.getMaxNumRows(), write.getMaxNumRows());
+    assertFalse(write.getGroupingFactor().isPresent());
+    SpannerConfig defaultConfig = defaults.getSpannerConfig();
+    assertEquals(defaultConfig.getCommitDeadline().get(), spannerConfig.getCommitDeadline().get());
+    assertEquals(
+        defaultConfig.getMaxCumulativeBackoff().get(),
+        spannerConfig.getMaxCumulativeBackoff().get());
+    assertEquals(defaultConfig.getHost().get(), spannerConfig.getHost().get());
+    assertNull(spannerConfig.getEmulatorHost());
+
     PCollectionRowTuple output =
         PCollectionRowTuple.of(
                 "input", pipeline.apply(Create.of(keyRow(1L)).withRowSchema(KEY_SCHEMA)))
@@ -476,6 +502,133 @@ public class SpannerSchemaTransformProviderTest {
             .getSpannerConfig()
             .getRpcPriority()
             .get());
+  }
+
+  @Test
+  public void testWriteBatchingRetryAndHostOptionsAreAppliedToSpannerIOWrite() {
+    SpannerIO.Write write =
+        new SpannerSchemaTransformWrite(
+                writeConfig()
+                    .setMaxBatchSizeBytes(2048L)
+                    .setMaxNumberMutations(300L)
+                    .setMaxNumberRows(20L)
+                    .setGroupingFactor(5L)
+                    .setCommitDeadlineSeconds(30L)
+                    .setMaxCumulativeBackoffSeconds(120L)
+                    .setHost("https://spanner.example.com")
+                    .setEmulatorHost("localhost:9010")
+                    .build())
+            .buildWrite();
+
+    assertEquals(2048L, write.getBatchSizeBytes());
+    assertEquals(300L, write.getMaxNumMutations());
+    assertEquals(20L, write.getMaxNumRows());
+    assertEquals(5, write.getGroupingFactor().getAsInt());
+    SpannerConfig spannerConfig = write.getSpannerConfig();
+    assertEquals(Duration.standardSeconds(30), spannerConfig.getCommitDeadline().get());
+    assertEquals(Duration.standardMinutes(2), spannerConfig.getMaxCumulativeBackoff().get());
+    assertEquals("https://spanner.example.com", spannerConfig.getHost().get());
+    assertEquals("localhost:9010", spannerConfig.getEmulatorHost().get());
+  }
+
+  @Test
+  public void testWriteBatchingRetryAndHostOptionValidation() {
+    // Limits of 0 are allowed: they turn off batching.
+    writeConfig()
+        .setMaxBatchSizeBytes(0L)
+        .setMaxNumberMutations(0L)
+        .setMaxNumberRows(0L)
+        .setGroupingFactor(1L)
+        .setCommitDeadlineSeconds(1L)
+        .setMaxCumulativeBackoffSeconds(1L)
+        .setHost("")
+        .setEmulatorHost("")
+        .build()
+        .validate();
+
+    assertInvalidWriteConfig(
+        writeConfig().setMaxBatchSizeBytes(-1L), "max_batch_size_bytes must not be negative");
+    assertInvalidWriteConfig(
+        writeConfig().setMaxNumberMutations(-1L), "max_number_mutations must not be negative");
+    assertInvalidWriteConfig(
+        writeConfig().setMaxNumberRows(-1L), "max_number_rows must not be negative");
+    assertInvalidWriteConfig(
+        writeConfig().setGroupingFactor(0L), "grouping_factor must be between 1 and");
+    assertInvalidWriteConfig(
+        writeConfig().setGroupingFactor(Integer.MAX_VALUE + 1L),
+        "grouping_factor must be between 1 and");
+    assertInvalidWriteConfig(
+        writeConfig().setCommitDeadlineSeconds(0L), "commit_deadline_seconds must be positive");
+    assertInvalidWriteConfig(
+        writeConfig().setMaxCumulativeBackoffSeconds(0L),
+        "max_cumulative_backoff_seconds must be positive");
+
+    // The transform validates its configuration when it's built.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new SpannerWriteSchemaTransformProvider()
+                .from(writeConfig().setMaxNumberRows(-5L).build()));
+  }
+
+  private static void assertInvalidWriteConfig(
+      SpannerWriteSchemaTransformConfiguration.Builder config, String expectedMessage) {
+    IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () -> config.build().validate());
+    assertTrue(e.getMessage(), e.getMessage().contains(expectedMessage));
+  }
+
+  @Test
+  public void testWriteWithBatchingTurnedOffCommitsEachRowSeparately() {
+    FakeServiceFactory serviceFactory = fakeSpannerWithKeyTable();
+    Timestamp commitTimestamp = Timestamp.ofTimeSecondsAndNanos(1700000000L, 0);
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                any(), any(ReadQueryUpdateTransactionOption.class), eq(Options.commitStats())))
+        .thenReturn(commitResponse(1L, commitTimestamp, commitTimestamp));
+
+    SpannerSchemaTransformWrite transform =
+        new SpannerSchemaTransformWrite(
+            writeConfig().setEmitWriteResults(true).setMaxNumberRows(1L).build());
+    transform.setServiceFactory(serviceFactory);
+
+    // One input element expands to three rows, so they reach the write in the same bundle, where
+    // SpannerIO would batch them together if batching were on.
+    PCollection<Row> rows =
+        pipeline
+            .apply(Create.of(3L))
+            .apply(
+                FlatMapElements.into(TypeDescriptors.rows())
+                    .via(
+                        (Long n) ->
+                            LongStream.rangeClosed(1, n)
+                                .mapToObj(SpannerSchemaTransformProviderTest::keyRow)
+                                .collect(Collectors.toList())))
+            .setRowSchema(KEY_SCHEMA);
+    PCollectionRowTuple output = PCollectionRowTuple.of("input", rows).apply(transform);
+
+    Row writeResult =
+        writeResultsRow(1L, Instant.ofEpochSecond(1700000000L), Instant.ofEpochSecond(1700000000L));
+    PAssert.that(output.get("write_results"))
+        .containsInAnyOrder(writeResult, writeResult, writeResult);
+    pipeline.run().waitUntilFinish();
+
+    // Each row was committed on its own.
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Iterable<Mutation>> batches = ArgumentCaptor.forClass(Iterable.class);
+    verify(serviceFactory.mockDatabaseClient(), times(3))
+        .writeAtLeastOnceWithOptions(
+            batches.capture(),
+            any(ReadQueryUpdateTransactionOption.class),
+            eq(Options.commitStats()));
+    List<Long> committedKeys = Lists.newArrayList();
+    for (Iterable<Mutation> batch : batches.getAllValues()) {
+      List<Mutation> mutations = Lists.newArrayList(batch);
+      assertEquals(1, mutations.size());
+      committedKeys.add(mutations.get(0).asMap().get("key").getInt64());
+    }
+    assertEquals(ImmutableSet.of(1L, 2L, 3L), ImmutableSet.copyOf(committedKeys));
   }
 
   @Test
