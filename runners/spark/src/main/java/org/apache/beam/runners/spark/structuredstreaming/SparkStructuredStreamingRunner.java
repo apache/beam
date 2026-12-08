@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming;
 
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,7 +43,6 @@ import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.PipelineOptionsValidator;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.util.construction.graph.ProjectionPushdownOptimizer;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.spark.SparkContext;
 import org.apache.spark.SparkEnv$;
 import org.apache.spark.metrics.MetricsSystem;
@@ -214,9 +214,9 @@ public final class SparkStructuredStreamingRunner
       ProjectionPushdownOptimizer.optimize(pipeline);
     }
 
-    PipelineTranslator.replaceTransforms(pipeline, options);
-
     PipelineTranslator pipelineTranslator = PipelineTranslatorFactory.create(options.isStreaming());
+    pipelineTranslator.prepareSideInputs(pipeline, sparkSession, options);
+    PipelineTranslator.replaceTransforms(pipeline, options);
     return pipelineTranslator.translate(pipeline, sparkSession, options);
   }
 
