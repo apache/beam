@@ -1346,7 +1346,9 @@ public class AvroUtils {
     }
 
     org.apache.avro.Schema unwrapped = typeWithNullability.type;
-    if (unwrapped.getLogicalType() == null && unwrapped.getObjectProps().isEmpty()) {
+    if (value instanceof Number
+        && unwrapped.getLogicalType() == null
+        && unwrapped.getProp("logicalType") == null) {
       switch (unwrapped.getType()) {
         case INT:
           return value instanceof Integer ? value : ((Number) value).intValue();
