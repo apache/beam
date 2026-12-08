@@ -92,13 +92,26 @@ class BeamFnExternalWorkerPoolServicer(
       port=0,
       state_cache_size=0,
       data_buffer_time_limit_ms=-1,
-      container_executable: Optional[str] = None) -> tuple[str, grpc.Server]:
-    options = [("grpc.http2.max_pings_without_data", 0),
-               ("grpc.http2.max_ping_strikes", 0)]
+      container_executable: Optional[str] = None,
+      host: str = 'localhost') -> tuple[str, grpc.Server]:
+    options = [
+        ("grpc.http2.max_pings_without_data", 0),
+        ("grpc.http2.max_ping_strikes", 0),
+        ("grpc.so_reuseport", 0),
+    ]
     worker_server = grpc.server(
         thread_pool_executor.shared_unbounded_instance(), options=options)
-    worker_address = 'localhost:%s' % worker_server.add_insecure_port(
-        '[::]:%s' % port)
+    # Bracket bare IPv6 literals (e.g. '::1' -> '[::1]') for host:port syntax.
+    bind_host = (
+        f'[{host}]' if ':' in host and not host.startswith('[') else host)
+    bound_port = worker_server.add_insecure_port(f'{bind_host}:{port}')
+    if bound_port == 0:
+      raise RuntimeError(
+          f'Failed to bind worker pool server to {bind_host}:{port}')
+    if host in ('', '0.0.0.0', '::', '[::]'):
+      worker_address = f'localhost:{bound_port}'
+    else:
+      worker_address = f'{bind_host}:{bound_port}'
     worker_pool = cls(
         use_process=use_process,
         container_executable=container_executable,
@@ -107,7 +120,7 @@ class BeamFnExternalWorkerPoolServicer(
     beam_fn_api_pb2_grpc.add_BeamFnExternalWorkerPoolServicer_to_server(
         worker_pool, worker_server)
     worker_server.start()
-    _LOGGER.info('Listening for workers at %s', worker_address)
+    _LOGGER.info('Listening for workers at %s:%s', bind_host, bound_port)
 
     # Register to kill the subprocesses on exit.
     def kill_worker_processes():
@@ -221,8 +234,8 @@ def main(argv=None):
 
   args, _ = parser.parse_known_args(argv)
 
-  address, server = (BeamFnExternalWorkerPoolServicer.start(use_process=True,
-                                                            **vars(args)))
+  address, server = BeamFnExternalWorkerPoolServicer.start(
+      use_process=True, host='[::]', **vars(args))
   logging.getLogger().setLevel(logging.INFO)
   _LOGGER.info(
       'Started worker pool servicer at port: %s with executable: %s',
