@@ -1352,7 +1352,7 @@ public class DatastoreV1 {
     /** Same as {@link WriteWithSummary#withProjectId(String)} but with a {@link ValueProvider}. */
     public WriteWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Same as {@link WriteWithSummary#withDatabaseId(String)} but with a {@link ValueProvider}. */
@@ -1367,12 +1367,12 @@ public class DatastoreV1 {
      */
     public WriteWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Returns a new {@link WriteWithSummary} that does not throttle during ramp-up. */
     public WriteWithSummary withRampupThrottlingDisabled() {
-      return new WriteWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1388,7 +1388,7 @@ public class DatastoreV1 {
      */
     public WriteWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 
@@ -1569,7 +1569,8 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1588,12 +1589,13 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Returns a new {@link DeleteEntityWithSummary} that does not throttle during ramp-up. */
     public DeleteEntityWithSummary withRampupThrottlingDisabled() {
-      return new DeleteEntityWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new DeleteEntityWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1611,7 +1613,8 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 
@@ -1800,7 +1803,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1808,7 +1812,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1822,7 +1827,7 @@ public class DatastoreV1 {
 
     /** Returns a new {@link DeleteKeyWithSummary} that does not throttle during ramp-up. */
     public DeleteKeyWithSummary withRampupThrottlingDisabled() {
-      return new DeleteKeyWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new DeleteKeyWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1840,7 +1845,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 

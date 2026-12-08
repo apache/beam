@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateNamespaceForTest;
@@ -50,6 +51,7 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.MapState;
+import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.hamcrest.Matchers;
@@ -227,6 +229,101 @@ public class WindmillMapTest {
     Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
     assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
     assertEquals(encodeValue(42, VarIntCoder.of()), valUpdate.getValue().getData());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when the key was
+   * previously read as absent (and therefore placed in {@code negativeCache}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenNegativelyCached() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key = "tag1";
+    SettableFuture<Integer> future = SettableFuture.create();
+    when(mockReader.valueFuture(
+            protoKey(key, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(future);
+    future.set(null);
+
+    // First, read the key -> returns null and populates negativeCache
+    assertNull(mapState.get(key).read());
+
+    // Now, call computeIfAbsent on the absent key
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            key,
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when key was in negativeCache",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get(key).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when the key was
+   * previously removed in the same work item (and therefore placed in {@code localRemovals}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenLocallyRemoved() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key = "tag1";
+    mapState.put(key, 10);
+    mapState.remove(key);
+
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            key,
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when key was in localRemovals",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get(key).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when {@code
+   * complete == true} (e.g. after {@link MapState#clear}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenComplete() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.clear();
+
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            "newKey",
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when complete == true",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get("newKey").read());
   }
 
   /**

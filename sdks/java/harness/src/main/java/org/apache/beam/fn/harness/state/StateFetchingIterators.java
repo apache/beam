@@ -759,7 +759,10 @@ public class StateFetchingIterators {
         return;
       }
       this.continuationToken = continuationToken;
-      this.prefetchedResponse = null;
+      if (this.prefetchedResponse != null) {
+        this.prefetchedResponse.cancel(true);
+        this.prefetchedResponse = null;
+      }
     }
 
     @Override
