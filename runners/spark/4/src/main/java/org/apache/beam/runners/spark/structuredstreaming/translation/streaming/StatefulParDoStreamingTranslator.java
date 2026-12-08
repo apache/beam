@@ -24,6 +24,7 @@ import static org.apache.spark.sql.functions.col;
 import com.google.common.collect.Maps;
 import java.util.List;
 import java.util.Map;
+import org.apache.beam.runners.core.SideInputReader;
 import org.apache.beam.runners.spark.coders.CoderHelpers;
 import org.apache.beam.runners.spark.structuredstreaming.metrics.MetricsAccumulator;
 import org.apache.beam.runners.spark.structuredstreaming.translation.TransformTranslator;
@@ -79,6 +80,8 @@ public class StatefulParDoStreamingTranslator<K, V, OutputT>
       outputs = Maps.filterKeys(outputs, tag -> !mainOutputTag.equals(tag));
     }
 
+    SideInputReader sideInputReader =
+        SparkSideInputReader.create(transform.getSideInputs().values(), cxt);
     MetricsAccumulator metrics = MetricsAccumulator.getInstance(cxt.getSparkSession());
     MapFunction<WindowedValue<KV<K, V>>, byte[]> keyFn =
         v -> CoderHelpers.toByteArray(v.getValue().getKey(), keyCoder);
@@ -89,8 +92,7 @@ public class StatefulParDoStreamingTranslator<K, V, OutputT>
           ParDoTranslatorBatch.createEncoders(outputs, tagColIdx, cxt);
 
       DoFnRunnerFactory<KV<K, V>, OutputT> runnerFactory =
-          DoFnRunnerFactory.simple(
-              cxt.getCurrentTransform(), input, SparkSideInputReader.empty(), false);
+          DoFnRunnerFactory.simple(cxt.getCurrentTransform(), input, sideInputReader, false);
       ParDoStatefulProcessor<K, V, OutputT, Tuple2<Integer, WindowedValue<Object>>> processor =
           ParDoStatefulProcessor.multiOutput(
               doFn,
@@ -120,7 +122,7 @@ public class StatefulParDoStreamingTranslator<K, V, OutputT>
       boolean filterMainOutput = cxt.getOutputs().size() > 1;
       DoFnRunnerFactory<KV<K, V>, OutputT> runnerFactory =
           DoFnRunnerFactory.simple(
-              cxt.getCurrentTransform(), input, SparkSideInputReader.empty(), filterMainOutput);
+              cxt.getCurrentTransform(), input, sideInputReader, filterMainOutput);
       ParDoStatefulProcessor<K, V, OutputT, WindowedValue<OutputT>> processor =
           ParDoStatefulProcessor.singleOutput(
               doFn, runnerFactory, inputCoder, windowing, cxt.getOptionsSupplier(), metrics);

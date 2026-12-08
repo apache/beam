@@ -214,9 +214,9 @@ public final class SparkStructuredStreamingRunner
       ProjectionPushdownOptimizer.optimize(pipeline);
     }
 
-    PipelineTranslator.replaceTransforms(pipeline, options);
-
     PipelineTranslator pipelineTranslator = PipelineTranslatorFactory.create(options.isStreaming());
+    pipelineTranslator.prepareSideInputs(pipeline, sparkSession, options);
+    PipelineTranslator.replaceTransforms(pipeline, options);
     return pipelineTranslator.translate(pipeline, sparkSession, options);
   }
 

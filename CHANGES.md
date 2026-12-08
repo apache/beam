@@ -137,6 +137,7 @@
 * (Python) `AnthropicModelHandler` sends the requests of a batch concurrently (up to 32 at a time) in `message_from_string` and `message_from_conversation`, like the OpenAI and Gemini handlers, instead of one after another ([#41714](https://github.com/apache/beam/issues/41714)).
 * (Java) Added support for `--experiments=java_gc=<GC>` (`UseParallelGC`, `UseG1GC`, or `UseZGC`; defaults to `UseParallelGC`) in the portable Java SDK harness container, enabling alternative JVM garbage collectors on memory-constrained workers ([#41029](https://github.com/apache/beam/pull/41029)).
 * (Java) Dataflow Streaming Java Runner: disabled per-step profiling attribute annotation by default to avoid per-element JNI overhead when profiling is enabled. These step annotations were not visible in Cloud Profiler, only present in downloaded profiles. Annotating the steps can be re-enabled via `--experiments=enable_per_step_profiling_attribute` if needed ([#41869](https://github.com/apache/beam/pull/41869)).
+* [Beam SQL] `beam-sql.sh` no longer builds an uber JAR before starting the shell, so the first start is much faster ([#41872](https://github.com/apache/beam/pull/41872)).
 
 ## Breaking Changes
 
@@ -169,6 +170,7 @@
 
 ## Bugfixes
 
+* [Beam SQL] Fixed host lookups failing on Java 18+ when the Beam SQL JDBC JAR is used directly ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) failing or reading a bogus range when the partition column is empty or all NULL. Rows whose partition column is NULL can now be read in Java with `withIncludeNullPartitionColumn(true)` ([#41843](https://github.com/apache/beam/issues/41843)).
 * (Python) Fixed RunInference failing with `TypeError: cannot create weak reference to 'dict' object` when `ModelHandler.load_model()` returns a model that can't be weakly referenced, such as a `dict` or `list` ([#41351](https://github.com/apache/beam/issues/41351)).
 * (Java) Flink `OrderedListState` now preserves multiple values with the same timestamp when reading state or clearing a different timestamp range ([#39782](https://github.com/apache/beam/issues/39782)).
@@ -239,6 +241,7 @@
 * (Java) IcebergIO reads no longer need `hadoop-mapreduce-client-core` to be added by hand ([#41821](https://github.com/apache/beam/pull/41821)).
 * (Java) IcebergIO now accepts `timestamptz` strings that end with a space and a zone ID such as `UTC` or `America/New_York` instead of an offset, e.g. `2024-10-08 13:18:20.053 UTC` ([#41024](https://github.com/apache/beam/issues/41024)).
 * (Java) Fixed Beam SQL Parquet tables failing to read `DATE` columns (`DateTimeException` or `ClassCastException`), and projected `TINYINT` and `SMALLINT` columns (`ClassCastException`). Reads now return rows of the table's own schema ([#41017](https://github.com/apache/beam/issues/41017)).
+* (Java) Fixed Beam SQL tables failing to write `TIME` columns with `Unhandled logical type beam:logical_type:time:v1`, and to read them back as `LocalTime` ([#40994](https://github.com/apache/beam/issues/40994)).
 * (Java) Fixed the Flink runner's `MapState` and `SetState` comparing keys by `Object#equals` instead of their encoded value on heap and batch state backends (for example `byte[]` or Avro reflect POJOs), and rejecting `null` keys with `NullableCoder` ([#41616](https://github.com/apache/beam/pull/41616)).
 
 ## Security Fixes

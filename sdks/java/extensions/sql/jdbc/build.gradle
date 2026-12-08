@@ -79,9 +79,16 @@ shadowJar {
     attributes(
       "Main-Class": "org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine",
       // Lets JLine use its native terminal access without warnings on Java 24+.
-      "Enable-Native-Access": "ALL-UNNAMED"
+      "Enable-Native-Access": "ALL-UNNAMED",
+      // Bundled libraries keep classes for newer Java versions in META-INF/versions, which Java
+      // only reads in a Multi-Release JAR. dnsjava's DNS resolver provider only exists there, so
+      // without this, every host lookup fails on Java 18+.
+      "Multi-Release": "true"
     )
   }
+  // Bundled libraries' module descriptors. Java would take one of them as this JAR's own on the
+  // module path, instead of its Automatic-Module-Name.
+  exclude "module-info.class", "META-INF/versions/*/module-info.class"
 }
 
 test {}
