@@ -36,6 +36,7 @@
 ### New Feature
 
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* Java ParDo display data now reports timers and splittable DoFns ([#18428](https://github.com/apache/beam/issues/18428)).
 
 ### Performance
 
