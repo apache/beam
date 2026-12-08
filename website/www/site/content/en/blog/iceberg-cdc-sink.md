@@ -150,9 +150,9 @@ After the sort, a key's changes in a given window sit together and in order, so 
 the versions in between. For each key in a window, Beam writes **at most one data row** (the latest
 version) and at most one equality delete.
 
-In comparison, the Flink sink writes every change as it arrives, using equality deletes to remove
-existing records and position deletes to cancel intermediate changes between checkpoints. Here are
-a few scenarios highlighting the difference in behavior:
+In comparison, a typical CDC writer writes every change as it arrives, using equality deletes to
+remove existing records and position deletes to cancel intermediate changes between commits. Here
+are a few scenarios highlighting the difference in behavior:
 
 <style>
   /* The sink comparison: a dark header, with Beam's column highlighted in the brand orange. */
@@ -169,7 +169,7 @@ a few scenarios highlighting the difference in behavior:
 
 <div class="sink-comparison">
 
-| One key's changes within one window/checkpoint interval | Flink writes | Beam writes |
+| One key's changes within one commit interval | Typical CDC writer | Beam |
 |---|---|---|
 | Existing key, updated twice | 2 data rows, 1 equality delete, 1 position delete | 1 data row, 1 equality delete |
 | New key: inserted, updated twice, deleted, inserted again | 4 data rows, 3 position deletes | 1 data row |
