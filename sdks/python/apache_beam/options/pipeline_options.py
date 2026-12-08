@@ -180,8 +180,7 @@ class _BeamArgumentParser(argparse.ArgumentParser):
         arg for arg in args if isinstance(arg, str) and arg.startswith('--')
     ]
     has_conflict = any(
-        opt in self._option_string_actions
-        for opt in args
+        opt in self._option_string_actions for opt in args
         if isinstance(opt, str))
 
     if not has_conflict:
@@ -203,10 +202,31 @@ class _BeamArgumentParser(argparse.ArgumentParser):
           q_kwargs = kwargs.copy()
           q_kwargs['dest'] = f'{cls_name}.{dest}'
           q_kwargs['default'] = _UNSET
+          q_kwargs.pop('required', None)
           if 'help' in q_kwargs:
             q_kwargs['help'] = argparse.SUPPRESS
-          super().add_argument(*qualified_flags, **q_kwargs)
+          q_action = super().add_argument(*qualified_flags, **q_kwargs)
+          if action is not None and getattr(action, 'required', False):
+            if not hasattr(self, '_required_qualified_pairs'):
+              self._required_qualified_pairs = []
+            self._required_qualified_pairs.append((action, q_action))
     return action
+
+  def parse_known_args(self, args=None, namespace=None):
+    pairs = getattr(self, '_required_qualified_pairs', ())
+    toggled = []
+    if pairs:
+      arg_strings = sys.argv[1:] if args is None else list(args)
+      for req_action, q_action in pairs:
+        if req_action.required and _is_action_specified(q_action, arg_strings):
+          req_action.required = False
+          toggled.append(req_action)
+    try:
+      return super().parse_known_args(args, namespace)
+    finally:
+      for req_action in toggled:
+        req_action.required = True
+
   def add_value_provider_argument(self, *args, **kwargs):
     """ValueProvider arguments can be either of type keyword or positional.
     At runtime, even positional arguments will need to be supplied in the
@@ -503,14 +523,14 @@ class PipelineOptions(HasDisplayData):
     for option_name in self._visible_option_list():
       # Note that options specified in kwargs will not be overwritten.
       if option_name not in self._all_options:
-        val = getattr(self._visible_options, option_name, _UNSET)
-        if '.' in option_name:
-          if val is not _UNSET:
-            self._all_options[option_name] = val
-        else:
-          action = dest_to_action.get(option_name)
-          if action and _is_action_specified(action, flags_list):
-            self._all_options[option_name] = val
+        action = dest_to_action.get(option_name)
+        if action and _is_action_specified(action, flags_list):
+          self._all_options[option_name] = getattr(
+              self._visible_options, option_name)
+    for option_name, val in vars(self._visible_options).items():
+      if '.' in option_name and option_name not in self._all_options:
+        if val is not _UNSET:
+          self._all_options[option_name] = val
 
   def __getstate__(self):
     # The impersonate_service_account option must be used only at submission of
@@ -802,7 +822,8 @@ class PipelineOptions(HasDisplayData):
 
   def _visible_option_list(self) -> list[str]:
     return sorted(
-        option for option in dir(self._visible_options) if option[0] != '_')
+        option for option in dir(self._visible_options)
+        if option[0] != '_' and '.' not in option)
 
   def __dir__(self) -> list[str]:
     return sorted(
@@ -820,12 +841,12 @@ class PipelineOptions(HasDisplayData):
         cls_name = cls.__name__
         snake_name = _camel_to_snake(cls_name)
         qualified_key = f"{cls_name}.{name}"
-        if (qualified_key in self._all_options
-            and self._all_options[qualified_key] is not _UNSET):
+        if (qualified_key in self._all_options and
+            self._all_options[qualified_key] is not _UNSET):
           return self._all_options[qualified_key]
         snake_qualified_key = f"{snake_name}.{name}"
-        if (snake_qualified_key in self._all_options
-            and self._all_options[snake_qualified_key] is not _UNSET):
+        if (snake_qualified_key in self._all_options and
+            self._all_options[snake_qualified_key] is not _UNSET):
           return self._all_options[snake_qualified_key]
       if name in self._all_options and self._all_options[name] is not _UNSET:
         return self._all_options[name]

@@ -1539,4 +1539,56 @@ public class ProxyInvocationHandlerTest {
         hasDisplayItem(
             allOf(hasKey("QualifiedNetOptions.timeout"), hasNamespace(QualifiedNetOptions.class))));
   }
+
+  public static class CountingFactory implements DefaultValueFactory<Object> {
+    @Override
+    public Object create(PipelineOptions options) {
+      return new Object();
+    }
+  }
+
+  public interface InstanceFactoryOptions extends PipelineOptions {
+    @Default.InstanceFactory(CountingFactory.class)
+    @JsonIgnore
+    Object getInstance();
+
+    void setInstance(Object value);
+  }
+
+  @Test
+  public void testInstanceFactoryDefaultCachedAcrossCalls() {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    Object first = options.as(InstanceFactoryOptions.class).getInstance();
+    Object second = options.as(InstanceFactoryOptions.class).getInstance();
+    assertTrue(first == second);
+  }
+
+  public static class UnserializableDummy {}
+
+  public interface ConflictingStringIgnoredOptions extends PipelineOptions {
+    @JsonIgnore
+    String getNonSerializableIgnored();
+
+    void setNonSerializableIgnored(String value);
+  }
+
+  @Hidden
+  public interface HiddenJsonIgnoreOptions extends PipelineOptions {
+    @JsonIgnore
+    UnserializableDummy getNonSerializableIgnored();
+
+    void setNonSerializableIgnored(UnserializableDummy value);
+  }
+
+  @Test
+  public void testHiddenInterfaceQualifiedJsonIgnoreOptionRemovedBeforeSerialization()
+      throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    // Bind unqualified key to a String first so HiddenJsonIgnoreOptions uses its qualified key.
+    options.as(ConflictingStringIgnoredOptions.class).setNonSerializableIgnored("conflict");
+    options.as(HiddenJsonIgnoreOptions.class).setNonSerializableIgnored(new UnserializableDummy());
+
+    PipelineOptions deserialized = serializeDeserialize(PipelineOptions.class, options);
+    assertNotNull(deserialized);
+  }
 }

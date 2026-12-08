@@ -1550,6 +1550,28 @@ class QualifiedPipelineOptionsTest(unittest.TestCase):
     self.assertIsNone(db_view.timeout)
     self.assertEqual(options.view_as(TestNetOptions).timeout, 20)
 
+  def test_dir_excludes_qualified_names(self):
+    options = PipelineOptions([]).view_as(TestDbOptions)
+    self.assertNotIn('TestDbOptions.timeout', dir(options))
+    self.assertIn('timeout', dir(options))
+
+  def test_required_option_with_unqualified_or_qualified_flag(self):
+    class RequiredOptions:
+      pass
+
+    parser = _BeamArgumentParser(allow_abbrev=False)
+    parser._current_class = RequiredOptions
+    parser.add_argument('--req-arg', required=True)
+
+    ns1, _ = parser.parse_known_args(['--req-arg=val1'])
+    self.assertEqual(ns1.req_arg, 'val1')
+
+    ns2, _ = parser.parse_known_args(['--RequiredOptions.req-arg=val2'])
+    self.assertEqual(getattr(ns2, 'RequiredOptions.req_arg'), 'val2')
+
+    with self.assertRaises(SystemExit):
+      parser.parse_known_args([])
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)

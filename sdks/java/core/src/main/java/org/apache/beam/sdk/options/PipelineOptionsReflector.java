@@ -76,9 +76,14 @@ class PipelineOptionsReflector {
    */
   static Set<PipelineOptionSpec> getOptionSpecs(
       Iterable<Class<? extends PipelineOptions>> optionsInterfaces) {
+    return getOptionSpecs(optionsInterfaces, true);
+  }
+
+  static Set<PipelineOptionSpec> getOptionSpecs(
+      Iterable<Class<? extends PipelineOptions>> optionsInterfaces, boolean skipHidden) {
     ImmutableSet.Builder<PipelineOptionSpec> setBuilder = ImmutableSet.builder();
     for (Class<? extends PipelineOptions> optionsInterface : optionsInterfaces) {
-      setBuilder.addAll(getOptionSpecs(optionsInterface, true));
+      setBuilder.addAll(getOptionSpecs(optionsInterface, skipHidden));
     }
 
     return setBuilder.build();

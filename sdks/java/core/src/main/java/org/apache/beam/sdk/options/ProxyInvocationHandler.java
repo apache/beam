@@ -274,8 +274,8 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
           if (bound.getValue() == null
               || isCompatibleType(method.getReturnType(), bound.getValue().getClass())) {
             if (candidate.equals(propertyName)) {
-              Object myDefault = getDefault((PipelineOptions) proxy, method);
-              if (Objects.equals(bound.getValue(), myDefault)) {
+              Class<?> declaringClass = bound.getDefaultDeclaringClass();
+              if (declaringClass == null || declaringClass.equals(method.getDeclaringClass())) {
                 return bound.getValue();
               }
             } else {
@@ -291,7 +291,9 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
           Object value = getValueFromJson(candidate, method);
           BoundValue bound =
               jsonDefaults.contains(candidate)
-                  ? BoundValue.fromDefault(value)
+                  ? (candidate.equals(propertyName)
+                      ? BoundValue.fromDefault(value)
+                      : BoundValue.fromDefault(value, method.getDeclaringClass()))
                   : BoundValue.fromExplicitOption(value);
           options.put(candidate, bound);
           return value;
@@ -300,18 +302,24 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
 
       // Lazy bind default
       Object value = getDefault((PipelineOptions) proxy, method);
+      Class<?> declaringClass = method.getDeclaringClass();
+      BoundValue newDefault = BoundValue.fromDefault(value, declaringClass);
       BoundValue existingUnqualified = options.get(propertyName);
       if (existingUnqualified == null) {
-        options.put(propertyName, BoundValue.fromDefault(value));
-      } else if (existingUnqualified.isDefault()
-          && Objects.equals(existingUnqualified.getValue(), value)) {
-        // Same default already bound
-      } else {
-        Class<?> declaringClass = method.getDeclaringClass();
-        if (declaringClass != PipelineOptions.class) {
-          String qualifiedKey = declaringClass.getSimpleName() + "." + propertyName;
-          options.put(qualifiedKey, BoundValue.fromDefault(value));
+        BoundValue prev = options.putIfAbsent(propertyName, newDefault);
+        if (prev != null
+            && prev.isDefault()
+            && (prev.getDefaultDeclaringClass() == null
+                || prev.getDefaultDeclaringClass().equals(declaringClass))) {
+          return prev.getValue();
         }
+      } else if (existingUnqualified.isDefault()
+          && (existingUnqualified.getDefaultDeclaringClass() == null
+              || existingUnqualified.getDefaultDeclaringClass().equals(declaringClass))) {
+        // Same default already bound
+      } else if (declaringClass != PipelineOptions.class) {
+        String qualifiedKey = declaringClass.getSimpleName() + "." + propertyName;
+        options.put(qualifiedKey, newDefault);
       }
       return value;
     } else if (properties.settersToPropertyNames.containsKey(methodName)) {
@@ -450,18 +458,27 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
 
     abstract boolean isDefault();
 
-    private static BoundValue of(@Nullable Object value, boolean isDefault) {
-      return new AutoValue_ProxyInvocationHandler_BoundValue(value, isDefault);
+    abstract @Nullable Class<?> getDefaultDeclaringClass();
+
+    private static BoundValue of(
+        @Nullable Object value, boolean isDefault, @Nullable Class<?> defaultDeclaringClass) {
+      return new AutoValue_ProxyInvocationHandler_BoundValue(
+          value, isDefault, defaultDeclaringClass);
     }
 
     /** Create a {@link BoundValue} representing an explicitly set option. */
     static BoundValue fromExplicitOption(@Nullable Object value) {
-      return BoundValue.of(value, false);
+      return BoundValue.of(value, false, null);
     }
 
     /** Create a {@link BoundValue} representing a default option value. */
     static BoundValue fromDefault(@Nullable Object value) {
-      return BoundValue.of(value, true);
+      return BoundValue.of(value, true, null);
+    }
+
+    /** Create a {@link BoundValue} representing a default bound by {@code declaringClass}. */
+    static BoundValue fromDefault(@Nullable Object value, Class<?> declaringClass) {
+      return BoundValue.of(value, true, declaringClass);
     }
   }
 
@@ -1027,7 +1044,7 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
           }
         }
       }
-      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces)) {
+      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces, false)) {
         JsonSerializer<Object> maybeSerializer =
             PipelineOptionsFactory.getCustomSerializerForMethod(spec.getGetterMethod());
         if (maybeSerializer != null) {
@@ -1066,7 +1083,7 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
           options.remove(descriptor.getName());
         }
       }
-      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces)) {
+      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces, false)) {
         if (jsonIgnoreMethodNames.contains(spec.getGetterMethod().getName())) {
           String simple = spec.getDefiningInterface().getSimpleName();
           String decap = Introspector.decapitalize(simple);
@@ -1098,7 +1115,7 @@ class ProxyInvocationHandler implements InvocationHandler, Serializable {
           propertyToReadMethod.put(descriptor.getName(), descriptor.getReadMethod());
         }
       }
-      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces)) {
+      for (PipelineOptionSpec spec : PipelineOptionsReflector.getOptionSpecs(interfaces, false)) {
         String simple = spec.getDefiningInterface().getSimpleName();
         String decap = Introspector.decapitalize(simple);
         String snake = CaseFormat.UPPER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, simple);
