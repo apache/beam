@@ -27,9 +27,11 @@ import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.cloud.hadoop.util.ChainingHttpRequestInitializer;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.util.Map;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
 import org.apache.beam.sdk.extensions.gcp.auth.NullCredentialInitializer;
 import org.apache.beam.sdk.extensions.gcp.util.RetryHttpRequestInitializer;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -71,6 +73,12 @@ public class DataflowTransport {
    * default URL) disables this resolution.
    */
   public static Dataflow.Builder newDataflowClient(DataflowPipelineOptions options) {
+    return newDataflowClient(options, System.getenv());
+  }
+
+  @VisibleForTesting
+  static Dataflow.Builder newDataflowClient(
+      DataflowPipelineOptions options, Map<String, ? extends @Nullable String> env) {
     Dataflow.Builder builder =
         new Dataflow.Builder(
                 getTransport(),
@@ -80,7 +88,8 @@ public class DataflowTransport {
                     // Do not log 404. It clutters the output and is possibly even required by the
                     // caller.
                     new RetryHttpRequestInitializer(ImmutableList.of(404))))
-            .setApplicationName(options.getAppName())
+            // Adds "agent-name/<name>" to the User-Agent header when an AI coding agent runs this.
+            .setApplicationName(AiAgents.applicationName(options.getAppName(), env))
             .setGoogleClientRequestInitializer(options.getGoogleApiTrace());
 
     String servicePath = options.getDataflowEndpoint();
