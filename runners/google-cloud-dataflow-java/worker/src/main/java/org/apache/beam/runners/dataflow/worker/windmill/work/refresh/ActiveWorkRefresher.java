@@ -125,7 +125,7 @@ public final class ActiveWorkRefresher {
     for (Map.Entry<HeartbeatSender, Heartbeats> heartbeat :
         aggregateHeartbeatsBySender(refreshDeadline).entrySet()) {
       HeartbeatSender sender = heartbeat.getKey();
-      // Skip senders still busy from a prior cycle so a stalled blade cannot block or pile up
+      // Skip senders still busy from a prior cycle so a stalled sender cannot end up creating many
       // threads.
       if (!inFlightSenders.add(sender)) {
         LOG.warn(
