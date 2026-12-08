@@ -17,9 +17,12 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertThrows;
 
 import java.time.LocalDateTime;
+import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
@@ -27,7 +30,6 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
-import org.apache.beam.sdk.transforms.DoFnTester;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.values.PCollection;
@@ -117,14 +119,7 @@ public class ApplyWatermarkColumnTest {
     Schema schema = Schema.builder().addStringField("wm").build();
     Row row = Row.withSchema(schema).addValue("2026-05-24T00:00:00Z").build();
 
-    assertThrows(
-        UnsupportedOperationException.class,
-        () -> {
-          try (DoFnTester<Row, Row> tester =
-              DoFnTester.of(new ApplyWatermarkColumn("wm", "microseconds"))) {
-            tester.processElement(row);
-          }
-        });
+    assertProcessingThrows(schema, row, UnsupportedOperationException.class);
   }
 
   @Test
@@ -132,14 +127,18 @@ public class ApplyWatermarkColumnTest {
     Schema schema = Schema.builder().addStringField("other").build();
     Row row = Row.withSchema(schema).addValue("value").build();
 
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> {
-          try (DoFnTester<Row, Row> tester =
-              DoFnTester.of(new ApplyWatermarkColumn("wm", "microseconds"))) {
-            tester.processElement(row);
-          }
-        });
+    assertProcessingThrows(schema, row, IllegalArgumentException.class);
+  }
+
+  private void assertProcessingThrows(
+      Schema schema, Row row, Class<? extends Throwable> expectedCause) {
+    pipeline
+        .apply(Create.of(row).withCoder(RowCoder.of(schema)))
+        .apply(ParDo.of(new ApplyWatermarkColumn("wm", "microseconds")))
+        .setCoder(RowCoder.of(schema));
+
+    PipelineExecutionException e = assertThrows(PipelineExecutionException.class, pipeline::run);
+    assertThat(e.getCause(), instanceOf(expectedCause));
   }
 
   private void assertWatermarkTimestamp(
