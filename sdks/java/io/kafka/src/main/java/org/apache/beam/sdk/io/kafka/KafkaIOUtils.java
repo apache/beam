@@ -185,6 +185,14 @@ public final class KafkaIOUtils {
     private volatile long avg;
     private long numUpdates;
 
+    public MovingAvg() {
+      this(0.0);
+    }
+
+    public MovingAvg(final double initialAvg) {
+      this.avg = Double.doubleToRawLongBits(initialAvg);
+    }
+
     private double getAvg() {
       return Double.longBitsToDouble(avg);
     }
