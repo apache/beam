@@ -1,4 +1,234 @@
-<rss xmlns:atom="http://www.w3.org/2005/Atom" version="2.0"><channel><title>Apache Beam</title><description>Apache Beam is an open source, unified model and set of language-specific SDKs for defining and executing data processing workflows, and also data ingestion and integration flows, supporting Enterprise Integration Patterns (EIPs) and Domain Specific Languages (DSLs). Dataflow pipelines simplify the mechanics of large-scale batch and streaming data processing and can run on a number of runtimes like Apache Flink, Apache Spark, and Google Cloud Dataflow (a cloud service). Beam also brings DSL in different languages, allowing users to easily implement their data integration processes.</description><link>/</link><generator>Hugo -- gohugo.io</generator><item><title>Read an Iceberg table's change stream with Apache Beam</title><description>
+<rss xmlns:atom="http://www.w3.org/2005/Atom" version="2.0"><channel><title>Apache Beam</title><description>Apache Beam is an open source, unified model and set of language-specific SDKs for defining and executing data processing workflows, and also data ingestion and integration flows, supporting Enterprise Integration Patterns (EIPs) and Domain Specific Languages (DSLs). Dataflow pipelines simplify the mechanics of large-scale batch and streaming data processing and can run on a number of runtimes like Apache Flink, Apache Spark, and Google Cloud Dataflow (a cloud service). Beam also brings DSL in different languages, allowing users to easily implement their data integration processes.</description><link>/</link><generator>Hugo -- gohugo.io</generator><item><title>Apply row-level changes to Iceberg with Apache Beam</title><description>
+&lt;!--
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+&lt;p>You can now use Apache Beam to &lt;strong>apply a stream of row-level changes (inserts, updates, deletes) to an Iceberg
+table&lt;/strong> by primary key. The merge-on-read sink works in streaming and batch, and it takes changes
+from any source: another Iceberg table, a database&amp;rsquo;s change log, or a Kafka topic. Try it with
+this &lt;strong>&lt;a href="/documentation/io/built-in/iceberg-cdc/">quickstart&lt;/a>&lt;/strong>.&lt;/p>
+&lt;p>Applying changes to a table has a few hard parts. The changes have to land in the order they
+happened. Deletes have to find the rows they remove. And if a commit is retried, or the job
+restarts, the same change can&amp;rsquo;t be applied twice. &lt;strong>Beam&amp;rsquo;s CDC sink handles these details for
+you.&lt;/strong>&lt;/p>
+&lt;h2 id="what-the-sink-expects">What the sink expects&lt;/h2>
+&lt;p>The sink takes a collection of change rows. Besides the table&amp;rsquo;s own columns, each row carries
+two more:&lt;/p>
+&lt;ul>
+&lt;li>the change type: &lt;code>INSERT&lt;/code>, &lt;code>UPDATE_BEFORE&lt;/code>, &lt;code>UPDATE_AFTER&lt;/code> or &lt;code>DELETE&lt;/code>&lt;/li>
+&lt;li>a sequence number that goes up with each change to the same key. Both halves of an update share
+one.&lt;/li>
+&lt;/ul>
+&lt;p>Here&amp;rsquo;s a pipeline that applies those changes to &lt;code>sales.orders&lt;/code>:&lt;/p>
+&lt;p>
+&lt;div class='language-sql snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-sql" data-lang="sql">&lt;span class="line">&lt;span class="cl">&lt;span class="k">INSERT&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="k">INTO&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">lakehouse&lt;/span>&lt;span class="p">.&lt;/span>&lt;span class="n">sales&lt;/span>&lt;span class="p">.&lt;/span>&lt;span class="n">orders&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="k">WITH&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="s1">&amp;#39;mode&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;merge-on-read&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;change_type_column&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;op&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;sequence_number_column&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;seq&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;triggering_frequency_seconds&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="mi">10&lt;/span>&lt;span class="p">)&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w">&lt;/span>&lt;span class="k">SELECT&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">id&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">item&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">qty&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">op&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">seq&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="k">FROM&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="n">order_changes&lt;/span>&lt;span class="p">;&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-java snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-java" data-lang="java">&lt;span class="line">&lt;span class="cl">&lt;span class="n">Map&lt;/span>&lt;span class="o">&amp;lt;&lt;/span>&lt;span class="n">String&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">Object&lt;/span>&lt;span class="o">&amp;gt;&lt;/span> &lt;span class="n">config&lt;/span> &lt;span class="o">=&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">Map&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;catalog_properties&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">catalogProperties&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;table&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;sales.orders&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;mode&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;merge-on-read&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;equality_columns&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">List&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="s">&amp;#34;id&amp;#34;&lt;/span>&lt;span class="o">),&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;change_type_column&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;op&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;sequence_number_column&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;seq&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;triggering_frequency_seconds&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">10&lt;/span>&lt;span class="o">);&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="n">changes&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">apply&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">Managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">write&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">Managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">ICEBERG&lt;/span>&lt;span class="o">).&lt;/span>&lt;span class="na">withConfig&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="n">config&lt;/span>&lt;span class="o">));&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-py snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-py" data-lang="py">&lt;span class="line">&lt;span class="cl">&lt;span class="n">changes&lt;/span> &lt;span class="o">|&lt;/span> &lt;span class="n">beam&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">Write&lt;/span>&lt;span class="p">(&lt;/span>&lt;span class="n">beam&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">managed&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="n">ICEBERG&lt;/span>&lt;span class="p">,&lt;/span> &lt;span class="n">config&lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="p">{&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;catalog_properties&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="p">{&lt;/span>&lt;span class="o">...&lt;/span>&lt;span class="p">},&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;table&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;sales.orders&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;mode&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;merge-on-read&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;equality_columns&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="p">[&lt;/span>&lt;span class="s2">&amp;#34;id&amp;#34;&lt;/span>&lt;span class="p">],&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;change_type_column&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;op&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;sequence_number_column&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;seq&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;triggering_frequency_seconds&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="mi">10&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="p">})&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-yaml snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-yaml" data-lang="yaml">&lt;span class="line">&lt;span class="cl">- &lt;span class="nt">type&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">WriteToIceberg&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">input&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">Changes&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">config&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">catalog_properties&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>{&lt;span class="l">...}&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">table&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">sales.orders&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">mode&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">merge-on-read&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">equality_columns&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="p">[&lt;/span>&lt;span class="l">id]&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">change_type_column&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">op&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">sequence_number_column&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">seq&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">triggering_frequency_seconds&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="m">10&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;/p>
+&lt;p>Setting &lt;code>mode&lt;/code> to &lt;code>merge-on-read&lt;/code> turns on the CDC sink. &lt;code>equality_columns&lt;/code> is the primary key,
+and the sink uses it to create the table if it doesn&amp;rsquo;t exist yet. In SQL, the table has to exist
+already, and the key comes from its &lt;code>PRIMARY KEY&lt;/code>. The sink drops the &lt;code>op&lt;/code> and &lt;code>seq&lt;/code> columns before
+writing to the table.&lt;/p>
+&lt;p>If your changes use their own labels, like Debezium&amp;rsquo;s &lt;code>c&lt;/code>, &lt;code>u&lt;/code> and &lt;code>d&lt;/code>, map them with
+&lt;code>change_type_map&lt;/code>. If your source doesn&amp;rsquo;t send a before-image for each update, set &lt;code>upsert&lt;/code> to
+&lt;code>true&lt;/code>, and the sink applies inserts and updates as upserts. For a Debezium stream, that looks
+like this:&lt;/p>
+&lt;p>
+&lt;div class='language-sql snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-sql" data-lang="sql">&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="k">WITH&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="p">(...,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;change_type_map&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="k">MAP&lt;/span>&lt;span class="p">[&lt;/span>&lt;span class="s1">&amp;#39;c&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;INSERT&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;u&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;UPDATE_AFTER&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;d&amp;#39;&lt;/span>&lt;span class="p">,&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;DELETE&amp;#39;&lt;/span>&lt;span class="p">],&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="s1">&amp;#39;upsert&amp;#39;&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="k">true&lt;/span>&lt;span class="p">)&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-java snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-java" data-lang="java">&lt;span class="line">&lt;span class="cl">&lt;span class="n">Map&lt;/span>&lt;span class="o">&amp;lt;&lt;/span>&lt;span class="n">String&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="n">Object&lt;/span>&lt;span class="o">&amp;gt;&lt;/span> &lt;span class="n">config&lt;/span> &lt;span class="o">=&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">Map&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="o">...,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;change_type_map&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="n">Map&lt;/span>&lt;span class="o">.&lt;/span>&lt;span class="na">of&lt;/span>&lt;span class="o">(&lt;/span>&lt;span class="s">&amp;#34;c&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;INSERT&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;u&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;UPDATE_AFTER&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;d&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="s">&amp;#34;DELETE&amp;#34;&lt;/span>&lt;span class="o">),&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s">&amp;#34;upsert&amp;#34;&lt;/span>&lt;span class="o">,&lt;/span> &lt;span class="kc">true&lt;/span>&lt;span class="o">);&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-py snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-py" data-lang="py">&lt;span class="line">&lt;span class="cl">&lt;span class="n">config&lt;/span>&lt;span class="o">=&lt;/span>&lt;span class="p">{&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="o">...&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;change_type_map&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="p">{&lt;/span>&lt;span class="s2">&amp;#34;c&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;INSERT&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span> &lt;span class="s2">&amp;#34;u&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;UPDATE_AFTER&amp;#34;&lt;/span>&lt;span class="p">,&lt;/span> &lt;span class="s2">&amp;#34;d&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="s2">&amp;#34;DELETE&amp;#34;&lt;/span>&lt;span class="p">},&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl"> &lt;span class="s2">&amp;#34;upsert&amp;#34;&lt;/span>&lt;span class="p">:&lt;/span> &lt;span class="kc">True&lt;/span>&lt;span class="p">,&lt;/span>
+&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="p">}&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;div class='language-yaml snippet'>
+&lt;div class="notebook-skip code-snippet">
+&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
+&lt;img src="/images/copy-icon.svg"/>
+&lt;/a>
+&lt;div class="highlight">&lt;pre tabindex="0" class="chroma">&lt;code class="language-yaml" data-lang="yaml">&lt;span class="line">&lt;span class="cl">&lt;span class="nt">config&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="l">...&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">change_type_map&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>{&lt;span class="nt">c: INSERT, u: UPDATE_AFTER, d&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="l">DELETE}&lt;/span>&lt;span class="w">
+&lt;/span>&lt;/span>&lt;/span>&lt;span class="line">&lt;span class="cl">&lt;span class="w"> &lt;/span>&lt;span class="nt">upsert&lt;/span>&lt;span class="p">:&lt;/span>&lt;span class="w"> &lt;/span>&lt;span class="kc">true&lt;/span>&lt;/span>&lt;/span>&lt;/code>&lt;/pre>&lt;/div>
+&lt;/div>
+&lt;/div>
+&lt;/p>
+&lt;p>If your changes come from Beam&amp;rsquo;s &lt;a href="/blog/iceberg-cdc-source/">Iceberg CDC source&lt;/a>, point
+&lt;code>change_type_column&lt;/code> at &lt;code>_change_type&lt;/code>. You don&amp;rsquo;t need to set &lt;code>sequence_number_column&lt;/code>, because it
+already defaults to &lt;code>_commit_snapshot_sequence_number&lt;/code>.&lt;/p>
+&lt;h2 id="how-the-sink-works">How the sink works&lt;/h2>
+&lt;p>&lt;img class="center-block" src="/images/blog/iceberg-cdc/cdc-sink-pipeline.png"
+alt="The CDC sink: input records carry a sequence number and a change type. They are assigned
+keys, grouped by table and key shard into commit windows, sorted by key and sequence number,
+written as data files and delete files, then committed. Invalid records fail the pipeline or go
+to an error output, and late records go to a dead-letter output.">&lt;/p>
+&lt;p>The sink groups changes into commit windows, one every &lt;code>triggering_frequency_seconds&lt;/code> in streaming,
+and commits each window as a single Iceberg snapshot.&lt;/p>
+&lt;p>A key&amp;rsquo;s changes have to be applied in the order they happened, otherwise the table will end up with
+incorrect values. Beam doesn&amp;rsquo;t keep elements in order as they move between steps, so the sink sorts
+each key&amp;rsquo;s changes by a monotonically increasing sequence number provided by the upstream source.&lt;/p>
+&lt;p>After the sort, a key&amp;rsquo;s changes in a given window sit together and in order, so the writer can skip
+the versions in between. For each key in a window, Beam writes &lt;strong>at most one data row&lt;/strong> (the latest
+version) and at most one equality delete.&lt;/p>
+&lt;p>In comparison, a typical CDC writer writes every change as it arrives, using equality deletes to
+remove existing records and position deletes to cancel intermediate changes between commits. Here
+are a few scenarios highlighting the difference in behavior:&lt;/p>
+&lt;style>
+/* The sink comparison: a dark header, with Beam's column highlighted in the brand orange. */
+.sink-comparison table {
+width: 100%; margin: 8px 0 24px; font-size: 15px;
+border: 1px solid #e5e5e5; border-collapse: separate; border-spacing: 0; border-radius: 8px;
+overflow: hidden; box-shadow: 0 3px 20px rgba(0, 0, 0, 0.075);
+}
+.sink-comparison th { background: #37424b; color: #fff; font-weight: 600; padding: 12px 16px; }
+.sink-comparison td { padding: 12px 16px; border-top: 1px solid #eee; vertical-align: top; }
+.sink-comparison th:last-child { background: #ff6d00; }
+.sink-comparison td:last-child { background: #ffede5; font-weight: 600; }
+&lt;/style>
+&lt;div class="sink-comparison">
+&lt;table>
+&lt;thead>
+&lt;tr>
+&lt;th>One key&amp;rsquo;s changes within one commit interval&lt;/th>
+&lt;th>Typical CDC writer&lt;/th>
+&lt;th>Beam&lt;/th>
+&lt;/tr>
+&lt;/thead>
+&lt;tbody>
+&lt;tr>
+&lt;td>Existing key, updated twice&lt;/td>
+&lt;td>2 data rows, 1 equality delete, 1 position delete&lt;/td>
+&lt;td>1 data row, 1 equality delete&lt;/td>
+&lt;/tr>
+&lt;tr>
+&lt;td>New key: inserted, updated twice, deleted, inserted again&lt;/td>
+&lt;td>4 data rows, 3 position deletes&lt;/td>
+&lt;td>1 data row&lt;/td>
+&lt;/tr>
+&lt;/tbody>
+&lt;/table>
+&lt;/div>
+&lt;p>Beam&amp;rsquo;s savings are emphasized for keys that change often within a window. In a batch pipeline, the
+whole run is one window. The tradeoff cost is that Beam will sort per window, which is an
+unavoidable sunk cost.&lt;/p>
+&lt;h3 id="restarts-and-late-data">Restarts and late data&lt;/h3>
+&lt;p>Every commit is stamped with the sink&amp;rsquo;s &lt;code>sink_id&lt;/code> and the end of its window. If a commit is
+retried, or a streaming job restarts with the same &lt;code>sink_id&lt;/code> and window length, the sink reads the
+stamps and skips the windows that already landed. Each run gets a random &lt;code>sink_id&lt;/code> by default, so
+&lt;strong>set a fixed one if you plan to restart your job&lt;/strong>. Don&amp;rsquo;t reuse &lt;code>sink_id&lt;/code> across batch pipelines,
+as further reuses will be interpreted as duplicates and will be skipped at commit time.&lt;/p>
+&lt;p>A change that arrives after its window has closed will be considered late. Instead of landing in the table, it goes
+to the sink&amp;rsquo;s &lt;code>dead_letter&lt;/code> output, so watch the &lt;code>deadLetterRecords&lt;/code> counter. Changes more than
+&lt;code>allowed_lateness_seconds&lt;/code> late (six hours by default) are dropped.&lt;/p>
+&lt;h2 id="try-it">Try it&lt;/h2>
+&lt;p>You can use the CDC sink feature starting with the Beam SDK 2.79.0 version, in Java, Python, YAML
+and Beam SQL. Java also has &lt;code>IcebergIO.writeCdcRows&lt;/code>. This works for table format v2 or v3.
+Equality deletes are not allowed in v4, and the sink will later be updated to accommodate that.&lt;/p>
+&lt;p>Start with the &lt;strong>&lt;a href="/documentation/io/built-in/iceberg-cdc/">Iceberg CDC quickstart&lt;/a>&lt;/strong>. Before you go
+to production, read its
+&lt;a href="/documentation/io/built-in/iceberg-cdc/#what-to-know-before-production">production notes&lt;/a>. For
+the design details, see the &lt;a href="https://s.apache.org/beam-iceberg-cdc-sink">design doc&lt;/a>.&lt;/p>
+&lt;p>We&amp;rsquo;d love to hear how you use this feature. Tell us on the
+&lt;a href="/community/contact-us/">user mailing list&lt;/a> or open an issue on
+&lt;a href="https://github.com/apache/beam/issues">GitHub&lt;/a>.&lt;/p></description><link>/blog/iceberg-cdc-sink/</link><pubDate>Mon, 07 Dec 2026 00:00:00 -0800</pubDate><guid>/blog/iceberg-cdc-sink/</guid><category>blog</category></item><item><title>Read an Iceberg table's change stream with Apache Beam</title><description>
 &lt;!--
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -887,54 +1117,4 @@ compatible. Both coders can decode encoded bytes from the other coder
 &lt;li>Added &lt;code>max_batch_duration_secs&lt;/code> passthrough support in Python Enrichment BigQuery and CloudSQL handlers so batching duration can be forwarded to &lt;code>BatchElements&lt;/code> (&lt;a href="https://github.com/apache/beam/issues/38243">#38243&lt;/a>).&lt;/li>
 &lt;/ul>
 &lt;p>According to git shortlog, the following people contributed to the 2.74.0 release. Thank you to all contributors!&lt;/p>
-&lt;p>Abdelrahman Ibrahim, Ahmed Abualsaud, Andrew Crites, Andrew Kabas, Arran Cudbard-Bell, Arun Pandian, Asish Kumar, Bentsi Leviav, Blake Jones, Bruno Volpato, Chris Jordan, Danny McCormick, Deji Ibrahim, Derrick Williams, Elia LIU, Ganesh Sivakumar, Jack McCluskey, Kenneth Knowles, Lalit Yadav, M Junaid Shaukat, Matej Aleksandrov, Prabhnoor Singh, Radek Stankiewicz, Radosław Stankiewicz, Reuven Lax, RuiLong J., Sam Whittle, Shunping Huang, Subramanya V, Tarun Annapareddy, Tobias Kaymak, TongruiLi, Valentyn Tymofieiev, Vitaly Terentyev, XQ Hu, Yi Hu, ZIHAN DAI, apanich, bambadiouf1, chenxuesdu, claudevdm, harshadkhetpal, johnjcasey, parveensania, tianz101&lt;/p></description><link>/blog/beam-2.74.0/</link><pubDate>Tue, 02 Jun 2026 14:00:00 -0500</pubDate><guid>/blog/beam-2.74.0/</guid><category>blog</category><category>release</category></item><item><title>Apache Beam 2.73.0</title><description>
-&lt;!--
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-http://www.apache.org/licenses/LICENSE-2.0
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
--->
-&lt;p>We are happy to present the new 2.73.0 release of Beam.
-This release includes both improvements and new functionality.
-See the &lt;a href="/get-started/downloads/#2730-2026-04-29">download page&lt;/a> for this release.&lt;/p>
-&lt;p>For more information on changes in 2.73.0, check out the &lt;a href="https://github.com/apache/beam/milestone/41">detailed release notes&lt;/a>.&lt;/p>
-&lt;h2 id="highlights">Highlights&lt;/h2>
-&lt;h3 id="ios">I/Os&lt;/h3>
-&lt;ul>
-&lt;li>DebeziumIO (Java): added &lt;code>OffsetRetainer&lt;/code> interface and &lt;code>FileSystemOffsetRetainer&lt;/code> implementation to persist and restore CDC offsets across pipeline restarts, and exposed &lt;code>withStartOffset&lt;/code> / &lt;code>withOffsetRetainer&lt;/code> on &lt;code>DebeziumIO.Read&lt;/code> and the cross-language &lt;code>ReadBuilder&lt;/code> (&lt;a href="https://github.com/apache/beam/issues/28248">#28248&lt;/a>).&lt;/li>
-&lt;/ul>
-&lt;h3 id="new-features--improvements">New Features / Improvements&lt;/h3>
-&lt;ul>
-&lt;li>(Python) Added BigQuery CDC streaming source (&lt;a href="https://github.com/apache/beam/issues/37724">#37724&lt;/a>)&lt;/li>
-&lt;li>Added &lt;code>ADKAgentModelHandler&lt;/code> for running Google Agent Development Kit (ADK) agents (Python) (&lt;a href="https://github.com/apache/beam/issues/37917">#37917&lt;/a>).&lt;/li>
-&lt;li>(Python) Added exception chaining to preserve error context in CloudSQLEnrichmentHandler, processes utilities, and core transforms (&lt;a href="https://github.com/apache/beam/issues/37422">#37422&lt;/a>).&lt;/li>
-&lt;li>(Python) Added a pipeline option &lt;code>--experiments=pip_no_build_isolation&lt;/code> to disable build isolation when installing dependencies in the runtime environment (&lt;a href="https://github.com/apache/beam/issues/37331">#37331&lt;/a>).&lt;/li>
-&lt;li>(Go) Added OrderedListState support to the Go SDK stateful DoFn API (&lt;a href="https://github.com/apache/beam/issues/37629">#37629&lt;/a>).&lt;/li>
-&lt;li>Added support for large pipeline options via a file (Python) (&lt;a href="https://github.com/apache/beam/issues/37370">#37370&lt;/a>).&lt;/li>
-&lt;li>Supported infer schema from dataclass (Python) (&lt;a href="https://github.com/apache/beam/issues/22085">#22085&lt;/a>). Default coder for typehint-ed (or set with_output_type) for non-frozen dataclasses changed to RowCoder. To preserve the old behavior (fast primitive coder), explicitly register the type with FastPrimitiveCoder.&lt;/li>
-&lt;li>Updates minimum Go version to 1.26.1 (&lt;a href="https://github.com/apache/beam/issues/37897">#37897&lt;/a>).&lt;/li>
-&lt;li>(Python) Added image embedding support in &lt;code>apache_beam.ml.rag&lt;/code> package (&lt;a href="https://github.com/apache/beam/issues/37628">#37628&lt;/a>).&lt;/li>
-&lt;li>(Python) Added support for Python version 3.14 (&lt;a href="https://github.com/apache/beam/issues/37247">#37247&lt;/a>).&lt;/li>
-&lt;/ul>
-&lt;h3 id="breaking-changes">Breaking Changes&lt;/h3>
-&lt;ul>
-&lt;li>The Python SDK container&amp;rsquo;s &lt;code>boot.go&lt;/code> now passes pipeline options through a file instead of the &lt;code>PIPELINE_OPTIONS&lt;/code> environment variable. If a user pairs a new Python SDK container with an older SDK version (which does not support the file-based approach), the pipeline options will not be recognized and the pipeline will fail. Users must ensure their SDK and container versions are synchronized (&lt;a href="https://github.com/apache/beam/issues/37370">#37370&lt;/a>).&lt;/li>
-&lt;li>Python DoFn.with_exception_handling now respects user DoFn typehints. This can break update compatibility if coders change. It can also break pipeline compilation if existing typehints are incorrect. To update safely sepcify the pipeline option &lt;code>--update_compatibility_version=2.72.0&lt;/code>. To fix typehints replace any incorrect typehints that were previously ignored (&lt;a href="https://github.com/apache/beam/issues/37590">#37590&lt;/a>)&lt;/li>
-&lt;/ul>
-&lt;h3 id="bugfixes">Bugfixes&lt;/h3>
-&lt;ul>
-&lt;li>Fixed ProcessManager not reaping child processes, causing zombie process accumulation on long-running Flink deployments (Java) (&lt;a href="https://github.com/apache/beam/issues/37930">#37930&lt;/a>).&lt;/li>
-&lt;/ul>
-&lt;h3 id="security-fixes">Security Fixes&lt;/h3>
-&lt;ul>
-&lt;li>Fixed &lt;a href="https://www.cve.org/CVERecord?id=CVE-2023-46604">CVE-2023-46604&lt;/a> (CVSS 10.0) and &lt;a href="https://www.cve.org/CVERecord?id=CVE-2022-41678">CVE-2022-41678&lt;/a> by upgrading ActiveMQ from 5.14.5 to 5.19.2 (Java) (&lt;a href="https://github.com/apache/beam/issues/37943">#37943&lt;/a>).&lt;/li>
-&lt;li>Fixed &lt;a href="https://www.cve.org/CVERecord?id=CVE-2024-1597">CVE-2024-1597&lt;/a>, &lt;a href="https://www.cve.org/CVERecord?id=CVE-2022-31197">CVE-2022-31197&lt;/a>, and &lt;a href="https://www.cve.org/CVERecord?id=CVE-2022-21724">CVE-2022-21724&lt;/a> by upgrading PostgreSQL JDBC Driver from 42.2.16 to 42.6.2 (Java) (&lt;a href="https://github.com/apache/beam/issues/37942">#37942&lt;/a>).&lt;/li>
-&lt;/ul>
-&lt;h2 id="list-of-contributors">List of Contributors&lt;/h2>
-&lt;p>According to git shortlog, the following people contributed to the 2.73.0 release. Thank you to all contributors!&lt;/p>
-&lt;p>Abdelrahman Ibrahim, Ahmed Abualsaud, Alex Malao, Alexander Nieuwenhuijse, Andres Tiko, Andrew Crites, Arun Pandian, Bentsi Leviav, Bruno Volpato, Chamikara Jayalath, Chandra Kiran Bolla, Danny McCormick, Deji Ibrahim, Derrick Williams, Elia LIU, Esmelealem, Hannes Gustafsson, Jack McCluskey, Joey Tran, Kenneth Knowles, M Junaid Shaukat, Mansi Singh, Matej Aleksandrov, Mathijs Deelen, Mattie Fu, Praneet Nadella, Radek Stankiewicz, Radosław Stankiewicz, Reuven Lax, RuiLong J., S. Veyrié, Sakthivel Subramanian, Sam Whittle, Shubham Thakur, Shunping Huang, Subramanya V, Tarun Annapareddy, Tobias Kaymak, Valentyn Tymofieiev, Vitaly Terentyev, XQ Hu, Yi Hu, ZIHAN DAI, claudevdm, kishorepola, parveensania&lt;/p></description><link>/blog/beam-2.73.0/</link><pubDate>Wed, 29 Apr 2026 09:00:00 -0700</pubDate><guid>/blog/beam-2.73.0/</guid><category>blog</category><category>release</category></item></channel></rss>
+&lt;p>Abdelrahman Ibrahim, Ahmed Abualsaud, Andrew Crites, Andrew Kabas, Arran Cudbard-Bell, Arun Pandian, Asish Kumar, Bentsi Leviav, Blake Jones, Bruno Volpato, Chris Jordan, Danny McCormick, Deji Ibrahim, Derrick Williams, Elia LIU, Ganesh Sivakumar, Jack McCluskey, Kenneth Knowles, Lalit Yadav, M Junaid Shaukat, Matej Aleksandrov, Prabhnoor Singh, Radek Stankiewicz, Radosław Stankiewicz, Reuven Lax, RuiLong J., Sam Whittle, Shunping Huang, Subramanya V, Tarun Annapareddy, Tobias Kaymak, TongruiLi, Valentyn Tymofieiev, Vitaly Terentyev, XQ Hu, Yi Hu, ZIHAN DAI, apanich, bambadiouf1, chenxuesdu, claudevdm, harshadkhetpal, johnjcasey, parveensania, tianz101&lt;/p></description><link>/blog/beam-2.74.0/</link><pubDate>Tue, 02 Jun 2026 14:00:00 -0500</pubDate><guid>/blog/beam-2.74.0/</guid><category>blog</category><category>release</category></item></channel></rss>
