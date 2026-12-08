@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.gcp.pubsub;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.io.Failure;
 import org.apache.beam.sdk.schemas.io.GenericDlqProvider;
@@ -26,7 +27,6 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 @Internal
 @AutoService(GenericDlqProvider.class)
