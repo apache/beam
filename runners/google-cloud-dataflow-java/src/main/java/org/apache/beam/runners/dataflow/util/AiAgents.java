@@ -17,12 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.util;
 
+import com.google.common.base.CharMatcher;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CharMatcher;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
