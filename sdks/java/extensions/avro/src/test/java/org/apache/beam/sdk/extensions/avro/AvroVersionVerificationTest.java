@@ -20,7 +20,7 @@ package org.apache.beam.sdk.extensions.avro;
 import static org.apache.beam.sdk.extensions.avro.schemas.utils.AvroUtils.VERSION_AVRO;
 import static org.junit.Assert.assertEquals;
 
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
+import com.google.common.base.Strings;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Assume;
 import org.junit.Test;

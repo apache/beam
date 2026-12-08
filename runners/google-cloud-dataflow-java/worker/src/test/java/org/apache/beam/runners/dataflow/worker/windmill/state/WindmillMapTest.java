@@ -24,14 +24,19 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+import com.google.common.base.Supplier;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.SettableFuture;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateNamespaceForTest;
@@ -46,11 +51,9 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.MapState;
+import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.SettableFuture;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 import org.junit.Rule;
@@ -86,6 +89,12 @@ public class WindmillMapTest {
       keyCoder.encode(tag, keyStream, Context.OUTER);
     }
     return keyStream.toByteString();
+  }
+
+  private static <T> ByteString encodeValue(T value, Coder<T> coder) throws IOException {
+    ByteStringOutputStream out = new ByteStringOutputStream();
+    coder.encode(value, out, Context.OUTER);
+    return out.toByteString();
   }
 
   @SafeVarargs
@@ -124,6 +133,197 @@ public class WindmillMapTest {
 
     when(mockReader.valuePrefixFuture(any(), any(), any()))
         .thenReturn(Futures.immediateFuture(Collections.emptyList()));
+  }
+
+  /** Tests that persistDirectly with no modifications produces no updates. */
+  @Test
+  public void testPersistDirectlyNoChangesReturnsEmpty() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    underTest.state(NAMESPACE, addr);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(0, commitBuilder.getValueUpdatesCount());
+    assertEquals(0, commitBuilder.getTagValuePrefixDeletesCount());
+  }
+
+  /** Tests that persistDirectly commits local additions correctly and clears localAdditions. */
+  @Test
+  public void testPersistDirectlyLocalAdditions() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.put("k1", 100);
+    mapState.put("k2", 200);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(2, commitBuilder.getValueUpdatesCount());
+    ByteString k1Key = protoKey("k1", StringUtf8Coder.of());
+    ByteString k2Key = protoKey("k2", StringUtf8Coder.of());
+    ByteString k1Val = encodeValue(100, VarIntCoder.of());
+    ByteString k2Val = encodeValue(200, VarIntCoder.of());
+
+    Map<ByteString, ByteString> updates = new HashMap<>();
+    for (Windmill.TagValue valUpdate : commitBuilder.getValueUpdatesList()) {
+      assertEquals(STATE_FAMILY, valUpdate.getStateFamily());
+      assertEquals(Long.MAX_VALUE, valUpdate.getValue().getTimestamp());
+      updates.put(valUpdate.getTag(), valUpdate.getValue().getData());
+    }
+    assertEquals(k1Val, updates.get(k1Key));
+    assertEquals(k2Val, updates.get(k2Key));
+
+    // A second persist should produce no new changes since localAdditions was cleared
+    Windmill.WorkItemCommitRequest.Builder secondCommit =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(secondCommit);
+    assertEquals(0, secondCommit.getValueUpdatesCount());
+  }
+
+  /** Tests that persistDirectly commits local removals with empty data (tag delete). */
+  @Test
+  public void testPersistDirectlyLocalRemovals() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.put("k1", 100);
+    mapState.remove("k1");
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getValueUpdatesCount());
+    Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
+    assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
+    assertEquals(STATE_FAMILY, valUpdate.getStateFamily());
+    assertTrue("Empty data indicates deletion", valUpdate.getValue().getData().isEmpty());
+  }
+
+  /** Tests that persistDirectly with clear() commits tag value prefix deletes and additions. */
+  @Test
+  public void testPersistDirectlyClearedAndLocalAdditions() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.clear();
+    mapState.put("k1", 42);
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getTagValuePrefixDeletesCount());
+    assertEquals(STATE_FAMILY, commitBuilder.getTagValuePrefixDeletes(0).getStateFamily());
+    assertEquals(key(NAMESPACE, "map"), commitBuilder.getTagValuePrefixDeletes(0).getTagPrefix());
+
+    assertEquals(1, commitBuilder.getValueUpdatesCount());
+    Windmill.TagValue valUpdate = commitBuilder.getValueUpdates(0);
+    assertEquals(protoKey("k1", StringUtf8Coder.of()), valUpdate.getTag());
+    assertEquals(encodeValue(42, VarIntCoder.of()), valUpdate.getValue().getData());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when the key was
+   * previously read as absent (and therefore placed in {@code negativeCache}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenNegativelyCached() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key = "tag1";
+    SettableFuture<Integer> future = SettableFuture.create();
+    when(mockReader.valueFuture(
+            protoKey(key, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(future);
+    future.set(null);
+
+    // First, read the key -> returns null and populates negativeCache
+    assertNull(mapState.get(key).read());
+
+    // Now, call computeIfAbsent on the absent key
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            key,
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when key was in negativeCache",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get(key).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when the key was
+   * previously removed in the same work item (and therefore placed in {@code localRemovals}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenLocallyRemoved() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key = "tag1";
+    mapState.put(key, 10);
+    mapState.remove(key);
+
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            key,
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when key was in localRemovals",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get(key).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#computeIfAbsent} correctly computes and inserts when {@code
+   * complete == true} (e.g. after {@link MapState#clear}).
+   */
+  @Test
+  public void testComputeIfAbsentInsertsWhenComplete() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    mapState.clear();
+
+    AtomicBoolean mappingFunctionCalled = new AtomicBoolean(false);
+    ReadableState<Integer> result =
+        mapState.computeIfAbsent(
+            "newKey",
+            k -> {
+              mappingFunctionCalled.set(true);
+              return 42;
+            });
+
+    assertNull("computeIfAbsent returns null on new insertion", result.read());
+    assertTrue(
+        "computeIfAbsent must invoke mappingFunction when complete == true",
+        mappingFunctionCalled.get());
+    assertEquals(Integer.valueOf(42), mapState.get("newKey").read());
   }
 
   /**

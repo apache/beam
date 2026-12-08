@@ -18,6 +18,8 @@
 package org.apache.beam.sdk.extensions.sql.meta.provider.test;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -28,8 +30,6 @@ import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider.T
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 public class AlterTestTableOps implements AlterTableOps {
   private final TableWithRows tableWithRows;

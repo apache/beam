@@ -17,6 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Futures;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.*;
@@ -33,13 +40,6 @@ import org.apache.beam.sdk.state.ReadableStates;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.UnknownKeyFor;
@@ -133,12 +133,6 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       ByteString keyBytes = keyStream.toByteString();
       // Leaving data blank means that we delete the tag.
       commitBuilder.addValueUpdatesBuilder().setTag(keyBytes).setStateFamily(stateFamily);
-
-      V cachedValue = cachedValues.remove(key);
-      if (cachedValue != null) {
-        ByteStringOutputStream valueStream = new ByteStringOutputStream();
-        valueCoder.encode(cachedValues.get(key), valueStream, Coder.Context.OUTER);
-      }
     }
     negativeCache.addAll(localRemovals);
     localRemovals.clear();
@@ -205,25 +199,31 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     negativeCache.remove(key);
   }
 
+  private ReadableState<V> computeAndPut(K key, Function<? super K, ? extends V> mappingFunction) {
+    V computed = mappingFunction.apply(key);
+    put(key, computed);
+    return ReadableStates.immediate(null);
+  }
+
   @Override
   public @UnknownKeyFor @NonNull @Initialized ReadableState<V> computeIfAbsent(
       K key, Function<? super K, ? extends V> mappingFunction) {
-    try (Closeable scope = scopedReadState()) {
-      if (localRemovals.contains(key) || negativeCache.contains(key)) {
-        return ReadableStates.immediate(null);
-      }
-      @Nullable V cachedValue = cachedValues.get(key);
-      if (cachedValue != null || complete) {
-        return ReadableStates.immediate(cachedValue);
-      }
+    if (localRemovals.contains(key) || negativeCache.contains(key)) {
+      return computeAndPut(key, mappingFunction);
+    }
+    @Nullable V cachedValue = cachedValues.get(key);
+    if (cachedValue != null) {
+      return ReadableStates.immediate(cachedValue);
+    }
+    if (complete) {
+      return computeAndPut(key, mappingFunction);
+    }
 
+    try (Closeable scope = scopedReadState()) {
       V persistedValue = getFutureForKey(key).get();
       if (persistedValue == null) {
-        // This is a new value. Add it to the map and return null.
-        put(key, mappingFunction.apply(key));
-        return ReadableStates.immediate(null);
+        return computeAndPut(key, mappingFunction);
       }
-      // TODO: Don't do this if it was already in cache.
       cachedValues.put(key, persistedValue);
       return ReadableStates.immediate(persistedValue);
     } catch (InterruptedException | ExecutionException | IOException e) {
