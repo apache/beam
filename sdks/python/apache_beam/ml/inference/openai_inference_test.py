@@ -24,6 +24,7 @@ import threading
 import time
 import types
 import unittest
+import zlib
 from dataclasses import dataclass
 from unittest import mock
 
@@ -111,6 +112,15 @@ class _FakeSecret(Secret):
   def get_secret_bytes(self) -> bytes:
     self.reads += 1
     return self._value
+
+
+def _uncompressed_pickle(obj) -> bytes:
+  """Returns obj pickled by pickler.dumps(), but not compressed.
+
+  pickler.dumps() compresses the pickled bytes, so the result has to be
+  decompressed to check whether it contains a given value.
+  """
+  return zlib.decompress(base64.b64decode(pickler.dumps(obj, use_zlib=True)))
 
 
 @contextlib.contextmanager
@@ -835,17 +845,50 @@ class ApiKeySecretTest(unittest.TestCase):
           request_fn=chat_completion_from_string,
           api_key_secret=123)
 
-  def test_serialized_handler_does_not_contain_api_key(self):
+  def test_serialized_handler_contains_api_key(self):
+    # Checks that _uncompressed_pickle() can find the key, i.e. that
+    # test_serialized_handler_does_not_contain_api_key would detect it.
     handler = OpenAIModelHandler(
         model_name=_TEST_MODEL,
         request_fn=chat_completion_from_string,
-        api_key_secret=_FakeSecret(b'sk-very-secret'))
-    with _fake_openai_module() as fake_openai:
-      handler.create_client()
+        api_key='sk-very-secret')
+    self.assertIn(b'sk-very-secret', _uncompressed_pickle(handler))
+
+  def test_serialized_handler_does_not_contain_api_key(self):
+    # Uses GcpSecret, which, unlike _FakeSecret, only stores a reference to the
+    # secret (its version name) and not the secret value itself.
+    handler = OpenAIModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=chat_completion_from_string,
+        api_key_secret=_TEST_SECRET_VERSION)
+    with mock.patch.object(GcpSecret,
+                           'get_secret_bytes',
+                           return_value=b'sk-very-secret'):
+      with _fake_openai_module() as fake_openai:
+        handler.create_client()
     self.assertEqual(
         fake_openai.OpenAI.call_args.kwargs['api_key'], 'sk-very-secret')
-    serialized = base64.b64decode(pickler.dumps(handler))
+    # Serializes the handler after creating the client, to also check that the
+    # handler does not store the key that was read from the secret.
+    serialized = _uncompressed_pickle(handler)
+    self.assertIn(_TEST_SECRET_VERSION.encode(), serialized)
     self.assertNotIn(b'sk-very-secret', serialized)
+
+  @parameterized.expand([
+      ('empty', b''),
+      ('whitespace_only', b' \n'),
+  ])
+  def test_create_client_fails_for_empty_api_key_secret(
+      self, unused_name, secret_value):
+    handler = OpenAIModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=chat_completion_from_string,
+        api_key_secret=_FakeSecret(secret_value))
+    with _fake_openai_module() as fake_openai:
+      with self.assertRaisesRegex(ValueError,
+                                  'API key read from api_key_secret is empty'):
+        handler.create_client()
+    fake_openai.OpenAI.assert_not_called()
 
 
 class OpenAIJobSubmissionTest(unittest.TestCase):

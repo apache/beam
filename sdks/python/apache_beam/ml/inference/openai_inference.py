@@ -189,7 +189,15 @@ def _get_api_key(api_key: Optional[str],
     return api_key
   # Secret values often end with a newline, e.g. when created using
   # `echo $KEY | gcloud secrets create ...`, which is not part of the key.
-  return api_key_secret.get_str().strip()
+  api_key = api_key_secret.get_str().strip()
+  if not api_key:
+    # Fails instead of creating a client without an API key, which would
+    # either fail with a less clear authentication error or silently fall back
+    # to the OPENAI_API_KEY environment variable.
+    raise ValueError(
+        'The API key read from api_key_secret is empty. Make sure that the '
+        'secret version contains the OpenAI API key.')
+  return api_key
 
 
 def _fan_out(fn: Callable[[_InputT], _OutputT],

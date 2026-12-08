@@ -169,6 +169,17 @@ class OpenAITextEmbeddingHandlerTest(unittest.TestCase):
         api_key='sk-from-secret', organization=None)
     self.assertEqual(secret.reads, 1)
 
+  def test_create_client_fails_for_empty_api_key_secret(self):
+    model_handler = OpenAITextEmbeddings(
+        model_name=_MODEL_NAME, columns=[_COLUMN],
+        api_key_secret=_FakeSecret(b'\n')).get_model_handler()
+    # Fails instead of falling back to the OPENAI_API_KEY environment variable.
+    with _fake_openai_module() as fake_openai:
+      with self.assertRaisesRegex(ValueError,
+                                  'API key read from api_key_secret is empty'):
+        model_handler.create_client()
+    fake_openai.OpenAI.assert_not_called()
+
   def test_api_key_secret_without_version_uses_latest_version(self):
     embeddings_config = OpenAITextEmbeddings(
         model_name=_MODEL_NAME,
