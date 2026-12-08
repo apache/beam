@@ -179,10 +179,6 @@ public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
       DirectGraphVisitor graphVisitor = new DirectGraphVisitor();
       pipeline.traverseTopologically(graphVisitor);
 
-      @SuppressWarnings("rawtypes")
-      KeyedPValueTrackingVisitor keyedPValueVisitor = KeyedPValueTrackingVisitor.create();
-      pipeline.traverseTopologically(keyedPValueVisitor);
-
       DisplayDataValidator.validatePipeline(pipeline);
       DisplayDataValidator.validateOptions(options);
       // Ensure a reference is held on the configured loggers as otherwise they are eligible for
@@ -202,7 +198,7 @@ public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
               clockSupplier.get(),
               Enforcement.bundleFactoryFor(enabledEnforcements, graph),
               graph,
-              keyedPValueVisitor.getKeyedPValues(),
+              graphVisitor.getKeyedPValues(),
               metricsPool);
 
       TransformEvaluatorRegistry registry =

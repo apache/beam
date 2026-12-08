@@ -120,18 +120,17 @@ public class EvaluationContextTest implements Serializable {
 
     runner.performRewrites(p);
 
-    KeyedPValueTrackingVisitor keyedPValueTrackingVisitor = KeyedPValueTrackingVisitor.create();
-    p.traverseTopologically(keyedPValueTrackingVisitor);
-
     BundleFactory bundleFactory = ImmutableListBundleFactory.create();
     DirectGraphs.performDirectOverrides(p);
-    graph = DirectGraphs.getGraph(p);
+    DirectGraphVisitor graphVisitor = new DirectGraphVisitor();
+    p.traverseTopologically(graphVisitor);
+    graph = graphVisitor.getGraph();
     context =
         EvaluationContext.create(
             NanosOffsetClock.create(),
             bundleFactory,
             graph,
-            keyedPValueTrackingVisitor.getKeyedPValues(),
+            graphVisitor.getKeyedPValues(),
             Executors.newSingleThreadExecutor());
 
     impulseProducer = graph.getProducer(impulse);
