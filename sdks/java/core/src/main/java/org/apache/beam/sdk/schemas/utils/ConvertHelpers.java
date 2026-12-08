@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
+import com.google.auto.value.AutoValue;
 import com.google.common.collect.Maps;
 import com.google.common.primitives.Primitives;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -26,7 +27,6 @@ import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Type;
 import java.util.Map;
-import java.util.Objects;
 import java.util.ServiceLoader;
 import javax.annotation.concurrent.GuardedBy;
 import net.bytebuddy.ByteBuddy;
@@ -76,31 +76,15 @@ public class ConvertHelpers {
   private static final Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>
       CACHED_PRIMITIVE_CONVERTERS = Maps.newConcurrentMap();
 
-  private static final class ConvertPrimitiveKey {
-    final Type expectedInputType;
-    final TypeDescriptor<?> outputType;
+  @AutoValue
+  abstract static class ConvertPrimitiveKey {
+    abstract @Nullable Type getExpectedInputType();
 
-    ConvertPrimitiveKey(Type expectedInputType, TypeDescriptor<?> outputType) {
-      this.expectedInputType = expectedInputType;
-      this.outputType = outputType;
-    }
+    abstract TypeDescriptor<?> getOutputType();
 
-    @Override
-    public boolean equals(@Nullable Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (!(o instanceof ConvertPrimitiveKey)) {
-        return false;
-      }
-      ConvertPrimitiveKey that = (ConvertPrimitiveKey) o;
-      return Objects.equals(expectedInputType, that.expectedInputType)
-          && Objects.equals(outputType, that.outputType);
-    }
-
-    @Override
-    public int hashCode() {
-      return 31 * Objects.hashCode(expectedInputType) + outputType.hashCode();
+    static ConvertPrimitiveKey create(
+        @Nullable Type expectedInputType, TypeDescriptor<?> outputType) {
+      return new AutoValue_ConvertHelpers_ConvertPrimitiveKey(expectedInputType, outputType);
     }
   }
 
@@ -221,7 +205,7 @@ public class ConvertHelpers {
     // Only cache for the stateless DefaultTypeConversionsFactory so stateful custom factories never
     // collide in the shared map.
     if (typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class) {
-      ConvertPrimitiveKey key = new ConvertPrimitiveKey(expectedInputType, resolvedOutputType);
+      ConvertPrimitiveKey key = ConvertPrimitiveKey.create(expectedInputType, resolvedOutputType);
       return (SerializableFunction<?, OutputT>)
           CACHED_PRIMITIVE_CONVERTERS.computeIfAbsent(
               key,

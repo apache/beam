@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
+import com.google.auto.value.AutoValue;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.lang.reflect.Constructor;
@@ -229,34 +230,15 @@ public class AutoValueUtils {
 
   // Anchor AutoValue builder creator caches to the user class via ClassValue so user ClassLoaders
   // can be garbage collected cleanly, and key by supplier class + TypeDescriptor + Schema.
-  private static final class BuilderCreatorKey {
-    final TypeDescriptorWithSchema<?> typeWithSchema;
-    final Class<?> supplierClass;
-    final int hash;
+  @AutoValue
+  abstract static class BuilderCreatorKey {
+    abstract TypeDescriptorWithSchema<?> getTypeWithSchema();
 
-    BuilderCreatorKey(TypeDescriptorWithSchema<?> typeWithSchema, Class<?> supplierClass) {
-      this.typeWithSchema = typeWithSchema;
-      this.supplierClass = supplierClass;
-      this.hash = 31 * typeWithSchema.hashCode() + supplierClass.hashCode();
-    }
+    abstract Class<?> getSupplierClass();
 
-    @Override
-    public int hashCode() {
-      return hash;
-    }
-
-    @Override
-    public boolean equals(@Nullable Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (!(o instanceof BuilderCreatorKey)) {
-        return false;
-      }
-      BuilderCreatorKey that = (BuilderCreatorKey) o;
-      return hash == that.hash
-          && supplierClass == that.supplierClass
-          && typeWithSchema.equals(that.typeWithSchema);
+    static BuilderCreatorKey create(
+        TypeDescriptorWithSchema<?> typeWithSchema, Class<?> supplierClass) {
+      return new AutoValue_AutoValueUtils_BuilderCreatorKey(typeWithSchema, supplierClass);
     }
   }
 
@@ -280,7 +262,7 @@ public class AutoValueUtils {
     Map<BuilderCreatorKey, Optional<SchemaUserTypeCreator>> perClassCache =
         CACHED_BUILDER_CREATORS.get(typeDescriptor.getRawType());
     BuilderCreatorKey key =
-        new BuilderCreatorKey(
+        BuilderCreatorKey.create(
             TypeDescriptorWithSchema.create(typeDescriptor, schema),
             fieldValueTypeSupplier.getClass());
     return perClassCache

@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
+import com.google.auto.value.AutoValue;
 import com.google.common.collect.Maps;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -480,41 +481,18 @@ public class JavaBeanUtils {
   private static final int MAX_INLINED_SETTER_CREATOR_FIELDS = 128;
   private static final int MAX_SETTER_CREATORS_PER_CLASS = 32;
 
-  private static final class SetterCreatorKey {
-    final TypeDescriptorWithSchema<?> typeWithSchema;
-    final Class<?> supplierClass;
-    final Class<?> factoryClass;
-    final int hash;
+  @AutoValue
+  abstract static class SetterCreatorKey {
+    abstract TypeDescriptorWithSchema<?> getTypeWithSchema();
 
-    SetterCreatorKey(
+    abstract Class<?> getSupplierClass();
+
+    abstract Class<?> getFactoryClass();
+
+    static SetterCreatorKey create(
         TypeDescriptorWithSchema<?> typeWithSchema, Class<?> supplierClass, Class<?> factoryClass) {
-      this.typeWithSchema = typeWithSchema;
-      this.supplierClass = supplierClass;
-      this.factoryClass = factoryClass;
-      int h = typeWithSchema.hashCode();
-      h = 31 * h + supplierClass.hashCode();
-      h = 31 * h + factoryClass.hashCode();
-      this.hash = h;
-    }
-
-    @Override
-    public int hashCode() {
-      return hash;
-    }
-
-    @Override
-    public boolean equals(@Nullable Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (!(o instanceof SetterCreatorKey)) {
-        return false;
-      }
-      SetterCreatorKey that = (SetterCreatorKey) o;
-      return hash == that.hash
-          && supplierClass == that.supplierClass
-          && factoryClass == that.factoryClass
-          && typeWithSchema.equals(that.typeWithSchema);
+      return new AutoValue_JavaBeanUtils_SetterCreatorKey(
+          typeWithSchema, supplierClass, factoryClass);
     }
   }
 
@@ -643,7 +621,7 @@ public class JavaBeanUtils {
     ConcurrentHashMap<SetterCreatorKey, SchemaUserTypeCreator> perClassCache =
         SETTER_CREATOR_CACHE.get(clazz);
     SetterCreatorKey key =
-        new SetterCreatorKey(
+        SetterCreatorKey.create(
             TypeDescriptorWithSchema.create(typeDescriptor, schema),
             setterTypeSupplier.getClass(),
             typeConversionsFactory.getClass());
