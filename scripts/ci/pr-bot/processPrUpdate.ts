@@ -17,14 +17,17 @@
  */
 
 const github = require("@actions/github");
+const commentStrings = require("./shared/commentStrings");
 const { processCommand } = require("./shared/userCommand");
 const {
+  addPrComment,
   getGitHubClient,
-  hasLabel,
   nextActionAuthor,
   nextActionReviewers,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
+  getPrActionFromPayload,
+  getRequestedReviewerFromPayload,
 } = require("./shared/githubUtils");
 const { processPull } = require("./processNewPrs");
 const { PersistentState } = require("./shared/persistentState");
@@ -38,31 +41,7 @@ const {
   SLOW_REVIEW_LABEL,
   REVIEWERS_ACTION,
   AUTHOR_ACTION,
-  NEXT_ACTION_REVIEWERS_LABEL,
-  NEXT_ACTION_AUTHOR_LABEL,
 } = require("./shared/constants");
-
-const DEFAULT_EVENT_LOOKBACK_MS = 45 * 60 * 1000;
-const RELEVANT_ISSUE_EVENTS = new Set([
-  "convert_to_draft",
-  "ready_for_review",
-  "review_requested",
-]);
-
-export interface StateTrackingUpdate {
-  lastProcessedEventId?: number;
-  lastHeadSha?: string;
-}
-
-export interface ReconcileOptions {
-  isWorkflowRun?: boolean;
-  eventLookbackMs?: number;
-  nowMs?: number;
-  githubClient?: any;
-  setNextActionReviewersFn?: typeof setNextActionReviewers;
-  setNextActionAuthorFn?: typeof setNextActionAuthor;
-  processPullFn?: typeof processPull;
-}
 
 // Removes the slow label if the pr has been reviewed and returns an updated payload.
 async function removeSlowReviewLabel(payload: any) {
@@ -86,7 +65,7 @@ async function removeSlowReviewLabel(payload: any) {
   }
 }
 
-export async function areReviewersAssigned(
+async function areReviewersAssigned(
   pull: any,
   stateClient: typeof PersistentState
 ): Promise<boolean> {
@@ -115,8 +94,7 @@ async function processPrComment(
     commentAuthor,
     commentContents,
     stateClient,
-    reviewerConfig,
-    pull
+    reviewerConfig
   );
 
   // Check to see if notifications have been stopped before processing further.
@@ -157,12 +135,10 @@ async function processPrComment(
 /*
  * On pr push, ready_for_review, or author comment, we should put the attention set back on the reviewers
  */
-export async function setNextActionReviewers(
+async function setNextActionReviewers(
   payload: any,
   pull: any,
-  stateClient: typeof PersistentState,
-  tracking?: StateTrackingUpdate,
-  nowMs: number = Date.now()
+  stateClient: typeof PersistentState
 ) {
   if (pull.draft) {
     console.log("PR is a draft, not shifting attention to reviewers");
@@ -174,284 +150,26 @@ export async function setNextActionReviewers(
   }
   const existingLabels =
     pull.labels || payload.issue?.labels || payload.pull_request?.labels;
-  const alreadyReviewers =
-    hasLabel(pull, NEXT_ACTION_REVIEWERS_LABEL) &&
-    !hasLabel(pull, NEXT_ACTION_AUTHOR_LABEL);
-  if (!alreadyReviewers) {
-    await nextActionReviewers(pull.number, existingLabels);
-  }
+  await nextActionReviewers(pull.number, existingLabels);
   let prState = await stateClient.getPrState(pull.number);
-  const nextEventId = Math.max(
-    prState.lastProcessedEventId,
-    tracking?.lastProcessedEventId || 0
-  );
-  const nextHeadSha =
-    tracking?.lastHeadSha || pull.head?.sha || prState.lastHeadSha;
-  const stateChanged =
-    prState.nextAction !== REVIEWERS_ACTION ||
-    nextEventId !== prState.lastProcessedEventId ||
-    nextHeadSha !== prState.lastHeadSha ||
-    !alreadyReviewers;
-  if (!stateChanged) {
-    return;
-  }
   prState.nextAction = REVIEWERS_ACTION;
-  prState.lastProcessedEventId = nextEventId;
-  prState.lastHeadSha = nextHeadSha;
-  prState.lastActionAt = nowMs;
   await stateClient.writePrState(pull.number, prState);
 }
 
 /*
  * When a PR is marked as draft, set the next action state to Author
  */
-export async function setNextActionAuthor(
+async function setNextActionAuthor(
   payload: any,
   pull: any,
-  stateClient: typeof PersistentState,
-  tracking?: StateTrackingUpdate,
-  nowMs: number = Date.now()
+  stateClient: typeof PersistentState
 ) {
   const existingLabels =
     pull.labels || payload.issue?.labels || payload.pull_request?.labels;
-  const alreadyAuthor =
-    hasLabel(pull, NEXT_ACTION_AUTHOR_LABEL) &&
-    !hasLabel(pull, NEXT_ACTION_REVIEWERS_LABEL);
-  if (!alreadyAuthor) {
-    await nextActionAuthor(pull.number, existingLabels);
-  }
+  await nextActionAuthor(pull.number, existingLabels);
   let prState = await stateClient.getPrState(pull.number);
-  const nextEventId = Math.max(
-    prState.lastProcessedEventId,
-    tracking?.lastProcessedEventId || 0
-  );
-  const nextHeadSha =
-    tracking?.lastHeadSha || pull.head?.sha || prState.lastHeadSha;
-  const stateChanged =
-    prState.nextAction !== AUTHOR_ACTION ||
-    nextEventId !== prState.lastProcessedEventId ||
-    nextHeadSha !== prState.lastHeadSha ||
-    !alreadyAuthor;
-  if (!stateChanged) {
-    return;
-  }
   prState.nextAction = AUTHOR_ACTION;
-  prState.lastProcessedEventId = nextEventId;
-  prState.lastHeadSha = nextHeadSha;
-  prState.lastActionAt = nowMs;
   await stateClient.writePrState(pull.number, prState);
-}
-
-export async function findOpenPullsByHeadSha(
-  githubClient: any,
-  headSha: string
-): Promise<any[]> {
-  if (!/^[0-9a-f]{40}$/.test(headSha)) {
-    throw new Error(`Invalid head SHA: ${headSha}`);
-  }
-  // Check recently updated open PRs first to avoid GitHub Search indexing lag.
-  const recent = await githubClient.rest.pulls.list({
-    owner: REPO_OWNER,
-    repo: REPO,
-    state: "open",
-    sort: "updated",
-    direction: "desc",
-    per_page: 100,
-  });
-  const matches = recent.data.filter(
-    (pr: any) => pr.head && pr.head.sha === headSha
-  );
-  if (matches.length > 0) {
-    return matches;
-  }
-
-  const search = await githubClient.rest.search.issuesAndPullRequests({
-    q: `repo:${REPO_OWNER}/${REPO} is:pr is:open ${headSha}`,
-    per_page: 10,
-  });
-  const fallbackMatches: any[] = [];
-  for (const item of search.data.items) {
-    const pr = (
-      await githubClient.rest.pulls.get({
-        owner: REPO_OWNER,
-        repo: REPO,
-        pull_number: item.number,
-      })
-    ).data;
-    if (pr.head && pr.head.sha === headSha) {
-      fallbackMatches.push(pr);
-    }
-  }
-  return fallbackMatches;
-}
-
-/*
- * Reconciles PR state transitions (synchronize, review_requested, converted_to_draft,
- * ready_for_review) using the GitHub API and persisted pr-bot state, without relying on
- * pull_request_target event payloads.
- */
-export async function reconcilePullUpdate(
-  pull: any,
-  stateClient: typeof PersistentState,
-  reviewerConfig: typeof ReviewerConfig,
-  options: ReconcileOptions = {}
-): Promise<void> {
-  const nowMs = options.nowMs ?? Date.now();
-  const eventLookbackMs = options.eventLookbackMs ?? DEFAULT_EVENT_LOOKBACK_MS;
-  const githubClient = options.githubClient ?? getGitHubClient();
-  const setReviewers =
-    options.setNextActionReviewersFn ?? setNextActionReviewers;
-  const setAuthor = options.setNextActionAuthorFn ?? setNextActionAuthor;
-  const runProcessPull = options.processPullFn ?? processPull;
-
-  let prState = await stateClient.getPrState(pull.number);
-  if (prState.stopReviewerNotifications) {
-    console.log(
-      `Notifications have been paused for PR ${pull.number} - skipping`
-    );
-    return;
-  }
-
-  const allEvents = await githubClient.paginate(
-    githubClient.rest.issues.listEvents,
-    {
-      owner: REPO_OWNER,
-      repo: REPO,
-      issue_number: pull.number,
-      per_page: 100,
-    }
-  );
-  const relevantEvents = allEvents.filter((e: any) =>
-    RELEVANT_ISSUE_EVENTS.has(e.event)
-  );
-  const cutoffMs = nowMs - eventLookbackMs;
-  const unprocessedEvents = relevantEvents.filter((e: any) => {
-    const eventTimeMs = new Date(e.created_at).getTime();
-    if (prState.lastActionAt > 0 && eventTimeMs <= prState.lastActionAt) {
-      return false;
-    }
-    if (prState.lastProcessedEventId > 0) {
-      return e.id > prState.lastProcessedEventId;
-    }
-    return eventTimeMs >= cutoffMs;
-  });
-
-  const maxRelevantEventId = relevantEvents.reduce(
-    (maxId: number, e: any) => Math.max(maxId, e.id || 0),
-    prState.lastProcessedEventId
-  );
-  const currentHeadSha: string = pull.head?.sha || "";
-  const headShaChanged = Boolean(
-    currentHeadSha &&
-      prState.lastHeadSha &&
-      currentHeadSha !== prState.lastHeadSha
-  );
-
-  let hadReviewRequested = false;
-  let prStateModified = false;
-  for (const event of unprocessedEvents) {
-    if (event.event === "review_requested") {
-      hadReviewRequested = true;
-      if (
-        event.requested_reviewer?.login &&
-        event.requested_reviewer?.type !== "Bot"
-      ) {
-        const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-          pull.labels,
-          [pull.user.login]
-        );
-        const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-        if (!prState.reviewersAssignedForLabels[label]) {
-          prState.reviewersAssignedForLabels[label] =
-            event.requested_reviewer.login;
-          prStateModified = true;
-        }
-      }
-    }
-  }
-
-  if (prStateModified) {
-    prState.lastProcessedEventId = maxRelevantEventId;
-    if (currentHeadSha) {
-      prState.lastHeadSha = currentHeadSha;
-    }
-    prState.lastActionAt = nowMs;
-    await stateClient.writePrState(pull.number, prState);
-  }
-
-  const draftEvents = unprocessedEvents.filter(
-    (e: any) => e.event === "convert_to_draft" || e.event === "ready_for_review"
-  );
-  const lastDraftEvent =
-    draftEvents.length > 0 ? draftEvents[draftEvents.length - 1] : null;
-  const convertedToDraft =
-    lastDraftEvent?.event === "convert_to_draft" && Boolean(pull.draft);
-  const markedReadyForReview =
-    lastDraftEvent?.event === "ready_for_review" && !pull.draft;
-
-  const tracking: StateTrackingUpdate = {
-    lastProcessedEventId: maxRelevantEventId,
-    lastHeadSha: currentHeadSha,
-  };
-  const payload = { pull_request: pull };
-
-  if (convertedToDraft) {
-    console.log(`PR ${pull.number}: processing converted_to_draft transition`);
-    await setAuthor(payload, pull, stateClient, tracking, nowMs);
-    return;
-  }
-
-  if (markedReadyForReview) {
-    console.log(`PR ${pull.number}: processing ready_for_review transition`);
-    if (await areReviewersAssigned(pull, stateClient)) {
-      await setReviewers(payload, pull, stateClient, tracking, nowMs);
-    } else {
-      await runProcessPull(pull, reviewerConfig, stateClient);
-    }
-    return;
-  }
-
-  // If a workflow_run fired for a legacy PR whose lastHeadSha wasn't seeded yet
-  // and no draft/review_requested event occurred, treat it as a synchronize event.
-  const legacyWorkflowSync = Boolean(
-    options.isWorkflowRun &&
-      !prState.lastHeadSha &&
-      !pull.draft &&
-      unprocessedEvents.length === 0
-  );
-
-  if (hadReviewRequested || headShaChanged || legacyWorkflowSync) {
-    console.log(
-      `PR ${pull.number}: processing update (reviewRequested=${hadReviewRequested}, headShaChanged=${headShaChanged}, legacyWorkflowSync=${legacyWorkflowSync})`
-    );
-    if (!pull.draft && (await areReviewersAssigned(pull, stateClient))) {
-      await setReviewers(payload, pull, stateClient, tracking, nowMs);
-    } else if (
-      prState.lastHeadSha &&
-      currentHeadSha &&
-      currentHeadSha !== prState.lastHeadSha
-    ) {
-      // Advance lastHeadSha on drafts so a push while in draft is not treated
-      // as a fresh synchronize later.
-      prState = await stateClient.getPrState(pull.number);
-      prState.lastHeadSha = currentHeadSha;
-      prState.lastProcessedEventId = maxRelevantEventId;
-      await stateClient.writePrState(pull.number, prState);
-    }
-    return;
-  }
-
-  // Seed tracking fields once for already-assigned legacy PRs so subsequent
-  // pushes are detected on scheduled sweeps without false replays.
-  if (
-    currentHeadSha &&
-    !prState.lastHeadSha &&
-    (await areReviewersAssigned(pull, stateClient))
-  ) {
-    prState.lastHeadSha = currentHeadSha;
-    prState.lastProcessedEventId = maxRelevantEventId;
-    await stateClient.writePrState(pull.number, prState);
-  }
 }
 
 async function processPrUpdate() {
@@ -460,20 +178,25 @@ async function processPrUpdate() {
   console.log("Event context:");
   console.log(context);
   const payload = context.payload;
+
+  const pullNumber = getPullNumberFromPayload(payload);
+  if (
+    !pullNumber ||
+    (context.eventName === "issue_comment" && !payload.issue?.pull_request)
+  ) {
+    console.log("Issue, not pull request - returning");
+    return;
+  }
+
   const stateClient = new PersistentState();
 
   switch (github.context.eventName) {
     case "issue_comment": {
-      if (!payload.issue?.pull_request && !payload.pull_request) {
-        console.log("Issue, not pull request - returning");
-        return;
-      }
       console.log("Processing comment event");
       if (payload.action !== "created") {
         console.log("Comment wasnt just created, skipping");
         return;
       }
-      const pullNumber = getPullNumberFromPayload(payload);
       const pull = (
         await getGitHubClient().rest.pulls.get({
           owner: REPO_OWNER,
@@ -484,55 +207,65 @@ async function processPrUpdate() {
       await processPrComment(payload, pull, stateClient, reviewerConfig);
       break;
     }
-    case "workflow_run": {
-      const headSha = (
-        process.env["WORKFLOW_RUN_HEAD_SHA"] ||
-        payload.workflow_run?.head_sha ||
-        ""
-      ).trim();
-      if (!headSha) {
-        console.log("No workflow_run head_sha found, skipping");
-        return;
-      }
-      const pulls = await findOpenPullsByHeadSha(getGitHubClient(), headSha);
-      if (pulls.length === 0) {
-        console.log(`No open PR found matching head SHA ${headSha}, skipping`);
-        return;
-      }
-      for (const pull of pulls) {
-        await reconcilePullUpdate(pull, stateClient, reviewerConfig, {
-          isWorkflowRun: true,
-        });
-      }
-      break;
-    }
+    case "pull_request_target":
+    case "workflow_run":
     case "workflow_dispatch": {
-      const inputPr = (process.env["WORKFLOW_DISPATCH_PR_NUMBER"] || "").trim();
-      if (!/^[0-9]+$/.test(inputPr)) {
-        throw new Error(`Invalid pr_number input: ${inputPr}`);
+      if (
+        (await stateClient.getPrState(pullNumber)).stopReviewerNotifications
+      ) {
+        console.log("Notifications have been paused for this pull - skipping");
+        return;
       }
-      const githubClient = getGitHubClient();
       const pull = (
-        await githubClient.rest.pulls.get({
+        await getGitHubClient().rest.pulls.get({
           owner: REPO_OWNER,
           repo: REPO,
-          pull_number: Number(inputPr),
+          pull_number: pullNumber,
         })
       ).data;
-      await reconcilePullUpdate(pull, stateClient, reviewerConfig, {
-        githubClient,
-      });
+      const action = getPrActionFromPayload(payload);
+      if (action === "synchronize") {
+        console.log("Processing synchronize action");
+        await setNextActionReviewers(payload, pull, stateClient);
+      } else if (action === "review_requested") {
+        console.log("Processing review_requested action");
+        const requestedReviewer = getRequestedReviewerFromPayload(payload);
+        if (requestedReviewer?.login && requestedReviewer?.type !== "Bot") {
+          let prState = await stateClient.getPrState(pull.number);
+          const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+            pull.labels,
+            [pull.user.login]
+          );
+          const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+          if (!prState.reviewersAssignedForLabels[label]) {
+            prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
+            await stateClient.writePrState(pull.number, prState);
+          }
+        }
+        await setNextActionReviewers(payload, pull, stateClient);
+      } else if (action === "converted_to_draft") {
+        console.log("Processing converted_to_draft action");
+        await setNextActionAuthor(payload, pull, stateClient);
+      } else if (action === "ready_for_review") {
+        console.log("Processing ready_for_review action");
+        // If reviewers are already assigned, shift attention back to them.
+        // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
+        // PR with passing checks is marked ready for review) instead of waiting for cron.
+        if (await areReviewersAssigned(pull, stateClient)) {
+          await setNextActionReviewers(payload, pull, stateClient);
+        } else {
+          await processPull(pull, reviewerConfig, stateClient);
+        }
+      }
+      // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
+      // review requested, assigned, label added, label removed
       break;
     }
     default:
-      console.log(
-        `Unsupported event ${github.context.eventName}, doing nothing`
-      );
+      console.log("Not a PR comment or push, doing nothing");
   }
 }
 
-if (require.main === module) {
-  processPrUpdate();
-}
+processPrUpdate();
 
 export {};

@@ -24,9 +24,18 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Pull Request number to reconcile'
+        description: 'Pull Request number to process'
         required: true
-        type: string
+        type: number
+      action:
+        description: 'PR action to process'
+        required: true
+        type: choice
+        options:
+          - synchronize
+          - review_requested
+          - converted_to_draft
+          - ready_for_review
 
 permissions: {}
 
@@ -36,19 +45,26 @@ concurrency:
 
 jobs:
   process-pr-update:
-    # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, and read PR related info
+    # Give GITHUB_TOKEN permissions to download the PR Signal artifact, write pull request comments and to the state branch, and read PR related info
     permissions:
+      actions: read
       contents: write
       pull-requests: write
       checks: read
       issues: read
       statuses: read
 
-    # Don't run on forks, non-PR issue comments, or non-PR workflow_run events
+    # Don't run on forks, non-PR issue comments, or unsuccessful/non-PR workflow_run events
     if: >-
       github.repository == 'apache/beam' &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+      (
+        github.event_name != 'workflow_run' ||
+        (
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        )
+      )
     runs-on: ubuntu-latest
 
     steps:
@@ -57,17 +73,61 @@ jobs:
         with:
           ref: 'master'
           persist-credentials: true
+
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
+
       - name: Setup Node
+        if: >-
+          github.event_name != 'workflow_run' ||
+          (
+            steps.signal.outputs.pr_number != '' &&
+            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
+          )
         uses: actions/setup-node@v7
         with:
           node-version: 24
+
       - name: Install pr-bot npm dependencies
+        if: >-
+          github.event_name != 'workflow_run' ||
+          (
+            steps.signal.outputs.pr_number != '' &&
+            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
+          )
         run: npm ci
         working-directory: 'scripts/ci/pr-bot'
+
       # Runs a set of commands using the runners shell
-      - run: npm run processPrUpdate
+      - name: Run processPrUpdate
+        if: >-
+          github.event_name != 'workflow_run' ||
+          (
+            steps.signal.outputs.pr_number != '' &&
+            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
+          )
+        run: npm run processPrUpdate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WORKFLOW_DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          PR_SIGNAL_PR_NUMBER: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
+          PR_SIGNAL_ACTION: ${{ steps.signal.outputs.action || inputs.action }}
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: ${{ steps.signal.outputs.requested_reviewer_login }}
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: ${{ steps.signal.outputs.requested_reviewer_type }}
         working-directory: 'scripts/ci/pr-bot'

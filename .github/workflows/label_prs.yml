@@ -28,7 +28,7 @@ on:
       pr_number:
         description: 'Pull Request number to label'
         required: true
-        type: string
+        type: number
 
 permissions: {}
 
@@ -40,9 +40,16 @@ jobs:
   label:
     if: >-
       github.repository == 'apache/beam' &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+      (
+        github.event_name != 'workflow_run' ||
+        (
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
@@ -56,25 +63,39 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Resolve target PR numbers
-        id: resolve-prs
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
         uses: actions/github-script@v9
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          INPUT_PR: ${{ inputs.pr_number }}
         with:
           retries: 3
           script: |
             const path = require('path');
-            const resolvePrs = require(path.resolve('.test-infra/actions/resolve_labeler_prs.js'));
-            await resolvePrs({ github, context, core });
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
 
       - name: Apply path-based labels
-        if: steps.resolve-prs.outputs.pr_numbers != ''
+        if: >-
+          (
+            github.event_name == 'workflow_dispatch' &&
+            inputs.pr_number != ''
+          ) ||
+          (
+            steps.signal.outputs.pr_number != '' &&
+            contains(fromJSON('["opened","synchronize","reopened"]'), steps.signal.outputs.action)
+          )
         uses: actions/labeler@v4
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
           configuration-path: '.github/autolabeler.yml'
           sync-labels: true # Remove labels when matching files are reverted
-          pr-number: ${{ steps.resolve-prs.outputs.pr_numbers }}
+          pr-number: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}

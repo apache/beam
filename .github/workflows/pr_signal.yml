@@ -17,8 +17,9 @@
 # Gemini Enterprise Code Review).
 # Per ASF Infra policy (https://infra.apache.org/github-actions-policy.html),
 # pull_request_target is disabled on ASF repositories; this workflow holds zero
-# permissions, checks nothing out, and signals privileged workflow_run workflows
-# running from the default branch.
+# permissions, checks nothing out, records the pull_request trigger metadata as a
+# short-lived artifact, and signals privileged workflow_run workflows running from
+# the default branch.
 
 name: PR Signal
 
@@ -39,4 +40,27 @@ jobs:
     if: github.repository == 'apache/beam'
     runs-on: ubuntu-latest
     steps:
-      - run: echo "PR signal completed"
+      - name: Record PR signal metadata
+        env:
+          PR_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_REQUESTED_REVIEWER_LOGIN: ${{ github.event.requested_reviewer.login }}
+          OUTPUT_PATH: ${{ runner.temp }}/pr-signal-event.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const data = {
+              action: process.env.PR_ACTION || "",
+              pr_number: Number(process.env.PR_NUMBER),
+              requested_reviewer_login: process.env.PR_REQUESTED_REVIEWER_LOGIN || "",
+            };
+            fs.writeFileSync(process.env.OUTPUT_PATH, JSON.stringify(data));
+          '
+
+      - name: Upload PR signal metadata artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event.json
+          retention-days: 1
+          if-no-files-found: error
