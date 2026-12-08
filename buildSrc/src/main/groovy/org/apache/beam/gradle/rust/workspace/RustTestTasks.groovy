@@ -53,7 +53,7 @@ import org.gradle.workers.WorkParameters
 @CompileStatic
 class RustTestTasks {
 
-  /** Limits how many crate test tasks execute in parallel. */
+  /** Limits how many workspace test tasks execute in parallel. */
   abstract static class RustTestCoordinatorService implements BuildService<BuildServiceParameters.None> {}
 
   /** Parameters for {@link CrateTestWorkAction}. */
@@ -94,11 +94,8 @@ class RustTestTasks {
         System.out.flush()
       }
       StringBuilder combinedOut = new StringBuilder()
-      int exit
-      synchronized (CrateTestWorkAction.CARGO_LOCK) {
-        exit = CrateTestWorkAction.runCapturing(
-            p.command.get(), p.rustDir.get(), p.environment.get(), combinedOut)
-      }
+      int exit = CrateTestWorkAction.runCapturing(
+          p.command.get(), p.rustDir.get(), p.environment.get(), combinedOut)
       boolean failedExit = exit != 0
       Counts counts = countResults(combinedOut.toString(), false)
 
@@ -128,7 +125,6 @@ class RustTestTasks {
 
   /** Runs a crate's compiled test binaries (or {@code cargo test -p <pkg>}) and writes its result and stamp. */
   abstract static class CrateTestWorkAction implements WorkAction<CrateTestWorkParams> {
-    @PackageScope static final Object CARGO_LOCK = new Object()
     @PackageScope static final Object PRINT_LOCK = new Object()
 
     @PackageScope
@@ -138,15 +134,14 @@ class RustTestTasks {
       pb.redirectErrorStream(true)
       pb.environment().putAll(env)
       Process proc = pb.start()
+      proc.outputStream.close()
       try {
         String text = proc.inputStream.getText('UTF-8')
         int exit = proc.waitFor()
         out.append(text)
         return exit
       } finally {
-        if (proc.alive) {
-          proc.destroyForcibly()
-        }
+        RustSdkBuild.destroyProcessTree(proc)
       }
     }
 
@@ -167,6 +162,11 @@ class RustTestTasks {
       Map<String, String> cargoEnv = new LinkedHashMap<>(p.environment.get())
       Map<String, String> binEnv = new LinkedHashMap<>(cargoEnv)
       binEnv.put('CARGO_MANIFEST_DIR', crateDir.absolutePath)
+      binEnv.put('CARGO_MANIFEST_PATH', new File(crateDir, 'Cargo.toml').absolutePath)
+      binEnv.put('CARGO_PKG_NAME', pkg)
+      if (System.getenv('CARGO') == null && !binEnv.containsKey('CARGO')) {
+        binEnv.put('CARGO', 'cargo')
+      }
 
       File stamp = p.stampFile.get().asFile
       File result = resultFileOf(stamp)
@@ -212,10 +212,7 @@ class RustTestTasks {
       } else {
         List<String> cargoCmd = ['cargo', 'test', '-p', pkg] + p.featureScope.get() + noFailFast +
             (testArgs.isEmpty() ? new ArrayList<String>() : ['--'] + testArgs)
-        int code
-        synchronized (CARGO_LOCK) {
-          code = runCapturing(cargoCmd, rustDir, cargoEnv, combinedOut)
-        }
+        int code = runCapturing(cargoCmd, rustDir, cargoEnv, combinedOut)
         if (code != 0) {
           failedExit = true
         }
@@ -258,29 +255,42 @@ class RustTestTasks {
   /** Returns whether the test arguments ask libtest to print output even on passing runs. */
   private static boolean requestsTestOutput(List<String> testArgs) {
     return testArgs.any { String arg ->
-      arg in ['--nocapture', '--show-output', '--list', '--help', '-h']
+      arg in [
+        '--nocapture',
+        '--show-output',
+        '--list',
+        '--help',
+        '-h',
+        '--report-time',
+        '--format',
+        '--version',
+        '-V',
+      ] || arg.startsWith('--format=')
     }
   }
 
   static void register(RustSdkBuild build) {
     String rawConcurrency = build.project.findProperty('testConcurrency')?.toString()?.trim()
-    int parsedConcurrency = 4
+    int testConcurrency = 4
     if (rawConcurrency) {
       try {
-        parsedConcurrency = Integer.parseInt(rawConcurrency)
+        testConcurrency = Integer.parseInt(rawConcurrency)
       } catch (NumberFormatException e) {
         throw new GradleException(
-            "Invalid -PtestConcurrency='${rawConcurrency}': expected an integer", e)
+            "Invalid -PtestConcurrency='${rawConcurrency}': expected a positive integer", e)
+      }
+      if (testConcurrency < 1) {
+        throw new GradleException(
+            "Invalid -PtestConcurrency='${rawConcurrency}': expected a positive integer")
       }
     }
-    int testConcurrency = Math.max(1, parsedConcurrency)
     Provider<RustTestCoordinatorService> coordinator = build.project.gradle.sharedServices.registerIfAbsent(
         "rustTestCoordinator_${build.project.path.replace(':', '_')}".toString(),
         RustTestCoordinatorService.class,
         { BuildServiceSpec<BuildServiceParameters.None> spec ->
           spec.maxParallelUsages.set(testConcurrency)
         } as Action<BuildServiceSpec<BuildServiceParameters.None>>)
-    String defaultThreads = testConcurrency > 1
+    String defaultThreads = build.selectedPkg == null && testConcurrency > 1
         ? Math.max(2, (int) Math.ceil(Runtime.runtime.availableProcessors() / (double) testConcurrency)).toString()
         : null
 
@@ -304,12 +314,14 @@ class RustTestTasks {
     build.project.tasks.register('compileWorkspaceTests') { Task task ->
       task.group = 'Verification'
       task.description = 'Compile all workspace test binaries in one Cargo pass'
+      task.usesService(build.cargoLock)
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport',
           'buildWorkspace')
       task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
       task.inputs.property('beamReleaseVersion', build.versions.releaseVersion)
       task.inputs.property('beamVersion', build.versions.beamVersion)
       task.inputs.property('cargoTargetDir', build.cargoTargetDir().canonicalPath)
+      task.inputs.property('cargoBuildDir', build.cargoBuildDir().canonicalPath)
       task.inputs.files(build.workspaceRootFiles).withPathSensitivity(PathSensitivity.RELATIVE)
       task.inputs.files(build.modelProtoDirs).withPathSensitivity(PathSensitivity.RELATIVE)
       task.inputs.files(build.libAndTestInputs(build.workspace.topoOrder))
@@ -317,8 +329,10 @@ class RustTestTasks {
       task.outputs.file(manifest)
       task.outputs.upToDateWhen {
         File targetDir = build.cargoTargetDir()
+        File buildDir = build.cargoBuildDir()
         String targetPrefix = targetDir.canonicalPath + File.separator
-        targetDir.exists() &&
+        String buildPrefix = buildDir.canonicalPath + File.separator
+        (targetDir.exists() || buildDir.exists()) &&
             manifest.isFile() &&
             manifest.readLines('UTF-8').every { String line ->
               if (line.isEmpty()) {
@@ -329,7 +343,8 @@ class RustTestTasks {
                 return false
               }
               File exe = new File(parts[2])
-              return exe.isFile() && exe.canonicalPath.startsWith(targetPrefix)
+              String canonical = exe.canonicalPath
+              return exe.isFile() && (canonical.startsWith(targetPrefix) || canonical.startsWith(buildPrefix))
             }
       }
       task.doLast {
@@ -338,8 +353,13 @@ class RustTestTasks {
         pb.directory(build.rustDir)
         pb.environment().putAll(build.versions.cargoEnv())
         Process proc = pb.start()
+        proc.outputStream.close()
         Thread errThread = Thread.start {
-          proc.errorStream.eachLine('UTF-8') { String line -> System.err.println(line) }
+          try {
+            proc.errorStream.eachLine('UTF-8') { String line -> System.err.println(line) }
+          } catch (IOException ignored) {
+            // Stream closed on process termination.
+          }
         }
         JsonSlurper slurper = new JsonSlurper()
         List<String> entries = []
@@ -360,10 +380,8 @@ class RustTestTasks {
             }
             exit = proc.waitFor()
           } finally {
-            if (proc.alive) {
-              proc.destroyForcibly()
-            }
-            errThread.join()
+            RustSdkBuild.destroyProcessTree(proc)
+            errThread.join(5_000)
           }
           if (exit != 0) {
             if (diagnostics.length() > 0) {
@@ -418,6 +436,7 @@ class RustTestTasks {
       task.group = 'Verification'
       task.description = 'Run all workspace Rust doctests in one Cargo pass'
       task.usesService(coordinator)
+      task.usesService(build.cargoLock)
       task.dependsOn('compileWorkspaceTests')
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport',
           'buildWorkspace')
@@ -483,7 +502,7 @@ class RustTestTasks {
     boolean manifestMode = build.selectedPkg == null
     boolean narrowFeatures = build.selectedPkg == pkg && build.onlyFeatures != null
     String featureKey = build.onlyFeatures != null && !build.onlyFeatures.trim().isEmpty()
-        ? build.onlyFeatures.replaceAll('[^a-zA-Z0-9_-]', '_')
+        ? "only-${build.onlyFeatures.replaceAll('[^a-zA-Z0-9_-]', '_')}"
         : 'none'
     String featureSuffix = narrowFeatures ? "-features-${featureKey}" : ''
     String filterSuffix = build.testArgs ? '-filtered' : ''
@@ -515,7 +534,9 @@ class RustTestTasks {
 
     return build.project.tasks.register("test_${pkg}".toString()) { Task task ->
       task.group = 'Verification'
-      task.description = "Run tests for ${pkg}"
+      task.description = manifestMode
+          ? "Run compiled test binaries for ${pkg} (use :test -Ppkg=${pkg} or :testWorkspaceDoctests for doctests)"
+          : "Run tests for ${pkg}"
       task.usesService(coordinator)
       task.finalizedBy('testSummary')
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport',
@@ -523,6 +544,7 @@ class RustTestTasks {
       if (manifestMode) {
         task.dependsOn('compileWorkspaceTests')
       } else {
+        task.usesService(build.cargoLock)
         task.mustRunAfter('compileWorkspaceTests')
       }
 
@@ -686,8 +708,9 @@ class RustTestTasks {
       logger.lifecycle(String.format("${rowFormat}   %s", pkg, c.passed, c.failed, c.ignored, c.filtered, c.status))
     }
     logger.lifecycle(separator)
+    boolean hasDoctests = rows.containsKey('workspace doctests')
     String totalLabel = crateCount > 0
-        ? "Total (${crateCount} ${crateCount == 1 ? 'crate' : 'crates'})"
+        ? "Total (${crateCount} ${crateCount == 1 ? 'crate' : 'crates'}${hasDoctests ? ' + doctests' : ''})"
         : 'Total (doctests)'
     logger.lifecycle(String.format(rowFormat,
         totalLabel.toString(),

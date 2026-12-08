@@ -79,14 +79,14 @@ class CargoWorkspace {
    * @param onlyFeatures the features of {@code -PonlyFeatures} for that crate, or null
    */
   CargoWorkspace(File rustDir, Collection<File> memberTomls, String selectedPkg, String onlyFeatures) {
-    readWorkspaceDeps(new File(rustDir, 'Cargo.toml'))
     memberTomls.each { File toml -> readPackageName(toml) }
+    readWorkspaceDeps(new File(rustDir, 'Cargo.toml'))
     crateDir.each { String pkg, File dir -> readManifest(pkg, dir) }
     resolveWorkspaceFeatures()
     crateDir.keySet().each { String pkg ->
       String features = (selectedPkg == pkg && onlyFeatures != null) ? onlyFeatures : null
-      crateClosure[pkg] = new ClosureResolver(pkg, features, null).resolve()
-      crateWorkspaceClosure[pkg] = new ClosureResolver(pkg, null, workspaceActiveFeatures).resolve()
+      crateClosure[pkg] = new ClosureResolver(this, pkg, features, null).resolve()
+      crateWorkspaceClosure[pkg] = new ClosureResolver(this, pkg, null, workspaceActiveFeatures).resolve()
     }
     Set<String> visited = new HashSet<>()
     crateDir.keySet().toList().sort().each { String pkg -> visitTopo(pkg, visited) }
@@ -172,11 +172,16 @@ class CargoWorkspace {
       String[] kv = entry.line.split('=', 2)
       String alias = kv[0].trim()
       String rhs = kv[1].trim()
-      if (firstGroup(rhs, /path\s*=\s*"([^"]+)"/) == null) {
+      String path = firstGroup(rhs, /path\s*=\s*"([^"]+)"/)
+      if (path == null) {
+        return
+      }
+      String memberPkg = dirToPkg[new File(rootToml.parentFile, path).canonicalPath]
+      if (memberPkg == null) {
         return
       }
       workspaceDeps[alias] = new WorkspaceDep(
-          pkg: firstGroup(rhs, /package\s*=\s*"([^"]+)"/) ?: alias,
+          pkg: memberPkg,
           defaultFeatures: !(rhs =~ /\bdefault-features\s*=\s*false\b/).find(),
           features: featureArray(rhs))
     }
@@ -213,7 +218,7 @@ class CargoWorkspace {
             crateExplicitDepSyntax[pkg].add(t.substring(4))
           }
         }
-      } else if (section == 'dependencies') {
+      } else if (isDepSection(section, 'dependencies')) {
         if (line.contains('=')) {
           String[] kv = line.split('=', 2)
           if ((kv[1] =~ /\boptional\s*=\s*true\b/).find()) {
@@ -224,12 +229,12 @@ class CargoWorkspace {
         if (dep != null) {
           crateDeps[pkg].add(dep)
         }
-      } else if (section == 'build-dependencies') {
+      } else if (isDepSection(section, 'build-dependencies')) {
         Dep dep = parseDep(dir, line)
         if (dep != null) {
           crateBuildDeps[pkg].add(dep)
         }
-      } else if (section == 'dev-dependencies') {
+      } else if (isDepSection(section, 'dev-dependencies')) {
         Dep dep = parseDep(dir, line)
         if (dep != null) {
           crateDevDeps[pkg].add(dep)
@@ -240,94 +245,90 @@ class CargoWorkspace {
     }
   }
 
+  private static boolean isDepSection(String section, String kind) {
+    return section == kind || (section.startsWith('target.') && section.endsWith(".${kind}"))
+  }
+
   private Set<String> implicitOptionalFeaturesOf(String pkg) {
     Set<String> opt = new LinkedHashSet<>(crateOptionalDeps[pkg] ?: Collections.<String>emptySet())
     opt.removeAll(crateExplicitDepSyntax[pkg] ?: Collections.<String>emptySet())
     return opt
   }
 
-  /** Computes the features active on each crate under unified workspace default resolution. */
+  private boolean hasOptionalDepFeature(String pkg, String depAlias) {
+    if (depAlias in implicitOptionalFeaturesOf(pkg)) {
+      return true
+    }
+    return depAlias in (crateOptionalDeps[pkg] ?: Collections.<String>emptySet()) &&
+        (crateFeatures[pkg]?.containsKey(depAlias) ?: false)
+  }
+
+  /**
+   * Computes the target features active on each crate under unified workspace default resolution.
+   * Build-dependencies unify separately on the host under Cargo resolver 3 and stay out of this set.
+   */
   private void resolveWorkspaceFeatures() {
-    Map<String, Set<String>> implicitOpt = new LinkedHashMap<>()
-    crateDir.keySet().each { String pkg -> implicitOpt[pkg] = implicitOptionalFeaturesOf(pkg) }
-    new WorkspaceFeatureResolver(
-        crateDir.keySet(), crateDeps, crateDevDeps, crateFeatures, implicitOpt, workspaceActiveFeatures).resolve()
+    new WorkspaceFeatureResolver(this).resolve()
   }
 
   private static class WorkspaceFeatureResolver {
-    private final Set<String> pkgs
-    private final Map<String, List<Dep>> crateDeps
-    private final Map<String, List<Dep>> crateDevDeps
-    private final Map<String, Map<String, List<String>>> crateFeatures
-    private final Map<String, Set<String>> implicitOptionalFeatures
-    private final Map<String, Set<String>> activeFeatures
+    private final CargoWorkspace ws
     private final Set<String> activatedPkgs = new HashSet<>()
     private final Set<String> activatedEdges = new HashSet<>()
-    private final Map<String, Set<String>> activeAliases = new LinkedHashMap<>()
-    private final Map<String, Map<String, Set<String>>> pendingWeak = new LinkedHashMap<>()
+    private final Map<String, Set<Dep>> activeDeps = new LinkedHashMap<>()
+    private final Map<String, Map<String, Set<String>>> weakFeatures = new LinkedHashMap<>()
 
-    WorkspaceFeatureResolver(
-        Set<String> pkgs,
-        Map<String, List<Dep>> crateDeps,
-        Map<String, List<Dep>> crateDevDeps,
-        Map<String, Map<String, List<String>>> crateFeatures,
-        Map<String, Set<String>> implicitOptionalFeatures,
-        Map<String, Set<String>> activeFeatures) {
-      this.pkgs = pkgs
-      this.crateDeps = crateDeps
-      this.crateDevDeps = crateDevDeps
-      this.crateFeatures = crateFeatures
-      this.implicitOptionalFeatures = implicitOptionalFeatures
-      this.activeFeatures = activeFeatures
+    WorkspaceFeatureResolver(CargoWorkspace ws) {
+      this.ws = ws
     }
 
     void resolve() {
-      for (String pkg : pkgs) {
-        activeFeatures[pkg] = new LinkedHashSet<>()
-        activeAliases[pkg] = new HashSet<>()
-        pendingWeak[pkg] = new LinkedHashMap<>()
+      for (String pkg : ws.crateDir.keySet()) {
+        ws.workspaceActiveFeatures[pkg] = new LinkedHashSet<>()
+        activeDeps[pkg] = new LinkedHashSet<>()
+        weakFeatures[pkg] = new LinkedHashMap<>()
       }
-      for (String pkg : pkgs) {
+      for (String pkg : ws.crateDir.keySet()) {
         enableFeat(pkg, 'default')
         activatePkgDeps(pkg)
-        for (Dep d : (crateDevDeps[pkg] ?: new ArrayList<Dep>())) {
+        for (Dep d : (ws.crateDevDeps[pkg] ?: new ArrayList<Dep>())) {
           if (!d.optional) {
-            activateDep(pkg, d)
+            activateDep(pkg, d, false)
           }
         }
       }
     }
 
     private void ensurePkgMaps(String pkg) {
-      activeFeatures.computeIfAbsent(pkg, { new LinkedHashSet<String>() })
-      activeAliases.computeIfAbsent(pkg, { new HashSet<String>() })
-      pendingWeak.computeIfAbsent(pkg, { new LinkedHashMap<String, Set<String>>() })
+      ws.workspaceActiveFeatures.computeIfAbsent(pkg, { new LinkedHashSet<String>() })
+      activeDeps.computeIfAbsent(pkg, { new LinkedHashSet<Dep>() })
+      weakFeatures.computeIfAbsent(pkg, { new LinkedHashMap<String, Set<String>>() })
     }
 
     private void activatePkgDeps(String pkg) {
       if (!activatedPkgs.add(pkg)) {
         return
       }
-      for (Dep d : (crateDeps[pkg] ?: new ArrayList<Dep>())) {
+      for (Dep d : (ws.crateDeps[pkg] ?: new ArrayList<Dep>())) {
         if (!d.optional) {
-          activateDep(pkg, d)
+          activateDep(pkg, d, true)
         }
       }
     }
 
-    private void activateDep(String fromPkg, Dep d) {
+    private void activateDep(String fromPkg, Dep d, boolean normalDep) {
       ensurePkgMaps(fromPkg)
       ensurePkgMaps(d.targetPkg)
       activatePkgDeps(d.targetPkg)
-      if (activeAliases[fromPkg].add(d.alias)) {
-        Set<String> waiting = pendingWeak[fromPkg].remove(d.alias)
+      if (normalDep && activeDeps[fromPkg].add(d)) {
+        Set<String> waiting = weakFeatures[fromPkg][d.alias]
         if (waiting != null) {
-          for (String wf : waiting) {
+          for (String wf : new ArrayList<String>(waiting)) {
             enableFeat(d.targetPkg, wf)
           }
         }
       }
-      String edgeKey = "${fromPkg}->${d.alias}:${d.targetPkg}:${d.defaultFeatures}:${d.features.join(',')}"
+      String edgeKey = "${fromPkg}->${normalDep}:${d.alias}:${d.targetPkg}:${d.defaultFeatures}:${d.features.join(',')}"
       if (!activatedEdges.add(edgeKey)) {
         return
       }
@@ -341,18 +342,18 @@ class CargoWorkspace {
 
     private void enableFeat(String pkg, String feat) {
       ensurePkgMaps(pkg)
-      if (!activeFeatures[pkg].add(feat)) {
+      if (!ws.workspaceActiveFeatures[pkg].add(feat)) {
         return
       }
-      List<Dep> deps = crateDeps[pkg] ?: new ArrayList<Dep>()
-      if (feat in (implicitOptionalFeatures[pkg] ?: Collections.<String>emptySet())) {
+      List<Dep> deps = ws.crateDeps[pkg] ?: new ArrayList<Dep>()
+      if (feat in ws.implicitOptionalFeaturesOf(pkg)) {
         for (Dep d : deps) {
           if (d.optional && d.alias == feat) {
-            activateDep(pkg, d)
+            activateDep(pkg, d, true)
           }
         }
       }
-      List<String> tokens = (crateFeatures[pkg] ?: new HashMap<String, List<String>>())[feat]
+      List<String> tokens = (ws.crateFeatures[pkg] ?: new HashMap<String, List<String>>())[feat]
       if (tokens == null) {
         return
       }
@@ -361,28 +362,30 @@ class CargoWorkspace {
           String depAlias = token.substring(4)
           for (Dep d : deps) {
             if (d.alias == depAlias) {
-              activateDep(pkg, d)
+              activateDep(pkg, d, true)
             }
           }
         } else if (token.contains('/')) {
           String[] parts = token.split('/', 2)
           boolean weak = parts[0].endsWith('?')
           String depAlias = weak ? parts[0].substring(0, parts[0].length() - 1) : parts[0]
-          List<Dep> matching = deps.findAll { Dep d -> d.alias == depAlias }
           if (!weak) {
-            if (depAlias in (implicitOptionalFeatures[pkg] ?: Collections.<String>emptySet())) {
+            if (ws.hasOptionalDepFeature(pkg, depAlias)) {
               enableFeat(pkg, depAlias)
             }
-            for (Dep d : matching) {
-              activateDep(pkg, d)
-              enableFeat(d.targetPkg, parts[1])
-            }
-          } else if (depAlias in activeAliases[pkg]) {
-            for (Dep d : matching) {
-              enableFeat(d.targetPkg, parts[1])
+            for (Dep d : deps) {
+              if (d.alias == depAlias) {
+                activateDep(pkg, d, true)
+                enableFeat(d.targetPkg, parts[1])
+              }
             }
           } else {
-            pendingWeak[pkg].computeIfAbsent(depAlias, { new LinkedHashSet<String>() }).add(parts[1])
+            weakFeatures[pkg].computeIfAbsent(depAlias, { new LinkedHashSet<String>() }).add(parts[1])
+            for (Dep d : new ArrayList<Dep>(activeDeps[pkg])) {
+              if (d.alias == depAlias) {
+                enableFeat(d.targetPkg, parts[1])
+              }
+            }
           }
         } else {
           enableFeat(pkg, token)
@@ -410,7 +413,7 @@ class CargoWorkspace {
     } else if (fromWorkspace && workspaceDeps.containsKey(alias)) {
       targetPkg = workspaceDeps[alias].pkg
     }
-    if (targetPkg == null) {
+    if (targetPkg == null || !crateDir.containsKey(targetPkg)) {
       return null
     }
     WorkspaceDep shared = fromWorkspace ? workspaceDeps[alias] : null
@@ -439,17 +442,20 @@ class CargoWorkspace {
   }
 
   /** Finds the workspace crates that one crate depends on, with the cargo feature rules. */
-  private class ClosureResolver {
+  private static class ClosureResolver {
+    private final CargoWorkspace ws
     private final String rootPkg
     private final String onlyFeatures
     private final Map<String, Set<String>> unifiedFeatures
     private final Set<String> activeCrates = new LinkedHashSet<>()
     private final Set<String> enabledFeatures = new LinkedHashSet<>()
     private final Set<String> activatedEdges = new LinkedHashSet<>()
-    private final Map<String, Set<String>> activeAliases = new LinkedHashMap<>()
-    private final Map<String, Map<String, Set<String>>> pendingWeak = new LinkedHashMap<>()
+    private final Map<String, Set<Dep>> activeDeps = new LinkedHashMap<>()
+    private final Map<String, Map<String, Set<String>>> weakFeatures = new LinkedHashMap<>()
 
-    ClosureResolver(String rootPkg, String onlyFeatures, Map<String, Set<String>> unifiedFeatures) {
+    ClosureResolver(
+        CargoWorkspace ws, String rootPkg, String onlyFeatures, Map<String, Set<String>> unifiedFeatures) {
+      this.ws = ws
       this.rootPkg = rootPkg
       this.onlyFeatures = onlyFeatures
       this.unifiedFeatures = unifiedFeatures
@@ -464,35 +470,57 @@ class CargoWorkspace {
       if (!activeCrates.add(pkg)) {
         return
       }
-      depsOf(pkg).findAll { Dep d -> !d.optional }.each { Dep d -> activateEdge(pkg, d) }
+      for (Dep d : (ws.crateDeps[pkg] ?: new ArrayList<Dep>())) {
+        if (!d.optional) {
+          activateEdge(pkg, d, true)
+        }
+      }
+      for (Dep d : (ws.crateBuildDeps[pkg] ?: new ArrayList<Dep>())) {
+        if (!d.optional) {
+          activateEdge(pkg, d, false)
+        }
+      }
       if (unifiedFeatures != null) {
-        (unifiedFeatures[pkg] ?: Collections.<String>emptySet()).each { String f -> enableFeature(pkg, f) }
+        for (String f : (unifiedFeatures[pkg] ?: Collections.<String>emptySet())) {
+          enableFeature(pkg, f)
+        }
       }
       if (pkg != rootPkg) {
         return
       }
-      (crateDevDeps[pkg] ?: new ArrayList<Dep>()).findAll { Dep d -> !d.optional }
-          .each { Dep d -> activateEdge(pkg, d) }
+      for (Dep d : (ws.crateDevDeps[pkg] ?: new ArrayList<Dep>())) {
+        if (!d.optional) {
+          activateEdge(pkg, d, false)
+        }
+      }
       if (onlyFeatures != null) {
-        onlyFeatures.split(/[,\s]+/).collect { String f -> f.trim() }.findAll { String f -> !f.isEmpty() }
-            .each { String f -> enableFeature(pkg, f) }
+        for (String raw : onlyFeatures.split(/[,\s]+/)) {
+          String f = raw.trim()
+          if (!f.isEmpty()) {
+            enableFeature(pkg, f)
+          }
+        }
       } else {
         enableFeature(pkg, 'default')
-        (crateTestRequiredFeatures[pkg] ?: new ArrayList<String>()).each { String f -> enableFeature(pkg, f) }
+        for (String f : (ws.crateTestRequiredFeatures[pkg] ?: new ArrayList<String>())) {
+          enableFeature(pkg, f)
+        }
       }
     }
 
-    private void activateEdge(String fromPkg, Dep d) {
-      Set<String> aliases = activeAliases.computeIfAbsent(fromPkg, { new HashSet<String>() })
-      if (aliases.add(d.alias)) {
-        Set<String> waiting = pendingWeak[fromPkg]?.remove(d.alias)
-        if (waiting != null) {
-          for (String wf : waiting) {
-            enableFeature(d.targetPkg, wf)
+    private void activateEdge(String fromPkg, Dep d, boolean normalDep) {
+      if (normalDep) {
+        Set<Dep> active = activeDeps.computeIfAbsent(fromPkg, { new LinkedHashSet<Dep>() })
+        if (active.add(d)) {
+          Set<String> waiting = weakFeatures[fromPkg]?.get(d.alias)
+          if (waiting != null) {
+            for (String wf : new ArrayList<String>(waiting)) {
+              enableFeature(d.targetPkg, wf)
+            }
           }
         }
       }
-      String edgeKey = "${fromPkg}->${d.alias}:${d.targetPkg}:${d.defaultFeatures}:${d.features.join(',')}"
+      String edgeKey = "${fromPkg}->${normalDep}:${d.alias}:${d.targetPkg}:${d.defaultFeatures}:${d.features.join(',')}"
       if (!activatedEdges.add(edgeKey)) {
         return
       }
@@ -500,7 +528,9 @@ class CargoWorkspace {
       if (d.defaultFeatures) {
         enableFeature(d.targetPkg, 'default')
       }
-      d.features.each { String f -> enableFeature(d.targetPkg, f) }
+      for (String f : d.features) {
+        enableFeature(d.targetPkg, f)
+      }
     }
 
     private void enableFeature(String pkg, String feature) {
@@ -508,45 +538,60 @@ class CargoWorkspace {
       if (!enabledFeatures.add("${pkg}:${feature}".toString())) {
         return
       }
-      if (feature in implicitOptionalFeaturesOf(pkg)) {
-        depsOf(pkg).findAll { Dep d -> d.optional && d.alias == feature }.each { Dep d -> activateEdge(pkg, d) }
+      List<Dep> normalDeps = ws.crateDeps[pkg] ?: new ArrayList<Dep>()
+      if (feature in ws.implicitOptionalFeaturesOf(pkg)) {
+        for (Dep d : normalDeps) {
+          if (d.optional && d.alias == feature) {
+            activateEdge(pkg, d, true)
+          }
+        }
       }
-      List<String> tokens = (crateFeatures[pkg] ?: new HashMap<String, List<String>>())[feature]
-      (tokens ?: new ArrayList<String>()).each { String token ->
+      List<String> tokens = (ws.crateFeatures[pkg] ?: new HashMap<String, List<String>>())[feature]
+      if (tokens == null) {
+        return
+      }
+      for (String token : tokens) {
         if (token.startsWith('dep:')) {
           String depAlias = token.substring(4)
-          depsOf(pkg).findAll { Dep d -> d.alias == depAlias }.each { Dep d -> activateEdge(pkg, d) }
+          for (Dep d : normalDeps) {
+            if (d.alias == depAlias) {
+              activateEdge(pkg, d, true)
+            }
+          }
         } else if (token.contains('/')) {
           String[] parts = token.split('/', 2)
           boolean weak = parts[0].endsWith('?')
           String depAlias = weak ? parts[0].substring(0, parts[0].length() - 1) : parts[0]
-          List<Dep> matching = depsOf(pkg).findAll { Dep d -> d.alias == depAlias }
           if (!weak) {
-            if (depAlias in implicitOptionalFeaturesOf(pkg)) {
+            if (ws.hasOptionalDepFeature(pkg, depAlias)) {
               enableFeature(pkg, depAlias)
             }
-            matching.each { Dep d ->
-              activateEdge(pkg, d)
-              enableFeature(d.targetPkg, parts[1])
+            for (Dep d : normalDeps) {
+              if (d.alias == depAlias) {
+                activateEdge(pkg, d, true)
+                enableFeature(d.targetPkg, parts[1])
+              }
             }
-          } else if (depAlias in (activeAliases[pkg] ?: Collections.<String>emptySet())) {
-            matching.each { Dep d -> enableFeature(d.targetPkg, parts[1]) }
+            for (Dep d : (ws.crateBuildDeps[pkg] ?: new ArrayList<Dep>())) {
+              if (d.alias == depAlias) {
+                activateEdge(pkg, d, false)
+                enableFeature(d.targetPkg, parts[1])
+              }
+            }
           } else {
-            pendingWeak.computeIfAbsent(pkg, { new LinkedHashMap<String, Set<String>>() })
+            weakFeatures.computeIfAbsent(pkg, { new LinkedHashMap<String, Set<String>>() })
                 .computeIfAbsent(depAlias, { new LinkedHashSet<String>() })
                 .add(parts[1])
+            for (Dep d : new ArrayList<Dep>(activeDeps[pkg] ?: Collections.<Dep>emptySet())) {
+              if (d.alias == depAlias) {
+                enableFeature(d.targetPkg, parts[1])
+              }
+            }
           }
         } else {
           enableFeature(pkg, token)
         }
       }
-    }
-
-    private List<Dep> depsOf(String pkg) {
-      List<Dep> all = new ArrayList<>()
-      all.addAll(crateDeps[pkg] ?: new ArrayList<Dep>())
-      all.addAll(crateBuildDeps[pkg] ?: new ArrayList<Dep>())
-      return all
     }
   }
 }

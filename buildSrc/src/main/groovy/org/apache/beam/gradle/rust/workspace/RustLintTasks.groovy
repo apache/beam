@@ -65,6 +65,7 @@ class RustLintTasks {
         pb.redirectErrorStream(true)
         pb.environment().putAll(p.environment.get())
         Process proc = pb.start()
+        proc.outputStream.close()
         StringBuilder captured = new StringBuilder()
         int exit
         try {
@@ -77,9 +78,7 @@ class RustLintTasks {
           }
           exit = proc.waitFor()
         } finally {
-          if (proc.alive) {
-            proc.destroyForcibly()
-          }
+          RustSdkBuild.destroyProcessTree(proc)
         }
         if (exit != 0) {
           if (!stream && captured.length() > 0) {
@@ -119,12 +118,14 @@ class RustLintTasks {
         ['build'] + build.cargoScope).configure { Exec task ->
           String pkg = build.selectedPkg
           CargoWorkspace workspace = build.workspace
+          task.usesService(build.cargoLock)
           task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport')
           task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
           task.inputs.property('beamReleaseVersion', build.versions.releaseVersion)
           task.inputs.property('beamVersion', build.versions.beamVersion)
           task.inputs.property('cargoScope', build.cargoScope)
           task.inputs.property('cargoTargetDir', build.cargoTargetDir().canonicalPath)
+          task.inputs.property('cargoBuildDir', build.cargoBuildDir().canonicalPath)
           task.inputs.files(build.workspaceRootFiles).withPathSensitivity(PathSensitivity.RELATIVE)
           task.inputs.files(build.modelProtoDirs).withPathSensitivity(PathSensitivity.RELATIVE)
           task.inputs.files(build.project.provider {
@@ -137,7 +138,7 @@ class RustLintTasks {
             return build.libAndTestInputs(build.workspace.topoOrder)
           }).withPathSensitivity(PathSensitivity.RELATIVE)
           String featureKey = build.onlyFeatures != null
-              ? (build.onlyFeatures.trim().isEmpty() ? 'none' : build.onlyFeatures)
+              ? (build.onlyFeatures.trim().isEmpty() ? 'none' : "only-${build.onlyFeatures}")
               : 'default'
           String buildKey = pkg != null
               ? "${pkg}-${featureKey}".replaceAll('[^a-zA-Z0-9_-]', '_')
@@ -145,7 +146,7 @@ class RustLintTasks {
           File stampFile = build.buildFile("test-results/cargo/build-${buildKey}.txt")
           task.outputs.file(stampFile)
           // Cargo decides what to compile; Gradle only skips the call when no input changed.
-          task.outputs.upToDateWhen { build.cargoTargetDir().exists() }
+          task.outputs.upToDateWhen { build.cargoTargetDir().exists() && build.cargoBuildDir().exists() }
           task.doLast { RustSdkBuild.writeStamp(stampFile) }
         }
   }
@@ -181,6 +182,7 @@ class RustLintTasks {
     build.project.tasks.register('clippy') { Task task ->
       task.group = 'Verification'
       task.description = 'Run clippy on all targets (-D warnings)'
+      task.usesService(build.cargoLock)
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix')
       task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
       task.inputs.property('beamReleaseVersion', build.versions.releaseVersion)
@@ -219,6 +221,7 @@ class RustLintTasks {
     build.project.tasks.register('clippyFix') { Task task ->
       task.group = 'Verification'
       task.description = 'Apply the machine-applicable lint fixes to all targets (cargo clippy --fix)'
+      task.usesService(build.cargoLock)
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt')
       task.doLast {
         List<String> fixFlags = ['--fix', '--allow-dirty', '--allow-staged', '--allow-no-vcs']
@@ -245,6 +248,7 @@ class RustLintTasks {
       task.group = 'Verification'
       task.description = 'Count the warnings of candidate clippy lints on all targets ' +
           '(-PclippyLints=match_bool,expect_used,...); writes build/reports/clippy-lints.txt'
+      task.usesService(build.cargoLock)
       task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy')
       task.outputs.file(report)
       task.outputs.upToDateWhen { false }
@@ -252,7 +256,7 @@ class RustLintTasks {
         report.delete()
         List<String> lints = (build.project.findProperty('clippyLints') ?: '')
             .toString()
-            .tokenize(',')
+            .split(/[,\s]+/)
             .collect { String l -> l.trim().replaceFirst(/^clippy::/, '').replace('-', '_') }
             .findAll { String l -> !l.isEmpty() }
             .unique()
@@ -267,9 +271,14 @@ class RustLintTasks {
         pb.directory(build.rustDir)
         pb.environment().putAll(build.versions.cargoEnv())
         Process proc = pb.start()
-        StringBuilder err = new StringBuilder()
+        proc.outputStream.close()
+        StringBuffer err = new StringBuffer()
         Thread errThread = Thread.start {
-          proc.errorStream.eachLine('UTF-8') { String line -> err.append(line).append('\n') }
+          try {
+            proc.errorStream.eachLine('UTF-8') { String line -> err.append(line).append('\n') }
+          } catch (IOException ignored) {
+            // Stream closed on process termination.
+          }
         }
         String rawJson
         int exitValue
@@ -277,10 +286,8 @@ class RustLintTasks {
           rawJson = proc.inputStream.getText('UTF-8')
           exitValue = proc.waitFor()
         } finally {
-          if (proc.alive) {
-            proc.destroyForcibly()
-          }
-          errThread.join()
+          RustSdkBuild.destroyProcessTree(proc)
+          errThread.join(5_000)
         }
         writeClippyLintReport(task, lints, rawJson, err.toString(), exitValue, report)
       }
@@ -306,7 +313,8 @@ class RustLintTasks {
         .findAll { def msg -> msg != null && msg.reason == 'compiler-message' }
     List<String> invalidLintRendered = messages
         .findAll { def msg ->
-          msg.message?.code?.code in ['unknown_lints', 'renamed_and_removed_lints']
+          msg.message?.code?.code in ['unknown_lints', 'renamed_and_removed_lints'] &&
+              (!(msg.message?.spans instanceof List) || msg.message.spans.isEmpty())
         }
         .collect { def msg -> msg.message?.rendered?.toString() }
         .findAll { String r -> r != null && !r.isEmpty() }
@@ -329,9 +337,11 @@ class RustLintTasks {
       throw new GradleException("cargo clippy failed with exit code ${exitValue}")
     }
     List<Map<String, String>> hits = messages
-        .findAll { def msg -> msg.message?.code?.code }
+        .findAll { def msg ->
+          msg.message?.level == 'warning' && msg.message?.code?.code?.toString()?.startsWith('clippy::')
+        }
         .collect { def msg ->
-          def span = msg.message.spans.find { it.is_primary } ?: [:]
+          def span = msg.message.spans?.find { it.is_primary } ?: [:]
           String file = span.file_name ?: '<unknown>'
           String at = span.line_start != null
               ? (span.column_start != null
@@ -362,9 +372,11 @@ class RustLintTasks {
     build.cargoTask('cleanWorkspace', 'Build',
         'Remove compiled workspace crate artifacts while keeping dependency caches',
         ['clean', '--workspace']).configure { Exec task ->
+          task.usesService(build.cargoLock)
           task.doLast { deleteBuildStamps(build) }
         }
     build.cargoTask('cleanSdk', 'Build', 'Remove the cargo target directory', ['clean']).configure { Exec task ->
+      task.usesService(build.cargoLock)
       task.mustRunAfter('cleanWorkspace')
       task.doLast { deleteBuildStamps(build) }
     }
