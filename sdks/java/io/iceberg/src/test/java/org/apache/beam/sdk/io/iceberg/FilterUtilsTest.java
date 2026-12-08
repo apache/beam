@@ -52,8 +52,8 @@ import java.util.stream.IntStream;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
@@ -624,22 +624,40 @@ public class FilterUtilsTest {
     }
   }
 
-  /** No value in a micros column equals a literal with finer digits, so it's compared exactly. */
+  /**
+   * A micros column holds nothing between the two microseconds around a finer literal, so the
+   * literal rounds to the one that keeps the same rows. No row equals it, and every row, null ones
+   * included as with {@code notEqual}, differs from it.
+   */
   @Test
   public void testLiteralFinerThanMicrosColumn() {
+    String finer = "'2025-05-03T10:30:05.123456789'";
+    long below = microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456"));
+    ImmutableMap<String, Expression> cases =
+        ImmutableMap.<String, Expression>builder()
+            .put("\"field_1\" < " + finer, lessThan("field_1", below + 1))
+            .put("\"field_1\" <= " + finer, lessThanOrEqual("field_1", below))
+            .put("\"field_1\" > " + finer, greaterThan("field_1", below))
+            .put("\"field_1\" >= " + finer, greaterThanOrEqual("field_1", below + 1))
+            .put(
+                "TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"",
+                greaterThan("field_1", below))
+            .put("\"field_1\" = " + finer, Expressions.alwaysFalse())
+            .put("\"field_1\" <> " + finer, Expressions.alwaysTrue())
+            .put(
+                "\"field_1\" IN ('2025-05-03', " + finer + ")",
+                in("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00"))))
+            .put("\"field_1\" IN (" + finer + ")", Expressions.alwaysFalse())
+            .put("\"field_1\" NOT IN (" + finer + ")", Expressions.alwaysTrue())
+            // floors toward the past, also before 1970
+            .put("\"field_1\" < '1969-12-31T23:59:59.999999500'", lessThan("field_1", 0L))
+            .build();
     for (Type type :
         Arrays.asList(Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
       Schema schema = new Schema(required(1, "field_1", type));
-      for (String filter :
-          Arrays.asList(
-              "\"field_1\" < '2025-05-03T10:30:05.123456789'",
-              "\"field_1\" IN ('2025-05-03', '2025-05-03T10:30:05.123456789')")) {
-        RuntimeException e = assertThrows(RuntimeException.class, () -> convert(filter, schema));
-        assertEquals(
-            "Filter value 2025-05-03T10:30:05.123456789 is more precise than field 'field_1', "
-                + "which holds microseconds.",
-            Throwables.getRootCause(e).getMessage());
-      }
+      cases.forEach(
+          (filter, expected) ->
+              TestCase.expecting(expected).fromFilter(filter).withSchema(schema).validate());
     }
   }
 

@@ -765,6 +765,23 @@ public class TableSetupTest {
                 tableSetup(cfg().build(), new TestDestinations(uuidKey, null, null))
                     .get(id.toString(), uuidKey));
     assertThat(uuidError.getMessage(), containsString("'key'"));
+
+    // INT16 creates a string column only because Iceberg has no type for it, and the writer can't
+    // put a Short in one
+    TableIdentifier strings = v2Table("string_default");
+    Schema shortName =
+        Schema.builder()
+            .addInt32Field("id")
+            .addNullableField("name", Schema.FieldType.INT16)
+            .addNullableField("data", Schema.FieldType.STRING)
+            .build();
+    TableSetup.TableConfigException shortError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(shortName, null, null))
+                    .get(strings.toString(), shortName));
+    assertThat(shortError.getMessage(), containsString("'name'"));
   }
 
   /**

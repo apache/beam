@@ -26,6 +26,8 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasProperty;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
@@ -283,6 +285,26 @@ public class IcebergIOReadTest {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage(
         "Invalid source configuration: 'keep' specifies unknown field(s): [unknown]");
+    read.expand(PBegin.in(testPipeline));
+  }
+
+  /** A filter that can't be converted fails at construction, not on the workers. */
+  @Test
+  public void testFailWhenFilterCannotBeConverted() {
+    TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
+    warehouse.createTable(
+        tableId,
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(required(1, "ts", Types.TimestampType.withZone())),
+            ImmutableSet.of(1)));
+    IcebergIO.ReadRows read =
+        IcebergIO.readRows(catalogConfig()).from(tableId).withFilter("\"ts\" < 'not a timestamp'");
+
+    if (useIncrementalScan) {
+      read = read.withCdc();
+    }
+
+    thrown.expectCause(hasProperty("message", containsString("could not be parsed")));
     read.expand(PBegin.in(testPipeline));
   }
 

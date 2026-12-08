@@ -455,6 +455,8 @@ public abstract class IcebergScanConfig implements Serializable {
           param,
           fieldsSpecified);
     }
+    // so a filter that can't be converted fails here and not on the workers
+    FilterUtils.convert(getFilterString(), table.schema());
 
     // TODO(#34168, ahmedabu98): fill these gaps for the existing batch source
     if (!getUseCdc()) {

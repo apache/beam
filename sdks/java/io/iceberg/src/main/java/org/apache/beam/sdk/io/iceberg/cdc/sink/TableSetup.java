@@ -37,6 +37,7 @@ import org.apache.beam.sdk.io.iceberg.IcebergTableCreateConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
 import org.apache.iceberg.CatalogProperties;
@@ -509,6 +510,9 @@ final class TableSetup implements Serializable {
 
   /** The Iceberg type of a column created from {@code type}, or null if it creates none. */
   private static @Nullable Type icebergType(Schema.FieldType type) {
+    if (defaultsToString(type)) {
+      return null;
+    }
     try {
       return IcebergUtils.beamSchemaToIcebergSchema(Schema.of(Schema.Field.of("f", type)))
           .columns()
@@ -516,6 +520,35 @@ final class TableSetup implements Serializable {
           .type();
     } catch (RuntimeException e) {
       return null; // a type Iceberg has no column for
+    }
+  }
+
+  /**
+   * Whether {@code type} holds a {@code BYTE}, {@code INT16} or plain {@code DECIMAL}, at any
+   * depth. Beam creates a string column for these only because Iceberg has no type for them, and
+   * the writer can't put their values in one.
+   */
+  private static boolean defaultsToString(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BYTE:
+      case INT16:
+      case DECIMAL:
+        return true;
+      case ARRAY:
+      case ITERABLE:
+        return defaultsToString(checkStateNotNull(type.getCollectionElementType()));
+      case MAP:
+        return defaultsToString(checkStateNotNull(type.getMapKeyType()))
+            || defaultsToString(checkStateNotNull(type.getMapValueType()));
+      case ROW:
+        return checkStateNotNull(type.getRowSchema()).getFields().stream()
+            .anyMatch(field -> defaultsToString(field.getType()));
+      case LOGICAL_TYPE:
+        Schema.LogicalType<?, ?> logicalType = checkStateNotNull(type.getLogicalType());
+        return logicalType instanceof PassThroughLogicalType
+            && defaultsToString(logicalType.getBaseType());
+      default:
+        return false;
     }
   }
 
