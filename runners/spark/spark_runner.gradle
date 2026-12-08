@@ -253,7 +253,7 @@ dependencies {
   implementation project(path: ":model:fn-execution", configuration: "shadow")
   implementation project(path: ":model:job-management", configuration: "shadow")
   implementation library.java.vendored_grpc_1_69_0
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   spark.components.each { component ->
     provided "$component:$spark_version"
   }
@@ -494,7 +494,7 @@ def applyStructuredStreamingValidatesRunnerSetup = { Test it, Map pipelineOption
   // Register various other classes used in tests
   it.systemProperty 'spark.kryo.classesToRegister',
     'org.apache.beam.sdk.transforms.MapViewTest$NonDeterministicStringCoder,' +
-    'org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.RegularImmutableList'
+    'com.google.common.collect.RegularImmutableList'
   it.jvmArgs += sparkTestJvmArgs()
   it.jvmArgs '-Xmx7g' // Increase memory heap in order to avoid OOM errors
 

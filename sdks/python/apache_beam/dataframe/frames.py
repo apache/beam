@@ -1644,9 +1644,19 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def var(self, axis, skipna, level, ddof, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.var(ddof=ddof))
+    self = self.dropna()  # pylint: disable=self-cls-assignment
     return self._var(ddof)
+
+  def _nan_if_any_na(self, result):
+    """Returns NaN instead of the deferred scalar result if this Series has
+    any NaN, like pandas does for skipna=False. The moments computed for
+    var, skew and kurtosis skip NaN, so they can't give that themselves."""
+    return result.apply(
+        lambda result, has_na: float('nan') if has_na else result,
+        name='nan_if_any_na',
+        args=[self.isna().any()])
 
   def _var(self, ddof=1, min_periods=None):
     # See the online, numerically stable formulae at
@@ -1725,8 +1735,10 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def skew(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.skew())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
+
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
     # Note that we are calculating the unbias (sample) version of skew here.
@@ -1787,8 +1799,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def kurtosis(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.kurtosis())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
 
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
@@ -2089,14 +2102,50 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           return result
 
       agg_kwargs = kwargs.copy()
+      final_proxy = None
       if ((_is_associative(base_func) or _is_liftable_with_sum(base_func)) and
           singleton_reason is None):
+
+        def to_series(s):
+          # Coerce to a Series, if the result is scalar we still want a
+          # Series so we can combine and do the final aggregation next.
+          return pd.Series(s.agg(func, *args, **kwargs))
+
+        if _check_str_or_np_builtin(base_func, ['min', 'max']):
+
+          def pre_aggregate(s):
+            # An empty partition has no min or max (pandas gives NaN, even
+            # with skipna=False), so it adds nothing to the final step.
+            if len(s) == 0:
+              return s
+            # Keep the dtype of the input. pd.Series() would turn the NaT or
+            # NA of an all-NA partition into datetime64 or object, which
+            # can't be combined with the other partitions.
+            result = s.agg(func, *args, **kwargs)
+            if isinstance(result, pd.Series):
+              return pd.Series(
+                  result.tolist(),
+                  index=result.index,
+                  name=result.name,
+                  dtype=s.dtype)
+            return pd.Series([result], dtype=s.dtype)
+
+          # pre_aggregate gives an empty Series for the (empty) proxy, keep
+          # the proxy that to_series gives instead.
+          intermediate_proxy = to_series(self._expr.proxy())
+          # min and max of the empty proxy give NaN, so compute the final
+          # proxy from a non-empty sample of the same dtype instead.
+          sample = _proxy_sample(self._expr.proxy())
+          if sample is not None:
+            final_proxy = sample.agg(func, *args, **kwargs)
+        else:
+          pre_aggregate = to_series
+          intermediate_proxy = None
+
         intermediate = expressions.ComputedExpression(
             f'pre_aggregate_{base_func}',
-            # Coerce to a Series, if the result is scalar we still want a Series
-            # so we can combine and do the final aggregation next.
-            lambda s: pd.Series(s.agg(func, *args, **kwargs)),
-            [self._expr],
+            pre_aggregate, [self._expr],
+            proxy=intermediate_proxy,
             requires_partition_by=partitionings.Arbitrary(),
             preserves_partition_by=partitionings.Singleton())
         allow_nonparallel_final = True
@@ -2121,6 +2170,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
             expressions.ComputedExpression(
                 f'post_aggregate_{base_func}',
                 lambda s: s.agg(agg_func, *args, **agg_kwargs), [intermediate],
+                proxy=final_proxy,
                 preserves_partition_by=partitionings.Singleton(),
                 requires_partition_by=partitionings.Singleton(
                     reason=singleton_reason)))
@@ -4796,6 +4846,17 @@ def _check_str_or_np_builtin(agg_func, func_list):
   return agg_func in func_list or (
       getattr(agg_func, '__name__', None) in func_list
       and agg_func.__module__ in ('numpy', 'builtins'))
+
+def _proxy_sample(proxy):
+  """Returns a one row Series with the dtype and name of the given Series
+  proxy, or None if the dtype has no obvious sample value (object and
+  categorical dtypes)."""
+  if proxy.dtype == object or isinstance(proxy.dtype, pd.CategoricalDtype):
+    return None
+  try:
+    return pd.Series([0], name=proxy.name).astype(proxy.dtype)
+  except (TypeError, ValueError):
+    return None
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """

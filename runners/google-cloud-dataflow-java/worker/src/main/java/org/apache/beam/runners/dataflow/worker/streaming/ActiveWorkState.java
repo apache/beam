@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import java.io.PrintWriter;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -35,9 +38,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache.ForComputation;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -223,17 +223,11 @@ public final class ActiveWorkState {
       return Optional.empty();
     }
 
-    removeCompletedWorkFromQueue(workQueue, shardedKey, workId);
-    return getNextWork(workQueue, shardedKey);
-  }
-
-  private synchronized void removeCompletedWorkFromQueue(
-      LinkedHashMap<WorkId, ExecutableWork> workQueue, ShardedKey shardedKey, WorkId workId) {
     Iterator<Entry<WorkId, ExecutableWork>> completedWorkIterator = workQueue.entrySet().iterator();
     if (!completedWorkIterator.hasNext()) {
-      // Work may have been completed due to clearing of stuck commits.
       LOG.warn("Active key {} without work, expected token {}", shardedKey, workId);
-      return;
+      activeWork.remove(shardedKey.shardingKey());
+      return Optional.empty();
     }
 
     ExecutableWork completedWork = completedWorkIterator.next().getValue();
@@ -247,11 +241,12 @@ public final class ActiveWorkState {
           shardedKey,
           workId,
           completedWork.id());
-      return;
+      return Optional.empty();
     }
     // We consumed the matching work item.
     completedWorkIterator.remove();
     decrementActiveWorkBudget(completedWork.work());
+    return getNextWork(workQueue, shardedKey);
   }
 
   @SuppressWarnings("ReferenceEquality")

@@ -24,6 +24,9 @@ import static org.apache.beam.sdk.util.construction.TransformUpgrader.toByteArra
 import com.google.auto.service.AutoService;
 import com.google.cloud.bigquery.storage.v1.AppendRowsRequest.MissingValueInterpretation;
 import com.google.cloud.bigquery.storage.v1.DataFormat;
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.InvalidClassException;
 import java.time.Duration;
@@ -68,9 +71,6 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -483,6 +483,7 @@ public class BigQueryIOTranslation {
             .addNullableByteArrayField("bad_record_error_handler")
             .addNullableByteArrayField("bad_record_router")
             .addNullableInt64Field("auto_schema_update_strict_timeout_ms")
+            .addNullableByteArrayField("load_job_reservation")
             .build();
 
     public static final String BIGQUERY_WRITE_TRANSFORM_URN =
@@ -611,6 +612,10 @@ public class BigQueryIOTranslation {
       ValueProvider<String> loadJobProjectId = transform.getLoadJobProjectId();
       if (loadJobProjectId != null) {
         fieldValues.put("load_job_project_id", loadJobProjectId);
+      }
+      ValueProvider<String> loadJobReservation = transform.getLoadJobReservation();
+      if (loadJobReservation != null) {
+        fieldValues.put("load_job_reservation", toByteArray(loadJobReservation));
       }
       InsertRetryPolicy failedInsertRetryPolicy = transform.getFailedInsertRetryPolicy();
       if (failedInsertRetryPolicy != null) {
@@ -873,6 +878,13 @@ public class BigQueryIOTranslation {
         String loadJobProjectId = configRow.getString("load_job_project_id");
         if (loadJobProjectId != null) {
           builder = builder.setLoadJobProjectId(StaticValueProvider.of(loadJobProjectId));
+        }
+        if (configRow.getSchema().hasField("load_job_reservation")) {
+          byte[] reservation = configRow.getBytes("load_job_reservation");
+          if (reservation != null) {
+            builder =
+                builder.setLoadJobReservation((ValueProvider<String>) fromByteArray(reservation));
+          }
         }
         byte[] failedInsertRetryPolicyBytes = configRow.getBytes("failed_insert_retry_policy");
         if (failedInsertRetryPolicyBytes != null) {

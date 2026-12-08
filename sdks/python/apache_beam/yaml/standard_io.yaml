@@ -550,6 +550,11 @@
         database: 'database_id'
         table: 'table_id'
         error_handling: 'error_handling'
+        emit_write_results: 'emit_write_results'
+        priority: 'priority'
+        max_commit_delay_millis: 'max_commit_delay_millis'
+        transaction_tag: 'transaction_tag'
+        exclude_txn_from_change_streams: 'exclude_txn_from_change_streams'
     underlying_provider:
       type: beamJar
       transforms:

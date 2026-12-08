@@ -20,13 +20,13 @@ package org.apache.beam.sdk.io.cdap;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
+import com.google.common.collect.ImmutableMap;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.plugin.common.SourceInputFormatProvider;
 import io.cdap.plugin.servicenow.source.ServiceNowInputFormat;
 import io.cdap.plugin.servicenow.source.ServiceNowSource;
 import io.cdap.plugin.servicenow.source.ServiceNowSourceConfig;
 import io.cdap.plugin.servicenow.source.util.ServiceNowConstants;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.io.MapWritable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
