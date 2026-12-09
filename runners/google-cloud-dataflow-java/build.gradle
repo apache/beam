@@ -53,8 +53,8 @@ evaluationDependsOn(":sdks:java:container:java11")
 ext.dataflowLegacyEnvironmentMajorVersion = '8'
 ext.dataflowFnapiEnvironmentMajorVersion = '8'
 // These should always be in sync to avoid issues like https://github.com/apache/beam/issues/30634
-ext.dataflowLegacyContainerVersion = 'beam-master-20260916'
-ext.dataflowFnapiContainerVersion = 'beam-master-20260916'
+ext.dataflowLegacyContainerVersion = 'beam-master-20261203'
+ext.dataflowFnapiContainerVersion = 'beam-master-20261203'
 ext.dataflowContainerBaseRepository = 'gcr.io/cloud-dataflow/v1beta3'
 
 processResources {
@@ -91,7 +91,7 @@ dependencies {
   permitUnusedDeclared enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
   implementation platform(library.java.opentelemetry_bom)
   permitUnusedDeclared platform(library.java.opentelemetry_bom)
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation project(path: ":model:pipeline", configuration: "shadow")
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation project(":sdks:java:extensions:avro")
@@ -174,7 +174,7 @@ def dockerImageRoot = project.findProperty('dockerImageRoot') ?: "us.gcr.io/${gc
 def dockerJavaImageContainer = "${dockerImageRoot}/java"
 def dockerJavaDistrolessImageContainer = "${dockerImageRoot}/java_distroless"
 def dockerPythonImageContainer = "${dockerImageRoot}/python"
-def dockerTag = new Date().format('yyyyMMddHHmmss')
+def dockerTag = project.findProperty('dockerTag') ?: "${new Date().format('yyyyMMddHHmmss')}-${UUID.randomUUID().toString().substring(0, 8)}"
 ext.dockerJavaImageName = "${dockerJavaImageContainer}:${dockerTag}"
 ext.dockerJavaDistrolessImageName = "${dockerJavaDistrolessImageContainer}:${dockerTag}"
 ext.dockerPythonImageName = "${dockerPythonImageContainer}:${dockerTag}"
