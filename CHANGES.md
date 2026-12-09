@@ -127,6 +127,7 @@
 * (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
 * (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
 * [Iceberg Java] Adds v3 nanosecond timestamps: `timestamptz_ns` (as `Timestamp.NANOS` or `Timestamp.of(7-9)`) and `timestamp_ns` (as `DateTime.NANOS` or `DateTime.of(7-9)`) ([#41912](https://github.com/apache/beam/pull/41912)).
+* (Java) Added Variant as a new portable logical type (`variant:v1`) for semi-structured data, backed by the Apache Parquet Variant binary encoding used by Iceberg v3, Spark and Flink. Use `SqlTypes.VARIANT` in a schema; values are `org.apache.beam.sdk.schemas.variant.Variant` ([#38251](https://github.com/apache/beam/issues/38251)).
 
 ### Performance
 

@@ -95,3 +95,4 @@ var_char = LogicalTypes.Enum.VAR_CHAR
 date = LogicalTypes.Enum.DATE
 timestamp = LogicalTypes.Enum.TIMESTAMP
 datetime = LogicalTypes.Enum.DATETIME
+variant = LogicalTypes.Enum.VARIANT
