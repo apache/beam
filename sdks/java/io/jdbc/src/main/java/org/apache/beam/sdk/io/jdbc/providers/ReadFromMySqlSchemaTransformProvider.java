@@ -27,6 +27,7 @@ import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.checker.nullness.qual.UnknownKeyFor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,14 +66,20 @@ public class ReadFromMySqlSchemaTransformProvider extends JdbcReadSchemaTransfor
       configuration = configuration.toBuilder().setJdbcType(jdbcType()).build();
     }
 
-    Integer fetchSize = configuration.getFetchSize();
-    if (fetchSize != null
-        && fetchSize > 0
-        && configuration.getJdbcUrl() != null
-        && !configuration.getJdbcUrl().contains("useCursorFetch=true")) {
+    configuration.validate(jdbcType());
+
+    @Nullable Integer fetchSize = configuration.getFetchSize();
+    @Nullable String jdbcUrl = configuration.getJdbcUrl();
+    @Nullable String connectionProperties = configuration.getConnectionProperties();
+    boolean useCursorFetch =
+        (jdbcUrl != null && jdbcUrl.contains("useCursorFetch=true"))
+            || (connectionProperties != null
+                && connectionProperties.contains("useCursorFetch=true"));
+    if (fetchSize != null && fetchSize > 0 && jdbcUrl != null && !useCursorFetch) {
       throw new IllegalArgumentException(
-          "It is required to set useCursorFetch=true"
-              + " in the JDBC URL when using fetchSize for MySQL");
+          "It is required to set useCursorFetch=true in the JDBC URL or connectionProperties"
+              + " when using a positive fetchSize for MySQL, or use Integer.MIN_VALUE"
+              + " (-2147483648) to stream rows");
     }
     return new MySqlReadSchemaTransform(configuration);
   }
