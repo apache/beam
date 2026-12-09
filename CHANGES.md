@@ -79,7 +79,67 @@
 * ([#X](https://github.com/apache/beam/issues/X)).
 -->
 
-# [2.79.0] - Unreleased
+# [2.80.0] - Unreleased
+
+## Highlights
+
+* New highly anticipated feature X added to Python SDK ([#X](https://github.com/apache/beam/issues/X)).
+* New highly anticipated feature Y added to Java SDK ([#Y](https://github.com/apache/beam/issues/Y)).
+
+## I/Os
+
+* Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+
+## Improvements
+
+[comment]: # "generic improvements if not covered in following sections."
+
+### New Feature
+
+* X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+
+### Performance
+
+* Optimized (Java/Python) SDK ([#X](https://github.com/apache/beam/issues/X)).
+* Optimized (Dataflow/Flink) runner ([#X](https://github.com/apache/beam/issues/X)).
+
+## Breaking Changes
+
+[comment]: # "generic breaking changes if not covered in following sections."
+
+### Package upgrades
+
+[comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
+
+### API changes
+
+[comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
+
+### Upgrade compatibility
+
+[comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
+
+* X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
+
+## Deprecations
+
+* X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
+
+## Bugfixes
+
+* (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
+* Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+
+## Security Fixes
+
+* Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
+
+## Known Issues
+
+[comment]: # ( When updating known issues after release, make sure also update website blog in website/www/site/content/blog.)
+* ([#X](https://github.com/apache/beam/issues/X)).
+
+# [2.79.0] - 2026-12-??
 
 ## Highlights
 
