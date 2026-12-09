@@ -108,6 +108,8 @@
 
 [comment]: # "generic improvements if not covered in following sections."
 
+* (Java) `Watch.growthOf(...).withMaxPendingResults()` can limit the checkpointed pending outputs from finite, repeatable incomplete polls ([#18459](https://github.com/apache/beam/issues/18459)).
+
 ### New Feature
 
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
