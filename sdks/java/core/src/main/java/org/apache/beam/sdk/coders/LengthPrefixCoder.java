@@ -19,15 +19,16 @@ package org.apache.beam.sdk.coders;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.ref.SoftReference;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import org.apache.beam.sdk.util.VarInt;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -40,55 +41,104 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class LengthPrefixCoder<T> extends StructuredCoder<T> {
 
-  private static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
-  private static final int MAX_POOL_DEPTH = 4;
+  static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
+  private static final int MIN_POOL_SLOTS = 8;
+  private static final int MAX_POOL_SLOTS = 64;
+  // Pad each slot to 16 references (64 bytes w/ compressed oops, 128 bytes w/o) so concurrent
+  // threads hitting adjacent stripes do not false-share a cache line.
+  private static final int SLOT_STRIDE = 16;
+  private static final int PROBE_ATTEMPTS = 4;
 
-  // Held via SoftReference so pooled buffers can be reclaimed under memory pressure and do not
-  // create a strong ThreadLocalMap -> BufferPool -> ClassLoader retention cycle.
-  private static final ThreadLocal<@Nullable SoftReference<BufferPool>> BUFFER_POOL =
-      new ThreadLocal<>();
+  // Global striped pool sized to CPU cores rather than thread count so idle/IO-blocked threads
+  // retain zero buffers, total memory is strictly bounded (<= 64 * 64 KB = 4 MB JVM-wide), and
+  // no ThreadLocal -> ClassLoader retention cycle exists.
+  @VisibleForTesting
+  static final StripedBufferPool BUFFER_POOL =
+      new StripedBufferPool(computePoolSlots(Runtime.getRuntime().availableProcessors()));
 
-  private static BufferPool getBufferPool() {
-    @Nullable SoftReference<BufferPool> ref = BUFFER_POOL.get();
-    @Nullable BufferPool pool = (ref != null) ? ref.get() : null;
-    if (pool == null) {
-      pool = new BufferPool();
-      BUFFER_POOL.set(new SoftReference<>(pool));
-    }
-    return pool;
+  @VisibleForTesting
+  static int computePoolSlots(int availableProcessors) {
+    int target = Math.max(MIN_POOL_SLOTS, Math.min(MAX_POOL_SLOTS, availableProcessors * 2));
+    int powerOfTwo = Integer.highestOneBit(target - 1) << 1;
+    return Math.min(MAX_POOL_SLOTS, Math.max(MIN_POOL_SLOTS, powerOfTwo));
   }
 
-  private static final class BufferPool {
-    private @Nullable ReusableByteArrayOutputStream head;
-    private int depth;
+  @VisibleForTesting
+  static final class StripedBufferPool {
+    private final int slotCount;
+    private final int slotMask;
+    private final AtomicReferenceArray<@Nullable ReusableByteArrayOutputStream> slots;
+
+    StripedBufferPool(int slotCount) {
+      if (slotCount <= 0 || (slotCount & (slotCount - 1)) != 0) {
+        throw new IllegalArgumentException(
+            "slotCount must be a positive power of two: " + slotCount);
+      }
+      this.slotCount = slotCount;
+      this.slotMask = slotCount - 1;
+      this.slots = new AtomicReferenceArray<>(slotCount * SLOT_STRIDE);
+    }
+
+    int slotCount() {
+      return slotCount;
+    }
+
+    int pooledCount() {
+      int count = 0;
+      for (int i = 0; i < slotCount; i++) {
+        if (slots.get(i * SLOT_STRIDE) != null) {
+          count++;
+        }
+      }
+      return count;
+    }
+
+    private int stripeStart() {
+      long id = Thread.currentThread().getId();
+      int hash = ((int) (id ^ (id >>> 32))) * 0x9e3779b9;
+      return (hash >>> 24) & slotMask;
+    }
 
     ReusableByteArrayOutputStream acquire() {
-      ReusableByteArrayOutputStream buf = head;
-      if (buf != null) {
-        head = buf.next;
-        buf.next = null;
-        depth--;
-        return buf;
+      int start = stripeStart();
+      int mask = slotMask;
+      int attempts = Math.min(PROBE_ATTEMPTS, slotCount);
+      for (int i = 0; i < attempts; i++) {
+        int idx = ((start + i) & mask) * SLOT_STRIDE;
+        if (slots.get(idx) != null) {
+          @Nullable ReusableByteArrayOutputStream buf = slots.getAndSet(idx, null);
+          if (buf != null) {
+            return buf;
+          }
+        }
       }
       return new ReusableByteArrayOutputStream();
     }
 
     void release(ReusableByteArrayOutputStream buf) {
-      if (buf.capacity() <= MAX_POOLED_BUFFER_SIZE && depth < MAX_POOL_DEPTH) {
-        buf.resetFast();
-        buf.next = head;
-        head = buf;
-        depth++;
+      if (buf.capacity() > MAX_POOLED_BUFFER_SIZE) {
+        return;
+      }
+      // Reset before publishing via CAS so the zeroed count happens-before the next acquirer.
+      buf.resetFast();
+      int start = stripeStart();
+      int mask = slotMask;
+      int attempts = Math.min(PROBE_ATTEMPTS, slotCount);
+      for (int i = 0; i < attempts; i++) {
+        int idx = ((start + i) & mask) * SLOT_STRIDE;
+        if (slots.get(idx) == null && slots.compareAndSet(idx, null, buf)) {
+          return;
+        }
       }
     }
   }
 
-  private static final class ReusableByteArrayOutputStream extends OutputStream {
+  @VisibleForTesting
+  static final class ReusableByteArrayOutputStream extends OutputStream {
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private byte[] buf = new byte[256];
     private int count;
-    @Nullable ReusableByteArrayOutputStream next;
 
     private void ensureCapacity(long minCapacity) {
       if (minCapacity <= buf.length) {
@@ -157,14 +207,13 @@ public class LengthPrefixCoder<T> extends StructuredCoder<T> {
       valueCoder.encode(value, outStream, Context.NESTED);
       return;
     }
-    BufferPool pool = getBufferPool();
-    ReusableByteArrayOutputStream bos = pool.acquire();
+    ReusableByteArrayOutputStream bos = BUFFER_POOL.acquire();
     try {
       valueCoder.encode(value, bos, Context.OUTER);
       VarInt.encode(bos.sizeFast(), outStream);
       bos.writeToStream(outStream);
     } finally {
-      pool.release(bos);
+      BUFFER_POOL.release(bos);
     }
   }
 
