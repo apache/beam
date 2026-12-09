@@ -39,6 +39,7 @@ jobs:
   signal:
     if: github.repository == 'apache/beam'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Record PR signal metadata
         env:
