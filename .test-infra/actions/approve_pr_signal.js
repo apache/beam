@@ -34,7 +34,7 @@ function sha256(buf) {
 /**
  * Fetches `.github/workflows/pr_signal.yml` at an immutable commit SHA on
  * `owner/repo`, rejecting symlinks/directories/submodules and failing closed
- * on non-404 errors.
+ * on all errors (including HTTP 404).
  */
 async function fetchSignalFile({ github, owner, repo, ref }) {
   try {
@@ -64,9 +64,6 @@ async function fetchSignalFile({ github, owner, repo, ref }) {
       bytes: Buffer.from(data.content, data.encoding || 'base64'),
     };
   } catch (err) {
-    if (err && err.status === 404) {
-      return { status: 'missing' };
-    }
     return {
       status: 'error',
       reason: err ? err.message : String(err),
@@ -75,13 +72,14 @@ async function fetchSignalFile({ github, owner, repo, ref }) {
 }
 
 /**
- * Verifies that the immutable commit `run.head_sha` did not modify
+ * Verifies that the immutable commit `run.head_sha` contains an unmodified
  * `.github/workflows/pr_signal.yml` relative to its merge base with `master`
  * (or matches `master`'s current `trustedSignalHash` byte-for-byte).
  *
  * Inspecting the immutable commit SHA directly on `owner/repo` eliminates
- * TOCTOU races from force-pushing between PR lookup and file inspection and
- * avoids GitHub's `pulls.listFiles` 3,000-file truncation limit.
+ * TOCTOU races from force-pushing between PR lookup and file inspection,
+ * avoids GitHub's `pulls.listFiles` 3,000-file truncation limit, and fails
+ * closed on any 404 or API error (including forks predating `pr_signal.yml`).
  */
 async function isSignalWorkflowUnmodified({
   github,
@@ -123,7 +121,7 @@ async function isSignalWorkflowUnmodified({
     repo,
     ref: run.head_sha,
   });
-  if (headFile.status === 'invalid' || headFile.status === 'error') {
+  if (headFile.status !== 'file') {
     core.warning(
       `Skipping run ${run.id}: unable to verify ${SIGNAL_WORKFLOW_PATH} at ${run.head_sha}: ${headFile.reason}`
     );
@@ -131,7 +129,7 @@ async function isSignalWorkflowUnmodified({
   }
 
   // Fast path: head's regular file matches current master byte-for-byte.
-  if (headFile.status === 'file' && sha256(headFile.bytes) === trustedSignalHash) {
+  if (sha256(headFile.bytes) === trustedSignalHash) {
     return true;
   }
 
@@ -141,24 +139,15 @@ async function isSignalWorkflowUnmodified({
     repo,
     ref: mergeBaseSha,
   });
-  if (baseFile.status === 'invalid' || baseFile.status === 'error') {
+  if (baseFile.status !== 'file') {
     core.warning(
       `Skipping run ${run.id}: unable to verify ${SIGNAL_WORKFLOW_PATH} at merge base ${mergeBaseSha}: ${baseFile.reason}`
     );
     return false;
   }
 
-  // Both absent: fork predates pr_signal.yml on master and did not add it.
-  if (headFile.status === 'missing' && baseFile.status === 'missing') {
-    return true;
-  }
-
   // Unmodified relative to merge base on master: 3-way merge keeps master's file.
-  if (
-    headFile.status === 'file' &&
-    baseFile.status === 'file' &&
-    headFile.sha === baseFile.sha
-  ) {
+  if (headFile.sha === baseFile.sha) {
     return true;
   }
 
