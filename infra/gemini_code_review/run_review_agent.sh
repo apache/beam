@@ -20,16 +20,6 @@ set -euo pipefail
 GEMINI_CLI_VERSION="0.72.0"
 PR_URL="https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
 
-# Ensure ripgrep is installed in a trusted system path (/usr/bin/rg) so
-# gemini-cli uses RipGrepTool instead of falling back to slower GrepTool.
-if ! command -v rg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-  if [ "$(id -u)" -eq 0 ]; then
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ripgrep || true
-  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-    sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ripgrep || true
-  fi
-fi
-
 # Pin the trusted review guide in system memory under a random per-run filename
 # (with discoveryMaxDirs: 1) so it stays pinned across all turns without being
 # compressed away, and untrusted PR files named GEMINI.md under pr_context/
