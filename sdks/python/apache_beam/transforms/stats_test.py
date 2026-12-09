@@ -351,6 +351,20 @@ class ApproximateQuantilesTest(unittest.TestCase):
                 3, weighted=True))
         assert_that(tie, equal_to([[0, 5, 11]]), label='checkTie%s' % scale)
 
+  def test_weighted_quantiles_with_decimal_and_float32_weights(self):
+    import decimal
+
+    import numpy as np
+    with TestPipeline() as p:
+      # The cumulative weight of element 5 is exactly half of the total.
+      for name, weight in (('decimal', decimal.Decimal('2.5')),
+                           ('float32', np.float32(1))):
+        tie = (
+            p | 'Create %s' % name >> Create([(i, weight) for i in range(12)])
+            | 'Tie %s' % name >> beam.ApproximateQuantiles.Globally(
+                3, weighted=True))
+        assert_that(tie, equal_to([[0, 5, 11]]), label='check_%s' % name)
+
   def test_quantiles_per_key(self):
     with TestPipeline() as p:
       data = self._kv_data
