@@ -63,6 +63,31 @@ public class StripedObjectPoolTest {
         IllegalArgumentException.class, () -> StripedObjectPool.withSlots(-4, () -> new byte[16]));
     assertThrows(
         IllegalArgumentException.class, () -> StripedObjectPool.withSlots(3, () -> new byte[16]));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> StripedObjectPool.withSlots(1 << 28, () -> new byte[16]));
+  }
+
+  @Test
+  public void testStripeStartCoversFullRangeForWideAndSingleSlotPools() {
+    StripedObjectPool<Object> single = StripedObjectPool.withSlots(1, Object::new);
+    for (long tid = 0; tid < 16; tid++) {
+      assertEquals(0, single.stripeStart(tid));
+    }
+
+    // 512 slots require 9 index bits; sequential thread IDs must span all [0, 511] slots.
+    StripedObjectPool<Object> wide = StripedObjectPool.withSlots(512, Object::new);
+    boolean[] seen = new boolean[512];
+    int distinct = 0;
+    for (long tid = 0; tid < 2048; tid++) {
+      int stripe = wide.stripeStart(tid);
+      assertTrue("stripe out of range: " + stripe, stripe >= 0 && stripe < 512);
+      if (!seen[stripe]) {
+        seen[stripe] = true;
+        distinct++;
+      }
+    }
+    assertEquals(512, distinct);
   }
 
   @Test

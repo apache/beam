@@ -20,6 +20,7 @@ package org.apache.beam.sdk.util;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -50,6 +51,7 @@ public final class StripedObjectPool<T> {
 
   private final int slotCount;
   private final int slotMask;
+  private final int stripeShift;
   private final int probeAttempts;
   private final Supplier<T> factory;
   private final @Nullable Predicate<T> resetBeforeRelease;
@@ -58,11 +60,17 @@ public final class StripedObjectPool<T> {
   private StripedObjectPool(
       int slotCount, Supplier<T> factory, @Nullable Predicate<T> resetBeforeRelease) {
     checkArgument(
-        slotCount > 0 && (slotCount & (slotCount - 1)) == 0,
-        "slotCount must be a positive power of two: %s",
+        slotCount > 0
+            && slotCount <= Integer.MAX_VALUE / SLOT_STRIDE
+            && (slotCount & (slotCount - 1)) == 0,
+        "slotCount must be a positive power of two <= %s: %s",
+        Integer.MAX_VALUE / SLOT_STRIDE,
         slotCount);
     this.slotCount = slotCount;
     this.slotMask = slotCount - 1;
+    // Extract the top log2(slotCount) bits of the Fibonacci hash (0..31); for slotCount == 1,
+    // slotMask == 0 masks the result to 0 regardless of shift.
+    this.stripeShift = Integer.numberOfLeadingZeros(slotMask);
     this.probeAttempts = Math.min(PROBE_ATTEMPTS, slotCount);
     this.factory = checkNotNull(factory, "factory");
     this.resetBeforeRelease = resetBeforeRelease;
@@ -135,10 +143,14 @@ public final class StripedObjectPool<T> {
     return count;
   }
 
+  @VisibleForTesting
+  int stripeStart(long threadId) {
+    int hash = ((int) (threadId ^ (threadId >>> 32))) * 0x9e3779b9;
+    return (hash >>> stripeShift) & slotMask;
+  }
+
   private int stripeStart() {
-    long id = Thread.currentThread().getId();
-    int hash = ((int) (id ^ (id >>> 32))) * 0x9e3779b9;
-    return (hash >>> 24) & slotMask;
+    return stripeStart(Thread.currentThread().getId());
   }
 
   /** Acquires an exclusive instance from the pool, or creates a fresh one via the factory. */
@@ -148,11 +160,9 @@ public final class StripedObjectPool<T> {
     int attempts = probeAttempts;
     for (int i = 0; i < attempts; i++) {
       int idx = ((start + i) & mask) * SLOT_STRIDE;
-      if (slots.get(idx) != null) {
-        @Nullable T item = slots.getAndSet(idx, null);
-        if (item != null) {
-          return item;
-        }
+      @Nullable T item = slots.get(idx);
+      if (item != null && slots.compareAndSet(idx, item, null)) {
+        return item;
       }
     }
     return factory.get();
