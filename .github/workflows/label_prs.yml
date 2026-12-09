@@ -33,7 +33,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-bot-labels-${{ github.event.workflow_run.head_sha || inputs.pr_number }}
+  group: pr-bot-labels-${{ github.event.workflow_run && format('{0}:{1}', github.event.workflow_run.head_repository.full_name || github.event.workflow_run.head_sha, github.event.workflow_run.head_branch) || inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
