@@ -128,7 +128,9 @@ test('approvePrSignal: approves safe pending PR Signal run for open fork PR', as
         },
         pulls: {
           list: async () => ({
-            data: [{ number: 41893, head: { sha: SHA_1 } }],
+            data: [
+              { number: 41893, base: { ref: 'master' }, head: { sha: SHA_1 } },
+            ],
           }),
           listFiles: 'listFiles',
         },
@@ -180,7 +182,9 @@ test('approvePrSignal: skips run if PR modifies .github/workflows/pr_signal.yml'
         },
         pulls: {
           list: async () => ({
-            data: [{ number: 500, head: { sha: SHA_1 } }],
+            data: [
+              { number: 500, base: { ref: 'master' }, head: { sha: SHA_1 } },
+            ],
           }),
           listFiles: 'listFiles',
         },
@@ -298,7 +302,9 @@ test('approvePrSignal: verifies SHA-256 fallback when PR hits 3000-file listFile
         },
         pulls: {
           list: async () => ({
-            data: [{ number: 600, head: { sha: SHA_1 } }],
+            data: [
+              { number: 600, base: { ref: 'master' }, head: { sha: SHA_1 } },
+            ],
           }),
           listFiles: 'listFiles',
         },
@@ -351,5 +357,76 @@ test('approvePrSignal: verifies SHA-256 fallback when PR hits 3000-file listFile
     });
     assert.deepEqual(res2, { approved: [9005], skipped: [] });
     assert.deepEqual(approvedIds, [9005]);
+  });
+});
+
+test('approvePrSignal: skips same-repo runs and PRs targeting non-master base branches', async () => {
+  await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
+    const approvedIds = [];
+    const github = {
+      rest: {
+        actions: {
+          listWorkflowRuns: 'listWorkflowRuns',
+          approveWorkflowRun: async ({ run_id }) => {
+            approvedIds.push(run_id);
+          },
+        },
+        pulls: {
+          list: async () => ({
+            data: [
+              {
+                number: 700,
+                base: { ref: 'release-2.70.0' },
+                head: { sha: SHA_1 },
+              },
+            ],
+          }),
+          listFiles: 'listFiles',
+        },
+      },
+      paginate: async (endpoint) => {
+        if (endpoint === 'listWorkflowRuns') {
+          return [
+            {
+              id: 9006,
+              path: '.github/workflows/pr_signal.yml',
+              event: 'pull_request',
+              conclusion: 'action_required',
+              head_sha: SHA_1,
+              head_repository: {
+                full_name: 'apache/beam',
+                name: 'beam',
+                owner: { login: 'apache' },
+              },
+            },
+            {
+              id: 9007,
+              path: '.github/workflows/pr_signal.yml',
+              event: 'pull_request',
+              conclusion: 'action_required',
+              head_sha: SHA_1,
+              head_repository: {
+                full_name: 'forkuser/beam',
+                name: 'beam',
+                owner: { login: 'forkuser' },
+              },
+            },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const core = makeCore();
+    const res = await approvePrSignal({
+      github,
+      context: CONTEXT,
+      core,
+      trustedWorkflowPath,
+    });
+
+    assert.deepEqual(approvedIds, []);
+    assert.deepEqual(res, { approved: [], skipped: [9006, 9007] });
+    assert.equal(core.warnings.length, 1);
   });
 });
