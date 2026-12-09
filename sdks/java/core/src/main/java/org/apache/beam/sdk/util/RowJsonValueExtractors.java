@@ -31,6 +31,7 @@ import java.time.LocalTime;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
+import org.joda.time.Instant;
 
 /**
  * Contains utilities for extracting primitive values from streaming {@link JsonParser} tokens.
@@ -262,18 +263,18 @@ class RowJsonValueExtractors {
   }
 
   /**
-   * Extracts {@link DateTime} value from {@link JsonParser}.
+   * Extracts {@link Instant} value from {@link JsonParser}.
    *
    * <p>Throws {@link UnsupportedRowJsonException} if value is not a string.
    */
-  static ValueExtractor<DateTime> datetimeValueExtractor() {
+  static ValueExtractor<Instant> datetimeValueExtractor() {
     return (parser, context) -> {
       if (parser.currentToken() == JsonToken.VALUE_STRING) {
         String text = parser.getText();
         if (text.indexOf(' ') >= 0) {
           text = text.replace(' ', 'T');
         }
-        return DateTime.parse(text);
+        return DateTime.parse(text).toInstant();
       }
       throw outOfRangeException(parser);
     };

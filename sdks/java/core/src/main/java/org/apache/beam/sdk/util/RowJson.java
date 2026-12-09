@@ -59,7 +59,6 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.schemas.Schema;
@@ -281,19 +280,12 @@ public class RowJson {
         DeserializationContext context)
         throws IOException {
       JsonToken token = jsonParser.currentToken();
-      if (fieldType.getNullable()) {
-        if (token == null) {
-          switch (this.nullBehavior) {
-            case ACCEPT_MISSING_OR_NULL:
-            case REQUIRE_MISSING:
-              return null;
-            case REQUIRE_NULL:
-              throw new UnsupportedRowJsonException(
-                  "Field '" + fieldName + "' is not present in the JSON object.");
-          }
-        }
-
-        if (token == JsonToken.VALUE_NULL) {
+      if (token == null) {
+        throw new UnsupportedRowJsonException(
+            "Unexpected end of input while parsing field '" + fieldName + "'.");
+      }
+      if (token == JsonToken.VALUE_NULL) {
+        if (fieldType.getNullable()) {
           switch (this.nullBehavior) {
             case ACCEPT_MISSING_OR_NULL:
             case REQUIRE_NULL:
@@ -302,13 +294,7 @@ public class RowJson {
               throw new UnsupportedRowJsonException(
                   "Field '" + fieldName + "' has a null value in the JSON object.");
           }
-        }
-      } else {
-        // field is not nullable
-        if (token == null) {
-          throw new UnsupportedRowJsonException(
-              "Non-nullable field '" + fieldName + "' is not present in the JSON object.");
-        } else if (token == JsonToken.VALUE_NULL) {
+        } else {
           throw new UnsupportedRowJsonException(
               "Non-nullable field '" + fieldName + "' has value null in the JSON object.");
         }
@@ -353,14 +339,20 @@ public class RowJson {
                 + fieldName
                 + "'. Unable to convert '"
                 + jsonParser.getValueAsString("")
-                + "' to Beam Row, it is not a JSON object. Currently only JSON objects can be parsed to Beam Rows");
+                + "' to Beam Row, it is not a JSON object. Currently only JSON objects can be"
+                + " parsed to Beam Rows");
       }
 
       int fieldCount = rowSchema.getFieldCount();
       Object[] values = new Object[fieldCount];
       boolean[] fieldPresent = new boolean[fieldCount];
 
-      while (jsonParser.nextToken() != JsonToken.END_OBJECT) {
+      JsonToken token;
+      while ((token = jsonParser.nextToken()) != JsonToken.END_OBJECT) {
+        if (token == null) {
+          throw new UnsupportedRowJsonException(
+              "Unexpected end of input while parsing JSON object for field '" + fieldName + "'.");
+        }
         String propertyName = jsonParser.currentName();
         jsonParser.nextToken();
         if (rowSchema.hasField(propertyName)) {
@@ -389,7 +381,10 @@ public class RowJson {
         }
       }
 
-      return Row.withSchema(rowSchema).addValues(Arrays.asList(values)).build();
+      // All extractors produce canonical RowWithStorage representations (e.g., Instant for
+      // DATETIME, InputT for LOGICAL_TYPE) and validate nullability above, so attachValues can
+      // safely bypass Row.Builder / CapturingRowCases.
+      return Row.attachValues(rowSchema, values);
     }
 
     private Object jsonArrayToList(
@@ -407,14 +402,20 @@ public class RowJson {
                 + tokenNodeTypeName(token));
       }
 
-      if (jsonParser.nextToken() == JsonToken.END_ARRAY) {
+      JsonToken elementToken = jsonParser.nextToken();
+      if (elementToken == JsonToken.END_ARRAY) {
         return ImmutableList.of();
       }
       String elementFieldName = fieldName + "[]";
       ImmutableList.Builder<Object> builder = ImmutableList.builder();
-      do {
+      while (elementToken != JsonToken.END_ARRAY) {
+        if (elementToken == null) {
+          throw new UnsupportedRowJsonException(
+              "Unexpected end of input while parsing JSON array for field '" + fieldName + "'.");
+        }
         builder.add(extractJsonValue(elementFieldName, elementType, jsonParser, context));
-      } while (jsonParser.nextToken() != JsonToken.END_ARRAY);
+        elementToken = jsonParser.nextToken();
+      }
       return builder.build();
     }
 
@@ -434,7 +435,12 @@ public class RowJson {
       }
 
       Map<String, Object> result = new HashMap<>();
-      while (jsonParser.nextToken() != JsonToken.END_OBJECT) {
+      JsonToken entryToken;
+      while ((entryToken = jsonParser.nextToken()) != JsonToken.END_OBJECT) {
+        if (entryToken == null) {
+          throw new UnsupportedRowJsonException(
+              "Unexpected end of input while parsing JSON object for field '" + fieldName + "'.");
+        }
         String key = jsonParser.currentName();
         jsonParser.nextToken();
         Object extractedValue =
