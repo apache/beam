@@ -97,3 +97,4 @@ timestamp = LogicalTypes.Enum.TIMESTAMP
 datetime = LogicalTypes.Enum.DATETIME
 geometry = LogicalTypes.Enum.GEOMETRY
 geography = LogicalTypes.Enum.GEOGRAPHY
+variant = LogicalTypes.Enum.VARIANT

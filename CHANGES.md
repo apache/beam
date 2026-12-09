@@ -98,6 +98,7 @@
 ### New Feature
 
 * (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
+* (Java) Added Variant as a new portable logical type (`variant:v1`) for semi-structured data, backed by the Apache Parquet Variant binary encoding used by Iceberg v3, Spark and Flink. Use `SqlTypes.VARIANT` in a schema; values are `org.apache.beam.sdk.schemas.variant.Variant` ([#38251](https://github.com/apache/beam/issues/38251)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 

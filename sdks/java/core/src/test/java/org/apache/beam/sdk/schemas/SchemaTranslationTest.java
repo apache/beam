@@ -516,6 +516,7 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(Geography.of("EPSG:4326")))
           .add(FieldType.logicalType(Geography.of("EPSG:4326", Geography.EdgeAlgorithm.VINCENTY)))
           .add(FieldType.logicalType(new NullType()))
+          .add(FieldType.logicalType(SqlTypes.VARIANT))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();
