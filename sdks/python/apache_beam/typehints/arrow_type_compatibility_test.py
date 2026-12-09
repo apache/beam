@@ -17,9 +17,12 @@
 
 """Tests for arrow_type_compatibility."""
 
+import dataclasses
 import logging
+import pickle
 import unittest
 from typing import Any
+from typing import NamedTuple
 from typing import Optional
 
 import pyarrow as pa
@@ -302,6 +305,107 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
         [[('home', {
             'city': 'NYC', 'zip': '10001'
         }), ('work', None)], None])
+
+  def test_produce_batch_with_deeply_nested_rows(self):
+    geo_type = row_type.RowTypeConstraint.from_fields([
+        ('lat', Optional[float]),
+        ('lng', Optional[float]),
+    ])
+    address_type = row_type.RowTypeConstraint.from_fields([
+        ('city', Optional[str]),
+        ('geo', Optional[geo_type]),
+    ])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[address_type]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=Row(city='NYC', geo=Row(lat=40.7, lng=-74.0))),
+        Row(id=2, address=Row(city='SF', geo=None)),
+        Row(id=3, address=None),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(),
+        [{
+            'city': 'NYC', 'geo': {
+                'lat': 40.7, 'lng': -74.0
+            }
+        }, {
+            'city': 'SF', 'geo': None
+        }, None])
+
+  def test_produce_batch_with_dataclass_namedtuple_and_dict_rows(self):
+
+    class Address(NamedTuple):
+      city: Optional[str]
+      zip: Optional[str]
+
+    @dataclasses.dataclass
+    class AddressDataclass:
+      city: Optional[str]
+      zip: Optional[str]
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=Address(city='NYC', zip='10001')),
+        Row(id=2, address=AddressDataclass(city='SF', zip='94105')),
+        Row(id=3, address={
+            'city': 'LA', 'zip': '90001'
+        }),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(),
+        [{
+            'city': 'NYC', 'zip': '10001'
+        }, {
+            'city': 'SF', 'zip': '94105'
+        }, {
+            'city': 'LA', 'zip': '90001'
+        }])
+
+  def test_array_batch_converter_with_nested_rows(self):
+    converter = BatchConverter.from_typehints(
+        element_type=self._address_type(), batch_type=pa.Array)
+    elements = [
+        Row(city='NYC', zip='10001'), None, {
+            'city': 'SF', 'zip': '94105'
+        },
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.to_pylist(),
+        [{
+            'city': 'NYC', 'zip': '10001'
+        }, None, {
+            'city': 'SF', 'zip': '94105'
+        }])
+
+  def test_converters_survive_pickle(self):
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    for batch_type, elem_type in [(pa.Table, element_type),
+                                  (pa.Array, self._address_type())]:
+      converter = BatchConverter.from_typehints(
+          element_type=elem_type, batch_type=batch_type)
+      restored = pickle.loads(pickle.dumps(converter))
+      self.assertEqual(restored, converter)
 
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):

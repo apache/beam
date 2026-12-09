@@ -330,7 +330,9 @@ def _to_arrow_value_fn(
   return None
 
 
-def _row_to_dict_fn(fields):
+def _row_to_dict_fn(
+    fields: List[Tuple[str, Optional[Callable[[Any], Any]]]]
+) -> Callable[[Any], Any]:
   def convert(value):
     if value is None:
       return None
@@ -438,7 +440,14 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    return pa.array(list(elements), type=self._arrow_type)
+    # Converter closures are not picklable and this class has no __reduce__
+    # (unlike PyarrowBatchConverter), so build it per batch instead of
+    # caching it on the instance.
+    convert = _to_arrow_value_fn(self._arrow_type)
+    if convert is None:
+      return pa.array(list(elements), type=self._arrow_type)
+    return pa.array(
+        [convert(element) for element in elements], type=self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
