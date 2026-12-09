@@ -21,6 +21,7 @@
 import datetime
 import decimal
 import gc
+import io
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ import time
 import unittest
 import uuid
 
+import fastavro
 import hamcrest as hc
 import mock
 import pytest
@@ -46,6 +48,7 @@ from apache_beam.io.filebasedsink_test import _TestCaseWithTempDirCleanUp
 from apache_beam.io.filesystems import FileSystems
 from apache_beam.io.gcp import bigquery as beam_bq
 from apache_beam.io.gcp import bigquery_tools
+from apache_beam.io.gcp import gce_metadata_util
 from apache_beam.io.gcp.bigquery import MAX_INSERT_RETRIES
 from apache_beam.io.gcp.bigquery import ReadFromBigQuery
 from apache_beam.io.gcp.bigquery import TableRowJsonCoder
@@ -58,6 +61,7 @@ from apache_beam.io.gcp.bigquery_read_internal import bigquery_export_destinatio
 from apache_beam.io.gcp.bigquery_tools import JSON_COMPLIANCE_ERROR
 from apache_beam.io.gcp.bigquery_tools import BigQueryWrapper
 from apache_beam.io.gcp.bigquery_tools import RetryStrategy
+from apache_beam.io.gcp.gcsfilesystem import GCSFileSystem
 from apache_beam.io.gcp.internal.clients import bigquery
 from apache_beam.io.gcp.pubsub import ReadFromPubSub
 from apache_beam.io.gcp.tests import utils
@@ -333,6 +337,57 @@ class TestJsonToDictCoder(unittest.TestCase):
 
     actual = coder.decode(input_row)
     self.assertEqual(expected_row, actual)
+
+
+class _FakeGcsIO:
+  """In-memory GcsIO double for exercising GCSFileSystem end-to-end."""
+  def __init__(self, initial_blobs=None):
+    self.blobs = dict(initial_blobs or {})
+    self.events = []
+
+  def write_blob(self, path, data):
+    self.blobs[path] = data
+    self.events.append(('export', path))
+
+  def exists(self, path):
+    return path in self.blobs
+
+  def _status(self, path):
+    if path not in self.blobs:
+      raise FileNotFoundError(path)
+    return {'size': len(self.blobs[path]), 'updated': 0.0}
+
+  def list_files(self, prefix, with_metadata=False):
+    for uri, data in sorted(self.blobs.items()):
+      if uri.startswith(prefix):
+        if with_metadata:
+          yield uri, (len(data), 0.0)
+        else:
+          yield uri, len(data)
+
+  def open(self, path, mode='r', mime_type='application/octet-stream'):
+    if path not in self.blobs:
+      raise FileNotFoundError(path)
+    self.events.append(('open', path))
+    return io.BytesIO(self.blobs[path])
+
+  def delete(self, path, recursive=False):
+    if recursive:
+      for uri in [k for k in list(self.blobs) if k.startswith(path)]:
+        del self.blobs[uri]
+        self.events.append(('delete', uri))
+    elif path in self.blobs:
+      del self.blobs[path]
+      self.events.append(('delete', path))
+
+  def delete_batch(self, paths):
+    results = []
+    for path in paths:
+      if path in self.blobs:
+        del self.blobs[path]
+        self.events.append(('delete', path))
+      results.append((path, None))
+    return results
 
 
 @unittest.skipIf(
@@ -885,6 +940,290 @@ class TestReadFromBigQuery(unittest.TestCase):
 
     mock_get_table.assert_not_called()
     mock_convert.assert_called_once_with(schema, None)
+
+  @staticmethod
+  def _make_export_table():
+    return bigquery.Table(
+        numBytes=10,
+        schema=bigquery.TableSchema(
+            fields=[
+                bigquery.TableFieldSchema(
+                    name='id', type='INTEGER', mode='NULLABLE'),
+                bigquery.TableFieldSchema(
+                    name='name', type='STRING', mode='NULLABLE'),
+            ]))
+
+  @staticmethod
+  def _encode_export_shard(rows, destination_format):
+    if destination_format == bigquery_tools.FileFormat.JSON:
+      return ''.join(json.dumps(row) + '\n' for row in rows).encode('utf-8')
+    assert destination_format == bigquery_tools.FileFormat.AVRO
+    avro_schema = fastavro.parse_schema({
+        'type': 'record',
+        'name': 'Root',
+        'fields': [
+            {
+                'name': 'id', 'type': ['null', 'long']
+            },
+            {
+                'name': 'name', 'type': ['null', 'string']
+            },
+        ],
+    })
+    buf = io.BytesIO()
+    fastavro.writer(buf, avro_schema, rows)
+    return buf.getvalue()
+
+  def _assert_export_read_delete_lifecycle(
+      self, fake_gcs, exported_uris, unrelated_blob):
+    # All exported shards must be removed while unrelated sibling objects stay.
+    self.assertTrue(exported_uris)
+    self.assertEqual(set(fake_gcs.blobs.keys()), {unrelated_blob})
+
+    # Verify export -> read -> delete ordering for every exported shard.
+    for uri in exported_uris:
+      export_indices = [
+          i for i, event in enumerate(fake_gcs.events)
+          if event == ('export', uri)
+      ]
+      open_indices = [
+          i for i, event in enumerate(fake_gcs.events)
+          if event == ('open', uri)
+      ]
+      delete_indices = [
+          i for i, event in enumerate(fake_gcs.events)
+          if event == ('delete', uri)
+      ]
+      self.assertEqual(len(export_indices), 1)
+      self.assertTrue(open_indices)
+      self.assertEqual(len(delete_indices), 1)
+      self.assertLess(export_indices[0], min(open_indices))
+      self.assertLess(max(open_indices), delete_indices[0])
+
+  @parameterized.expand([
+      param(
+          'avro_gcs_location',
+          use_json_exports=False,
+          gcs_location='gs://test-bucket/exports',
+          temp_location=None,
+          expected_base='gs://test-bucket/exports',
+          shards=[[{
+              'id': 1, 'name': 'alice'
+          }, {
+              'id': 2, 'name': 'bob'
+          }], [{
+              'id': 3, 'name': 'charlie'
+          }]]),
+      param(
+          'json_gcs_location_trailing_slash',
+          use_json_exports=True,
+          gcs_location='gs://test-bucket/exports/',
+          temp_location=None,
+          expected_base='gs://test-bucket/exports',
+          shards=[[{
+              'id': 1, 'name': 'alice'
+          }], [{
+              'id': 2, 'name': 'bob'
+          }]]),
+      param(
+          'temp_location_fallback',
+          use_json_exports=False,
+          gcs_location=None,
+          temp_location='gs://test-bucket/temp',
+          expected_base='gs://test-bucket/temp',
+          shards=[[{
+              'id': 1, 'name': 'alice'
+          }]]),
+      param(
+          'static_value_provider_gcs_location',
+          use_json_exports=False,
+          gcs_location=StaticValueProvider(str, 'gs://test-bucket/vp'),
+          temp_location=None,
+          expected_base='gs://test-bucket/vp',
+          shards=[[{
+              'id': 1, 'name': 'alice'
+          }]]),
+      param(
+          'empty_table_export',
+          use_json_exports=False,
+          gcs_location='gs://test-bucket/exports',
+          temp_location=None,
+          expected_base='gs://test-bucket/exports',
+          shards=[[]]),
+  ])
+  def test_read_export_reads_and_deletes_gcs_files(
+      self,
+      unused_name,
+      use_json_exports,
+      gcs_location,
+      temp_location,
+      expected_base,
+      shards):
+    # Regression test for https://github.com/apache/beam/issues/26358 (PR 26270
+    # generated mismatched unique_ids between _export_files and
+    # file_path_to_remove, silently leaving exported GCS files undeleted).
+    unrelated_blob = expected_base + '/unrelated-keep.json'
+    fake_gcs = _FakeGcsIO({unrelated_blob: b'keep'})
+    exported_uris = []
+    expected_rows = [row for shard in shards for row in shard]
+
+    def fake_extract(
+        destination,
+        unused_job_id,
+        unused_table_ref,
+        destination_format,
+        **unused_kwargs):
+      self.assertEqual(len(destination), 1)
+      pattern = destination[0]
+      self.assertTrue(pattern.startswith(expected_base + '/'))
+      self.assertNotIn('//', pattern[len('gs://'):])
+      self.assertIn('*', pattern)
+      for idx, shard_rows in enumerate(shards):
+        uri = pattern.replace('*', '%012d' % idx)
+        fake_gcs.write_blob(
+            uri, self._encode_export_shard(shard_rows, destination_format))
+        exported_uris.append(uri)
+      return mock.Mock()
+
+    options_args = ['--temp_location=' + temp_location] if temp_location else []
+    options = PipelineOptions(options_args)
+
+    with mock.patch.object(BigQueryWrapper, '_bigquery_client'), \
+        mock.patch.object(BigQueryWrapper, 'get_table',
+                          return_value=self._make_export_table()), \
+        mock.patch.object(BigQueryWrapper, 'perform_extract_job',
+                          side_effect=fake_extract), \
+        mock.patch.object(BigQueryWrapper, 'wait_for_bq_job'), \
+        mock.patch.object(gce_metadata_util, 'fetch_dataflow_job_id',
+                          return_value=''), \
+        mock.patch.object(GCSFileSystem, '_gcsIO', return_value=fake_gcs), \
+        beam.Pipeline('FnApiRunner', options=options) as p:
+      rows = p | ReadFromBigQuery(
+          table='project:dataset.table',
+          method=ReadFromBigQuery.Method.EXPORT,
+          gcs_location=gcs_location,
+          use_json_exports=use_json_exports)
+      assert_that(rows, equal_to(expected_rows))
+
+    self.assertEqual(len(exported_uris), len(shards))
+    self._assert_export_read_delete_lifecycle(
+        fake_gcs, exported_uris, unrelated_blob)
+
+  def test_read_export_query_reads_and_deletes_gcs_files(self):
+    # Regression test for https://github.com/apache/beam/issues/26358 covering
+    # query-based ReadFromBigQuery EXPORT mode (temp table export + GCS cleanup
+    # + temp dataset cleanup).
+    unrelated_blob = 'gs://test-bucket/exports/unrelated-keep.json'
+    fake_gcs = _FakeGcsIO({unrelated_blob: b'keep'})
+    exported_uris = []
+    expected_rows = [{'id': 1, 'name': 'alice'}, {'id': 2, 'name': 'bob'}]
+
+    def fake_extract(
+        destination,
+        unused_job_id,
+        unused_table_ref,
+        destination_format,
+        **unused_kwargs):
+      uri = destination[0].replace('*', '000000000000')
+      fake_gcs.write_blob(
+          uri, self._encode_export_shard(expected_rows, destination_format))
+      exported_uris.append(uri)
+      return mock.Mock()
+
+    fake_query_job = mock.Mock()
+    fake_query_job.statistics.totalBytesProcessed = 10
+    temp_table_ref = bigquery.TableReference(
+        projectId='test-project',
+        datasetId='beam_temp_dataset_123',
+        tableId='beam_temp_table_456')
+
+    with mock.patch.object(BigQueryWrapper, '_bigquery_client'), \
+        mock.patch.object(BigQueryWrapper, 'get_query_location',
+                          return_value='US'), \
+        mock.patch.object(BigQueryWrapper, 'create_temporary_dataset'), \
+        mock.patch.object(BigQueryWrapper, '_start_query_job',
+                          return_value=fake_query_job), \
+        mock.patch.object(BigQueryWrapper, '_get_temp_table',
+                          return_value=temp_table_ref), \
+        mock.patch.object(BigQueryWrapper, 'get_table',
+                          return_value=self._make_export_table()), \
+        mock.patch.object(BigQueryWrapper, 'perform_extract_job',
+                          side_effect=fake_extract), \
+        mock.patch.object(BigQueryWrapper, 'wait_for_bq_job'), \
+        mock.patch.object(BigQueryWrapper, 'clean_up_temporary_dataset') as \
+            mock_cleanup_dataset, \
+        mock.patch.object(gce_metadata_util, 'fetch_dataflow_job_id',
+                          return_value=''), \
+        mock.patch.object(GCSFileSystem, '_gcsIO', return_value=fake_gcs), \
+        beam.Pipeline('FnApiRunner') as p:
+      rows = p | ReadFromBigQuery(
+          project='test-project',
+          query='SELECT id, name FROM `test-project.dataset.table`',
+          use_standard_sql=True,
+          method=ReadFromBigQuery.Method.EXPORT,
+          gcs_location='gs://test-bucket/exports')
+      assert_that(rows, equal_to(expected_rows))
+
+    self.assertEqual(len(exported_uris), 1)
+    self._assert_export_read_delete_lifecycle(
+        fake_gcs, exported_uris, unrelated_blob)
+    mock_cleanup_dataset.assert_called_once_with('test-project')
+
+  def test_read_export_multiple_reads_delete_own_gcs_files(self):
+    # Regression test for https://github.com/apache/beam/issues/26358 verifying
+    # that multiple ReadFromBigQuery EXPORT transforms sharing a gcs_location
+    # use distinct export subdirectories and each cleans up its own files.
+    unrelated_blob = 'gs://test-bucket/exports/unrelated-keep.json'
+    fake_gcs = _FakeGcsIO({unrelated_blob: b'keep'})
+    rows_by_table = {
+        'table_a': [{
+            'id': 1, 'name': 'alice'
+        }],
+        'table_b': [{
+            'id': 2, 'name': 'bob'
+        }],
+    }
+    exported_uris = []
+
+    def fake_extract(
+        destination,
+        unused_job_id,
+        table_ref,
+        destination_format,
+        **unused_kwargs):
+      uri = destination[0].replace('*', '000000000000')
+      fake_gcs.write_blob(
+          uri,
+          self._encode_export_shard(
+              rows_by_table[table_ref.tableId], destination_format))
+      exported_uris.append(uri)
+      return mock.Mock()
+
+    with mock.patch.object(BigQueryWrapper, '_bigquery_client'), \
+        mock.patch.object(BigQueryWrapper, 'get_table',
+                          return_value=self._make_export_table()), \
+        mock.patch.object(BigQueryWrapper, 'perform_extract_job',
+                          side_effect=fake_extract), \
+        mock.patch.object(BigQueryWrapper, 'wait_for_bq_job'), \
+        mock.patch.object(gce_metadata_util, 'fetch_dataflow_job_id',
+                          return_value=''), \
+        mock.patch.object(GCSFileSystem, '_gcsIO', return_value=fake_gcs), \
+        beam.Pipeline('FnApiRunner') as p:
+      rows_a = p | 'ReadA' >> ReadFromBigQuery(
+          table='project:dataset.table_a',
+          method=ReadFromBigQuery.Method.EXPORT,
+          gcs_location='gs://test-bucket/exports')
+      rows_b = p | 'ReadB' >> ReadFromBigQuery(
+          table='project:dataset.table_b',
+          method=ReadFromBigQuery.Method.EXPORT,
+          gcs_location='gs://test-bucket/exports')
+      assert_that(rows_a, equal_to(rows_by_table['table_a']), label='AssertA')
+      assert_that(rows_b, equal_to(rows_by_table['table_b']), label='AssertB')
+
+    exported_dirs = {uri.rsplit('/', 1)[0] for uri in exported_uris}
+    self.assertEqual(len(exported_dirs), 2)
+    self._assert_export_read_delete_lifecycle(
+        fake_gcs, exported_uris, unrelated_blob)
 
 
 @unittest.skipIf(
