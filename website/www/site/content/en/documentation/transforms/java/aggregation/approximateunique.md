@@ -30,7 +30,7 @@ or the number of distinct values associated with each key in a collection
 of key-value pairs.
 
 ## Examples
-See [BEAM-7703](https://issues.apache.org/jira/browse/BEAM-7703) for updates.
+See [Issue 42109](https://github.com/apache/beam/issues/42109) for updates.
 
 ## Related transforms
 * [HllCount](/documentation/transforms/java/aggregation/hllcount)

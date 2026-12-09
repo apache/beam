@@ -16,9 +16,39 @@ limitations under the License.
 -->
 
 # WithKeys
-Not available.
+
+{{< localstorage language language-py >}}
+
+{{< button-pydoc path="apache_beam.transforms.util" class="WithKeys" >}}
+
+Takes a collection of elements and returns a collection of key-value pairs.
+The key is either a constant or computed from each element.
 
 ## Examples
-See [Issue 19528](https://github.com/apache/beam/issues/19528) for updates.
+
+In the following examples, we create a pipeline with a `PCollection` of plants.
+Then, we apply `WithKeys` to pair each plant with a key.
+
+### Example 1: WithKeys with a constant key
+
+If you pass a value that is not callable, every element gets that value as its key.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="py" path="SDK_PYTHON_WithKeysConstant" show="withkeys_constant" >}}
+{{< /playground >}}
+
+### Example 2: WithKeys with a lambda function
+
+If you pass a function, `WithKeys` calls it on each element and uses the result as the key.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="py" path="SDK_PYTHON_WithKeysLambda" show="withkeys_lambda" >}}
+{{< /playground >}}
 
 ## Related transforms
+
+* [Keys](/documentation/transforms/python/elementwise/keys) for extracting the key of each component.
+* [Values](/documentation/transforms/python/elementwise/values) for extracting the value of each element.
+* [KvSwap](/documentation/transforms/python/elementwise/kvswap) swaps the key and value of each element.
+
+{{< button-pydoc path="apache_beam.transforms.util" class="WithKeys" >}}
