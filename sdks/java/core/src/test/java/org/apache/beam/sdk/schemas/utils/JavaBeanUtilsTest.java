@@ -30,19 +30,33 @@ import static org.apache.beam.sdk.schemas.utils.TestJavaBeans.SIMPLE_BEAN_SCHEMA
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.FieldValueSetter;
+import org.apache.beam.sdk.schemas.FieldValueTypeInformation;
 import org.apache.beam.sdk.schemas.JavaBeanSchema;
 import org.apache.beam.sdk.schemas.JavaBeanSchema.GetterTypeSupplier;
 import org.apache.beam.sdk.schemas.JavaBeanSchema.SetterTypeSupplier;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.DefaultTypeConversionsFactory;
+import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.DirectLogicalTypeGetter;
 import org.apache.beam.sdk.schemas.utils.TestJavaBeans.BeanWithBoxedFields;
 import org.apache.beam.sdk.schemas.utils.TestJavaBeans.BeanWithByteArray;
 import org.apache.beam.sdk.schemas.utils.TestJavaBeans.JavaTimeBean;
@@ -281,5 +295,389 @@ public class JavaBeanUtilsTest {
 
     assertArrayEquals("not equal", "field1".getBytes(StandardCharsets.UTF_8), bean.getBytes1());
     assertEquals(ByteBuffer.wrap("field2".getBytes(StandardCharsets.UTF_8)), bean.getBytes2());
+  }
+
+  private static class CustomTypeConversionsFactory extends DefaultTypeConversionsFactory {}
+
+  public static class FluentSetterBean {
+    private String name;
+    private int count;
+    private String[] tags;
+
+    public String getName() {
+      return name;
+    }
+
+    public FluentSetterBean setName(String name) {
+      this.name = name;
+      return this;
+    }
+
+    public int getCount() {
+      return count;
+    }
+
+    public FluentSetterBean setCount(int count) {
+      this.count = count;
+      return this;
+    }
+
+    public String[] getTags() {
+      return tags;
+    }
+
+    public void setTags(String[] tags) {
+      this.tags = tags;
+    }
+  }
+
+  static class PackagePrivateBean {
+    private String value;
+
+    public String getValue() {
+      return value;
+    }
+
+    void setValue(String value) {
+      this.value = value;
+    }
+  }
+
+  @SuppressWarnings("unused")
+  private static class PrivateBean {
+    public String getValue() {
+      return "";
+    }
+
+    public void setValue(String value) {}
+  }
+
+  @SuppressWarnings("ClassCanBeStatic")
+  public class NonStaticInnerBean {
+    public String getValue() {
+      return "";
+    }
+
+    public void setValue(String value) {}
+  }
+
+  public abstract static class AbstractBean {
+    public abstract String getValue();
+
+    public abstract void setValue(String value);
+  }
+
+  public interface InterfaceBean {
+    String getValue();
+  }
+
+  public static class NoDefaultCtorBean {
+    public NoDefaultCtorBean(String v) {}
+
+    public String getValue() {
+      return "";
+    }
+
+    public void setValue(String value) {}
+  }
+
+  public static class PrivateCtorBean {
+    private PrivateCtorBean() {}
+
+    public String getValue() {
+      return "";
+    }
+
+    public void setValue(String value) {}
+  }
+
+  public static class ProtectedCtorBean {
+    protected ProtectedCtorBean() {}
+
+    public String getValue() {
+      return "";
+    }
+
+    public void setValue(String value) {}
+  }
+
+  private static class PrivateParam {}
+
+  public static class InaccessibleSetterVariantsBean {
+    @SuppressWarnings("unused")
+    private void setPrivate(String v) {}
+
+    protected void setProtected(String v) {}
+
+    public static void setStatic(String v) {}
+
+    public void setPrivateParam(PrivateParam p) {}
+
+    public void setPrivateParamArray(PrivateParam[] p) {}
+  }
+
+  public static class LogicalFieldsBean {
+    private LocalDate date;
+    private LocalTime time;
+    private LocalDateTime dateTime;
+    private Instant instant;
+    private UUID uuid;
+
+    public LocalDate getDate() {
+      return date;
+    }
+
+    public void setDate(LocalDate date) {
+      this.date = date;
+    }
+
+    public LocalTime getTime() {
+      return time;
+    }
+
+    public void setTime(LocalTime time) {
+      this.time = time;
+    }
+
+    public LocalDateTime getDateTime() {
+      return dateTime;
+    }
+
+    public void setDateTime(LocalDateTime dateTime) {
+      this.dateTime = dateTime;
+    }
+
+    public Instant getInstant() {
+      return instant;
+    }
+
+    public void setInstant(Instant instant) {
+      this.instant = instant;
+    }
+
+    public UUID getUuid() {
+      return uuid;
+    }
+
+    public void setUuid(UUID uuid) {
+      this.uuid = uuid;
+    }
+  }
+
+  public static class CacheCapBean {
+    private String value;
+
+    public String getValue() {
+      return value;
+    }
+
+    public void setValue(String value) {
+      this.value = value;
+    }
+  }
+
+  private static FieldValueTypeSupplier fixedSupplier(List<FieldValueTypeInformation> infos) {
+    return new FieldValueTypeSupplier() {
+      @Override
+      public List<FieldValueTypeInformation> get(TypeDescriptor<?> typeDescriptor) {
+        return infos;
+      }
+
+      @Override
+      public List<FieldValueTypeInformation> get(TypeDescriptor<?> typeDescriptor, Schema schema) {
+        return infos;
+      }
+    };
+  }
+
+  @Test
+  public void testGetSetterCreatorCachingFluentAndCustomFactory() throws Exception {
+    Schema schema =
+        Schema.builder()
+            .addStringField("name")
+            .addInt32Field("count")
+            .addArrayField("tags", FieldType.STRING)
+            .build();
+    SetterTypeSupplier supplier = new SetterTypeSupplier();
+    TypeDescriptor<FluentSetterBean> td = TypeDescriptor.of(FluentSetterBean.class);
+
+    SchemaUserTypeCreator creator1 =
+        JavaBeanUtils.getSetterCreator(
+            td, schema, supplier, DefaultTypeConversionsFactory.INSTANCE);
+    SchemaUserTypeCreator creator2 =
+        JavaBeanUtils.getSetterCreator(
+            td, schema, supplier, DefaultTypeConversionsFactory.INSTANCE);
+    assertNotNull(creator1);
+    assertSame(creator1, creator2);
+
+    FluentSetterBean created =
+        (FluentSetterBean) creator1.create("alice", 7, java.util.Arrays.asList("a", "b"));
+    assertEquals("alice", created.getName());
+    assertEquals(7, created.getCount());
+    assertArrayEquals(new String[] {"a", "b"}, created.getTags());
+
+    SchemaUserTypeCreator custom1 =
+        JavaBeanUtils.getSetterCreator(td, schema, supplier, new CustomTypeConversionsFactory());
+    SchemaUserTypeCreator custom2 =
+        JavaBeanUtils.getSetterCreator(td, schema, supplier, new CustomTypeConversionsFactory());
+    assertNotNull(custom1);
+    assertNotNull(custom2);
+    assertNotSame(custom1, custom2);
+
+    Schema pkgSchema = Schema.builder().addStringField("value").build();
+    TypeDescriptor<PackagePrivateBean> pkgTd = TypeDescriptor.of(PackagePrivateBean.class);
+    FieldValueTypeSupplier pkgSupplier =
+        fixedSupplier(
+            Collections.singletonList(
+                FieldValueTypeInformation.forSetter(
+                    pkgTd, PackagePrivateBean.class.getDeclaredMethod("setValue", String.class))));
+    SchemaUserTypeCreator pkgCreator =
+        JavaBeanUtils.getSetterCreator(
+            pkgTd, pkgSchema, pkgSupplier, DefaultTypeConversionsFactory.INSTANCE);
+    assertNotNull(pkgCreator);
+    PackagePrivateBean pkgBean = (PackagePrivateBean) pkgCreator.create("ok");
+    assertEquals("ok", pkgBean.getValue());
+  }
+
+  @Test
+  public void testGetSetterCreatorFallbackGuardsAndCacheCap() throws Exception {
+    SetterTypeSupplier supplier = new SetterTypeSupplier();
+    DefaultTypeConversionsFactory factory = DefaultTypeConversionsFactory.INSTANCE;
+    Schema singleField = Schema.builder().addStringField("value").build();
+
+    // > 128 fields returns null.
+    Schema.Builder wideBuilder = Schema.builder();
+    for (int i = 0; i < 129; i++) {
+      wideBuilder.addInt32Field("f" + i);
+    }
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(FluentSetterBean.class), wideBuilder.build(), supplier, factory));
+
+    // JDK packages, abstract, interface, private, non-static inner, anonymous, local.
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(String.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(AbstractBean.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(InterfaceBean.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(PrivateBean.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(NonStaticInnerBean.class), singleField, supplier, factory));
+    Object anon = new Object() {};
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(anon.getClass()), singleField, supplier, factory));
+    class LocalBean {}
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(LocalBean.class), singleField, supplier, factory));
+
+    // Constructor accessibility checks.
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(NoDefaultCtorBean.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(PrivateCtorBean.class), singleField, supplier, factory));
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(ProtectedCtorBean.class), singleField, supplier, factory));
+
+    // Setter count mismatch.
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            TypeDescriptor.of(CacheCapBean.class),
+            singleField,
+            fixedSupplier(Collections.emptyList()),
+            factory));
+
+    // Setter method null / private / protected / static / private parameter / private array param.
+    TypeDescriptor<InaccessibleSetterVariantsBean> variantsTd =
+        TypeDescriptor.of(InaccessibleSetterVariantsBean.class);
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            variantsTd,
+            singleField,
+            fixedSupplier(
+                Collections.singletonList(
+                    FieldValueTypeInformation.forField(
+                        TypeDescriptor.of(CacheCapBean.class),
+                        CacheCapBean.class.getDeclaredField("value"),
+                        0))),
+            factory));
+    for (java.lang.reflect.Method badMethod :
+        new java.lang.reflect.Method[] {
+          InaccessibleSetterVariantsBean.class.getDeclaredMethod("setPrivate", String.class),
+          InaccessibleSetterVariantsBean.class.getDeclaredMethod("setProtected", String.class),
+          InaccessibleSetterVariantsBean.class.getDeclaredMethod("setStatic", String.class),
+          InaccessibleSetterVariantsBean.class.getDeclaredMethod(
+              "setPrivateParam", PrivateParam.class),
+          InaccessibleSetterVariantsBean.class.getDeclaredMethod(
+              "setPrivateParamArray", PrivateParam[].class),
+        }) {
+      assertNull(
+          badMethod.getName(),
+          JavaBeanUtils.getSetterCreator(
+              variantsTd,
+              singleField,
+              fixedSupplier(
+                  Collections.singletonList(
+                      FieldValueTypeInformation.forSetter(variantsTd, badMethod))),
+              factory));
+    }
+
+    // Per-class cache cap (32 distinct schemas).
+    TypeDescriptor<CacheCapBean> capTd = TypeDescriptor.of(CacheCapBean.class);
+    FieldValueTypeSupplier capSupplier =
+        fixedSupplier(
+            Collections.singletonList(
+                FieldValueTypeInformation.forSetter(
+                    capTd, CacheCapBean.class.getMethod("setValue", String.class))));
+    for (int i = 0; i < 32; i++) {
+      Schema distinct = Schema.builder().addStringField("value_" + i).build();
+      assertNotNull(JavaBeanUtils.getSetterCreator(capTd, distinct, capSupplier, factory));
+    }
+    Schema overflow = Schema.builder().addStringField("value_overflow").build();
+    assertNull(JavaBeanUtils.getSetterCreator(capTd, overflow, capSupplier, factory));
+  }
+
+  @Test
+  public void testDirectLogicalTypeGetterOnJavaBean() {
+    Schema schema =
+        JavaBeanUtils.schemaFromJavaBeanClass(
+            TypeDescriptor.of(LogicalFieldsBean.class), new GetterTypeSupplier());
+    LogicalFieldsBean bean = new LogicalFieldsBean();
+    bean.setDate(LocalDate.of(2026, 6, 15));
+    bean.setTime(LocalTime.of(9, 15, 30));
+    bean.setDateTime(LocalDateTime.of(2026, 6, 15, 9, 15, 30));
+    bean.setInstant(Instant.ofEpochSecond(1_700_000_000L, 42));
+    bean.setUuid(UUID.randomUUID());
+
+    List<FieldValueGetter<LogicalFieldsBean, Object>> getters =
+        JavaBeanUtils.getGetters(
+            TypeDescriptor.of(LogicalFieldsBean.class),
+            schema,
+            new GetterTypeSupplier(),
+            DefaultTypeConversionsFactory.INSTANCE);
+    for (FieldValueGetter<LogicalFieldsBean, Object> getter : getters) {
+      assertTrue(getter.name(), getter instanceof DirectLogicalTypeGetter);
+      Object raw = getter.getRaw(bean);
+      assertNotNull(getter.name(), raw);
+    }
+    assertNull(getters.get(0).getRaw(new LogicalFieldsBean()));
+
+    // Non-default factory does not attach DirectLogicalTypeGetter.
+    FieldValueGetter<LogicalFieldsBean, Object> customGetter =
+        JavaBeanUtils.createGetter(
+            new GetterTypeSupplier().get(TypeDescriptor.of(LogicalFieldsBean.class), schema).get(0),
+            new CustomTypeConversionsFactory());
+    assertFalse(customGetter instanceof DirectLogicalTypeGetter);
   }
 }
