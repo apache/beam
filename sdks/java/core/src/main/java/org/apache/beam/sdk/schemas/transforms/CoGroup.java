@@ -65,7 +65,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>This transform has similarities to {@link CoGroupByKey}, however works on PCollections that
  * have schemas. This allows users of the transform to simply specify schema fields to join on. The
  * output type of the transform is {@code Row} that contains one row field for the key and an
-   * ITERABLE
+ * ITERABLE
  * field for each input containing the rows that joined on that key; by default the cross product is
  * not expanded, but the cross product can be optionally expanded. By default the key field is named
  * "key" (the name can be overridden using withKeyField) and has index 0. The tags in the
@@ -153,7 +153,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * }</pre>
  *
  * <p> {@link Select#flattenedSchema()}  can then be used to flatten all the subfields into one
-   * single
+ * single
  * top-level row containing all the fields in both Input1 and Input2; this will often be combined
  * with a {@link Select} transform to select out the fields of interest, as the key fields will be
  * identical between input1 and input2.
