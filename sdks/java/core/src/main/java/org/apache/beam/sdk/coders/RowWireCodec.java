@@ -25,6 +25,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.SoftReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
@@ -80,10 +81,12 @@ public final class RowWireCodec {
   private static final VarHandle LONG_BE =
       MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
-  private static final ThreadLocal<@Nullable ScratchPool> SCRATCH_POOL =
-      ThreadLocal.withInitial(ScratchPool::new);
-  private static final ThreadLocal<@Nullable RefScratchPool> REF_SCRATCH_POOL =
-      ThreadLocal.withInitial(RefScratchPool::new);
+  // Held via SoftReference so idle pools can be reclaimed under memory pressure and do not create
+  // a strong ThreadLocalMap -> ScratchPool -> ClassLoader retention cycle.
+  private static final ThreadLocal<@Nullable SoftReference<ScratchPool>> SCRATCH_POOL =
+      new ThreadLocal<>();
+  private static final ThreadLocal<@Nullable SoftReference<RefScratchPool>> REF_SCRATCH_POOL =
+      new ThreadLocal<>();
 
   private static final int[] TIMESTAMP_SCALING_FACTORS = {
     1_000_000_000, 100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1
@@ -101,7 +104,7 @@ public final class RowWireCodec {
    */
   @Internal
   public static final class ScratchPool {
-    private static final int MAX_DEPTH = 8;
+    private static final int MAX_DEPTH = 4;
     private final byte[] @Nullable [] stack = new byte[MAX_DEPTH][];
     private int depth;
 
@@ -137,7 +140,7 @@ public final class RowWireCodec {
    */
   @Internal
   public static final class RefScratchPool {
-    private static final int MAX_DEPTH = 8;
+    private static final int MAX_DEPTH = 4;
     private static final int MAX_POOLED_SIZE = 512;
     private final @Nullable Object[] @Nullable [] stack = new Object[MAX_DEPTH][];
     private int depth;
@@ -176,20 +179,22 @@ public final class RowWireCodec {
 
   /** Returns the current thread's re-entrancy-safe scratch buffer pool. */
   public static ScratchPool scratchPool() {
-    ScratchPool pool = SCRATCH_POOL.get();
+    @Nullable SoftReference<ScratchPool> ref = SCRATCH_POOL.get();
+    @Nullable ScratchPool pool = (ref != null) ? ref.get() : null;
     if (pool == null) {
       pool = new ScratchPool();
-      SCRATCH_POOL.set(pool);
+      SCRATCH_POOL.set(new SoftReference<>(pool));
     }
     return pool;
   }
 
   /** Returns the current thread's re-entrancy-safe reference array pool. */
   public static RefScratchPool refScratchPool() {
-    RefScratchPool pool = REF_SCRATCH_POOL.get();
+    @Nullable SoftReference<RefScratchPool> ref = REF_SCRATCH_POOL.get();
+    @Nullable RefScratchPool pool = (ref != null) ? ref.get() : null;
     if (pool == null) {
       pool = new RefScratchPool();
-      REF_SCRATCH_POOL.set(pool);
+      REF_SCRATCH_POOL.set(new SoftReference<>(pool));
     }
     return pool;
   }

@@ -121,6 +121,34 @@ public class RowWireCodecTest {
     @Nullable Object[] huge = pool.acquire(600);
     pool.release(huge, 0);
     assertNotSame(huge, pool.acquire(600));
+
+    // Depth cap (4) drops excess released buffers on both ScratchPool and RefScratchPool.
+    List<@Nullable Object[]> refBufs = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      refBufs.add(pool.acquire(4));
+    }
+    for (@Nullable Object[] b : refBufs) {
+      pool.release(b, 0);
+    }
+    // LIFO stack holds the first 4 released; 5th released buffer was dropped.
+    for (int i = 3; i >= 0; i--) {
+      assertSame(refBufs.get(i), pool.acquire(4));
+    }
+    assertNotSame(refBufs.get(4), pool.acquire(4));
+
+    RowWireCodec.ScratchPool bytePool = RowWireCodec.scratchPool();
+    assertSame(bytePool, RowWireCodec.scratchPool());
+    List<byte[]> byteBufs = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      byteBufs.add(bytePool.acquire());
+    }
+    for (byte[] b : byteBufs) {
+      bytePool.release(b);
+    }
+    for (int i = 3; i >= 0; i--) {
+      assertSame(byteBufs.get(i), bytePool.acquire());
+    }
+    assertNotSame(byteBufs.get(4), bytePool.acquire());
   }
 
   @Test
