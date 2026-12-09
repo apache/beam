@@ -37,6 +37,7 @@ jobs:
   approve:
     if: github.repository == 'apache/beam'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: read
