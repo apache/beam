@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -176,6 +177,53 @@ public class SnapshotDescriptorTest {
     for (SnapshotDescriptor descriptor : descriptors) {
       assertFalse(descriptor.getReachable());
     }
+  }
+
+  @Test
+  public void testDescribeEncodesCarriedSpecsOnce() {
+    Table table = createTable("describe_specs", 2);
+    append(table, "file1.parquet");
+    Snapshot first = table.currentSnapshot();
+    append(table, "file2.parquet");
+    Snapshot second = table.currentSnapshot();
+
+    List<SnapshotDescriptor> descriptors =
+        SnapshotDescriptor.describe(
+            TABLE_ID,
+            ImmutableList.of(first, second),
+            false,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableMap.of(SPEC.specId(), SPEC));
+
+    // The encoded specs are shared by every descriptor of the call.
+    assertSame(descriptors.get(0).getCarriedSpecJson(), descriptors.get(1).getCarriedSpecJson());
+    assertSame(
+        descriptors.get(0).getCarriedSchemaJson(), descriptors.get(1).getCarriedSchemaJson());
+    for (SnapshotDescriptor descriptor : descriptors) {
+      PartitionSpec carried = descriptor.carriedSpec(SPEC.specId());
+      assertNotNull(carried);
+      assertEquals(SPEC.fields(), carried.fields());
+      assertEquals(SPEC.partitionType(), carried.partitionType());
+    }
+  }
+
+  @Test
+  public void testDescribeValidatesCarriedSpecs() {
+    Table table = createTable("describe_validation", 2);
+    append(table, "file1.parquet");
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SnapshotDescriptor.describe(
+                    TABLE_ID,
+                    ImmutableList.of(table.currentSnapshot()),
+                    false,
+                    ImmutableList.of(),
+                    ImmutableList.of(),
+                    ImmutableMap.of()));
+    assertTrue(e.getMessage().contains("table " + TABLE_ID));
   }
 
   @Test

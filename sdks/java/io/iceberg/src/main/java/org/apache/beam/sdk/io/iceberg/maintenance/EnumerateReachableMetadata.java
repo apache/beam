@@ -19,16 +19,10 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.CoderRegistry;
-import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.KvCoder;
-import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TableCache;
@@ -36,7 +30,6 @@ import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
 import org.apache.beam.sdk.transforms.Combine;
-import org.apache.beam.sdk.transforms.Combine.CombineFn;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -56,7 +49,6 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Immuta
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Walks the metadata of snapshots in parallel: reads each snapshot's manifest list and emits the
@@ -225,7 +217,6 @@ class EnumerateReachableMetadata
             .get(FILES)
             .output(
                 FileInfo.of(manifestList, FileCategory.MANIFEST_LIST, reachable, tableIdentifier));
-        manifestListsRead.inc();
       }
       for (String statisticsPath : descriptor.getStatisticsPaths()) {
         output
@@ -260,6 +251,9 @@ class EnumerateReachableMetadata
             .output(KV.of(KV.of(tableIdentifier, manifest.path()), manifestDescriptor));
         manifestReferences.inc();
       }
+      if (manifestList != null) {
+        manifestListsRead.inc();
+      }
     }
   }
 
@@ -289,80 +283,21 @@ class EnumerateReachableMetadata
    * references before the shuffle. Among references with the same reachable flag, which one is kept
    * is arbitrary; they describe the same manifest file, so this does not affect what is read.
    */
-  static class DistinctManifests
-      extends CombineFn<ManifestDescriptor, DistinctManifests.Accumulator, ManifestDescriptor> {
+  static class DistinctManifests extends Combine.BinaryCombineFn<ManifestDescriptor> {
 
+    /**
+     * Returns a reachable operand if there is one. Whether the result is reachable therefore does
+     * not depend on the order or grouping in which references are combined.
+     */
     @Override
-    public Accumulator createAccumulator() {
-      return new Accumulator();
+    public ManifestDescriptor apply(ManifestDescriptor left, ManifestDescriptor right) {
+      return left.getReachable() ? left : right;
     }
 
+    /** Every manifest key has at least one reference, so there is no empty combination. */
     @Override
-    public Accumulator addInput(Accumulator accumulator, ManifestDescriptor manifest) {
-      accumulator.offer(manifest);
-      return accumulator;
-    }
-
-    @Override
-    public Accumulator mergeAccumulators(Iterable<Accumulator> accumulators) {
-      Accumulator merged = new Accumulator();
-      for (Accumulator accumulator : accumulators) {
-        ManifestDescriptor chosen = accumulator.chosen;
-        if (chosen != null) {
-          merged.offer(chosen);
-        }
-      }
-      return merged;
-    }
-
-    @Override
-    public ManifestDescriptor extractOutput(Accumulator accumulator) {
-      return checkStateNotNull(accumulator.chosen, "No references were combined for a manifest");
-    }
-
-    @Override
-    public Coder<Accumulator> getAccumulatorCoder(
-        CoderRegistry registry, Coder<ManifestDescriptor> inputCoder) {
-      return new AccumulatorCoder(inputCoder);
-    }
-
-    @Override
-    public Coder<ManifestDescriptor> getDefaultOutputCoder(
-        CoderRegistry registry, Coder<ManifestDescriptor> inputCoder) {
-      return inputCoder;
-    }
-
-    /** The mutable accumulator of {@link DistinctManifests}. */
-    static final class Accumulator {
-      @Nullable ManifestDescriptor chosen;
-
-      /** Keeps {@code manifest} unless a reachable descriptor is already held. */
-      void offer(ManifestDescriptor manifest) {
-        ManifestDescriptor current = chosen;
-        if (current == null || (!current.getReachable() && manifest.getReachable())) {
-          chosen = manifest;
-        }
-      }
-    }
-
-    private static class AccumulatorCoder extends CustomCoder<Accumulator> {
-      private final Coder<@Nullable ManifestDescriptor> chosenCoder;
-
-      AccumulatorCoder(Coder<ManifestDescriptor> manifestCoder) {
-        this.chosenCoder = NullableCoder.of(manifestCoder);
-      }
-
-      @Override
-      public void encode(Accumulator accumulator, OutputStream outStream) throws IOException {
-        chosenCoder.encode(accumulator.chosen, outStream);
-      }
-
-      @Override
-      public Accumulator decode(InputStream inStream) throws IOException {
-        Accumulator accumulator = new Accumulator();
-        accumulator.chosen = chosenCoder.decode(inStream);
-        return accumulator;
-      }
+    public ManifestDescriptor identity() {
+      throw new IllegalStateException("No references were combined for a manifest");
     }
   }
 }

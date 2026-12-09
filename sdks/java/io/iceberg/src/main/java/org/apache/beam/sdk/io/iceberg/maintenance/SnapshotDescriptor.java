@@ -97,6 +97,9 @@ public abstract class SnapshotDescriptor {
    *     is true, and non-empty otherwise. Deletion candidates carry every spec of the table
    *     metadata they were read from, so their manifests stay readable if a spec is later removed
    *     or its ID reused
+   * @throws IllegalArgumentException if specs are given for reachable snapshots or missing for
+   *     candidates, or a spec's ID does not match its key. The specs are validated even if {@code
+   *     snapshots} is empty
    */
   public static List<SnapshotDescriptor> describe(
       String tableIdentifier,
@@ -117,16 +120,18 @@ public abstract class SnapshotDescriptor {
           .add(file.path());
     }
 
+    // The carried specs are the same for every snapshot, so they are encoded once and shared.
+    EncodedSpecs specs = EncodedSpecs.encode(reachable, carriedSpecs, "table " + tableIdentifier);
     List<SnapshotDescriptor> descriptors = new ArrayList<>();
     for (Snapshot snapshot : snapshots) {
       List<String> statisticsPaths = statisticsBySnapshot.get(snapshot.snapshotId());
       descriptors.add(
-          of(
+          create(
               tableIdentifier,
               snapshot,
               reachable,
               statisticsPaths == null ? ImmutableList.of() : statisticsPaths,
-              carriedSpecs));
+              specs));
     }
     return descriptors;
   }
@@ -146,35 +151,71 @@ public abstract class SnapshotDescriptor {
       boolean reachable,
       List<String> statisticsPaths,
       Map<Integer, PartitionSpec> carriedSpecs) {
-    checkArgument(
-        !reachable || carriedSpecs.isEmpty(),
-        "Partition specs are only carried for deletion candidates, but snapshot %s is reachable",
-        snapshot.snapshotId());
-    checkArgument(
-        reachable || !carriedSpecs.isEmpty(),
-        "Deletion candidate snapshot %s must carry the partition specs of its table metadata",
-        snapshot.snapshotId());
-    ImmutableMap.Builder<Integer, String> specJson = ImmutableMap.builder();
-    ImmutableMap.Builder<Integer, String> schemaJson = ImmutableMap.builder();
-    for (Map.Entry<Integer, PartitionSpec> entry : carriedSpecs.entrySet()) {
-      PartitionSpec spec = entry.getValue();
-      checkArgument(
-          spec.specId() == entry.getKey(),
-          "Partition spec %s is keyed by spec ID %s",
-          spec.specId(),
-          entry.getKey());
-      specJson.put(spec.specId(), PartitionSpecJson.specJson(spec));
-      schemaJson.put(spec.specId(), PartitionSpecJson.schemaJson(spec));
-    }
+    return create(
+        tableIdentifier,
+        snapshot,
+        reachable,
+        statisticsPaths,
+        EncodedSpecs.encode(reachable, carriedSpecs, "snapshot " + snapshot.snapshotId()));
+  }
+
+  private static SnapshotDescriptor create(
+      String tableIdentifier,
+      Snapshot snapshot,
+      boolean reachable,
+      List<String> statisticsPaths,
+      EncodedSpecs specs) {
     return new AutoValue_SnapshotDescriptor.Builder()
         .setTableIdentifier(tableIdentifier)
         .setSnapshotId(snapshot.snapshotId())
         .setSnapshotJson(SnapshotParser.toJson(snapshot, false))
         .setReachable(reachable)
         .setStatisticsPaths(ImmutableList.copyOf(statisticsPaths))
-        .setCarriedSpecJson(specJson.build())
-        .setCarriedSchemaJson(schemaJson.build())
+        .setCarriedSpecJson(specs.specJson)
+        .setCarriedSchemaJson(specs.schemaJson)
         .build();
+  }
+
+  /** Carried partition specs, validated and encoded with {@link PartitionSpecJson}. */
+  private static final class EncodedSpecs {
+    private final Map<Integer, String> specJson;
+    private final Map<Integer, String> schemaJson;
+
+    private EncodedSpecs(Map<Integer, String> specJson, Map<Integer, String> schemaJson) {
+      this.specJson = specJson;
+      this.schemaJson = schemaJson;
+    }
+
+    /**
+     * Validates and encodes {@code carriedSpecs}.
+     *
+     * @param subject what the specs are carried for, such as {@code "snapshot 1"}, for messages
+     */
+    static EncodedSpecs encode(
+        boolean reachable, Map<Integer, PartitionSpec> carriedSpecs, String subject) {
+      checkArgument(
+          !reachable || carriedSpecs.isEmpty(),
+          "Partition specs are only carried for deletion candidates, but %s is reachable",
+          subject);
+      checkArgument(
+          reachable || !carriedSpecs.isEmpty(),
+          "Deletion candidate %s must carry the partition specs of its table metadata",
+          subject);
+      ImmutableMap.Builder<Integer, String> specJson = ImmutableMap.builder();
+      ImmutableMap.Builder<Integer, String> schemaJson = ImmutableMap.builder();
+      for (Map.Entry<Integer, PartitionSpec> entry : carriedSpecs.entrySet()) {
+        PartitionSpec spec = entry.getValue();
+        checkArgument(
+            spec.specId() == entry.getKey(),
+            "Partition spec %s carried for %s is keyed by spec ID %s",
+            spec.specId(),
+            subject,
+            entry.getKey());
+        specJson.put(spec.specId(), PartitionSpecJson.specJson(spec));
+        schemaJson.put(spec.specId(), PartitionSpecJson.schemaJson(spec));
+      }
+      return new EncodedSpecs(specJson.build(), schemaJson.build());
+    }
   }
 
   /** Returns the described snapshot. Its manifest list is read with the table's {@code FileIO}. */

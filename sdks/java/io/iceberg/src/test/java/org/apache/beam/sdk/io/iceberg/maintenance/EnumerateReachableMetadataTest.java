@@ -43,6 +43,7 @@ import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
@@ -562,11 +563,11 @@ public class EnumerateReachableMetadataTest {
       throws Exception {
     EnumerateReachableMetadata.DistinctManifests fn =
         new EnumerateReachableMetadata.DistinctManifests();
-    Coder<EnumerateReachableMetadata.DistinctManifests.Accumulator> coder =
+    Coder<Combine.Holder<ManifestDescriptor>> coder =
         fn.getAccumulatorCoder(
             CoderRegistry.createDefault(),
             SchemaRegistry.createDefault().getSchemaCoder(ManifestDescriptor.class));
-    List<EnumerateReachableMetadata.DistinctManifests.Accumulator> partials = new ArrayList<>();
+    List<Combine.Holder<ManifestDescriptor>> partials = new ArrayList<>();
     for (ManifestDescriptor reference : references) {
       partials.add(CoderUtils.clone(coder, fn.addInput(fn.createAccumulator(), reference)));
     }
