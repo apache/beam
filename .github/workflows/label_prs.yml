@@ -84,15 +84,7 @@ jobs:
             await readPrSignalEvent({ github, context, core });
 
       - name: Apply path-based labels
-        if: >-
-          (
-            github.event_name == 'workflow_dispatch' &&
-            inputs.pr_number != ''
-          ) ||
-          (
-            steps.signal.outputs.pr_number != '' &&
-            contains(fromJSON('["opened","synchronize","reopened"]'), steps.signal.outputs.action)
-          )
+        if: (steps.signal.outputs.pr_number || inputs.pr_number) != ''
         uses: actions/labeler@v4
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
