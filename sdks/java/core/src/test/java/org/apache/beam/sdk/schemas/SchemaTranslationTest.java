@@ -509,6 +509,7 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(DateTime.MILLIS))
           .add(FieldType.logicalType(DateTime.MICROS))
           .add(FieldType.logicalType(DateTime.NANOS))
+          .add(FieldType.logicalType(SqlTypes.VARIANT))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();
