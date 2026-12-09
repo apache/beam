@@ -681,6 +681,53 @@ class PerWindowInvokerSplitTest(unittest.TestCase):
         ))
     self.assertEqual(stop_index, 2)
 
+  def test_window_observing_whole_window_split_passes_unwrapped_element(self):
+    class ElementInspectingRestrictionProvider(RestrictionProvider):
+      def initial_restriction(self, element):
+        return OffsetRange(0, 10)
+
+      def create_tracker(self, restriction):
+        return OffsetRestrictionTracker(restriction)
+
+      def restriction_size(self, element, restriction):
+        return element['weight'] * restriction.size()
+
+    provider = ElementInspectingRestrictionProvider()
+    restriction = OffsetRange(0, 100)
+    tracker = provider.create_tracker(restriction)
+    tracker.try_claim(30)
+    element = {'weight': 2}
+    windowed_value = WindowedValue(
+        element, 57, (self.window1, self.window2, self.window3))
+
+    primaries, residuals, stop_index = PerWindowInvoker._try_split(
+        0.6,
+        0,
+        3,
+        windowed_value,
+        restriction,
+        self.watermark_estimator_state,
+        provider,
+        tracker,
+        self.watermark_estimator)
+
+    expected_value = ((element, (restriction, self.watermark_estimator_state)),
+                      200)
+    self.assertEqual([
+        SplitResultPrimary(
+            primary_value=WindowedValue(
+                expected_value, 57, (self.window1, self.window2)))
+    ],
+                     primaries)
+    self.assertEqual([
+        SplitResultResidual(
+            residual_value=WindowedValue(expected_value, 57, (self.window3, )),
+            current_watermark=None,
+            deferred_timestamp=None)
+    ],
+                     residuals)
+    self.assertEqual(stop_index, 2)
+
 
 if __name__ == '__main__':
   unittest.main()

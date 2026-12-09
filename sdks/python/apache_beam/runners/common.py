@@ -1216,7 +1216,7 @@ class PerWindowInvoker(DoFnInvoker):
     """
     def compute_whole_window_split(to_index, from_index):
       restriction_size = restriction_provider.restriction_size(
-          windowed_value, restriction)
+          windowed_value.value, restriction)
       if restriction_size < 0:
         raise ValueError(
             'Expected size >= 0 but received %s.' % restriction_size)
