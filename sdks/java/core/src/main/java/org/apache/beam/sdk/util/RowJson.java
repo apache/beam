@@ -271,11 +271,15 @@ public class RowJson {
         jsonParser.nextToken();
       }
       // Parse and convert the root object to Row as if it's a nested field with name 'root'
-      return (Row) extractJsonValue("root", rootRowType, jsonParser);
+      return (Row) extractJsonValue("root", rootRowType, jsonParser, deserializationContext);
     }
 
     private @Nullable Object extractJsonValue(
-        String fieldName, FieldType fieldType, JsonParser jsonParser) throws IOException {
+        String fieldName,
+        FieldType fieldType,
+        JsonParser jsonParser,
+        DeserializationContext context)
+        throws IOException {
       JsonToken token = jsonParser.currentToken();
       if (fieldType.getNullable()) {
         if (token == null) {
@@ -313,32 +317,35 @@ public class RowJson {
       TypeName typeName = fieldType.getTypeName();
       switch (typeName) {
         case ROW:
-          return jsonObjectToRow(fieldName, fieldType.getRowSchema(), jsonParser);
+          return jsonObjectToRow(fieldName, fieldType.getRowSchema(), jsonParser, context);
         case ARRAY:
         case ITERABLE:
-          return jsonArrayToList(fieldName, fieldType.getCollectionElementType(), jsonParser);
+          return jsonArrayToList(
+              fieldName, fieldType.getCollectionElementType(), jsonParser, context);
         case MAP:
-          return jsonObjectToMap(fieldName, fieldType.getMapValueType(), jsonParser);
+          return jsonObjectToMap(fieldName, fieldType.getMapValueType(), jsonParser, context);
         case LOGICAL_TYPE:
           Schema.LogicalType<Object, Object> logicalType =
               (Schema.LogicalType<Object, Object>) fieldType.getLogicalType();
           String identifier = logicalType.getIdentifier();
           if (SqlTypes.DATE.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(fieldName, typeName, jsonParser, DATE_EXTRACTOR);
+            return extractWithExtractor(fieldName, typeName, jsonParser, context, DATE_EXTRACTOR);
           } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(fieldName, typeName, jsonParser, TIME_EXTRACTOR);
+            return extractWithExtractor(fieldName, typeName, jsonParser, context, TIME_EXTRACTOR);
           } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(fieldName, typeName, jsonParser, LOCAL_DATETIME_EXTRACTOR);
+            return extractWithExtractor(
+                fieldName, typeName, jsonParser, context, LOCAL_DATETIME_EXTRACTOR);
           } else {
             return logicalType.toInputType(
-                extractJsonValue(fieldName, logicalType.getBaseType(), jsonParser));
+                extractJsonValue(fieldName, logicalType.getBaseType(), jsonParser, context));
           }
         default:
-          return extractJsonPrimitiveValue(fieldName, typeName, jsonParser);
+          return extractJsonPrimitiveValue(fieldName, typeName, jsonParser, context);
       }
     }
 
-    private Row jsonObjectToRow(String fieldName, Schema rowSchema, JsonParser jsonParser)
+    private Row jsonObjectToRow(
+        String fieldName, Schema rowSchema, JsonParser jsonParser, DeserializationContext context)
         throws IOException {
       if (jsonParser.currentToken() != JsonToken.START_OBJECT) {
         throw new UnsupportedRowJsonException(
@@ -360,7 +367,8 @@ public class RowJson {
           int index = rowSchema.indexOf(propertyName);
           Field schemaField = rowSchema.getField(index);
           fieldPresent[index] = true;
-          values[index] = extractJsonValue(propertyName, schemaField.getType(), jsonParser);
+          values[index] =
+              extractJsonValue(propertyName, schemaField.getType(), jsonParser, context);
         } else {
           jsonParser.skipChildren();
         }
@@ -384,7 +392,11 @@ public class RowJson {
       return Row.withSchema(rowSchema).addValues(Arrays.asList(values)).build();
     }
 
-    private Object jsonArrayToList(String fieldName, FieldType elementType, JsonParser jsonParser)
+    private Object jsonArrayToList(
+        String fieldName,
+        FieldType elementType,
+        JsonParser jsonParser,
+        DeserializationContext context)
         throws IOException {
       JsonToken token = jsonParser.currentToken();
       if (token != JsonToken.START_ARRAY) {
@@ -401,13 +413,17 @@ public class RowJson {
       String elementFieldName = fieldName + "[]";
       ImmutableList.Builder<Object> builder = ImmutableList.builder();
       do {
-        builder.add(extractJsonValue(elementFieldName, elementType, jsonParser));
+        builder.add(extractJsonValue(elementFieldName, elementType, jsonParser, context));
       } while (jsonParser.nextToken() != JsonToken.END_ARRAY);
       return builder.build();
     }
 
     private Map<String, Object> jsonObjectToMap(
-        String fieldName, FieldType mapValueType, JsonParser jsonParser) throws IOException {
+        String fieldName,
+        FieldType mapValueType,
+        JsonParser jsonParser,
+        DeserializationContext context)
+        throws IOException {
       JsonToken token = jsonParser.currentToken();
       if (token != JsonToken.START_OBJECT) {
         throw new UnsupportedRowJsonException(
@@ -422,23 +438,28 @@ public class RowJson {
         String key = jsonParser.currentName();
         jsonParser.nextToken();
         Object extractedValue =
-            extractJsonValue(fieldName + "['" + key + "']", mapValueType, jsonParser);
+            extractJsonValue(fieldName + "['" + key + "']", mapValueType, jsonParser, context);
         result.put(key, extractedValue);
       }
       return result;
     }
 
     private static Object extractJsonPrimitiveValue(
-        String fieldName, TypeName typeName, JsonParser jsonParser) throws IOException {
+        String fieldName, TypeName typeName, JsonParser jsonParser, DeserializationContext context)
+        throws IOException {
       return extractWithExtractor(
-          fieldName, typeName, jsonParser, JSON_VALUE_GETTERS.get(typeName));
+          fieldName, typeName, jsonParser, context, JSON_VALUE_GETTERS.get(typeName));
     }
 
     private static Object extractWithExtractor(
-        String fieldName, TypeName typeName, JsonParser jsonParser, ValueExtractor<?> extractor)
+        String fieldName,
+        TypeName typeName,
+        JsonParser jsonParser,
+        DeserializationContext context,
+        ValueExtractor<?> extractor)
         throws IOException {
       try {
-        return extractor.extractValue(jsonParser);
+        return extractor.extractValue(jsonParser, context);
       } catch (RuntimeException e) {
         throw new UnsupportedRowJsonException(
             "Unable to get value from field '"
