@@ -514,16 +514,21 @@ class BundleProcessorCache(object):
     # Reduce risks of concurrent modifications of the same protos
     # captured in bundle descriptor when the same bundle descriptor is used
     # in different instructions.
-    pbd = beam_fn_api_pb2.ProcessBundleDescriptor()
-    pbd.MergeFrom(self.fns[bundle_descriptor_id])
+    try:
+      pbd = beam_fn_api_pb2.ProcessBundleDescriptor()
+      pbd.MergeFrom(self.fns[bundle_descriptor_id])
 
-    processor = bundle_processor.BundleProcessor(
-        self.runner_capabilities,
-        pbd,
-        self.state_handler_factory.create_state_handler(
-            pbd.state_api_service_descriptor),
-        self.data_channel_factory,
-        self.data_sampler)
+      processor = bundle_processor.BundleProcessor(
+          self.runner_capabilities,
+          pbd,
+          self.state_handler_factory.create_state_handler(
+              pbd.state_api_service_descriptor),
+          self.data_channel_factory,
+          self.data_sampler)
+    except:
+      with self._lock:
+        self.processors_being_created.pop(instruction_id, None)
+      raise
     with self._lock:
       self.active_bundle_processors[
         instruction_id] = bundle_descriptor_id, processor
@@ -579,6 +584,7 @@ class BundleProcessorCache(object):
       self.failed_instruction_ids[instruction_id] = clean_exception
       while len(self.failed_instruction_ids) > MAX_FAILED_INSTRUCTIONS:
         self.failed_instruction_ids.popitem(last=False)
+      self.processors_being_created.pop(instruction_id, None)
       if instruction_id in self.active_bundle_processors:
         processor = self.active_bundle_processors.pop(instruction_id)[1]
 
