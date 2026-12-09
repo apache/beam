@@ -33,18 +33,23 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
+import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
+@SuppressWarnings("deprecation")
 public class VideoIntelligenceIT {
   @Rule public TestPipeline testPipeline = TestPipeline.create();
   private static final String VIDEO_URI =
       "gs://apache-beam-samples/advanced_analytics/video/gbikes_dinosaur.mp4";
   private List<Feature> featureList = Collections.singletonList(Feature.LABEL_DETECTION);
 
+  @Ignore(
+      "Cloud Video Intelligence API is deprecated and no longer accessible to the test project "
+          + "(https://github.com/apache/beam/issues/40084).")
   @Test
   public void annotateVideoFromURIWithContext() {
     VideoContext context =

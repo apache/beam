@@ -175,6 +175,7 @@
 
 ## Deprecations
 
+* (Java/Python) Deprecated the Google Cloud Video Intelligence transforms (`org.apache.beam.sdk.extensions.ml.VideoIntelligence` in Java and `apache_beam.ml.gcp.videointelligenceml.AnnotateVideo` / `AnnotateVideoWithContext` in Python), as the Google Cloud Video Intelligence API is deprecated and no longer generally available to projects without prior access ([#40084](https://github.com/apache/beam/issues/40084)).
 * X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Bugfixes

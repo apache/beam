@@ -48,6 +48,9 @@ def extract_entities_descriptions(response):
 
 
 @pytest.mark.it_postcommit
+@unittest.skip(
+    'Cloud Video Intelligence API is deprecated and no longer accessible to '
+    'the test project (https://github.com/apache/beam/issues/40084).')
 @unittest.skipIf(
     AnnotateVideoWithContext is None, 'GCP dependencies are not installed')
 class VideoIntelligenceMlTestIT(unittest.TestCase):
