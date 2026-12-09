@@ -196,6 +196,22 @@ test('resolveGeminiReviewPr: handles invalid inputs and unsupported events', asy
   assert.deepEqual(res3, { prNumber: '', shouldReview: false });
   assert.deepEqual(core3.outputs, { pr_number: '', should_review: 'false' });
 
+  for (const badNum of ['0', '99999999999999999999']) {
+    const c = makeCore();
+    const r = await resolveGeminiReviewPr({
+      github: {},
+      context: CONTEXT,
+      core: c,
+      env: {
+        EVENT_NAME: 'workflow_run',
+        PR_SIGNAL_PR_NUMBER: badNum,
+        PR_SIGNAL_ACTION: 'opened',
+      },
+    });
+    assert.deepEqual(r, { prNumber: '', shouldReview: false });
+    assert.deepEqual(c.outputs, { pr_number: '', should_review: 'false' });
+  }
+
   const core4 = makeCore();
   const res4 = await resolveGeminiReviewPr({
     github: {},

@@ -30,6 +30,14 @@ function isGeminiReview(review) {
   );
 }
 
+function isValidPrNumber(val) {
+  if (!/^[0-9]+$/.test(val)) {
+    return false;
+  }
+  const parsed = Number(val);
+  return Number.isSafeInteger(parsed) && parsed > 0;
+}
+
 /**
  * Resolves the target PR number and determines whether Gemini Enterprise Code
  * Review should run for the triggering event (`workflow_run`, `issue_comment`,
@@ -51,7 +59,7 @@ async function resolveGeminiReviewPr({
 
   if (eventName === 'issue_comment') {
     const issueNumber = (env.ISSUE_NUMBER || '').trim();
-    if (!/^[0-9]+$/.test(issueNumber)) {
+    if (!isValidPrNumber(issueNumber)) {
       core.setFailed(`Invalid issue number: ${issueNumber}`);
       return { prNumber: '', shouldReview: false };
     }
@@ -62,7 +70,7 @@ async function resolveGeminiReviewPr({
 
   if (eventName === 'workflow_dispatch') {
     const inputPr = (env.INPUT_PR || '').trim();
-    if (!/^[0-9]+$/.test(inputPr)) {
+    if (!isValidPrNumber(inputPr)) {
       core.setFailed(`Invalid pr_number input: ${inputPr}`);
       return { prNumber: '', shouldReview: false };
     }
@@ -76,7 +84,7 @@ async function resolveGeminiReviewPr({
     const action = (env.PR_SIGNAL_ACTION || '').trim();
     const isDraft = (env.PR_SIGNAL_DRAFT || '').trim() === 'true';
 
-    if (!/^[0-9]+$/.test(prNumber)) {
+    if (!isValidPrNumber(prNumber)) {
       core.info('No valid PR number from PR Signal artifact; skipping.');
       core.setOutput('pr_number', '');
       core.setOutput('should_review', 'false');
