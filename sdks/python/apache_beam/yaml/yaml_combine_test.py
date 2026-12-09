@@ -19,6 +19,8 @@ import logging
 import unittest
 
 import apache_beam as beam
+from apache_beam.options.pipeline_options import StandardOptions
+from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.yaml.yaml_combine import _SqlCombineTransform
@@ -145,6 +147,81 @@ class YamlCombineTest(unittest.TestCase):
             }, 'value': 'c'
         }})
     self.assertEqual(queries[-1], 'SELECT sum(c) as total_c FROM PCOLLECTION')
+
+  @unittest.skipIf(
+      TestPipeline().get_pipeline_options().view_as(StandardOptions).runner
+      is None,
+      'Do not run this test on precommit suites.')
+  def test_sql_with_keys(self):
+    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle')) as p:
+      elements = p | beam.Create(DATA)
+      result = elements | YamlTransform(
+          '''
+          type: Combine
+          config:
+            language: sql
+            group_by: a
+            combine:
+              total_c:
+                fn: sum
+                value: c
+          ''')
+      assert_that(
+          result | beam.Map(lambda x: beam.Row(**x._asdict())),
+          equal_to([
+              beam.Row(a='x', total_c=203),
+              beam.Row(a='y', total_c=207),
+          ]))
+
+  @unittest.skipIf(
+      TestPipeline().get_pipeline_options().view_as(StandardOptions).runner
+      is None,
+      'Do not run this test on precommit suites.')
+  def test_sql_no_keys(self):
+    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle')) as p:
+      elements = p | beam.Create(DATA)
+      result = elements | YamlTransform(
+          '''
+          type: Combine
+          config:
+            language: sql
+            group_by: []
+            combine:
+              total_c:
+                fn: sum
+                value: c
+          ''')
+      assert_that(
+          result | beam.Map(lambda x: beam.Row(**x._asdict())),
+          equal_to([
+              beam.Row(total_c=410),
+          ]))
+
+  @unittest.skipIf(
+      TestPipeline().get_pipeline_options().view_as(StandardOptions).runner
+      is None,
+      'Do not run this test on precommit suites.')
+  def test_sql_no_keys_omitted(self):
+    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle')) as p:
+      elements = p | beam.Create(DATA)
+      result = elements | YamlTransform(
+          '''
+          type: Combine
+          config:
+            language: sql
+            combine:
+              total_c:
+                fn: sum
+                value: c
+          ''')
+      assert_that(
+          result | beam.Map(lambda x: beam.Row(**x._asdict())),
+          equal_to([
+              beam.Row(total_c=410),
+          ]))
 
   def test_multiple_combines(self):
     with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
