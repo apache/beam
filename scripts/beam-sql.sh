@@ -392,6 +392,28 @@ fi
 # Create a unique key for the configuration to use in cache filenames.
 sorted_ios_str=$(printf "%s\n" "${IO_CONNECTORS[@]}" | sort | tr '\n' '-' | sed 's/-$//')
 CACHE_KEY="beam-${BEAM_VERSION}_runner-${BEAM_RUNNER}_ios-${sorted_ios_str}"
+# Include effective connector versions, including defaults. Older cache entries
+# cannot tell us which versions built them. Match the key used by `beam sql`.
+dependency_key=""
+for connector in iceberg delta; do
+  if [[ " ${IO_CONNECTORS[*]} " != *" ${connector} "* ]]; then
+    continue
+  fi
+  case "${connector}" in
+    iceberg) version_var=ICEBERG_VERSION; dependency_name=iceberg ;;
+    delta) version_var=BIGDATAOSS_GCS_CONNECTOR_VERSION; dependency_name=gcs ;;
+  esac
+  dependency_version=$(printf '%s' "${!version_var}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  if [[ ! "${dependency_version}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ || "${dependency_version}" == *..* ]]; then
+    echo "Error: invalid ${version_var}=${dependency_version}" >&2
+    exit 2
+  fi
+  printf -v "${version_var}" '%s' "${dependency_version}"
+  dependency_key="${dependency_key:+${dependency_key}+}${dependency_name}-${dependency_version}"
+done
+if [ -n "${dependency_key}" ]; then
+  CACHE_KEY="${CACHE_KEY}_deps-${dependency_key}"
+fi
 # The self-contained JAR from --uber-jar. Earlier versions of this script always built it.
 CACHE_FILE="${CACHE_DIR}/${CACHE_KEY}.jar"
 # Otherwise, the classpath of the shell's JARs in Maven's local repository.
