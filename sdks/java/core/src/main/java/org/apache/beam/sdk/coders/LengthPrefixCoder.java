@@ -28,9 +28,8 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicReferenceArray;
+import org.apache.beam.sdk.util.StripedObjectPool;
 import org.apache.beam.sdk.util.VarInt;
-import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A {@link Coder} which is able to take any existing coder and wrap it such that it is only invoked
@@ -41,100 +40,23 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class LengthPrefixCoder<T> extends StructuredCoder<T> {
 
-  static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
-  private static final int MIN_POOL_SLOTS = 8;
-  private static final int MAX_POOL_SLOTS = 64;
-  // Pad each slot to 16 references (64 bytes w/ compressed oops, 128 bytes w/o) so concurrent
-  // threads hitting adjacent stripes do not false-share a cache line.
-  private static final int SLOT_STRIDE = 16;
-  private static final int PROBE_ATTEMPTS = 4;
+  private static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
 
-  // Global striped pool sized to CPU cores rather than thread count so idle/IO-blocked threads
-  // retain zero buffers, total memory is strictly bounded (<= 64 * 64 KB = 4 MB JVM-wide), and
-  // no ThreadLocal -> ClassLoader retention cycle exists.
+  // Bounded core-sized striped pool so idle/IO-blocked threads retain zero buffers and JVM-wide
+  // pooled memory is capped at <= 64 * 64 KB = 4 MB without ThreadLocal -> ClassLoader retention.
   @VisibleForTesting
-  static final StripedBufferPool BUFFER_POOL =
-      new StripedBufferPool(computePoolSlots(Runtime.getRuntime().availableProcessors()));
+  static final StripedObjectPool<ReusableByteArrayOutputStream> BUFFER_POOL =
+      StripedObjectPool.coreSized(
+          ReusableByteArrayOutputStream::new,
+          bos -> {
+            if (bos.capacity() > MAX_POOLED_BUFFER_SIZE) {
+              return false;
+            }
+            bos.resetFast();
+            return true;
+          });
 
-  @VisibleForTesting
-  static int computePoolSlots(int availableProcessors) {
-    int target = Math.max(MIN_POOL_SLOTS, Math.min(MAX_POOL_SLOTS, availableProcessors * 2));
-    int powerOfTwo = Integer.highestOneBit(target - 1) << 1;
-    return Math.min(MAX_POOL_SLOTS, Math.max(MIN_POOL_SLOTS, powerOfTwo));
-  }
-
-  @VisibleForTesting
-  static final class StripedBufferPool {
-    private final int slotCount;
-    private final int slotMask;
-    private final AtomicReferenceArray<@Nullable ReusableByteArrayOutputStream> slots;
-
-    StripedBufferPool(int slotCount) {
-      if (slotCount <= 0 || (slotCount & (slotCount - 1)) != 0) {
-        throw new IllegalArgumentException(
-            "slotCount must be a positive power of two: " + slotCount);
-      }
-      this.slotCount = slotCount;
-      this.slotMask = slotCount - 1;
-      this.slots = new AtomicReferenceArray<>(slotCount * SLOT_STRIDE);
-    }
-
-    int slotCount() {
-      return slotCount;
-    }
-
-    int pooledCount() {
-      int count = 0;
-      for (int i = 0; i < slotCount; i++) {
-        if (slots.get(i * SLOT_STRIDE) != null) {
-          count++;
-        }
-      }
-      return count;
-    }
-
-    private int stripeStart() {
-      long id = Thread.currentThread().getId();
-      int hash = ((int) (id ^ (id >>> 32))) * 0x9e3779b9;
-      return (hash >>> 24) & slotMask;
-    }
-
-    ReusableByteArrayOutputStream acquire() {
-      int start = stripeStart();
-      int mask = slotMask;
-      int attempts = Math.min(PROBE_ATTEMPTS, slotCount);
-      for (int i = 0; i < attempts; i++) {
-        int idx = ((start + i) & mask) * SLOT_STRIDE;
-        if (slots.get(idx) != null) {
-          @Nullable ReusableByteArrayOutputStream buf = slots.getAndSet(idx, null);
-          if (buf != null) {
-            return buf;
-          }
-        }
-      }
-      return new ReusableByteArrayOutputStream();
-    }
-
-    void release(ReusableByteArrayOutputStream buf) {
-      if (buf.capacity() > MAX_POOLED_BUFFER_SIZE) {
-        return;
-      }
-      // Reset before publishing via CAS so the zeroed count happens-before the next acquirer.
-      buf.resetFast();
-      int start = stripeStart();
-      int mask = slotMask;
-      int attempts = Math.min(PROBE_ATTEMPTS, slotCount);
-      for (int i = 0; i < attempts; i++) {
-        int idx = ((start + i) & mask) * SLOT_STRIDE;
-        if (slots.get(idx) == null && slots.compareAndSet(idx, null, buf)) {
-          return;
-        }
-      }
-    }
-  }
-
-  @VisibleForTesting
-  static final class ReusableByteArrayOutputStream extends OutputStream {
+  private static final class ReusableByteArrayOutputStream extends OutputStream {
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private byte[] buf = new byte[256];

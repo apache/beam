@@ -20,7 +20,6 @@ package org.apache.beam.sdk.coders;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -33,10 +32,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -224,67 +220,6 @@ public class LengthPrefixCoderTest {
     // Next encode reuses the pooled buffer; stale bytes from the failed encode must not leak.
     byte[] encoded = CoderUtils.encodeToByteArray(coder, "ok");
     assertEquals("stale-prefix-ok", CoderUtils.decodeFromByteArray(coder, encoded));
-  }
-
-  @Test
-  public void testComputePoolSlotsBounds() {
-    assertEquals(8, LengthPrefixCoder.computePoolSlots(0));
-    assertEquals(8, LengthPrefixCoder.computePoolSlots(1));
-    assertEquals(8, LengthPrefixCoder.computePoolSlots(2));
-    assertEquals(8, LengthPrefixCoder.computePoolSlots(4));
-    assertEquals(16, LengthPrefixCoder.computePoolSlots(5));
-    assertEquals(16, LengthPrefixCoder.computePoolSlots(8));
-    assertEquals(32, LengthPrefixCoder.computePoolSlots(16));
-    assertEquals(64, LengthPrefixCoder.computePoolSlots(32));
-    assertEquals(64, LengthPrefixCoder.computePoolSlots(128));
-
-    assertThrows(IllegalArgumentException.class, () -> new LengthPrefixCoder.StripedBufferPool(0));
-    assertThrows(IllegalArgumentException.class, () -> new LengthPrefixCoder.StripedBufferPool(3));
-  }
-
-  @Test
-  public void testStripedPoolReuseNestingAndOversizedEviction() throws Exception {
-    LengthPrefixCoder.StripedBufferPool pool = new LengthPrefixCoder.StripedBufferPool(8);
-    assertEquals(8, pool.slotCount());
-    assertEquals(0, pool.pooledCount());
-
-    // Acquire, write, release, and re-acquire returns the same reset buffer.
-    LengthPrefixCoder.ReusableByteArrayOutputStream first = pool.acquire();
-    first.write(new byte[] {1, 2, 3}, 0, 3);
-    assertEquals(3, first.sizeFast());
-    pool.release(first);
-    assertEquals(1, pool.pooledCount());
-
-    LengthPrefixCoder.ReusableByteArrayOutputStream reused = pool.acquire();
-    assertSame(first, reused);
-    assertEquals(0, reused.sizeFast());
-    assertEquals(0, pool.pooledCount());
-
-    // Nested acquires beyond probe depth return distinct buffers and cap retained entries.
-    List<LengthPrefixCoder.ReusableByteArrayOutputStream> nested = new ArrayList<>();
-    nested.add(reused);
-    Set<LengthPrefixCoder.ReusableByteArrayOutputStream> unique =
-        Collections.newSetFromMap(new IdentityHashMap<>());
-    unique.add(reused);
-    for (int i = 0; i < 5; i++) {
-      LengthPrefixCoder.ReusableByteArrayOutputStream b = pool.acquire();
-      assertTrue(unique.add(b));
-      nested.add(b);
-    }
-    for (LengthPrefixCoder.ReusableByteArrayOutputStream b : nested) {
-      pool.release(b);
-    }
-    assertEquals(4, pool.pooledCount());
-
-    // Oversized buffer exceeding MAX_POOLED_BUFFER_SIZE is dropped rather than pooled.
-    LengthPrefixCoder.StripedBufferPool oversizedPool = new LengthPrefixCoder.StripedBufferPool(8);
-    LengthPrefixCoder.ReusableByteArrayOutputStream big = oversizedPool.acquire();
-    big.write(
-        new byte[LengthPrefixCoder.MAX_POOLED_BUFFER_SIZE + 1],
-        0,
-        LengthPrefixCoder.MAX_POOLED_BUFFER_SIZE + 1);
-    oversizedPool.release(big);
-    assertEquals(0, oversizedPool.pooledCount());
   }
 
   @Test
