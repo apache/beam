@@ -106,6 +106,8 @@
 
 ## Improvements
 
+* (Python) The GCP extra now permits `google-cloud-aiplatform` 2.x, enabling newer downstream Vertex AI evaluation dependencies ([#42099](https://github.com/apache/beam/issues/42099)).
+
 [comment]: # "generic improvements if not covered in following sections."
 
 ### New Feature
