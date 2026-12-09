@@ -383,6 +383,7 @@ public class RowWireCodecTest {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         int pos = RowWireCodec.packDecimal(bd, buf, 0, bos);
         RowWireCodec.flush(buf, pos, bos);
+        assertEquals(bos.size(), RowWireCodec.sizeOfDecimal(bd));
         assertEquals(
             bd, RowWireCodec.readDecimal(new ByteArrayInputStream(bos.toByteArray()), buf));
       }
@@ -591,6 +592,32 @@ public class RowWireCodecTest {
       assertEquals(
           doubles,
           RowWireCodec.readDoubleList(new ByteArrayInputStream(dblIterOut.toByteArray()), buf));
+
+      // Generic element collection / iterable codecs (Collection fast path + chunked Iterable).
+      assertThrows(
+          CoderException.class,
+          () ->
+              RowWireCodec.writeElementCollection(
+                  null, StringUtf8Coder.of(), new ByteArrayOutputStream()));
+      for (Collection<String> c : Arrays.asList(strs, strSet, Collections.<String>emptyList())) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        RowWireCodec.writeElementIterable(
+            c, StringUtf8Coder.of(), bos, IterableCoder.of(StringUtf8Coder.of()));
+        assertEquals(
+            new ArrayList<>(c),
+            RowWireCodec.readElementList(
+                new ByteArrayInputStream(bos.toByteArray()), StringUtf8Coder.of()));
+      }
+      ByteArrayOutputStream elemIterOut = new ByteArrayOutputStream();
+      RowWireCodec.writeElementIterable(
+          plainIterable(strs),
+          StringUtf8Coder.of(),
+          elemIterOut,
+          IterableCoder.of(StringUtf8Coder.of()));
+      assertEquals(
+          strs,
+          RowWireCodec.readElementList(
+              new ByteArrayInputStream(elemIterOut.toByteArray()), StringUtf8Coder.of()));
 
       // Non-zero terminator in chunked list throws IllegalStateException.
       ByteArrayOutputStream badChunked = new ByteArrayOutputStream();

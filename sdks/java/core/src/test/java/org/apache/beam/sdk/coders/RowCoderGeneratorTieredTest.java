@@ -181,7 +181,17 @@ public class RowCoderGeneratorTieredTest {
     }
   }
 
+  private static final Schema.Options STATIC_ENCODING_OPTIONS =
+      Schema.Options.builder()
+          .setOption("beam:option:row:static_encoding", FieldType.BOOLEAN, true)
+          .build();
+
   private static Schema buildSchema(int fieldCount, boolean nullable, boolean reversePositions) {
+    return buildSchema(fieldCount, nullable, reversePositions, false);
+  }
+
+  private static Schema buildSchema(
+      int fieldCount, boolean nullable, boolean reversePositions, boolean staticEncoding) {
     Schema.Builder builder = Schema.builder();
     for (int i = 0; i < fieldCount; i++) {
       FieldType ft = ALL_29_TYPES[i % ALL_29_TYPES.length];
@@ -189,6 +199,9 @@ public class RowCoderGeneratorTieredTest {
         ft = ft.withNullable(true);
       }
       builder.addField(Field.of("f" + i, ft));
+    }
+    if (staticEncoding) {
+      builder.setOptions(STATIC_ENCODING_OPTIONS);
     }
     Schema schema = builder.build();
     if (reversePositions) {
@@ -325,6 +338,98 @@ public class RowCoderGeneratorTieredTest {
   @Test
   public void testInterpretedTierAllFieldKindsAndHugeNullBitmap() throws Exception {
     verifyTier(1060); // > 1024 -> interpreted tier + huge (> 128 byte) null bitmap
+  }
+
+  @Test
+  public void testStaticEncodingAcrossAllTiers() throws Exception {
+    // 0-field static schema writes 0 bytes (no field count or null bitmap header).
+    Schema emptyStatic = Schema.builder().setOptions(STATIC_ENCODING_OPTIONS).build();
+    Coder<Row> emptyCoder = RowCoderGenerator.generate(emptyStatic);
+    Row emptyRow = Row.withSchema(emptyStatic).build();
+    byte[] emptyEncoded = CoderUtils.encodeToByteArray(emptyCoder, emptyRow);
+    assertEquals(0, emptyEncoded.length);
+    assertEquals(0, CoderUtils.decodeFromByteArray(emptyCoder, emptyEncoded).getFieldCount());
+    RecordingObserver emptyObs = new RecordingObserver();
+    emptyCoder.registerByteSizeObserver(emptyRow, emptyObs);
+    emptyObs.advance();
+    assertEquals(0L, emptyObs.total);
+
+    // Fixed-payload static schema hits fixedPayloadSize >= 0 with staticEncoding == true.
+    Schema fixedStatic =
+        Schema.builder()
+            .addByteField("b")
+            .addInt16Field("s")
+            .addFloatField("f")
+            .addDoubleField("d")
+            .addBooleanField("z")
+            .addDateTimeField("t")
+            .setOptions(STATIC_ENCODING_OPTIONS)
+            .build();
+    Coder<Row> fixedCoder = RowCoderGenerator.generate(fixedStatic);
+    Row fixedRow =
+        Row.withSchema(fixedStatic)
+            .addValues((byte) 1, (short) 2, 3.5f, 4.5d, true, Instant.ofEpochMilli(99L))
+            .build();
+    byte[] fixedBytes = CoderUtils.encodeToByteArray(fixedCoder, fixedRow);
+    assertEquals(24, fixedBytes.length); // 1 + 2 + 4 + 8 + 1 + 8, no header
+    assertEquals(fixedRow, CoderUtils.decodeFromByteArray(fixedCoder, fixedBytes));
+    RecordingObserver fixedObs = new RecordingObserver();
+    fixedCoder.registerByteSizeObserver(fixedRow, fixedObs);
+    fixedObs.advance();
+    assertEquals(24L, fixedObs.total);
+
+    // 70-field all-INT64 static schema covers chunked static decode with !needsDecodeScratch.
+    Schema.Builder int64StaticBuilder = Schema.builder().setOptions(STATIC_ENCODING_OPTIONS);
+    Object[] int64Vals = new Object[70];
+    for (int i = 0; i < 70; i++) {
+      int64StaticBuilder.addInt64Field("n" + i);
+      int64Vals[i] = i * 13L;
+    }
+    Schema int64Static = int64StaticBuilder.build();
+    Coder<Row> int64Coder = RowCoderGenerator.generate(int64Static);
+    Row int64Row = Row.attachValues(int64Static, int64Vals);
+    byte[] int64Bytes = CoderUtils.encodeToByteArray(int64Coder, int64Row);
+    assertRowMatches(
+        int64Static, int64Vals, CoderUtils.decodeFromByteArray(int64Coder, int64Bytes), 70);
+
+    // All 3 tiers (unrolled 29, chunked 135, interpreted 1060), both non-nullable and
+    // nullable-flagged (non-null values), forward and reversed positions, Storage and Getters.
+    for (int fieldCount : new int[] {ALL_29_TYPES.length, 135, 1060}) {
+      for (boolean nullable : new boolean[] {false, true}) {
+        for (boolean reversed : new boolean[] {false, true}) {
+          Schema staticSchema = buildSchema(fieldCount, nullable, reversed, true);
+          Schema normalSchema = buildSchema(fieldCount, nullable, reversed, false);
+          Coder<Row> staticCoder = RowCoderGenerator.generate(staticSchema);
+          Coder<Row> normalCoder = RowCoderGenerator.generate(normalSchema);
+          @Nullable Object[] vals = buildValues(fieldCount, 0);
+
+          Row storageRow = Row.attachValues(staticSchema, vals);
+          byte[] encodedStatic = CoderUtils.encodeToByteArray(staticCoder, storageRow);
+          byte[] encodedNormal =
+              CoderUtils.encodeToByteArray(normalCoder, Row.attachValues(normalSchema, vals));
+          // Static encoding omits VarInt(fieldCount) + 1-byte empty null bitmap.
+          assertEquals(
+              encodedNormal.length - VarInt.getLength(fieldCount) - 1, encodedStatic.length);
+          assertRowMatches(
+              staticSchema,
+              vals,
+              CoderUtils.decodeFromByteArray(staticCoder, encodedStatic),
+              fieldCount);
+
+          RecordingObserver obs = new RecordingObserver();
+          staticCoder.registerByteSizeObserver(storageRow, obs);
+          obs.advance();
+          assertEquals(encodedStatic.length, obs.total);
+
+          Row getterRow = asRowWithGetters(staticSchema, vals);
+          assertArrayEquals(encodedStatic, CoderUtils.encodeToByteArray(staticCoder, getterRow));
+          RecordingObserver gObs = new RecordingObserver();
+          staticCoder.registerByteSizeObserver(getterRow, gObs);
+          gObs.advance();
+          assertEquals(encodedStatic.length, gObs.total);
+        }
+      }
+    }
   }
 
   @Test
