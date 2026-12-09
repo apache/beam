@@ -19,6 +19,8 @@ package org.apache.beam.sdk.io.iceberg.cdc;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,8 +34,6 @@ import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.ReadUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.iceberg.Accessor;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -54,6 +54,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.ParquetMetricsRowGroupFilter;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.NaNUtil;
@@ -565,6 +566,8 @@ public final class CdcReadUtils {
     if (set.size() > IN_PREDICATE_LIMIT) {
       return EqualityPushdownResult.notApplicable(preloadedSets);
     }
+    // Iceberg reads a Long literal on a nanos column as micros
+    boolean nanos = field.type().typeId() == Type.TypeID.TIMESTAMP_NANO;
     List<Object> values = new ArrayList<>(set.size());
     for (StructLike s : set) {
       @Nullable Object v = accessor.get(s);
@@ -572,7 +575,7 @@ public final class CdcReadUtils {
         // IN-expressions can't match nulls or NaNs. pushing down would drop those deletions.
         return EqualityPushdownResult.notApplicable(preloadedSets);
       }
-      values.add(v);
+      values.add(nanos ? Expressions.nanos((Long) v) : v);
     }
     if (values.isEmpty()) {
       return EqualityPushdownResult.notApplicable(preloadedSets);

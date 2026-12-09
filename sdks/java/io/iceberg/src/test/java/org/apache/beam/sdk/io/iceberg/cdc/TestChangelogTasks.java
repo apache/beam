@@ -17,10 +17,10 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc;
 
+import com.google.common.collect.ImmutableList;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;

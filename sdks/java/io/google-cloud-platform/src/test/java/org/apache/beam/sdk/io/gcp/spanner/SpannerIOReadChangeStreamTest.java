@@ -18,11 +18,18 @@
 package org.apache.beam.sdk.io.gcp.spanner;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -30,20 +37,28 @@ import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.StatusCode.Code;
 import com.google.auth.Credentials;
 import com.google.cloud.Timestamp;
+import com.google.cloud.spanner.DatabaseAdminClient;
 import com.google.cloud.spanner.DatabaseClient;
 import com.google.cloud.spanner.Dialect;
 import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.cloud.spanner.ReadOnlyTransaction;
 import com.google.cloud.spanner.ResultSet;
 import com.google.cloud.spanner.Statement;
+import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.extensions.gcp.auth.TestCredential;
 import org.apache.beam.sdk.extensions.gcp.options.GcpOptions;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.MetadataSpannerConfigFactory;
+import org.apache.beam.sdk.io.gcp.spanner.changestreams.dao.DaoFactory;
+import org.apache.beam.sdk.io.gcp.spanner.changestreams.dao.PartitionMetadataTableNames;
+import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.testing.TestPipeline;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
+import org.apache.beam.sdk.util.SerializableUtils;
+import org.joda.time.Duration;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -54,6 +69,8 @@ import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
 import org.junit.runners.Parameterized.Parameters;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 @RunWith(Enclosed.class)
 public class SpannerIOReadChangeStreamTest {
@@ -377,6 +394,272 @@ public class SpannerIOReadChangeStreamTest {
 
       // The method should log the error and rethrow the exception
       SpannerIO.isMutableChangeStream(databaseClient, Dialect.GOOGLE_STANDARD_SQL, "test-stream");
+    }
+  }
+
+  /** Exercises metadata configuration through expansion, before any worker is run. */
+  @RunWith(JUnit4.class)
+  public static class MetadataProjectTests {
+    private SpannerIO.ReadChangeStream reader() {
+      return SpannerIO.readChangeStream()
+          .withSpannerConfig(
+              SpannerConfig.create()
+                  .withProjectId(TEST_PROJECT)
+                  .withInstanceId(TEST_INSTANCE)
+                  .withDatabaseId(TEST_DATABASE)
+                  .withCredentials(new TestCredential()));
+    }
+
+    @Test
+    public void testDefaultAndSameProject() {
+      assertRouting(reader(), TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+      SpannerIO.ReadChangeStream sameConfig = reader();
+      sameConfig =
+          sameConfig.withSpannerConfig(
+              sameConfig.getSpannerConfig().withCommitDeadline(Duration.standardSeconds(60)));
+      assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+      assertRouting(
+          reader().withMetadataDatabase(TEST_METADATA_DATABASE),
+          TEST_PROJECT,
+          TEST_INSTANCE,
+          TEST_METADATA_DATABASE);
+      assertRouting(
+          reader()
+              .withMetadataProjectId(TEST_PROJECT)
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE),
+          TEST_PROJECT,
+          TEST_INSTANCE,
+          TEST_DATABASE);
+    }
+
+    @Test
+    public void testCrossProjectAndSetterOrdering() {
+      SpannerIO.ReadChangeStream original = reader();
+      SpannerIO.ReadChangeStream metadataFirst =
+          original
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE)
+              .withProjectId("source-project");
+      SpannerIO.ReadChangeStream sourceFirst =
+          original
+              .withProjectId("source-project")
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE);
+      assertEquals(metadataFirst.getSpannerConfig(), sourceFirst.getSpannerConfig());
+      assertEquals(TEST_PROJECT, original.getSpannerConfig().getProjectId().get());
+      assertNull(original.getMetadataProjectId());
+      assertRouting(metadataFirst, "metadata-project", TEST_INSTANCE, TEST_DATABASE);
+      assertRouting(sourceFirst, "metadata-project", TEST_INSTANCE, TEST_DATABASE);
+    }
+
+    @Test
+    public void testMetadataIdsPolicyAndSerialization() {
+      RetrySettings retry =
+          RetrySettings.newBuilder()
+              .setTotalTimeout(org.threeten.bp.Duration.ofMinutes(10))
+              .build();
+      SpannerIO.ReadChangeStream original = reader();
+      SpannerConfig source =
+          original
+              .getSpannerConfig()
+              .withDatabaseRole(StaticValueProvider.of("source-role"))
+              .withCommitDeadline(Duration.standardSeconds(123))
+              .withCommitRetrySettings(retry)
+              .withExecuteStreamingSqlRetrySettings(retry)
+              .withRetryableCodes(ImmutableSet.of(Code.UNAVAILABLE));
+      SpannerIO.ReadChangeStream configured =
+          original
+              .withSpannerConfig(source)
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_METADATA_INSTANCE)
+              .withMetadataDatabase(TEST_METADATA_DATABASE);
+      SpannerIO.ReadChangeStream copy = SerializableUtils.clone(configured);
+      assertEquals("metadata-project", copy.getMetadataProjectId());
+      // PTransform intentionally does not restore superclass state during serialization.
+      // Restore application-only hints through its public API to exercise the cloned configuration.
+      copy.setResourceHints(configured.getResourceHints());
+      SpannerConfig metadata =
+          assertRouting(copy, "metadata-project", TEST_METADATA_INSTANCE, TEST_METADATA_DATABASE);
+      assertEquals(copy.getSpannerConfig().getCredentials().get(), metadata.getCredentials().get());
+      assertEquals(retry, metadata.getCommitRetrySettings());
+      assertEquals(retry, metadata.getExecuteStreamingSqlRetrySettings());
+      assertEquals(source.getRetryableCodes(), metadata.getRetryableCodes());
+      assertEquals(Duration.standardSeconds(60), metadata.getCommitDeadline().get());
+      assertNull(metadata.getDatabaseRole());
+      assertEquals("source-role", source.getDatabaseRole().get());
+      assertEquals(Duration.standardSeconds(123), source.getCommitDeadline().get());
+    }
+
+    @Test
+    public void testClearProject() {
+      assertRouting(
+          reader().withMetadataProjectId("metadata-project").withMetadataProjectId(null),
+          TEST_PROJECT,
+          TEST_INSTANCE,
+          TEST_DATABASE);
+    }
+
+    @Test
+    public void testMetadataInstanceStillRequiresDatabase() {
+      for (SpannerIO.ReadChangeStream base :
+          Arrays.asList(
+              reader(),
+              reader().withMetadataProjectId("metadata-project").withMetadataProjectId(null))) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> Pipeline.create().apply(base.withMetadataInstance(TEST_METADATA_INSTANCE)));
+        assertEquals(
+            "SpannerIO.readChangeStream() requires the metadata database to be set if metadata instance is set.",
+            error.getMessage());
+      }
+    }
+
+    @Test
+    public void testMetadataProjectRequiresInstanceAndDatabase() {
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class)) {
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenThrow(new AssertionError("Metadata validation must precede client construction"));
+        for (String project : Arrays.asList("metadata-project", TEST_PROJECT)) {
+          SpannerIO.ReadChangeStream base = reader().withMetadataProjectId(project);
+          for (SpannerIO.ReadChangeStream incomplete :
+              Arrays.asList(
+                  base,
+                  base.withMetadataInstance(TEST_METADATA_INSTANCE),
+                  base.withMetadataDatabase(TEST_METADATA_DATABASE))) {
+            IllegalArgumentException error =
+                assertThrows(
+                    IllegalArgumentException.class, () -> Pipeline.create().apply(incomplete));
+            assertEquals(
+                "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.",
+                error.getMessage());
+          }
+        }
+      }
+    }
+
+    @Test
+    public void testDaoFactoryRoutesMetadataSeparately() {
+      SpannerIO.ReadChangeStream reader =
+          reader()
+              .withMetadataProjectId("metadata-project")
+              .withMetadataInstance(TEST_INSTANCE)
+              .withMetadataDatabase(TEST_DATABASE);
+      SpannerConfig metadata =
+          assertRouting(reader, "metadata-project", TEST_INSTANCE, TEST_DATABASE);
+      SpannerConfig source = reader.buildChangeStreamSpannerConfig();
+      SpannerAccessor sourceAccessor = mock(SpannerAccessor.class);
+      SpannerAccessor metadataAccessor = mock(SpannerAccessor.class);
+      when(sourceAccessor.getDatabaseClient()).thenReturn(mock(DatabaseClient.class));
+      when(metadataAccessor.getDatabaseClient()).thenReturn(mock(DatabaseClient.class));
+      when(metadataAccessor.getDatabaseAdminClient()).thenReturn(mock(DatabaseAdminClient.class));
+      DaoFactory factory =
+          new DaoFactory(
+              source,
+              TEST_CHANGE_STREAM,
+              null,
+              metadata,
+              PartitionMetadataTableNames.fromExistingTable(TEST_DATABASE, TEST_METADATA_TABLE),
+              RpcPriority.HIGH,
+              "job",
+              Dialect.GOOGLE_STANDARD_SQL,
+              Dialect.POSTGRESQL,
+              false);
+      factory = SerializableUtils.clone(factory);
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class)) {
+        accessors
+            .when(
+                () ->
+                    SpannerAccessor.getOrCreate(
+                        argThat(config -> TEST_PROJECT.equals(config.getProjectId().get())), any()))
+            .thenReturn(sourceAccessor);
+        accessors
+            .when(
+                () ->
+                    SpannerAccessor.getOrCreate(
+                        argThat(config -> "metadata-project".equals(config.getProjectId().get())),
+                        any()))
+            .thenReturn(metadataAccessor);
+        assertNotNull(factory.getChangeStreamDao());
+        assertNotNull(factory.getPartitionMetadataDao());
+        assertNotNull(factory.getPartitionMetadataAdminDao());
+        accessors.verify(
+            () ->
+                SpannerAccessor.getOrCreate(
+                    argThat(config -> "metadata-project".equals(config.getProjectId().get())),
+                    any()),
+            atLeastOnce());
+        accessors.verify(
+            () ->
+                SpannerAccessor.getOrCreate(
+                    argThat(config -> TEST_PROJECT.equals(config.getProjectId().get())), any()));
+        verify(metadataAccessor).getDatabaseAdminClient();
+      }
+    }
+
+    private SpannerConfig assertRouting(
+        SpannerIO.ReadChangeStream reader, String project, String instance, String database) {
+      SpannerAccessor sourceAccessor = mock(SpannerAccessor.class);
+      SpannerAccessor metadataAccessor = mock(SpannerAccessor.class);
+      DatabaseClient sourceClient = mock(DatabaseClient.class);
+      DatabaseClient metadataClient = mock(DatabaseClient.class);
+      when(sourceAccessor.getDatabaseClient()).thenReturn(sourceClient);
+      when(metadataAccessor.getDatabaseClient()).thenReturn(metadataClient);
+      when(sourceClient.getDialect()).thenReturn(Dialect.GOOGLE_STANDARD_SQL);
+      when(metadataClient.getDialect()).thenReturn(Dialect.POSTGRESQL);
+      ReadOnlyTransaction tx = mock(ReadOnlyTransaction.class);
+      ResultSet result = mock(ResultSet.class);
+      when(sourceClient.readOnlyTransaction()).thenReturn(tx);
+      when(tx.executeQuery(any(Statement.class))).thenReturn(result);
+      AtomicReference<List<?>> arguments = new AtomicReference<>();
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class);
+          MockedConstruction<DaoFactory> factories =
+              mockConstruction(
+                  DaoFactory.class, (mock, context) -> arguments.set(context.arguments()))) {
+        SpannerConfig expectedSource = reader.buildChangeStreamSpannerConfig();
+        SpannerConfig expectedMetadata =
+            MetadataSpannerConfigFactory.create(expectedSource, instance, database)
+                .withProjectId(project);
+        boolean sharedConfig = expectedSource.equals(expectedMetadata);
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenAnswer(
+                invocation -> {
+                  SpannerConfig config = invocation.getArgument(0);
+                  if (config.equals(expectedSource)) {
+                    return sourceAccessor;
+                  }
+                  if (config.equals(expectedMetadata)) {
+                    return metadataAccessor;
+                  }
+                  throw new AssertionError("Unexpected Spanner configuration: " + config);
+                });
+        Pipeline.create().apply(reader);
+        assertEquals(1, factories.constructed().size());
+        List<?> args = arguments.get();
+        SpannerConfig source = (SpannerConfig) args.get(0);
+        SpannerConfig metadata = (SpannerConfig) args.get(3);
+        assertEquals(reader.getSpannerConfig().getProjectId().get(), source.getProjectId().get());
+        assertEquals(project, metadata.getProjectId().get());
+        assertEquals(instance, metadata.getInstanceId().get());
+        assertEquals(database, metadata.getDatabaseId().get());
+        assertEquals(Dialect.GOOGLE_STANDARD_SQL, args.get(7));
+        assertEquals(sharedConfig ? Dialect.GOOGLE_STANDARD_SQL : Dialect.POSTGRESQL, args.get(8));
+        // This exact effective config was used for dialect detection before DaoFactory existed.
+        accessors.verify(
+            () -> SpannerAccessor.getOrCreate(eq(expectedSource), any()), atLeastOnce());
+        accessors.verify(
+            () -> SpannerAccessor.getOrCreate(eq(expectedMetadata), any()), atLeastOnce());
+        verify(sourceClient, atLeastOnce()).getDialect();
+        if (!sharedConfig) {
+          verify(metadataClient).getDialect();
+        }
+        return metadata;
+      }
     }
   }
 }

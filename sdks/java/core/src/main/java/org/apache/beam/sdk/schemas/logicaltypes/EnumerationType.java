@@ -19,6 +19,8 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
+import com.google.common.collect.BiMap;
+import com.google.common.collect.ImmutableBiMap;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -31,8 +33,6 @@ import java.util.stream.IntStream;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType.Value;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.BiMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableBiMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** This {@link LogicalType} represent an enumeration over a fixed set of values. */
