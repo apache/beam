@@ -79,7 +79,7 @@ The `CHANGES` function reads `orders` as a stream of changes, starting at snapsh
 `'streaming' = true` keeps the stream reading continuously as new snapshots are observed.
 
 On the write side, `'mode' = 'merge-on-read'` turns on the CDC sink, which applies each change to
-`orders_mirror` by primary key, in 15-second commit windows.
+`orders_mirror` by primary key, in 5-second commit windows.
 
 The [Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/) walks through a full
 step-by-step example.
