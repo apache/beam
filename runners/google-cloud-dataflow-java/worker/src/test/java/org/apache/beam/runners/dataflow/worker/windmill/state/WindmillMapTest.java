@@ -327,6 +327,49 @@ public class WindmillMapTest {
   }
 
   /**
+   * Tests that {@link WindmillMap#getOrDefault} returns {@code defaultValue} on repeated lookups.
+   */
+  @Test
+  public void testGetOrDefaultReturnsDefaultValueOnRepeatedRead() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key1 = "key1";
+    SettableFuture<Integer> future = SettableFuture.create();
+    when(mockReader.valueFuture(
+            protoKey(key1, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(future);
+    future.set(null);
+
+    // 1st read: returns defaultValue 99
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault(key1, 99).read());
+
+    // 2nd read: key is now in negativeCache, must still return defaultValue 99
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault(key1, 99).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#getOrDefault} returns {@code defaultValue} after remove and
+   * clear.
+   */
+  @Test
+  public void testGetOrDefaultReturnsDefaultValueAfterRemoveAndClear() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    // After remove:
+    mapState.put("key2", 1);
+    mapState.remove("key2");
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault("key2", 99).read());
+
+    // After clear:
+    mapState.clear();
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault("key3", 99).read());
+  }
+
+  /**
    * Tests that {@link WindmillMap#entries} does not resurrect locally deleted entries when the
    * response from Windmill storage is {@link org.apache.beam.sdk.util.Weighted}.
    */
