@@ -222,7 +222,7 @@ test('approvePrSignal: approves when head_sha matches master trustedSignalHash (
   });
 });
 
-test('approvePrSignal: approves older unmodified fork (head blob matches merge base) and pre-signal fork (both 404)', async () => {
+test('approvePrSignal: approves older unmodified fork (head blob matches merge base) and fails closed on 404', async () => {
   await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
     const approvedIds = [];
     const baseRun = {
@@ -235,7 +235,7 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
     };
     const pulls = [{ number: 41900, base: { ref: 'master' }, head: { sha: SHA_1 } }];
 
-    // Case 1: older master revision unmodified at head_sha
+    // Case 1: older master revision unmodified at head_sha -> approved
     const gh1 = makeApproveGithub({
       approvedIds,
       pulls,
@@ -255,7 +255,8 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
     });
     assert.deepEqual(res1, { approved: [9010], skipped: [] });
 
-    // Case 2: fork branched before pr_signal.yml existed on master (both 404)
+    // Case 2: 404 at head_sha (including forks predating pr_signal.yml) -> fails closed
+    const core2 = makeCore();
     const gh2 = makeApproveGithub({
       approvedIds,
       pulls,
@@ -267,11 +268,12 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
     const res2 = await approvePrSignal({
       github: gh2,
       context: CONTEXT,
-      core: makeCore(),
+      core: core2,
       trustedWorkflowPath,
     });
-    assert.deepEqual(res2, { approved: [9011], skipped: [] });
-    assert.deepEqual(approvedIds, [9010, 9011]);
+    assert.deepEqual(res2, { approved: [], skipped: [9011] });
+    assert.equal(core2.warnings.length, 1);
+    assert.deepEqual(approvedIds, [9010]);
   });
 });
 
@@ -394,7 +396,9 @@ test('approvePrSignal: fails closed on compareCommitsWithBasehead or non-404 get
         pulls,
         runs: [run],
         getContentImpl: async ({ ref }) => {
-          if (ref === SHA_1) throw notFoundError();
+          if (ref === SHA_1) {
+            return fileResp(OLD_MASTER_CONTENT, BLOB_SHA_OLD_MASTER);
+          }
           const err = new Error('Gateway Timeout');
           err.status = 504;
           throw err;
