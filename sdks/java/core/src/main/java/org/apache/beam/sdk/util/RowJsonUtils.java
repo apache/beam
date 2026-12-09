@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.values.Row;
@@ -148,9 +149,7 @@ public class RowJsonUtils {
       throw new UnsupportedRowJsonException("Unable to parse Row", jsonException);
     } catch (IOException e) {
       throw new IllegalArgumentException(
-          "Unable to parse json object: "
-              + new String(jsonBytes, java.nio.charset.StandardCharsets.UTF_8),
-          e);
+          "Unable to parse json object: " + new String(jsonBytes, StandardCharsets.UTF_8), e);
     }
   }
 

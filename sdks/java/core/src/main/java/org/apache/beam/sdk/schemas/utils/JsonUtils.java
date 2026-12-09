@@ -320,7 +320,7 @@ public class JsonUtils {
 
   private abstract static class JsonToRowFn<T> extends SimpleFunction<T, Row> {
     final Schema beamSchema;
-    transient ObjectMapper objectMapper;
+    transient volatile ObjectMapper objectMapper;
 
     private JsonToRowFn(Schema beamSchema) {
       this.beamSchema = beamSchema;
@@ -339,7 +339,7 @@ public class JsonUtils {
 
   private abstract static class RowToJsonFn<T> extends SimpleFunction<Row, T> {
     final Schema beamSchema;
-    transient ObjectMapper objectMapper;
+    transient volatile ObjectMapper objectMapper;
 
     private RowToJsonFn(Schema beamSchema) {
       this.beamSchema = beamSchema;
