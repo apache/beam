@@ -111,7 +111,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.should_review == 'true'
     concurrency:
-      group: gemini-code-review-${{ github.event_name }}-${{ needs.resolve.outputs.pr_number }}
+      group: gemini-code-review-pr-${{ needs.resolve.outputs.pr_number }}
       cancel-in-progress: true
     runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 30

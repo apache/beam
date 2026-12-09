@@ -48,7 +48,7 @@ test('resolveGeminiReviewPr: issue_comment and workflow_dispatch enable review d
     env: { EVENT_NAME: 'issue_comment', ISSUE_NUMBER: '41860' },
   });
   assert.deepEqual(res1, { prNumber: '41860', shouldReview: true });
-  assert.equal(core1.outputs.should_review, 'true');
+  assert.deepEqual(core1.outputs, { pr_number: '41860', should_review: 'true' });
 
   const core2 = makeCore();
   const res2 = await resolveGeminiReviewPr({
@@ -58,7 +58,7 @@ test('resolveGeminiReviewPr: issue_comment and workflow_dispatch enable review d
     env: { EVENT_NAME: 'workflow_dispatch', INPUT_PR: '41893' },
   });
   assert.deepEqual(res2, { prNumber: '41893', shouldReview: true });
-  assert.equal(core2.outputs.should_review, 'true');
+  assert.deepEqual(core2.outputs, { pr_number: '41893', should_review: 'true' });
 });
 
 test('resolveGeminiReviewPr: workflow_run skips synchronize and draft PRs without API calls', async () => {
@@ -75,6 +75,7 @@ test('resolveGeminiReviewPr: workflow_run skips synchronize and draft PRs withou
     },
   });
   assert.deepEqual(res1, { prNumber: '101', shouldReview: false });
+  assert.deepEqual(core1.outputs, { pr_number: '101', should_review: 'false' });
 
   const core2 = makeCore();
   const res2 = await resolveGeminiReviewPr({
@@ -89,6 +90,7 @@ test('resolveGeminiReviewPr: workflow_run skips synchronize and draft PRs withou
     },
   });
   assert.deepEqual(res2, { prNumber: '102', shouldReview: false });
+  assert.deepEqual(core2.outputs, { pr_number: '102', should_review: 'false' });
 });
 
 test('resolveGeminiReviewPr: workflow_run enables opened and reopened non-draft PRs', async () => {
@@ -106,6 +108,7 @@ test('resolveGeminiReviewPr: workflow_run enables opened and reopened non-draft 
       },
     });
     assert.deepEqual(res, { prNumber: '103', shouldReview: true });
+    assert.deepEqual(core.outputs, { pr_number: '103', should_review: 'true' });
   }
 });
 
@@ -133,6 +136,7 @@ test('resolveGeminiReviewPr: workflow_run skips ready_for_review if already revi
     },
   });
   assert.deepEqual(res, { prNumber: '104', shouldReview: false });
+  assert.deepEqual(core.outputs, { pr_number: '104', should_review: 'false' });
 });
 
 test('resolveGeminiReviewPr: workflow_run reviews ready_for_review if not reviewed in draft', async () => {
@@ -154,4 +158,51 @@ test('resolveGeminiReviewPr: workflow_run reviews ready_for_review if not review
     },
   });
   assert.deepEqual(res, { prNumber: '105', shouldReview: true });
+  assert.deepEqual(core.outputs, { pr_number: '105', should_review: 'true' });
+});
+
+test('resolveGeminiReviewPr: handles invalid inputs and unsupported events', async () => {
+  const core1 = makeCore();
+  const res1 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core1,
+    env: { EVENT_NAME: 'issue_comment', ISSUE_NUMBER: 'abc' },
+  });
+  assert.deepEqual(res1, { prNumber: '', shouldReview: false });
+  assert.equal(core1.failed.length, 1);
+
+  const core2 = makeCore();
+  const res2 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core2,
+    env: { EVENT_NAME: 'workflow_dispatch', INPUT_PR: '' },
+  });
+  assert.deepEqual(res2, { prNumber: '', shouldReview: false });
+  assert.equal(core2.failed.length, 1);
+
+  const core3 = makeCore();
+  const res3 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core3,
+    env: {
+      EVENT_NAME: 'workflow_run',
+      PR_SIGNAL_PR_NUMBER: 'not-a-number',
+      PR_SIGNAL_ACTION: 'opened',
+    },
+  });
+  assert.deepEqual(res3, { prNumber: '', shouldReview: false });
+  assert.deepEqual(core3.outputs, { pr_number: '', should_review: 'false' });
+
+  const core4 = makeCore();
+  const res4 = await resolveGeminiReviewPr({
+    github: {},
+    context: CONTEXT,
+    core: core4,
+    env: { EVENT_NAME: 'schedule' },
+  });
+  assert.deepEqual(res4, { prNumber: '', shouldReview: false });
+  assert.deepEqual(core4.outputs, { pr_number: '', should_review: 'false' });
 });
