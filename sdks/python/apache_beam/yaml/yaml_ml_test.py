@@ -77,6 +77,12 @@ class _FakeOpenAI:
 
   def _create_embeddings(self, **kwargs):
     _FakeOpenAI.requests.append(kwargs)
+    if kwargs.get('encoding_format') == 'base64':
+      return types.SimpleNamespace(
+          data=[
+              types.SimpleNamespace(index=i, embedding='AAAAAA==')
+              for i in range(len(kwargs['input']))
+          ])
     return types.SimpleNamespace(
         data=[
             types.SimpleNamespace(index=i, embedding=[float(len(text)), 0.5])
@@ -424,6 +430,93 @@ class OpenAIModelHandlerTest(unittest.TestCase):
     self.assertTrue(_FakeOpenAI.clients)
     for client in _FakeOpenAI.clients:
       self.assertNotIn('api_key', client.kwargs)
+
+  def test_base_url_without_api_key_secret(self):
+    with _fake_openai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {question: "What is Beam?"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: OpenAIModelHandler
+                    config:
+                      request_type: chat_completion
+                      model_name: my-model
+                      base_url: http://my-vllm-server:8000/v1
+                      preprocess:
+                        callable: 'lambda row: row.question'
+            ''')
+        assert_that(
+            result | beam.Map(lambda row: row.inference),
+            equal_to(['my-model: What is Beam?']))
+    # A placeholder API key is used for servers that do not require
+    # authentication, as the OpenAI client requires an API key.
+    self.assertTrue(_FakeOpenAI.clients)
+    self.assertEqual({(client.kwargs['api_key'], client.kwargs['base_url'])
+                      for client in _FakeOpenAI.clients},
+                     {('EMPTY', 'http://my-vllm-server:8000/v1')})
+
+  def test_empty_postprocess_uses_default(self):
+    with _fake_openai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {question: "What is Beam?"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: OpenAIModelHandler
+                    config:
+                      request_type: chat_completion
+                      model_name: gpt-4o-mini
+                      preprocess:
+                        callable: 'lambda row: row.question'
+                      postprocess: {}
+            ''')
+        # An empty postprocess is treated as not set, so the default
+        # postprocess function, and its output type, are used.
+        self.assertIn(('inference', Optional[str]),
+                      named_fields_from_element_type(result.element_type))
+        assert_that(
+            result | beam.Map(lambda row: row.inference),
+            equal_to(['gpt-4o-mini: What is Beam?']))
+
+  def test_embedding_encoded_as_string(self):
+    with self.assertRaisesRegex(Exception, 'embedding encoded as a string'):
+      with _fake_openai_module():
+        with beam.Pipeline(options=_ml_options()) as p:
+          _ = p | YamlTransform(
+              '''
+              type: chain
+              transforms:
+                - type: Create
+                  config:
+                    elements:
+                      - {text: "Hello"}
+                - type: RunInference
+                  config:
+                    inference_args:
+                      encoding_format: base64
+                    model_handler:
+                      type: OpenAIModelHandler
+                      config:
+                        request_type: embedding
+                        model_name: text-embedding-3-small
+                        preprocess:
+                          callable: 'lambda row: row.text'
+              ''')
 
   def test_invalid_request_type(self):
     with self.assertRaisesRegex(ValueError,

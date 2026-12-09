@@ -374,14 +374,33 @@ class HuggingFacePipelineModelHandlerProvider(ModelHandlerProvider):
     return Any
 
 
+# The API key sent to OpenAI-compatible servers that do not require
+# authentication, as the OpenAI client requires an API key to be set. This is
+# the placeholder that vLLM's documentation uses.
+_OPENAI_PLACEHOLDER_API_KEY = 'EMPTY'
+
+
 def _openai_chat_completion_text(result) -> Optional[str]:
-  """Returns the text of the first choice of a chat completion result."""
+  """Returns the text of the first choice of a chat completion result.
+
+  Only the first choice is returned, even if more than one is requested (e.g.
+  using `n` in inference_args). The text is None if the response has no text
+  content, e.g. for refusals or tool calls.
+  """
   return result.inference.choices[0].message.content
 
 
 def _openai_embedding_vector(result) -> list[float]:
   """Returns the embedding of an embedding result as a list of floats."""
-  return list(result.inference.embedding)
+  embedding = result.inference.embedding
+  if isinstance(embedding, str):
+    # E.g. with encoding_format: base64 in inference_args.
+    raise ValueError(
+        'OpenAIModelHandler received an embedding encoded as a string, but '
+        'only embeddings encoded as lists of floats are supported. Remove '
+        'encoding_format from inference_args, or set it to float, or use a '
+        'postprocess function to decode the embedding.')
+  return list(embedding)
 
 
 @ModelHandlerProvider.register_handler_type('OpenAIModelHandler')
@@ -413,8 +432,8 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
 
     This Model Handler can be used with RunInference to send requests to
     OpenAI models through the OpenAI API, or to models served by an
-    OpenAI-compatible API (such as vLLM, Ollama or Azure OpenAI) through
-    `base_url`.
+    OpenAI-compatible API (such as vLLM, Ollama or the Azure OpenAI v1 API)
+    through `base_url`.
 
     The required `preprocess` function maps each input row to the text to
     send. The inference is the text of the response for `chat_completion`
@@ -444,7 +463,10 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
 
     The `inference_args` of RunInference are passed to the OpenAI API, e.g.
     `temperature` for chat completions, or `dimensions` for embeddings. For
-    chat completions, `system` adds a system message to each request.
+    chat completions, `system` adds a system message to each request. Without
+    a `postprocess` function, only the first choice of each chat completion
+    is used (even if more are requested using `n`), and only embeddings
+    encoded as floats (the default `encoding_format`) are supported.
 
     The `openai` package needs to be installed on the workers (for example,
     using the `requirements_file` pipeline option), but it is not needed for
@@ -467,16 +489,22 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
         OpenAI response object: a ChatCompletion for `chat_completion`
         requests, or an Embedding for `embedding` requests. If not set, the
         inference is the text content of the first choice for
-        `chat_completion` requests, or the embedding (a list of floats) for
-        `embedding` requests.
+        `chat_completion` requests, which is null if the response has no
+        text content (e.g. for refusals or tool calls), or the embedding (a
+        list of floats) for `embedding` requests.
       api_key_secret: The Google Cloud Secret Manager secret version that
         contains the OpenAI API key, e.g.
         `projects/<project>/secrets/<secret>/versions/<version>`. For a
         secret without a version, e.g. `projects/<project>/secrets/<secret>`,
-        the latest version is used. If not set, the `OPENAI_API_KEY`
-        environment variable of the workers is used.
+        the latest version is used. If neither `api_key_secret` nor
+        `base_url` is set, the `OPENAI_API_KEY` environment variable of the
+        workers is used.
       base_url: The base URL of an OpenAI-compatible API, e.g.
-        `http://my-vllm-server:8000/v1`. Defaults to the OpenAI API.
+        `http://my-vllm-server:8000/v1`, or
+        `https://<resource>.openai.azure.com/openai/v1/` for the Azure OpenAI
+        v1 API. Defaults to the OpenAI API. If `base_url` is set without
+        `api_key_secret`, the placeholder API key `EMPTY` is sent, for servers
+        that do not require authentication.
       min_batch_size: The minimum batch size to use when batching inputs.
       max_batch_size: The maximum batch size to use when batching inputs.
         Defaults to 32 for `chat_completion` requests, which are sent
@@ -498,11 +526,20 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
     # Used by default_postprocess_fn(), which is called by
     # ModelHandlerProvider.__init__(), and by inference_output_type().
     self._default_postprocess_fn = default_postprocess_fn
-    self._output_type = output_type if postprocess is None else Any
+    # Matches ModelHandlerProvider.__init__(), which uses the default
+    # postprocess function if postprocess is not set or empty.
+    self._output_type = output_type if not postprocess else Any
+
+    # The OpenAI client requires an API key, which OpenAI-compatible servers
+    # might not, so a placeholder is used for those.
+    api_key = (
+        _OPENAI_PLACEHOLDER_API_KEY
+        if base_url is not None and api_key_secret is None else None)
 
     _handler = openai_inference.OpenAIModelHandler(
         model_name=model_name,
         request_fn=getattr(openai_inference, request_fn_name),
+        api_key=api_key,
         api_key_secret=api_key_secret,
         base_url=base_url,
         min_batch_size=min_batch_size,
