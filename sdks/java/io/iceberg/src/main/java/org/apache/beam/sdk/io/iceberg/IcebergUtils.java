@@ -51,6 +51,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -95,6 +96,7 @@ public class IcebergUtils {
           .put(MicrosInstant.IDENTIFIER, Types.TimestampType.withZone())
           .put(NanosInstant.IDENTIFIER, Types.TimestampNanoType.withZone())
           .put(EnumerationType.IDENTIFIER, Types.StringType.get())
+          .put(NullType.IDENTIFIER, Types.UnknownType.get())
           .build();
 
   /** The Java type a Row holds for each logical type that an Iceberg column maps to. */
@@ -194,6 +196,8 @@ public class IcebergUtils {
         return Schema.FieldType.BYTES;
       case DECIMAL:
         return Schema.FieldType.DECIMAL;
+      case UNKNOWN:
+        return Schema.FieldType.logicalType(new NullType());
       case STRUCT:
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));

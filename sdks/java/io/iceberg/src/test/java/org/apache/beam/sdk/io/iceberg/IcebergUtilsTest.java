@@ -51,6 +51,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
@@ -534,7 +535,7 @@ public class IcebergUtilsTest {
       // an unknown column only holds null, so a value fails instead of being dropped
       Schema beamSchema = Schema.of(Schema.Field.nullable("v", Schema.FieldType.STRING));
       org.apache.iceberg.Schema icebergSchema =
-          new org.apache.iceberg.Schema(optional(0, "v", Types.UnknownType.get()));
+          new org.apache.iceberg.Schema(optional(1, "v", Types.UnknownType.get()));
       Row row = Row.withSchema(beamSchema).addValue("abc").build();
       UnsupportedOperationException e =
           assertThrows(
@@ -546,6 +547,14 @@ public class IcebergUtilsTest {
       // a null value stays null
       Row nullRow = Row.withSchema(beamSchema).addValue(null).build();
       assertNull(IcebergUtils.beamRowToIcebergRecord(icebergSchema, nullRow).getField("v"));
+
+      // the column maps to a nullable NullType field, and back
+      Schema nullTypeSchema =
+          Schema.of(Schema.Field.nullable("v", Schema.FieldType.logicalType(new NullType())));
+      assertEquals(nullTypeSchema, IcebergUtils.icebergSchemaToBeamSchema(icebergSchema));
+      assertEquals(
+          icebergSchema.asStruct(),
+          IcebergUtils.beamSchemaToIcebergSchema(nullTypeSchema).asStruct());
     }
 
     @Test
