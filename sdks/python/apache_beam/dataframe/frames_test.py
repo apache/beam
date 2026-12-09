@@ -1174,6 +1174,17 @@ class DeferredFrameTest(_AbstractFrameTest):
         df,
         nonparallel=True)
 
+  def test_categorical_groupby_observed(self):
+    # With observed=True a partition emits only the categories it holds, so
+    # these are parallelizable, for a column and for an index level.
+    df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
+    df['B'] = df['B'].astype(pd.CategoricalDtype(list('cabd')))
+    self._run_test(lambda df: df.groupby('B', observed=True).sum(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).mean(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).A.median(), df)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=True).sum(), df.set_index('B'))
+
   def test_astype_categorical(self):
     df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
     categorical_dtype = pd.CategoricalDtype(df.B.unique())
