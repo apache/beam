@@ -250,7 +250,8 @@ class DataflowMetrics(MetricResults):
     self._populate_metrics(response, metric_results, user_metrics=False)
     return metric_results
 
-  def query(self, filter=None):
+  def query(self, filter=None, *, names=None, namespaces=None, steps=None):
+    filter = self._merge_filter(filter, names, namespaces, steps)
     metric_results = []
     response = self._get_metrics_from_dataflow()
     self._populate_metrics(response, metric_results, user_metrics=True)

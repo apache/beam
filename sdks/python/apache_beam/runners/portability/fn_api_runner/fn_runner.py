@@ -1546,7 +1546,8 @@ class FnApiMetrics(metric.MetricResults):
       self._string_sets.update(string_sets)
       self._bounded_tries.update(bounded_tries)
 
-  def query(self, filter=None):
+  def query(self, filter=None, *, names=None, namespaces=None, steps=None):
+    filter = self._merge_filter(filter, names, namespaces, steps)
     counters = [
         MetricResult(k, v, v) for k, v in self._counters.items()
         if self.matches(filter, k)

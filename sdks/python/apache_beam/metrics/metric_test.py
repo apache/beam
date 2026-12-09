@@ -103,6 +103,31 @@ class MetricResultsTest(unittest.TestCase):
     filter = MetricsFilter().with_step('Top1/Inner1')
     self.assertFalse(MetricResults.matches(filter, key))
 
+  def test_merge_filter_returns_filter_when_no_keywords(self):
+    filter = MetricsFilter().with_name('name1')
+    self.assertIs(MetricResults._merge_filter(filter), filter)
+    self.assertIsNone(MetricResults._merge_filter(None))
+
+  def test_merge_filter_combines_filter_and_keywords(self):
+    filter = MetricsFilter().with_name('name1')
+    merged = MetricResults._merge_filter(
+        filter, names=['name2'], namespaces=['ns1'], steps=['Step1'])
+
+    self.assertEqual(merged.names, frozenset({'name1', 'name2'}))
+    self.assertEqual(merged.namespaces, frozenset({'ns1'}))
+    self.assertEqual(merged.steps, frozenset({'Step1'}))
+    self.assertEqual(filter.names, frozenset({'name1'}))
+    self.assertEqual(filter.namespaces, frozenset())
+    self.assertEqual(filter.steps, frozenset())
+
+  def test_merge_filter_from_keywords_only(self):
+    merged = MetricResults._merge_filter(
+        None, names=['name1'], namespaces=['ns1'], steps=['Step1'])
+
+    self.assertEqual(merged.names, frozenset({'name1'}))
+    self.assertEqual(merged.namespaces, frozenset({'ns1'}))
+    self.assertEqual(merged.steps, frozenset({'Step1'}))
+
 
 class MetricsTest(unittest.TestCase):
   def test_get_namespace_class(self):
@@ -199,6 +224,23 @@ class MetricsTest(unittest.TestCase):
     self.assertEqual(
         outputs_user_counter.key.metric.name, 'metrics_user_counter_element')
     self.assertEqual(outputs_user_counter.committed, 4)
+
+    # Verify the same counter using keyword filters.
+    metric_results = res.metrics().query(names=['metrics_user_counter_element'])
+    self.assertEqual(len(metric_results['counters']), 1)
+    self.assertEqual(
+        metric_results['counters'][0].key.metric.name,
+        'metrics_user_counter_element')
+    self.assertEqual(metric_results['counters'][0].committed, 4)
+
+    # Verify that keywords are combined with an explicit filter.
+    metric_results = res.metrics().query(
+        MetricsFilter().with_namespace(SomeDoFn),
+        names=['metrics_user_counter_element'])
+    self.assertEqual(len(metric_results['counters']), 1)
+
+    self.assertEqual(
+        res.metrics().query(names=['not_a_metric'])['counters'], [])
 
     # Verify user distribution counter.
     metric_results = res.metrics().query()
