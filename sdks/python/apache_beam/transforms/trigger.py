@@ -817,21 +817,9 @@ class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
             time_domain, watermark, window, self._sub_context(context, ix))
         for ix, trigger in enumerate(self.triggers))
 
-  def _fire_ready_subtriggers(self, watermark, window, context):
-    """Fires the subtriggers that should fire.
-
-    Returns whether each of them is finished. Each subclass decides from that
-    when it finishes itself.
-    """
-    finished = []
-    for ix, trigger in enumerate(self.triggers):
-      nested_context = self._sub_context(context, ix)
-      if trigger.should_fire(TimeDomain.WATERMARK,
-                             watermark,
-                             window,
-                             nested_context):
-        finished.append(trigger.on_fire(watermark, window, nested_context))
-    return finished
+  @abstractmethod
+  def on_fire(self, watermark, window, context):
+    pass
 
   @abstractmethod
   def may_lose_data(self, windowing):
@@ -889,7 +877,13 @@ class AfterAny(_ParallelTriggerFn):
   combine_op = any
 
   def on_fire(self, watermark, window, context):
-    self._fire_ready_subtriggers(watermark, window, context)
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        trigger.on_fire(watermark, window, nested_context)
     return True
 
   def may_lose_data(self, windowing):
@@ -904,7 +898,13 @@ class AfterAll(_ParallelTriggerFn):
   combine_op = all
 
   def on_fire(self, watermark, window, context):
-    self._fire_ready_subtriggers(watermark, window, context)
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        trigger.on_fire(watermark, window, nested_context)
     return True
 
   def may_lose_data(self, windowing):
@@ -1009,7 +1009,15 @@ class OrFinally(_ParallelTriggerFn):
 
   def on_fire(self, watermark, window, context):
     # OrFinally can fire repeatedly while its main trigger remains active.
-    return any(self._fire_ready_subtriggers(watermark, window, context))
+    finished = []
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        finished.append(trigger.on_fire(watermark, window, nested_context))
+    return any(finished)
 
   def may_lose_data(self, windowing):
     may_finish = any(
