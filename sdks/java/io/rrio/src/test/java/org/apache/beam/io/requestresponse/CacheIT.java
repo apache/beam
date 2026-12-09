@@ -19,6 +19,7 @@ package org.apache.beam.io.requestresponse;
 
 import static org.apache.beam.sdk.io.common.IOITHelper.readIOTestPipelineOptions;
 
+import com.google.common.collect.ImmutableList;
 import java.net.URI;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -30,7 +31,6 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Duration;
 import org.junit.BeforeClass;
 import org.junit.Rule;
