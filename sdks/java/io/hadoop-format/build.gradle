@@ -129,6 +129,32 @@ configurations.testRuntimeClasspath {
   }
 }
 
+// Integration tests (*IT) do not start embedded Cassandra 3.11.10 and must not inherit the
+// Guava 25.1-jre pin required by HadoopFormatIOCassandraTest (DataflowRunner relies on newer
+// Guava APIs such as ImmutableMap.Builder.buildKeepingLast()).
+configurations {
+  integrationTestRuntimeClasspath {
+    canBeConsumed = false
+    canBeResolved = true
+    extendsFrom configurations.testImplementation, configurations.testRuntimeOnly
+    attributes {
+      configurations.testRuntimeClasspath.attributes.keySet().each { attr ->
+        attribute(attr, configurations.testRuntimeClasspath.attributes.getAttribute(attr))
+      }
+    }
+    // Prevent a StackOverflow because of wiring LOG4J -> SLF4J -> LOG4J
+    exclude group: "org.slf4j", module: "log4j-over-slf4j"
+    exclude group: "at.yawk.lz4", module: "lz4-java"
+    if (System.getProperty('integrationTestRunner', '').equalsIgnoreCase('spark')) {
+      exclude group: "org.slf4j", module: "slf4j-jdk14"
+    }
+  }
+}
+
+tasks.named('integrationTest') {
+  classpath = sourceSets.test.output + sourceSets.main.output + configurations.integrationTestRuntimeClasspath
+}
+
 // The cassandra.yaml file currently assumes "target/..." exists.
 // TODO: Update cassandra.yaml to inject new properties representing
 // the root path. Also migrate cassandra.yaml to use any open ports
