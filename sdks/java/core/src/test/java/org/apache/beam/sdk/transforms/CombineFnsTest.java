@@ -20,6 +20,9 @@ package org.apache.beam.sdk.transforms;
 import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
 import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.includesDisplayDataFor;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableList;
@@ -29,7 +32,9 @@ import java.io.OutputStream;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
@@ -276,6 +281,74 @@ public class CombineFnsTest {
 
     assertThat(displayData, includesDisplayDataFor("combineFn1", combineFn1));
     assertThat(displayData, includesDisplayDataFor("combineFn2", combineFn2));
+  }
+
+  @Test
+  public void testComposedCombineExtractOutputAndCoCombineResult() {
+    TupleTag<Integer> maxTag = new TupleTag<>("max");
+    TupleTag<String> nullTag = new TupleTag<>("null");
+    TupleTag<String> missingTag = new TupleTag<>("missing");
+
+    Combine.CombineFn<String, Void, @Nullable String> alwaysNullFn =
+        new Combine.CombineFn<String, Void, @Nullable String>() {
+          @Override
+          public @Nullable Void createAccumulator() {
+            return null;
+          }
+
+          @Override
+          public @Nullable Void addInput(@Nullable Void acc, String input) {
+            return null;
+          }
+
+          @Override
+          public @Nullable Void mergeAccumulators(Iterable<Void> accs) {
+            return null;
+          }
+
+          @Override
+          public @Nullable String extractOutput(@Nullable Void acc) {
+            return null;
+          }
+        };
+
+    CombineFns.ComposedCombineFn<KV<Integer, String>> composed =
+        CombineFns.compose()
+            .with(
+                new SimpleFunction<KV<Integer, String>, Integer>() {
+                  @Override
+                  public Integer apply(KV<Integer, String> input) {
+                    return input.getKey();
+                  }
+                },
+                Max.ofIntegers(),
+                maxTag)
+            .with(
+                new SimpleFunction<KV<Integer, String>, String>() {
+                  @Override
+                  public String apply(KV<Integer, String> input) {
+                    return input.getValue();
+                  }
+                },
+                alwaysNullFn,
+                nullTag);
+
+    Object[] acc = composed.createAccumulator();
+    composed.addInput(acc, KV.of(3, "a"));
+    composed.addInput(acc, KV.of(9, "b"));
+    CoCombineResult result = composed.extractOutput(acc);
+    assertEquals(Integer.valueOf(9), result.get(maxTag));
+    assertNull(result.get(nullTag));
+    assertThrows(IllegalArgumentException.class, () -> result.get(missingTag));
+
+    // Also exercise the package-private Map constructor with non-null and null values.
+    Map<TupleTag<?>, Object> map = new HashMap<>();
+    map.put(maxTag, 42);
+    map.put(nullTag, null);
+    CoCombineResult fromMap = new CoCombineResult(map);
+    assertEquals(Integer.valueOf(42), fromMap.get(maxTag));
+    assertNull(fromMap.get(nullTag));
+    assertThrows(IllegalArgumentException.class, () -> fromMap.get(missingTag));
   }
 
   private static class DisplayDataCombineFn extends Combine.CombineFn<String, String, String> {
