@@ -74,6 +74,23 @@ TASK_TYPE_INPUTS = [
 ]
 _BATCH_SIZE = 5  # Vertex AI limits requests to 5 at a time.
 
+_EMBEDDINGS_MANAGER_KWARGS = frozenset({
+    'load_model_args',
+    'min_batch_size',
+    'max_batch_size',
+    'large_model',
+    'inference_args',
+})
+
+
+def _handler_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+  """Filters EmbeddingsManager-only options out before RemoteModelHandler init."""
+  return {
+      k: v
+      for k, v in kwargs.items() if k not in _EMBEDDINGS_MANAGER_KWARGS
+  }
+
+
 LOGGER = logging.getLogger("VertexAIEmbeddings")
 
 
@@ -195,7 +212,7 @@ class VertexAITextEmbeddings(EmbeddingsManager):
     self.credentials = credentials
     self.title = title
     self.task_type = task_type
-    self.kwargs = kwargs
+    self.kwargs = _handler_kwargs(kwargs)
     super().__init__(columns=columns, **kwargs)
 
   def get_model_handler(self) -> ModelHandler:
@@ -295,7 +312,7 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = kwargs
+    self.kwargs = _handler_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
@@ -518,7 +535,7 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = kwargs
+    self.kwargs = _handler_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
