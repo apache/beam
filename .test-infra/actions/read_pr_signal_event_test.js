@@ -47,15 +47,16 @@ function makeCore() {
   };
 }
 
-function writeArtifact(obj) {
+function writeArtifact(t, obj) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-signal-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'pr-signal-event.json');
   fs.writeFileSync(file, JSON.stringify(obj));
   return file;
 }
 
-test('readPrSignalEvent: validates artifact, checks PR match, and exports env vars', async () => {
-  const artifactPath = writeArtifact({
+test('readPrSignalEvent: validates artifact, checks PR match, and exports env vars', async (t) => {
+  const artifactPath = writeArtifact(t, {
     pr_number: 42082,
     action: 'review_requested',
     requested_reviewer_login: 'alice',
@@ -107,8 +108,60 @@ test('readPrSignalEvent: validates artifact, checks PR match, and exports env va
   assert.equal(core.exported.PR_SIGNAL_REQUESTED_REVIEWER_TYPE, 'User');
 });
 
-test('readPrSignalEvent: matches PR by head repo and branch if a newer commit was pushed', async () => {
-  const artifactPath = writeArtifact({
+test('readPrSignalEvent: falls back to submitted reviews when requested reviewer already reviewed', async (t) => {
+  const artifactPath = writeArtifact(t, {
+    pr_number: 42083,
+    action: 'review_requested',
+    requested_reviewer_login: 'fast-reviewer',
+  });
+  const core = makeCore();
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: {
+            number: 42083,
+            state: 'open',
+            draft: false,
+            head: {
+              sha: SHA_1,
+              ref: 'feature',
+              repo: { full_name: 'contrib/beam' },
+            },
+            requested_reviewers: [],
+          },
+        }),
+        listReviews: 'listReviews',
+      },
+    },
+    paginate: async (endpoint) => {
+      if (endpoint === 'listReviews') {
+        return [{ user: { login: 'fast-reviewer', type: 'User' } }];
+      }
+      return [];
+    },
+  };
+  const context = {
+    repo: { owner: 'apache', repo: 'beam' },
+    payload: {
+      workflow_run: {
+        head_sha: SHA_1,
+        head_branch: 'feature',
+        head_repository: { full_name: 'contrib/beam' },
+      },
+    },
+  };
+
+  const result = await readPrSignalEvent({ github, context, core, artifactPath });
+  assert.equal(result.requestedReviewerLogin, 'fast-reviewer');
+  assert.equal(result.requestedReviewerType, 'User');
+  assert.equal(core.outputs.requested_reviewer_login, 'fast-reviewer');
+  assert.equal(core.exported.PR_SIGNAL_REQUESTED_REVIEWER_LOGIN, 'fast-reviewer');
+  assert.equal(core.exported.PR_SIGNAL_REQUESTED_REVIEWER_TYPE, 'User');
+});
+
+test('readPrSignalEvent: matches PR by head repo and branch if a newer commit was pushed', async (t) => {
+  const artifactPath = writeArtifact(t, {
     pr_number: 100,
     action: 'synchronize',
     requested_reviewer_login: '',
@@ -150,8 +203,8 @@ test('readPrSignalEvent: matches PR by head repo and branch if a newer commit wa
   assert.equal(core.exported.PR_SIGNAL_DRAFT, 'true');
 });
 
-test('readPrSignalEvent: rejects spoofed pr_number that does not match workflow_run', async () => {
-  const artifactPath = writeArtifact({
+test('readPrSignalEvent: rejects spoofed pr_number that does not match workflow_run', async (t) => {
+  const artifactPath = writeArtifact(t, {
     pr_number: 999,
     action: 'ready_for_review',
   });
@@ -192,8 +245,8 @@ test('readPrSignalEvent: rejects spoofed pr_number that does not match workflow_
   assert.equal(core.warnings.length, 1);
 });
 
-test('readPrSignalEvent: rejects unsupported action and ignores forged requested_reviewer', async () => {
-  const badActionPath = writeArtifact({
+test('readPrSignalEvent: rejects unsupported action and ignores forged requested_reviewer', async (t) => {
+  const badActionPath = writeArtifact(t, {
     pr_number: 50,
     action: 'labeled',
   });
@@ -207,7 +260,7 @@ test('readPrSignalEvent: rejects unsupported action and ignores forged requested
   assert.equal(res1, null);
   assert.equal(core1.warnings.length, 1);
 
-  const forgedReviewerPath = writeArtifact({
+  const forgedReviewerPath = writeArtifact(t, {
     pr_number: 51,
     action: 'review_requested',
     requested_reviewer_login: 'spoofed-user',
@@ -225,8 +278,10 @@ test('readPrSignalEvent: rejects unsupported action and ignores forged requested
             requested_reviewers: [{ login: 'real-reviewer', type: 'User' }],
           },
         }),
+        listReviews: 'listReviews',
       },
     },
+    paginate: async () => [],
   };
   const res2 = await readPrSignalEvent({
     github,

@@ -2,8 +2,8 @@
 # contributor license agreements.  See the NOTICE file distributed with
 # this work for additional information regarding copyright ownership.
 # The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance with
-# the License.  You may obtain a copy of the License at
+# (the "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
@@ -39,22 +39,11 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: pr-bot-labels-${{ github.event.workflow_run.head_sha || github.event.issue.number || inputs.pr_number }}
-  cancel-in-progress: false
-
 jobs:
-  process-pr-update:
-    # Give GITHUB_TOKEN permissions to download the PR Signal artifact, write pull request comments and to the state branch, and read PR related info
-    permissions:
-      actions: read
-      contents: write
-      pull-requests: write
-      checks: read
-      issues: read
-      statuses: read
-
-    # Don't run on forks, non-PR issue comments, or unsuccessful/non-PR workflow_run events
+  # Read-only resolution job so artifact validation is isolated from write
+  # permissions and process-pr-update serializes on the normalized PR number
+  # across workflow_run, issue_comment, and workflow_dispatch triggers.
+  resolve:
     if: >-
       github.repository == 'apache/beam' &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
@@ -66,13 +55,25 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.signal.outputs.pr_number || github.event.issue.number || inputs.pr_number }}
+      action: ${{ steps.signal.outputs.action || inputs.action }}
+      requested_reviewer_login: ${{ steps.signal.outputs.requested_reviewer_login }}
+      requested_reviewer_type: ${{ steps.signal.outputs.requested_reviewer_type }}
+      should_run: ${{ (github.event_name != 'workflow_run' || (steps.signal.outputs.pr_number != '' && contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action))) && 'true' || 'false' }}
     steps:
-      # Pin to master so users can't do anything malicious on their own branch and run it here.
-      - uses: actions/checkout@v7
+      - name: Checkout signal reader script from master
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v7
         with:
           ref: 'master'
-          persist-credentials: true
+          sparse-checkout: .test-infra/actions/*
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Download PR signal metadata artifact
         if: github.event_name == 'workflow_run'
@@ -94,40 +95,44 @@ jobs:
             const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
             await readPrSignalEvent({ github, context, core });
 
+  process-pr-update:
+    needs: resolve
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.pr_number != ''
+    concurrency:
+      group: pr-bot-labels-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: false
+    # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, and read PR related info
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      issues: read
+      statuses: read
+    runs-on: ubuntu-latest
+
+    steps:
+      # Pin to master so users can't do anything malicious on their own branch and run it here.
+      - uses: actions/checkout@v7
+        with:
+          ref: 'master'
+          persist-credentials: true
+
       - name: Setup Node
-        if: >-
-          github.event_name != 'workflow_run' ||
-          (
-            steps.signal.outputs.pr_number != '' &&
-            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
-          )
         uses: actions/setup-node@v7
         with:
           node-version: 24
 
       - name: Install pr-bot npm dependencies
-        if: >-
-          github.event_name != 'workflow_run' ||
-          (
-            steps.signal.outputs.pr_number != '' &&
-            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
-          )
         run: npm ci
         working-directory: 'scripts/ci/pr-bot'
 
       # Runs a set of commands using the runners shell
       - name: Run processPrUpdate
-        if: >-
-          github.event_name != 'workflow_run' ||
-          (
-            steps.signal.outputs.pr_number != '' &&
-            contains(fromJSON('["synchronize","review_requested","converted_to_draft","ready_for_review"]'), steps.signal.outputs.action)
-          )
         run: npm run processPrUpdate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_SIGNAL_PR_NUMBER: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
-          PR_SIGNAL_ACTION: ${{ steps.signal.outputs.action || inputs.action }}
-          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: ${{ steps.signal.outputs.requested_reviewer_login }}
-          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: ${{ steps.signal.outputs.requested_reviewer_type }}
+          PR_SIGNAL_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          PR_SIGNAL_ACTION: ${{ needs.resolve.outputs.action }}
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: ${{ needs.resolve.outputs.requested_reviewer_login }}
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: ${{ needs.resolve.outputs.requested_reviewer_type }}
         working-directory: 'scripts/ci/pr-bot'
