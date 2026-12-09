@@ -126,6 +126,7 @@
 * (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
 * (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
 * [Iceberg Java] Adds v3 nanosecond timestamps: `timestamptz_ns` (as `Timestamp.NANOS` or `Timestamp.of(7-9)`) and `timestamp_ns` (as `DateTime.NANOS` or `DateTime.of(7-9)`) ([#41912](https://github.com/apache/beam/pull/41912)).
+* FirestoreIO batch writes now ramp up from a single pipeline-wide start time instead of each worker's first write, as DatastoreIO does. This adds a side input to the write transforms; set `--updateCompatibilityVersion` to 2.78.0 or earlier to keep the previous pipeline shape (Java) ([#27170](https://github.com/apache/beam/issues/27170)).
 
 ### Performance
 
