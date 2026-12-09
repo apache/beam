@@ -784,8 +784,6 @@ class Repeatedly(TriggerFn):
 
 
 class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
-  _finishes_on_fire = True
-
   def __init__(self, *triggers):
     self.triggers = triggers
 
@@ -819,7 +817,12 @@ class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
             time_domain, watermark, window, self._sub_context(context, ix))
         for ix, trigger in enumerate(self.triggers))
 
-  def on_fire(self, watermark, window, context):
+  def _fire_ready_subtriggers(self, watermark, window, context):
+    """Fires the subtriggers that should fire.
+
+    Returns whether each of them is finished. Each subclass decides from that
+    when it finishes itself.
+    """
     finished = []
     for ix, trigger in enumerate(self.triggers):
       nested_context = self._sub_context(context, ix)
@@ -828,16 +831,11 @@ class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
                              window,
                              nested_context):
         finished.append(trigger.on_fire(watermark, window, nested_context))
-    return self._finishes_on_fire or self.combine_op(finished)
+    return finished
 
+  @abstractmethod
   def may_lose_data(self, windowing):
-    if self._finishes_on_fire:
-      return DataLossReason.MAY_FINISH
-    may_finish = self.combine_op(
-        _IncludesMayFinish(t.may_lose_data(windowing)) for t in self.triggers)
-    return (
-        DataLossReason.MAY_FINISH
-        if may_finish else DataLossReason.NO_POTENTIAL_LOSS)
+    pass
 
   def reset(self, window, context):
     for ix, trigger in enumerate(self.triggers):
@@ -890,6 +888,13 @@ class AfterAny(_ParallelTriggerFn):
   """
   combine_op = any
 
+  def on_fire(self, watermark, window, context):
+    self._fire_ready_subtriggers(watermark, window, context)
+    return True
+
+  def may_lose_data(self, windowing):
+    return DataLossReason.MAY_FINISH
+
 
 class AfterAll(_ParallelTriggerFn):
   """Fires when all subtriggers have fired.
@@ -897,6 +902,13 @@ class AfterAll(_ParallelTriggerFn):
   Finishes after its first firing.
   """
   combine_op = all
+
+  def on_fire(self, watermark, window, context):
+    self._fire_ready_subtriggers(watermark, window, context)
+    return True
+
+  def may_lose_data(self, windowing):
+    return DataLossReason.MAY_FINISH
 
 
 class AfterEach(TriggerFn):
@@ -992,9 +1004,19 @@ class AfterEach(TriggerFn):
                 for subtrigger in self.triggers)))
 
 
-class OrFinally(AfterAny):
-  # OrFinally can fire repeatedly while its main trigger remains active.
-  _finishes_on_fire = False
+class OrFinally(_ParallelTriggerFn):
+  combine_op = any
+
+  def on_fire(self, watermark, window, context):
+    # OrFinally can fire repeatedly while its main trigger remains active.
+    return any(self._fire_ready_subtriggers(watermark, window, context))
+
+  def may_lose_data(self, windowing):
+    may_finish = any(
+        _IncludesMayFinish(t.may_lose_data(windowing)) for t in self.triggers)
+    return (
+        DataLossReason.MAY_FINISH
+        if may_finish else DataLossReason.NO_POTENTIAL_LOSS)
 
   @staticmethod
   def from_runner_api(proto, context):
