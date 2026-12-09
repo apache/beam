@@ -24,6 +24,12 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.primitives.Ints;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -52,12 +58,6 @@ import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -115,8 +115,10 @@ public class IncrementalChangelogSourceTest {
               required(3, "ts", Types.TimestampType.withoutZone()),
               required(4, "tstz", Types.TimestampType.withZone()),
               required(5, "bytes", Types.FixedType.ofLength(2)),
-              optional(6, "data", Types.StringType.get())),
-          ImmutableSet.of(1, 2, 3, 4, 5));
+              optional(6, "data", Types.StringType.get()),
+              required(7, "ts_ns", Types.TimestampNanoType.withoutZone()),
+              required(8, "tstz_ns", Types.TimestampNanoType.withZone())),
+          ImmutableSet.of(1, 2, 3, 4, 5, 7, 8));
 
   /** Columns for a key of {@code name} alone or of {@code name} and {@code id}. */
   private static final org.apache.iceberg.Schema STRING_KEY_SCHEMA =
@@ -466,7 +468,7 @@ public class IncrementalChangelogSourceTest {
               INTERNAL_FORM_KEY_SCHEMA,
               null,
               ImmutableMap.of(
-                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+                  TableProperties.FORMAT_VERSION, "3", TableProperties.SPLIT_SIZE, splitSize));
       DataFile oldKeyed =
           commitAppend(
               keyed,
@@ -1097,7 +1099,9 @@ public class IncrementalChangelogSourceTest {
             "ts", LocalDateTime.of(2024, 1, n, 0, 0),
             "tstz", OffsetDateTime.of(2024, 1, n, 0, 0, 0, 0, ZoneOffset.UTC),
             "bytes", new byte[] {0, (byte) n},
-            "data", data));
+            "data", data,
+            "ts_ns", LocalDateTime.of(2024, 1, 1, 0, 0, 0, n),
+            "tstz_ns", OffsetDateTime.of(2024, 1, 1, 0, 0, 0, n, ZoneOffset.UTC)));
   }
 
   private static Record stringKeyRecord(String name, long id, String data) {

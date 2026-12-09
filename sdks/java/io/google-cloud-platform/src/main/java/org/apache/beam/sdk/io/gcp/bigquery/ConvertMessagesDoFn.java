@@ -20,6 +20,9 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.TableSchema;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -34,9 +37,6 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -192,8 +192,7 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
             o,
             errorCollector);
     if (!errorCollector.isEmpty()) {
-      org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState(
-          hasSchemaUpdateOptions);
+      com.google.common.base.Preconditions.checkState(hasSchemaUpdateOptions);
 
       // Track all errors. Generate schema-update message in finishBundle.
       BufferedCollectorInformation bufferedCollectorInformation =
