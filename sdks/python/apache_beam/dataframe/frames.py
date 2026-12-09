@@ -4784,7 +4784,8 @@ def _unliftable_agg(meth):
 
     to_group = self._ungrouped.proxy().index
     group_keys = self._group_keys
-    is_categorical_grouping = any(
+    only_observed_categories = self._kwargs.get('observed') is True
+    is_categorical_grouping = not only_observed_categories and any(
         isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
         for i in range(to_group.nlevels))
 
