@@ -16,6 +16,7 @@
 #
 import datetime
 import decimal
+import json
 import pickle
 import unittest
 import uuid
@@ -35,7 +36,7 @@ try:
 
   from apache_beam.transforms.enrichment import Enrichment
   from apache_beam.transforms.enrichment_handlers.bigquery import BigQueryEnrichmentHandler
-  from apache_beam.transforms.enrichment_handlers.bigquery import to_query_parameter
+  from apache_beam.transforms.enrichment_handlers.bigquery import _to_query_parameter
 except ImportError:
   raise unittest.SkipTest(
       'Google Cloud BigQuery dependencies are not installed.')
@@ -165,6 +166,58 @@ class TestBigQueryEnrichment(unittest.TestCase):
             'max_batch_size': 10,
         })
 
+  @parameterized.expand([
+      ('single_placeholder_within_limit', 'id = ?', 1, 10000, 1, 10000),
+      ('two_placeholders_caps_max', 'id = ? AND c = ?', 1, 10000, 1, 5000),
+      (
+          'three_legacy_placeholders_floors_cap',
+          "a = '{}' AND b = '{}' AND c = '{}'",
+          2,
+          10000,
+          2,
+          3333,
+      ),
+      (
+          'clamps_min_when_max_capped_below_min',
+          'id = ? AND c = ?',
+          6000,
+          10000,
+          5000,
+          5000,
+      ),
+      (
+          'preserves_invalid_min_greater_than_max',
+          'id = ? AND c = ?',
+          12000,
+          10000,
+          12000,
+          5000,
+      ),
+      ('smaller_max_unchanged', 'id = ? AND c = ?', 2, 100, 2, 100),
+      ('zero_placeholders_unchanged', "label = 'item1'", 1, 10000, 1, 10000),
+  ])
+  def test_max_batch_size_capped_by_query_parameter_limit(
+      self,
+      _name,
+      template,
+      min_batch_size,
+      max_batch_size,
+      expected_min,
+      expected_max):
+    handler = BigQueryEnrichmentHandler(
+        project=self.project,
+        table_name='project.dataset.table',
+        row_restriction_template=template,
+        fields=['id'],
+        min_batch_size=min_batch_size,
+        max_batch_size=max_batch_size,
+    )
+    self.assertEqual(
+        handler.batch_elements_kwargs(), {
+            'min_batch_size': expected_min,
+            'max_batch_size': expected_max,
+        })
+
   def test_unbatched_query_binds_scalar_query_parameters(self):
     handler = BigQueryEnrichmentHandler(
         project=self.project,
@@ -269,10 +322,16 @@ class TestBigQueryEnrichment(unittest.TestCase):
     handler.client.query.return_value.result.return_value = []
 
     _ = handler(beam.Row(label='item1'))
-
     handler.client.query.assert_called_once_with(
         query="SELECT * FROM project.dataset.table "
         "WHERE label='item1' or label='item2'")
+
+    handler.client.query.reset_mock()
+    _ = handler([beam.Row(label='item1'), beam.Row(label='item2')])
+    handler.client.query.assert_called_once_with(
+        query="SELECT * FROM project.dataset.table "
+        "WHERE (label='item1' or label='item2') or "
+        "(label='item1' or label='item2')")
 
   def test_batch_mode_infers_typed_null_parameter_from_peer_rows(self):
     handler = BigQueryEnrichmentHandler(
@@ -316,121 +375,45 @@ class TestBigQueryEnrichment(unittest.TestCase):
     self.assertEqual(handler([]), [])
     handler.client.query.assert_not_called()
 
-  def test_batch_exceeding_max_query_parameters_is_chunked(self):
-    handler = BigQueryEnrichmentHandler(
-        project=self.project,
-        table_name='project.dataset.table',
-        row_restriction_template='id = ? AND center_id = ?',
-        fields=['id', 'center_id'],
-        min_batch_size=1,
-        max_batch_size=10000,
-        throw_exception_on_empty_results=False,
-    )
-    handler.client = mock.MagicMock()
-    handler.client.query.side_effect = [
-        mock.MagicMock(
-            result=mock.MagicMock(
-                return_value=[{
-                    'id': 0, 'center_id': 1, 'v': 'a'
-                }])),
-        mock.MagicMock(
-            result=mock.MagicMock(
-                return_value=[{
-                    'id': 5000, 'center_id': 1, 'v': 'b'
-                }])),
-    ]
-
-    requests = [beam.Row(id=i, center_id=1) for i in range(5001)]
-    responses = handler(requests)
-
-    self.assertEqual(handler.client.query.call_count, 2)
-    first_params = (
-        handler.client.query.call_args_list[0].kwargs['job_config'].
-        query_parameters)
-    second_params = (
-        handler.client.query.call_args_list[1].kwargs['job_config'].
-        query_parameters)
-    self.assertEqual(len(first_params), 10000)
-    self.assertEqual(len(second_params), 2)
-    self.assertEqual(len(responses), 5001)
-
-  def test_scalar_and_array_parameter_type_inference_and_slot_fallbacks(self):
-    uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
-    aware_dt = datetime.datetime(
-        2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
-    naive_dt = datetime.datetime(2026, 1, 2, 3, 4, 5)
-    d_val = datetime.date(2026, 1, 2)
-    t_val = datetime.time(3, 4, 5)
-
+  @parameterized.expand([
+      ('bool_true', True, 'BOOL', True),
+      ('bool_false', False, 'BOOL', False),
+      ('int', 42, 'INT64', 42),
+      ('float', 3.5, 'FLOAT64', 3.5),
+      ('decimal', decimal.Decimal('9.99'), 'NUMERIC', decimal.Decimal('9.99')),
+      ('bytes', b'raw', 'BYTES', b'raw'),
+      ('bytearray', bytearray(b'raw'), 'BYTES', b'raw'),
+      (
+          'aware_datetime',
+          datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+          'TIMESTAMP',
+          datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+      ),
+      (
+          'naive_datetime',
+          datetime.datetime(2026, 1, 2, 3, 4, 5),
+          'DATETIME',
+          datetime.datetime(2026, 1, 2, 3, 4, 5),
+      ),
+      ('date', datetime.date(2026, 1, 2), 'DATE', datetime.date(2026, 1, 2)),
+      ('time', datetime.time(3, 4, 5), 'TIME', datetime.time(3, 4, 5)),
+      ('str', 'hello', 'STRING', 'hello'),
+      (
+          'uuid',
+          uuid.UUID('12345678-1234-5678-1234-567812345678'),
+          'STRING',
+          '12345678-1234-5678-1234-567812345678',
+      ),
+      ('none_default', None, 'STRING', None),
+  ])
+  def test_to_query_parameter_scalar_conversions(
+      self, _name, value, expected_type, expected_value):
+    param = _to_query_parameter(value)
     self.assertEqual(
-        to_query_parameter(True),
-        bigquery.ScalarQueryParameter(None, 'BOOL', True))
-    self.assertEqual(
-        to_query_parameter(3.5),
-        bigquery.ScalarQueryParameter(None, 'FLOAT64', 3.5))
-    self.assertEqual(
-        to_query_parameter(decimal.Decimal('9.99')),
-        bigquery.ScalarQueryParameter(None, 'NUMERIC', decimal.Decimal('9.99')))
-    self.assertEqual(
-        to_query_parameter(b'raw'),
-        bigquery.ScalarQueryParameter(None, 'BYTES', b'raw'))
-    self.assertEqual(
-        to_query_parameter(aware_dt),
-        bigquery.ScalarQueryParameter(None, 'TIMESTAMP', aware_dt))
-    self.assertEqual(
-        to_query_parameter(naive_dt),
-        bigquery.ScalarQueryParameter(None, 'DATETIME', naive_dt))
-    self.assertEqual(
-        to_query_parameter(d_val),
-        bigquery.ScalarQueryParameter(None, 'DATE', d_val))
-    self.assertEqual(
-        to_query_parameter(t_val),
-        bigquery.ScalarQueryParameter(None, 'TIME', t_val))
-    self.assertEqual(
-        to_query_parameter(uid),
-        bigquery.ScalarQueryParameter(None, 'STRING', str(uid)))
-    self.assertEqual(
-        to_query_parameter([1, 2]),
-        bigquery.ArrayQueryParameter(None, 'INT64', [1, 2]))
-
-    existing = bigquery.ScalarQueryParameter('p1', 'INT64', 7)
-    self.assertIs(to_query_parameter(existing, name='p1'), existing)
-    renamed = to_query_parameter(existing, name='p2')
-    self.assertEqual(renamed.name, 'p2')
-    self.assertEqual(existing.name, 'p1')
-
-    def _cond_fn(row: beam.Row):
-      return [row.prebuilt, row.tags]
-
-    handler = BigQueryEnrichmentHandler(
-        project=self.project,
-        table_name='project.dataset.table',
-        row_restriction_template='score = ? AND ? IS NOT NULL',
-        condition_value_fn=_cond_fn,
-        min_batch_size=2,
-        max_batch_size=4,
-        throw_exception_on_empty_results=False,
-    )
-    handler.client = mock.MagicMock()
-    handler.client.query.return_value.result.return_value = []
-
-    reqs = [
-        beam.Row(prebuilt=None, tags=[]),
-        beam.Row(
-            prebuilt=bigquery.ScalarQueryParameter(None, 'FLOAT64', 1.25),
-            tags=[10, 20]),
-    ]
-    _ = handler(reqs)
-    sent_params = list(
-        handler.client.query.call_args.kwargs['job_config'].query_parameters)
-    self.assertEqual(
-        sent_params,
-        [
-            bigquery.ScalarQueryParameter(None, 'FLOAT64', None),
-            bigquery.ArrayQueryParameter(None, 'INT64', []),
-            bigquery.ScalarQueryParameter(None, 'FLOAT64', 1.25),
-            bigquery.ArrayQueryParameter(None, 'INT64', [10, 20]),
-        ])
+        param,
+        bigquery.ScalarQueryParameter(None, expected_type, expected_value))
+    self.assertIs(type(param.value), type(expected_value))
+    self.assertIsInstance(json.dumps(param.to_api_repr()), str)
 
   def test_query_fn_error_paths_and_cache_keys(self):
     raw_handler = BigQueryEnrichmentHandler(
@@ -514,7 +497,6 @@ class TestBigQueryEnrichment(unittest.TestCase):
   @mock.patch('apache_beam.transforms.enrichment_handlers.bigquery.bigquery')
   def test_pipeline_end_to_end_enrichment_with_mocked_bigquery(self, mock_bq):
     mock_bq.ScalarQueryParameter = bigquery.ScalarQueryParameter
-    mock_bq.ArrayQueryParameter = bigquery.ArrayQueryParameter
     mock_bq.QueryJobConfig = bigquery.QueryJobConfig
 
     mock_client = mock.MagicMock()
