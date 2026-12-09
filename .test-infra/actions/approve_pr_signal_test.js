@@ -24,7 +24,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const approvePrSignal = require('./approve_pr_signal.js');
-const findOpenPrsByHeadSha = require('./find_open_prs_by_head_sha.js');
 
 function makeCore() {
   const infos = [];
@@ -38,6 +37,7 @@ function makeCore() {
 }
 
 const CONTEXT = { repo: { owner: 'apache', repo: 'beam' } };
+const NOW_MS = Date.parse('2026-12-09T18:00:00Z');
 const SHA_1 = '1111111111111111111111111111111111111111';
 const SHA_2 = '2222222222222222222222222222222222222222';
 const MERGE_BASE_SHA = '3333333333333333333333333333333333333333';
@@ -81,6 +81,7 @@ function makeApproveGithub({
   compareImpl,
   getContentImpl,
   approvedIds,
+  onPaginate,
 }) {
   return {
     rest: {
@@ -91,10 +92,7 @@ function makeApproveGithub({
         },
       },
       pulls: {
-        list: async () => ({ data: pulls }),
-      },
-      search: {
-        issuesAndPullRequests: async () => ({ data: { items: [] } }),
+        list: 'pulls.list',
       },
       repos: {
         compareCommitsWithBasehead:
@@ -105,82 +103,26 @@ function makeApproveGithub({
         getContent: getContentImpl,
       },
     },
-    paginate: async (endpoint) => {
+    paginate: async (endpoint, params) => {
+      if (onPaginate) {
+        onPaginate(endpoint, params);
+      }
       if (endpoint === 'listWorkflowRuns') {
         return runs;
+      }
+      if (endpoint === 'pulls.list') {
+        return pulls;
       }
       return [];
     },
   };
 }
 
-test('findOpenPrsByHeadSha: resolves from pulls.list without Search API call', async () => {
-  let searchCalled = false;
-  const github = {
-    rest: {
-      pulls: {
-        list: async () => ({
-          data: [
-            { number: 10, head: { sha: SHA_1 } },
-            { number: 11, head: { sha: SHA_2 } },
-          ],
-        }),
-      },
-      search: {
-        issuesAndPullRequests: async () => {
-          searchCalled = true;
-          return { data: { items: [] } };
-        },
-      },
-    },
-  };
-  const matches = await findOpenPrsByHeadSha({
-    github,
-    owner: 'apache',
-    repo: 'beam',
-    headSha: SHA_2,
-  });
-  assert.equal(searchCalled, false);
-  assert.deepEqual(
-    matches.map((p) => p.number),
-    [11]
-  );
-});
-
-test('findOpenPrsByHeadSha: falls back to Search API and validates head SHA', async () => {
-  const github = {
-    rest: {
-      pulls: {
-        list: async () => ({ data: [] }),
-        get: async ({ pull_number }) => ({
-          data:
-            pull_number === 20
-              ? { number: 20, head: { sha: SHA_1 } }
-              : { number: 21, head: { sha: SHA_2 } },
-        }),
-      },
-      search: {
-        issuesAndPullRequests: async () => ({
-          data: { items: [{ number: 20 }, { number: 21 }] },
-        }),
-      },
-    },
-  };
-  const matches = await findOpenPrsByHeadSha({
-    github,
-    owner: 'apache',
-    repo: 'beam',
-    headSha: SHA_2,
-  });
-  assert.deepEqual(
-    matches.map((p) => p.number),
-    [21]
-  );
-});
-
-test('approvePrSignal: approves when head_sha matches master trustedSignalHash (fast path)', async () => {
+test('approvePrSignal: fetches open PRs once, bounds created window, and caches SHA verification across duplicate runs', async () => {
   await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
     const approvedIds = [];
+    const paginateCalls = [];
+    let compareCalls = 0;
     const fetchedRefs = [];
     const github = makeApproveGithub({
       approvedIds,
@@ -193,13 +135,34 @@ test('approvePrSignal: approves when head_sha matches master trustedSignalHash (
           status: 'completed',
           conclusion: 'action_required',
           head_sha: SHA_1,
-          head_repository: {
-            full_name: 'contributor/beam',
-            name: 'beam',
-            owner: { login: 'contributor' },
-          },
+          head_repository: { full_name: 'contributor/beam' },
+        },
+        {
+          id: 9002,
+          path: '.github/workflows/pr_signal.yml',
+          event: 'pull_request',
+          status: 'completed',
+          conclusion: 'action_required',
+          head_sha: SHA_1,
+          head_repository: { full_name: 'contributor/beam' },
+        },
+        {
+          id: 9003,
+          path: '.github/workflows/pr_signal.yml',
+          event: 'pull_request',
+          status: 'completed',
+          conclusion: 'action_required',
+          head_sha: SHA_2, // superseded commit, no matching open PR
+          head_repository: { full_name: 'contributor/beam' },
         },
       ],
+      onPaginate: (endpoint, params) => {
+        paginateCalls.push({ endpoint, params });
+      },
+      compareImpl: async () => {
+        compareCalls += 1;
+        return { data: { merge_base_commit: { sha: MERGE_BASE_SHA } } };
+      },
       getContentImpl: async ({ owner, repo, ref }) => {
         assert.equal(owner, 'apache');
         assert.equal(repo, 'beam');
@@ -214,11 +177,41 @@ test('approvePrSignal: approves when head_sha matches master trustedSignalHash (
       context: CONTEXT,
       core,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
 
-    assert.deepEqual(approvedIds, [9001]);
-    assert.deepEqual(res, { approved: [9001], skipped: [] });
+    assert.deepEqual(approvedIds, [9001, 9002]);
+    assert.deepEqual(res, { approved: [9001, 9002], skipped: [9003] });
+    assert.equal(paginateCalls.length, 2);
+    assert.equal(paginateCalls[0].endpoint, 'listWorkflowRuns');
+    assert.equal(paginateCalls[0].params.created, '>=2026-12-02T18:00:00Z');
+    assert.equal(paginateCalls[1].endpoint, 'pulls.list');
+    assert.equal(compareCalls, 1);
     assert.deepEqual(fetchedRefs, [SHA_1]);
+  });
+});
+
+test('approvePrSignal: skips pulls.list when there are no pending PR Signal runs', async () => {
+  await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
+    const paginateCalls = [];
+    const github = makeApproveGithub({
+      approvedIds: [],
+      pulls: [],
+      runs: [],
+      onPaginate: (endpoint) => paginateCalls.push(endpoint),
+      getContentImpl: async () => fileResp(TRUSTED_CONTENT, BLOB_SHA_MASTER),
+    });
+
+    const res = await approvePrSignal({
+      github,
+      context: CONTEXT,
+      core: makeCore(),
+      trustedWorkflowPath,
+      nowMs: NOW_MS,
+    });
+
+    assert.deepEqual(res, { approved: [], skipped: [] });
+    assert.deepEqual(paginateCalls, ['listWorkflowRuns']);
   });
 });
 
@@ -252,6 +245,7 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
       context: CONTEXT,
       core: makeCore(),
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
     assert.deepEqual(res1, { approved: [9010], skipped: [] });
 
@@ -270,6 +264,7 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
       context: CONTEXT,
       core: core2,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
     assert.deepEqual(res2, { approved: [], skipped: [9011] });
     assert.equal(core2.warnings.length, 1);
@@ -329,6 +324,7 @@ test('approvePrSignal: rejects modified, added, deleted, or symlinked pr_signal.
         context: CONTEXT,
         core,
         trustedWorkflowPath,
+        nowMs: NOW_MS,
       });
       assert.deepEqual(approvedIds, []);
       assert.deepEqual(res, { approved: [], skipped: [9020] });
@@ -364,6 +360,7 @@ test('approvePrSignal: fails closed on compareCommitsWithBasehead or non-404 get
       context: CONTEXT,
       core: core1,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
     assert.deepEqual(res1, { approved: [], skipped: [9030] });
     assert.equal(core1.warnings.length, 1);
@@ -384,6 +381,7 @@ test('approvePrSignal: fails closed on compareCommitsWithBasehead or non-404 get
       context: CONTEXT,
       core: core2,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
     assert.deepEqual(res2, { approved: [], skipped: [9030] });
     assert.equal(core2.warnings.length, 1);
@@ -407,6 +405,7 @@ test('approvePrSignal: fails closed on compareCommitsWithBasehead or non-404 get
       context: CONTEXT,
       core: core3,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
     assert.deepEqual(res3, { approved: [], skipped: [9030] });
     assert.equal(core3.warnings.length, 1);
@@ -467,6 +466,7 @@ test('approvePrSignal: skips non-pr_signal workflows, closed/superseded PRs, sam
       context: CONTEXT,
       core,
       trustedWorkflowPath,
+      nowMs: NOW_MS,
     });
 
     assert.deepEqual(approvedIds, []);
