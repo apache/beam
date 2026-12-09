@@ -156,6 +156,15 @@ async function approvePrSignal({
 
   for (const run of pendingRuns) {
     try {
+      if (
+        run.head_repository &&
+        run.head_repository.full_name === `${owner}/${repo}`
+      ) {
+        core.info(`Skipping run ${run.id}: not from a fork repository`);
+        skipped.push(run.id);
+        continue;
+      }
+
       if (!run.head_sha || !/^[0-9a-f]{40}$/.test(run.head_sha)) {
         core.warning(`Skipping run ${run.id}: invalid head_sha`);
         skipped.push(run.id);
@@ -179,6 +188,13 @@ async function approvePrSignal({
 
       let safe = true;
       for (const pr of openPrs) {
+        if (!pr.base || pr.base.ref !== 'master') {
+          core.warning(
+            `Skipping run ${run.id} (PR #${pr.number}): target base branch '${pr.base ? pr.base.ref : ''}' is not master`
+          );
+          safe = false;
+          break;
+        }
         const unmodified = await isSignalWorkflowUnmodified({
           github,
           owner,

@@ -166,7 +166,8 @@ export function getPullNumberFromPayload(
   }
   const fromEnv = env["PR_SIGNAL_PR_NUMBER"]?.trim();
   if (fromEnv && /^\d+$/.test(fromEnv)) {
-    return Number(fromEnv);
+    const parsed = Number(fromEnv);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
   }
   return undefined;
 }

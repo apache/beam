@@ -118,8 +118,23 @@ describe("githubUtils", function () {
     it("getPullNumberFromPayload() reads payload first, then PR_SIGNAL_PR_NUMBER", function () {
       assert.equal(getPullNumberFromPayload({ issue: { number: 12 } }, {}), 12);
       assert.equal(
+        getPullNumberFromPayload({ pull_request: { number: 34 } }, {}),
+        34
+      );
+      assert.equal(
         getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "42084" }),
         42084
+      );
+      assert.equal(
+        getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "0" }),
+        undefined
+      );
+      assert.equal(
+        getPullNumberFromPayload(
+          {},
+          { PR_SIGNAL_PR_NUMBER: "99999999999999999999" }
+        ),
+        undefined
       );
       assert.equal(
         getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "bad" }),
@@ -162,6 +177,13 @@ describe("githubUtils", function () {
           }
         ),
         { login: "bob", type: "User" }
+      );
+      assert.deepEqual(
+        getRequestedReviewerFromPayload(
+          {},
+          { PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "carol" }
+        ),
+        { login: "carol" }
       );
       assert.equal(getRequestedReviewerFromPayload({}, {}), undefined);
     });

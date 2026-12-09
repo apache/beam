@@ -112,7 +112,7 @@ async function readPrSignalEvent({
 
   const prNumber = raw && raw.pr_number;
   const action = raw && raw.action;
-  if (!Number.isInteger(prNumber) || prNumber <= 0) {
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
     core.warning(`Ignoring PR signal artifact with invalid pr_number: ${prNumber}`);
     return setResult(core, null);
   }
@@ -154,6 +154,28 @@ async function readPrSignalEvent({
     if (matchedReviewer) {
       requestedReviewerLogin = matchedReviewer.login;
       requestedReviewerType = matchedReviewer.type || '';
+    } else if (
+      typeof github.paginate === 'function' &&
+      github.rest &&
+      github.rest.pulls &&
+      github.rest.pulls.listReviews
+    ) {
+      // GitHub removes a user from pull.requested_reviewers as soon as they
+      // submit a review; fall back to submitted reviews so delayed runs don't
+      // lose the reviewer identity.
+      const reviews = await github.paginate(github.rest.pulls.listReviews, {
+        owner,
+        repo,
+        pull_number: prNumber,
+        per_page: 100,
+      });
+      const matchedReview = reviews.find(
+        (r) => r && r.user && r.user.login === raw.requested_reviewer_login
+      );
+      if (matchedReview) {
+        requestedReviewerLogin = matchedReview.user.login;
+        requestedReviewerType = matchedReview.user.type || '';
+      }
     }
   }
 
