@@ -58,10 +58,13 @@ import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.ValueKind;
+import org.apache.iceberg.BeamBaseIncrementalChangelogScan;
 import org.apache.iceberg.ChangelogOperation;
+import org.apache.iceberg.ChangelogScanTask;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.IncrementalChangelogScan;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
@@ -75,6 +78,7 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.joda.time.Instant;
@@ -981,6 +985,31 @@ public class IncrementalChangelogSourceTest {
     PAssert.that(betweenCommits).empty();
     PAssert.that(beforeFirstCommit).empty();
     pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Maintenance can expire the parent of the oldest snapshot kept, which a scan of that snapshot
+   * still names as its exclusive start.
+   */
+  @Test
+  public void scanWhoseStartSnapshotExpired() throws Exception {
+    Table table = warehouse.createTable(tableId(), CDC_SCHEMA, null, tableProperties());
+    DataFile file = commitAppend(table, "a.parquet", records(1L, "a"));
+    long append = table.currentSnapshot().snapshotId();
+    table.newDelete().deleteFile(file).commit();
+    // keep the files, so that the remaining snapshot can still be read
+    table.expireSnapshots().expireSnapshotId(append).cleanExpiredFiles(false).commit();
+
+    IncrementalChangelogScan scan =
+        new BeamBaseIncrementalChangelogScan(table)
+            .fromSnapshotExclusive(append)
+            .toSnapshot(table.currentSnapshot().snapshotId());
+    List<ChangelogScanTask> tasks;
+    try (CloseableIterable<ChangelogScanTask> planned = scan.planFiles()) {
+      tasks = ImmutableList.copyOf(planned);
+    }
+    assertEquals(1, tasks.size());
+    assertEquals(ChangelogOperation.DELETE, tasks.get(0).operation());
   }
 
   private DataFile commitOverwrite(
