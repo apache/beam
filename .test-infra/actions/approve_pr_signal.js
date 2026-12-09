@@ -25,97 +25,153 @@ const findOpenPrsByHeadSha = require('./find_open_prs_by_head_sha.js');
 
 const SIGNAL_WORKFLOW_FILE = 'pr_signal.yml';
 const SIGNAL_WORKFLOW_PATH = '.github/workflows/pr_signal.yml';
-const GITHUB_LIST_FILES_LIMIT = 3000;
+const SHA_RE = /^[0-9a-f]{40}$/;
 
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
 /**
- * Verifies that a fork PR did not modify `.github/workflows/pr_signal.yml`.
- * Uses pulls.listFiles first (which accurately reflects the PR merge diff even
- * for forks branched before pr_signal.yml existed on master). If the PR hits
- * GitHub's 3,000-file listFiles truncation cap, falls back to hashing
- * `.github/workflows/pr_signal.yml` at the fork head SHA and requiring either
- * 404 (not present in fork) or exact SHA-256 match with master.
+ * Fetches `.github/workflows/pr_signal.yml` at an immutable commit SHA on
+ * `owner/repo`, rejecting symlinks/directories/submodules and failing closed
+ * on non-404 errors.
+ */
+async function fetchSignalFile({ github, owner, repo, ref }) {
+  try {
+    const resp = await github.rest.repos.getContent({
+      owner,
+      repo,
+      path: SIGNAL_WORKFLOW_PATH,
+      ref,
+    });
+    const data = resp && resp.data;
+    if (
+      !data ||
+      Array.isArray(data) ||
+      data.type !== 'file' ||
+      typeof data.sha !== 'string' ||
+      !SHA_RE.test(data.sha) ||
+      typeof data.content !== 'string'
+    ) {
+      return {
+        status: 'invalid',
+        reason: `unexpected getContent response (type=${data && data.type}) at ${ref}`,
+      };
+    }
+    return {
+      status: 'file',
+      sha: data.sha,
+      bytes: Buffer.from(data.content, data.encoding || 'base64'),
+    };
+  } catch (err) {
+    if (err && err.status === 404) {
+      return { status: 'missing' };
+    }
+    return {
+      status: 'error',
+      reason: err ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Verifies that the immutable commit `run.head_sha` did not modify
+ * `.github/workflows/pr_signal.yml` relative to its merge base with `master`
+ * (or matches `master`'s current `trustedSignalHash` byte-for-byte).
+ *
+ * Inspecting the immutable commit SHA directly on `owner/repo` eliminates
+ * TOCTOU races from force-pushing between PR lookup and file inspection and
+ * avoids GitHub's `pulls.listFiles` 3,000-file truncation limit.
  */
 async function isSignalWorkflowUnmodified({
   github,
   owner,
   repo,
-  prNumber,
   run,
   trustedSignalHash,
   core,
 }) {
-  const files = await github.paginate(github.rest.pulls.listFiles, {
-    owner,
-    repo,
-    pull_number: prNumber,
-    per_page: 100,
-  });
-
-  const touchesSignal = files.some(
-    (f) =>
-      f.filename === SIGNAL_WORKFLOW_PATH ||
-      f.previous_filename === SIGNAL_WORKFLOW_PATH
-  );
-  if (touchesSignal) {
+  let mergeBaseSha;
+  try {
+    const compareResp = await github.rest.repos.compareCommitsWithBasehead({
+      owner,
+      repo,
+      basehead: `master...${run.head_sha}`,
+    });
+    mergeBaseSha =
+      compareResp &&
+      compareResp.data &&
+      compareResp.data.merge_base_commit &&
+      compareResp.data.merge_base_commit.sha;
+  } catch (err) {
     core.warning(
-      `Skipping run ${run.id} (PR #${prNumber}): PR modifies ${SIGNAL_WORKFLOW_PATH}`
+      `Skipping run ${run.id}: failed to compare master...${run.head_sha}: ${err.message}`
     );
     return false;
   }
 
-  if (files.length >= GITHUB_LIST_FILES_LIMIT) {
-    if (!run.head_repository || !run.head_repository.owner) {
-      core.warning(
-        `Skipping run ${run.id} (PR #${prNumber}): diff truncated and head_repository unavailable`
-      );
-      return false;
-    }
-    try {
-      const contentResp = await github.rest.repos.getContent({
-        owner: run.head_repository.owner.login,
-        repo: run.head_repository.name,
-        path: SIGNAL_WORKFLOW_PATH,
-        ref: run.head_sha,
-      });
-      if (!contentResp.data || typeof contentResp.data.content !== 'string') {
-        core.warning(
-          `Skipping run ${run.id} (PR #${prNumber}): unexpected getContent response for ${SIGNAL_WORKFLOW_PATH}`
-        );
-        return false;
-      }
-      const forkBytes = Buffer.from(
-        contentResp.data.content,
-        contentResp.data.encoding || 'base64'
-      );
-      if (sha256(forkBytes) !== trustedSignalHash) {
-        core.warning(
-          `Skipping run ${run.id} (PR #${prNumber}): fork ${SIGNAL_WORKFLOW_PATH} differs from master`
-        );
-        return false;
-      }
-    } catch (err) {
-      // 404 means the fork branch predates pr_signal.yml on master, so the
-      // merge commit will use master's unmodified pr_signal.yml.
-      if (err.status !== 404) {
-        core.warning(
-          `Skipping run ${run.id} (PR #${prNumber}): unable to verify ${SIGNAL_WORKFLOW_PATH}: ${err.message}`
-        );
-        return false;
-      }
-    }
+  if (typeof mergeBaseSha !== 'string' || !SHA_RE.test(mergeBaseSha)) {
+    core.warning(
+      `Skipping run ${run.id}: unable to resolve merge_base_commit for ${run.head_sha}`
+    );
+    return false;
   }
 
-  return true;
+  const headFile = await fetchSignalFile({
+    github,
+    owner,
+    repo,
+    ref: run.head_sha,
+  });
+  if (headFile.status === 'invalid' || headFile.status === 'error') {
+    core.warning(
+      `Skipping run ${run.id}: unable to verify ${SIGNAL_WORKFLOW_PATH} at ${run.head_sha}: ${headFile.reason}`
+    );
+    return false;
+  }
+
+  // Fast path: head's regular file matches current master byte-for-byte.
+  if (headFile.status === 'file' && sha256(headFile.bytes) === trustedSignalHash) {
+    return true;
+  }
+
+  const baseFile = await fetchSignalFile({
+    github,
+    owner,
+    repo,
+    ref: mergeBaseSha,
+  });
+  if (baseFile.status === 'invalid' || baseFile.status === 'error') {
+    core.warning(
+      `Skipping run ${run.id}: unable to verify ${SIGNAL_WORKFLOW_PATH} at merge base ${mergeBaseSha}: ${baseFile.reason}`
+    );
+    return false;
+  }
+
+  // Both absent: fork predates pr_signal.yml on master and did not add it.
+  if (headFile.status === 'missing' && baseFile.status === 'missing') {
+    return true;
+  }
+
+  // Unmodified relative to merge base on master: 3-way merge keeps master's file.
+  if (
+    headFile.status === 'file' &&
+    baseFile.status === 'file' &&
+    headFile.sha === baseFile.sha
+  ) {
+    return true;
+  }
+
+  core.warning(
+    `Skipping run ${run.id}: commit ${run.head_sha} modifies ${SIGNAL_WORKFLOW_PATH} relative to merge base ${mergeBaseSha}`
+  );
+  return false;
 }
 
 /**
  * Lists pending (action_required) runs of `.github/workflows/pr_signal.yml`
- * and approves each run whose associated open PR does not modify
- * `.github/workflows/pr_signal.yml`.
+ * and approves each run whose associated open PR targets `master` and whose
+ * immutable `head_sha` does not modify `.github/workflows/pr_signal.yml`.
  */
 async function approvePrSignal({
   github,
@@ -165,7 +221,7 @@ async function approvePrSignal({
         continue;
       }
 
-      if (!run.head_sha || !/^[0-9a-f]{40}$/.test(run.head_sha)) {
+      if (!run.head_sha || !SHA_RE.test(run.head_sha)) {
         core.warning(`Skipping run ${run.id}: invalid head_sha`);
         skipped.push(run.id);
         continue;
@@ -186,31 +242,26 @@ async function approvePrSignal({
         continue;
       }
 
-      let safe = true;
-      for (const pr of openPrs) {
-        if (!pr.base || pr.base.ref !== 'master') {
-          core.warning(
-            `Skipping run ${run.id} (PR #${pr.number}): target base branch '${pr.base ? pr.base.ref : ''}' is not master`
-          );
-          safe = false;
-          break;
-        }
-        const unmodified = await isSignalWorkflowUnmodified({
-          github,
-          owner,
-          repo,
-          prNumber: pr.number,
-          run,
-          trustedSignalHash,
-          core,
-        });
-        if (!unmodified) {
-          safe = false;
-          break;
-        }
+      const nonMasterPr = openPrs.find(
+        (pr) => !pr.base || pr.base.ref !== 'master'
+      );
+      if (nonMasterPr) {
+        core.warning(
+          `Skipping run ${run.id} (PR #${nonMasterPr.number}): target base branch '${nonMasterPr.base ? nonMasterPr.base.ref : ''}' is not master`
+        );
+        skipped.push(run.id);
+        continue;
       }
 
-      if (!safe) {
+      const unmodified = await isSignalWorkflowUnmodified({
+        github,
+        owner,
+        repo,
+        run,
+        trustedSignalHash,
+        core,
+      });
+      if (!unmodified) {
         skipped.push(run.id);
         continue;
       }
@@ -234,6 +285,7 @@ async function approvePrSignal({
 }
 
 approvePrSignal.SIGNAL_WORKFLOW_PATH = SIGNAL_WORKFLOW_PATH;
+approvePrSignal.fetchSignalFile = fetchSignalFile;
 approvePrSignal.isSignalWorkflowUnmodified = isSignalWorkflowUnmodified;
 
 module.exports = approvePrSignal;
