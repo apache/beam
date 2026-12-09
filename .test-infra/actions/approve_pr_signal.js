@@ -21,11 +21,11 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const findOpenPrsByHeadSha = require('./find_open_prs_by_head_sha.js');
 
 const SIGNAL_WORKFLOW_FILE = 'pr_signal.yml';
 const SIGNAL_WORKFLOW_PATH = '.github/workflows/pr_signal.yml';
 const SHA_RE = /^[0-9a-f]{40}$/;
+const DEFAULT_LOOKBACK_DAYS = 7;
 
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -158,18 +158,25 @@ async function isSignalWorkflowUnmodified({
 }
 
 /**
- * Lists pending (action_required) runs of `.github/workflows/pr_signal.yml`
- * and approves each run whose associated open PR targets `master` and whose
- * immutable `head_sha` does not modify `.github/workflows/pr_signal.yml`.
+ * Lists recent pending (`action_required`) runs of `.github/workflows/pr_signal.yml`,
+ * loads open PRs once into an in-memory map keyed by `head.sha`, and approves each
+ * run whose associated open PR targets `master` and whose immutable `head_sha`
+ * contains an unmodified `.github/workflows/pr_signal.yml`.
  */
 async function approvePrSignal({
   github,
   context,
   core,
   trustedWorkflowPath = path.resolve(SIGNAL_WORKFLOW_PATH),
+  nowMs = Date.now(),
+  lookbackDays = DEFAULT_LOOKBACK_DAYS,
 }) {
   const { owner, repo } = context.repo;
   const trustedSignalHash = sha256(fs.readFileSync(trustedWorkflowPath));
+
+  const cutoffIso = new Date(nowMs - lookbackDays * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .replace(/\.\d{3}Z$/, 'Z');
 
   const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
     owner,
@@ -177,6 +184,7 @@ async function approvePrSignal({
     workflow_id: SIGNAL_WORKFLOW_FILE,
     event: 'pull_request',
     status: 'action_required',
+    created: `>=${cutoffIso}`,
     per_page: 100,
   });
 
@@ -196,6 +204,24 @@ async function approvePrSignal({
     `Found ${pendingRuns.length} pending PR Signal run(s) awaiting approval.`
   );
 
+  const openPulls = await github.paginate(github.rest.pulls.list, {
+    owner,
+    repo,
+    state: 'open',
+    per_page: 100,
+  });
+  const openPrsBySha = new Map();
+  for (const pr of openPulls) {
+    const sha = pr && pr.head && pr.head.sha;
+    if (sha && SHA_RE.test(sha)) {
+      if (!openPrsBySha.has(sha)) {
+        openPrsBySha.set(sha, []);
+      }
+      openPrsBySha.get(sha).push(pr);
+    }
+  }
+
+  const shaVerificationCache = new Map();
   const approved = [];
   const skipped = [];
 
@@ -216,13 +242,7 @@ async function approvePrSignal({
         continue;
       }
 
-      const openPrs = await findOpenPrsByHeadSha({
-        github,
-        owner,
-        repo,
-        headSha: run.head_sha,
-      });
-
+      const openPrs = openPrsBySha.get(run.head_sha) || [];
       if (openPrs.length === 0) {
         core.info(
           `Skipping run ${run.id}: no open PR with current head ${run.head_sha}`
@@ -242,14 +262,20 @@ async function approvePrSignal({
         continue;
       }
 
-      const unmodified = await isSignalWorkflowUnmodified({
-        github,
-        owner,
-        repo,
-        run,
-        trustedSignalHash,
-        core,
-      });
+      let unmodified;
+      if (shaVerificationCache.has(run.head_sha)) {
+        unmodified = shaVerificationCache.get(run.head_sha);
+      } else {
+        unmodified = await isSignalWorkflowUnmodified({
+          github,
+          owner,
+          repo,
+          run,
+          trustedSignalHash,
+          core,
+        });
+        shaVerificationCache.set(run.head_sha, unmodified);
+      }
       if (!unmodified) {
         skipped.push(run.id);
         continue;
@@ -274,6 +300,7 @@ async function approvePrSignal({
 }
 
 approvePrSignal.SIGNAL_WORKFLOW_PATH = SIGNAL_WORKFLOW_PATH;
+approvePrSignal.DEFAULT_LOOKBACK_DAYS = DEFAULT_LOOKBACK_DAYS;
 approvePrSignal.fetchSignalFile = fetchSignalFile;
 approvePrSignal.isSignalWorkflowUnmodified = isSignalWorkflowUnmodified;
 
