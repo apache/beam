@@ -25,10 +25,20 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.ListCoder;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.StateSpec;
@@ -40,6 +50,7 @@ import org.apache.beam.sdk.state.TimerSpecs;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.KV;
@@ -107,6 +118,9 @@ import org.slf4j.LoggerFactory;
 public class GroupIntoBatches<K, InputT>
     extends PTransform<PCollection<KV<K, InputT>>, PCollection<KV<K, Iterable<InputT>>>> {
 
+  /** Default per-bundle memory cap (8 MiB) when in-bundle pre-batching is enabled. */
+  public static final long DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES = 8L * 1024L * 1024L;
+
   /**
    * Wrapper class for batching parameters supplied by users. Shared by both {@link
    * GroupIntoBatches} and {@link GroupIntoBatches.WithShardedKey}.
@@ -115,7 +129,7 @@ public class GroupIntoBatches<K, InputT>
   public abstract static class BatchingParams<InputT> implements Serializable {
     public static <InputT> BatchingParams<InputT> createDefault() {
       return new AutoValue_GroupIntoBatches_BatchingParams(
-          Long.MAX_VALUE, Long.MAX_VALUE, null, Duration.ZERO);
+          Long.MAX_VALUE, Long.MAX_VALUE, null, Duration.ZERO, 0L);
     }
 
     public static <InputT> BatchingParams<InputT> create(
@@ -123,8 +137,17 @@ public class GroupIntoBatches<K, InputT>
         long batchSizeBytes,
         SerializableFunction<InputT, Long> elementByteSize,
         Duration maxBufferingDuration) {
+      return create(batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration, 0L);
+    }
+
+    public static <InputT> BatchingParams<InputT> create(
+        long batchSize,
+        long batchSizeBytes,
+        SerializableFunction<InputT, Long> elementByteSize,
+        Duration maxBufferingDuration,
+        long maxInBundleBufferBytes) {
       return new AutoValue_GroupIntoBatches_BatchingParams(
-          batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration);
+          batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration, maxInBundleBufferBytes);
     }
 
     public abstract long getBatchSize();
@@ -135,6 +158,16 @@ public class GroupIntoBatches<K, InputT>
     public abstract SerializableFunction<InputT, Long> getElementByteSize();
 
     public abstract Duration getMaxBufferingDuration();
+
+    /**
+     * Maximum per-bundle buffer size in bytes for in-bundle pre-batching. A non-positive value
+     * ({@code <= 0}) indicates pre-batching is disabled.
+     */
+    public abstract long getMaxInBundleBufferBytes();
+
+    public boolean isPreBatchingEnabled() {
+      return getMaxInBundleBufferBytes() > 0;
+    }
 
     public SerializableFunction<InputT, Long> getWeigher(Coder<InputT> valueCoder) {
       SerializableFunction<InputT, Long> weigher = getElementByteSize();
@@ -221,6 +254,9 @@ public class GroupIntoBatches<K, InputT>
     if (params.getMaxBufferingDuration().isLongerThan(Duration.ZERO)) {
       builder.add(DisplayData.item("maxBufferingDuration", params.getMaxBufferingDuration()));
     }
+    if (params.isPreBatchingEnabled()) {
+      builder.add(DisplayData.item("maxInBundleBufferBytes", params.getMaxInBundleBufferBytes()));
+    }
   }
 
   /** See {@link #ofSize(long)}. */
@@ -231,7 +267,8 @@ public class GroupIntoBatches<K, InputT>
             batchSize,
             params.getBatchSizeBytes(),
             params.getElementByteSize(),
-            params.getMaxBufferingDuration()));
+            params.getMaxBufferingDuration(),
+            params.getMaxInBundleBufferBytes()));
   }
 
   /** See {@link #ofByteSize(long)}. */
@@ -243,7 +280,8 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             batchSizeBytes,
             params.getElementByteSize(),
-            params.getMaxBufferingDuration()));
+            params.getMaxBufferingDuration(),
+            params.getMaxInBundleBufferBytes()));
   }
 
   /** See {@link #ofByteSize(long, SerializableFunction)}. */
@@ -256,7 +294,8 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             batchSizeBytes,
             getElementByteSize,
-            params.getMaxBufferingDuration()));
+            params.getMaxBufferingDuration(),
+            params.getMaxInBundleBufferBytes()));
   }
 
   /**
@@ -273,7 +312,44 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             params.getBatchSizeBytes(),
             params.getElementByteSize(),
-            duration));
+            duration,
+            params.getMaxInBundleBufferBytes()));
+  }
+
+  /**
+   * Enables in-bundle pre-batching with the default per-bundle memory cap ({@link
+   * #DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES}).
+   *
+   * <p>When enabled, incoming elements are grouped in worker memory per {@code (window, pane, key)}
+   * within each bundle before shuffling into the stateful batching {@link DoFn}, reducing shuffle
+   * message counts and per-element state mutations.
+   *
+   * <p>Note: enabling or disabling pre-batching changes the persisted {@code BagState} coder and is
+   * not update-compatible with existing streaming jobs that were started with a different setting.
+   */
+  public GroupIntoBatches<K, InputT> withPreBatching() {
+    return withPreBatching(DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES);
+  }
+
+  /**
+   * Enables in-bundle pre-batching with a custom per-bundle memory cap in bytes.
+   *
+   * <p>When buffered elements in a bundle reach {@code maxInBundleBufferBytes}, the largest key's
+   * buffered list is flushed immediately mid-bundle; all remaining lists are flushed in {@code
+   * FinishBundle}.
+   *
+   * <p>Note: enabling or disabling pre-batching changes the persisted {@code BagState} coder and is
+   * not update-compatible with existing streaming jobs that were started with a different setting.
+   */
+  public GroupIntoBatches<K, InputT> withPreBatching(long maxInBundleBufferBytes) {
+    checkArgument(maxInBundleBufferBytes > 0, "maxInBundleBufferBytes must be positive");
+    return new GroupIntoBatches<>(
+        BatchingParams.create(
+            params.getBatchSize(),
+            params.getBatchSizeBytes(),
+            params.getElementByteSize(),
+            params.getMaxBufferingDuration(),
+            maxInBundleBufferBytes));
   }
 
   /**
@@ -336,6 +412,9 @@ public class GroupIntoBatches<K, InputT>
       if (params.getMaxBufferingDuration().isLongerThan(Duration.ZERO)) {
         builder.add(DisplayData.item("maxBufferingDuration", params.getMaxBufferingDuration()));
       }
+      if (params.isPreBatchingEnabled()) {
+        builder.add(DisplayData.item("maxInBundleBufferBytes", params.getMaxInBundleBufferBytes()));
+      }
     }
   }
 
@@ -359,9 +438,30 @@ public class GroupIntoBatches<K, InputT>
         input.getCoder() instanceof KvCoder,
         "coder specified in the input PCollection is not a KvCoder");
     KvCoder<K, InputT> inputCoder = (KvCoder<K, InputT>) input.getCoder();
+    final Coder<K> keyCoder = (Coder<K>) inputCoder.getCoderArguments().get(0);
     final Coder<InputT> valueCoder = (Coder<InputT>) inputCoder.getCoderArguments().get(1);
 
     SerializableFunction<InputT, Long> weigher = params.getWeigher(valueCoder);
+    if (params.isPreBatchingEnabled()) {
+      return input
+          .apply(
+              "PreBatch",
+              ParDo.of(
+                  new PreBatchDoFn<>(
+                      params.getMaxInBundleBufferBytes(), keyCoder, valueCoder, weigher)))
+          .setCoder(KvCoder.of(keyCoder, ListCoder.of(valueCoder)))
+          .apply(
+              "GroupIntoBatches",
+              ParDo.of(
+                  new PreBatchedGroupIntoBatchesDoFn<>(
+                      params.getBatchSize(),
+                      params.getBatchSizeBytes(),
+                      weigher,
+                      params.getMaxBufferingDuration(),
+                      allowedLateness,
+                      valueCoder)))
+          .setCoder(KvCoder.of(keyCoder, IterableCoder.of(valueCoder)));
+    }
     return input.apply(
         ParDo.of(
             new GroupIntoBatchesDoFn<>(
@@ -371,6 +471,622 @@ public class GroupIntoBatches<K, InputT>
                 params.getMaxBufferingDuration(),
                 allowedLateness,
                 valueCoder)));
+  }
+
+  /**
+   * Stateless in-bundle pre-batching {@link DoFn} that groups elements by {@code (window, pane,
+   * key)} into {@code List<InputT>} within each bundle, bounded by {@code maxInBundleBufferBytes}.
+   */
+  @VisibleForTesting
+  static class PreBatchDoFn<K, InputT> extends DoFn<KV<K, InputT>, KV<K, List<InputT>>> {
+    private static final Counter INPUT_ELEMENTS =
+        Metrics.counter(PreBatchDoFn.class, "preBatchInputElements");
+    private static final Counter OUTPUT_LISTS =
+        Metrics.counter(PreBatchDoFn.class, "preBatchOutputLists");
+    private static final Counter MID_BUNDLE_FLUSHES =
+        Metrics.counter(PreBatchDoFn.class, "preBatchMidBundleFlushes");
+
+    private final long maxInBundleBufferBytes;
+    private final Coder<K> keyCoder;
+    private final Coder<InputT> valueCoder;
+    @Nullable private final SerializableFunction<InputT, Long> weigher;
+
+    private transient @Nullable Map<WindowedKey, BufferedList<K, InputT>> buffers;
+    private transient long bufferedBytes;
+
+    PreBatchDoFn(
+        long maxInBundleBufferBytes,
+        Coder<K> keyCoder,
+        Coder<InputT> valueCoder,
+        @Nullable SerializableFunction<InputT, Long> weigher) {
+      this.maxInBundleBufferBytes = maxInBundleBufferBytes;
+      this.keyCoder = keyCoder;
+      this.valueCoder = valueCoder;
+      this.weigher = weigher;
+    }
+
+    @Setup
+    public void setup() {
+      buffers = new LinkedHashMap<>();
+      bufferedBytes = 0L;
+    }
+
+    @StartBundle
+    public void startBundle() {
+      if (buffers == null) {
+        buffers = new LinkedHashMap<>();
+      }
+      buffers.clear();
+      bufferedBytes = 0L;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<K, InputT> element,
+        @Timestamp Instant timestamp,
+        BoundedWindow window,
+        PaneInfo pane,
+        OutputReceiver<KV<K, List<InputT>>> out) {
+      INPUT_ELEMENTS.inc();
+      Map<WindowedKey, BufferedList<K, InputT>> map = Objects.requireNonNull(buffers);
+      K key = element.getKey();
+      Object structuralKey = key == null ? null : keyCoder.structuralValue(key);
+      WindowedKey windowedKey = new WindowedKey(window, pane, structuralKey);
+      BufferedList<K, InputT> buf =
+          map.computeIfAbsent(windowedKey, k -> new BufferedList<>(key, timestamp, window, pane));
+      InputT value = element.getValue();
+      long size = estimateElementBytes(value);
+      buf.add(value, size, timestamp);
+      bufferedBytes += size;
+
+      if (bufferedBytes >= maxInBundleBufferBytes) {
+        flushLargestKey(map, out);
+      }
+    }
+
+    @FinishBundle
+    public void finishBundle(FinishBundleContext c) {
+      if (buffers == null || buffers.isEmpty()) {
+        return;
+      }
+      for (BufferedList<K, InputT> buf : buffers.values()) {
+        OUTPUT_LISTS.inc();
+        c.output(KV.of(buf.key, buf.items), buf.minTimestamp, buf.window);
+      }
+      buffers.clear();
+      bufferedBytes = 0L;
+    }
+
+    @Teardown
+    public void teardown() {
+      buffers = null;
+      bufferedBytes = 0L;
+    }
+
+    @Override
+    public Duration getAllowedTimestampSkew() {
+      // Mid-bundle flushes may emit a key whose minTimestamp is earlier than the current element's
+      // timestamp. This is safe because all buffered elements belong to the same bundle.
+      return Duration.millis(Long.MAX_VALUE);
+    }
+
+    @Override
+    public void populateDisplayData(DisplayData.Builder builder) {
+      super.populateDisplayData(builder);
+      builder.add(DisplayData.item("maxInBundleBufferBytes", maxInBundleBufferBytes));
+    }
+
+    private long estimateElementBytes(InputT value) {
+      long size;
+      if (weigher != null) {
+        size = weigher.apply(value);
+      } else {
+        try {
+          ByteSizeObserver observer = new ByteSizeObserver();
+          valueCoder.registerByteSizeObserver(value, observer);
+          observer.advance();
+          size = observer.getElementByteSize();
+        } catch (Exception e) {
+          throw new RuntimeException(e);
+        }
+      }
+      return Math.max(1L, size);
+    }
+
+    private void flushLargestKey(
+        Map<WindowedKey, BufferedList<K, InputT>> map, OutputReceiver<KV<K, List<InputT>>> out) {
+      WindowedKey largestKey = null;
+      BufferedList<K, InputT> largestBuf = null;
+      for (Map.Entry<WindowedKey, BufferedList<K, InputT>> entry : map.entrySet()) {
+        if (largestBuf == null || entry.getValue().bytes > largestBuf.bytes) {
+          largestKey = entry.getKey();
+          largestBuf = entry.getValue();
+        }
+      }
+      if (largestKey != null && largestBuf != null) {
+        map.remove(largestKey);
+        bufferedBytes -= largestBuf.bytes;
+        MID_BUNDLE_FLUSHES.inc();
+        OUTPUT_LISTS.inc();
+        out.outputWindowedValue(
+            KV.of(largestBuf.key, largestBuf.items),
+            largestBuf.minTimestamp,
+            Collections.singletonList(largestBuf.window),
+            largestBuf.pane);
+      }
+    }
+
+    private static final class BufferedList<K, InputT> {
+      final K key;
+      final List<InputT> items = new ArrayList<>();
+      final BoundedWindow window;
+      final PaneInfo pane;
+      Instant minTimestamp;
+      long bytes;
+
+      BufferedList(K key, Instant initialTs, BoundedWindow window, PaneInfo pane) {
+        this.key = key;
+        this.minTimestamp = initialTs;
+        this.window = window;
+        this.pane = pane;
+      }
+
+      void add(InputT item, long itemBytes, Instant ts) {
+        items.add(item);
+        bytes += itemBytes;
+        if (ts.isBefore(minTimestamp)) {
+          minTimestamp = ts;
+        }
+      }
+    }
+
+    private static final class WindowedKey {
+      final BoundedWindow window;
+      final PaneInfo pane;
+      @Nullable final Object structuralKey;
+
+      WindowedKey(BoundedWindow window, PaneInfo pane, @Nullable Object structuralKey) {
+        this.window = window;
+        this.pane = pane;
+        this.structuralKey = structuralKey;
+      }
+
+      @Override
+      public boolean equals(@Nullable Object o) {
+        if (this == o) {
+          return true;
+        }
+        if (!(o instanceof WindowedKey)) {
+          return false;
+        }
+        WindowedKey other = (WindowedKey) o;
+        return Objects.equals(window, other.window)
+            && Objects.equals(pane, other.pane)
+            && Objects.equals(structuralKey, other.structuralKey);
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(window, pane, structuralKey);
+      }
+    }
+  }
+
+  /**
+   * Stateful batching {@link DoFn} consuming pre-batched {@code KV<K, List<InputT>>} records,
+   * persisting {@code BagState<List<InputT>>} via {@link ListCoder}, triggering on logical element
+   * counts and byte sizes, and flattening {@code Iterable<List<InputT>>} back to {@code
+   * Iterable<InputT>} on output.
+   */
+  @VisibleForTesting
+  static class PreBatchedGroupIntoBatchesDoFn<K, InputT>
+      extends DoFn<KV<K, List<InputT>>, KV<K, Iterable<InputT>>> {
+
+    private static final Logger LOG = LoggerFactory.getLogger(PreBatchedGroupIntoBatchesDoFn.class);
+    private final long batchSize;
+    private final long batchSizeBytes;
+    @Nullable private final SerializableFunction<InputT, Long> weigher;
+    private final Duration maxBufferingDuration;
+    private final Duration allowedLateness;
+
+    private static final String TIMER_HOLD_ID = "watermarkHold";
+
+    @TimerId(TIMER_HOLD_ID)
+    private final TimerSpec holdTimerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+    private static final String END_OF_BUFFERING_ID = "endOfBuffering";
+
+    @TimerId(END_OF_BUFFERING_ID)
+    private final TimerSpec bufferingTimer = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
+
+    private static final String BATCH_ID = "batch";
+
+    @StateId(BATCH_ID)
+    private final StateSpec<BagState<List<InputT>>> batchSpec;
+
+    private static final String NUM_ELEMENTS_IN_BATCH_ID = "numElementsInBatch";
+
+    @StateId(NUM_ELEMENTS_IN_BATCH_ID)
+    private final StateSpec<CombiningState<Long, long[], Long>> batchSizeSpec;
+
+    private static final String NUM_BYTES_IN_BATCH_ID = "numBytesInBatch";
+
+    @StateId(NUM_BYTES_IN_BATCH_ID)
+    private final StateSpec<CombiningState<Long, long[], Long>> batchSizeBytesSpec;
+
+    private static final String TIMER_TIMESTAMP = "timerTs";
+
+    @StateId(TIMER_TIMESTAMP)
+    private final StateSpec<ValueState<Long>> timerTsSpec;
+
+    private static final String MIN_BUFFERED_TS = "minBufferedTs";
+
+    @StateId(MIN_BUFFERED_TS)
+    private final StateSpec<CombiningState<Long, long[], Long>> minBufferedTsSpec;
+
+    PreBatchedGroupIntoBatchesDoFn(
+        long batchSize,
+        long batchSizeBytes,
+        @Nullable SerializableFunction<InputT, Long> weigher,
+        Duration maxBufferingDuration,
+        Duration allowedLateness,
+        Coder<InputT> inputValueCoder) {
+      this.batchSize = batchSize;
+      this.batchSizeBytes = batchSizeBytes;
+      this.weigher = weigher;
+      this.maxBufferingDuration = maxBufferingDuration;
+      this.allowedLateness = allowedLateness;
+      this.batchSpec = StateSpecs.bag(ListCoder.of(inputValueCoder));
+
+      Combine.BinaryCombineLongFn sumCombineFn =
+          new Combine.BinaryCombineLongFn() {
+            @Override
+            public long identity() {
+              return 0L;
+            }
+
+            @Override
+            public long apply(long left, long right) {
+              return left + right;
+            }
+          };
+
+      Combine.BinaryCombineLongFn minCombineFn =
+          new Combine.BinaryCombineLongFn() {
+            @Override
+            public long identity() {
+              return BoundedWindow.TIMESTAMP_MAX_VALUE.getMillis();
+            }
+
+            @Override
+            public long apply(long left, long right) {
+              return Math.min(left, right);
+            }
+          };
+
+      this.batchSizeSpec = StateSpecs.combining(sumCombineFn);
+      this.batchSizeBytesSpec = StateSpecs.combining(sumCombineFn);
+      this.timerTsSpec = StateSpecs.value();
+      this.minBufferedTsSpec = StateSpecs.combining(minCombineFn);
+    }
+
+    @Override
+    public Duration getAllowedTimestampSkew() {
+      return Duration.millis(Long.MAX_VALUE);
+    }
+
+    @ProcessElement
+    public void processElement(
+        @TimerId(END_OF_BUFFERING_ID) Timer bufferingTimer,
+        @TimerId(TIMER_HOLD_ID) Timer holdTimer,
+        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
+        @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
+        @StateId(MIN_BUFFERED_TS) CombiningState<Long, long[], Long> minBufferedTs,
+        @Element KV<K, List<InputT>> element,
+        @Timestamp Instant elementTs,
+        BoundedWindow window,
+        OutputReceiver<KV<K, Iterable<InputT>>> receiver) {
+      List<InputT> incomingList = element.getValue();
+      if (incomingList.isEmpty()) {
+        return;
+      }
+
+      final boolean shouldCareAboutWeight = weigher != null && batchSizeBytes != Long.MAX_VALUE;
+      final boolean shouldCareAboutMaxBufferingDuration =
+          maxBufferingDuration.isLongerThan(Duration.ZERO);
+
+      if (shouldCareAboutWeight) {
+        storedBatchSizeBytes.readLater();
+      }
+      storedBatchSize.readLater();
+      minBufferedTs.readLater();
+      if (shouldCareAboutMaxBufferingDuration) {
+        timerTs.readLater();
+      }
+
+      long initialCount = storedBatchSize.read();
+      long initialBytes = shouldCareAboutWeight ? storedBatchSizeBytes.read() : 0L;
+      long oldOutputTs =
+          MoreObjects.firstNonNull(
+              minBufferedTs.read(), BoundedWindow.TIMESTAMP_MAX_VALUE.getMillis());
+
+      long[] elementWeights = null;
+      long incomingBytes = 0L;
+      if (shouldCareAboutWeight) {
+        elementWeights = new long[incomingList.size()];
+        for (int i = 0; i < incomingList.size(); i++) {
+          long w = weigher.apply(incomingList.get(i));
+          elementWeights[i] = w;
+          incomingBytes += w;
+        }
+      }
+
+      // Fast path: entire pre-batched list fits strictly below count and byte limits.
+      if (initialCount + incomingList.size() < batchSize
+          && (!shouldCareAboutWeight || initialBytes + incomingBytes < batchSizeBytes)) {
+        batch.add(incomingList);
+        storedBatchSize.add((long) incomingList.size());
+        if (shouldCareAboutWeight) {
+          storedBatchSizeBytes.add(incomingBytes);
+        }
+        minBufferedTs.add(elementTs.getMillis());
+        long currentMinBufferedTs = Math.min(oldOutputTs, elementTs.getMillis());
+        if (initialCount == 0 || currentMinBufferedTs != oldOutputTs) {
+          setTimer(
+              bufferingTimer,
+              holdTimer,
+              timerTs,
+              window,
+              currentMinBufferedTs,
+              shouldCareAboutMaxBufferingDuration);
+        }
+        return;
+      }
+
+      // Boundary-crossing path: emit full batches and buffer any remaining tail as one list.
+      K key = element.getKey();
+      boolean hasStateInBag = initialCount > 0;
+      long currentCount = initialCount;
+      long currentBytes = initialBytes;
+      int chunkStart = 0;
+
+      for (int i = 0; i < incomingList.size(); i++) {
+        long weight = shouldCareAboutWeight ? elementWeights[i] : 0L;
+
+        // Fire early if adding this element would exceed batchSizeBytes.
+        if (shouldCareAboutWeight && currentCount > 0 && currentBytes + weight > batchSizeBytes) {
+          LOG.debug("*** EARLY FIRE OF BATCH *** for window {}", window);
+          List<InputT> chunk = sliceList(incomingList, chunkStart, i);
+          emitAndMaybeClear(
+              receiver,
+              key,
+              hasStateInBag,
+              oldOutputTs,
+              elementTs,
+              chunk,
+              batch,
+              storedBatchSize,
+              storedBatchSizeBytes,
+              timerTs,
+              minBufferedTs,
+              bufferingTimer,
+              holdTimer);
+          hasStateInBag = false;
+          currentCount = 0L;
+          currentBytes = 0L;
+          chunkStart = i;
+        }
+
+        currentCount++;
+        currentBytes += weight;
+
+        if (currentCount >= batchSize
+            || (shouldCareAboutWeight && currentBytes >= batchSizeBytes)) {
+          LOG.debug("*** END OF BATCH *** for window {}", window);
+          List<InputT> chunk = sliceList(incomingList, chunkStart, i + 1);
+          emitAndMaybeClear(
+              receiver,
+              key,
+              hasStateInBag,
+              oldOutputTs,
+              elementTs,
+              chunk,
+              batch,
+              storedBatchSize,
+              storedBatchSizeBytes,
+              timerTs,
+              minBufferedTs,
+              bufferingTimer,
+              holdTimer);
+          hasStateInBag = false;
+          currentCount = 0L;
+          currentBytes = 0L;
+          chunkStart = i + 1;
+        }
+      }
+
+      // Buffer any remaining elements in BagState as a single List<InputT>.
+      if (chunkStart < incomingList.size()) {
+        List<InputT> remainder = sliceList(incomingList, chunkStart, incomingList.size());
+        batch.add(remainder);
+        storedBatchSize.add((long) remainder.size());
+        if (shouldCareAboutWeight) {
+          long remainderBytes = hasStateInBag ? incomingBytes : currentBytes;
+          storedBatchSizeBytes.add(remainderBytes);
+        }
+        minBufferedTs.add(elementTs.getMillis());
+        long effectiveOldTs =
+            hasStateInBag ? oldOutputTs : BoundedWindow.TIMESTAMP_MAX_VALUE.getMillis();
+        long currentMinBufferedTs = Math.min(effectiveOldTs, elementTs.getMillis());
+        if (!hasStateInBag || currentMinBufferedTs != effectiveOldTs) {
+          setTimer(
+              bufferingTimer,
+              holdTimer,
+              timerTs,
+              window,
+              currentMinBufferedTs,
+              shouldCareAboutMaxBufferingDuration);
+        }
+      }
+    }
+
+    @OnTimer(END_OF_BUFFERING_ID)
+    public void onBufferingTimer(
+        OutputReceiver<KV<K, Iterable<InputT>>> receiver,
+        @Timestamp Instant timestamp,
+        @Key K key,
+        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
+        @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
+        @StateId(MIN_BUFFERED_TS) CombiningState<Long, long[], Long> minBufferedTs,
+        @TimerId(END_OF_BUFFERING_ID) Timer bufferingTimer,
+        @TimerId(TIMER_HOLD_ID) Timer holdTimer) {
+      LOG.debug(
+          "*** END OF BUFFERING *** for timer timestamp {} with buffering duration {}",
+          timestamp,
+          maxBufferingDuration);
+      flushBatch(
+          receiver, key, batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
+      holdTimer.clear();
+    }
+
+    @OnWindowExpiration
+    public void onWindowExpiration(
+        OutputReceiver<KV<K, Iterable<InputT>>> receiver,
+        @Key K key,
+        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
+        @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
+        @StateId(MIN_BUFFERED_TS) CombiningState<Long, long[], Long> minBufferedTs) {
+      flushBatch(
+          receiver, key, batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
+    }
+
+    @OnTimer(TIMER_HOLD_ID)
+    public void onHoldTimer() {
+      // Do nothing. The associated watermark hold will be automatically removed.
+    }
+
+    private void setTimer(
+        Timer bufferingTimer,
+        Timer holdTimer,
+        ValueState<Long> timerTs,
+        BoundedWindow window,
+        long currentMinBufferedTs,
+        boolean shouldCareAboutMaxBufferingDuration) {
+      if (shouldCareAboutMaxBufferingDuration) {
+        Long existingTimerTs = timerTs.read();
+        long targetTs =
+            existingTimerTs != null
+                ? existingTimerTs
+                : bufferingTimer.getCurrentRelativeTime().getMillis()
+                    + maxBufferingDuration.getMillis();
+        if (existingTimerTs == null) {
+          timerTs.write(targetTs);
+        }
+        bufferingTimer
+            .withOutputTimestamp(Instant.ofEpochMilli(currentMinBufferedTs))
+            .set(Instant.ofEpochMilli(targetTs));
+      } else {
+        Instant windowMax = window.maxTimestamp();
+        Instant windowEnd =
+            windowMax.isBefore(BoundedWindow.TIMESTAMP_MAX_VALUE.minus(allowedLateness))
+                ? windowMax.plus(allowedLateness)
+                : BoundedWindow.TIMESTAMP_MAX_VALUE;
+        holdTimer.withOutputTimestamp(Instant.ofEpochMilli(currentMinBufferedTs)).set(windowEnd);
+      }
+    }
+
+    private static <T> List<T> sliceList(List<T> list, int fromIndex, int toIndex) {
+      if (fromIndex == toIndex) {
+        return Collections.emptyList();
+      }
+      if (fromIndex == 0 && toIndex == list.size()) {
+        return list;
+      }
+      return new ArrayList<>(list.subList(fromIndex, toIndex));
+    }
+
+    private void emitAndMaybeClear(
+        OutputReceiver<KV<K, Iterable<InputT>>> receiver,
+        K key,
+        boolean hasStateInBag,
+        long oldOutputTs,
+        Instant elementTs,
+        List<InputT> chunk,
+        BagState<List<InputT>> batch,
+        CombiningState<Long, long[], Long> storedBatchSize,
+        CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        ValueState<Long> timerTs,
+        CombiningState<Long, long[], Long> minBufferedTs,
+        Timer bufferingTimer,
+        Timer holdTimer) {
+      if (hasStateInBag) {
+        Iterable<List<InputT>> bufferedLists = batch.read();
+        Iterable<InputT> flattened =
+            chunk.isEmpty()
+                ? Iterables.concat(bufferedLists)
+                : Iterables.concat(Iterables.concat(bufferedLists), chunk);
+        long outputTs =
+            chunk.isEmpty() ? oldOutputTs : Math.min(oldOutputTs, elementTs.getMillis());
+        if (!Iterables.isEmpty(flattened)) {
+          receiver.outputWithTimestamp(KV.of(key, flattened), Instant.ofEpochMilli(outputTs));
+        }
+        clearState(batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
+        bufferingTimer.clear();
+        holdTimer.clear();
+      } else if (!chunk.isEmpty()) {
+        receiver.outputWithTimestamp(KV.of(key, chunk), elementTs);
+      }
+    }
+
+    private void flushBatch(
+        OutputReceiver<KV<K, Iterable<InputT>>> receiver,
+        K key,
+        BagState<List<InputT>> batch,
+        CombiningState<Long, long[], Long> storedBatchSize,
+        CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        ValueState<Long> timerTs,
+        CombiningState<Long, long[], Long> minBufferedTs) {
+      Iterable<List<InputT>> bufferedLists = batch.read();
+      Iterable<InputT> values = Iterables.concat(bufferedLists);
+      if (!Iterables.isEmpty(values)) {
+        receiver.outputWithTimestamp(
+            KV.of(key, values), Instant.ofEpochMilli(minBufferedTs.read()));
+      }
+      clearState(batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
+    }
+
+    private void clearState(
+        BagState<List<InputT>> batch,
+        CombiningState<Long, long[], Long> storedBatchSize,
+        CombiningState<Long, long[], Long> storedBatchSizeBytes,
+        ValueState<Long> timerTs,
+        CombiningState<Long, long[], Long> minBufferedTs) {
+      batch.clear();
+      storedBatchSize.clear();
+      storedBatchSizeBytes.clear();
+      timerTs.clear();
+      minBufferedTs.clear();
+    }
+
+    @Override
+    public void populateDisplayData(DisplayData.Builder builder) {
+      super.populateDisplayData(builder);
+      if (batchSize < Long.MAX_VALUE) {
+        builder.add(DisplayData.item("batchSize", batchSize));
+      }
+      if (batchSizeBytes < Long.MAX_VALUE) {
+        builder.add(DisplayData.item("batchSizeBytes", batchSizeBytes));
+      }
+      if (maxBufferingDuration.isLongerThan(Duration.ZERO)) {
+        builder.add(DisplayData.item("maxBufferingDuration", maxBufferingDuration));
+      }
+    }
   }
 
   @VisibleForTesting
