@@ -17,8 +17,8 @@
  */
 package org.apache.beam.runners.portability;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -68,7 +68,7 @@ public class CloseableResource<T> implements AutoCloseable {
   /** Gets the underlying resource. */
   public T get() {
     checkState(closer != null, "%s has transferred ownership", CloseableResource.class.getName());
-    checkState(!isClosed, "% is closed", CloseableResource.class.getName());
+    checkState(!isClosed, "%s is closed", CloseableResource.class.getName());
     return resource;
   }
 
@@ -79,7 +79,7 @@ public class CloseableResource<T> implements AutoCloseable {
    */
   public CloseableResource<T> transfer() {
     checkState(closer != null, "%s has transferred ownership", CloseableResource.class.getName());
-    checkState(!isClosed, "% is closed", CloseableResource.class.getName());
+    checkState(!isClosed, "%s is closed", CloseableResource.class.getName());
     CloseableResource<T> other = CloseableResource.of(resource, closer);
     this.closer = null;
     return other;
