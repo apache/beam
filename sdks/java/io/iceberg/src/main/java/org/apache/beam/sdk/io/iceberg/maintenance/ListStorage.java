@@ -281,8 +281,12 @@ class ListStorage extends PTransform<PCollection<ListingDescriptor>, PCollection
           tooDeep -> {
             throw new IllegalStateException(
                 String.format(
-                    "Cannot list %s of table %s: directory %s is deeper than the maximum depth of %s",
-                    descriptor.getLocation(), descriptor.getTableIdentifier(), tooDeep, maxDepth));
+                    "Cannot list %s of table %s: directory %s is deeper than the maximum depth"
+                        + " of %s",
+                    descriptor.getLocation(),
+                    descriptor.getTableIdentifier(),
+                    tooDeep,
+                    maxDepth));
           },
           location -> output.output(listed(descriptor, location)));
     }
