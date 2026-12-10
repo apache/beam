@@ -18,10 +18,9 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static java.util.stream.Collectors.toList;
-import static java.util.stream.Collectors.toSet;
-import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.DATETIME_SPACE_FORMATTER;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.TIMESTAMP_FORMATTER;
 
+import com.google.api.client.util.ArrayMap;
 import com.google.api.services.bigquery.model.TableCell;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.AnnotationsProto;
@@ -63,16 +62,16 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
-import java.time.format.DateTimeParseException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -82,7 +81,6 @@ import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.TimestampPicos;
 import org.apache.beam.sdk.util.Preconditions;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -314,6 +312,58 @@ public class TableRowToStorageApiProto {
       new DecimalFormat("0.0###############", DecimalFormatSymbols.getInstance(Locale.ROOT));
 
   private static final long PICOSECOND_PRECISION = 12L;
+  static final org.joda.time.LocalDate JODA_EPOCH_DATE = new org.joda.time.LocalDate(1970, 1, 1);
+
+  static byte[] decodeBase64Bytes(String value) {
+    return Base64.getDecoder().decode(value);
+  }
+
+  static long parseTimestampMicrosString(String value) {
+    return FastTemporalParsers.parseTimestampMicros(value);
+  }
+
+  static int parseDateEpochDayString(String value) {
+    return FastTemporalParsers.parseDateEpochDay(value);
+  }
+
+  static long parseDatetimeMicrosString(String value) {
+    return FastTemporalParsers.parseDatetimeMicros(value);
+  }
+
+  static long parseTimeMicrosString(String value) {
+    return FastTemporalParsers.parseTimeMicros(value);
+  }
+
+  static @Nullable ByteString encodeNumeric(Object value) {
+    if (value instanceof String) {
+      return BigDecimalByteStringEncoder.encodeToNumericByteString(new BigDecimal((String) value));
+    } else if (value instanceof BigDecimal) {
+      return BigDecimalByteStringEncoder.encodeToNumericByteString((BigDecimal) value);
+    } else if (value instanceof Double || value instanceof Float) {
+      return BigDecimalByteStringEncoder.encodeToNumericByteString(
+          BigDecimal.valueOf(((Number) value).doubleValue()));
+    } else if (value instanceof Short || value instanceof Integer || value instanceof Long) {
+      return BigDecimalByteStringEncoder.encodeToNumericByteString(
+          BigDecimal.valueOf(((Number) value).longValue()));
+    }
+    return null;
+  }
+
+  static @Nullable ByteString encodeBigNumeric(Object value) {
+    if (value instanceof String) {
+      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
+          new BigDecimal((String) value));
+    } else if (value instanceof BigDecimal) {
+      return BigDecimalByteStringEncoder.encodeToBigNumericByteString((BigDecimal) value);
+    } else if (value instanceof Double || value instanceof Float) {
+      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
+          BigDecimal.valueOf(((Number) value).doubleValue()));
+    } else if (value instanceof Short || value instanceof Integer || value instanceof Long) {
+      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
+          BigDecimal.valueOf(((Number) value).longValue()));
+    }
+    return null;
+  }
 
   // Map of functions to convert json values into the value expected in the Vortex proto object.
   static final Map<TableFieldSchema.Type, ThrowingBiFunction<String, Object, @Nullable Object>>
@@ -374,7 +424,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.BYTES,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return ByteString.copyFrom(BaseEncoding.base64().decode((String) value));
+                      return ByteString.copyFrom(decodeBase64Bytes((String) value));
                     } else if (value instanceof byte[]) {
                       return ByteString.copyFrom((byte[]) value);
                     } else if (value instanceof ByteString) {
@@ -386,28 +436,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIMESTAMP,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      try {
-                        // '2011-12-03T10:15:30Z', '2011-12-03 10:15:30+05:00'
-                        // '2011-12-03 10:15:30 UTC', '2011-12-03T10:15:30 America/New_York'
-                        Instant timestamp = Instant.from(TIMESTAMP_FORMATTER.parse((String) value));
-                        return toEpochMicros(timestamp);
-                      } catch (DateTimeException e) {
-                        try {
-                          // for backwards compatibility, default time zone is UTC for values with
-                          // no time-zone
-                          // '2011-12-03T10:15:30'
-                          Instant timestamp =
-                              Instant.from(
-                                  TIMESTAMP_FORMATTER
-                                      .withZone(ZoneOffset.UTC)
-                                      .parse((String) value));
-                          return toEpochMicros(timestamp);
-                        } catch (DateTimeParseException err) {
-                          // "12345667"
-                          Instant timestamp = Instant.ofEpochMilli(Long.parseLong((String) value));
-                          return toEpochMicros(timestamp);
-                        }
-                      }
+                      return parseTimestampMicrosString((String) value);
                     } else if (value instanceof Instant) {
                       return toEpochMicros((Instant) value);
                     } else if (value instanceof org.joda.time.Instant) {
@@ -428,72 +457,24 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.DATE,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return ((Long) LocalDate.parse((String) value).toEpochDay()).intValue();
+                      return parseDateEpochDayString((String) value);
                     } else if (value instanceof LocalDate) {
                       return ((Long) ((LocalDate) value).toEpochDay()).intValue();
                     } else if (value instanceof org.joda.time.LocalDate) {
-                      return Days.daysBetween(
-                              org.joda.time.Instant.EPOCH.toDateTime().toLocalDate(),
-                              (org.joda.time.LocalDate) value)
+                      return Days.daysBetween(JODA_EPOCH_DATE, (org.joda.time.LocalDate) value)
                           .getDays();
                     } else if (value instanceof Integer || value instanceof Long) {
                       return ((Number) value).intValue();
                     }
                     return null;
                   })
-              .put(
-                  TableFieldSchema.Type.NUMERIC,
-                  (fullName, value) -> {
-                    if (value instanceof String) {
-                      return BigDecimalByteStringEncoder.encodeToNumericByteString(
-                          new BigDecimal((String) value));
-                    } else if (value instanceof BigDecimal) {
-                      return BigDecimalByteStringEncoder.encodeToNumericByteString(
-                          ((BigDecimal) value));
-                    } else if (value instanceof Double || value instanceof Float) {
-                      return BigDecimalByteStringEncoder.encodeToNumericByteString(
-                          BigDecimal.valueOf(((Number) value).doubleValue()));
-                    } else if (value instanceof Short
-                        || value instanceof Integer
-                        || value instanceof Long) {
-                      return BigDecimalByteStringEncoder.encodeToNumericByteString(
-                          BigDecimal.valueOf(((Number) value).longValue()));
-                    }
-                    return null;
-                  })
-              .put(
-                  TableFieldSchema.Type.BIGNUMERIC,
-                  (fullName, value) -> {
-                    if (value instanceof String) {
-                      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
-                          new BigDecimal((String) value));
-                    } else if (value instanceof BigDecimal) {
-                      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
-                          ((BigDecimal) value));
-                    } else if (value instanceof Double || value instanceof Float) {
-                      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
-                          BigDecimal.valueOf(((Number) value).doubleValue()));
-                    } else if (value instanceof Short
-                        || value instanceof Integer
-                        || value instanceof Long) {
-                      return BigDecimalByteStringEncoder.encodeToBigNumericByteString(
-                          BigDecimal.valueOf(((Number) value).longValue()));
-                    }
-                    return null;
-                  })
+              .put(TableFieldSchema.Type.NUMERIC, (fullName, value) -> encodeNumeric(value))
+              .put(TableFieldSchema.Type.BIGNUMERIC, (fullName, value) -> encodeBigNumeric(value))
               .put(
                   TableFieldSchema.Type.DATETIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      try {
-                        // '2011-12-03T10:15:30'
-                        return CivilTimeEncoder.encodePacked64DatetimeMicros(
-                            LocalDateTime.parse((String) value));
-                      } catch (DateTimeParseException e2) {
-                        // '2011-12-03 10:15:30'
-                        return CivilTimeEncoder.encodePacked64DatetimeMicros(
-                            LocalDateTime.parse((String) value, DATETIME_SPACE_FORMATTER));
-                      }
+                      return parseDatetimeMicrosString((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalDateTime) {
@@ -508,8 +489,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return CivilTimeEncoder.encodePacked64TimeMicros(
-                          LocalTime.parse((String) value));
+                      return parseTimeMicrosString((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalTime) {
@@ -685,25 +665,91 @@ public class TableRowToStorageApiProto {
     return builder.build();
   }
 
+  static boolean needsLowerCase(String s) {
+    for (int i = 0, n = s.length(); i < n; i++) {
+      char c = s.charAt(i);
+      if ((c >= 'A' && c <= 'Z') || c >= 0x80) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String toLowerCaseIfNeeded(String s) {
+    return needsLowerCase(s) ? s.toLowerCase(Locale.ROOT) : s;
+  }
+
   public static class SchemaInformation {
     private final TableFieldSchema tableFieldSchema;
     private final List<SchemaInformation> subFields;
     private final Map<String, SchemaInformation> subFieldsByName;
     private final Iterable<SchemaInformation> parentSchemas;
+    final String fullName;
+    final String lowerName;
+    final String protoFieldName;
+    final int fieldIndex;
+    final int requiredBitIndex;
+    final List<SchemaInformation> requiredSubFields;
+    final long allRequiredMask;
+    final @Nullable ThrowingBiFunction<String, Object, @Nullable Object> primitiveConverter;
 
     private SchemaInformation(
-        TableFieldSchema tableFieldSchema, Iterable<SchemaInformation> parentSchemas) {
+        TableFieldSchema tableFieldSchema,
+        Iterable<SchemaInformation> parentSchemas,
+        @Nullable String parentFullName,
+        int fieldIndex,
+        int requiredBitIndex) {
       this.tableFieldSchema = tableFieldSchema;
-      this.subFields = Lists.newArrayList();
-      this.subFieldsByName = Maps.newHashMap();
       this.parentSchemas = parentSchemas;
-      for (TableFieldSchema field : tableFieldSchema.getFieldsList()) {
-        SchemaInformation schemaInformation =
-            new SchemaInformation(
-                field, Iterables.concat(this.parentSchemas, ImmutableList.of(this)));
-        subFields.add(schemaInformation);
-        subFieldsByName.put(field.getName().toLowerCase(), schemaInformation);
+      this.fieldIndex = fieldIndex;
+      this.requiredBitIndex = requiredBitIndex;
+      String name = tableFieldSchema.getName();
+      this.lowerName = toLowerCaseIfNeeded(name);
+      this.protoFieldName =
+          BigQuerySchemaUtil.isProtoCompatible(this.lowerName)
+              ? this.lowerName
+              : BigQuerySchemaUtil.generatePlaceholderFieldName(this.lowerName);
+      if (parentFullName == null) {
+        // Root sentinel node with artificial name "root".
+        this.fullName = "";
+      } else if (parentFullName.isEmpty()) {
+        this.fullName = name;
+      } else {
+        this.fullName = parentFullName + "." + name;
       }
+      this.primitiveConverter = TYPE_MAP_PROTO_CONVERTERS.get(tableFieldSchema.getType());
+
+      List<TableFieldSchema> fieldsList = tableFieldSchema.getFieldsList();
+      int count = fieldsList.size();
+      this.subFields = Lists.newArrayListWithCapacity(count);
+      this.subFieldsByName = Maps.newHashMapWithExpectedSize(count);
+      List<SchemaInformation> reqFields = null;
+      int reqIdx = 0;
+      Iterable<SchemaInformation> childParents =
+          Iterables.concat(this.parentSchemas, ImmutableList.of(this));
+      for (int i = 0; i < count; i++) {
+        TableFieldSchema field = fieldsList.get(i);
+        boolean isReq =
+            field.getMode() != TableFieldSchema.Mode.NULLABLE
+                && field.getMode() != TableFieldSchema.Mode.REPEATED;
+        int fieldReqIdx = isReq ? reqIdx++ : -1;
+        SchemaInformation schemaInformation =
+            new SchemaInformation(field, childParents, this.fullName, i, fieldReqIdx);
+        subFields.add(schemaInformation);
+        subFieldsByName.put(schemaInformation.lowerName, schemaInformation);
+        if (!field.getName().equals(schemaInformation.lowerName)) {
+          subFieldsByName.put(field.getName(), schemaInformation);
+        }
+        if (isReq) {
+          if (reqFields == null) {
+            reqFields = Lists.newArrayList();
+          }
+          reqFields.add(schemaInformation);
+        }
+      }
+      this.requiredSubFields = reqFields == null ? Collections.emptyList() : reqFields;
+      this.allRequiredMask =
+          (reqIdx == 0 || reqIdx > 64) ? 0L : (reqIdx == 64 ? -1L : (1L << reqIdx) - 1L);
     }
 
     // Returns a SchemaInformation that descends from this one. Does not modify the current
@@ -711,22 +757,15 @@ public class TableRowToStorageApiProto {
     // the new SchemaInformation is traversable upwards only.
     public SchemaInformation createDescendent(TableFieldSchema tableFieldSchema) {
       return new SchemaInformation(
-          tableFieldSchema, Iterables.concat(this.parentSchemas, ImmutableList.of(this)));
+          tableFieldSchema,
+          Iterables.concat(this.parentSchemas, ImmutableList.of(this)),
+          this.fullName,
+          -1,
+          -1);
     }
 
     public String getFullName() {
-      if (!Iterables.isEmpty(parentSchemas)) {
-        String prefix =
-            StreamSupport.stream(parentSchemas.spliterator(), false)
-                .skip(1)
-                .map(SchemaInformation::getName)
-                .collect(Collectors.joining("."));
-        return prefix.isEmpty() ? getName() : prefix + "." + getName();
-      } else {
-        // We have a sentinal root node with the artificial name "root." Skip it as it's not
-        // actually part of the logical name.
-        return "";
-      }
+      return fullName;
     }
 
     public String getName() {
@@ -749,8 +788,19 @@ public class TableRowToStorageApiProto {
       return tableFieldSchema.getTimestampPrecision().getValue();
     }
 
+    @Nullable SchemaInformation getSchemaForFieldOrNull(String name) {
+      SchemaInformation schemaInformation = subFieldsByName.get(name);
+      if (schemaInformation != null) {
+        return schemaInformation;
+      }
+      if (!needsLowerCase(name)) {
+        return null;
+      }
+      return subFieldsByName.get(name.toLowerCase(Locale.ROOT));
+    }
+
     public SchemaInformation getSchemaForField(String name) {
-      SchemaInformation schemaInformation = subFieldsByName.get(name.toLowerCase());
+      SchemaInformation schemaInformation = getSchemaForFieldOrNull(name);
       if (schemaInformation == null) {
         throw new RuntimeException("Schema field not found: " + name.toLowerCase());
       }
@@ -765,13 +815,17 @@ public class TableRowToStorageApiProto {
       return schemaInformation;
     }
 
+    List<SchemaInformation> getSubFields() {
+      return subFields;
+    }
+
     public static SchemaInformation fromTableSchema(TableSchema tableSchema) {
       TableFieldSchema root =
           TableFieldSchema.newBuilder()
               .addAllFields(tableSchema.getFieldsList())
               .setName("root")
               .build();
-      return new SchemaInformation(root, Collections.emptyList());
+      return new SchemaInformation(root, Collections.emptyList(), null, -1, -1);
     }
 
     static SchemaInformation fromTableSchema(
@@ -850,15 +904,16 @@ public class TableRowToStorageApiProto {
 
   private static final List<String> TABLE_ROW_MODEL_FIELDS =
       ImmutableList.copyOf(new TableRow().getClassInfo().getNames());
-  private static final boolean TABLE_ROW_HAS_ONLY_F =
+  static final boolean TABLE_ROW_HAS_ONLY_F =
       TABLE_ROW_MODEL_FIELDS.size() == 1 && TABLE_ROW_MODEL_FIELDS.contains("f");
 
-  private static Map<String, Object> unknownFieldMap(TableRow row, String key) {
+  static Map<String, Object> unknownFieldMap(TableRow row, String key) {
     // Model fields need GenericData's reflective access and its setter/removal semantics.
     return TABLE_ROW_MODEL_FIELDS.contains(key) ? row : row.getUnknownKeys();
   }
 
-  private static void setUnknownField(TableRow row, String key, Object value) {
+  @SuppressWarnings("nullness")
+  static void setUnknownField(TableRow row, String key, @Nullable Object value) {
     if (TABLE_ROW_MODEL_FIELDS.contains(key)) {
       row.set(key, value);
     } else {
@@ -866,7 +921,7 @@ public class TableRowToStorageApiProto {
     }
   }
 
-  private static boolean isUnknownMapEmpty(Map<?, ?> map) {
+  static boolean isUnknownMapEmpty(Map<?, ?> map) {
     if (TABLE_ROW_HAS_ONLY_F && map instanceof TableRow) {
       TableRow row = (TableRow) map;
       // A non-null model field counts as an entry, even when its cell list is empty.
@@ -874,6 +929,76 @@ public class TableRowToStorageApiProto {
     }
     // Preserve Map implementations and any future TableRow model fields.
     return map.isEmpty();
+  }
+
+  static final class LazyUnknownFields {
+    @Nullable TableRow row;
+  }
+
+  static @Nullable FieldDescriptor resolveFieldDescriptor(
+      Descriptor descriptor, SchemaInformation fieldSchemaInfo) {
+    List<FieldDescriptor> fields = descriptor.getFields();
+    int idx = fieldSchemaInfo.fieldIndex;
+    if (idx >= 0 && idx < fields.size()) {
+      FieldDescriptor candidate = fields.get(idx);
+      if (candidate.getName().equals(fieldSchemaInfo.protoFieldName)) {
+        return candidate;
+      }
+    }
+    return descriptor.findFieldByName(fieldSchemaInfo.protoFieldName);
+  }
+
+  private static FieldDescriptor resolveCdcField(
+      Descriptor descriptor, String columnName, int offsetFromEnd) {
+    List<FieldDescriptor> fields = descriptor.getFields();
+    int idx = fields.size() - offsetFromEnd;
+    if (idx >= 0) {
+      FieldDescriptor candidate = fields.get(idx);
+      if (candidate.getName().equals(columnName)) {
+        return candidate;
+      }
+    }
+    return Preconditions.checkStateNotNull(descriptor.findFieldByName(columnName));
+  }
+
+  private static boolean isStructValue(@Nullable Object o) {
+    if (o instanceof AbstractMap) {
+      return true;
+    }
+    if (o instanceof List) {
+      List<?> list = (List<?>) o;
+      if (!list.isEmpty() && list.get(0) instanceof AbstractMap) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isUnknownListEmpty(List<?> list) {
+    for (int i = 0, n = list.size(); i < n; i++) {
+      Object row = list.get(i);
+      if (row != null && !isUnknownMapEmpty((Map<?, ?>) row)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void recordUnknownField(
+      @Nullable TableRow unknownFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      String key,
+      @Nullable Object value) {
+    if (unknownFields != null) {
+      setUnknownField(unknownFields, key, value);
+    } else if (lazyUnknownOut != null) {
+      TableRow row = lazyUnknownOut.row;
+      if (row == null) {
+        row = new TableRow();
+        lazyUnknownOut.row = row;
+      }
+      setUnknownField(row, key, value);
+    }
   }
 
   /**
@@ -894,186 +1019,122 @@ public class TableRowToStorageApiProto {
       @Nullable String changeSequenceNum,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
+    return messageFromMapInternal(
+        schemaInformation,
+        descriptor,
+        map,
+        ignoreUnknownValues,
+        allowMissingRequiredFields,
+        unknownFields,
+        null,
+        changeType,
+        changeSequenceNum,
+        collectedExceptions);
+  }
+
+  private static @Nullable DynamicMessage messageFromMapInternal(
+      SchemaInformation schemaInformation,
+      @Nullable Descriptor descriptor,
+      AbstractMap<String, Object> map,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      @Nullable TableRow unknownFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      @Nullable String changeType,
+      @Nullable String changeSequenceNum,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
     DynamicMessage.@Nullable Builder builder = null;
     if (descriptor != null) {
       builder = DynamicMessage.newBuilder(descriptor);
     }
 
-    @Nullable Set<String> requiredFieldsRemaining = null;
-    if (!allowMissingRequiredFields) {
-      requiredFieldsRemaining =
-          schemaInformation.subFields.stream()
-              .filter(s -> !s.isNullable() && !s.isRepeated())
-              .map(SchemaInformation::getName)
-              .map(String::toLowerCase)
-              .collect(toSet());
+    int requiredCount = allowMissingRequiredFields ? 0 : schemaInformation.requiredSubFields.size();
+    long remainingRequiredMask =
+        (requiredCount > 0 && requiredCount <= 64) ? schemaInformation.allRequiredMask : 0L;
+    @Nullable Set<String> remainingRequiredSet = null;
+    if (requiredCount > 64) {
+      remainingRequiredSet = new HashSet<>(requiredCount * 2);
+      for (int i = 0; i < requiredCount; i++) {
+        remainingRequiredSet.add(schemaInformation.requiredSubFields.get(i).lowerName);
+      }
     }
-    for (final Map.Entry<String, Object> entry : map.entrySet()) {
-      String key = entry.getKey().toLowerCase();
-      if (requiredFieldsRemaining != null) {
-        requiredFieldsRemaining.remove(key);
+
+    Map<String, Object> entriesMap = map;
+    if (TABLE_ROW_HAS_ONLY_F && map.getClass() == TableRow.class) {
+      TableRow row = (TableRow) map;
+      if (row.getF() == null) {
+        entriesMap = row.getUnknownKeys();
       }
+    }
 
-      String protoFieldName =
-          BigQuerySchemaUtil.isProtoCompatible(key)
-              ? key
-              : BigQuerySchemaUtil.generatePlaceholderFieldName(key);
-      @Nullable FieldDescriptor fieldDescriptor =
-          (descriptor == null) ? null : descriptor.findFieldByName(protoFieldName);
-
-      if (fieldDescriptor == null) {
-        if (unknownFields != null) {
-          setUnknownField(unknownFields, key, entry.getValue());
-        }
-        if (ignoreUnknownValues) {
-          continue;
-        } else {
-          String prefix = schemaInformation.getFullName();
-          String fieldName = prefix.isEmpty() ? key : String.join(".", prefix, key);
-
-          boolean isRepeated = entry.getValue() instanceof List;
-          Predicate<Object> isStruct =
-              o -> {
-                if (o instanceof AbstractMap) {
-                  return true;
-                }
-                if (o instanceof List) {
-                  List<Object> list = (List<Object>) o;
-                  if (!list.isEmpty()) {
-                    if (list.get(0) instanceof AbstractMap) {
-                      return true;
-                    }
-                  }
-                }
-                return false;
-              };
-
-          SchemaConversionException exception =
-              new SchemaTooNarrowException(
-                  fieldName,
-                  "TableRow contained unexpected field with name "
-                      + entry.getKey()
-                      + " not found in schema for "
-                      + schemaInformation.getFullName(),
-                  isRepeated,
-                  isStruct.test(entry.getValue()));
-          collectedExceptions.collect(exception); // Throws if not collected.
-
-          // Recursively search for missing nested fields.
-          ThrowingBiConsumer<String, Object> possiblyHandleNestedStruct =
-              (name, o) -> {
-                if (o != null && isStruct.test(o)) {
-                  TableFieldSchema recursiveFieldSchema =
-                      TableFieldSchema.newBuilder()
-                          .setType(TableFieldSchema.Type.STRUCT)
-                          .setName(name.toLowerCase())
-                          .build();
-                  messageValueFromFieldValue(
-                      schemaInformation.createDescendent(recursiveFieldSchema),
-                      fieldDescriptor,
-                      o,
-                      ignoreUnknownValues,
-                      allowMissingRequiredFields,
-                      () -> null,
-                      collectedExceptions);
-                }
-              };
-          // If the unknown field is a recursive type, we must continue recursing to see if there
-          // are further
-          // unknown fields added.
-          if (isRepeated) {
-            List<Object> list = (List<Object>) entry.getValue();
-            if (list != null) {
-              for (Object o : list) {
-                possiblyHandleNestedStruct.accept(entry.getKey(), o);
-              }
-            }
-          } else {
-            possiblyHandleNestedStruct.accept(entry.getKey(), entry.getValue());
-          }
-          continue;
-        }
+    if (entriesMap instanceof ArrayMap) {
+      ArrayMap<String, Object> arrayMap = (ArrayMap<String, Object>) entriesMap;
+      for (int i = 0, n = arrayMap.size(); i < n; i++) {
+        String rawKey = arrayMap.getKey(i);
+        Object rawValue = arrayMap.getValue(i);
+        remainingRequiredMask =
+            processMapEntry(
+                schemaInformation,
+                descriptor,
+                builder,
+                rawKey,
+                rawValue,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                unknownFields,
+                lazyUnknownOut,
+                collectedExceptions,
+                remainingRequiredMask,
+                remainingRequiredSet);
       }
-
-      SchemaInformation fieldSchemaInformation =
-          schemaInformation.getSchemaForField(entry.getKey());
-      try {
-        Supplier<@Nullable TableRow> getNestedUnknown =
-            () -> {
-              if (unknownFields == null) {
-                return null;
-              }
-              TableRow nestedUnknown = new TableRow();
-              if (fieldDescriptor.isRepeated()) {
-                ((List<TableRow>)
-                        unknownFieldMap(unknownFields, key)
-                            .computeIfAbsent(key, k -> new ArrayList<TableRow>()))
-                    .add(nestedUnknown);
-                return nestedUnknown;
-              }
-              return (TableRow)
-                  unknownFieldMap(unknownFields, key).computeIfAbsent(key, k -> nestedUnknown);
-            };
-
-        @Nullable Object value =
-            messageValueFromFieldValue(
-                fieldSchemaInformation,
-                fieldDescriptor,
+    } else {
+      for (final Map.Entry<String, Object> entry : entriesMap.entrySet()) {
+        remainingRequiredMask =
+            processMapEntry(
+                schemaInformation,
+                descriptor,
+                builder,
+                entry.getKey(),
                 entry.getValue(),
                 ignoreUnknownValues,
                 allowMissingRequiredFields,
-                getNestedUnknown,
-                collectedExceptions);
-        if (value != null) {
-          Preconditions.checkArgumentNotNull(builder).setField(fieldDescriptor, value);
-        }
-        // For STRUCT fields, we add a placeholder to unknownFields using the getNestedUnknown
-        // supplier (in case we encounter unknown nested fields). If the placeholder comes out
-        // to be empty, we should clean it up
-        if (fieldSchemaInformation.getType().equals(TableFieldSchema.Type.STRUCT)
-            && unknownFields != null) {
-          Map<String, Object> parentUnknown = unknownFieldMap(unknownFields, key);
-          Object nestedUnknown = parentUnknown.get(key);
-          if ((nestedUnknown instanceof Map && isUnknownMapEmpty((Map<?, ?>) nestedUnknown))
-              || (nestedUnknown instanceof List
-                  && (((List<?>) nestedUnknown).isEmpty()
-                      || ((List<?>) nestedUnknown)
-                          .stream()
-                              .allMatch(
-                                  row -> row == null || isUnknownMapEmpty((Map<?, ?>) row))))) {
-            parentUnknown.remove(key);
-          }
-        }
-      } catch (Exception e) {
-        throw new SchemaDoesntMatchException(
-            "Problem converting field "
-                + fieldSchemaInformation.getFullName()
-                + " expected type: "
-                + fieldSchemaInformation.getType(),
-            e);
+                unknownFields,
+                lazyUnknownOut,
+                collectedExceptions,
+                remainingRequiredMask,
+                remainingRequiredSet);
       }
     }
+
     if (changeType != null) {
-      Preconditions.checkArgumentNotNull(builder)
-          .setField(
-              Preconditions.checkStateNotNull(
-                  Preconditions.checkArgumentNotNull(descriptor)
-                      .findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN)),
-              changeType);
-      Preconditions.checkArgumentNotNull(builder)
-          .setField(
-              Preconditions.checkStateNotNull(
-                  Preconditions.checkArgumentNotNull(descriptor)
-                      .findFieldByName(StorageApiCDC.CHANGE_SQN_COLUMN)),
-              Preconditions.checkStateNotNull(changeSequenceNum));
+      Descriptor nonNullDescriptor = Preconditions.checkArgumentNotNull(descriptor);
+      DynamicMessage.Builder nonNullBuilder = Preconditions.checkArgumentNotNull(builder);
+      nonNullBuilder.setField(
+          resolveCdcField(nonNullDescriptor, StorageApiCDC.CHANGE_TYPE_COLUMN, 2), changeType);
+      nonNullBuilder.setField(
+          resolveCdcField(nonNullDescriptor, StorageApiCDC.CHANGE_SQN_COLUMN, 1),
+          Preconditions.checkStateNotNull(changeSequenceNum));
     }
 
-    if (requiredFieldsRemaining != null && !requiredFieldsRemaining.isEmpty()) {
+    if (remainingRequiredMask != 0L) {
       String prefix = schemaInformation.getFullName();
-      Set<String> missingFields =
-          requiredFieldsRemaining.stream()
-              .map(key -> prefix.isEmpty() ? key : String.join(".", prefix, key))
-              .collect(Collectors.toSet());
+      Set<String> missingFields = new HashSet<>();
+      long mask = remainingRequiredMask;
+      while (mask != 0L) {
+        int bit = Long.numberOfTrailingZeros(mask);
+        String key = schemaInformation.requiredSubFields.get(bit).lowerName;
+        missingFields.add(prefix.isEmpty() ? key : prefix + "." + key);
+        mask &= mask - 1L;
+      }
+      SchemaConversionException e = new SchemaMissingRequiredFieldException(missingFields);
+      collectedExceptions.collect(e); // Throws if not collected.
+    } else if (remainingRequiredSet != null && !remainingRequiredSet.isEmpty()) {
+      String prefix = schemaInformation.getFullName();
+      Set<String> missingFields = new HashSet<>(remainingRequiredSet.size() * 2);
+      for (String key : remainingRequiredSet) {
+        missingFields.add(prefix.isEmpty() ? key : prefix + "." + key);
+      }
       SchemaConversionException e = new SchemaMissingRequiredFieldException(missingFields);
       collectedExceptions.collect(e); // Throws if not collected.
     }
@@ -1086,6 +1147,219 @@ public class TableRowToStorageApiProto {
     } catch (Exception e) {
       throw new SchemaDoesntMatchException(
           "Couldn't convert schema for " + schemaInformation.getFullName(), e);
+    }
+  }
+
+  private static long processMapEntry(
+      SchemaInformation schemaInformation,
+      @Nullable Descriptor descriptor,
+      DynamicMessage.@Nullable Builder builder,
+      String rawKey,
+      @Nullable Object rawValue,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      @Nullable TableRow unknownFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      ErrorCollector collectedExceptions,
+      long remainingRequiredMask,
+      @Nullable Set<String> remainingRequiredSet)
+      throws SchemaConversionException {
+    @Nullable SchemaInformation fieldSchemaInformation =
+        schemaInformation.getSchemaForFieldOrNull(rawKey);
+    @Nullable FieldDescriptor fieldDescriptor = null;
+    String key;
+    if (fieldSchemaInformation != null) {
+      key = fieldSchemaInformation.lowerName;
+      if (remainingRequiredMask != 0L && fieldSchemaInformation.requiredBitIndex >= 0) {
+        remainingRequiredMask &= ~(1L << fieldSchemaInformation.requiredBitIndex);
+      } else if (remainingRequiredSet != null) {
+        remainingRequiredSet.remove(key);
+      }
+      if (descriptor != null) {
+        fieldDescriptor = resolveFieldDescriptor(descriptor, fieldSchemaInformation);
+      }
+    } else {
+      key = toLowerCaseIfNeeded(rawKey);
+      if (remainingRequiredSet != null) {
+        remainingRequiredSet.remove(key);
+      }
+      if (descriptor != null) {
+        String protoFieldName =
+            BigQuerySchemaUtil.isProtoCompatible(key)
+                ? key
+                : BigQuerySchemaUtil.generatePlaceholderFieldName(key);
+        fieldDescriptor = descriptor.findFieldByName(protoFieldName);
+      }
+    }
+
+    if (fieldDescriptor == null) {
+      recordUnknownField(unknownFields, lazyUnknownOut, key, rawValue);
+      if (ignoreUnknownValues) {
+        return remainingRequiredMask;
+      }
+      handleUnknownFieldError(
+          schemaInformation,
+          rawKey,
+          key,
+          rawValue,
+          ignoreUnknownValues,
+          allowMissingRequiredFields,
+          collectedExceptions);
+      return remainingRequiredMask;
+    }
+
+    if (fieldSchemaInformation == null) {
+      // Preserve exact exception if descriptor had a field missing from schemaInformation.
+      fieldSchemaInformation = schemaInformation.getSchemaForField(rawKey);
+    }
+
+    try {
+      boolean isStruct = fieldSchemaInformation.getType() == TableFieldSchema.Type.STRUCT;
+      @Nullable Object value;
+      if (!isStruct || (unknownFields == null && lazyUnknownOut == null)) {
+        value =
+            messageValueFromFieldValueInternal(
+                fieldSchemaInformation,
+                fieldDescriptor,
+                rawValue,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                null,
+                null,
+                null,
+                collectedExceptions);
+      } else if (unknownFields != null) {
+        final FieldDescriptor fd = fieldDescriptor;
+        Supplier<@Nullable TableRow> getNestedUnknown =
+            () -> {
+              TableRow nestedUnknown = new TableRow();
+              if (fd.isRepeated()) {
+                ((List<TableRow>)
+                        unknownFieldMap(unknownFields, key)
+                            .computeIfAbsent(key, k -> new ArrayList<TableRow>()))
+                    .add(nestedUnknown);
+                return nestedUnknown;
+              }
+              return (TableRow)
+                  unknownFieldMap(unknownFields, key).computeIfAbsent(key, k -> nestedUnknown);
+            };
+        value =
+            messageValueFromFieldValueInternal(
+                fieldSchemaInformation,
+                fieldDescriptor,
+                rawValue,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                getNestedUnknown,
+                null,
+                null,
+                collectedExceptions);
+        // Clean up empty unknownFields placeholder added for STRUCT fields.
+        Map<String, Object> parentUnknown = unknownFieldMap(unknownFields, key);
+        Object nestedUnknown = parentUnknown.get(key);
+        if ((nestedUnknown instanceof Map && isUnknownMapEmpty((Map<?, ?>) nestedUnknown))
+            || (nestedUnknown instanceof List && isUnknownListEmpty((List<?>) nestedUnknown))) {
+          parentUnknown.remove(key);
+        }
+      } else {
+        // Lazy unknown collection for STRUCT fields: allocate nothing unless an unknown appears.
+        value =
+            messageValueFromFieldValueInternal(
+                fieldSchemaInformation,
+                fieldDescriptor,
+                rawValue,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                null,
+                lazyUnknownOut,
+                key,
+                collectedExceptions);
+      }
+      if (value != null) {
+        Preconditions.checkArgumentNotNull(builder).setField(fieldDescriptor, value);
+      }
+    } catch (Exception e) {
+      throw new SchemaDoesntMatchException(
+          "Problem converting field "
+              + fieldSchemaInformation.getFullName()
+              + " expected type: "
+              + fieldSchemaInformation.getType(),
+          e);
+    }
+    return remainingRequiredMask;
+  }
+
+  static void handleUnknownFieldError(
+      SchemaInformation schemaInformation,
+      String rawKey,
+      String key,
+      @Nullable Object rawValue,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
+    String prefix = schemaInformation.getFullName();
+    String fieldName = prefix.isEmpty() ? key : prefix + "." + key;
+    boolean isRepeated = rawValue instanceof List;
+    SchemaConversionException exception =
+        new SchemaTooNarrowException(
+            fieldName,
+            "TableRow contained unexpected field with name "
+                + rawKey
+                + " not found in schema for "
+                + prefix,
+            isRepeated,
+            isStructValue(rawValue));
+    collectedExceptions.collect(exception); // Throws if not collected.
+
+    if (isRepeated) {
+      List<Object> list = (List<Object>) rawValue;
+      if (list != null) {
+        for (Object o : list) {
+          possiblyHandleNestedUnknownStruct(
+              schemaInformation,
+              key,
+              o,
+              ignoreUnknownValues,
+              allowMissingRequiredFields,
+              collectedExceptions);
+        }
+      }
+    } else {
+      possiblyHandleNestedUnknownStruct(
+          schemaInformation,
+          key,
+          rawValue,
+          ignoreUnknownValues,
+          allowMissingRequiredFields,
+          collectedExceptions);
+    }
+  }
+
+  private static void possiblyHandleNestedUnknownStruct(
+      SchemaInformation schemaInformation,
+      String lowerName,
+      @Nullable Object o,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
+    if (o != null && isStructValue(o)) {
+      TableFieldSchema recursiveFieldSchema =
+          TableFieldSchema.newBuilder()
+              .setType(TableFieldSchema.Type.STRUCT)
+              .setName(lowerName)
+              .build();
+      messageValueFromFieldValueInternal(
+          schemaInformation.createDescendent(recursiveFieldSchema),
+          null,
+          o,
+          ignoreUnknownValues,
+          allowMissingRequiredFields,
+          null,
+          null,
+          null,
+          collectedExceptions);
     }
   }
 
@@ -1140,7 +1414,68 @@ public class TableRowToStorageApiProto {
       @Nullable String changeSequenceNum,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
-    @Nullable Object fValue = tableRow.get("f");
+    return messageFromTableRowInternal(
+        schemaInformation,
+        descriptor,
+        tableRow,
+        ignoreUnknownValues,
+        allowMissingRequiredFields,
+        unknownFields,
+        null,
+        changeType,
+        changeSequenceNum,
+        collectedExceptions);
+  }
+
+  static @Nullable DynamicMessage messageFromTableRowLazyUnknowns(
+      SchemaInformation schemaInformation,
+      @Nullable Descriptor descriptor,
+      TableRow tableRow,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      @Nullable String changeType,
+      @Nullable String changeSequenceNum,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
+    return messageFromTableRowInternal(
+        schemaInformation,
+        descriptor,
+        tableRow,
+        ignoreUnknownValues,
+        allowMissingRequiredFields,
+        null,
+        lazyUnknownOut,
+        changeType,
+        changeSequenceNum,
+        collectedExceptions);
+  }
+
+  static List<TableCell> allocateEmptyUnknownCells(int size) {
+    List<TableCell> unknownValues = Lists.newArrayListWithExpectedSize(size);
+    for (int i = 0; i < size; ++i) {
+      // TableCell accepts a null value, but the API client is not annotated.
+      @SuppressWarnings("nullness")
+      TableCell nullCell = new TableCell().setV(null);
+      unknownValues.add(nullCell);
+    }
+    return unknownValues;
+  }
+
+  private static @Nullable DynamicMessage messageFromTableRowInternal(
+      SchemaInformation schemaInformation,
+      @Nullable Descriptor descriptor,
+      TableRow tableRow,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      final @Nullable TableRow unknownFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      @Nullable String changeType,
+      @Nullable String changeSequenceNum,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
+    @Nullable Object fValue =
+        (tableRow.getClass() == TableRow.class) ? tableRow.getF() : tableRow.get("f");
     if (fValue instanceof List) {
       if (descriptor == null) {
         // This only happens if we are recursively finding unknown field names. We don't support
@@ -1150,10 +1485,11 @@ public class TableRowToStorageApiProto {
       }
       List<AbstractMap<String, Object>> cells = (List<AbstractMap<String, Object>>) fValue;
       DynamicMessage.Builder builder = DynamicMessage.newBuilder(descriptor);
+      List<FieldDescriptor> descriptorFields = descriptor.getFields();
       int cellsToProcess = cells.size();
-      if (cells.size() > descriptor.getFields().size()) {
+      if (cells.size() > descriptorFields.size()) {
         if (ignoreUnknownValues) {
-          cellsToProcess = descriptor.getFields().size();
+          cellsToProcess = descriptorFields.size();
         } else {
           SchemaConversionException exception =
               new SchemaTooNarrowException(
@@ -1165,53 +1501,85 @@ public class TableRowToStorageApiProto {
                   false,
                   false);
           collectedExceptions.collect(exception); // Throws if not collected.
-          cellsToProcess = descriptor.getFields().size();
+          cellsToProcess = descriptorFields.size();
         }
       }
 
       if (unknownFields != null) {
-        List<TableCell> unknownValues = Lists.newArrayListWithExpectedSize(cells.size());
-        for (int i = 0; i < cells.size(); ++i) {
-          // TableCell accepts a null value, but the API client is not annotated.
-          @SuppressWarnings("nullness")
-          TableCell nullCell = new TableCell().setV(null);
-          unknownValues.add(nullCell);
-        }
-        unknownFields.setF(unknownValues);
+        unknownFields.setF(allocateEmptyUnknownCells(cells.size()));
       }
+      @Nullable List<TableCell> lazyUnknownCells = null;
 
       for (int i = 0; i < cellsToProcess; ++i) {
         AbstractMap<String, Object> cell = cells.get(i);
-        FieldDescriptor fieldDescriptor = descriptor.getFields().get(i);
+        FieldDescriptor fieldDescriptor = descriptorFields.get(i);
         SchemaInformation fieldSchemaInformation = schemaInformation.getSchemaForField(i);
+        @Nullable Object cellValue =
+            (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
         try {
-          final int finalIndex = i;
-          Supplier<@Nullable TableRow> getNestedUnknown =
-              () -> {
-                if (unknownFields == null) {
-                  return null;
-                }
-                TableRow localUnknownFields = Preconditions.checkStateNotNull(unknownFields);
-                // TODO(reuvenlax): We should probably assume a List instead of a TableRow if the
-                // field is repeated.
-                @Nullable TableRow nested =
-                    (TableRow) localUnknownFields.getF().get(finalIndex).getV();
-                if (nested == null) {
-                  nested = new TableRow();
-                  localUnknownFields.getF().set(finalIndex, new TableCell().setV(nested));
-                }
-                return nested;
-              };
-
-          @Nullable Object value =
-              messageValueFromFieldValue(
-                  fieldSchemaInformation,
-                  fieldDescriptor,
-                  cell.get("v"),
-                  ignoreUnknownValues,
-                  allowMissingRequiredFields,
-                  getNestedUnknown,
-                  collectedExceptions);
+          boolean isStruct = fieldSchemaInformation.getType() == TableFieldSchema.Type.STRUCT;
+          @Nullable Object value;
+          if (!isStruct || (unknownFields == null && lazyUnknownOut == null)) {
+            value =
+                messageValueFromFieldValueInternal(
+                    fieldSchemaInformation,
+                    fieldDescriptor,
+                    cellValue,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    null,
+                    null,
+                    null,
+                    collectedExceptions);
+          } else if (unknownFields != null) {
+            final int finalIndex = i;
+            Supplier<@Nullable TableRow> getNestedUnknown =
+                () -> {
+                  // TODO(reuvenlax): We should probably assume a List instead of a TableRow if the
+                  // field is repeated.
+                  @Nullable TableRow nested =
+                      (TableRow) unknownFields.getF().get(finalIndex).getV();
+                  if (nested == null) {
+                    nested = new TableRow();
+                    unknownFields.getF().set(finalIndex, new TableCell().setV(nested));
+                  }
+                  return nested;
+                };
+            value =
+                messageValueFromFieldValueInternal(
+                    fieldSchemaInformation,
+                    fieldDescriptor,
+                    cellValue,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    getNestedUnknown,
+                    null,
+                    null,
+                    collectedExceptions);
+          } else {
+            LazyUnknownFields nonNullLazy = Preconditions.checkStateNotNull(lazyUnknownOut);
+            @Nullable TableRow saved = nonNullLazy.row;
+            nonNullLazy.row = null;
+            value =
+                messageValueFromFieldValueInternal(
+                    fieldSchemaInformation,
+                    fieldDescriptor,
+                    cellValue,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    null,
+                    nonNullLazy,
+                    null,
+                    collectedExceptions);
+            @Nullable TableRow nestedUnknown = nonNullLazy.row;
+            nonNullLazy.row = saved;
+            if (nestedUnknown != null) {
+              if (lazyUnknownCells == null) {
+                lazyUnknownCells = allocateEmptyUnknownCells(cells.size());
+              }
+              lazyUnknownCells.set(i, new TableCell().setV(nestedUnknown));
+            }
+          }
           if (value != null) {
             builder.setField(fieldDescriptor, value);
           }
@@ -1226,22 +1594,39 @@ public class TableRowToStorageApiProto {
       }
       if (changeType != null) {
         builder.setField(
-            Preconditions.checkStateNotNull(
-                descriptor.findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN)),
-            changeType);
+            resolveCdcField(descriptor, StorageApiCDC.CHANGE_TYPE_COLUMN, 2), changeType);
         builder.setField(
-            Preconditions.checkStateNotNull(
-                descriptor.findFieldByName(StorageApiCDC.CHANGE_SQN_COLUMN)),
+            resolveCdcField(descriptor, StorageApiCDC.CHANGE_SQN_COLUMN, 1),
             Preconditions.checkStateNotNull(changeSequenceNum));
       }
 
       // If there are unknown fields, copy them into the output.
       if (unknownFields != null) {
         for (int i = cellsToProcess; i < cells.size(); ++i) {
+          AbstractMap<String, Object> cell = cells.get(i);
+          @Nullable Object cellValue =
+              (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
           // TableCell accepts a null value, but the API client is not annotated.
           @SuppressWarnings("nullness")
-          TableCell unknownCell = new TableCell().setV(cells.get(i).get("v"));
+          TableCell unknownCell = new TableCell().setV(cellValue);
           unknownFields.getF().set(i, unknownCell);
+        }
+      } else if (lazyUnknownOut != null) {
+        if (cellsToProcess < cells.size()) {
+          if (lazyUnknownCells == null) {
+            lazyUnknownCells = allocateEmptyUnknownCells(cells.size());
+          }
+          for (int i = cellsToProcess; i < cells.size(); ++i) {
+            AbstractMap<String, Object> cell = cells.get(i);
+            @Nullable Object cellValue =
+                (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
+            @SuppressWarnings("nullness")
+            TableCell unknownCell = new TableCell().setV(cellValue);
+            lazyUnknownCells.set(i, unknownCell);
+          }
+        }
+        if (lazyUnknownCells != null) {
+          lazyUnknownOut.row = new TableRow().setF(lazyUnknownCells);
         }
       }
 
@@ -1256,13 +1641,14 @@ public class TableRowToStorageApiProto {
             "Could convert schema for " + schemaInformation.getFullName(), e);
       }
     } else {
-      return messageFromMap(
+      return messageFromMapInternal(
           schemaInformation,
           descriptor,
           tableRow,
           ignoreUnknownValues,
           allowMissingRequiredFields,
           unknownFields,
+          lazyUnknownOut,
           changeType,
           changeSequenceNum,
           collectedExceptions);
@@ -1613,14 +1999,16 @@ public class TableRowToStorageApiProto {
     return dynamicMessage.toByteString();
   }
 
-  private static @Nullable Object messageValueFromFieldValue(
+  private static @Nullable Object messageValueFromFieldValueInternal(
       SchemaInformation schemaInformation,
       @Nullable FieldDescriptor
           fieldDescriptor, // Null in the case of recursively finding missing fields.
       @Nullable Object bqValue,
       boolean ignoreUnknownValues,
       boolean allowMissingRequiredFields,
-      Supplier<@Nullable TableRow> getUnknownNestedFields,
+      @Nullable Supplier<@Nullable TableRow> getUnknownNestedFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      @Nullable String parentUnknownKey,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
     boolean isOptional = fieldDescriptor == null || fieldDescriptor.isOptional();
@@ -1642,28 +2030,104 @@ public class TableRowToStorageApiProto {
       List<@Nullable Object> listValue =
           Preconditions.checkArgumentNotNull((List<@Nullable Object>) bqValue);
       List<@Nullable Object> protoList = Lists.newArrayListWithCapacity(listValue.size());
-      for (@Nullable Object o : listValue) {
-        if (o != null) { // repeated field cannot contain null.
-          protoList.add(
-              singularFieldToProtoValue(
-                  schemaInformation,
-                  fieldDescriptor,
-                  o,
-                  ignoreUnknownValues,
-                  allowMissingRequiredFields,
-                  getUnknownNestedFields,
-                  collectedExceptions));
+      if (lazyUnknownOut != null
+          && parentUnknownKey != null
+          && schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
+        @Nullable TableRow savedParent = lazyUnknownOut.row;
+        @Nullable List<TableRow> repeatedUnknowns = null;
+        int nonNullIndex = 0;
+        for (int idx = 0, size = listValue.size(); idx < size; idx++) {
+          @Nullable Object o = listValue.get(idx);
+          if (o != null) { // repeated field cannot contain null.
+            lazyUnknownOut.row = null;
+            protoList.add(
+                singularFieldToProtoValueInternal(
+                    schemaInformation,
+                    fieldDescriptor,
+                    o,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    null,
+                    lazyUnknownOut,
+                    collectedExceptions));
+            @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+            if (itemUnknown != null) {
+              if (repeatedUnknowns == null) {
+                repeatedUnknowns = new ArrayList<>(size);
+                for (int k = 0; k < nonNullIndex; k++) {
+                  repeatedUnknowns.add(new TableRow());
+                }
+              }
+              repeatedUnknowns.add(itemUnknown);
+            } else if (repeatedUnknowns != null) {
+              repeatedUnknowns.add(new TableRow());
+            }
+            nonNullIndex++;
+          }
+        }
+        lazyUnknownOut.row = savedParent;
+        if (repeatedUnknowns != null) {
+          TableRow parentRow = lazyUnknownOut.row;
+          if (parentRow == null) {
+            parentRow = new TableRow();
+            lazyUnknownOut.row = parentRow;
+          }
+          unknownFieldMap(parentRow, parentUnknownKey).put(parentUnknownKey, repeatedUnknowns);
+        }
+      } else {
+        for (int idx = 0, size = listValue.size(); idx < size; idx++) {
+          @Nullable Object o = listValue.get(idx);
+          if (o != null) { // repeated field cannot contain null.
+            protoList.add(
+                singularFieldToProtoValueInternal(
+                    schemaInformation,
+                    fieldDescriptor,
+                    o,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    getUnknownNestedFields,
+                    lazyUnknownOut,
+                    collectedExceptions));
+          }
         }
       }
       return protoList;
     }
-    return singularFieldToProtoValue(
+    if (lazyUnknownOut != null
+        && parentUnknownKey != null
+        && schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
+      @Nullable TableRow savedParent = lazyUnknownOut.row;
+      lazyUnknownOut.row = null;
+      @Nullable Object result =
+          singularFieldToProtoValueInternal(
+              schemaInformation,
+              fieldDescriptor,
+              Preconditions.checkStateNotNull(bqValue),
+              ignoreUnknownValues,
+              allowMissingRequiredFields,
+              null,
+              lazyUnknownOut,
+              collectedExceptions);
+      @Nullable TableRow nestedUnknown = lazyUnknownOut.row;
+      lazyUnknownOut.row = savedParent;
+      if (nestedUnknown != null) {
+        TableRow parentRow = lazyUnknownOut.row;
+        if (parentRow == null) {
+          parentRow = new TableRow();
+          lazyUnknownOut.row = parentRow;
+        }
+        setUnknownField(parentRow, parentUnknownKey, nestedUnknown);
+      }
+      return result;
+    }
+    return singularFieldToProtoValueInternal(
         schemaInformation,
         fieldDescriptor,
         Preconditions.checkStateNotNull(bqValue),
         ignoreUnknownValues,
         allowMissingRequiredFields,
         getUnknownNestedFields,
+        lazyUnknownOut,
         collectedExceptions);
   }
 
@@ -1677,18 +2141,45 @@ public class TableRowToStorageApiProto {
       Supplier<@Nullable TableRow> getUnknownNestedFields,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
+    return singularFieldToProtoValueInternal(
+        schemaInformation,
+        fieldDescriptor,
+        value,
+        ignoreUnknownValues,
+        allowMissingRequiredFields,
+        getUnknownNestedFields,
+        null,
+        collectedExceptions);
+  }
+
+  private static @Nullable Object singularFieldToProtoValueInternal(
+      SchemaInformation schemaInformation,
+      @Nullable FieldDescriptor fieldDescriptor,
+      Object value,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      @Nullable Supplier<@Nullable TableRow> getUnknownNestedFields,
+      @Nullable LazyUnknownFields lazyUnknownOut,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
     @Nullable Object converted = null;
-    if (schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
+    TableFieldSchema.Type fieldType = schemaInformation.getType();
+    if (fieldType == TableFieldSchema.Type.STRUCT) {
+      Descriptor nestedDescriptor =
+          fieldDescriptor == null ? null : fieldDescriptor.getMessageType();
+      @Nullable TableRow nestedUnknown =
+          getUnknownNestedFields == null ? null : getUnknownNestedFields.get();
       if (value instanceof TableRow) {
         TableRow tableRow = (TableRow) value;
         converted =
-            messageFromTableRow(
+            messageFromTableRowInternal(
                 schemaInformation,
-                fieldDescriptor == null ? null : fieldDescriptor.getMessageType(),
+                nestedDescriptor,
                 tableRow,
                 ignoreUnknownValues,
                 allowMissingRequiredFields,
-                getUnknownNestedFields.get(),
+                nestedUnknown,
+                lazyUnknownOut,
                 null,
                 null,
                 collectedExceptions);
@@ -1696,13 +2187,14 @@ public class TableRowToStorageApiProto {
         // This will handle nested rows.
         AbstractMap<String, Object> map = ((AbstractMap<String, Object>) value);
         converted =
-            messageFromMap(
+            messageFromMapInternal(
                 schemaInformation,
-                fieldDescriptor == null ? null : fieldDescriptor.getMessageType(),
+                nestedDescriptor,
                 map,
                 ignoreUnknownValues,
                 allowMissingRequiredFields,
-                getUnknownNestedFields.get(),
+                nestedUnknown,
+                lazyUnknownOut,
                 null,
                 null,
                 collectedExceptions);
@@ -1710,7 +2202,7 @@ public class TableRowToStorageApiProto {
       if (!collectedExceptions.isEmpty()) {
         return null;
       }
-    } else if (schemaInformation.getType() == TableFieldSchema.Type.TIMESTAMP
+    } else if (fieldType == TableFieldSchema.Type.TIMESTAMP
         && schemaInformation.getTimestampPrecision() == PICOSECOND_PRECISION) {
 
       long seconds;
@@ -1734,17 +2226,26 @@ public class TableRowToStorageApiProto {
       }
 
       Descriptor messageType = Preconditions.checkArgumentNotNull(fieldDescriptor).getMessageType();
+      List<FieldDescriptor> picosFields = messageType.getFields();
+      FieldDescriptor secondsField =
+          (picosFields.size() >= 2 && "seconds".equals(picosFields.get(0).getName()))
+              ? picosFields.get(0)
+              : Preconditions.checkStateNotNull(messageType.findFieldByName("seconds"));
+      FieldDescriptor picosField =
+          (picosFields.size() >= 2 && "picoseconds".equals(picosFields.get(1).getName()))
+              ? picosFields.get(1)
+              : Preconditions.checkStateNotNull(messageType.findFieldByName("picoseconds"));
       converted =
           DynamicMessage.newBuilder(messageType)
-              .setField(messageType.findFieldByName("seconds"), seconds)
-              .setField(messageType.findFieldByName("picoseconds"), picoseconds)
+              .setField(secondsField, seconds)
+              .setField(picosField, picoseconds)
               .build();
 
     } else {
       @Nullable ThrowingBiFunction<String, Object, @Nullable Object> converter =
-          TYPE_MAP_PROTO_CONVERTERS.get(schemaInformation.getType());
+          schemaInformation.primitiveConverter;
       if (converter == null) {
-        throw new RuntimeException("Unknown type " + schemaInformation.getType());
+        throw new RuntimeException("Unknown type " + fieldType);
       }
       converted = converter.apply(schemaInformation.getFullName(), value);
     }
@@ -1757,12 +2258,12 @@ public class TableRowToStorageApiProto {
               + ". Table field name: "
               + schemaInformation.getFullName()
               + ", type: "
-              + schemaInformation.getType());
+              + fieldType);
     }
     return converted;
   }
 
-  private static long toEpochMicros(Instant timestamp) {
+  static long toEpochMicros(Instant timestamp) {
     // i.e 1970-01-01T00:01:01.000040Z: 61 * 1000_000L + 40000/1000 = 61000040
     return timestamp.getEpochSecond() * 1000_000L + timestamp.getNano() / 1000;
   }

@@ -19,7 +19,6 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
-import java.time.temporal.ChronoUnit;
 import org.joda.time.LocalDateTime;
 import org.joda.time.LocalTime;
 
@@ -595,9 +594,10 @@ public final class CivilTimeEncoder {
     checkArgument(time.getMillisOfSecond() >= 0 && time.getMillisOfSecond() <= 999);
   }
 
+  @SuppressWarnings("JavaLocalTimeGetNano")
   private static void checkValidTimeMicros(java.time.LocalTime time) {
     checkValidTimeSeconds(time);
-    checkArgument(time.equals(time.truncatedTo(ChronoUnit.MICROS)));
+    checkArgument(time.getNano() % 1_000 == 0);
   }
 
   private static void checkValidTimeNanos(java.time.LocalTime time) {
@@ -623,9 +623,10 @@ public final class CivilTimeEncoder {
     checkArgument(dateTime.getMillisOfSecond() >= 0 && dateTime.getMillisOfSecond() <= 999);
   }
 
+  @SuppressWarnings("JavaLocalDateTimeGetNano")
   private static void checkValidDateTimeMicros(java.time.LocalDateTime dateTime) {
     checkValidDateTimeSeconds(dateTime);
-    checkArgument(dateTime.equals(dateTime.truncatedTo(ChronoUnit.MICROS)));
+    checkArgument(dateTime.getNano() % 1_000 == 0);
   }
 
   private static void checkValidMicroOfSecond(int microOfSecond) {
