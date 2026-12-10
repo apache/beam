@@ -401,6 +401,7 @@ async function processNewPrs() {
   const githubClient = github.getGitHubClient();
   let reviewerConfig = new ReviewerConfig(PATH_TO_CONFIG_FILE);
   let stateClient = new PersistentState();
+  stateClient.beginBatch();
 
   let openPulls = await githubClient.paginate(
     "GET /repos/{owner}/{repo}/pulls",
@@ -410,8 +411,12 @@ async function processNewPrs() {
     }
   );
 
-  for (const pull of openPulls) {
-    await processPull(pull, reviewerConfig, stateClient);
+  try {
+    for (const pull of openPulls) {
+      await processPull(pull, reviewerConfig, stateClient);
+    }
+  } finally {
+    await stateClient.flush();
   }
 }
 

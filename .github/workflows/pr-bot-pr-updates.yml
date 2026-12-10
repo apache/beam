@@ -99,7 +99,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.pr_number != ''
     concurrency:
-      group: pr-bot-labels-${{ needs.resolve.outputs.pr_number }}
+      group: pr-bot-state-writer
       cancel-in-progress: false
     # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, and read PR related info
     permissions:
