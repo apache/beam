@@ -17,6 +17,9 @@
  */
 package org.apache.beam.runners.core;
 
+import com.google.common.base.Equivalence;
+import com.google.common.base.MoreObjects;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.Objects;
@@ -36,8 +39,6 @@ import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
 import org.apache.beam.sdk.transforms.CombineWithContext.CombineFnWithContext;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Equivalence;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Static utility methods for creating {@link StateTag} instances. */
@@ -46,18 +47,24 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 })
 public class StateTags {
 
-  public static final Equivalence<StateTag> ID_EQUIVALENCE =
-      new Equivalence<StateTag>() {
-        @Override
-        protected boolean doEquivalent(StateTag a, StateTag b) {
-          return a.getId().equals(b.getId());
-        }
+  @SuppressFBWarnings(
+      value = "HE_INHERITS_EQUALS_USE_HASHCODE",
+      justification =
+          "Guava Equivalence overrides equals() only for annotations and retains Object identity"
+              + " semantics.")
+  private static final class IdEquivalence extends Equivalence<StateTag> {
+    @Override
+    protected boolean doEquivalent(StateTag a, StateTag b) {
+      return a.getId().equals(b.getId());
+    }
 
-        @Override
-        protected int doHash(StateTag stateTag) {
-          return stateTag.getId().hashCode();
-        }
-      };
+    @Override
+    protected int doHash(StateTag stateTag) {
+      return stateTag.getId().hashCode();
+    }
+  }
+
+  public static final Equivalence<StateTag> ID_EQUIVALENCE = new IdEquivalence();
 
   /**
    * @deprecated for migration purposes only
