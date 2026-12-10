@@ -23,13 +23,16 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import java.io.PrintWriter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
@@ -70,9 +73,10 @@ public final class ActiveWorkState {
    * Current budget that is being processed or queued on the user worker. Incremented when work is
    * activated in {@link #activateWorkForKey(ExecutableWork)}, and decremented when work is
    * completed in {@link #completeWorkAndGetNextWorkForKey(ShardedKey, WorkId)}.
+   *
+   * <p>Writes are guarded by {@code synchronized (this)}; reads are lock-free.
    */
-  @GuardedBy("this")
-  private GetWorkBudget activeGetWorkBudget;
+  private volatile GetWorkBudget activeGetWorkBudget;
 
   private ActiveWorkState(
       Map<Long, LinkedHashMap<WorkId, ExecutableWork>> activeWork,
@@ -121,46 +125,70 @@ public final class ActiveWorkState {
    * <p>4. STALE: A work queue for the {@link ShardedKey} exists, and there is a queued {@link Work}
    * with a greater workToken than the passed in {@link Work}.
    */
-  synchronized ActivateWorkResult activateWorkForKey(ExecutableWork executableWork) {
-    ShardedKey shardedKey = executableWork.work().getShardedKey();
-    long shardingKey = shardedKey.shardingKey();
-    LinkedHashMap<WorkId, ExecutableWork> workQueue =
-        activeWork.computeIfAbsent(shardingKey, (unused) -> new LinkedHashMap<>());
-    // This key does not have any work queued up on it. Create one, insert Work, and mark the work
-    // to be executed.
-    if (workQueue.isEmpty()) {
-      workQueue.put(executableWork.id(), executableWork);
-      incrementActiveWorkBudget(executableWork.work());
-      return ActivateWorkResult.EXECUTE;
-    }
-
-    // Check to see if we have this work token queued.
-    Iterator<Entry<WorkId, ExecutableWork>> workIterator = workQueue.entrySet().iterator();
-    while (workIterator.hasNext()) {
-      ExecutableWork queuedWork = workIterator.next().getValue();
-      if (queuedWork.id().equals(executableWork.id())) {
-        return ActivateWorkResult.DUPLICATE;
-      }
-      if (queuedWork.id().cacheToken() == executableWork.id().cacheToken()
-          && queuedWork.work().getShardedKey().equals(executableWork.work().getShardedKey())) {
-        if (executableWork.id().workToken() > queuedWork.id().workToken()) {
-          // Check to see if the queuedWork is active. We only want to remove it if it is NOT
-          // currently active.
-          if (!queuedWork.equals(Preconditions.checkNotNull(firstValue(workQueue)))) {
-            workIterator.remove();
-            decrementActiveWorkBudget(queuedWork.work());
+  ActivateWorkResult activateWorkForKey(
+      ExecutableWork executableWork, Consumer<ExecutableWork> onPurgedWork) {
+    List<ExecutableWork> purgedWork = null;
+    ActivateWorkResult result = null;
+    synchronized (this) {
+      ShardedKey shardedKey = executableWork.work().getShardedKey();
+      long shardingKey = shardedKey.shardingKey();
+      LinkedHashMap<WorkId, ExecutableWork> workQueue =
+          activeWork.computeIfAbsent(shardingKey, (unused) -> new LinkedHashMap<>());
+      // This key does not have any work queued up on it. Create one, insert Work, and mark the work
+      // to be executed.
+      if (workQueue.isEmpty()) {
+        workQueue.put(executableWork.id(), executableWork);
+        incrementActiveWorkBudget(executableWork.work());
+        result = ActivateWorkResult.EXECUTE;
+      } else {
+        // Check to see if we have this work token queued.
+        Iterator<Entry<WorkId, ExecutableWork>> workIterator = workQueue.entrySet().iterator();
+        while (workIterator.hasNext()) {
+          ExecutableWork queuedWork = workIterator.next().getValue();
+          if (queuedWork.id().equals(executableWork.id())) {
+            result = ActivateWorkResult.DUPLICATE;
+            break;
           }
-          // Continue here to possibly remove more non-active stale work that is queued.
-        } else {
-          return ActivateWorkResult.STALE;
+          if (queuedWork.id().cacheToken() == executableWork.id().cacheToken()
+              && queuedWork.work().getShardedKey().equals(executableWork.work().getShardedKey())) {
+            if (executableWork.id().workToken() > queuedWork.id().workToken()) {
+              // Check to see if the queuedWork is active. We only want to remove it if it is NOT
+              // currently active.
+              if (!queuedWork.equals(Preconditions.checkNotNull(firstValue(workQueue)))) {
+                workIterator.remove();
+                decrementActiveWorkBudget(queuedWork.work());
+                if (purgedWork == null) {
+                  purgedWork = new ArrayList<>();
+                }
+                purgedWork.add(queuedWork);
+              }
+              // Continue here to possibly remove more non-active stale work that is queued.
+            } else {
+              result = ActivateWorkResult.STALE;
+              break;
+            }
+          }
+        }
+
+        if (result == null) {
+          // Queue the work for later processing.
+          workQueue.put(executableWork.id(), executableWork);
+          incrementActiveWorkBudget(executableWork.work());
+          result = ActivateWorkResult.QUEUED;
         }
       }
     }
 
-    // Queue the work for later processing.
-    workQueue.put(executableWork.id(), executableWork);
-    incrementActiveWorkBudget(executableWork.work());
-    return ActivateWorkResult.QUEUED;
+    if (purgedWork != null) {
+      for (ExecutableWork work : purgedWork) {
+        onPurgedWork.accept(work);
+      }
+    }
+    return result;
+  }
+
+  ActivateWorkResult activateWorkForKey(ExecutableWork executableWork) {
+    return activateWorkForKey(executableWork, unused -> {});
   }
 
   /**
@@ -217,7 +245,8 @@ public final class ActiveWorkState {
     if (workQueue == null) {
       // Work may have been completed due to clearing of stuck commits.
       LOG.warn(
-          "Unable to complete inactive work for key={} and token={}.  Work queue for key does not exist.",
+          "Unable to complete inactive work for key={} and token={}.  Work queue for key does not"
+              + " exist.",
           shardedKey,
           workId);
       return Optional.empty();
@@ -288,7 +317,7 @@ public final class ActiveWorkState {
    * means that the work is received from Windmill, being processed or queued to be processed in
    * {@link ActiveWorkState}, and not committed back to Windmill.
    */
-  synchronized GetWorkBudget currentActiveWorkBudget() {
+  GetWorkBudget currentActiveWorkBudget() {
     return activeGetWorkBudget;
   }
 
