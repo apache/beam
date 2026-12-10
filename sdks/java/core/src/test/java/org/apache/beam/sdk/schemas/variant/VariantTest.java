@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -312,19 +313,35 @@ public class VariantTest {
   }
 
   @Test
-  public void testLogicalEquality() {
+  public void testEqualsComparesBytes() {
+    Variant int8 = Variant.of(EMPTY_METADATA, new byte[] {0x0C, 1});
+    Variant sameBytes = Variant.of(EMPTY_METADATA.clone(), new byte[] {0x0C, 1});
+    Variant int64 = Variant.of(EMPTY_METADATA, new byte[] {0x18, 1, 0, 0, 0, 0, 0, 0, 0});
+    assertEquals(int8, sameBytes);
+    assertEquals(int8.hashCode(), sameBytes.hashCode());
+    // Logically equal, but encoded differently.
+    assertNotEquals(int8, int64);
+    assertTrue(Variant.logicallyEqual(int8, int64));
+
+    // A nested value equals a top-level Variant with the same bytes.
+    Variant observation = vector("object_nested").getField("observation");
+    Variant copy = Variant.of(observation.metadata().clone(), observation.value().clone());
+    assertEquals(observation, copy);
+    assertEquals(observation.hashCode(), copy.hashCode());
+  }
+
+  @Test
+  public void testLogicallyEqual() {
     // Same logical number in different physical types (spec equivalence classes).
     Variant int8 = Variant.of(EMPTY_METADATA, new byte[] {0x0C, 1});
     Variant int64 = Variant.of(EMPTY_METADATA, new byte[] {0x18, 1, 0, 0, 0, 0, 0, 0, 0});
     Variant decimal = Variant.of(EMPTY_METADATA, new byte[] {0x20, 2, 100, 0, 0, 0}); // 1.00
     Variant doubleOne =
         Variant.of(EMPTY_METADATA, new byte[] {0x1C, 0, 0, 0, 0, 0, 0, (byte) 0xF0, 0x3F});
-    assertEquals(int8, int64);
-    assertEquals(int8, decimal);
-    assertEquals(int8.hashCode(), int64.hashCode());
-    assertEquals(int8.hashCode(), decimal.hashCode());
-    assertNotEquals(int8, doubleOne); // exact numerics and floating point are different classes
-    assertEquals(1.0, doubleOne.getDouble(), 0.0);
+    assertTrue(Variant.logicallyEqual(int8, int64));
+    assertTrue(Variant.logicallyEqual(int8, decimal));
+    // Exact numerics and floating point are different classes.
+    assertFalse(Variant.logicallyEqual(int8, doubleOne));
 
     // Dictionary order does not matter.
     Map<String, Integer> ab = new LinkedHashMap<>();
@@ -333,16 +350,51 @@ public class VariantTest {
     Map<String, Integer> ba = new LinkedHashMap<>();
     ba.put("b", 2);
     ba.put("a", 1);
-    assertEquals(intObject(ab), intObject(ba));
-    assertEquals(intObject(ab).hashCode(), intObject(ba).hashCode());
-    ba.put("b", 3);
     assertNotEquals(intObject(ab), intObject(ba));
+    assertTrue(Variant.logicallyEqual(intObject(ab), intObject(ba)));
+    ba.put("b", 3);
+    assertFalse(Variant.logicallyEqual(intObject(ab), intObject(ba)));
 
     // Short and long strings with the same content are equal.
     Variant shortString = Variant.of(EMPTY_METADATA, new byte[] {0x09, 'h', 'i'});
     Variant longString = Variant.of(EMPTY_METADATA, new byte[] {0x40, 2, 0, 0, 0, 'h', 'i'});
-    assertEquals(shortString, longString);
-    assertEquals(shortString.hashCode(), longString.hashCode());
+    assertTrue(Variant.logicallyEqual(shortString, longString));
+  }
+
+  @Test
+  public void testFloatAndDoubleAreDifferentClasses() {
+    Variant float15 = Variant.of(EMPTY_METADATA, new byte[] {0x38, 0, 0, (byte) 0xC0, 0x3F});
+    Variant double15 =
+        Variant.of(EMPTY_METADATA, new byte[] {0x1C, 0, 0, 0, 0, 0, 0, (byte) 0xF8, 0x3F});
+    assertEquals(1.5f, float15.getFloat(), 0.0f);
+    assertEquals(1.5, double15.getDouble(), 0.0);
+    assertFalse(Variant.logicallyEqual(float15, double15));
+    assertTrue(Variant.logicallyEqual(float15, Variant.of(EMPTY_METADATA, float15.value())));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Serialization
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void testJavaSerializationRoundTrip() {
+    Variant v = vector("object_nested");
+    Variant copy = SerializableUtils.clone(v);
+    assertEquals(v, copy);
+    assertEquals("In the Volcano", copy.getField("observation").getField("location").getString());
+  }
+
+  @Test
+  public void testNestedValueSerializesOnlyItsOwnBytes() {
+    Variant parent = vector("object_nested");
+    Variant species = parent.getField("species");
+    Variant copy = SerializableUtils.clone(species);
+    assertEquals(species, copy);
+    assertEquals("lava monster", copy.getField("name").getString());
+    assertEquals(species.value().length, copy.value().length);
+    assertTrue(
+        SerializableUtils.serializeToByteArray(species).length
+            < SerializableUtils.serializeToByteArray(parent).length);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -360,6 +412,46 @@ public class VariantTest {
     // int64 header without its 8 data bytes.
     assertThrows(
         MalformedVariantException.class, () -> Variant.of(EMPTY_METADATA, new byte[] {0x18, 1}));
+  }
+
+  @Test
+  public void testDecimalOutOfRangeIsRejected() {
+    // Scale 39 is above the spec maximum of 38.
+    Variant badScale = Variant.of(EMPTY_METADATA, new byte[] {0x20, 39, 1, 0, 0, 0});
+    assertThrows(MalformedVariantException.class, badScale::getDecimal);
+    // DECIMAL4 holding 1000000000 (10 digits) exceeds its maximum precision of 9.
+    Variant badDecimal4 =
+        Variant.of(EMPTY_METADATA, new byte[] {0x20, 0, 0x00, (byte) 0xCA, (byte) 0x9A, 0x3B});
+    assertThrows(MalformedVariantException.class, badDecimal4::getDecimal);
+    // The same value is valid as a DECIMAL8.
+    Variant decimal8 =
+        Variant.of(
+            EMPTY_METADATA, new byte[] {0x24, 0, 0x00, (byte) 0xCA, (byte) 0x9A, 0x3B, 0, 0, 0, 0});
+    assertEquals(new BigDecimal("1000000000"), decimal8.getDecimal());
+  }
+
+  private static Variant time(long micros) {
+    byte[] value = new byte[9];
+    value[0] = (byte) VariantEncoding.primitiveHeader(VariantEncoding.PRIMITIVE_TIME);
+    VariantEncoding.writeLittleEndian(value, 1, micros, 8);
+    return Variant.of(EMPTY_METADATA, value);
+  }
+
+  @Test
+  public void testTimeOutOfRangeIsRejected() {
+    long microsPerDay = 86_400_000_000L;
+    assertEquals(LocalTime.MIDNIGHT, time(0).getTime());
+    assertEquals(LocalTime.parse("23:59:59.999999"), time(microsPerDay - 1).getTime());
+    assertThrows(MalformedVariantException.class, time(microsPerDay)::getTime);
+    assertThrows(MalformedVariantException.class, time(-1)::getTime);
+    assertThrows(MalformedVariantException.class, time(Long.MAX_VALUE)::getTime);
+  }
+
+  @Test
+  public void testUnknownPrimitiveTypeIsRejected() {
+    // Primitive type id 21 is not defined by the spec.
+    assertThrows(
+        MalformedVariantException.class, () -> Variant.of(EMPTY_METADATA, new byte[] {21 << 2}));
   }
 
   @Test

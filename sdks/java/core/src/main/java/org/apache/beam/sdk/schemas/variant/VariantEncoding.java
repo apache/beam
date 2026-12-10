@@ -142,7 +142,7 @@ final class VariantEncoding {
   }
 
   static void checkBounds(byte[] bytes, int pos, int size) {
-    if (pos < 0 || size < 0 || pos + size > bytes.length) {
+    if (pos < 0 || size < 0 || size > bytes.length - pos) {
       throw new MalformedVariantException(
           String.format(
               "Read of %d bytes at position %d is out of bounds (length %d)",

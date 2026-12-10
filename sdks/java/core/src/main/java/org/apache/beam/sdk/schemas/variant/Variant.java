@@ -27,6 +27,8 @@ import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readSigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readUnsigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.valueHeader;
 
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -67,10 +69,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <h3>Equality</h3>
  *
- * <p>{@link #equals} and {@link #hashCode} compare the <em>logical</em> value: for example an INT8
- * {@code 1} equals an INT64 {@code 1} and a DECIMAL {@code 1.0}, and object field order and
- * dictionary layout do not matter. Because logically equal values can have different encodings, a
- * Variant should not be used as (part of) a grouping key.
+ * <p>{@link #equals} and {@link #hashCode} compare the encoded bytes ({@link #metadata()} and
+ * {@link #value()}), like Spark's {@code VariantVal} and Flink's {@code BinaryVariant}. The same
+ * logical value can have different encodings, so use {@link #logicallyEqual} to compare values
+ * instead: for example an INT8 {@code 1} logically equals an INT64 {@code 1} and a DECIMAL {@code
+ * 1.0}, and object field order and dictionary layout do not matter. For the same reason, a Variant
+ * should not be used as (part of) a grouping key.
  *
  * <p>Instances are immutable as long as the arrays passed to {@link #of} are not modified.
  */
@@ -79,6 +83,45 @@ public final class Variant implements Serializable {
 
   /** Objects with at most this many fields are searched linearly. */
   private static final int LINEAR_SEARCH_THRESHOLD = 32;
+
+  /** Largest decimal precision of DECIMAL4, DECIMAL8 and DECIMAL16 values. */
+  private static final int MAX_DECIMAL4_PRECISION = 9;
+
+  private static final int MAX_DECIMAL8_PRECISION = 18;
+  private static final int MAX_DECIMAL16_PRECISION = 38;
+
+  /** Largest decimal scale allowed by the spec, for every decimal type. */
+  private static final int MAX_DECIMAL_SCALE = 38;
+
+  private static final long MICROS_PER_DAY = 86_400_000_000L;
+
+  /** Variant type of each primitive type id, or {@code null} for unknown ids. */
+  private static final @Nullable VariantType[] PRIMITIVE_TYPES = new VariantType[1 << 6];
+
+  static {
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_NULL] = VariantType.NULL;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TRUE] = VariantType.BOOLEAN;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_FALSE] = VariantType.BOOLEAN;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_INT8] = VariantType.INT8;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_INT16] = VariantType.INT16;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_INT32] = VariantType.INT32;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_INT64] = VariantType.INT64;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_DOUBLE] = VariantType.DOUBLE;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_DECIMAL4] = VariantType.DECIMAL4;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_DECIMAL8] = VariantType.DECIMAL8;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_DECIMAL16] = VariantType.DECIMAL16;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_DATE] = VariantType.DATE;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TIMESTAMP] = VariantType.TIMESTAMP;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ] = VariantType.TIMESTAMP_NTZ;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_FLOAT] = VariantType.FLOAT;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_BINARY] = VariantType.BINARY;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_STRING] = VariantType.STRING;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TIME] = VariantType.TIME;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TIMESTAMP_NANOS] = VariantType.TIMESTAMP_NANOS;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ_NANOS] =
+        VariantType.TIMESTAMP_NTZ_NANOS;
+    PRIMITIVE_TYPES[VariantEncoding.PRIMITIVE_UUID] = VariantType.UUID;
+  }
 
   private final byte[] metadata;
   private final byte[] valueBuffer;
@@ -170,51 +213,12 @@ public final class Variant implements Serializable {
   }
 
   private static VariantType primitiveVariantType(int primitiveType) {
-    switch (primitiveType) {
-      case VariantEncoding.PRIMITIVE_NULL:
-        return VariantType.NULL;
-      case VariantEncoding.PRIMITIVE_TRUE:
-      case VariantEncoding.PRIMITIVE_FALSE:
-        return VariantType.BOOLEAN;
-      case VariantEncoding.PRIMITIVE_INT8:
-        return VariantType.INT8;
-      case VariantEncoding.PRIMITIVE_INT16:
-        return VariantType.INT16;
-      case VariantEncoding.PRIMITIVE_INT32:
-        return VariantType.INT32;
-      case VariantEncoding.PRIMITIVE_INT64:
-        return VariantType.INT64;
-      case VariantEncoding.PRIMITIVE_DOUBLE:
-        return VariantType.DOUBLE;
-      case VariantEncoding.PRIMITIVE_DECIMAL4:
-        return VariantType.DECIMAL4;
-      case VariantEncoding.PRIMITIVE_DECIMAL8:
-        return VariantType.DECIMAL8;
-      case VariantEncoding.PRIMITIVE_DECIMAL16:
-        return VariantType.DECIMAL16;
-      case VariantEncoding.PRIMITIVE_DATE:
-        return VariantType.DATE;
-      case VariantEncoding.PRIMITIVE_TIMESTAMP:
-        return VariantType.TIMESTAMP;
-      case VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ:
-        return VariantType.TIMESTAMP_NTZ;
-      case VariantEncoding.PRIMITIVE_FLOAT:
-        return VariantType.FLOAT;
-      case VariantEncoding.PRIMITIVE_BINARY:
-        return VariantType.BINARY;
-      case VariantEncoding.PRIMITIVE_STRING:
-        return VariantType.STRING;
-      case VariantEncoding.PRIMITIVE_TIME:
-        return VariantType.TIME;
-      case VariantEncoding.PRIMITIVE_TIMESTAMP_NANOS:
-        return VariantType.TIMESTAMP_NANOS;
-      case VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ_NANOS:
-        return VariantType.TIMESTAMP_NTZ_NANOS;
-      case VariantEncoding.PRIMITIVE_UUID:
-        return VariantType.UUID;
-      default:
-        throw new MalformedVariantException("Unknown Variant primitive type " + primitiveType);
+    // valueHeader() returns 6 bits, so primitiveType is always a valid index.
+    VariantType type = PRIMITIVE_TYPES[primitiveType];
+    if (type == null) {
+      throw new MalformedVariantException("Unknown Variant primitive type " + primitiveType);
     }
+    return type;
   }
 
   /** Whether this is Variant null (JSON null). Distinct from a SQL/Java null field. */
@@ -350,21 +354,40 @@ public final class Variant implements Serializable {
         {
           checkBounds(valueBuffer, pos + 1, 1);
           int scale = valueBuffer[pos + 1] & 0xFF;
+          if (scale > MAX_DECIMAL_SCALE) {
+            throw new MalformedVariantException(
+                String.format("Decimal scale %d exceeds %d", scale, MAX_DECIMAL_SCALE));
+          }
           if (type == VariantType.DECIMAL4) {
-            return BigDecimal.valueOf(readSigned(valueBuffer, pos + 2, 4), scale);
+            return checkPrecision(
+                BigDecimal.valueOf(readSigned(valueBuffer, pos + 2, 4), scale),
+                MAX_DECIMAL4_PRECISION);
           } else if (type == VariantType.DECIMAL8) {
-            return BigDecimal.valueOf(readSigned(valueBuffer, pos + 2, 8), scale);
+            return checkPrecision(
+                BigDecimal.valueOf(readSigned(valueBuffer, pos + 2, 8), scale),
+                MAX_DECIMAL8_PRECISION);
           }
           checkBounds(valueBuffer, pos + 2, 16);
           byte[] bigEndian = new byte[16];
           for (int i = 0; i < 16; i++) {
             bigEndian[i] = valueBuffer[pos + 2 + 15 - i];
           }
-          return new BigDecimal(new BigInteger(bigEndian), scale);
+          return checkPrecision(
+              new BigDecimal(new BigInteger(bigEndian), scale), MAX_DECIMAL16_PRECISION);
         }
       default:
         throw wrongType("DECIMAL");
     }
+  }
+
+  private BigDecimal checkPrecision(BigDecimal decimal, int maxPrecision) {
+    if (decimal.precision() > maxPrecision) {
+      throw new MalformedVariantException(
+          String.format(
+              "Decimal precision %d exceeds %d for %s",
+              decimal.precision(), maxPrecision, getType()));
+    }
+    return decimal;
   }
 
   public String getString() {
@@ -428,7 +451,12 @@ public final class Variant implements Serializable {
     if (getType() != VariantType.TIME) {
       throw wrongType("TIME");
     }
-    return LocalTime.ofNanoOfDay(readSigned(valueBuffer, pos + 1, 8) * 1000L);
+    long micros = readSigned(valueBuffer, pos + 1, 8);
+    if (micros < 0 || micros >= MICROS_PER_DAY) {
+      throw new MalformedVariantException(
+          String.format("TIME value %d is not in [0, %d) microseconds", micros, MICROS_PER_DAY));
+    }
+    return LocalTime.ofNanoOfDay(micros * 1000L);
   }
 
   public UUID getUuid() {
@@ -633,7 +661,8 @@ public final class Variant implements Serializable {
     NULL,
     BOOLEAN,
     EXACT_NUMERIC,
-    FLOATING_POINT,
+    FLOAT,
+    DOUBLE,
     STRING,
     BINARY,
     DATE,
@@ -660,8 +689,9 @@ public final class Variant implements Serializable {
       case DECIMAL16:
         return Family.EXACT_NUMERIC;
       case FLOAT:
+        return Family.FLOAT;
       case DOUBLE:
-        return Family.FLOATING_POINT;
+        return Family.DOUBLE;
       case STRING:
         return Family.STRING;
       case BINARY:
@@ -695,10 +725,27 @@ public final class Variant implements Serializable {
     if (!(o instanceof Variant)) {
       return false;
     }
-    return logicallyEqual(this, (Variant) o);
+    Variant other = (Variant) o;
+    return Arrays.equals(metadata, other.metadata) && Arrays.equals(value(), other.value());
   }
 
-  private static boolean logicallyEqual(Variant a, Variant b) {
+  @Override
+  public int hashCode() {
+    return 31 * Arrays.hashCode(metadata) + Arrays.hashCode(value());
+  }
+
+  /**
+   * Whether {@code a} and {@code b} hold the same logical value, regardless of how they are
+   * encoded.
+   *
+   * <p>Values are compared within the <a
+   * href="https://github.com/apache/parquet-format/blob/master/VariantEncoding.md#encoding-types">equivalence
+   * classes</a> of the spec: INT8 to INT64 and DECIMAL4 to DECIMAL16 compare by numeric value, a
+   * timestamp compares equal to its nanosecond-precision counterpart, and objects compare by their
+   * set of fields regardless of field order or dictionary layout. FLOAT and DOUBLE are separate
+   * classes, so a FLOAT never equals a DOUBLE.
+   */
+  public static boolean logicallyEqual(Variant a, Variant b) {
     Family family = family(a.getType());
     if (family != family(b.getType())) {
       return false;
@@ -710,7 +757,9 @@ public final class Variant implements Serializable {
         return a.getBoolean() == b.getBoolean();
       case EXACT_NUMERIC:
         return a.getDecimal().compareTo(b.getDecimal()) == 0;
-      case FLOATING_POINT:
+      case FLOAT:
+        return Float.compare(a.getFloat(), b.getFloat()) == 0;
+      case DOUBLE:
         return Double.compare(a.getDouble(), b.getDouble()) == 0;
       case STRING:
         return a.getString().equals(b.getString());
@@ -758,56 +807,36 @@ public final class Variant implements Serializable {
     }
   }
 
-  @Override
-  public int hashCode() {
-    Family family = family(getType());
-    switch (family) {
-      case NULL:
-        return 0;
-      case BOOLEAN:
-        return Boolean.hashCode(getBoolean());
-      case EXACT_NUMERIC:
-        {
-          BigDecimal d = getDecimal();
-          return d.signum() == 0 ? 0 : d.stripTrailingZeros().hashCode();
-        }
-      case FLOATING_POINT:
-        return Double.hashCode(getDouble());
-      case STRING:
-        return getString().hashCode();
-      case BINARY:
-        return Arrays.hashCode(getBinary());
-      case DATE:
-        return getDate().hashCode();
-      case TIMESTAMP:
-        return getTimestamp().hashCode();
-      case TIMESTAMP_NTZ:
-        return getTimestampNtz().hashCode();
-      case TIME:
-        return getTime().hashCode();
-      case UUID:
-        return getUuid().hashCode();
-      case OBJECT:
-        {
-          // Order independent.
-          ContainerLayout layout = objectLayout();
-          int h = 17;
-          for (int i = 0; i < layout.numElements; i++) {
-            h += metadataKey(layout.fieldId(i)).hashCode() ^ layout.child(i).hashCode();
-          }
-          return h;
-        }
-      case ARRAY:
-        {
-          int h = 19;
-          int n = arraySize();
-          for (int i = 0; i < n; i++) {
-            h = 31 * h + getElement(i).hashCode();
-          }
-          return h;
-        }
-      default:
-        throw new IllegalStateException("Unhandled family " + family);
+  // ---------------------------------------------------------------------------------------------
+  // Serialization
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Serializes only this value's own bytes, not the whole parent buffer of a nested value, and
+   * validates them again on deserialization.
+   */
+  private Object writeReplace() {
+    return new SerializedForm(metadata, value());
+  }
+
+  private void readObject(ObjectInputStream in) throws InvalidObjectException {
+    throw new InvalidObjectException("Variant must be deserialized through its serialized form");
+  }
+
+  /** Serialized form of a {@link Variant}: its metadata and value bytes. */
+  private static final class SerializedForm implements Serializable {
+    private static final long serialVersionUID = 1L;
+
+    private final byte[] metadata;
+    private final byte[] value;
+
+    SerializedForm(byte[] metadata, byte[] value) {
+      this.metadata = metadata;
+      this.value = value;
+    }
+
+    private Object readResolve() {
+      return Variant.of(metadata, value);
     }
   }
 
