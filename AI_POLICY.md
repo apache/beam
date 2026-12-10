@@ -29,7 +29,7 @@ All AI-assisted contributions must comply with the [ASF Generative Tooling Guida
    Before marking a pull request ready for review, you must personally read, test, understand end-to-end, and be able to defend every line you submit (consistent with the [Apache ICLA](https://www.apache.org/licenses/icla.pdf) and clause 5 of the Apache License, Version 2.0). Call out assumptions, caveats, or areas where you want extra scrutiny.
 2. **No fully autonomous external bot PRs.**
    Unmonitored, fully autonomous PRs submitted from external accounts are not accepted. Every external PR must have an engaged human author directing the work and participating in review.
-   *(Project-maintained automation such as Dependabot, GitHub Actions workflows, and committer-owned maintenance automations following Beam's Large-Scale Agentic Changes standards are exempt.)*
+   *(Project-maintained automation such as Dependabot, GitHub Actions workflows, and committer-owned maintenance automations following Beam's [Large-Scale Agentic Changes](#large-scale-agentic-changes-lsac) standards are exempt.)*
 3. **Replies to review comments must be written by a human.**
    Reviewers want to collaborate with you, not drive your LLM by proxy. Do not respond to review feedback with copy-pasted or unedited LLM output. Using AI to help understand a comment or translate your thoughts into English is fine, provided the reply is in your own words and directly addresses the reviewer's questions.
    Examples of unacceptable unedited AI replies include:
