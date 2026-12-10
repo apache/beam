@@ -412,6 +412,33 @@ class SdkWorkerTest(unittest.TestCase):
 
     self.assertIn(instruction_id, channel._cleaned_instruction_ids)
 
+  def test_bundle_processor_creation_failure_clears_being_created(self):
+    data_channel_factory = mock.create_autospec(data_plane.DataChannelFactory)
+    state_handler_factory = mock.create_autospec(
+        sdk_worker.GrpcStateHandlerFactory)
+    bundle_processor_cache = BundleProcessorCache(
+        frozenset(), state_handler_factory, data_channel_factory, {})
+    try:
+      descriptor = beam_fn_api_pb2.ProcessBundleDescriptor(id='descriptor_id')
+      bundle_processor_cache.register(descriptor)
+      worker = SdkWorker(bundle_processor_cache)
+      instruction_id = 'failed_instruction_id'
+      request = beam_fn_api_pb2.ProcessBundleRequest(
+          process_bundle_descriptor_id='descriptor_id')
+
+      with mock.patch.object(sdk_worker.bundle_processor,
+                             'BundleProcessor',
+                             side_effect=RuntimeError('setup boom')):
+        with self.assertRaises(RuntimeError):
+          worker.process_bundle(request, instruction_id)
+
+      self.assertNotIn(
+          instruction_id, bundle_processor_cache.processors_being_created)
+      self.assertIn(
+          instruction_id, bundle_processor_cache.failed_instruction_ids)
+    finally:
+      bundle_processor_cache.shutdown()
+
   def test_process_bundle_passes_data_stream_id(self):
     mock_bundle_processor = mock.MagicMock()
     mock_bundle_processor.process_bundle.return_value = ([], False)
