@@ -2227,15 +2227,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda s: s.agg(agg_method),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda s: s.agg(agg_method), s, nonparallel=nonparallel)
 
   # corr, cov on Series require an other argument
   # Series.size is a property
@@ -2246,15 +2238,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda s: getattr(s, agg_method)(),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda s: getattr(s, agg_method)(), s, nonparallel=nonparallel)
 
   @parameterized.expand(frames.ALL_AGGREGATIONS)
   def test_dataframe_agg(self, agg_method):
@@ -2262,15 +2247,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda df: df.agg(agg_method),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda df: df.agg(agg_method), df, nonparallel=nonparallel)
 
   # DataFrame.size is a property
   @parameterized.expand(sorted(set(frames.ALL_AGGREGATIONS) - set(['size'])))
@@ -2279,15 +2256,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda df: getattr(df, agg_method)(),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda df: getattr(df, agg_method)(), df, nonparallel=nonparallel)
 
   def test_series_agg_modes(self):
     s = pd.Series(list(range(16)))
@@ -2319,6 +2289,29 @@ class AggregationTest(_AbstractFrameTest):
 
     df = pd.DataFrame({'A': [1.0, None, 3.0, 4.0], 'B': [2, 3, 5, 7]})
     self._run_test(lambda df: df.agg(['count', 'mean']), df)
+
+  def test_min_max_all_na_partition(self):
+    # Each test partition holds a single row here, so the NA rows make
+    # partitions with only missing values.
+    df = pd.DataFrame({
+        'td': pd.to_timedelta([None, 5, None, 2], unit='s'),
+        'tz': pd.to_datetime([None, '2024-01-05', None,
+                              '2024-01-02']).tz_localize('UTC'),
+        'int': pd.array([None, 5, None, 2], dtype='Int64'),
+        'str': pd.array([None, 'b', None, 'a'], dtype='string'),
+    })
+    for column in df.columns:
+      with self.subTest(column=column):
+        s = df[column]
+        self._run_test(lambda s: s.min(), s)
+        self._run_test(lambda s: s.max(), s)
+        self._run_test(lambda s: s.agg(['min', 'max']), s)
+        # Both results are NA here, and pandas infers the dtype of the
+        # result from those NA values, which the proxy can't know.
+        self._run_test(
+            lambda s: s.agg(['min', 'max'], skipna=False), s, check_proxy=False)
+    self._run_test(lambda df: df.min(numeric_only=False), df)
+    self._run_test(lambda df: df.max(skipna=False, numeric_only=False), df)
 
   @unittest.skipIf(PD_VERSION >= (2, 0), "level argument removed in Pandas 2")
   def test_series_agg_level(self):
@@ -2567,6 +2560,21 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.std(ddof=2), df)
     self._run_test(lambda df: df.std(ddof=3), df)
     self._run_test(lambda df: df.std(ddof=4), df)
+
+  def test_moments_with_na_and_skipna_false(self):
+    # Each test partition holds 4 of these rows, so every NaN shares a
+    # partition with other values.
+    s = pd.Series([np.nan if i % 7 == 0 else float(i**2) for i in range(40)])
+    self._run_test(lambda s: s.var(skipna=False), s)
+    self._run_test(lambda s: s.std(skipna=False), s)
+    self._run_test(lambda s: s.skew(skipna=False), s)
+    self._run_test(lambda s: s.kurt(skipna=False), s)
+    self._run_test(lambda s: s.agg(['var', 'std'], skipna=False), s)
+    self._run_test(lambda s: s.dropna().var(skipna=False), s)
+
+    df = pd.DataFrame({'a': s, 'b': np.arange(40.0)})
+    self._run_test(lambda df: df.var(skipna=False), df)
+    self._run_test(lambda df: df.std(skipna=False), df)
 
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)

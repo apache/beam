@@ -17,11 +17,19 @@
  */
 package org.apache.beam.sdk.schemas;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoOneOf;
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.LinkedListMultimap;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Multimap;
+import com.google.common.collect.Sets;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,14 +48,6 @@ import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.parser.FieldAccessDescriptorParser;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.LinkedListMultimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Multimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -90,12 +90,21 @@ public abstract class FieldAccessDescriptor implements Serializable {
 
       public abstract MapQualifier getMap();
 
+      private static final Qualifier LIST_ALL =
+          AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.list(ListQualifier.ALL);
+      private static final Qualifier MAP_ALL =
+          AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.map(MapQualifier.ALL);
+
       public static Qualifier of(ListQualifier qualifier) {
-        return AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.list(qualifier);
+        return qualifier == ListQualifier.ALL
+            ? LIST_ALL
+            : AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.list(qualifier);
       }
 
       public static Qualifier of(MapQualifier qualifier) {
-        return AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.map(qualifier);
+        return qualifier == MapQualifier.ALL
+            ? MAP_ALL
+            : AutoOneOf_FieldAccessDescriptor_FieldDescriptor_Qualifier.map(qualifier);
       }
     }
 
@@ -157,9 +166,12 @@ public abstract class FieldAccessDescriptor implements Serializable {
         .setNestedFieldsAccessed(Collections.emptyMap());
   }
 
+  private static final FieldAccessDescriptor EMPTY = builder().build();
+  private static final FieldAccessDescriptor ALL_FIELDS = builder().setAllFields(true).build();
+
   // Return a descriptor that accesses all fields in a row.
   public static FieldAccessDescriptor withAllFields() {
-    return builder().setAllFields(true).build();
+    return ALL_FIELDS;
   }
 
   /**
@@ -359,7 +371,7 @@ public abstract class FieldAccessDescriptor implements Serializable {
 
   /** Return an empty {@link FieldAccessDescriptor}. */
   public static FieldAccessDescriptor create() {
-    return builder().build();
+    return EMPTY;
   }
 
   /**
@@ -570,6 +582,11 @@ public abstract class FieldAccessDescriptor implements Serializable {
     // simple case where they are all wildcards. For example, if a is a list of a list of row,
     // the user could select a[*][*].b, however we allow them to simply type a.b for brevity.
     FieldType fieldType = schema.getField(fieldDescriptor.getFieldId()).getType();
+    if (!fieldType.getTypeName().isCollectionType() && !fieldType.getTypeName().isMapType()) {
+      return fieldDescriptor.getQualifiers().isEmpty()
+          ? fieldDescriptor
+          : fieldDescriptor.toBuilder().setQualifiers(Collections.emptyList()).build();
+    }
     Iterator<Qualifier> qualifierIt = fieldDescriptor.getQualifiers().iterator();
     List<Qualifier> qualifiers = Lists.newArrayList();
     while (fieldType.getTypeName().isCollectionType() || fieldType.getTypeName().isMapType()) {
