@@ -64,7 +64,7 @@ function parseUserImpactLabels(body) {
 
 /**
  * Returns the set of user-impact:* labels that were manually removed by a
- * non-bot user on this PR so scheduled catch-up sweeps respect committer
+ * non-bot user on this PR so subsequent PR Signal runs respect committer
  * triage overrides.
  */
 async function getManuallyRemovedUserImpactLabels(github, owner, repo, prNumber) {
@@ -113,8 +113,8 @@ async function removeLabelSafe(github, owner, repo, prNumber, name) {
 
 /**
  * Syncs `needs-author-attestation` (for all human PRs) and `user-impact:*`
- * labels from `.github/PULL_REQUEST_TEMPLATE.md` checkboxes for PR numbers
- * passed via env.PR_NUMBERS (newline-separated).
+ * labels from `.github/PULL_REQUEST_TEMPLATE.md` checkboxes for the PR number
+ * passed via env.PR_NUMBER.
  */
 async function syncPrTemplateLabels({
   github,
@@ -123,11 +123,18 @@ async function syncPrTemplateLabels({
   env = process.env,
 }) {
   const { owner, repo } = context.repo;
-  const prNumbers = (env.PR_NUMBERS || '')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => /^[0-9]+$/.test(s))
-    .map(Number);
+  const rawPrNumber = String(env.PR_NUMBER || '').trim();
+  if (!/^[0-9]+$/.test(rawPrNumber)) {
+    core.info('No valid PR_NUMBER provided; skipping PR template label sync.');
+    return;
+  }
+  const prNumber = Number(rawPrNumber);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    core.warning(`Ignoring invalid PR_NUMBER: ${rawPrNumber}`);
+    return;
+  }
+
+  const prNumbers = [prNumber];
 
   for (const prNumber of prNumbers) {
     try {

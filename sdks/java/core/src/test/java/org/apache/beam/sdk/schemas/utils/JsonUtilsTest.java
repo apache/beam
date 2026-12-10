@@ -26,6 +26,7 @@ import org.apache.beam.sdk.schemas.JavaBeanSchema;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaCreate;
 import org.apache.beam.sdk.transforms.SerializableFunction;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.gson.Gson;
@@ -86,6 +87,28 @@ public class JsonUtilsTest {
       String actual = JsonUtils.getRowToJsonStringsFunction(caze.row.getSchema()).apply(caze.row);
       assertJsonEquals(caze.userT.toString(), expected, actual);
     }
+  }
+
+  @Test
+  public void testSerializableRoundTrip() {
+    TestCase<? extends RowEncodable> caze = testCases.get(0);
+    Row expected = caze.row;
+
+    SerializableFunction<byte[], Row> bytesToRow =
+        SerializableUtils.clone(JsonUtils.getJsonBytesToRowFunction(expected.getSchema()));
+    assertEquals(expected, bytesToRow.apply(caze.jsonBytes));
+
+    SerializableFunction<String, Row> stringToRow =
+        SerializableUtils.clone(JsonUtils.getJsonStringToRowFunction(expected.getSchema()));
+    assertEquals(expected, stringToRow.apply(caze.jsonString));
+
+    SerializableFunction<Row, byte[]> rowToBytes =
+        SerializableUtils.clone(JsonUtils.getRowToJsonBytesFunction(expected.getSchema()));
+    assertJsonEquals("cloned rowToBytes", caze.jsonBytes, rowToBytes.apply(expected));
+
+    SerializableFunction<Row, String> rowToString =
+        SerializableUtils.clone(JsonUtils.getRowToJsonStringsFunction(expected.getSchema()));
+    assertJsonEquals("cloned rowToString", caze.jsonString, rowToString.apply(expected));
   }
 
   private static <T extends RowEncodable> TestCase<T> testCase(T cat) {

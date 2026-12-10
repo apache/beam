@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.io.gcp.testing;
 
+import com.google.common.primitives.Ints;
+import com.google.common.primitives.Longs;
 import com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Longs;
 
 public class BigtableUtils {
 
