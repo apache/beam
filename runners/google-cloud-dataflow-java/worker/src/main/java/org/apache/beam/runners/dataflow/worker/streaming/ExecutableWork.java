@@ -27,6 +27,7 @@ public final class ExecutableWork {
 
   private final Work work;
   private final BiConsumer<Work, BoundedQueueExecutorWorkHandle> executeWorkFn;
+  private volatile boolean isReserved = false;
 
   private ExecutableWork(
       Work work, BiConsumer<Work, BoundedQueueExecutorWorkHandle> executeWorkFn) {
@@ -52,6 +53,16 @@ public final class ExecutableWork {
 
   public BiConsumer<Work, BoundedQueueExecutorWorkHandle> executeWorkFn() {
     return executeWorkFn;
+  }
+
+  /** Returns whether this work has reserved capacity in {@link BoundedQueueExecutor}. */
+  public boolean isReserved() {
+    return isReserved;
+  }
+
+  /** Marks that this work has reserved capacity in {@link BoundedQueueExecutor}. */
+  public void markReserved() {
+    this.isReserved = true;
   }
 
   public void run(BoundedQueueExecutorWorkHandle handle) {

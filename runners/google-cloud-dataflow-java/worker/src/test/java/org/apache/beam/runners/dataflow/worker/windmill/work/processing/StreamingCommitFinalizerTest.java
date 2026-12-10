@@ -58,6 +58,8 @@ public class StreamingCommitFinalizerTest {
             TimeUnit.SECONDS,
             10,
             10000000,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("FinalizationCallback-%d")
                 .setDaemon(true)

@@ -17,20 +17,33 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming;
 
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.api.services.dataflow.model.MapTask;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.Collections;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Test;
@@ -80,6 +93,7 @@ public class ComputationStateTest {
     MapTask mapTask = new MapTask();
     mapTask.setStageName("stage");
     mapTask.setSystemName("system");
+    when(mockExecutor.tryReserve(anyLong())).thenReturn(true);
     computationState =
         new ComputationState(
             "computationId", mapTask, mockExecutor, Collections.emptyMap(), mockStateCache);
@@ -102,7 +116,7 @@ public class ComputationStateTest {
     ExecutableWork work = createWork(workItem);
 
     // Activate work first. This will execute it once.
-    computationState.activateWork(work);
+    assertTrue(computationState.activateWork(work));
     verify(mockExecutor).execute(work, work.work().getSerializedWorkItemSize());
 
     // Now re-execute
@@ -110,5 +124,161 @@ public class ComputationStateTest {
     verify(mockExecutor).forceExecute(work, work.work().getSerializedWorkItemSize());
 
     verifyNoMoreInteractions(mockExecutor);
+  }
+
+  @Test
+  public void testTryActivateWork_executorFullDropsWork() {
+    when(mockExecutor.tryReserve(anyLong())).thenReturn(false);
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    Windmill.WorkItem workItem = createWorkItem(1L, 1L, shardedKey);
+    ExecutableWork work = createWork(workItem);
+
+    // Activation fails because executor is full
+    assertFalse(computationState.tryActivateWork(work));
+    verify(mockExecutor).tryReserve(work.work().getSerializedWorkItemSize());
+
+    // Verify it is not in active work state (no refreshable work)
+    assertThat(computationState.getRefreshableWork(Instant.now().plus(Duration.standardDays(1))))
+        .isEmpty();
+    verifyNoMoreInteractions(mockExecutor);
+  }
+
+  @Test
+  public void testTryActivateWork_subsequentWorkForSameKeyQueued() {
+    when(mockExecutor.tryReserve(anyLong())).thenReturn(true);
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    Windmill.WorkItem workItem1 = createWorkItem(1L, 1L, shardedKey);
+    ExecutableWork work1 = createWork(workItem1);
+
+    Windmill.WorkItem workItem2 = createWorkItem(2L, 2L, shardedKey);
+    ExecutableWork work2 = createWork(workItem2);
+
+    // First work item executes
+    assertTrue(computationState.tryActivateWork(work1));
+    verify(mockExecutor).tryReserve(work1.work().getSerializedWorkItemSize());
+    verify(mockExecutor).executeReserved(work1, work1.work().getSerializedWorkItemSize());
+
+    // Second work item for same key reserves space and gets QUEUED in activeWorkState without
+    // invoking executeReserved yet
+    assertTrue(computationState.tryActivateWork(work2));
+    verify(mockExecutor, times(2)).tryReserve(work2.work().getSerializedWorkItemSize());
+    verifyNoMoreInteractions(mockExecutor);
+
+    // Completing work1 triggers executeReserved on work2
+    computationState.completeWorkAndScheduleNextWorkForKey(shardedKey, work1.id());
+    verify(mockExecutor).executeReserved(work2, work2.work().getSerializedWorkItemSize());
+  }
+
+  @Test
+  public void testTryActivateWork_staleOrDuplicateReleasesReservation() {
+    when(mockExecutor.tryReserve(anyLong())).thenReturn(true);
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    Windmill.WorkItem workItem = createWorkItem(1L, 1L, shardedKey);
+    ExecutableWork work = createWork(workItem);
+
+    assertTrue(computationState.tryActivateWork(work));
+    verify(mockExecutor).tryReserve(work.work().getSerializedWorkItemSize());
+    verify(mockExecutor).executeReserved(work, work.work().getSerializedWorkItemSize());
+
+    // Activating the exact same work is DUPLICATE; it should cancel its reservation
+    assertFalse(computationState.tryActivateWork(work));
+    verify(mockExecutor, times(2)).tryReserve(work.work().getSerializedWorkItemSize());
+    verify(mockExecutor).cancelReserve(work.work().getSerializedWorkItemSize());
+  }
+
+  @Test
+  public void testTryActivateWork_newerTokenPurgesQueuedWorkAndCancelsReservation() {
+    when(mockExecutor.tryReserve(anyLong())).thenReturn(true);
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    // Active work: workToken = 1, cacheToken = 100
+    Windmill.WorkItem workItem1 = createWorkItem(1L, 100L, shardedKey);
+    ExecutableWork work1 = createWork(workItem1);
+
+    // Queued work: workToken = 2, cacheToken = 100
+    Windmill.WorkItem workItem2 = createWorkItem(2L, 100L, shardedKey);
+    ExecutableWork work2 = createWork(workItem2);
+
+    // Newer work arriving for same cacheToken with higher workToken = 3
+    Windmill.WorkItem workItem3 = createWorkItem(3L, 100L, shardedKey);
+    ExecutableWork work3 = createWork(workItem3);
+
+    assertTrue(computationState.tryActivateWork(work1));
+    assertTrue(computationState.tryActivateWork(work2));
+
+    // When work3 is activated, it purges queued work2 from ActiveWorkState and cancels work2's
+    // reservation
+    assertTrue(computationState.tryActivateWork(work3));
+
+    // verify that work2's reservation was cancelled
+    verify(mockExecutor).cancelReserve(work2.work().getSerializedWorkItemSize());
+  }
+
+  @Test
+  public void testActivateWork_newerTokenPurgesReservedQueuedWorkAndCancelsReservation() {
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    ExecutableWork work1 = createWork(createWorkItem(1L, 100L, shardedKey));
+    ExecutableWork work2 = createWork(createWorkItem(2L, 100L, shardedKey));
+    ExecutableWork work3 = createWork(createWorkItem(3L, 100L, shardedKey));
+    assertTrue(computationState.tryActivateWork(work1));
+    assertTrue(computationState.tryActivateWork(work2));
+
+    // A newer token arriving through activateWork still releases queued work2's reservation.
+    assertTrue(computationState.activateWork(work3));
+
+    verify(mockExecutor).cancelReserve(work2.work().getSerializedWorkItemSize());
+  }
+
+  @Test
+  public void testTryActivateWork_headFailurePromotesConcurrentlyQueuedSuccessor() {
+    ShardedKey shardedKey = shardedKey("key", 1L);
+    ExecutableWork work1 = createWork(createWorkItem(1L, 1L, shardedKey));
+    ExecutableWork work2 = createWork(createWorkItem(2L, 2L, shardedKey));
+
+    doAnswer(
+            invocation -> {
+              // Simulate another stream thread queueing work2 behind work1 before executeReserved
+              // throws.
+              assertTrue(computationState.tryActivateWork(work2));
+              throw new RejectedExecutionException("transient failure");
+            })
+        .when(mockExecutor)
+        .executeReserved(eq(work1), anyLong());
+
+    assertThrows(RejectedExecutionException.class, () -> computationState.tryActivateWork(work1));
+    verify(mockExecutor).executeReserved(work1, work1.work().getSerializedWorkItemSize());
+    verify(mockExecutor).executeReserved(work2, work2.work().getSerializedWorkItemSize());
+    assertThat(computationState.getActiveWorkBudget().items()).isEqualTo(1L);
+  }
+
+  @Test
+  public void testTryActivateWork_shutdownRollsBackActiveWorkAndReleasesReservation()
+      throws Exception {
+    BoundedQueueExecutor realExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            2,
+            1000L,
+            /* hardItemLimitFactor= */ 2,
+            /* hardByteLimitFactor= */ 2,
+            new ThreadFactoryBuilder().setDaemon(true).build(),
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
+    realExecutor.shutdown();
+
+    MapTask mapTask = new MapTask();
+    mapTask.setStageName("stage");
+    mapTask.setSystemName("system");
+    ComputationState state =
+        new ComputationState(
+            "computationId", mapTask, realExecutor, Collections.emptyMap(), mockStateCache);
+    ExecutableWork work = createWork(createWorkItem(1L, 1L, shardedKey("key", 1L)));
+
+    assertThrows(RejectedExecutionException.class, () -> state.tryActivateWork(work));
+    assertThat(state.getActiveWorkBudget().items()).isEqualTo(0L);
+    assertThat(state.getRefreshableWork(Instant.now().plus(Duration.standardDays(1)))).isEmpty();
+    assertThat(realExecutor.elementsOutstanding()).isEqualTo(0);
+    assertThat(realExecutor.bytesOutstanding()).isEqualTo(0L);
   }
 }
