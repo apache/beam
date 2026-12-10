@@ -112,18 +112,25 @@ test('postReview: posts COMMENT summary and applies ready-for-human when 0 findi
   );
 });
 
-test('postReview: posts COMMENT and applies ready-for-human when only Medium/Low findings exist', async () => {
+test('postReview: posts COMMENT and applies ready-for-human when only Low/Nit findings exist', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
-        summary: 'One minor note.',
+        summary: 'Minor nit notes only.',
         comments: [
           {
             path: 'foo.py',
             line: 10,
             side: 'RIGHT',
-            severity: '🟡 Medium',
+            severity: '🟢 Nit',
             body: 'Consider adding a docstring.',
+          },
+          {
+            path: 'foo.py',
+            line: 14,
+            side: 'RIGHT',
+            severity: 'Low',
+            body: 'Minor naming suggestion.',
           },
         ],
       }),
@@ -142,7 +149,8 @@ test('postReview: posts COMMENT and applies ready-for-human when only Medium/Low
       });
       assert.equal(h.reviews.length, 1);
       assert.equal(h.reviews[0].event, 'COMMENT');
-      assert.equal(h.reviews[0].comments.length, 1);
+      assert.equal(h.reviews[0].comments.length, 2);
+      assert.doesNotMatch(h.reviews[0].body, /Action required before human review/);
       assert.deepEqual(h.addedLabels, [
         { issue_number: 102, labels: ['ready-for-human'] },
       ]);
@@ -151,46 +159,51 @@ test('postReview: posts COMMENT and applies ready-for-human when only Medium/Low
   );
 });
 
-test('postReview: removes ready-for-human when Critical or High findings exist', async () => {
-  await withTempWorkspace(
-    {
-      'gemini_response.txt': JSON.stringify({
-        summary: 'Found a bug.',
-        comments: [
-          {
-            path: 'foo.py',
-            line: 12,
-            side: 'RIGHT',
-            severity: '🟠 High',
-            body: 'Null dereference on empty batch.',
-          },
-        ],
-      }),
-      'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
-      'pr_context/valid_lines.json': JSON.stringify({
-        'foo.py': { left: [], right: [[1, 20]] },
-      }),
-    },
-    async () => {
-      const h = makeHarness();
-      await postReview({
-        github: h.github,
-        context: h.context,
-        core: h.core,
-        env: { PR_NUMBER: '103', DRY_RUN: 'false' },
-      });
-      assert.equal(h.reviews.length, 1);
-      assert.equal(h.reviews[0].event, 'COMMENT');
-      assert.match(h.reviews[0].body, /ready-for-human/);
-      assert.deepEqual(h.addedLabels, []);
-      assert.deepEqual(h.removedLabels, [
-        { issue_number: 103, name: 'ready-for-human' },
-      ]);
-    }
-  );
+test('postReview: removes ready-for-human and posts guidance when Critical, High, or Medium findings exist', async () => {
+  for (const severity of ['🔴 Critical', '🟠 High', '🟡 Medium']) {
+    await withTempWorkspace(
+      {
+        'gemini_response.txt': JSON.stringify({
+          summary: 'Found a blocking issue.',
+          comments: [
+            {
+              path: 'foo.py',
+              line: 12,
+              side: 'RIGHT',
+              severity,
+              body: 'Null dereference on empty batch.',
+            },
+          ],
+        }),
+        'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+        'pr_context/valid_lines.json': JSON.stringify({
+          'foo.py': { left: [], right: [[1, 20]] },
+        }),
+      },
+      async () => {
+        const h = makeHarness();
+        await postReview({
+          github: h.github,
+          context: h.context,
+          core: h.core,
+          env: { PR_NUMBER: '103', DRY_RUN: 'false' },
+        });
+        assert.equal(h.reviews.length, 1);
+        assert.equal(h.reviews[0].event, 'COMMENT');
+        assert.match(h.reviews[0].body, /Action required before human review/);
+        assert.match(h.reviews[0].body, /may not assign a human reviewer/);
+        assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
+        assert.match(h.reviews[0].body, /ready-for-human/);
+        assert.deepEqual(h.addedLabels, []);
+        assert.deepEqual(h.removedLabels, [
+          { issue_number: 103, name: 'ready-for-human' },
+        ]);
+      }
+    );
+  }
 });
 
-test('postReview: keeps ready-for-human removed if prior Critical/High bot thread is unresolved', async () => {
+test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bot thread is unresolved', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -205,7 +218,7 @@ test('postReview: keeps ready-for-human removed if prior Critical/High bot threa
             user: 'github-actions[bot]',
             isResolved: false,
             isOutdated: false,
-            body: '**🔴 Critical**: Race condition still unaddressed.',
+            body: '**🟡 Medium**: Resource leak still unaddressed.',
           },
         ],
       }),
@@ -220,7 +233,9 @@ test('postReview: keeps ready-for-human removed if prior Critical/High bot threa
       });
       assert.equal(h.reviews.length, 1);
       assert.equal(h.reviews[0].event, 'COMMENT');
-      assert.match(h.reviews[0].body, /unresolved Critical\/High finding/);
+      assert.match(h.reviews[0].body, /unresolved Critical\/High\/Medium finding/);
+      assert.match(h.reviews[0].body, /may not assign a human reviewer/);
+      assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
       assert.deepEqual(h.addedLabels, []);
     }
   );

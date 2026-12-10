@@ -23,8 +23,8 @@ const path = require('path');
 
 const READY_FOR_HUMAN_LABEL = 'ready-for-human';
 const BOT_LOGIN = 'github-actions[bot]';
-const BLOCKING_SEVERITY_RE = /\b(critical|high)\b/i;
-const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high)\b[^*\n]*\*\*\s*:/i;
+const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
+const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
 
 function isBlockingSeverity(severity) {
   return typeof severity === 'string' && BLOCKING_SEVERITY_RE.test(severity);
@@ -261,15 +261,13 @@ async function postReview({ github, context, core, env = process.env }) {
   }
   const footerLines = [];
   if (totalBlockingCount > 0) {
-    if (newBlockingCount > 0) {
-      footerLines.push(
-        `*Action required before human review: address the Critical/High finding(s) above and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label.*`
-      );
-    } else {
-      footerLines.push(
-        `*Action required before human review: resolve the remaining unresolved Critical/High finding(s) on this PR and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label.*`
-      );
-    }
+    const scopeNote =
+      newBlockingCount > 0
+        ? 'please address the Critical/High/Medium finding(s) above'
+        : 'please resolve the remaining unresolved Critical/High/Medium finding(s) on this PR';
+    footerLines.push(
+      `*Action required before human review: ${scopeNote} and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label. Our reviewer-assignment bot may not assign a human reviewer until these issues are resolved; if you need help working through the findings, please reach out to [dev@beam.apache.org](https://beam.apache.org/community/contact-us/).*`
+    );
   }
   footerLines.push(
     '*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*'
@@ -325,7 +323,7 @@ async function postReview({ github, context, core, env = process.env }) {
         `- **Commit:** \`${headSha || 'latest'}\``,
         `- **Validated inline comments:** ${inlineComments.length}`,
         `- **Unplaced notes:** ${unplacedNotes.length}`,
-        `- **Blocking findings (Critical/High):** ${totalBlockingCount} (new=${newBlockingCount}, prior=${priorBlockingCount})`,
+        `- **Blocking findings (Critical/High/Medium):** ${totalBlockingCount} (new=${newBlockingCount}, prior=${priorBlockingCount})`,
         `- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${readyForHuman}`,
         '- **Posted to GitHub:** No (`dry_run=true`)',
         '',
