@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.util;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings.lenientFormat;
+import static com.google.common.base.Strings.lenientFormat;
 
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import org.apache.beam.sdk.annotations.Internal;
@@ -27,8 +27,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
 
 /**
- * Beam-specific variants of {@link
- * org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions} that throws more
+ * Beam-specific variants of {@link com.google.common.base.Preconditions} that throws more
  * appropriate exception classes while being static analysis friendly.
  */
 @Internal

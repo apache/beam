@@ -17,8 +17,8 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.work.budget;
 
+import com.google.common.collect.ImmutableCollection;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableCollection;
 
 /**
  * Distributes the total {@link GetWorkBudget} amongst the {@link

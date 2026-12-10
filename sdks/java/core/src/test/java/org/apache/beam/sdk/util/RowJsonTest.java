@@ -26,8 +26,12 @@ import static org.hamcrest.Matchers.stringContainsInOrder;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -35,17 +39,18 @@ import java.util.Map;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
 import org.apache.beam.sdk.util.RowJson.RowJsonDeserializer;
 import org.apache.beam.sdk.util.RowJson.RowJsonDeserializer.NullBehavior;
 import org.apache.beam.sdk.util.RowJson.RowJsonSerializer;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
+import org.joda.time.Instant;
 import org.joda.time.ReadableInstant;
 import org.junit.Rule;
 import org.junit.Test;
@@ -724,6 +729,203 @@ public class RowJsonTest {
       // saturates at Long.MAX_VALUE, so a long round-trip wrongly accepts it and stores
       // 9223372036854775808. LONG_STRING above is 2^63 - 2 and does not exercise this.
       testUnsupportedConversion(FieldType.DOUBLE, "9223372036854775807");
+    }
+
+    @Test
+    public void testIsoDateTimeFastPathMatchesJoda() throws Exception {
+      String[] timestamps = {
+        "0001-01-01T00:00:00Z",
+        "1900-02-28T23:59:59Z",
+        "1969-12-31T23:59:59.000Z",
+        "1969-12-31T23:59:59.001Z",
+        "1969-12-31T23:59:59.999Z",
+        "1970-01-01T00:00:00Z",
+        "1970-01-01T00:00:00.000+01:00",
+        "1970-01-01T00:00:00.000-01:00",
+        "2000-02-29T12:34:56.7Z",
+        "2000-02-29T12:34:56.78Z",
+        "2024-02-29T23:59:59.987654321Z",
+        "2026-12-09 23:15:35.123+05:30",
+        "2026-12-09T23:15:35-0800",
+        "2026-12-09T23:15:35+0000",
+        "2026-12-09T00:00:00+00:00",
+        "2026-12-09T00:00:00-00:00",
+        "2100-03-01T00:00:00Z",
+        "9999-12-31T23:59:59.999Z",
+        // Fallback paths (handled by Joda DateTime.parse)
+        "0000-01-01T00:00:00Z",
+        "2021-11-18T08:45:38+02",
+        "2021-11-18T08:45:38,450Z",
+        "2021-11-18T08:45:38",
+      };
+
+      Schema schema = schemaWithField("f_dt", FieldType.DATETIME);
+      ObjectMapper mapper = RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+      for (String ts : timestamps) {
+        String normalized = ts.replace(' ', 'T');
+        Instant expected = DateTime.parse(normalized).toInstant();
+        Row parsed = mapper.readValue(jsonObjectWith("f_dt", quoted(ts)), Row.class);
+        assertThat("Mismatch for timestamp: " + ts, parsed.getValue("f_dt"), equalTo(expected));
+        assertThat(
+            "Row equality mismatch for timestamp: " + ts,
+            parsed,
+            equalTo(Row.withSchema(schema).addValues(expected).build()));
+      }
+    }
+
+    @Test
+    public void testIsoDateTimeInvalidTimestampsRejected() {
+      String[] invalidTimestamps = {
+        "2023-02-29T00:00:00Z", // non-leap year
+        "1900-02-29T00:00:00Z", // century non-leap year
+        "2023-13-01T00:00:00Z", // invalid month
+        "2023-01-32T00:00:00Z", // invalid day
+        "2023-01-01T25:00:00Z", // invalid hour
+        "2023-01-01T00:60:00Z", // invalid minute
+        "2023-01-01T00:00:60Z", // invalid second
+        "2023-01-01T00:00:00.Z", // empty fraction
+        "2021-11-18T08:45:38.1234567890Z", // >9 fractional digits rejected by Joda
+        "2023-01-01T00:00:00+25:00", // invalid tz offset
+        "not-a-timestamp",
+      };
+
+      Schema schema = schemaWithField("f_dt", FieldType.DATETIME);
+      ObjectMapper mapper = RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+      for (String ts : invalidTimestamps) {
+        try {
+          mapper.readValue(jsonObjectWith("f_dt", quoted(ts)), Row.class);
+          throw new AssertionError("Expected UnsupportedRowJsonException for invalid ts: " + ts);
+        } catch (UnsupportedRowJsonException expected) {
+          assertThat(expected.getMessage(), stringContainsInOrder(Arrays.asList("f_dt")));
+        } catch (IOException e) {
+          throw new AssertionError("Unexpected IOException for invalid ts: " + ts, e);
+        }
+      }
+    }
+
+    @Test
+    public void testEmptySchemaAndNullableCollectionsAndSqlLogicalTypes() throws Exception {
+      Schema emptySchema = Schema.builder().build();
+      Row emptyParsed =
+          RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(emptySchema))
+              .readValue("{}", Row.class);
+      assertThat(emptyParsed, equalTo(Row.withSchema(emptySchema).build()));
+
+      Schema complexSchema =
+          Schema.builder()
+              .addArrayField("f_arr", FieldType.STRING)
+              .addMapField("f_map", FieldType.STRING, FieldType.INT32.withNullable(true))
+              .addLogicalTypeField("f_date", SqlTypes.DATE)
+              .addLogicalTypeField("f_time", SqlTypes.TIME)
+              .addLogicalTypeField("f_ldt", SqlTypes.DATETIME)
+              .build();
+
+      String json =
+          "{"
+              + "\"f_arr\": [\"a\", \"b\"],"
+              + "\"f_map\": {\"k1\": 1, \"k2\": null},"
+              + "\"f_date\": \"2024-02-29\","
+              + "\"f_time\": \"12:34:56\","
+              + "\"f_ldt\": \"2024-02-29T12:34:56\""
+              + "}";
+
+      Map<String, Integer> expectedMap = new HashMap<>();
+      expectedMap.put("k1", 1);
+      expectedMap.put("k2", null);
+      Row expected =
+          Row.withSchema(complexSchema)
+              .addValues(
+                  Arrays.asList("a", "b"),
+                  expectedMap,
+                  LocalDate.of(2024, 2, 29),
+                  LocalTime.of(12, 34, 56),
+                  LocalDateTime.of(2024, 2, 29, 12, 34, 56))
+              .build();
+
+      Row parsed =
+          RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(complexSchema))
+              .readValue(json, Row.class);
+      assertThat(parsed, equalTo(expected));
+    }
+
+    @Test
+    public void testLogicalTypeValidationPreservedWithAttachValues() throws Exception {
+      Schema schema =
+          Schema.builder().addLogicalTypeField("f_varstr", VariableString.of(5)).build();
+      ObjectMapper mapper = RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      thrown.expect(IllegalArgumentException.class);
+      mapper.readValue("{\"f_varstr\": \"toolong\"}", Row.class);
+    }
+
+    @Test
+    public void testRootNonObjectAndDirectNullRejected() throws Exception {
+      Schema schema = Schema.builder().addStringField("f_str").build();
+      RowJsonDeserializer deserializer = RowJsonDeserializer.forSchema(schema);
+      ObjectMapper mapper = RowJsonUtils.newObjectMapperWith(deserializer);
+
+      try {
+        mapper.readValue("[1, 2]", Row.class);
+        throw new AssertionError("Expected UnsupportedRowJsonException for array root");
+      } catch (UnsupportedRowJsonException expected) {
+        assertThat(
+            expected.getMessage(),
+            stringContainsInOrder(Arrays.asList("Expected JSON object for field 'root'")));
+      }
+
+      thrown.expect(UnsupportedRowJsonException.class);
+      thrown.expectMessage("Non-nullable field 'root' has value null");
+      try (com.fasterxml.jackson.core.JsonParser jp = mapper.getFactory().createParser("null")) {
+        jp.setCodec(mapper);
+        deserializer.deserialize(jp, null);
+      }
+    }
+
+    @Test
+    public void testFastDoubleParserEdgeValues() throws Exception {
+      Schema schema = schemaWithField("f_double", FieldType.DOUBLE);
+      ObjectMapper mapper = RowJsonUtils.newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+      String[] rawDoubles = {
+        "0.0",
+        "-0.0",
+        "0.1",
+        "0.30000000000000004",
+        "4.9E-324",
+        "2.2250738585072014E-308",
+        "1.7976931348623157E308",
+        "-1.7976931348623157E308",
+        "9007199254740992",
+      };
+      for (String raw : rawDoubles) {
+        Row parsed = mapper.readValue(jsonObjectWith("f_double", raw), Row.class);
+        assertThat(
+            "Double mismatch for: " + raw,
+            parsed.getDouble("f_double"),
+            equalTo(Double.parseDouble(raw)));
+      }
+    }
+
+    @Test
+    public void testDeserializerSerializable() throws Exception {
+      Schema schema =
+          Schema.builder()
+              .addStringField("f_str")
+              .addDateTimeField("f_dt")
+              .addNullableField("f_opt", FieldType.INT64)
+              .build();
+      RowJsonDeserializer original =
+          RowJsonDeserializer.forSchema(schema).withNullBehavior(NullBehavior.REQUIRE_MISSING);
+      RowJsonDeserializer cloned = SerializableUtils.clone(original);
+
+      Row parsed =
+          RowJsonUtils.newObjectMapperWith(cloned)
+              .readValue("{\"f_str\":\"ok\",\"f_dt\":\"2026-12-09T23:15:35.123Z\"}", Row.class);
+      assertThat(
+          parsed,
+          equalTo(
+              Row.withSchema(schema)
+                  .addValues("ok", DateTime.parse("2026-12-09T23:15:35.123Z").toInstant(), null)
+                  .build()));
     }
 
     private void testUnsupportedConversion(FieldType fieldType, String jsonFieldValue)

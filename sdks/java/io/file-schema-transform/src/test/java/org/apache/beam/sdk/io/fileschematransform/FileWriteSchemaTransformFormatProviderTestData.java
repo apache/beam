@@ -34,6 +34,7 @@ import static org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.singlyNestedDat
 import static org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.timeContaining;
 import static org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.timeContainingToRowFn;
 
+import com.google.common.collect.Lists;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -51,7 +52,6 @@ import org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.NullableAllPrimitiveDa
 import org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.SinglyNestedDataTypes;
 import org.apache.beam.sdk.io.common.SchemaAwareJavaBeans.TimeContaining;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.joda.time.Instant;
 
 /** Shared {@link SchemaAwareJavaBeans} data to be used across various tests. */

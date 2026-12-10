@@ -17,16 +17,19 @@
  */
 package org.apache.beam.sdk.coders;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
-import java.io.ByteArrayOutputStream;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import org.apache.beam.sdk.util.StripedObjectPool;
 import org.apache.beam.sdk.util.VarInt;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
 /**
  * A {@link Coder} which is able to take any existing coder and wrap it such that it is only invoked
@@ -36,6 +39,76 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams
  * @param <T> the type of the values being transcoded
  */
 public class LengthPrefixCoder<T> extends StructuredCoder<T> {
+
+  private static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
+
+  // Bounded core-sized striped pool so idle/IO-blocked threads retain zero buffers and JVM-wide
+  // pooled memory is capped at <= 64 * 64 KB = 4 MB without ThreadLocal -> ClassLoader retention.
+  @VisibleForTesting
+  static final StripedObjectPool<ReusableByteArrayOutputStream> BUFFER_POOL =
+      StripedObjectPool.coreSized(
+          ReusableByteArrayOutputStream::new,
+          bos -> {
+            if (bos.capacity() > MAX_POOLED_BUFFER_SIZE) {
+              return false;
+            }
+            bos.resetFast();
+            return true;
+          });
+
+  private static final class ReusableByteArrayOutputStream extends OutputStream {
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
+    private byte[] buf = new byte[256];
+    private int count;
+
+    private void ensureCapacity(long minCapacity) {
+      if (minCapacity <= buf.length) {
+        return;
+      }
+      if (minCapacity > Integer.MAX_VALUE) {
+        throw new OutOfMemoryError();
+      }
+      long target = Math.max((long) buf.length << 1, minCapacity);
+      int newCapacity =
+          target <= MAX_ARRAY_SIZE ? (int) target : (int) Math.max(minCapacity, MAX_ARRAY_SIZE);
+      buf = Arrays.copyOf(buf, newCapacity);
+    }
+
+    @Override
+    public void write(int b) {
+      ensureCapacity((long) count + 1L);
+      buf[count] = (byte) b;
+      count += 1;
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) {
+      Objects.requireNonNull(b);
+      if (off < 0 || len < 0 || off > b.length - len) {
+        throw new IndexOutOfBoundsException();
+      }
+      ensureCapacity((long) count + len);
+      System.arraycopy(b, off, buf, count, len);
+      count += len;
+    }
+
+    int sizeFast() {
+      return count;
+    }
+
+    int capacity() {
+      return buf.length;
+    }
+
+    void writeToStream(OutputStream out) throws IOException {
+      out.write(buf, 0, count);
+    }
+
+    void resetFast() {
+      count = 0;
+    }
+  }
 
   public static <T> LengthPrefixCoder<T> of(Coder<T> valueCoder) {
     checkNotNull(valueCoder, "Coder not expected to be null");
@@ -52,14 +125,25 @@ public class LengthPrefixCoder<T> extends StructuredCoder<T> {
 
   @Override
   public void encode(T value, OutputStream outStream) throws CoderException, IOException {
-    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-    valueCoder.encode(value, bos, Context.OUTER);
-    VarInt.encode(bos.size(), outStream);
-    bos.writeTo(outStream);
+    if (valueCoder instanceof ByteArrayCoder || valueCoder instanceof StringUtf8Coder) {
+      valueCoder.encode(value, outStream, Context.NESTED);
+      return;
+    }
+    ReusableByteArrayOutputStream bos = BUFFER_POOL.acquire();
+    try {
+      valueCoder.encode(value, bos, Context.OUTER);
+      VarInt.encode(bos.sizeFast(), outStream);
+      bos.writeToStream(outStream);
+    } finally {
+      BUFFER_POOL.release(bos);
+    }
   }
 
   @Override
   public T decode(InputStream inStream) throws CoderException, IOException {
+    if (valueCoder instanceof ByteArrayCoder || valueCoder instanceof StringUtf8Coder) {
+      return valueCoder.decode(inStream, Context.NESTED);
+    }
     long size = VarInt.decodeLong(inStream);
     return valueCoder.decode(ByteStreams.limit(inStream, size), Context.OUTER);
   }
