@@ -58,7 +58,7 @@ require (
 	golang.org/x/net v0.63.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 	google.golang.org/api v0.317.0
 	google.golang.org/genproto v0.0.0-20261123191846-1e707ab9fbc2 // indirect
