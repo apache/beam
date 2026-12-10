@@ -33,6 +33,11 @@ export interface CheckRunSummary {
   completionTime: string | null;
 }
 
+const EXCLUDED_EXACT_CHECK_NAMES = new Set([
+  // Job name emitted by .github/workflows/pr_signal.yml (workflow name "PR Signal").
+  "signal",
+]);
+
 const EXCLUDED_CHECK_SUBSTRINGS = [
   "codecov",
   "process-pr-update",
@@ -60,6 +65,7 @@ const DETERMINISTIC_LINT_PATTERNS = [
   /\bcheckstyle\b/i,
   /\bgha\b/i,
   /\bmypy\b/i,
+  /\bpyrefly\b/i,
   /\bpylint\b/i,
   /\byapf\b/i,
   /\bruff\b/i,
@@ -202,7 +208,10 @@ async function getChecksByName(
 // Returns checks we should exclude because they are flaky, meta/bot checks, or
 // gated separately (such as Gemini code review via ready-for-human).
 export function shouldExcludeCheck(check: { name: string }): boolean {
-  const name = (check?.name || "").toLowerCase();
+  const name = (check?.name || "").trim().toLowerCase();
+  if (EXCLUDED_EXACT_CHECK_NAMES.has(name)) {
+    return true;
+  }
   return EXCLUDED_CHECK_SUBSTRINGS.some(
     (excluded) => name.indexOf(excluded) !== -1
   );

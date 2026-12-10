@@ -228,6 +228,16 @@ scenario you tested and why the code prevents it:
      `CoderException`), JSON libraries dropping `null` map values or decoding
      untyped numbers as `BigDecimal`, shallow mutable field aliasing, and
      avoidable throwaway wrapper allocations in hot `decode()` paths.
+   - **Parser/serializer and implementation rewrites:** When replacing an
+     AST/tree-based parser or helper with a streaming or specialized
+     implementation (e.g., `JsonNode` to `JsonParser`), compare every
+     acceptance branch of the old implementation line-by-line against the new
+     one for unintentionally tightened rules (such as dropping an `isDouble()`
+     fast-path and rejecting valid high-precision floats via `BigDecimal`
+     round-tripping, or narrowing `canConvertToInt()`/`canConvertToLong()` to
+     strict `NumberType.INT`/`LONG` and breaking `treeToValue`/`convertValue`
+     on widened numeric nodes), and verify via `grep_search` whether the
+     replaced code path still has callers or became dead code.
 6. **Serialization, wire format & silent update compatibility:**
    - Check wire/coder compatibility across Java/Python/Go and streaming updates.
    - Remember that Java's default `serialVersionUID` and
@@ -280,7 +290,13 @@ scenario you tested and why the code prevents it:
      `InputStream` contracts (`available()`, `mark()`/`reset()`, greedy
      cross-chunk reads vs. short reads); lazy `ElementByteSizeObserver`
      detachment & full reset (`totalSize`, `isLazy`, `scalingFactor`, subclass
-     accumulators); Apache 2.0 license headers on all newly added files (RAT).
+     accumulators); cross-checking newly added third-party imports (including
+     in `:jmh` benchmarks and tests) against the module's `build.gradle` so
+     undeclared transitive dependencies do not fail
+     `:analyzeClassesDependencies` (`usedUndeclaredArtifacts`); flagging
+     replaced package-private helpers or code paths that now have zero
+     remaining callers across `repo/`; Apache 2.0 license headers on all newly
+     added files (RAT).
    - **Go SDK:** `.tmpl` vs. generated `.go` consistency and `gofmt`; parameter
      indexing when leading `context.Context` is present (`Param[fn.in[i]]` vs.
      `Param[i]`); nil channels/pointers and goroutine/ticker leaks.

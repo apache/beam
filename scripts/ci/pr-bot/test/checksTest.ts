@@ -130,6 +130,7 @@ describe("checks", function () {
     assert.equal(shouldExcludeCheck({ name: "Gemini Code Review" }), true);
     assert.equal(shouldExcludeCheck({ name: "PostCommit Java" }), true);
     assert.equal(shouldExcludeCheck({ name: "PR Signal" }), true);
+    assert.equal(shouldExcludeCheck({ name: "signal" }), true);
     assert.equal(shouldExcludeCheck({ name: "PreCommit RAT" }), false);
     assert.equal(shouldExcludeCheck({ name: "PreCommit Python" }), false);
   });
@@ -139,6 +140,7 @@ describe("checks", function () {
     assert.equal(isDeterministicLintWorkflow("PreCommit Whitespace"), true);
     assert.equal(isDeterministicLintWorkflow("PreCommit Spotless"), true);
     assert.equal(isDeterministicLintWorkflow("PreCommit Python Lint"), true);
+    assert.equal(isDeterministicLintWorkflow("PreCommit Python Pyrefly"), true);
     assert.equal(
       isDeterministicLintWorkflow("PreCommit Python Formatter"),
       true

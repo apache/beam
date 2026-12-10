@@ -23,16 +23,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 import org.junit.ClassRule;
@@ -242,6 +243,27 @@ public class IcebergScanConfigTest {
         .setWatermarkColumn("event_micros")
         .build()
         .validate(table);
+
+    // nanos columns, which need format version 3
+    org.apache.iceberg.Schema nanosSchema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.required(2, "ts_ns", Types.TimestampNanoType.withoutZone()),
+                Types.NestedField.required(3, "tstz_ns", Types.TimestampNanoType.withZone())),
+            ImmutableSet.of(1));
+    TableIdentifier nanosId = uniqueTableId();
+    Table nanosTable =
+        warehouse.createTable(
+            nanosId, nanosSchema, null, ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    for (String column : ImmutableList.of("ts_ns", "tstz_ns")) {
+      scanConfigBuilder(nanosId, nanosSchema)
+          .setUseCdc(true)
+          .setKeepFields(ImmutableList.of("id", column))
+          .setWatermarkColumn(column)
+          .build()
+          .validate(nanosTable);
+    }
   }
 
   @Test

@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.core.triggers;
 
+import com.google.common.base.Joiner;
+import com.google.common.base.MoreObjects;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
@@ -27,8 +29,6 @@ import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.transforms.windowing.WindowFn;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
 import org.joda.time.Instant;

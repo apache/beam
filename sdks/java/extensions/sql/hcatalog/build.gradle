@@ -41,7 +41,7 @@ dependencies {
   implementation project(":sdks:java:extensions:sql")
   implementation project(":sdks:java:io:hcatalog")
   implementation project(":sdks:java:core")
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   testImplementation library.java.junit
   testImplementation project(":sdks:java:io:hcatalog").sourceSets.test.output
   // Needed for HCatalogTableProvider tests,

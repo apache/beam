@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.gcp.spanner.changestreams.model;
 
 import com.google.cloud.Timestamp;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.Serializable;
 import java.util.Objects;
 import javax.annotation.Nullable;
@@ -25,7 +26,6 @@ import org.apache.avro.reflect.AvroEncode;
 import org.apache.beam.sdk.coders.DefaultCoder;
 import org.apache.beam.sdk.extensions.avro.coders.AvroCoder;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.encoder.TimestampEncoding;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /** Holds internal execution metrics / metadata for the processed {@link ChangeStreamRecord}. */
 @SuppressWarnings({

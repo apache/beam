@@ -17,6 +17,7 @@
  */
 package org.apache.beam.it.common.utils;
 
+import com.google.common.base.CaseFormat;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -28,7 +29,6 @@ import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.PipelineRunner;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.apache.commons.lang3.RandomStringUtils;
 
 /** Utilities to make working with Dataflow easier. */

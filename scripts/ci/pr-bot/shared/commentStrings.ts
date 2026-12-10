@@ -226,5 +226,3 @@ export function awaitingAutomatedReview(): string {
     `Please address the Critical/High findings posted by the automated review and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
   );
 }
-
-
