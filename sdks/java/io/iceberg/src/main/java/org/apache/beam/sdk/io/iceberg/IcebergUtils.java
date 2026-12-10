@@ -197,7 +197,8 @@ public class IcebergUtils {
       case DECIMAL:
         return Schema.FieldType.DECIMAL;
       case UNKNOWN:
-        return Schema.FieldType.logicalType(new NullType());
+        // always nullable, also as a list element or map value
+        return Schema.FieldType.logicalType(new NullType()).withNullable(true);
       case STRUCT:
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));

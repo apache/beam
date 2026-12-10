@@ -548,12 +548,25 @@ public class IcebergUtilsTest {
       Row nullRow = Row.withSchema(beamSchema).addValue(null).build();
       assertNull(IcebergUtils.beamRowToIcebergRecord(icebergSchema, nullRow).getField("v"));
 
-      // the column maps to a nullable NullType field, and back
+      // the column maps to a nullable NullType field and back, also inside a list or a map
+      Schema.FieldType nullType = Schema.FieldType.logicalType(new NullType()).withNullable(true);
       Schema nullTypeSchema =
-          Schema.of(Schema.Field.nullable("v", Schema.FieldType.logicalType(new NullType())));
-      assertEquals(nullTypeSchema, IcebergUtils.icebergSchemaToBeamSchema(icebergSchema));
+          Schema.builder()
+              .addNullableField("v", nullType)
+              .addNullableField("l", Schema.FieldType.array(nullType))
+              .addNullableField("m", Schema.FieldType.map(Schema.FieldType.STRING, nullType))
+              .build();
+      org.apache.iceberg.Schema unknownSchema =
+          new org.apache.iceberg.Schema(
+              optional(1, "v", Types.UnknownType.get()),
+              optional(2, "l", Types.ListType.ofOptional(4, Types.UnknownType.get())),
+              optional(
+                  3,
+                  "m",
+                  Types.MapType.ofOptional(5, 6, Types.StringType.get(), Types.UnknownType.get())));
+      assertEquals(nullTypeSchema, IcebergUtils.icebergSchemaToBeamSchema(unknownSchema));
       assertEquals(
-          icebergSchema.asStruct(),
+          unknownSchema.asStruct(),
           IcebergUtils.beamSchemaToIcebergSchema(nullTypeSchema).asStruct());
     }
 
