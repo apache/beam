@@ -26,6 +26,9 @@ import com.google.api.services.bigquery.model.Table;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.api.services.bigquery.model.TimePartitioning;
+import com.google.common.base.Strings;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -39,9 +42,6 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollectionView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +68,7 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
   private final BigQueryServices bqServices;
   private final PCollectionView<String> zeroLoadJobIdPrefixView;
   private final @Nullable ValueProvider<String> loadJobProjectId;
+  private final @Nullable ValueProvider<String> loadJobReservation;
   private transient @Nullable DatasetService datasetService;
   private final int maxRetryJobs;
   private final @Nullable String kmsKey;
@@ -99,7 +100,32 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
       @Nullable String kmsKey,
       Set<BigQueryIO.Write.SchemaUpdateOption> schemaUpdateOptions,
       DynamicDestinations<?, DestinationT> dynamicDestinations) {
+    this(
+        bqServices,
+        zeroLoadJobIdPrefixView,
+        loadJobProjectId,
+        null,
+        writeDisposition,
+        createDisposition,
+        maxRetryJobs,
+        kmsKey,
+        schemaUpdateOptions,
+        dynamicDestinations);
+  }
+
+  UpdateSchemaDestination(
+      BigQueryServices bqServices,
+      PCollectionView<String> zeroLoadJobIdPrefixView,
+      @Nullable ValueProvider<String> loadJobProjectId,
+      @Nullable ValueProvider<String> loadJobReservation,
+      BigQueryIO.Write.WriteDisposition writeDisposition,
+      BigQueryIO.Write.CreateDisposition createDisposition,
+      int maxRetryJobs,
+      @Nullable String kmsKey,
+      Set<BigQueryIO.Write.SchemaUpdateOption> schemaUpdateOptions,
+      DynamicDestinations<?, DestinationT> dynamicDestinations) {
     this.loadJobProjectId = loadJobProjectId;
+    this.loadJobReservation = loadJobReservation;
     this.zeroLoadJobIdPrefixView = zeroLoadJobIdPrefixView;
     this.bqServices = bqServices;
     this.maxRetryJobs = maxRetryJobs;
@@ -302,6 +328,10 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
     String bqLocation =
         BigQueryHelpers.getDatasetLocation(
             datasetService, tableReference.getProjectId(), tableReference.getDatasetId());
+    String reservation = loadJobReservation == null ? null : loadJobReservation.get();
+    if (reservation != null && reservation.isEmpty()) {
+      throw new IllegalArgumentException("loadJobReservation cannot be empty");
+    }
 
     BigQueryHelpers.PendingJob retryJob =
         new BigQueryHelpers.PendingJob(
@@ -318,8 +348,12 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
                   jobRef,
                   jobId.getRetryIndex());
               try {
-                jobService.startLoadJob(
-                    jobRef, loadConfig, new ByteArrayContent("text/plain", new byte[0]));
+                ByteArrayContent content = new ByteArrayContent("text/plain", new byte[0]);
+                if (reservation == null) {
+                  jobService.startLoadJob(jobRef, loadConfig, content);
+                } else {
+                  jobService.startLoadJob(jobRef, loadConfig, content, reservation);
+                }
               } catch (IOException | InterruptedException e) {
                 LOG.warn("Schema update load job {} failed with {}", jobRef, e.toString());
                 throw new RuntimeException(e);

@@ -86,9 +86,12 @@ class _FakeClient:
     return False
 
 
-def _record_start_process(commands, procs=None):
-  def start_process(cmd):
+def _record_start_process(commands, procs=None, envs=None):
+  def start_process(cmd, env=None):
     commands.append(list(cmd))
+    if envs is not None:
+      # None means the subprocess inherits os.environ.
+      envs.append(dict(os.environ if env is None else env))
     proc = _FakeProcess()
     if procs is not None:
       procs.append(proc)
@@ -126,7 +129,78 @@ class _RecordingChatHandler(vllm_inference.VLLMChatModelHandler):
     ]
 
 
+def _flag_values(cmd, flag):
+  return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
+
+
 class VLLMInferenceTest(unittest.TestCase):
+  def _start_server(self, env=None, **handler_kwargs):
+    """Loads a handler with stubbed processes; returns (commands, envs)."""
+    commands, envs = [], []
+    with (
+        mock.patch.dict(os.environ,
+                        {'ETCD_ENDPOINTS': 'http://127.0.0.1:2379'}),
+        mock.patch.object(vllm_inference,
+                          'start_process',
+                          _record_start_process(commands, envs=envs)),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          return_value=_FakeClient()),
+        mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
+    ):
+      for var in ('DYN_TCP_RPC_HOST',
+                  'DYN_TCP_RESPONSE_STREAM_HOST',
+                  'GLOO_SOCKET_IFNAME'):
+        os.environ.pop(var, None)
+      os.environ.update(env or {})
+      vllm_inference.VLLMCompletionsModelHandler(
+          model_name='test-model', **handler_kwargs).load_model()
+    return commands, envs
+
+  def test_native_vllm_server_host(self):
+    for name, kwargs, expected in [
+        ('default', {}, '127.0.0.1'),
+        # Regression guard: user value wins.
+        ('override', {'host': '0.0.0.0'}, '0.0.0.0'),
+    ]:
+      with self.subTest(name):
+        commands, _ = self._start_server(vllm_server_kwargs=kwargs)
+        self.assertEqual([expected], _flag_values(commands[0], '--host'))
+
+  def test_dynamo_frontend_http_host(self):
+    for name, kwargs, expected in [
+        ('default', {}, '127.0.0.1'),
+        # Regression guard: user value wins.
+        ('override', {'http-host': '0.0.0.0'}, '0.0.0.0'),
+    ]:
+      with self.subTest(name):
+        commands, _ = self._start_server(
+            use_dynamo=True, dynamo_frontend_kwargs=kwargs)
+        self.assertIn('dynamo.frontend', commands[0])
+        self.assertEqual([expected], _flag_values(commands[0], '--http-host'))
+
+  def test_server_env_defaults(self):
+    lo_default = 'lo' if sys.platform.startswith('linux') else None
+    for process, use_dynamo, index, module, var, env, expected in [
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RESPONSE_STREAM_HOST', {}, lo_default),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
+        # Regression guard: existing value wins.
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {'DYN_TCP_RPC_HOST': 'custom'}, 'custom'),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
+        ('native server', False, 0, 'vllm.entrypoints.openai.api_server',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
+    ]:
+      with self.subTest(process=process, var=var, env=env):
+        commands, envs = self._start_server(env=env, use_dynamo=use_dynamo)
+        self.assertIn(module, commands[index])
+        self.assertEqual(expected, envs[index].get(var))
+
   def test_native_vllm_starts_single_server_process(self):
     commands = []
     with (

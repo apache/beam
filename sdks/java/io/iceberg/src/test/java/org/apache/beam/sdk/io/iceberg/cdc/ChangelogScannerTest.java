@@ -26,19 +26,21 @@ import static org.hamcrest.Matchers.empty;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDataFile;
+import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.OutputBuilder;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.AddedRowsScanTask;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.ChangelogScanTask;
@@ -144,7 +146,7 @@ public class ChangelogScannerTest {
   }
 
   @Test
-  public void analyzeFilesUsesLexicographicCompositePrimaryKeyRanges() {
+  public void analyzeFilesUsesLexicographicCompositePrimaryKeyRanges() throws Exception {
     FakeAddedRowsTask insert =
         new FakeAddedRowsTask(
             dataFile(
@@ -182,10 +184,23 @@ public class ChangelogScannerTest {
 
     assertThat(result.unidirectional, contains(farDelete));
     assertThat(result.bidirectional, containsInAnyOrder(insert, overlappingDelete));
-    assertEquals("acct-a", record(result.overlapLower).getField("account").toString());
+    assertEquals("acct-a", record(result.overlapLower).getField("account"));
     assertEquals(5, record(result.overlapLower).getField("sequence"));
-    assertEquals("acct-a", record(result.overlapUpper).getField("account").toString());
+    assertEquals("acct-a", record(result.overlapUpper).getField("account"));
     assertEquals(8, record(result.overlapUpper).getField("sequence"));
+
+    // the bounds travel to the resolvers in the descriptor
+    org.apache.beam.sdk.schemas.Schema idBeamSchema =
+        IcebergUtils.icebergSchemaToBeamSchema(COMPOSITE_RECORD_ID_SCHEMA);
+    ChangelogDescriptor descriptor =
+        ChangelogDescriptor.builder()
+            .setTableIdentifierString("default.table")
+            .setSnapshotSequenceNumber(1L)
+            .setCommitSnapshotId(1L)
+            .setOverlapLower(result.overlapLowerRow(idBeamSchema))
+            .setOverlapUpper(result.overlapUpperRow(idBeamSchema))
+            .build();
+    CoderProperties.coderDecodeEncodeEqual(ChangelogDescriptor.coder(idBeamSchema), descriptor);
   }
 
   @Test
