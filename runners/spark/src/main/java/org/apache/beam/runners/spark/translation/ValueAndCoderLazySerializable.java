@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.spark.translation;
 
+import com.google.common.base.Throwables;
+import com.google.common.io.ByteStreams;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -28,8 +30,6 @@ import java.io.Serializable;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
 /**
  * A holder object that lets you serialize an element with a Coder with minimal wasted space.
@@ -92,6 +92,26 @@ public final class ValueAndCoderLazySerializable<T> implements Serializable {
     }
   }
 
+  static <T> int computeBufferSize(T value, Coder<T> coder) {
+    int bufferSize = 1024;
+    if (coder.isRegisterByteSizeObserverCheap(value)) {
+      try {
+        ByteSizeObserver observer = new ByteSizeObserver();
+        coder.registerByteSizeObserver(value, observer);
+        if (!observer.getIsLazy()) {
+          observer.advance();
+          if (observer.observedSize > 0) {
+            bufferSize = (int) Math.min(observer.observedSize, Integer.MAX_VALUE - 8);
+          }
+        }
+      } catch (Exception e) {
+        Throwables.throwIfUnchecked(e);
+        throw new RuntimeException(e);
+      }
+    }
+    return bufferSize;
+  }
+
   void writeCommon(OutputStream out) throws IOException {
     if (!(coderOrBytes instanceof Coder)) {
       byte[] bytes = (byte[]) coderOrBytes;
@@ -100,17 +120,7 @@ public final class ValueAndCoderLazySerializable<T> implements Serializable {
     } else {
       @SuppressWarnings("unchecked")
       Coder<T> coder = (Coder<T>) coderOrBytes;
-      int bufferSize = 1024;
-      if (coder.isRegisterByteSizeObserverCheap(value)) {
-        try {
-          ByteSizeObserver observer = new ByteSizeObserver();
-          coder.registerByteSizeObserver(value, observer);
-          bufferSize = (int) observer.observedSize;
-        } catch (Exception e) {
-          Throwables.throwIfUnchecked(e);
-          throw new RuntimeException(e);
-        }
-      }
+      int bufferSize = computeBufferSize(value, coder);
 
       ByteArrayOutputStream bytes = new ByteArrayOutputStream(bufferSize);
       try {

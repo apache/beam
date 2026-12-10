@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This workflow triages pull requests and applies path-based and size labels.
-# Triggered immediately via workflow_run after "PR Signal" completes for approved/committer
-# PRs, and on a 15-minute schedule catch-up sweep for external fork PRs awaiting approval.
+# This workflow triages pull requests and applies path-based labels.
+# Triggered via workflow_run after "PR Signal" completes (auto-approved every
+# 5 minutes for external fork PRs by approve_pr_signal.yml).
 
 name: LabelPrs
 
@@ -23,28 +23,33 @@ on:
   workflow_run:
     workflows: ["PR Signal"]
     types: [completed]
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Optional PR number to label (if omitted, labels recently updated open PRs)'
-        required: false
-        type: string
+        description: 'Pull Request number to label'
+        required: true
+        type: number
 
 permissions: {}
 
 concurrency:
-  group: pr-bot-labels-${{ github.event.workflow_run.head_sha || inputs.pr_number || 'schedule' }}
+  group: pr-bot-labels-${{ github.event.workflow_run && format('{0}:{1}', github.event.workflow_run.head_repository.full_name || github.event.workflow_run.head_sha, github.event.workflow_run.head_branch) || inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
   label:
     if: >-
       github.repository == 'apache/beam' &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+      (
+        github.event_name != 'workflow_run' ||
+        (
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
@@ -58,37 +63,31 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Resolve target PR numbers
-        id: resolve-prs
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
         uses: actions/github-script@v9
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          INPUT_PR: ${{ inputs.pr_number }}
         with:
           retries: 3
           script: |
             const path = require('path');
-            const resolvePrs = require(path.resolve('.test-infra/actions/resolve_labeler_prs.js'));
-            await resolvePrs({ github, context, core });
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
 
       - name: Apply path-based labels
-        if: steps.resolve-prs.outputs.pr_numbers != ''
+        if: (steps.signal.outputs.pr_number || inputs.pr_number) != ''
         uses: actions/labeler@v4
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
           configuration-path: '.github/autolabeler.yml'
           sync-labels: true # Remove labels when matching files are reverted
-          pr-number: ${{ steps.resolve-prs.outputs.pr_numbers }}
-
-      - name: Assign labels based on the PR's size
-        if: steps.resolve-prs.outputs.pr_numbers != ''
-        uses: actions/github-script@v9
-        env:
-          PR_NUMBERS: ${{ steps.resolve-prs.outputs.pr_numbers }}
-        with:
-          retries: 3
-          script: |
-            const path = require('path');
-            const assignSizeLabels = require(path.resolve('.test-infra/actions/assign_pr_size_labels.js'));
-            await assignSizeLabels({ github, context, core });
+          pr-number: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}

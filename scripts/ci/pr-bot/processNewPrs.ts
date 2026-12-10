@@ -514,10 +514,6 @@ export async function processPull(
         await requestPrReviewers(pull.number, [chosenCommitter]);
         await nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
-        if (pull.head?.sha) {
-          prState.lastHeadSha = pull.head.sha;
-        }
-        prState.lastActionAt = nowMs;
 
         // Persist state
         await stateClient.writePrState(pull.number, prState);
@@ -733,10 +729,6 @@ export async function processPull(
   prState.reviewersAssignedAt = nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
-  if (pull.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = nowMs;
 
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);

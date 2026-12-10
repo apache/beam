@@ -104,6 +104,9 @@ fallbackReviewers:
   - kennknowles
   - shunping
   - tvalentyn
+  - ahmedabu98
+  - claudevdm
+  - derrickaw
 # Trusted external contributors who share committer pr-bot privileges
 # (e.g., direct reviewer requests and reviewer override commands).
 # Keep in sync with .asf.yaml creation_cap bypass_users where appropriate.
@@ -127,4 +130,3 @@ rateLimit:
   maxReviewsPerWindow: 10
   windowDays: 10
   reviewerOverrides: {}
-

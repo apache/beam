@@ -35,7 +35,6 @@ export const NO_MATCHING_LABEL = "no-matching-label";
 export const REASSIGNED_REVIEWERS_LABEL = "reassigned-reviewers";
 export const AWAITING_TRIAGE_LABEL = "awaiting triage";
 export const NEXT_ACTION_REVIEWERS_LABEL = "Next Action: Reviewers";
-export const NEXT_ACTION_AUTHOR_LABEL = "Next Action: Author";
 export const READY_FOR_HUMAN_LABEL = "ready-for-human";
 export const NEEDS_ATTESTATION_LABEL = "needs-author-attestation";
 export const PENDING_REVIEW_QUEUE_LABEL = "pending-review-queue";

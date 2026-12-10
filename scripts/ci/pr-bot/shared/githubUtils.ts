@@ -261,8 +261,50 @@ export function getPullAuthorFromPayload(payload: any) {
   return payload.issue?.user?.login || payload.pull_request?.user?.login;
 }
 
-export function getPullNumberFromPayload(payload: any) {
-  return payload.issue?.number || payload.pull_request?.number;
+export function getPullNumberFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
+  const fromPayload = payload?.issue?.number || payload?.pull_request?.number;
+  if (fromPayload) {
+    return Number(fromPayload);
+  }
+  const fromEnv = env["PR_SIGNAL_PR_NUMBER"]?.trim();
+  if (fromEnv && /^\d+$/.test(fromEnv)) {
+    const parsed = Number(fromEnv);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function getPrActionFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const fromEnv = env["PR_SIGNAL_ACTION"]?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  // On workflow_run events, payload.action is "completed" rather than a PR action.
+  if (payload?.workflow_run) {
+    return undefined;
+  }
+  return payload?.action;
+}
+
+export function getRequestedReviewerFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): { login: string; type?: string } | undefined {
+  if (payload?.requested_reviewer?.login) {
+    return payload.requested_reviewer;
+  }
+  const login = env["PR_SIGNAL_REQUESTED_REVIEWER_LOGIN"]?.trim();
+  if (!login) {
+    return undefined;
+  }
+  const type = env["PR_SIGNAL_REQUESTED_REVIEWER_TYPE"]?.trim();
+  return type ? { login, type } : { login };
 }
 
 function removeNextActionLabel(existingLabels: Label[]): string[] {

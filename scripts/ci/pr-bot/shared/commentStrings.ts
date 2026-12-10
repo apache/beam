@@ -240,6 +240,3 @@ export function queuedForReview(
     `and will be assigned automatically in priority and FIFO order as soon as reviewer capacity opens up.`
   );
 }
-
-
-
