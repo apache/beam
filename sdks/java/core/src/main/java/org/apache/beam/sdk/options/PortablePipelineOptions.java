@@ -52,9 +52,9 @@ public interface PortablePipelineOptions extends PipelineOptions, FileStagingOpt
   @Description(
       "Set environment configuration for running the user code.\n"
           + " For DOCKER: Url for the docker image.\n"
-          + " For PROCESS: json of the form "
-          + "{\"os\": \"<OS>\", \"arch\": \"<ARCHITECTURE>\", \"command\": \"<process to execute>\", "
-          + "\"env\":{\"<Environment variables 1>\": \"<ENV_VAL>\"} }. "
+          + " For PROCESS: json of the form {\"os\": \"<OS>\", \"arch\": \"<ARCHITECTURE>\", "
+          + "\"command\": \"<process to execute>\", \"env\":{\"<Environment variables 1>\": "
+          + "\"<ENV_VAL>\"} }."
           + "All fields in the json are optional except command.")
   @Nullable String getDefaultEnvironmentConfig();
 
@@ -82,7 +82,10 @@ public interface PortablePipelineOptions extends PipelineOptions, FileStagingOpt
   void setEnvironmentExpirationMillis(int environmentExpirationMillis);
 
   @Description(
-      "Specifies if bundles should be distributed to the next available free SDK worker. By default SDK workers are pinned to runner tasks for the duration of the pipeline. This option can help for pipelines with long and skewed bundle execution times to increase throughput and improve worker utilization.")
+      "Specifies if bundles should be distributed to the next available free SDK worker. By "
+          + "default SDK workers are pinned to runner tasks for the duration of the pipeline. This "
+          + "option can help for pipelines with long and skewed bundle execution times to increase "
+          + "throughput and improve worker utilization.")
   @Default.Boolean(false)
   boolean getLoadBalanceBundles();
 
@@ -94,11 +97,19 @@ public interface PortablePipelineOptions extends PipelineOptions, FileStagingOpt
   void setOutputExecutablePath(String outputExecutablePath);
 
   @Description(
-      "Options for configuring the default environment of portable workers. This environment will be used for all executable stages except for external transforms. Recognized options depend on the value of defaultEnvironmentType:\n"
-          + "DOCKER: docker_container_image (optional), e.g. 'apache/beam_java21_sdk:latest'. If unset, will default to the latest official release of the Beam Java SDK corresponding to your Java runtime version (11, 17 or 21).\n"
+      "Options for configuring the default environment of portable workers. This "
+          + "environment will be used for all executable stages except for external transforms. "
+          + "Recognized options depend on the value of defaultEnvironmentType:\n"
+          + "DOCKER: docker_container_image (optional), e.g. 'apache/beam_java21_sdk:latest'. If "
+          + "unset, will default to the latest official release of the Beam Java SDK "
+          + "corresponding to your Java runtime version (11, 17 or 21).\n"
           + "EXTERNAL: external_service_address (required), e.g. 'localhost:50000'\n"
-          + "PROCESS: process_command (required), process_variables (optional). process_command must be the location of an executable file that starts a Beam SDK worker. process_variables is a comma-separated list of environment variable assignments which will be set before running the process, e.g. 'FOO=a,BAR=b'\n\n"
-          + "environmentOptions and defaultEnvironmentConfig are mutually exclusive. Prefer environmentOptions.")
+          + "PROCESS: process_command (required), process_variables (optional). "
+          + "process_command must be the location of an executable file that starts a Beam SDK "
+          + "worker. process_variables is a comma-separated list of environment variable "
+          + "assignments which will be set before running the process, e.g. 'FOO=a,BAR=b'\n\n"
+          + "environmentOptions and defaultEnvironmentConfig are mutually exclusive. Prefer "
+          + "environmentOptions.")
   List<String> getEnvironmentOptions();
 
   void setEnvironmentOptions(List<String> value);
