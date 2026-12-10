@@ -24,23 +24,56 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.google.api.services.bigquery.model.Clustering;
+import com.google.api.services.bigquery.model.Table;
+import com.google.api.services.bigquery.model.TableFieldSchema;
+import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
+import com.google.api.services.bigquery.model.TableSchema;
+import com.google.api.services.bigquery.model.TimePartitioning;
+import com.google.cloud.bigquery.storage.v1.AppendRowsRequest.MissingValueInterpretation;
+import com.google.cloud.bigquery.storage.v1.DataFormat;
+import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.apache.avro.SchemaBuilder;
+import org.apache.beam.model.pipeline.v1.ExternalTransforms;
+import org.apache.beam.model.pipeline.v1.RunnerApi;
+import org.apache.beam.model.pipeline.v1.SchemaApi;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.extensions.protobuf.Proto3SchemaMessages;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.QueryPriority;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.SchemaUpdateOption;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.WriteDisposition;
+import org.apache.beam.sdk.io.gcp.testing.FakeBigQueryServices;
+import org.apache.beam.sdk.io.gcp.testing.FakeDatasetService;
+import org.apache.beam.sdk.io.gcp.testing.FakeJobService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.options.ValueProvider;
+import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableFunction;
+import org.apache.beam.sdk.util.construction.BeamUrns;
+import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TypeDescriptor;
+import org.apache.beam.sdk.values.ValueInSingleWindow;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.junit.Test;
 
 public class BigQueryIOTranslationTest {
@@ -190,6 +223,61 @@ public class BigQueryIOTranslationTest {
     @Override
     public Object apply(SchemaAndRecord input) {
       return null;
+    }
+  }
+
+  static class DummyAvroSchemaFactory
+      implements SerializableFunction<TableSchema, org.apache.avro.Schema> {
+    @Override
+    public org.apache.avro.Schema apply(TableSchema input) {
+      return SchemaBuilder.record("dummy").fields().endRecord();
+    }
+  }
+
+  static class DummyDeterministicRecordIdFn implements SerializableFunction<TableRow, String> {
+    @Override
+    public String apply(TableRow input) {
+      return "id";
+    }
+  }
+
+  static class DummyRowMutationInfoFn
+      implements SerializableFunction<TableRow, RowMutationInformation> {
+    @Override
+    public RowMutationInformation apply(TableRow input) {
+      return RowMutationInformation.of(RowMutationInformation.MutationType.UPSERT, 1L);
+    }
+  }
+
+  static class DummyFormatFn implements SerializableFunction<TableRow, TableRow> {
+    @Override
+    public TableRow apply(TableRow input) {
+      return input;
+    }
+  }
+
+  static class DummyTableFn<T>
+      implements SerializableFunction<ValueInSingleWindow<T>, TableDestination> {
+    @Override
+    public TableDestination apply(ValueInSingleWindow<T> input) {
+      return new TableDestination("p:d.t", "desc");
+    }
+  }
+
+  static class DummyDynamicDestinations extends DynamicDestinations<TableRow, String> {
+    @Override
+    public String getDestination(ValueInSingleWindow<TableRow> element) {
+      return "dest";
+    }
+
+    @Override
+    public TableDestination getTable(String destination) {
+      return new TableDestination("p:d.t", "desc");
+    }
+
+    @Override
+    public TableSchema getSchema(String destination) {
+      return new TableSchema();
     }
   }
 
@@ -466,5 +554,540 @@ public class BigQueryIOTranslationTest {
 
     assertEquals(
         TimestampPrecision.PICOS, readTransformFromRow.getDirectReadPicosTimestampPrecision());
+  }
+
+  @Test
+  public void testReCreateReadTransformWithSchemaAndSelectedFields() {
+    BigQueryIO.TypedRead<TableRow> readTransform =
+        BigQueryIO.readTableRowsWithSchema()
+            .from("dummyproject:dummydataset.dummytable")
+            .withMethod(TypedRead.Method.DIRECT_READ)
+            .withFormat(DataFormat.ARROW)
+            .withSelectedFields(Arrays.asList("col1", "col2"))
+            .withRowRestriction("col1 > 5")
+            .withKmsKey("dummykmskey")
+            .withoutValidation()
+            .useAvroLogicalTypes()
+            .withDirectReadPicosTimestampPrecision(TimestampPrecision.PICOS);
+
+    BigQueryIOTranslation.BigQueryIOReadTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator();
+    Row row = translator.toConfigRow(readTransform);
+    assertNotNull(row.getBytes("from_beam_row_fn"));
+    assertNotNull(row.getBytes("to_beam_row_fn"));
+    assertEquals(
+        Arrays.asList("col1", "col2"), ImmutableList.copyOf(row.getArray("selected_fields")));
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.TypedRead<TableRow> restored =
+        (BigQueryIO.TypedRead<TableRow>) translator.fromConfigRow(row, options);
+
+    assertNotNull(restored.getFromBeamRowFn());
+    assertNotNull(restored.getToBeamRowFn());
+    assertEquals(TypeDescriptor.of(TableRow.class), restored.getTypeDescriptor());
+    assertNotNull(restored.getCoder());
+    assertEquals(DataFormat.ARROW, restored.getFormat());
+    assertEquals(Arrays.asList("col1", "col2"), restored.getSelectedFields().get());
+    for (String field : restored.getSelectedFields().get()) {
+      assertNotNull(field);
+    }
+    assertEquals("col1 > 5", restored.getRowRestriction().get());
+    assertEquals("dummykmskey", restored.getKmsKey());
+    assertFalse(restored.getValidate());
+    assertTrue(restored.getUseAvroLogicalTypes());
+    assertEquals(TimestampPrecision.PICOS, restored.getDirectReadPicosTimestampPrecision());
+  }
+
+  @Test
+  public void testReCreateReadTransformFromRowQueryAllQueryFields() {
+    BigQueryIO.TypedRead<?> readTransform =
+        BigQueryIO.read(new DummyParseFn())
+            .fromQuery("SELECT * FROM dummy")
+            .usingStandardSql()
+            .withoutResultFlattening()
+            .withQueryPriority(QueryPriority.INTERACTIVE)
+            .withQueryLocation("US")
+            .withQueryTempProjectAndDataset("temp_project", "temp_dataset")
+            .withKmsKey("dummykmskey");
+
+    BigQueryIOTranslation.BigQueryIOReadTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator();
+    Row row = translator.toConfigRow(readTransform);
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.TypedRead<?> restored = translator.fromConfigRow(row, options);
+
+    assertEquals("SELECT * FROM dummy", restored.getQuery().get());
+    assertFalse(restored.getUseLegacySql());
+    assertFalse(restored.getFlattenResults());
+    assertEquals(QueryPriority.INTERACTIVE, restored.getQueryPriority());
+    assertEquals("US", restored.getQueryLocation());
+    assertEquals("temp_project", restored.getQueryTempProject());
+    assertEquals("temp_dataset", restored.getQueryTempDataset());
+    assertEquals("dummykmskey", restored.getKmsKey());
+  }
+
+  @Test
+  public void testReadOldReadConfigWithLegacyFromBeamRowFnSchemaAndMissingTimestampPrecision() {
+    BigQueryIOTranslation.BigQueryIOReadTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator();
+    Row row =
+        translator.toConfigRow(
+            BigQueryIO.readTableRows().from("dummyproject:dummydataset.dummytable"));
+
+    Schema.Builder oldSchemaBuilder = Schema.builder();
+    Map<String, Object> values = new HashMap<>();
+    for (Schema.Field field : row.getSchema().getFields()) {
+      if (field.getName().equals("direct_read_picos_timestamp_precision")) {
+        continue;
+      }
+      if (field.getName().equals("from_beam_row_fn")) {
+        oldSchemaBuilder.addNullableStringField("from_beam_row_fn");
+        values.put("from_beam_row_fn", null);
+      } else {
+        oldSchemaBuilder.addField(field);
+        values.put(field.getName(), row.getValue(field.getName()));
+      }
+    }
+    Row oldRow = Row.withSchema(oldSchemaBuilder.build()).withFieldValues(values).build();
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.TypedRead<?> restored = translator.fromConfigRow(oldRow, options);
+    assertNull(restored.getFromBeamRowFn());
+    assertNull(restored.getDirectReadPicosTimestampPrecision());
+  }
+
+  @Test
+  public void testReCreateWriteTransformFromRowAllFixedAndExtendedFields() {
+    TimePartitioning timePartitioning = new TimePartitioning().setType("DAY").setField("ts");
+    Clustering clustering = new Clustering().setFields(Arrays.asList("a", "b"));
+    TableSchema tableSchema =
+        new TableSchema()
+            .setFields(ImmutableList.of(new TableFieldSchema().setName("col1").setType("STRING")));
+    Map<String, String> bigLakeConfig =
+        ImmutableMap.of("connectionId", "my-conn", "storageUri", "gs://my-bucket/path");
+
+    BigQueryIO.Write<TableRow> writeTransform =
+        BigQueryIO.writeTableRows()
+            .to("dummyproject:dummydataset.dummytable")
+            .withSchema(tableSchema)
+            .withTimePartitioning(timePartitioning)
+            .withClustering(clustering)
+            .withCreateDisposition(CreateDisposition.CREATE_IF_NEEDED)
+            .withWriteDisposition(WriteDisposition.WRITE_APPEND)
+            .withSchemaUpdateOptions(ImmutableSet.of(SchemaUpdateOption.ALLOW_FIELD_ADDITION))
+            .withTableDescription("my table description")
+            .withBigLakeConfiguration(bigLakeConfig)
+            .withoutValidation()
+            .withMaxFilesPerBundle(10)
+            .withMaxFileSize(1024L)
+            .withNumFileShards(4)
+            .withNumStorageWriteApiStreams(8)
+            .withPropagateSuccessfulStorageApiWrites(Predicates.alwaysTrue())
+            .withMaxFilesPerPartition(50)
+            .withMaxBytesPerPartition(2048L)
+            .withTriggeringFrequency(org.joda.time.Duration.standardSeconds(30))
+            .withMethod(Write.Method.FILE_LOADS)
+            .withLoadJobProjectId("my-load-project")
+            .withLoadJobReservation("projects/p/locations/us/reservations/r")
+            .withFailedInsertRetryPolicy(InsertRetryPolicy.retryTransientErrors())
+            .withCustomGcsTempLocation(StaticValueProvider.of("gs://my-bucket/temp"))
+            .withExtendedErrorInfo()
+            .skipInvalidRows()
+            .ignoreUnknownValues()
+            .ignoreInsertIds()
+            .withMaxRetryJobs(5)
+            .withKmsKey("dummykmskey")
+            .withPrimaryKey(Arrays.asList("pk1", "pk2"))
+            .withDefaultMissingValueInterpretation(MissingValueInterpretation.NULL_VALUE)
+            .optimizedWrites()
+            .useBeamSchema()
+            .withAutoSharding()
+            .withSuccessfulInsertsPropagation(false)
+            .withAutoSchemaUpdateConsistent(true, org.joda.time.Duration.standardSeconds(15))
+            .withDirectWriteProtos(false)
+            .useAvroLogicalTypes()
+            .withAvroSchemaFactory(new DummyAvroSchemaFactory())
+            .withDeterministicRecordIdFn(new DummyDeterministicRecordIdFn())
+            .withFormatRecordOnFailureFunction(new DummyFormatFn())
+            .withWriteTempDataset("my_temp_dataset")
+            .withRowMutationInformationFn(new DummyRowMutationInfoFn());
+
+    BigQueryIOTranslation.BigQueryIOWriteTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator();
+    Row row = translator.toConfigRow(writeTransform);
+
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning), row.getString("json_time_partitioning"));
+    assertEquals("my_temp_dataset", row.getString("write_temp_dataset"));
+    assertEquals("my-load-project", row.getString("load_job_project_id"));
+    assertNotNull(row.getBytes("avro_schema_factory"));
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored = translator.fromConfigRow(row, options);
+
+    assertEquals(BigQueryHelpers.toJsonString(tableSchema), restored.getJsonSchema().get());
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning), restored.getJsonTimePartitioning().get());
+    assertEquals(BigQueryHelpers.toJsonString(clustering), restored.getJsonClustering().get());
+    assertEquals(CreateDisposition.CREATE_IF_NEEDED, restored.getCreateDisposition());
+    assertEquals(WriteDisposition.WRITE_APPEND, restored.getWriteDisposition());
+    assertEquals(
+        ImmutableSet.of(SchemaUpdateOption.ALLOW_FIELD_ADDITION),
+        restored.getSchemaUpdateOptions());
+    assertEquals("my table description", restored.getTableDescription());
+    assertEquals(bigLakeConfig, restored.getBigLakeConfiguration());
+    assertFalse(restored.getValidate());
+    assertEquals(Integer.valueOf(10), restored.getMaxFilesPerBundle());
+    assertEquals(Long.valueOf(1024L), restored.getMaxFileSize());
+    assertEquals(4, restored.getNumFileShards());
+    assertEquals(8, restored.getNumStorageWriteApiStreams());
+    assertTrue(restored.getPropagateSuccessfulStorageApiWrites());
+    assertNotNull(restored.getPropagateSuccessfulStorageApiWritesPredicate());
+    assertEquals(50, restored.getMaxFilesPerPartition());
+    assertEquals(2048L, restored.getMaxBytesPerPartition());
+    assertEquals(org.joda.time.Duration.standardSeconds(30), restored.getTriggeringFrequency());
+    assertEquals(Write.Method.FILE_LOADS, restored.getMethod());
+    assertEquals("my-load-project", restored.getLoadJobProjectId().get());
+    assertEquals("projects/p/locations/us/reservations/r", restored.getLoadJobReservation().get());
+    assertNotNull(restored.getFailedInsertRetryPolicy());
+    assertEquals("gs://my-bucket/temp", restored.getCustomGcsTempLocation().get());
+    assertTrue(restored.getExtendedErrorInfo());
+    assertTrue(restored.getSkipInvalidRows());
+    assertTrue(restored.getIgnoreUnknownValues());
+    assertTrue(restored.getIgnoreInsertIds());
+    assertEquals(Integer.valueOf(5), restored.getMaxRetryJobs());
+    assertEquals("dummykmskey", restored.getKmsKey());
+    assertEquals(Arrays.asList("pk1", "pk2"), restored.getPrimaryKey());
+    for (String pkCol : restored.getPrimaryKey()) {
+      assertNotNull(pkCol);
+    }
+    assertEquals(
+        MissingValueInterpretation.NULL_VALUE, restored.getDefaultMissingValueInterpretation());
+    assertTrue(restored.getOptimizeWrites());
+    assertTrue(restored.getUseBeamSchema());
+    assertTrue(restored.getAutoSharding());
+    assertFalse(restored.getPropagateSuccessful());
+    assertTrue(restored.getAutoSchemaUpdate());
+    assertEquals(
+        org.joda.time.Duration.standardSeconds(15), restored.getAutoSchemaUpdateStrictTimeout());
+    assertFalse(restored.getDirectWriteProtos());
+    assertTrue(restored.getUseAvroLogicalTypes());
+    assertTrue(restored.getAvroSchemaFactory() instanceof DummyAvroSchemaFactory);
+    assertTrue(restored.getDeterministicRecordIdFn() instanceof DummyDeterministicRecordIdFn);
+    assertNotNull(restored.getFormatFunction());
+    assertNotNull(restored.getFormatRecordOnFailureFunction());
+    assertEquals("my_temp_dataset", restored.getWriteTempDataset());
+    assertTrue(restored.getRowMutationInformationFn() instanceof DummyRowMutationInfoFn);
+  }
+
+  @Test
+  public void testReCreateWriteTransformWithJsonTimePartitioning() {
+    String jsonPartitioning = "{\"type\":\"HOUR\",\"field\":\"event_time\"}";
+    BigQueryIO.Write<?> writeTransform =
+        BigQueryIO.write()
+            .to("dummyproject:dummydataset.dummytable")
+            .withJsonTimePartitioning(StaticValueProvider.of(jsonPartitioning));
+
+    BigQueryIOTranslation.BigQueryIOWriteTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator();
+    Row row = translator.toConfigRow(writeTransform);
+    assertEquals(jsonPartitioning, row.getString("json_time_partitioning"));
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored = translator.fromConfigRow(row, options);
+    assertEquals(jsonPartitioning, restored.getJsonTimePartitioning().get());
+  }
+
+  @Test
+  public void testReCreateWriteProtosTransformFromRow() {
+    BigQueryIO.Write<Proto3SchemaMessages.Primitive> writeTransform =
+        BigQueryIO.writeProtos(Proto3SchemaMessages.Primitive.class)
+            .to("dummyproject:dummydataset.dummytable")
+            .withDirectWriteProtos(false);
+
+    BigQueryIOTranslation.BigQueryIOWriteTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator();
+    Row row = translator.toConfigRow(writeTransform);
+    assertNotNull(row.getBytes("write_protos_class"));
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored = translator.fromConfigRow(row, options);
+    assertEquals(Proto3SchemaMessages.Primitive.class, restored.getWriteProtosClass());
+    assertFalse(restored.getDirectWriteProtos());
+  }
+
+  @Test
+  public void testReCreateWriteTransformWithAvroAndTableDestinations() {
+    BigQueryIO.Write<?> avroWrite =
+        BigQueryIO.writeGenericRecords()
+            .to(new DummyTableFn<>())
+            .withAvroSchemaFactory(new DummyAvroSchemaFactory());
+
+    BigQueryIOTranslation.BigQueryIOWriteTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator();
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+
+    Row avroRow = translator.toConfigRow(avroWrite);
+    BigQueryIO.Write<?> restoredAvro = translator.fromConfigRow(avroRow, options);
+    assertNotNull(restoredAvro.getAvroRowWriterFactory());
+    assertTrue(restoredAvro.getAvroSchemaFactory() instanceof DummyAvroSchemaFactory);
+    assertTrue(restoredAvro.getTableFunction() instanceof DummyTableFn);
+
+    BigQueryIO.Write<TableRow> dynWrite =
+        BigQueryIO.writeTableRows().to(new DummyDynamicDestinations());
+    Row dynRow = translator.toConfigRow(dynWrite);
+    BigQueryIO.Write<?> restoredDyn = translator.fromConfigRow(dynRow, options);
+    assertTrue(restoredDyn.getDynamicDestinations() instanceof DummyDynamicDestinations);
+  }
+
+  @Test
+  public void testReadOldWriteConfigWithoutNewerOptionalFields() {
+    BigQueryIOTranslation.BigQueryIOWriteTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator();
+    Row row = translator.toConfigRow(BigQueryIO.write().to("dummyproject:dummydataset.dummytable"));
+    List<String> omittedFields =
+        Arrays.asList(
+            "biglake_configuration",
+            "auto_schema_update_strict_timeout_ms",
+            "load_job_reservation");
+    Schema.Builder schema = Schema.builder();
+    Map<String, Object> values = new HashMap<>();
+    for (Schema.Field field : row.getSchema().getFields()) {
+      if (!omittedFields.contains(field.getName())) {
+        schema.addField(field);
+        values.put(field.getName(), row.getValue(field.getName()));
+      }
+    }
+    Row oldRow = Row.withSchema(schema.build()).withFieldValues(values).build();
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored = translator.fromConfigRow(oldRow, options);
+    assertNull(restored.getBigLakeConfiguration());
+    assertNull(restored.getAutoSchemaUpdateStrictTimeout());
+    assertNull(restored.getLoadJobReservation());
+  }
+
+  @Test
+  public void testWriteTransformPipelineProtoTranslationAttachesConfigRow() throws IOException {
+    BigQueryOptions options = PipelineOptionsFactory.as(BigQueryOptions.class);
+    options.setTempLocation("gs://dummy-bucket/temp");
+    Pipeline p = Pipeline.create(options);
+
+    TableSchema tableSchema =
+        new TableSchema()
+            .setFields(ImmutableList.of(new TableFieldSchema().setName("k").setType("STRING")));
+    TimePartitioning timePartitioning = new TimePartitioning().setType("DAY").setField("ts");
+    p.apply(
+            Create.of(Collections.singletonList(new TableRow().set("k", "v")))
+                .withCoder(TableRowJsonCoder.of()))
+        .apply(
+            BigQueryIO.writeTableRows()
+                .to("dummyproject:dummydataset.dummytable")
+                .withoutValidation()
+                .withSchema(tableSchema)
+                .withMethod(Write.Method.FILE_LOADS)
+                .withTimePartitioning(timePartitioning)
+                .withWriteTempDataset("my_temp_dataset")
+                .withLoadJobProjectId("my-load-project")
+                .withAvroSchemaFactory(new DummyAvroSchemaFactory()));
+
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
+    List<RunnerApi.PTransform> writeTransforms =
+        pipelineProto.getComponents().getTransformsMap().values().stream()
+            .filter(
+                tr ->
+                    tr.getSpec()
+                        .getUrn()
+                        .equals(
+                            BigQueryIOTranslation.BigQueryIOWriteTranslator
+                                .BIGQUERY_WRITE_TRANSFORM_URN))
+            .collect(Collectors.toList());
+    assertEquals(1, writeTransforms.size());
+
+    Map<String, ByteString> annotations = writeTransforms.get(0).getAnnotationsMap();
+    String configRowKey = BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_KEY);
+    String configRowSchemaKey =
+        BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_SCHEMA_KEY);
+    assertTrue(
+        "Expected config_row annotation to be present", annotations.containsKey(configRowKey));
+    assertTrue(
+        "Expected config_row_schema annotation to be present",
+        annotations.containsKey(configRowSchemaKey));
+
+    Schema decodedSchema =
+        SchemaTranslation.schemaFromProto(
+            SchemaApi.Schema.parseFrom(annotations.get(configRowSchemaKey)));
+    Row decodedRow = RowCoder.of(decodedSchema).decode(annotations.get(configRowKey).newInput());
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning),
+        decodedRow.getString("json_time_partitioning"));
+    assertEquals("my_temp_dataset", decodedRow.getString("write_temp_dataset"));
+    assertEquals("my-load-project", decodedRow.getString("load_job_project_id"));
+    assertNotNull(decodedRow.getBytes("avro_schema_factory"));
+
+    PipelineOptions restoreOptions = PipelineOptionsFactory.create();
+    restoreOptions.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator()
+            .fromConfigRow(decodedRow, restoreOptions);
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning), restored.getJsonTimePartitioning().get());
+    assertEquals("my_temp_dataset", restored.getWriteTempDataset());
+    assertEquals("my-load-project", restored.getLoadJobProjectId().get());
+    assertTrue(restored.getAvroSchemaFactory() instanceof DummyAvroSchemaFactory);
+  }
+
+  @Test
+  public void testWriteStorageApiTransformPipelineProtoTranslationAttachesConfigRow()
+      throws IOException {
+    Pipeline p = Pipeline.create();
+    TableSchema tableSchema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("pk1").setType("STRING"),
+                    new TableFieldSchema().setName("pk2").setType("STRING")));
+    TimePartitioning timePartitioning = new TimePartitioning().setType("DAY").setField("ts");
+    p.apply(
+            Create.of(Collections.singletonList(new TableRow().set("pk1", "a").set("pk2", "b")))
+                .withCoder(TableRowJsonCoder.of()))
+        .apply(
+            BigQueryIO.writeTableRows()
+                .to("dummyproject:dummydataset.dummytable")
+                .withoutValidation()
+                .withSchema(tableSchema)
+                .withMethod(Write.Method.STORAGE_WRITE_API)
+                .withTimePartitioning(timePartitioning)
+                .withPrimaryKey(Arrays.asList("pk1", "pk2")));
+
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
+    List<RunnerApi.PTransform> writeTransforms =
+        pipelineProto.getComponents().getTransformsMap().values().stream()
+            .filter(
+                tr ->
+                    tr.getSpec()
+                        .getUrn()
+                        .equals(
+                            BigQueryIOTranslation.BigQueryIOWriteTranslator
+                                .BIGQUERY_WRITE_TRANSFORM_URN))
+            .collect(Collectors.toList());
+    assertEquals(1, writeTransforms.size());
+
+    Map<String, ByteString> annotations = writeTransforms.get(0).getAnnotationsMap();
+    String configRowKey = BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_KEY);
+    String configRowSchemaKey =
+        BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_SCHEMA_KEY);
+    assertTrue(
+        "Expected config_row annotation to be present", annotations.containsKey(configRowKey));
+    assertTrue(
+        "Expected config_row_schema annotation to be present",
+        annotations.containsKey(configRowSchemaKey));
+
+    Schema decodedSchema =
+        SchemaTranslation.schemaFromProto(
+            SchemaApi.Schema.parseFrom(annotations.get(configRowSchemaKey)));
+    Row decodedRow = RowCoder.of(decodedSchema).decode(annotations.get(configRowKey).newInput());
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning),
+        decodedRow.getString("json_time_partitioning"));
+    assertEquals(
+        Arrays.asList("pk1", "pk2"), ImmutableList.copyOf(decodedRow.getArray("primary_key")));
+
+    PipelineOptions restoreOptions = PipelineOptionsFactory.create();
+    restoreOptions.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.Write<?> restored =
+        new BigQueryIOTranslation.BigQueryIOWriteTranslator()
+            .fromConfigRow(decodedRow, restoreOptions);
+    assertEquals(
+        BigQueryHelpers.toJsonString(timePartitioning), restored.getJsonTimePartitioning().get());
+    assertEquals(Arrays.asList("pk1", "pk2"), restored.getPrimaryKey());
+  }
+
+  @Test
+  public void testReadTransformPipelineProtoTranslationAttachesConfigRow()
+      throws IOException, InterruptedException {
+    FakeDatasetService.setUp();
+    FakeDatasetService fakeDatasetService = new FakeDatasetService();
+    fakeDatasetService.createDataset("dummyproject", "dummydataset", "", "", null);
+    Table table =
+        new Table()
+            .setTableReference(
+                new TableReference()
+                    .setProjectId("dummyproject")
+                    .setDatasetId("dummydataset")
+                    .setTableId("dummytable"))
+            .setSchema(
+                new TableSchema()
+                    .setFields(
+                        ImmutableList.of(
+                            new TableFieldSchema().setName("name").setType("STRING"),
+                            new TableFieldSchema().setName("number").setType("INTEGER"))));
+    fakeDatasetService.createTable(table);
+    FakeBigQueryServices fakeBqServices =
+        new FakeBigQueryServices()
+            .withJobService(new FakeJobService())
+            .withDatasetService(fakeDatasetService);
+
+    Pipeline p = Pipeline.create();
+    p.apply(
+        BigQueryIO.readTableRowsWithSchema()
+            .from("dummyproject:dummydataset.dummytable")
+            .withMethod(TypedRead.Method.DIRECT_READ)
+            .withSelectedFields(Arrays.asList("name", "number"))
+            .withRowRestriction("number > 0")
+            .withDirectReadPicosTimestampPrecision(TimestampPrecision.PICOS)
+            .withTestServices(fakeBqServices)
+            .withoutValidation());
+
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
+    List<RunnerApi.PTransform> readTransforms =
+        pipelineProto.getComponents().getTransformsMap().values().stream()
+            .filter(
+                tr ->
+                    tr.getSpec()
+                        .getUrn()
+                        .equals(
+                            BigQueryIOTranslation.BigQueryIOReadTranslator
+                                .BIGQUERY_READ_TRANSFORM_URN))
+            .collect(Collectors.toList());
+    assertEquals(1, readTransforms.size());
+
+    Map<String, ByteString> annotations = readTransforms.get(0).getAnnotationsMap();
+    String configRowKey = BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_KEY);
+    String configRowSchemaKey =
+        BeamUrns.getConstant(ExternalTransforms.Annotations.Enum.CONFIG_ROW_SCHEMA_KEY);
+    assertTrue(
+        "Expected config_row annotation to be present", annotations.containsKey(configRowKey));
+    assertTrue(
+        "Expected config_row_schema annotation to be present",
+        annotations.containsKey(configRowSchemaKey));
+
+    Schema decodedSchema =
+        SchemaTranslation.schemaFromProto(
+            SchemaApi.Schema.parseFrom(annotations.get(configRowSchemaKey)));
+    Row decodedRow = RowCoder.of(decodedSchema).decode(annotations.get(configRowKey).newInput());
+    assertNotNull(decodedRow.getBytes("from_beam_row_fn"));
+    assertEquals(
+        Arrays.asList("name", "number"),
+        ImmutableList.copyOf(decodedRow.getArray("selected_fields")));
+    assertEquals("number > 0", decodedRow.getString("row_restriction"));
+
+    PipelineOptions restoreOptions = PipelineOptionsFactory.create();
+    restoreOptions.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.78.0");
+    BigQueryIO.TypedRead<?> restored =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator()
+            .fromConfigRow(decodedRow, restoreOptions);
+    assertNotNull(restored.getFromBeamRowFn());
+    assertNotNull(restored.getToBeamRowFn());
+    assertEquals(Arrays.asList("name", "number"), restored.getSelectedFields().get());
+    assertEquals("number > 0", restored.getRowRestriction().get());
+    assertEquals(TimestampPrecision.PICOS, restored.getDirectReadPicosTimestampPrecision());
   }
 }

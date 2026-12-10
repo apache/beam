@@ -105,7 +105,7 @@ public class BigQueryIOTranslation {
             .addNullableStringField("kms_key")
             .addNullableByteArrayField("type_descriptor")
             .addNullableByteArrayField("to_beam_row_fn")
-            .addNullableStringField("from_beam_row_fn")
+            .addNullableByteArrayField("from_beam_row_fn")
             .addNullableBooleanField("use_avro_logical_types")
             .addNullableBooleanField("projection_pushdown_applied")
             .addNullableByteArrayField("bad_record_router")
@@ -200,8 +200,11 @@ public class BigQueryIOTranslation {
         fieldValues.put("format", toByteArray(transform.getFormat()));
       }
       ValueProvider<List<String>> selectedFields = transform.getSelectedFields();
-      if (selectedFields != null && !selectedFields.get().isEmpty()) {
-        fieldValues.put("selected_fields", selectedFields.get());
+      if (selectedFields != null) {
+        List<String> selectedFieldsList = selectedFields.get();
+        if (selectedFieldsList != null && !selectedFieldsList.isEmpty()) {
+          fieldValues.put("selected_fields", selectedFieldsList);
+        }
       }
       ValueProvider<String> rowRestriction = transform.getRowRestriction();
       if (rowRestriction != null) {
@@ -333,16 +336,20 @@ public class BigQueryIOTranslation {
         if (formatBytes != null) {
           builder = builder.setFormat((DataFormat) fromByteArray(formatBytes));
         }
-        byte[] timestampPrecisionBytes =
-            configRow.getBytes("direct_read_picos_timestamp_precision");
-        if (timestampPrecisionBytes != null) {
-          builder =
-              builder.setDirectReadPicosTimestampPrecision(
-                  (TimestampPrecision) fromByteArray(timestampPrecisionBytes));
+        if (configRow.getSchema().hasField("direct_read_picos_timestamp_precision")) {
+          byte[] timestampPrecisionBytes =
+              configRow.getBytes("direct_read_picos_timestamp_precision");
+          if (timestampPrecisionBytes != null) {
+            builder =
+                builder.setDirectReadPicosTimestampPrecision(
+                    (TimestampPrecision) fromByteArray(timestampPrecisionBytes));
+          }
         }
         Collection<String> selectedFields = configRow.getArray("selected_fields");
         if (selectedFields != null && !selectedFields.isEmpty()) {
-          builder.setSelectedFields(StaticValueProvider.of(ImmutableList.of(selectedFields)));
+          builder =
+              builder.setSelectedFields(
+                  StaticValueProvider.of(ImmutableList.copyOf(selectedFields)));
         }
         String rowRestriction = configRow.getString("row_restriction");
         if (rowRestriction != null) {
@@ -370,10 +377,20 @@ public class BigQueryIOTranslation {
         if (toBeamRowFnBytes != null) {
           builder = builder.setToBeamRowFn((ToBeamRowFunction) fromByteArray(toBeamRowFnBytes));
         }
-        byte[] fromBeamRowFnBytes = configRow.getBytes("from_beam_row_fn");
-        if (fromBeamRowFnBytes != null) {
-          builder =
-              builder.setFromBeamRowFn((FromBeamRowFunction) fromByteArray(fromBeamRowFnBytes));
+        // Older Beam versions erroneously declared 'from_beam_row_fn' as STRING in the schema
+        // (and threw whenever it was non-null), so only read bytes when the row schema has BYTES.
+        if (configRow.getSchema().hasField("from_beam_row_fn")
+            && configRow
+                .getSchema()
+                .getField("from_beam_row_fn")
+                .getType()
+                .getTypeName()
+                .equals(FieldType.BYTES.getTypeName())) {
+          byte[] fromBeamRowFnBytes = configRow.getBytes("from_beam_row_fn");
+          if (fromBeamRowFnBytes != null) {
+            builder =
+                builder.setFromBeamRowFn((FromBeamRowFunction) fromByteArray(fromBeamRowFnBytes));
+          }
         }
         Boolean useAvroLogicalTypes = configRow.getBoolean("use_avro_logical_types");
         if (useAvroLogicalTypes != null) {
@@ -533,6 +550,10 @@ public class BigQueryIOTranslation {
       if (avroRowWriterFactory != null) {
         fieldValues.put("avro_row_writer_factory", toByteArray(avroRowWriterFactory));
       }
+      Object avroSchemaFactory = transform.getAvroSchemaFactory();
+      if (avroSchemaFactory != null) {
+        fieldValues.put("avro_schema_factory", toByteArray(avroSchemaFactory));
+      }
       fieldValues.put("use_avro_logical_types", transform.getUseAvroLogicalTypes());
       Object dynamicDestinations = transform.getDynamicDestinations();
       if (dynamicDestinations != null) {
@@ -552,7 +573,7 @@ public class BigQueryIOTranslation {
       }
       ValueProvider<String> jsonTimePartitioning = transform.getJsonTimePartitioning();
       if (jsonTimePartitioning != null) {
-        fieldValues.put("json_time_partitioning", toByteArray(jsonTimePartitioning.get()));
+        fieldValues.put("json_time_partitioning", jsonTimePartitioning.get());
       }
       ValueProvider<String> jsonClustering = transform.getJsonClustering();
       if (jsonClustering != null) {
@@ -611,7 +632,7 @@ public class BigQueryIOTranslation {
       }
       ValueProvider<String> loadJobProjectId = transform.getLoadJobProjectId();
       if (loadJobProjectId != null) {
-        fieldValues.put("load_job_project_id", loadJobProjectId);
+        fieldValues.put("load_job_project_id", loadJobProjectId.get());
       }
       ValueProvider<String> loadJobReservation = transform.getLoadJobReservation();
       if (loadJobReservation != null) {
@@ -667,7 +688,7 @@ public class BigQueryIOTranslation {
       }
       String writeTempDataset = transform.getWriteTempDataset();
       if (writeTempDataset != null) {
-        fieldValues.put("write_temp_dataset", toByteArray(writeTempDataset));
+        fieldValues.put("write_temp_dataset", writeTempDataset);
       }
       Object rowMutationInformationFn = transform.getRowMutationInformationFn();
       if (rowMutationInformationFn != null) {
@@ -790,9 +811,11 @@ public class BigQueryIOTranslation {
         if (tableDescription != null) {
           builder = builder.setTableDescription(tableDescription);
         }
-        Map<String, String> biglakeConfiguration = configRow.getMap("biglake_configuration");
-        if (biglakeConfiguration != null) {
-          builder = builder.setBigLakeConfiguration(biglakeConfiguration);
+        if (configRow.getSchema().hasField("biglake_configuration")) {
+          Map<String, String> biglakeConfiguration = configRow.getMap("biglake_configuration");
+          if (biglakeConfiguration != null) {
+            builder = builder.setBigLakeConfiguration(biglakeConfiguration);
+          }
         }
         Boolean validate = configRow.getBoolean("validate");
         if (validate != null) {
@@ -933,7 +956,7 @@ public class BigQueryIOTranslation {
         }
         Collection<String> primaryKey = configRow.getArray("primary_key");
         if (primaryKey != null && !primaryKey.isEmpty()) {
-          builder = builder.setPrimaryKey(ImmutableList.of(primaryKey));
+          builder = builder.setPrimaryKey(ImmutableList.copyOf(primaryKey));
         }
         byte[] defaultMissingValueInterpretationsBytes =
             configRow.getBytes("default_missing_value_interpretation");
@@ -963,28 +986,20 @@ public class BigQueryIOTranslation {
         if (autoSchemaUpdate != null) {
           builder = builder.setAutoSchemaUpdate(autoSchemaUpdate);
         }
-        Long autoSchemaUpdateStrictTimeoutMillis =
-            configRow.getInt64("auto_schema_update_strict_timeout_ms");
-        if (autoSchemaUpdateStrictTimeoutMillis != null) {
-          builder =
-              builder
-                  .setAutoSchemaUpdate(true)
-                  .setAutoSchemaUpdateStrictTimeout(
-                      org.joda.time.Duration.millis(autoSchemaUpdateStrictTimeoutMillis));
+        if (configRow.getSchema().hasField("auto_schema_update_strict_timeout_ms")) {
+          Long autoSchemaUpdateStrictTimeoutMillis =
+              configRow.getInt64("auto_schema_update_strict_timeout_ms");
+          if (autoSchemaUpdateStrictTimeoutMillis != null) {
+            builder =
+                builder
+                    .setAutoSchemaUpdate(true)
+                    .setAutoSchemaUpdateStrictTimeout(
+                        org.joda.time.Duration.millis(autoSchemaUpdateStrictTimeoutMillis));
+          }
         }
         byte[] writeProtosClasses = configRow.getBytes("write_protos_class");
         if (writeProtosClasses != null) {
-          // NOTE: this deserializes 'defaultMissingValueInterpretationsBytes' rather than
-          // 'writeProtosClasses'. This looks like a copy/paste mistake, but it is preserved here
-          // as-is because changing it would alter the pipeline update compatibility behavior of
-          // already released Beam versions.
-          builder =
-              builder.setWriteProtosClass(
-                  (Class)
-                      fromByteArray(
-                          checkStateNotNull(
-                              defaultMissingValueInterpretationsBytes,
-                              "Missing 'default_missing_value_interpretation'")));
+          builder = builder.setWriteProtosClass((Class) fromByteArray(writeProtosClasses));
         }
         Boolean directWriteProtos = configRow.getBoolean("direct_write_protos");
         if (directWriteProtos != null) {
