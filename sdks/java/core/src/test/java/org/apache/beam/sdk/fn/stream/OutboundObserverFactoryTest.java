@@ -20,6 +20,7 @@ package org.apache.beam.sdk.fn.stream;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 import java.util.concurrent.Executors;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
@@ -48,6 +49,29 @@ public class OutboundObserverFactoryTest {
         OutboundObserverFactory.clientDirect()
             .outboundObserverFor(this.fakeFactory(), mockRequestObserver);
     assertThat(observer, instanceOf(DirectStreamObserver.class));
+    assertEquals(100, ((DirectStreamObserver<String>) observer).getMaxMessagesBeforeCheck());
+  }
+
+  @Test
+  public void testClientDirectWithMaxMessagesBeforeCheck() {
+    StreamObserver<String> zeroObserver =
+        OutboundObserverFactory.clientDirectWithMaxMessagesBeforeCheck(0)
+            .outboundObserverFor(this.fakeFactory(), mockRequestObserver);
+    assertThat(zeroObserver, instanceOf(DirectStreamObserver.class));
+    assertEquals(0, ((DirectStreamObserver<String>) zeroObserver).getMaxMessagesBeforeCheck());
+
+    StreamObserver<String> customObserver =
+        OutboundObserverFactory.clientDirectWithMaxMessagesBeforeCheck(10)
+            .outboundObserverFor(this.fakeFactory(), mockRequestObserver);
+    assertThat(customObserver, instanceOf(DirectStreamObserver.class));
+    assertEquals(10, ((DirectStreamObserver<String>) customObserver).getMaxMessagesBeforeCheck());
+  }
+
+  @Test
+  public void testRejectsNegativeMaxMessagesBeforeCheck() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> OutboundObserverFactory.clientDirectWithMaxMessagesBeforeCheck(-1));
   }
 
   @Test

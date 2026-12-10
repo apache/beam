@@ -13,31 +13,81 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This workflow will triage pull requests and apply a label based on the
-# paths that are modified in the pull request.
+# This workflow triages pull requests and applies path-based labels.
+# Triggered via workflow_run after "PR Signal" completes (auto-approved every
+# 5 minutes for external fork PRs by approve_pr_signal.yml).
 
 name: LabelPrs
-on: [pull_request_target]
-permissions: read-all
+
+on:
+  workflow_run:
+    workflows: ["PR Signal"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull Request number to label'
+        required: true
+        type: number
+
+permissions: {}
+
 concurrency:
-  group: pr-bot-labels-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: pr-bot-labels-${{ github.event.workflow_run && format('{0}:{1}', github.event.workflow_run.head_repository.full_name || github.event.workflow_run.head_sha, github.event.workflow_run.head_branch) || inputs.pr_number }}
   cancel-in-progress: false
+
 jobs:
   label:
+    if: >-
+      github.repository == 'apache/beam' &&
+      (
+        github.event_name != 'workflow_run' ||
+        (
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
-    - uses: actions/labeler@v4
-      with:
-        repo-token: "${{ secrets.GITHUB_TOKEN }}"
-        configuration-path: '.github/autolabeler.yml'
-        sync-labels: true # Remove labels when matching files are reverted
-    - name: Assign labels based on the PR's size
-      uses: codelytv/pr-size-labeler@v1.12.0
-      with:
-        GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
-        ignore_file_deletions: true
-        # Label only, don't comment on XL pull requests
-        message_if_xl: ''
+      - name: Checkout labeler config and scripts from master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          sparse-checkout: |
+            .github/autolabeler.yml
+            .test-infra/actions/*
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
+
+      - name: Apply path-based labels
+        if: (steps.signal.outputs.pr_number || inputs.pr_number) != ''
+        uses: actions/labeler@v4
+        with:
+          repo-token: "${{ secrets.GITHUB_TOKEN }}"
+          configuration-path: '.github/autolabeler.yml'
+          sync-labels: true # Remove labels when matching files are reverted
+          pr-number: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
