@@ -168,7 +168,7 @@ public class LoggingTransformProvider
         public void processElement(@Element Row row, OutputReceiver<Row> out) {
           String msg = prefix + new String(fn.apply(row), StandardCharsets.UTF_8);
           // Looks like this is the best we can do.
-          // https://stackoverflow.com/questions/2621701/setting-log-level-of-message-at-runtime-in-slf4j
+          // https://stackoverflow.com/q/2621701
           switch (logLevel) {
             case DEBUG:
               LOG.debug("{}", msg);
