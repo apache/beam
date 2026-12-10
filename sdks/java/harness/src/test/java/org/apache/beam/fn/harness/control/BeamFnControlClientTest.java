@@ -23,16 +23,20 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.util.EnumMap;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.beam.fn.harness.logging.BeamFnLoggingMDC;
 import org.apache.beam.fn.harness.logging.RestoreBeamFnLoggingMDC;
@@ -263,6 +267,103 @@ public class BeamFnControlClientTest {
       } catch (ExecutionException errorWrapper) {
         assertThat(errorWrapper.getCause().getMessage(), containsString("Test Error"));
       }
+    } finally {
+      server.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testRequestReceivedBeforeOutboundObserverInitialized() throws Exception {
+    BlockingQueue<BeamFnApi.InstructionResponse> values = new LinkedBlockingQueue<>();
+    BlockingQueue<StreamObserver<BeamFnApi.InstructionRequest>> outboundServerObservers =
+        new LinkedBlockingQueue<>();
+    CallStreamObserver<BeamFnApi.InstructionResponse> inboundServerObserver =
+        TestStreams.withOnNext(values::add).build();
+
+    Endpoints.ApiServiceDescriptor apiServiceDescriptor =
+        Endpoints.ApiServiceDescriptor.newBuilder()
+            .setUrl(this.getClass().getName() + "-" + UUID.randomUUID().toString())
+            .build();
+    Server server =
+        InProcessServerBuilder.forName(apiServiceDescriptor.getUrl())
+            .addService(
+                new BeamFnControlGrpc.BeamFnControlImplBase() {
+                  @Override
+                  public StreamObserver<BeamFnApi.InstructionResponse> control(
+                      StreamObserver<BeamFnApi.InstructionRequest> outboundObserver) {
+                    // Send an instruction immediately on connect so it arrives before
+                    // outboundObserverFactory.outboundObserverFor(...) returns.
+                    outboundObserver.onNext(SUCCESSFUL_REQUEST);
+                    Uninterruptibles.putUninterruptibly(outboundServerObservers, outboundObserver);
+                    return inboundServerObserver;
+                  }
+                })
+            .build();
+    server.start();
+    try {
+      EnumMap<
+              BeamFnApi.InstructionRequest.RequestCase,
+              ThrowingFunction<BeamFnApi.InstructionRequest, BeamFnApi.InstructionResponse.Builder>>
+          handlers = new EnumMap<>(BeamFnApi.InstructionRequest.RequestCase.class);
+      handlers.put(
+          BeamFnApi.InstructionRequest.RequestCase.PROCESS_BUNDLE,
+          value ->
+              BeamFnApi.InstructionResponse.newBuilder()
+                  .setProcessBundle(BeamFnApi.ProcessBundleResponse.getDefaultInstance()));
+
+      CountDownLatch inboundOnNextDuringConstruction = new CountDownLatch(1);
+      OutboundObserverFactory delayedOutboundFactory =
+          new OutboundObserverFactory() {
+            @Override
+            public <ReqT, RespT> StreamObserver<RespT> outboundObserverFor(
+                BasicFactory<ReqT, RespT> baseOutboundObserverFactory,
+                StreamObserver<ReqT> inboundObserver) {
+              StreamObserver<ReqT> trackingInbound =
+                  new StreamObserver<ReqT>() {
+                    @Override
+                    public void onNext(ReqT value) {
+                      inboundObserver.onNext(value);
+                      inboundOnNextDuringConstruction.countDown();
+                    }
+
+                    @Override
+                    public void onError(Throwable t) {
+                      inboundObserver.onError(t);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                      inboundObserver.onCompleted();
+                    }
+                  };
+              StreamObserver<RespT> delegate =
+                  baseOutboundObserverFactory.outboundObserverFor(trackingInbound);
+              assertTrue(
+                  "Expected server request to reach InboundObserver before construction completed",
+                  Uninterruptibles.awaitUninterruptibly(
+                      inboundOnNextDuringConstruction, 10, TimeUnit.SECONDS));
+              return delegate;
+            }
+          };
+
+      BeamFnControlClient client =
+          new BeamFnControlClient(
+              apiServiceDescriptor,
+              ManagedChannelFactory.createInProcess(),
+              delayedOutboundFactory,
+              MoreExecutors.directExecutor(),
+              handlers);
+
+      assertEquals(SUCCESSFUL_RESPONSE, values.poll(10, TimeUnit.SECONDS));
+
+      // Verify requests arriving after construction continue to be dispatched normally.
+      StreamObserver<BeamFnApi.InstructionRequest> outboundServerObserver =
+          outboundServerObservers.take();
+      outboundServerObserver.onNext(UNKNOWN_HANDLER_REQUEST);
+      assertEquals(UNKNOWN_HANDLER_RESPONSE, values.poll(10, TimeUnit.SECONDS));
+
+      outboundServerObserver.onCompleted();
+      client.terminationFuture().get(10, TimeUnit.SECONDS);
     } finally {
       server.shutdownNow();
     }

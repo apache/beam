@@ -19,7 +19,9 @@ package org.apache.beam.fn.harness.control;
 
 import static com.google.common.base.Throwables.getStackTraceAsString;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import org.apache.beam.fn.harness.logging.BeamFnLoggingMDC;
@@ -32,6 +34,7 @@ import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
 import org.apache.beam.sdk.function.ThrowingFunction;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -84,9 +87,10 @@ public class BeamFnControlClient {
           handlers) {
     this.onFinish = new CompletableFuture<>();
     this.handlers = handlers;
+    InboundObserver inboundObserver = new InboundObserver(executor);
     this.outboundObserver =
-        outboundObserverFactory.outboundObserverFor(
-            controlStub::control, new InboundObserver(executor));
+        outboundObserverFactory.outboundObserverFor(controlStub::control, inboundObserver);
+    inboundObserver.start();
   }
 
   private static final Object COMPLETED = new Object();
@@ -97,13 +101,53 @@ public class BeamFnControlClient {
    */
   private class InboundObserver implements StreamObserver<BeamFnApi.InstructionRequest> {
     private final Executor executor;
+    private final Object lock = new Object();
+    private volatile boolean outboundObserverInitialized = false;
+    private @Nullable List<BeamFnApi.InstructionRequest> pendingRequests = null;
 
     InboundObserver(Executor executorService) {
       this.executor = executorService;
     }
 
+    /**
+     * Enables request dispatch once {@link BeamFnControlClient#outboundObserver} has been assigned
+     * and dispatches any requests that arrived while the outbound observer was being constructed.
+     */
+    void start() {
+      while (true) {
+        List<BeamFnApi.InstructionRequest> requestsToDispatch;
+        synchronized (lock) {
+          if (pendingRequests == null || pendingRequests.isEmpty()) {
+            outboundObserverInitialized = true;
+            pendingRequests = null;
+            return;
+          }
+          requestsToDispatch = pendingRequests;
+          pendingRequests = null;
+        }
+        for (BeamFnApi.InstructionRequest request : requestsToDispatch) {
+          dispatch(request);
+        }
+      }
+    }
+
     @Override
     public void onNext(BeamFnApi.InstructionRequest request) {
+      if (!outboundObserverInitialized) {
+        synchronized (lock) {
+          if (!outboundObserverInitialized) {
+            if (pendingRequests == null) {
+              pendingRequests = new ArrayList<>();
+            }
+            pendingRequests.add(request);
+            return;
+          }
+        }
+      }
+      dispatch(request);
+    }
+
+    private void dispatch(BeamFnApi.InstructionRequest request) {
       try {
         BeamFnLoggingMDC.setInstructionId(request.getInstructionId());
         LOG.debug("Received InstructionRequest {}", request);
