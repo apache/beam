@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.util.construction;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.model.pipeline.v1.ExternalTransforms.Annotations;
 import static org.apache.beam.model.pipeline.v1.ExternalTransforms.ExpansionMethods.Enum.SCHEMA_TRANSFORM;
@@ -52,6 +53,8 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
+import org.apache.beam.sdk.schemas.transforms.SchemaTransformTranslation;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.CoderUtils;
@@ -256,6 +259,7 @@ public class PTransformTranslation {
             (Comparator) ObjectsClassComparator.INSTANCE)
         .add(new RawPTransformTranslator())
         .add(new KnownTransformPayloadTranslator())
+        .add(new DefaultSchemaTransformTranslator())
         .add(ParDoTranslator.create())
         .add(ExternalTranslator.create())
         .build();
@@ -530,28 +534,7 @@ public class PTransformTranslation {
         }
 
         if (spec.getUrn().equals(BeamUrns.getUrn(SCHEMA_TRANSFORM))) {
-          ExternalTransforms.SchemaTransformPayload payload =
-              ExternalTransforms.SchemaTransformPayload.parseFrom(spec.getPayload());
-          String identifier = payload.getIdentifier();
-          transformBuilder.putAnnotations(
-              BeamUrns.getConstant(Annotations.Enum.SCHEMATRANSFORM_URN_KEY),
-              ByteString.copyFromUtf8(identifier));
-          if (identifier.equals(MANAGED_TRANSFORM_URN)) {
-            Schema configSchema =
-                SchemaTranslation.schemaFromProto(payload.getConfigurationSchema());
-            Row configRow =
-                RowCoder.of(configSchema).decode(payload.getConfigurationRow().newInput());
-            String underlyingIdentifier = configRow.getString("transform_identifier");
-            if (underlyingIdentifier == null) {
-              throw new IllegalStateException(
-                  String.format(
-                      "Encountered a Managed Transform that has an empty \"transform_identifier\": %n%s",
-                      configRow));
-            }
-            transformBuilder.putAnnotations(
-                BeamUrns.getConstant(Annotations.Enum.MANAGED_UNDERLYING_TRANSFORM_URN_KEY),
-                ByteString.copyFromUtf8(underlyingIdentifier));
-          }
+          addSchemaTransformAnnotations(transformBuilder, spec);
         }
       }
 
@@ -579,6 +562,97 @@ public class PTransformTranslation {
             ByteString.copyFrom(
                 SchemaTranslation.schemaToProto(configRow.getSchema(), true).toByteArray()));
       }
+
+      for (Entry<String, byte[]> annotation :
+          appliedPTransform.getTransform().getAnnotations().entrySet()) {
+        transformBuilder.putAnnotations(
+            annotation.getKey(), ByteString.copyFrom(annotation.getValue()));
+      }
+
+      return transformBuilder.build();
+    }
+  }
+
+  /**
+   * Attaches SchemaTransform metadata annotations (such as {@code schematransform_urn} and, for
+   * Managed transforms, {@code managed_underlying_transform_urn}) derived from a {@code
+   * SCHEMA_TRANSFORM} {@link FunctionSpec} onto {@code transformBuilder}.
+   */
+  @Internal
+  public static void addSchemaTransformAnnotations(
+      RunnerApi.PTransform.Builder transformBuilder, FunctionSpec spec) throws IOException {
+    ExternalTransforms.SchemaTransformPayload payload =
+        ExternalTransforms.SchemaTransformPayload.parseFrom(spec.getPayload());
+    String identifier = payload.getIdentifier();
+    if (!identifier.isEmpty()) {
+      transformBuilder.putAnnotations(
+          BeamUrns.getConstant(Annotations.Enum.SCHEMATRANSFORM_URN_KEY),
+          ByteString.copyFromUtf8(identifier));
+    }
+    if (identifier.equals(MANAGED_TRANSFORM_URN)) {
+      Schema configSchema = SchemaTranslation.schemaFromProto(payload.getConfigurationSchema());
+      Row configRow = RowCoder.of(configSchema).decode(payload.getConfigurationRow().newInput());
+      String underlyingIdentifier = configRow.getString("transform_identifier");
+      if (underlyingIdentifier == null) {
+        throw new IllegalStateException(
+            String.format(
+                "Encountered a Managed Transform that has an empty \"transform_identifier\": %n%s",
+                configRow));
+      }
+      transformBuilder.putAnnotations(
+          BeamUrns.getConstant(Annotations.Enum.MANAGED_UNDERLYING_TRANSFORM_URN_KEY),
+          ByteString.copyFromUtf8(underlyingIdentifier));
+    }
+  }
+
+  /**
+   * Fallback translator for {@link SchemaTransform} instances that have provider metadata attached
+   * (via {@link SchemaTransform#withSchemaTransformMetadata(String, Row)}) and do not have an
+   * explicitly registered {@link TransformPayloadTranslator}.
+   */
+  private static class DefaultSchemaTransformTranslator
+      implements TransformTranslator<SchemaTransform> {
+
+    @Override
+    public boolean canTranslate(PTransform<?, ?> pTransform) {
+      if (!(pTransform instanceof SchemaTransform)) {
+        return false;
+      }
+      // Explicitly registered TransformPayloadTranslators always take precedence.
+      if (getKnownPayloadTranslators().containsKey(pTransform.getClass())) {
+        return false;
+      }
+      SchemaTransform schemaTransform = (SchemaTransform) pTransform;
+      String identifier = schemaTransform.getSchemaTransformIdentifier();
+      return identifier != null
+          && !identifier.isEmpty()
+          && schemaTransform.getSchemaTransformConfigurationRow() != null;
+    }
+
+    @Override
+    public String getUrn(SchemaTransform transform) {
+      return BeamUrns.getUrn(SCHEMA_TRANSFORM);
+    }
+
+    @Override
+    public RunnerApi.PTransform translate(
+        AppliedPTransform<?, ?, ?> appliedPTransform,
+        List<AppliedPTransform<?, ?, ?>> subtransforms,
+        SdkComponents components)
+        throws IOException {
+      RunnerApi.PTransform.Builder transformBuilder =
+          translateAppliedPTransform(appliedPTransform, subtransforms, components);
+
+      SchemaTransform schemaTransform = (SchemaTransform) appliedPTransform.getTransform();
+      String identifier = checkNotNull(schemaTransform.getSchemaTransformIdentifier());
+      Row configRow = checkNotNull(schemaTransform.getSchemaTransformConfigurationRow());
+
+      FunctionSpec spec =
+          SchemaTransformTranslation.toFunctionSpec(identifier, configRow.getSchema(), configRow);
+      transformBuilder.setSpec(spec);
+      transformBuilder.setEnvironmentId(
+          components.getEnvironmentIdFor(appliedPTransform.getResourceHints()));
+      addSchemaTransformAnnotations(transformBuilder, spec);
 
       for (Entry<String, byte[]> annotation :
           appliedPTransform.getTransform().getAnnotations().entrySet()) {

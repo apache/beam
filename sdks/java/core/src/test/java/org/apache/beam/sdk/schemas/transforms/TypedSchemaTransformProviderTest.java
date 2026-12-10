@@ -135,15 +135,32 @@ public class TypedSchemaTransformProviderTest {
             .withFieldValue("integer_field", Integer.valueOf(13))
             .build();
 
-    Configuration outputConfig = ((FakeSchemaTransform) provider.from(inputConfig)).config;
-    Configuration minimalOutputConfig =
-        ((FakeSchemaTransform) minimalProvider.from(inputConfig)).config;
+    SchemaTransform transform = provider.from(inputConfig);
+    SchemaTransform minimalTransform = minimalProvider.from(inputConfig);
+    Configuration outputConfig = ((FakeSchemaTransform) transform).config;
+    Configuration minimalOutputConfig = ((FakeSchemaTransform) minimalTransform).config;
 
     for (Configuration config : Arrays.asList(outputConfig, minimalOutputConfig)) {
       assertEquals("field1", config.getStringField());
       assertEquals(13, config.getIntegerField());
     }
+    assertEquals("fake:v1", transform.getSchemaTransformIdentifier());
+    assertEquals(inputConfig, transform.getSchemaTransformConfigurationRow());
+    assertEquals("fake:v1", minimalTransform.getSchemaTransformIdentifier());
+    assertEquals(inputConfig, minimalTransform.getSchemaTransformConfigurationRow());
     assertEquals("Description of fake provider", provider.description());
+  }
+
+  @Test
+  public void testToConfigRow() {
+    FakeTypedSchemaIOProvider provider = new FakeTypedSchemaIOProvider();
+    Configuration config = Configuration.create("field1", 13);
+    Row expectedRow =
+        Row.withSchema(provider.configurationSchema())
+            .withFieldValue("string_field", "field1")
+            .withFieldValue("integer_field", 13)
+            .build();
+    assertEquals(expectedRow, provider.toConfigRow(config));
   }
 
   @Test

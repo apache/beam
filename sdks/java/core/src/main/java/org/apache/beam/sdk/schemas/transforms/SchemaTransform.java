@@ -17,9 +17,13 @@
  */
 package org.apache.beam.sdk.schemas.transforms;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
+import org.apache.beam.sdk.values.Row;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * An abstraction representing schema capable and aware transforms. The interface is intended to be
@@ -33,5 +37,42 @@ import org.apache.beam.sdk.values.PCollectionRowTuple;
  * compatibility guarantees and it should not be implemented outside of the Beam repository.
  */
 @Internal
-public abstract class SchemaTransform
-    extends PTransform<PCollectionRowTuple, PCollectionRowTuple> {}
+public abstract class SchemaTransform extends PTransform<PCollectionRowTuple, PCollectionRowTuple> {
+
+  // Transient to match PTransform's non-serializable construction-time state (annotations,
+  // resourceHints, displayData).
+  private transient @Nullable String schemaTransformIdentifier;
+  private transient @Nullable Row schemaTransformConfigurationRow;
+
+  /**
+   * Returns the unique {@link SchemaTransformProvider#identifier()} associated with this transform,
+   * or {@code null} if none has been attached.
+   */
+  public @Nullable String getSchemaTransformIdentifier() {
+    return schemaTransformIdentifier;
+  }
+
+  /**
+   * Returns the configuration {@link Row} associated with this transform, or {@code null} if none
+   * has been attached.
+   */
+  public @Nullable Row getSchemaTransformConfigurationRow() {
+    return schemaTransformConfigurationRow;
+  }
+
+  /**
+   * Associates the originating {@link SchemaTransformProvider#identifier()} and configuration
+   * {@link Row} with this transform so pipeline translation can automatically preserve its {@code
+   * SchemaTransformPayload} without requiring a dedicated {@link
+   * SchemaTransformTranslation.SchemaTransformPayloadTranslator}.
+   *
+   * <p>If a dedicated {@link SchemaTransformTranslation.SchemaTransformPayloadTranslator} (or any
+   * other {@code TransformPayloadTranslator}) is registered for this transform class, that
+   * translator takes precedence.
+   */
+  public SchemaTransform withSchemaTransformMetadata(String identifier, Row configurationRow) {
+    this.schemaTransformIdentifier = checkNotNull(identifier, "identifier");
+    this.schemaTransformConfigurationRow = checkNotNull(configurationRow, "configurationRow");
+    return this;
+  }
+}

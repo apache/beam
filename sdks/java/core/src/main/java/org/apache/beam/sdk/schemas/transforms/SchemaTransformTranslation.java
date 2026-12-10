@@ -28,6 +28,7 @@ import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.runners.AppliedPTransform;
+import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.SdkComponents;
@@ -40,6 +41,30 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * SchemaTransform} and a protobuf payload for that transform.
  */
 public class SchemaTransformTranslation {
+
+  /**
+   * Builds a {@link FunctionSpec} with URN {@code beam:expansion:payload:schematransform:v1} and a
+   * {@link ExternalTransforms.SchemaTransformPayload} encoding {@code identifier}, {@code
+   * configSchema}, and {@code configRow}.
+   */
+  public static FunctionSpec toFunctionSpec(String identifier, Schema configSchema, Row configRow)
+      throws IOException {
+    SchemaApi.Schema expansionSchema = SchemaTranslation.schemaToProto(configSchema, true);
+    ByteArrayOutputStream os = new ByteArrayOutputStream();
+    RowCoder.of(configSchema).encode(configRow, os);
+
+    return FunctionSpec.newBuilder()
+        .setUrn(BeamUrns.getUrn(SCHEMA_TRANSFORM))
+        .setPayload(
+            ExternalTransforms.SchemaTransformPayload.newBuilder()
+                .setIdentifier(identifier)
+                .setConfigurationSchema(expansionSchema)
+                .setConfigurationRow(ByteString.copyFrom(os.toByteArray()))
+                .build()
+                .toByteString())
+        .build();
+  }
+
   public abstract static class SchemaTransformPayloadTranslator<T extends SchemaTransform>
       implements TransformPayloadTranslator<T> {
     public abstract SchemaTransformProvider provider();
@@ -53,22 +78,8 @@ public class SchemaTransformTranslation {
     @SuppressWarnings("argument")
     public @Nullable FunctionSpec translate(
         AppliedPTransform<?, ?, T> application, SdkComponents components) throws IOException {
-      SchemaApi.Schema expansionSchema =
-          SchemaTranslation.schemaToProto(provider().configurationSchema(), true);
       Row configRow = toConfigRow(application.getTransform());
-      ByteArrayOutputStream os = new ByteArrayOutputStream();
-      RowCoder.of(provider().configurationSchema()).encode(configRow, os);
-
-      return FunctionSpec.newBuilder()
-          .setUrn(getUrn())
-          .setPayload(
-              ExternalTransforms.SchemaTransformPayload.newBuilder()
-                  .setIdentifier(provider().identifier())
-                  .setConfigurationSchema(expansionSchema)
-                  .setConfigurationRow(ByteString.copyFrom(os.toByteArray()))
-                  .build()
-                  .toByteString())
-          .build();
+      return toFunctionSpec(provider().identifier(), provider().configurationSchema(), configRow);
     }
 
     @Override

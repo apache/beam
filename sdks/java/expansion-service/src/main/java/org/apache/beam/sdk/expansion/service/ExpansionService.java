@@ -689,7 +689,7 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
           Environments.createAnyOfEnvironment(
               defaultEnvironment, Environments.createOrGetDefaultEnvironment(externalOptions));
     }
-    sdkComponents.registerEnvironment(defaultEnvironment);
+    String defaultEnvironmentId = sdkComponents.registerEnvironment(defaultEnvironment);
     Map<String, String> outputMap =
         outputs.entrySet().stream()
             .collect(
@@ -714,12 +714,27 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
                 .filter(id -> !existingTransformIds.contains(id))
                 .collect(Collectors.toList()));
     RunnerApi.Components components = pipelineProto.getComponents();
-    RunnerApi.PTransform expandedTransform =
+    RunnerApi.PTransform.Builder expandedTransformBuilder =
         components.getTransformsOrThrow(expandedTransformId).toBuilder()
             .setUniqueName(expandedTransformId)
             .clearOutputs()
-            .putAllOutputs(outputMap)
-            .build();
+            .putAllOutputs(outputMap);
+    if (getUrn(SCHEMA_TRANSFORM).equals(urn)
+        && (!expandedTransformBuilder.hasSpec()
+            || expandedTransformBuilder.getSpec().getUrn().isEmpty())) {
+      RunnerApi.FunctionSpec requestSpec = request.getTransform().getSpec();
+      expandedTransformBuilder.setSpec(requestSpec);
+      if (expandedTransformBuilder.getEnvironmentId().isEmpty()) {
+        expandedTransformBuilder.setEnvironmentId(defaultEnvironmentId);
+      }
+      try {
+        PTransformTranslation.addSchemaTransformAnnotations(expandedTransformBuilder, requestSpec);
+      } catch (IOException e) {
+        throw new RuntimeException(
+            "Failed to attach SchemaTransform annotations for transform " + expandedTransformId, e);
+      }
+    }
+    RunnerApi.PTransform expandedTransform = expandedTransformBuilder.build();
     LOG.debug("Expanded to {}", expandedTransform);
 
     return ExpansionApi.ExpansionResponse.newBuilder()
