@@ -17,23 +17,115 @@
  */
 
 const { getGitHubClient } = require("./githubUtils");
+const { MAX_AUTO_RETRIES_PER_RUN } = require("./constants");
 
 export interface CheckStatus {
   completed: boolean;
   succeeded: boolean;
 }
 
-// Returns the status of the most recent checks runs -
+export interface CheckRunSummary {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  startedAt: string | null;
+  completionTime: string | null;
+}
+
+const EXCLUDED_EXACT_CHECK_NAMES = new Set([
+  // Job name emitted by .github/workflows/pr_signal.yml (workflow name "PR Signal").
+  "signal",
+]);
+
+const EXCLUDED_CHECK_SUBSTRINGS = [
+  "codecov",
+  "process-pr-update",
+  "pr-bot",
+  "gemini",
+  "labelprs",
+  "pr signal",
+  "pr-signal",
+  "postcommit",
+  "loadtests",
+  "performancetests",
+  "stresstests",
+];
+
+// Deterministic lint, format, license, and workflow checks should not be
+// auto-retried because failures require author code changes.
+const DETERMINISTIC_LINT_PATTERNS = [
+  /\brat\b/i,
+  /\bwhitespace\b/i,
+  /\bspotless\b/i,
+  /\blint\b/i,
+  /\bpythonlint\b/i,
+  /\bformat(ter)?\b/i,
+  /\bpythonformatter\b/i,
+  /\bcheckstyle\b/i,
+  /\bgha\b/i,
+  /\bmypy\b/i,
+  /\bpyrefly\b/i,
+  /\bpylint\b/i,
+  /\byapf\b/i,
+  /\bruff\b/i,
+];
+
+function parseTimeMs(iso?: string | null): number {
+  if (!iso) {
+    return 0;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+// Comparator ordering the newest check run first.
+// Active (non-completed) runs are prioritized ahead of completed runs so a
+// currently-running rerun is never masked by an older finished run.
+export function compareCheckRunsNewestFirst(
+  a: CheckRunSummary,
+  b: CheckRunSummary
+): number {
+  const aCompleted = a.status === "completed";
+  const bCompleted = b.status === "completed";
+  if (aCompleted !== bCompleted) {
+    return aCompleted ? 1 : -1;
+  }
+
+  const aTime = aCompleted
+    ? parseTimeMs(a.completionTime) || parseTimeMs(a.startedAt)
+    : parseTimeMs(a.startedAt);
+  const bTime = bCompleted
+    ? parseTimeMs(b.completionTime) || parseTimeMs(b.startedAt)
+    : parseTimeMs(b.startedAt);
+
+  if (aTime !== bTime) {
+    return bTime - aTime;
+  }
+  return (b.id || 0) - (a.id || 0);
+}
+
+// Returns the status of the most recent check runs for a commit SHA.
+// Note: When zero non-excluded check runs exist (for example on external fork
+// PRs awaiting workflow approval before Fork CI is implemented), this
+// intentionally returns { completed: true, succeeded: true } so PRs are not
+// deadlocked waiting for checks that cannot start automatically.
 export async function getChecksStatus(
   owner: string,
   repo: string,
-  checkSha: string
+  checkSha: string,
+  githubClient?: any
 ): Promise<CheckStatus> {
   let checkStatus: CheckStatus = {
     completed: true,
     succeeded: true,
   };
-  const mostRecentChecks = await getMostRecentChecks(owner, repo, checkSha);
+  const mostRecentChecks = await getMostRecentChecks(
+    owner,
+    repo,
+    checkSha,
+    githubClient
+  );
   for (let i = 0; i < mostRecentChecks.length; i++) {
     if (mostRecentChecks[i].status != "completed") {
       checkStatus.completed = false;
@@ -50,20 +142,24 @@ export async function getChecksStatus(
   return checkStatus;
 }
 
-async function getMostRecentChecks(
+export async function getMostRecentChecks(
   owner: string,
   repo: string,
-  checkSha: string
-): Promise<any> {
-  let mostRecentChecks: any[] = [];
-  const checksByName = await getChecksByName(owner, repo, checkSha);
+  checkSha: string,
+  githubClient?: any
+): Promise<CheckRunSummary[]> {
+  let mostRecentChecks: CheckRunSummary[] = [];
+  const checksByName = await getChecksByName(
+    owner,
+    repo,
+    checkSha,
+    githubClient
+  );
 
   const checkNames = Object.keys(checksByName);
   for (let i = 0; i < checkNames.length; i++) {
     let checks = checksByName[checkNames[i]];
-    let mostRecent = checks.sort((a, b) =>
-      a.completionTime > b.completionTime ? 1 : -1
-    )[0];
+    let mostRecent = [...checks].sort(compareCheckRunsNewestFirst)[0];
     mostRecentChecks.push(mostRecent);
   }
 
@@ -73,24 +169,30 @@ async function getMostRecentChecks(
 async function getChecksByName(
   owner: string,
   repo: string,
-  checkSha: string
-): Promise<any> {
-  const githubClient = getGitHubClient();
-  const allChecks = (
-    await githubClient.rest.checks.listForRef({
-      owner: owner,
-      repo: repo,
-      ref: checkSha,
-    })
-  ).data.check_runs;
-  let checksByName = {};
-  allChecks.forEach((checkRun) => {
+  checkSha: string,
+  githubClient?: any
+): Promise<{ [name: string]: CheckRunSummary[] }> {
+  const client = githubClient || getGitHubClient();
+  const paginated = await client.paginate(client.rest.checks.listForRef, {
+    owner: owner,
+    repo: repo,
+    ref: checkSha,
+    per_page: 100,
+  });
+  const allChecks: any[] = Array.isArray(paginated)
+    ? paginated
+    : paginated?.check_runs || [];
+  let checksByName: { [name: string]: CheckRunSummary[] } = {};
+  allChecks.forEach((checkRun: any) => {
     if (!shouldExcludeCheck(checkRun)) {
       let name = checkRun.name;
-      let check = {
+      let check: CheckRunSummary = {
+        id: checkRun.id || 0,
+        name: checkRun.name,
         status: checkRun.status,
         conclusion: checkRun.conclusion,
-        completionTime: checkRun.completed_at,
+        startedAt: checkRun.started_at || null,
+        completionTime: checkRun.completed_at || null,
       };
       if (!checksByName[name]) {
         checksByName[name] = [check];
@@ -103,12 +205,115 @@ async function getChecksByName(
   return checksByName;
 }
 
-// Returns checks we should exclude because they are flaky or not always predictive of pr mergability.
-// Currently excludes codecov and the pr-bot update check itself (which may be in_progress when checking status).
+// Returns checks we should exclude because they are flaky, meta/bot checks, or
+// gated separately (such as Gemini code review via ready-for-human).
 export function shouldExcludeCheck(check: { name: string }): boolean {
-  const name = check.name.toLowerCase();
-  if (name.indexOf("codecov") != -1 || name === "process-pr-update") {
+  const name = (check?.name || "").trim().toLowerCase();
+  if (EXCLUDED_EXACT_CHECK_NAMES.has(name)) {
     return true;
   }
-  return false;
+  return EXCLUDED_CHECK_SUBSTRINGS.some(
+    (excluded) => name.indexOf(excluded) !== -1
+  );
+}
+
+export function isDeterministicLintWorkflow(workflowName: string): boolean {
+  return DETERMINISTIC_LINT_PATTERNS.some((pattern) =>
+    pattern.test(workflowName || "")
+  );
+}
+
+export function isAutoRetryableWorkflowRun(run: {
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+}): boolean {
+  if (run?.status !== "completed" || run?.conclusion !== "failure") {
+    return false;
+  }
+  const name = run?.name || "";
+  if (!name.toLowerCase().includes("precommit")) {
+    return false;
+  }
+  if (shouldExcludeCheck({ name })) {
+    return false;
+  }
+  if (isDeterministicLintWorkflow(name)) {
+    return false;
+  }
+  return true;
+}
+
+// Triggers at most MAX_AUTO_RETRIES_PER_RUN automatic reruns of failed jobs
+// per (headSha, workflowRunId) for non-lint PreCommit workflows to absorb
+// transient CI flakes before deferring reviewer assignment.
+export async function retryFailedPreCommitRuns(
+  owner: string,
+  repo: string,
+  headSha: string,
+  prState: { autoRetriedRuns?: { [key: string]: number } },
+  githubClient?: any,
+  maxRetriesPerRun: number = MAX_AUTO_RETRIES_PER_RUN
+): Promise<{ retriedRunIds: number[] }> {
+  const retriedRunIds: number[] = [];
+  if (!headSha) {
+    return { retriedRunIds };
+  }
+  const client = githubClient || getGitHubClient();
+  if (
+    !client?.rest?.actions?.listWorkflowRunsForRepo ||
+    !client?.rest?.actions?.reRunWorkflowFailedJobs
+  ) {
+    return { retriedRunIds };
+  }
+
+  // Prune retry tracking entries from older commits on this PR.
+  const existing = prState.autoRetriedRuns || {};
+  const pruned: { [key: string]: number } = {};
+  const shaPrefix = `${headSha}:`;
+  for (const [key, count] of Object.entries(existing)) {
+    if (key.startsWith(shaPrefix)) {
+      pruned[key] = count;
+    }
+  }
+  prState.autoRetriedRuns = pruned;
+
+  const paginatedRuns = await client.paginate(
+    client.rest.actions.listWorkflowRunsForRepo,
+    {
+      owner,
+      repo,
+      head_sha: headSha,
+      per_page: 100,
+    }
+  );
+  const runs: any[] = Array.isArray(paginatedRuns)
+    ? paginatedRuns
+    : paginatedRuns?.workflow_runs || [];
+
+  for (const run of runs) {
+    if (!run?.id || !isAutoRetryableWorkflowRun(run)) {
+      continue;
+    }
+    const retryKey = `${headSha}:${run.id}`;
+    const attempts = prState.autoRetriedRuns[retryKey] || 0;
+    if (attempts >= maxRetriesPerRun) {
+      continue;
+    }
+    try {
+      await client.rest.actions.reRunWorkflowFailedJobs({
+        owner,
+        repo,
+        run_id: run.id,
+      });
+      prState.autoRetriedRuns[retryKey] = attempts + 1;
+      retriedRunIds.push(run.id);
+    } catch (err) {
+      console.log(
+        `Unable to auto-retry failed workflow run ${run.id} (${run.name}) (best effort): ${err}`
+      );
+    }
+  }
+
+  return { retriedRunIds };
 }

@@ -239,7 +239,7 @@ manually and fix workflow issues, see the
 
 #### Get Reviewed
 
-Your pull requests should automatically have reviewers assigned within a few hours of opening it.
+Your pull request will automatically have reviewers assigned by `pr-bot` once the required PR template attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass.
 
 1. Pull requests can only be merged by a
    [Beam committer](https://home.apache.org/phonebook.html?pmc=beam).
