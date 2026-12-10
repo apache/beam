@@ -23,12 +23,20 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasProperty;
 import static org.hamcrest.Matchers.stringContainsInOrder;
+import static org.junit.Assert.assertThrows;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.node.BigIntegerNode;
+import com.fasterxml.jackson.databind.node.DecimalNode;
+import com.fasterxml.jackson.databind.node.LongNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -717,6 +725,13 @@ public class RowJsonTest {
     }
 
     @Test
+    public void testUnsupportedFloatConversionAtDoubleOverflow() throws Exception {
+      // 1e400 overflows double to +Infinity; without a finiteness check, (double) (float) Infinity
+      // == Infinity would wrongly accept it as Float.POSITIVE_INFINITY.
+      testUnsupportedConversion(FieldType.FLOAT, "1e400");
+    }
+
+    @Test
     public void testUnsupportedDoubleConversionJustPastContiguousRange() throws Exception {
       // 2^53 + 1, the first integer a double cannot represent.
       testUnsupportedConversion(FieldType.DOUBLE, "9007199254740993");
@@ -729,6 +744,182 @@ public class RowJsonTest {
       // saturates at Long.MAX_VALUE, so a long round-trip wrongly accepts it and stores
       // 9223372036854775808. LONG_STRING above is 2^63 - 2 and does not exercise this.
       testUnsupportedConversion(FieldType.DOUBLE, "9223372036854775807");
+    }
+
+    @Test
+    public void testByteArrayHelpersRoundTripAndErrors() {
+      Schema schema = Schema.builder().addInt32Field("f_int").addStringField("f_str").build();
+      Row expected = Row.withSchema(schema).addValues(42, "hello").build();
+      ObjectMapper mapper =
+          newObjectMapperWith(
+              RowJsonSerializer.forSchema(schema), RowJsonDeserializer.forSchema(schema));
+
+      byte[] jsonBytes = RowJsonUtils.rowToJsonAsBytes(mapper, expected);
+      Row parsed = RowJsonUtils.jsonToRow(mapper, jsonBytes);
+      assertThat(parsed, equalTo(expected));
+
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> RowJsonUtils.jsonToRow(mapper, "{malformed".getBytes(StandardCharsets.UTF_8)));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () ->
+              RowJsonUtils.jsonToRow(
+                  mapper, "{\"f_int\": \"not_an_int\"}".getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    public void testWithDropNullsOnWriteNullTreatedAsFalse() throws Exception {
+      Schema schema = Schema.builder().addNullableStringField("f_str").build();
+      Row row = Row.withSchema(schema).addValue(null).build();
+      ObjectMapper mapper =
+          newObjectMapperWith(
+              RowJsonSerializer.forSchema(schema).withDropNullsOnWrite(null),
+              RowJsonDeserializer.forSchema(schema));
+
+      assertThat(mapper.writeValueAsString(row), jsonStringLike("{\"f_str\": null}"));
+    }
+
+    @Test
+    public void testSkipsUnknownNestedObjectsAndArrays() throws Exception {
+      Schema schema = Schema.builder().addInt32Field("f_int").build();
+      ObjectMapper mapper = newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      String json =
+          "{\"unknown_obj\": {\"a\": [1, 2, {\"b\": true}]}, "
+              + "\"unknown_arr\": [{\"x\": \"y\"}, [3, 4]], "
+              + "\"f_int\": 7}";
+      Row parsed = mapper.readValue(json, Row.class);
+      assertThat(parsed, equalTo(Row.withSchema(schema).addValue(7).build()));
+    }
+
+    @Test
+    public void testDuplicateKeysLastValueWins() throws Exception {
+      Schema schema = Schema.builder().addInt32Field("f_int").build();
+      ObjectMapper mapper = newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      Row parsed = mapper.readValue("{\"f_int\": 1, \"f_int\": 2}", Row.class);
+      assertThat(parsed, equalTo(Row.withSchema(schema).addValue(2).build()));
+    }
+
+    @Test
+    public void testHighPrecisionDoubleAndDecimalLiterals() throws Exception {
+      Schema schema =
+          Schema.builder()
+              .addDoubleField("f_d1")
+              .addDoubleField("f_d2")
+              .addDoubleField("f_d3")
+              .addDoubleField("f_d4")
+              .addDecimalField("f_dec")
+              .build();
+      ObjectMapper mapper = newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      String json =
+          "{\"f_d1\": 0.33333333333333331, "
+              + "\"f_d2\": 3.14159265358979323846, "
+              + "\"f_d3\": 1.0000000000000001, "
+              + "\"f_d4\": 1e-325, "
+              + "\"f_dec\": 12345678901234567890.12345678901234567890}";
+      Row parsed = mapper.readValue(json, Row.class);
+      assertThat(
+          parsed,
+          equalTo(
+              Row.withSchema(schema)
+                  .addValues(
+                      Double.parseDouble("0.33333333333333331"),
+                      Double.parseDouble("3.14159265358979323846"),
+                      Double.parseDouble("1.0000000000000001"),
+                      0.0d,
+                      new BigDecimal("12345678901234567890.12345678901234567890"))
+                  .build()));
+
+      ObjectMapper bigDecimalMapper =
+          newObjectMapperWith(RowJsonDeserializer.forSchema(schema))
+              .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+      assertThrows(
+          UnsupportedRowJsonException.class, () -> bigDecimalMapper.readValue(json, Row.class));
+    }
+
+    @Test
+    public void testExactLargeLongToDouble() throws Exception {
+      Schema schema = Schema.builder().addDoubleField("f_min").addDoubleField("f_pow60").build();
+      ObjectMapper mapper = newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      long pow60 = 1L << 60;
+      String json = "{\"f_min\": " + Long.MIN_VALUE + ", \"f_pow60\": " + pow60 + "}";
+      Row parsed = mapper.readValue(json, Row.class);
+      assertThat(
+          parsed,
+          equalTo(
+              Row.withSchema(schema).addValues((double) Long.MIN_VALUE, (double) pow60).build()));
+    }
+
+    @Test
+    public void testTreeToValueWithWidenedNumericNodes() throws Exception {
+      Schema schema =
+          Schema.builder()
+              .addByteField("f_byte")
+              .addInt16Field("f_short")
+              .addInt32Field("f_int")
+              .addInt64Field("f_long")
+              .addFloatField("f_float")
+              .addDoubleField("f_double")
+              .addDoubleField("f_double_dec")
+              .build();
+      ObjectMapper mapper = newObjectMapperWith(RowJsonDeserializer.forSchema(schema));
+
+      ObjectNode node = mapper.createObjectNode();
+      node.set("f_byte", LongNode.valueOf(12L));
+      node.set("f_short", BigIntegerNode.valueOf(BigInteger.valueOf(123)));
+      node.set("f_int", LongNode.valueOf(456L));
+      node.set("f_long", BigIntegerNode.valueOf(BigInteger.valueOf(789L)));
+      node.set("f_float", LongNode.valueOf(42L));
+      node.set("f_double", BigIntegerNode.valueOf(BigInteger.valueOf(1L << 60)));
+      node.set("f_double_dec", DecimalNode.valueOf(new BigDecimal("12.5")));
+
+      Row parsed = mapper.treeToValue(node, Row.class);
+      assertThat(
+          parsed,
+          equalTo(
+              Row.withSchema(schema)
+                  .addValues((byte) 12, (short) 123, 456, 789L, 42.0f, (double) (1L << 60), 12.5d)
+                  .build()));
+
+      ObjectNode inexactDecimal = node.deepCopy();
+      inexactDecimal.set(
+          "f_double_dec", DecimalNode.valueOf(new BigDecimal("0.33333333333333331")));
+      assertThrows(
+          UnsupportedRowJsonException.class, () -> mapper.treeToValue(inexactDecimal, Row.class));
+    }
+
+    @Test
+    public void testSqlDateTimeInvalidValuesThrow() {
+      Schema dateSchema = Schema.builder().addLogicalTypeField("f_date", SqlTypes.DATE).build();
+      ObjectMapper dateMapper = newObjectMapperWith(RowJsonDeserializer.forSchema(dateSchema));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> dateMapper.readValue("{\"f_date\": \"not-a-date\"}", Row.class));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> dateMapper.readValue("{\"f_date\": 12345}", Row.class));
+
+      Schema timeSchema = Schema.builder().addLogicalTypeField("f_time", SqlTypes.TIME).build();
+      ObjectMapper timeMapper = newObjectMapperWith(RowJsonDeserializer.forSchema(timeSchema));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> timeMapper.readValue("{\"f_time\": \"not-a-time\"}", Row.class));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> timeMapper.readValue("{\"f_time\": 12345}", Row.class));
+
+      Schema dtSchema = Schema.builder().addLogicalTypeField("f_dt", SqlTypes.DATETIME).build();
+      ObjectMapper dtMapper = newObjectMapperWith(RowJsonDeserializer.forSchema(dtSchema));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> dtMapper.readValue("{\"f_dt\": \"not-a-datetime\"}", Row.class));
+      assertThrows(
+          UnsupportedRowJsonException.class,
+          () -> dtMapper.readValue("{\"f_dt\": 12345}", Row.class));
     }
 
     @Test
