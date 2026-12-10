@@ -440,6 +440,42 @@ class PipeTest(unittest.TestCase):
     with open(f'{self.output}-00000-of-00007') as f:
       self.assertEqual(f.read(), 'keep me\n')
 
+  def test_output_path_with_brackets_is_literal(self):
+    # `[1]` in the path is part of the name, not a glob character class.
+    output = os.path.join(self.tmp, 'out', 'users[1].json')
+    os.makedirs(os.path.dirname(output))
+    unrelated = os.path.join(self.tmp, 'out', 'users1.json')
+    with open(unrelated, 'w') as f:
+      f.write('not ours\n')
+    argv = [
+        'pipe', '--from', self.input, '--to', output, '--runner=DirectRunner'
+    ]
+    code, out, _ = _run_cli(argv)
+    self.assertEqual(code, cli.EXIT_OK)
+    self._assert_wrote_files(out, output)
+    self.assertNotIn(unrelated, out)
+    self.assertEqual(len(_read_lines(glob.escape(output))), 2)
+
+    code, _, err = _run_cli(argv)
+    self.assertEqual(code, cli.EXIT_USAGE)
+    self.assertIn('beam pipe never overwrites data', err)
+    self.assertNotIn(unrelated, err)
+
+  @unittest.skipIf(os.name == 'nt', 'Windows file names cannot contain * or ?')
+  def test_matching_files_treats_wildcards_literally(self):
+    names = ['a*b.json-00000-of-00001', 'a?b.json', 'axb.json', 'aXXb.json']
+    for name in names:
+      with open(os.path.join(self.tmp, name), 'w') as f:
+        f.write('x\n')
+    for prefix, expected in [('a*b.json', ['a*b.json-00000-of-00001']),
+                             ('a?b.json', ['a?b.json']),
+                             ('axb.json', ['axb.json'])]:
+      with self.subTest(prefix=prefix):
+        self.assertEqual(
+            cli._matching_files(
+                os.path.join(self.tmp, prefix), False, cli.EXIT_USAGE),
+            [os.path.join(self.tmp, e) for e in expected])
+
   def test_pipes_csv_to_parquet_and_back_to_json(self):
     parquet_prefix = os.path.join(self.tmp, 'out', 'users.parquet')
     json_prefix = os.path.join(self.tmp, 'out', 'roundtrip.json')

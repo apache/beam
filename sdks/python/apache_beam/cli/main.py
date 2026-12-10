@@ -446,8 +446,12 @@ def _matching_files(prefix, verbose, error_exit_code):
   dot = (
       '.' +
       os.sep if '://' not in prefix and not os.path.dirname(prefix) else '')
+  # The output path is literal, but FileSystems.match reads `*`, `?` and `[`
+  # as wildcards and has no escape syntax. Match each of them as any single
+  # character, then keep only the files that really start with the path.
+  pattern = ''.join('?' if c in '*?[' else c for c in dot + prefix) + '*'
   try:
-    match = FileSystems.match([dot + prefix + '*'])[0]
+    match = FileSystems.match([pattern])[0]
   except (BeamIOError, ValueError) as e:
     _maybe_print_traceback(verbose)
     cause = (
@@ -464,7 +468,19 @@ def _matching_files(prefix, verbose, error_exit_code):
         f'could not access {prefix!r}: {cause}', error_exit_code) from None
   return sorted(
       m.path[len(dot):] if dot and m.path.startswith(dot) else m.path
-      for m in match.metadata_list)
+      for m in match.metadata_list if _starts_with(m.path, dot + prefix))
+
+
+def _starts_with(path, prefix):
+  """Whether `path` starts with `prefix`, ignoring how local paths are spelled
+  (`./`, separators, case on Windows)."""
+  if '://' in prefix:
+    return path.startswith(prefix)
+
+  def norm(p):
+    return os.path.normcase(os.path.normpath(p))
+
+  return norm(path).startswith(norm(prefix))
 
 
 def _runner_name(runner):
