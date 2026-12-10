@@ -135,9 +135,9 @@ public class HadoopFormatIOCassandraTest implements Serializable {
   }
 
   /**
-   * Returns configuration of CqlInutFormat. Mandatory parameters required apart from inputformat
-   * class name, key class, value class are thrift port, thrift address, partitioner class, keyspace
-   * and columnfamily name
+   * Returns configuration of CqlInputFormat. Mandatory parameters required apart from inputformat
+   * class name, key class, and value class are native port, initial address, partitioner class,
+   * keyspace, and columnfamily name.
    */
   private Configuration getConfiguration() {
     Configuration conf = new Configuration();
@@ -197,11 +197,14 @@ public class HadoopFormatIOCassandraTest implements Serializable {
 
   @AfterClass
   public static void afterClass() {
-    if (session != null) {
-      session.close();
-    }
-    if (cluster != null) {
-      cluster.close();
+    try {
+      if (session != null) {
+        session.close();
+      }
+    } finally {
+      if (cluster != null) {
+        cluster.close();
+      }
     }
   }
 
