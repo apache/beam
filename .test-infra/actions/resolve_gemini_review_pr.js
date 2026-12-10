@@ -109,6 +109,7 @@ async function resolveGeminiReviewPr({
     }
 
     if (action === 'ready_for_review') {
+      let hasReadyForHumanLabel = false;
       if (
         github.rest &&
         github.rest.pulls &&
@@ -119,31 +120,25 @@ async function resolveGeminiReviewPr({
           repo,
           pull_number: Number(prNumber),
         });
-        const hasReadyForHumanLabel = (pull.labels || []).some(
+        hasReadyForHumanLabel = (pull.labels || []).some(
           (l) => l && l.name === READY_FOR_HUMAN_LABEL
         );
-        if (hasReadyForHumanLabel) {
+      }
+      if (hasReadyForHumanLabel) {
+        const reviews = await github.paginate(github.rest.pulls.listReviews, {
+          owner,
+          repo,
+          pull_number: Number(prNumber),
+          per_page: 100,
+        });
+        if (reviews.some(isGeminiReview)) {
           core.info(
-            `PR #${prNumber} already has '${READY_FOR_HUMAN_LABEL}' from a draft review; skipping automatic review on ready_for_review.`
+            `PR #${prNumber} already passed Gemini review while in draft ('${READY_FOR_HUMAN_LABEL}' present); skipping automatic review on ready_for_review.`
           );
           core.setOutput('pr_number', prNumber);
           core.setOutput('should_review', 'false');
           return { prNumber, shouldReview: false };
         }
-      }
-      const reviews = await github.paginate(github.rest.pulls.listReviews, {
-        owner,
-        repo,
-        pull_number: Number(prNumber),
-        per_page: 100,
-      });
-      if (reviews.some(isGeminiReview)) {
-        core.info(
-          `PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`
-        );
-        core.setOutput('pr_number', prNumber);
-        core.setOutput('should_review', 'false');
-        return { prNumber, shouldReview: false };
       }
     }
 

@@ -203,7 +203,7 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
   }
 });
 
-test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bot thread is unresolved', async () => {
+test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bot thread in pr_context/threads.json is unresolved', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -212,18 +212,36 @@ test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bo
       }),
       'pr_context/head_sha.txt': 'dddddddddddddddddddddddddddddddddddddddd',
       'pr_context/valid_lines.json': '{}',
-      'verifier_only/threads.json': JSON.stringify({
-        review_comments: [
+      'pr_context/threads.json': JSON.stringify({
+        reviews: [],
+        inline_comments: [
           {
+            id: 500,
+            in_reply_to_id: null,
             user: 'github-actions[bot]',
             isResolved: false,
             isOutdated: false,
             body: '**🟡 Medium**: Resource leak still unaddressed.',
           },
+          {
+            id: 501,
+            in_reply_to_id: 500,
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🟡 Medium**: Reply should not be double-counted.',
+          },
         ],
+        issue_comments: [],
       }),
     },
     async () => {
+      assert.equal(
+        postReview.countPriorUnresolvedBlockingThreads(
+          JSON.parse(fs.readFileSync('pr_context/threads.json', 'utf8'))
+        ),
+        1
+      );
       const h = makeHarness({ removeNotFound: true });
       await postReview({
         github: h.github,
@@ -241,7 +259,7 @@ test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bo
   );
 });
 
-test('postReview: posts COMMENT and applies ready-for-human when prior Critical/High bot thread is resolved', async () => {
+test('postReview: ignores reply comments and applies ready-for-human when prior blocking bot thread is resolved', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -250,15 +268,27 @@ test('postReview: posts COMMENT and applies ready-for-human when prior Critical/
       }),
       'pr_context/head_sha.txt': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
       'pr_context/valid_lines.json': '{}',
-      'verifier_only/threads.json': JSON.stringify({
-        review_comments: [
+      'pr_context/threads.json': JSON.stringify({
+        reviews: [],
+        inline_comments: [
           {
+            id: 600,
+            in_reply_to_id: null,
             user: 'github-actions[bot]',
             isResolved: true,
             isOutdated: false,
             body: '**🔴 Critical**: Fixed in follow-up commit.',
           },
+          {
+            id: 601,
+            in_reply_to_id: 600,
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🔴 Critical**: Reply comment is ignored by in_reply_to_id guard.',
+          },
         ],
+        issue_comments: [],
       }),
     },
     async () => {
@@ -279,34 +309,46 @@ test('postReview: posts COMMENT and applies ready-for-human when prior Critical/
   );
 });
 
-test('postReview: does not apply ready-for-human on JSON parse failure and performs no mutations in DRY_RUN', async () => {
-  await withTempWorkspace(
-    {
-      'gemini_response.txt': 'Unstructured non-JSON fallback text',
-      'pr_context/head_sha.txt': 'ffffffffffffffffffffffffffffffffffffffff',
-      'pr_context/valid_lines.json': '{}',
-    },
-    async () => {
-      const h1 = makeHarness();
-      await postReview({
-        github: h1.github,
-        context: h1.context,
-        core: h1.core,
-        env: { PR_NUMBER: '106', DRY_RUN: 'false' },
-      });
-      assert.equal(h1.reviews.length, 1);
-      assert.deepEqual(h1.addedLabels, []);
+test('postReview: fails closed on malformed or non-review JSON payloads and performs no mutations in DRY_RUN', async () => {
+  const invalidPayloads = [
+    'Unstructured non-JSON fallback text',
+    'null',
+    '[]',
+    '{}',
+    '{"error": "rate limited"}',
+    '{"summary": "missing comments array"}',
+  ];
+  for (const payload of invalidPayloads) {
+    await withTempWorkspace(
+      {
+        'gemini_response.txt': payload,
+        'pr_context/head_sha.txt': 'ffffffffffffffffffffffffffffffffffffffff',
+        'pr_context/valid_lines.json': '{}',
+      },
+      async () => {
+        const h1 = makeHarness();
+        await postReview({
+          github: h1.github,
+          context: h1.context,
+          core: h1.core,
+          env: { PR_NUMBER: '106', DRY_RUN: 'false' },
+        });
+        assert.equal(h1.reviews.length, 1);
+        assert.equal(h1.reviews[0].event, 'COMMENT');
+        assert.deepEqual(h1.addedLabels, []);
+        assert.deepEqual(h1.removedLabels, []);
 
-      const h2 = makeHarness();
-      await postReview({
-        github: h2.github,
-        context: h2.context,
-        core: h2.core,
-        env: { PR_NUMBER: '106', DRY_RUN: 'true' },
-      });
-      assert.equal(h2.reviews.length, 0);
-      assert.deepEqual(h2.addedLabels, []);
-      assert.deepEqual(h2.removedLabels, []);
-    }
-  );
+        const h2 = makeHarness();
+        await postReview({
+          github: h2.github,
+          context: h2.context,
+          core: h2.core,
+          env: { PR_NUMBER: '106', DRY_RUN: 'true' },
+        });
+        assert.equal(h2.reviews.length, 0);
+        assert.deepEqual(h2.addedLabels, []);
+        assert.deepEqual(h2.removedLabels, []);
+      }
+    );
+  }
 });

@@ -34,6 +34,9 @@ function isPriorBlockingBotComment(comment) {
   if (!comment || comment.user !== BOT_LOGIN) {
     return false;
   }
+  if (comment.in_reply_to_id) {
+    return false;
+  }
   if (comment.isResolved === true || comment.isOutdated === true) {
     return false;
   }
@@ -44,13 +47,18 @@ function isPriorBlockingBotComment(comment) {
 }
 
 function countPriorUnresolvedBlockingThreads(threadsData) {
-  if (!threadsData || !Array.isArray(threadsData.review_comments)) {
+  if (!threadsData || !Array.isArray(threadsData.inline_comments)) {
     return 0;
   }
-  return threadsData.review_comments.filter(isPriorBlockingBotComment).length;
+  return threadsData.inline_comments.filter(isPriorBlockingBotComment).length;
 }
 
 function resolveThreadsPath(env = process.env) {
+  // run_review_agent.sh moves staged threads.json into pr_context/threads.json before Pass 2.
+  const prContextPath = path.resolve('pr_context', 'threads.json');
+  if (fs.existsSync(prContextPath)) {
+    return prContextPath;
+  }
   if (env.RUNNER_TEMP) {
     const tempPath = path.join(env.RUNNER_TEMP, 'gemini_review_threads.json');
     if (fs.existsSync(tempPath)) {
@@ -59,6 +67,15 @@ function resolveThreadsPath(env = process.env) {
   }
   const fallback = path.resolve('verifier_only', 'threads.json');
   return fs.existsSync(fallback) ? fallback : null;
+}
+
+function isValidReviewPayload(obj) {
+  return Boolean(
+    obj &&
+      typeof obj === 'object' &&
+      typeof obj.summary === 'string' &&
+      Array.isArray(obj.comments)
+  );
 }
 
 async function syncReadyForHumanLabel({
@@ -141,32 +158,34 @@ async function postReview({ github, context, core, env = process.env }) {
     );
   }
 
-  let parsed;
+  let parsed = null;
   let parseFailed = false;
   const fencedMatch = rawResponse.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-  const candidateJson = fencedMatch ? fencedMatch[1].trim() : rawResponse;
-  try {
-    parsed = JSON.parse(candidateJson);
-  } catch (firstErr) {
-    const firstBrace = rawResponse.indexOf('{');
-    const lastBrace = rawResponse.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      try {
-        parsed = JSON.parse(rawResponse.slice(firstBrace, lastBrace + 1));
-      } catch (secondErr) {
-        parseFailed = true;
-        core.warning(
-          `Failed to parse Gemini JSON response (${secondErr.message}); falling back to summary-only output.`
-        );
-        parsed = { summary: rawResponse, comments: [] };
+  const candidates = [fencedMatch ? fencedMatch[1].trim() : rawResponse];
+  const firstBrace = rawResponse.indexOf('{');
+  const lastBrace = rawResponse.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(rawResponse.slice(firstBrace, lastBrace + 1));
+  }
+  let lastParseErr = 'missing string summary or array comments';
+  for (const candidate of candidates) {
+    try {
+      const obj = JSON.parse(candidate);
+      if (isValidReviewPayload(obj)) {
+        parsed = obj;
+        break;
       }
-    } else {
-      parseFailed = true;
-      core.warning(
-        `Failed to parse Gemini JSON response (${firstErr.message}); falling back to summary-only output.`
-      );
-      parsed = { summary: rawResponse, comments: [] };
+      lastParseErr = 'missing string summary or array comments';
+    } catch (err) {
+      lastParseErr = err.message;
     }
+  }
+  if (!parsed) {
+    parseFailed = true;
+    core.warning(
+      `Failed to parse Gemini review JSON response (${lastParseErr}); falling back to summary-only output.`
+    );
+    parsed = { summary: rawResponse, comments: [] };
   }
 
   const inlineComments = [];
@@ -399,5 +418,7 @@ postReview.isBlockingSeverity = isBlockingSeverity;
 postReview.isPriorBlockingBotComment = isPriorBlockingBotComment;
 postReview.countPriorUnresolvedBlockingThreads =
   countPriorUnresolvedBlockingThreads;
+postReview.resolveThreadsPath = resolveThreadsPath;
+postReview.isValidReviewPayload = isValidReviewPayload;
 
 module.exports = postReview;
