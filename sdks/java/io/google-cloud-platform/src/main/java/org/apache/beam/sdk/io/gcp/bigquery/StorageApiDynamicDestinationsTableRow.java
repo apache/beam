@@ -25,7 +25,6 @@ import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors.Descriptor;
-import com.google.protobuf.Message;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -195,6 +194,8 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     final TableRowToStorageApiProto.SchemaInformation schemaInformation;
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final CompiledMessageSchema compiledSchema;
+    final @Nullable CompiledMessageSchema compiledCdcSchema;
 
     TableRowConverter(
         DestinationT destination,
@@ -249,12 +250,16 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
               protoTableSchema, !autoSchemaUpdates, false);
+      compiledSchema = CompiledMessageSchema.compile(tableSchema, schemaInformation, descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 protoTableSchema, !autoSchemaUpdates, true);
+        compiledCdcSchema =
+            CompiledMessageSchema.compile(tableSchema, schemaInformation, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        compiledCdcSchema = null;
       }
     }
 
@@ -316,35 +321,37 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
 
       String changeType = null;
       String changeSequenceNum = null;
-      Descriptor descriptorToUse = descriptor;
+      CompiledMessageSchema schemaToUse = compiledSchema;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
-        descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        schemaToUse = Preconditions.checkStateNotNull(compiledCdcSchema);
       }
-      // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into
-      // the unknownFields variable. This allows us to handle schema updates in the write stage.
+      // If autoSchemaUpdates==true, then we allow unknown values at this step and lazily collect
+      // them only when encountered. This allows us to handle schema updates in the write stage
+      // without allocating TableRows when all fields match the schema.
       boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
-      @Nullable TableRow unknownFields = autoSchemaUpdates ? new TableRow() : null;
+      TableRowToStorageApiProto.@Nullable LazyUnknownFields lazyUnknown =
+          autoSchemaUpdates ? new TableRowToStorageApiProto.LazyUnknownFields() : null;
       boolean allowMissingFields = autoSchemaUpdates;
-      @Nullable Message msg =
-          TableRowToStorageApiProto.messageFromTableRow(
-              schemaInformation,
-              descriptorToUse,
+      byte @Nullable [] payloadBytes =
+          TableRowProtoEncoder.encode(
+              schemaToUse,
               tableRow,
               ignoreUnknown,
               allowMissingFields,
-              unknownFields,
+              lazyUnknown,
               changeType,
               changeSequenceNum,
               collectedExceptions);
 
-      if (unknownFields != null && unknownFields.isEmpty()) {
+      @Nullable TableRow unknownFields = lazyUnknown != null ? lazyUnknown.row : null;
+      if (unknownFields != null && TableRowToStorageApiProto.isUnknownMapEmpty(unknownFields)) {
         unknownFields = null;
       }
 
       return StorageApiWritePayload.of(
-          msg == null ? new byte[0] : msg.toByteArray(),
+          payloadBytes == null ? new byte[0] : payloadBytes,
           unknownFields,
           formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
           timestamp,
