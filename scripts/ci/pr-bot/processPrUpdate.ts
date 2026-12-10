@@ -22,8 +22,11 @@ const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
   getGitHubClient,
+  isBotUser,
+  isCommitterOrTrustedContributor,
   nextActionAuthor,
   nextActionReviewers,
+  removeRequestedReviewers,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
   getPrActionFromPayload,
@@ -94,7 +97,8 @@ async function processPrComment(
     commentAuthor,
     commentContents,
     stateClient,
-    reviewerConfig
+    reviewerConfig,
+    pull
   );
 
   // Check to see if notifications have been stopped before processing further.
@@ -172,6 +176,189 @@ async function setNextActionAuthor(
   await stateClient.writePrState(pull.number, prState);
 }
 
+export interface ReviewRequestedOptions {
+  githubClient?: any;
+  isAuthorizedActorFn?: (username: string) => Promise<boolean>;
+  removeRequestedReviewersFn?: (
+    pullNumber: number,
+    reviewers: string[],
+    githubClient?: any
+  ) => Promise<void>;
+  addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
+  setNextActionReviewersFn?: typeof setNextActionReviewers;
+  env?: NodeJS.ProcessEnv;
+}
+
+export async function handleReviewRequested(
+  payload: any,
+  pull: any,
+  stateClient: typeof PersistentState,
+  reviewerConfig: typeof ReviewerConfig,
+  options: ReviewRequestedOptions = {}
+) {
+  const githubClient = options.githubClient ?? getGitHubClient();
+  const isAuthorizedActor =
+    options.isAuthorizedActorFn ??
+    ((username: string) =>
+      isCommitterOrTrustedContributor(username, reviewerConfig));
+  const removeReviewers =
+    options.removeRequestedReviewersFn ?? removeRequestedReviewers;
+  const addComment = options.addPrCommentFn ?? addPrComment;
+  const setReviewers =
+    options.setNextActionReviewersFn ?? setNextActionReviewers;
+  const env = options.env ?? process.env;
+
+  const requestedReviewer = getRequestedReviewerFromPayload(payload, env);
+  const candidateReviewers: { login: string; type?: string }[] = [];
+  if (requestedReviewer?.login) {
+    if (!isBotUser(requestedReviewer)) {
+      candidateReviewers.push(requestedReviewer);
+    }
+  } else {
+    // Fallback (e.g. workflow_dispatch with action=review_requested): inspect
+    // all currently requested non-bot reviewers on the PR.
+    for (const req of pull.requested_reviewers || []) {
+      if (req?.login && !isBotUser(req)) {
+        candidateReviewers.push(req);
+      }
+    }
+  }
+
+  let prState = await stateClient.getPrState(pull.number);
+  let prStateModified = false;
+  let hadAuthorizedRequest = false;
+  const unauthorizedByLower = new Map<string, string>();
+  const actorAuthCache = new Map<string, boolean>();
+  const checkActorAuthorized = async (login: string): Promise<boolean> => {
+    const key = login.toLowerCase();
+    if (!actorAuthCache.has(key)) {
+      actorAuthCache.set(key, await isAuthorizedActor(login));
+    }
+    return actorAuthCache.get(key)!;
+  };
+
+  let reviewRequestedEvents: any[] | null = null;
+  const getLatestRequester = async (reviewerLogin: string): Promise<any> => {
+    if (reviewRequestedEvents === null) {
+      try {
+        const events = await githubClient.paginate(
+          githubClient.rest.issues.listEvents,
+          {
+            owner: REPO_OWNER,
+            repo: REPO,
+            issue_number: pull.number,
+            per_page: 100,
+          }
+        );
+        reviewRequestedEvents = events.filter(
+          (e: any) => e && e.event === "review_requested"
+        );
+      } catch (err) {
+        console.log(
+          `Unable to list issue events for PR ${pull.number}: ${err}`
+        );
+        reviewRequestedEvents = [];
+      }
+    }
+    const lower = reviewerLogin.toLowerCase();
+    const eventsList = reviewRequestedEvents || [];
+    for (let i = eventsList.length - 1; i >= 0; i--) {
+      const ev = eventsList[i];
+      if (
+        ev.requested_reviewer?.login &&
+        ev.requested_reviewer.login.toLowerCase() === lower
+      ) {
+        return ev.review_requester || ev.actor || null;
+      }
+    }
+    if (!payload?.workflow_run && payload?.requested_reviewer?.login) {
+      return payload.sender || null;
+    }
+    return null;
+  };
+
+  for (const candidate of candidateReviewers) {
+    const reviewerLogin = candidate.login;
+    const isAlreadyAssigned = prState.isReviewerAssigned(reviewerLogin);
+    let isAuthorized = isAlreadyAssigned;
+
+    if (!isAuthorized) {
+      const requester = await getLatestRequester(reviewerLogin);
+      if (!requester) {
+        console.log(
+          `PR ${pull.number}: unable to determine requester for ${reviewerLogin}; skipping unauthorized check`
+        );
+        continue;
+      }
+      const requesterLogin: string = requester.login || "";
+      isAuthorized =
+        isBotUser(requester) ||
+        (Boolean(requesterLogin) &&
+          (await checkActorAuthorized(requesterLogin)));
+    }
+
+    if (!isAuthorized) {
+      unauthorizedByLower.set(reviewerLogin.toLowerCase(), reviewerLogin);
+      continue;
+    }
+
+    hadAuthorizedRequest = true;
+    const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+      pull.labels,
+      [pull.user.login]
+    );
+    const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+    if (!prState.reviewersAssignedForLabels[label]) {
+      prState.reviewersAssignedForLabels[label] = reviewerLogin;
+      prStateModified = true;
+    }
+  }
+
+  if (unauthorizedByLower.size > 0) {
+    const currentRequestedByLower = new Map<string, string>();
+    for (const req of pull.requested_reviewers || []) {
+      if (req?.login && !isBotUser(req)) {
+        currentRequestedByLower.set(req.login.toLowerCase(), req.login);
+      }
+    }
+    const reviewersToRemove: string[] = [];
+    for (const lower of unauthorizedByLower.keys()) {
+      const currentLogin = currentRequestedByLower.get(lower);
+      if (currentLogin) {
+        reviewersToRemove.push(currentLogin);
+      }
+    }
+    if (reviewersToRemove.length > 0) {
+      console.log(
+        `PR ${pull.number}: removing unauthorized direct reviewer request(s): ${reviewersToRemove.join(", ")}`
+      );
+      await removeReviewers(pull.number, reviewersToRemove, githubClient);
+      const removedLower = new Set(
+        reviewersToRemove.map((r) => r.toLowerCase())
+      );
+      pull.requested_reviewers = (pull.requested_reviewers || []).filter(
+        (req: any) => !req?.login || !removedLower.has(req.login.toLowerCase())
+      );
+      if (!prState.commentedAboutDirectReviewerRequest) {
+        await addComment(
+          pull.number,
+          commentStrings.externalDirectReviewerRequestRemoved(reviewersToRemove)
+        );
+        prState.commentedAboutDirectReviewerRequest = true;
+        prStateModified = true;
+      }
+    }
+  }
+
+  if (prStateModified) {
+    await stateClient.writePrState(pull.number, prState);
+  }
+
+  if (hadAuthorizedRequest) {
+    await setReviewers(payload, pull, stateClient);
+  }
+}
+
 async function processPrUpdate() {
   const reviewerConfig = new ReviewerConfig(PATH_TO_CONFIG_FILE);
   const context = github.context;
@@ -233,22 +420,12 @@ async function processPrUpdate() {
           await setNextActionReviewers(payload, pull, stateClient);
         } else if (action === "review_requested") {
           console.log("Processing review_requested action");
-          const requestedReviewer = getRequestedReviewerFromPayload(payload);
-          if (requestedReviewer?.login && requestedReviewer?.type !== "Bot") {
-            let prState = await stateClient.getPrState(pull.number);
-            const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-              pull.labels,
-              [pull.user.login]
-            );
-            const label =
-              Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-            if (!prState.reviewersAssignedForLabels[label]) {
-              prState.reviewersAssignedForLabels[label] =
-                requestedReviewer.login;
-              await stateClient.writePrState(pull.number, prState);
-            }
-          }
-          await setNextActionReviewers(payload, pull, stateClient);
+          await handleReviewRequested(
+            payload,
+            pull,
+            stateClient,
+            reviewerConfig
+          );
         } else if (action === "converted_to_draft") {
           console.log("Processing converted_to_draft action");
           await setNextActionAuthor(payload, pull, stateClient);

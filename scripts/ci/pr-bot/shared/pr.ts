@@ -26,6 +26,7 @@ export class Pr {
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
   public reviewersAssignedAt: number;
+  public commentedAboutDirectReviewerRequest: boolean;
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -35,6 +36,7 @@ export class Pr {
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
     this.reviewersAssignedAt = 0;
+    this.commentedAboutDirectReviewerRequest = false;
 
     if (!propertyDictionary) {
       return;
@@ -64,7 +66,22 @@ export class Pr {
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
       }
+      if ("commentedAboutDirectReviewerRequest" in propertyDictionary) {
+        this.commentedAboutDirectReviewerRequest =
+          propertyDictionary["commentedAboutDirectReviewerRequest"];
+      }
     }
+  }
+
+  // Returns whether the given username is currently tracked as an assigned reviewer.
+  isReviewerAssigned(reviewer: string): boolean {
+    if (!reviewer) {
+      return false;
+    }
+    const lower = reviewer.toLowerCase();
+    return Object.values(this.reviewersAssignedForLabels).some(
+      (assigned) => assigned && assigned.toLowerCase() === lower
+    );
   }
 
   // Returns a label that the reviewer is assigned for.

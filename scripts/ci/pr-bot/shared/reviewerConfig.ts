@@ -151,6 +151,22 @@ ${yaml.dump(this.config)}`;
     );
   }
 
+  getTrustedContributors(): string[] {
+    return Array.isArray(this.config.trustedContributors)
+      ? this.config.trustedContributors
+      : [];
+  }
+
+  isTrustedContributor(username: string): boolean {
+    if (!username) {
+      return false;
+    }
+    const lower = username.toLowerCase();
+    return this.getTrustedContributors().some(
+      (contributor) => contributor.toLowerCase() === lower
+    );
+  }
+
   private excludeFromReviewers(
     reviewers: string[],
     exclusionList: string[]

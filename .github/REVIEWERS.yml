@@ -107,3 +107,20 @@ fallbackReviewers:
   - ahmedabu98
   - claudevdm
   - derrickaw
+# Trusted external contributors who share committer pr-bot privileges
+# (e.g., direct reviewer requests and reviewer override commands).
+# Keep in sync with .asf.yaml creation_cap bypass_users where appropriate.
+trustedContributors:
+  - aIbrahiim
+  - AMOOOMA
+  - jk-shah
+  - bvolpato
+  - acrites
+  - arunpandianp
+  - tarun-google
+  - tkaymak
+  - junaiddshaukat
+  - sjvanrossum
+  - mutianf
+  - prodriguezdefino
+  - iht
