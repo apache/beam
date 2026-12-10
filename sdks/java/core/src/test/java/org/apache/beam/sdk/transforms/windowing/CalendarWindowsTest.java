@@ -265,6 +265,41 @@ public class CalendarWindowsTest {
   }
 
   @Test
+  public void testWindowsBeginningOnDayMissingFromSomeMonths() throws Exception {
+    // The window that would begin on February 31 begins on February 29 instead, but it still ends
+    // on March 31, where the next window begins.
+    Map<IntervalWindow, Set<String>> expected = new HashMap<>();
+    expected.put(
+        new IntervalWindow(makeTimestamp(2024, 2, 29, 0, 0), makeTimestamp(2024, 3, 31, 0, 0)),
+        set(
+            makeTimestamp(2024, 3, 29, 0, 0).getMillis(),
+            makeTimestamp(2024, 3, 30, 12, 0).getMillis()));
+    expected.put(
+        new IntervalWindow(makeTimestamp(2024, 3, 31, 0, 0), makeTimestamp(2024, 4, 30, 0, 0)),
+        set(makeTimestamp(2024, 3, 31, 0, 0).getMillis()));
+    assertEquals(
+        expected,
+        runWindowFn(
+            CalendarWindows.months(1).withStartingMonth(2024, 1).beginningOnDay(31),
+            Arrays.asList(
+                makeTimestamp(2024, 3, 29, 0, 0).getMillis(),
+                makeTimestamp(2024, 3, 30, 12, 0).getMillis(),
+                makeTimestamp(2024, 3, 31, 0, 0).getMillis())));
+
+    // Likewise, the window that would begin on February 29, 2027 begins on February 28 but ends on
+    // February 29, 2028.
+    expected = new HashMap<>();
+    expected.put(
+        new IntervalWindow(makeTimestamp(2027, 2, 28, 0, 0), makeTimestamp(2028, 2, 29, 0, 0)),
+        set(makeTimestamp(2028, 2, 28, 12, 0).getMillis()));
+    assertEquals(
+        expected,
+        runWindowFn(
+            CalendarWindows.years(1).withStartingYear(2024).beginningOnDay(2, 29),
+            Arrays.asList(makeTimestamp(2028, 2, 28, 12, 0).getMillis())));
+  }
+
+  @Test
   public void testYearsCompatibility() throws IncompatibleWindowException {
     CalendarWindows.YearsWindows yearsWindows = CalendarWindows.years(2017).beginningOnDay(1, 1);
     yearsWindows.verifyCompatibility(CalendarWindows.years(2017).beginningOnDay(1, 1));

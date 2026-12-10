@@ -239,7 +239,10 @@ public class CalendarWindows {
       int monthOffset = Math.floorDiv(months, number) * number;
 
       DateTime begin = offsetStart.plusMonths(monthOffset);
-      DateTime end = begin.plusMonths(number);
+      // Compute end from offsetStart, not from begin: plusMonths moves a day that the month lacks
+      // (such as the 31st) to the last day of the month, and begin.plusMonths would keep that
+      // earlier day, ending this window before the next one begins.
+      DateTime end = offsetStart.plusMonths(monthOffset + number);
 
       return new IntervalWindow(begin.toInstant(), end.toInstant());
     }
@@ -361,7 +364,9 @@ public class CalendarWindows {
       int yearOffset = Math.floorDiv(years, number) * number;
 
       DateTime begin = offsetStart.plusYears(yearOffset);
-      DateTime end = begin.plusYears(number);
+      // Compute end from offsetStart, not from begin, for the same reason as in MonthsWindows: a
+      // window beginning on February 29 begins on February 28 in other years.
+      DateTime end = offsetStart.plusYears(yearOffset + number);
 
       return new IntervalWindow(begin.toInstant(), end.toInstant());
     }
