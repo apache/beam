@@ -21,6 +21,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -39,6 +40,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import net.bytebuddy.jar.asm.MethodVisitor;
 import net.bytebuddy.jar.asm.Opcodes;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
@@ -523,5 +526,70 @@ public class RowCoderGeneratorTieredTest {
     RowCoderGeneratorUtils.pushInt(noop, 100);
     RowCoderGeneratorUtils.pushInt(noop, 1000);
     RowCoderGeneratorUtils.pushInt(noop, 100_000);
+  }
+
+  @Test
+  public void testConcurrentGenerateAndOverrideEncodingPositions() throws Exception {
+    for (int iter = 0; iter < 12; iter++) {
+      // Use a distinct schema shape per iteration so ByteBuddy codegen runs outside cacheLock.
+      Schema.Builder sb = Schema.builder().addInt32Field("first").addInt32Field("second");
+      for (int k = 0; k < iter; k++) {
+        sb.addInt64Field("pad_" + k);
+      }
+      Schema schema = sb.build();
+      UUID uuid = schema.getUUID();
+      Map<String, Integer> reversed = new HashMap<>();
+      int count = schema.getFieldCount();
+      for (int i = 0; i < count; i++) {
+        reversed.put(schema.getField(i).getName(), count - 1 - i);
+      }
+
+      CountDownLatch start = new CountDownLatch(1);
+      AtomicReference<Coder<Row>> generatedRef = new AtomicReference<>();
+      AtomicReference<Throwable> errorRef = new AtomicReference<>();
+
+      Thread genThread =
+          new Thread(
+              () -> {
+                try {
+                  start.await();
+                  generatedRef.set(RowCoderGenerator.generate(schema));
+                } catch (Throwable t) {
+                  errorRef.compareAndSet(null, t);
+                }
+              });
+      Thread overrideThread =
+          new Thread(
+              () -> {
+                try {
+                  start.await();
+                  RowCoderGenerator.overrideEncodingPositions(uuid, reversed);
+                } catch (Throwable t) {
+                  errorRef.compareAndSet(null, t);
+                }
+              });
+
+      genThread.start();
+      overrideThread.start();
+      start.countDown();
+      genThread.join();
+      overrideThread.join();
+
+      if (errorRef.get() != null) {
+        throw new AssertionError("Concurrent generate/override failed", errorRef.get());
+      }
+      Coder<Row> coder = generatedRef.get();
+      assertSame(coder, RowCoderGenerator.generate(schema));
+
+      @Nullable Object[] values = new Object[count];
+      values[0] = 101;
+      values[1] = 202;
+      for (int k = 0; k < iter; k++) {
+        values[2 + k] = 1000L + k;
+      }
+      Row row = Row.attachValues(schema, values);
+      byte[] bytes = CoderUtils.encodeToByteArray(coder, row);
+      assertEquals(row, CoderUtils.decodeFromByteArray(coder, bytes));
+    }
   }
 }

@@ -356,14 +356,45 @@ public final class RowWireCodec {
   }
 
   /**
-   * Patches the {@code beam:coder:row:v1} header prefix ({@code VarInt(fieldCount)} followed by a
-   * 1-byte {@code nullByteLen} in {@code [0, 127]}) in-place at the start of {@code buf} and
+   * Patches the {@code beam:coder:row:v1} header prefix ({@code VarInt(fieldCount)} followed by
+   * {@code VarInt(nullByteLen)}) in-place at the start of {@code buf}, compacting the null bitmap
+   * left from {@code hdrReserve} when {@code nullByteLen} encodes in fewer bytes than reserved, and
    * returns the buffer position immediately after the null bitmap.
+   *
+   * <p>Callers must reserve {@code hdrReserve >= VarInt.getLength(fieldCount) +
+   * VarInt.getLength(nullByteLen)} bytes before writing the null bitmap with {@link
+   * #putChunkNullMask32} (typically {@code VarInt.getLength(fieldCount) +
+   * VarInt.getLength((fieldCount + 7) >>> 3)}).
    */
-  public static int patchWideNullHeaderPrefix(byte[] buf, int fieldCount, int nullByteLen) {
-    int pos = putVarInt(buf, 0, fieldCount);
-    buf[pos++] = (byte) nullByteLen;
-    return pos + nullByteLen;
+  public static int patchWideNullHeaderPrefix(
+      byte[] buf, int fieldCount, int nullByteLen, int hdrReserve) {
+    int hdrPos = putVarInt(buf, 0, fieldCount);
+    if ((nullByteLen & ~0x7F) == 0) {
+      buf[hdrPos++] = (byte) nullByteLen;
+    } else {
+      if (nullByteLen < 0) {
+        throw new IllegalArgumentException("Invalid null bitset length: " + nullByteLen);
+      }
+      hdrPos = putVarInt(buf, hdrPos, nullByteLen);
+    }
+    if (hdrPos != hdrReserve) {
+      if (hdrPos > hdrReserve) {
+        throw new IllegalArgumentException(
+            "Reserved header bytes ("
+                + hdrReserve
+                + ") too small for fieldCount="
+                + fieldCount
+                + ", nullByteLen="
+                + nullByteLen
+                + " (needed "
+                + hdrPos
+                + ")");
+      }
+      if (nullByteLen > 0) {
+        System.arraycopy(buf, hdrReserve, buf, hdrPos, nullByteLen);
+      }
+    }
+    return hdrPos + nullByteLen;
   }
 
   /**

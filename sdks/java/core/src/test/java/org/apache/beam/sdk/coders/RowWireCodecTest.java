@@ -19,6 +19,7 @@ package org.apache.beam.sdk.coders;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -730,6 +731,103 @@ public class RowWireCodecTest {
       assertEquals(1L, RowWireCodec.sizeOfNullMask(-1));
       assertEquals(2L, RowWireCodec.sizeOfNullMask(0));
       assertEquals(18L, RowWireCodec.sizeOfNullMask(130));
+    } finally {
+      RowWireCodec.scratchPool().release(buf);
+    }
+  }
+
+  @Test
+  public void testPatchWideNullHeaderPrefixAndPutChunkNullMask32() throws Exception {
+    byte[] buf = RowWireCodec.scratchPool().acquire();
+    try {
+      // 1) 512 fields (hdrReserve = VarInt(512) + VarInt(64) = 2 + 1 = 3): no-nulls and 64-byte
+      //    null bitmap (exact-fit fast path, no compaction).
+      int hdr512 = VarInt.getLength(512) + VarInt.getLength((512 + 7) >>> 3);
+      assertEquals(3, hdr512);
+      int highest = 0;
+      for (int c = 0; c < 16; c++) {
+        highest = RowWireCodec.putChunkNullMask32(buf, hdr512, c, 0, highest);
+      }
+      assertEquals(0, highest);
+      int pos = RowWireCodec.patchWideNullHeaderPrefix(buf, 512, highest, hdr512);
+      assertEquals(3, pos);
+      ByteArrayInputStream in0 = new ByteArrayInputStream(buf, 0, pos);
+      assertEquals(512, RowWireCodec.readVarInt(in0));
+      assertEquals(0, RowWireCodec.readVarInt(in0));
+
+      highest = 0;
+      for (int c = 0; c < 16; c++) {
+        int mask = (c == 0) ? 1 : (c == 15 ? (1 << 31) : 0);
+        highest = RowWireCodec.putChunkNullMask32(buf, hdr512, c, mask, highest);
+      }
+      assertEquals(64, highest);
+      pos = RowWireCodec.patchWideNullHeaderPrefix(buf, 512, highest, hdr512);
+      assertEquals(67, pos);
+      ByteArrayInputStream in512 = new ByteArrayInputStream(buf, 0, pos);
+      assertEquals(512, RowWireCodec.readVarInt(in512));
+      int n512 = RowWireCodec.readVarInt(in512);
+      assertEquals(64, n512);
+      byte[] decoded512 = RowWireCodec.readNullBytes(in512, n512, new byte[64]);
+      assertTrue(RowWireCodec.isNullBitSet(decoded512, n512, 0));
+      assertFalse(RowWireCodec.isNullBitSet(decoded512, n512, 1));
+      assertFalse(RowWireCodec.isNullBitSet(decoded512, n512, 510));
+      assertTrue(RowWireCodec.isNullBitSet(decoded512, n512, 511));
+
+      // 2) 1024 fields (hdrReserve = VarInt(1024) + VarInt(128) = 2 + 2 = 4):
+      //    a) nullByteLen == 128 (2-byte VarInt, exact fit at 1017..1024 boundary).
+      int hdr1024 = VarInt.getLength(1024) + VarInt.getLength((1024 + 7) >>> 3);
+      assertEquals(4, hdr1024);
+      highest = 0;
+      for (int c = 0; c < 32; c++) {
+        int mask = (c == 0) ? 1 : (c == 31 ? (1 << 31) : 0);
+        highest = RowWireCodec.putChunkNullMask32(buf, hdr1024, c, mask, highest);
+      }
+      assertEquals(128, highest);
+      pos = RowWireCodec.patchWideNullHeaderPrefix(buf, 1024, highest, hdr1024);
+      assertEquals(132, pos);
+      ByteArrayInputStream in1024Full = new ByteArrayInputStream(buf, 0, pos);
+      assertEquals(1024, RowWireCodec.readVarInt(in1024Full));
+      int n1024Full = RowWireCodec.readVarInt(in1024Full);
+      assertEquals(128, n1024Full);
+      byte[] decoded1024Full = RowWireCodec.readNullBytes(in1024Full, n1024Full, new byte[128]);
+      assertTrue(RowWireCodec.isNullBitSet(decoded1024Full, n1024Full, 0));
+      assertFalse(RowWireCodec.isNullBitSet(decoded1024Full, n1024Full, 1022));
+      assertTrue(RowWireCodec.isNullBitSet(decoded1024Full, n1024Full, 1023));
+      assertEquals(1 << 31, RowWireCodec.extractChunkNullMask32(decoded1024Full, n1024Full, 31));
+
+      //    b) Sparse nulls (nullByteLen == 10 < 128): compacts bitmap left from offset 4 to 3.
+      highest = 0;
+      for (int c = 0; c < 32; c++) {
+        int mask = (c == 0) ? (1 << 3) : (c == 2 ? (1 << 15) : 0);
+        highest = RowWireCodec.putChunkNullMask32(buf, hdr1024, c, mask, highest);
+      }
+      assertEquals(10, highest);
+      pos = RowWireCodec.patchWideNullHeaderPrefix(buf, 1024, highest, hdr1024);
+      assertEquals(13, pos);
+      ByteArrayInputStream in1024Sparse = new ByteArrayInputStream(buf, 0, pos);
+      assertEquals(1024, RowWireCodec.readVarInt(in1024Sparse));
+      int n1024Sparse = RowWireCodec.readVarInt(in1024Sparse);
+      assertEquals(10, n1024Sparse);
+      byte[] decoded1024Sparse =
+          RowWireCodec.readNullBytes(in1024Sparse, n1024Sparse, new byte[16]);
+      assertTrue(RowWireCodec.isNullBitSet(decoded1024Sparse, n1024Sparse, 3));
+      assertTrue(RowWireCodec.isNullBitSet(decoded1024Sparse, n1024Sparse, 79));
+      assertFalse(RowWireCodec.isNullBitSet(decoded1024Sparse, n1024Sparse, 80));
+
+      //    c) Zero nulls with 2-byte reserved header: no copy needed, returns 3.
+      pos = RowWireCodec.patchWideNullHeaderPrefix(buf, 1024, 0, hdr1024);
+      assertEquals(3, pos);
+      ByteArrayInputStream in1024Zero = new ByteArrayInputStream(buf, 0, pos);
+      assertEquals(1024, RowWireCodec.readVarInt(in1024Zero));
+      assertEquals(0, RowWireCodec.readVarInt(in1024Zero));
+
+      // 3) Invalid arguments fail fast instead of corrupting the wire stream.
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> RowWireCodec.patchWideNullHeaderPrefix(buf, 1024, -1, hdr1024));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> RowWireCodec.patchWideNullHeaderPrefix(buf, 1024, 128, 3));
     } finally {
       RowWireCodec.scratchPool().release(buf);
     }

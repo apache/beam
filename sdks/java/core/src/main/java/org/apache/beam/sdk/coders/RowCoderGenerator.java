@@ -52,6 +52,7 @@ import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -409,113 +410,128 @@ public abstract class RowCoderGenerator {
 
   public static Coder<Row> generate(Schema schema) {
     UUID uuid = Preconditions.checkNotNull(schema.getUUID());
-    int fieldCount;
-    int[] encodingPosToRowIndex;
-    boolean identityPositions;
-    boolean hasNullableFields;
-    Coder[] componentCoders;
-    Coder[] elemCoders;
-    boolean hasRowList;
-    FieldKind[] fieldKinds;
-    long fixedPayloadSize;
+    while (true) {
+      @Nullable WithStackTrace<Map<String, Integer>> observedOverride;
+      int fieldCount;
+      int[] encodingPosToRowIndex;
+      boolean identityPositions;
+      boolean hasNullableFields;
+      Coder[] componentCoders;
+      Coder[] elemCoders;
+      boolean hasRowList;
+      FieldKind[] fieldKinds;
+      long fixedPayloadSize;
 
-    // Avoid using computeIfAbsent which may cause issues with nested schemas.
-    synchronized (cacheLock) {
-      @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
-      if (existingRowCoder != null) {
-        return existingRowCoder.getValue();
-      }
-
-      fieldCount = schema.getFieldCount();
-      encodingPosToRowIndex = resolveEncodingPosToRowIndexLocked(schema, uuid);
-      identityPositions = true;
-      for (int i = 0; i < fieldCount; i++) {
-        if (encodingPosToRowIndex[i] != i) {
-          identityPositions = false;
-          break;
+      // Avoid using computeIfAbsent which may cause issues with nested schemas.
+      synchronized (cacheLock) {
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null) {
+          return existingRowCoder.getValue();
         }
-      }
 
-      hasNullableFields = schema.hasNullableFields();
-      componentCoders = new Coder[fieldCount];
-      elemCoders = new Coder[fieldCount];
-      hasRowList = false;
-      fieldKinds = new FieldKind[fieldCount];
-      fixedPayloadSize = hasNullableFields ? -1L : 0L;
-
-      for (int i = 0; i < fieldCount; ++i) {
-        int rowIndex = encodingPosToRowIndex[i];
-        FieldType fieldType = schema.getField(rowIndex).getType();
-        FieldKind kind = fieldKindForFieldTypeLocked(fieldType);
-        fieldKinds[i] = kind;
-        if (kind == FieldKind.ROW) {
-          Schema nestedRowSchema = fieldType.getRowSchema();
-          if (nestedRowSchema != null && nestedRowSchema.getUUID() != null) {
-            componentCoders[i] = generate(nestedRowSchema);
-          } else {
-            // Preserve SchemaCoder.of() behavior of cloning & assigning UUIDs to nested schemas.
-            componentCoders[i] = SchemaCoder.coderForFieldType(fieldType.withNullable(false));
+        observedOverride = ENCODING_POSITION_OVERRIDES.get(uuid);
+        fieldCount = schema.getFieldCount();
+        encodingPosToRowIndex = resolveEncodingPosToRowIndexLocked(schema, uuid);
+        identityPositions = true;
+        for (int i = 0; i < fieldCount; i++) {
+          if (encodingPosToRowIndex[i] != i) {
+            identityPositions = false;
+            break;
           }
-        } else {
-          // Nulls are handled by RowCoderGenerator's null bitmap, so use withNullable(false).
-          componentCoders[i] = SchemaCoder.coderForFieldType(fieldType.withNullable(false));
-          if (kind == FieldKind.ROW_LIST) {
-            Schema elemRowSchema = fieldType.getCollectionElementType().getRowSchema();
-            if (elemRowSchema != null && elemRowSchema.getUUID() != null) {
-              elemCoders[i] = generate(elemRowSchema);
-              hasRowList = true;
+        }
+
+        hasNullableFields = schema.hasNullableFields();
+        componentCoders = new Coder[fieldCount];
+        elemCoders = new Coder[fieldCount];
+        hasRowList = false;
+        fieldKinds = new FieldKind[fieldCount];
+        fixedPayloadSize = hasNullableFields ? -1L : 0L;
+
+        for (int i = 0; i < fieldCount; ++i) {
+          int rowIndex = encodingPosToRowIndex[i];
+          FieldType fieldType = schema.getField(rowIndex).getType();
+          FieldKind kind = fieldKindForFieldTypeLocked(fieldType);
+          fieldKinds[i] = kind;
+          if (kind == FieldKind.ROW) {
+            Schema nestedRowSchema = fieldType.getRowSchema();
+            if (nestedRowSchema != null && nestedRowSchema.getUUID() != null) {
+              componentCoders[i] = generate(nestedRowSchema);
             } else {
-              fieldKinds[i] = FieldKind.OTHER;
+              // Preserve SchemaCoder.of() behavior of cloning & assigning UUIDs to nested schemas.
+              componentCoders[i] = SchemaCoder.coderForFieldType(fieldType.withNullable(false));
+            }
+          } else {
+            // Nulls are handled by RowCoderGenerator's null bitmap, so use withNullable(false).
+            componentCoders[i] = SchemaCoder.coderForFieldType(fieldType.withNullable(false));
+            if (kind == FieldKind.ROW_LIST) {
+              Schema elemRowSchema = fieldType.getCollectionElementType().getRowSchema();
+              if (elemRowSchema != null && elemRowSchema.getUUID() != null) {
+                elemCoders[i] = generate(elemRowSchema);
+                hasRowList = true;
+              } else {
+                fieldKinds[i] = FieldKind.OTHER;
+              }
+            }
+          }
+
+          if (fixedPayloadSize >= 0L) {
+            int fixed = kind.fixedByteSize;
+            if (fixed >= 0) {
+              fixedPayloadSize += fixed;
+            } else {
+              fixedPayloadSize = -1L;
             }
           }
         }
+      }
 
-        if (fixedPayloadSize >= 0L) {
-          int fixed = kind.fixedByteSize;
-          if (fixed >= 0) {
-            fixedPayloadSize += fixed;
-          } else {
-            fixedPayloadSize = -1L;
-          }
+      // Generate or look up the stateless ByteBuddy RowFieldCodec outside cacheLock so concurrent
+      // callers (and cache hits in GENERATED_CODERS) are never blocked during COMPUTE_FRAMES.
+      @Nullable RowFieldCodec fieldCodec = null;
+      if (fieldCount >= 1 && fieldCount <= MAX_CHUNKED_FIELDS) {
+        boolean includeNullableDecode = fieldCount <= MAX_UNROLLED_FIELDS || hasNullableFields;
+        boolean includeRowBody =
+            fieldCount <= MAX_UNROLLED_FIELDS || !hasNullableFields || schema.isStaticEncoding();
+        fieldCodec =
+            getOrGenerateFieldCodec(
+                fieldKinds, encodingPosToRowIndex, includeNullableDecode, includeRowBody);
+      }
+
+      Coder<Row> rowCoder =
+          new GeneratedRowCoder(
+              schema,
+              componentCoders,
+              hasRowList ? elemCoders : null,
+              fieldKinds,
+              encodingPosToRowIndex,
+              hasNullableFields,
+              identityPositions,
+              fixedPayloadSize,
+              fieldCodec);
+
+      synchronized (cacheLock) {
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null) {
+          return existingRowCoder.getValue();
         }
+        // If overrideEncodingPositions(uuid, ...) arrived while generating bytecode outside
+        // cacheLock, rebuild with the new encoding positions instead of caching a stale coder.
+        @Nullable
+        WithStackTrace<Map<String, Integer>> currentOverride =
+            ENCODING_POSITION_OVERRIDES.get(uuid);
+        if (currentOverride != observedOverride
+            && !Objects.equals(
+                observedOverride != null ? observedOverride.getValue() : null,
+                currentOverride != null ? currentOverride.getValue() : null)) {
+          continue;
+        }
+        String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
+        GENERATED_CODERS.put(uuid, new WithStackTrace<>(rowCoder, stackTrace));
+        if (LOG.isDebugEnabled()) {
+          LOG.debug("Created row coder for uuid {} at {}", uuid, stackTrace);
+        }
+        return rowCoder;
       }
-    }
-
-    // Generate or look up the stateless ByteBuddy RowFieldCodec outside cacheLock so concurrent
-    // callers (and cache hits in GENERATED_CODERS) are never blocked during COMPUTE_FRAMES.
-    @Nullable RowFieldCodec fieldCodec = null;
-    if (fieldCount >= 1 && fieldCount <= MAX_CHUNKED_FIELDS) {
-      boolean includeNullableDecode = fieldCount <= MAX_UNROLLED_FIELDS || hasNullableFields;
-      boolean includeRowBody =
-          fieldCount <= MAX_UNROLLED_FIELDS || !hasNullableFields || schema.isStaticEncoding();
-      fieldCodec =
-          getOrGenerateFieldCodec(
-              fieldKinds, encodingPosToRowIndex, includeNullableDecode, includeRowBody);
-    }
-
-    Coder<Row> rowCoder =
-        new GeneratedRowCoder(
-            schema,
-            componentCoders,
-            hasRowList ? elemCoders : null,
-            fieldKinds,
-            encodingPosToRowIndex,
-            hasNullableFields,
-            identityPositions,
-            fixedPayloadSize,
-            fieldCodec);
-
-    synchronized (cacheLock) {
-      @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
-      if (existingRowCoder != null) {
-        return existingRowCoder.getValue();
-      }
-      String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
-      GENERATED_CODERS.put(uuid, new WithStackTrace<>(rowCoder, stackTrace));
-      if (LOG.isDebugEnabled()) {
-        LOG.debug("Created row coder for uuid {} at {}", uuid, stackTrace);
-      }
-      return rowCoder;
     }
   }
 
