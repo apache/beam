@@ -1740,6 +1740,7 @@ def merge_providers(*provider_sets) -> Mapping[str, Iterable[Provider]]:
 def standard_providers():
   from apache_beam.yaml.yaml_combine import create_combine_providers
   from apache_beam.yaml.yaml_io import io_providers
+  from apache_beam.yaml.yaml_interval_join import create_interval_join_providers
   from apache_beam.yaml.yaml_join import create_join_providers
   from apache_beam.yaml.yaml_mapping import create_mapping_providers
   from apache_beam.yaml.yaml_specifiable import create_spec_providers
@@ -1749,6 +1750,7 @@ def standard_providers():
       create_java_builtin_provider(),
       create_mapping_providers(),
       create_combine_providers(),
+      create_interval_join_providers(),
       create_join_providers(),
       io_providers(),
       create_spec_providers(),
