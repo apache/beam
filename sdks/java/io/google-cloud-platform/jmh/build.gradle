@@ -19,8 +19,9 @@
 plugins { id 'org.apache.beam.module' }
 
 applyJavaNature(
-  automaticModuleName: 'org.apache.beam.sdk.io.gcp.jmh',
+  automaticModuleName: 'org.apache.beam.sdk.io.gcp.bigquery.jmh',
   enableJmh: true,
+  exportJavadoc: false,
   publish: false)
 
 description = "Apache Beam :: SDKs :: Java :: IO :: Google Cloud Platform :: JMH"

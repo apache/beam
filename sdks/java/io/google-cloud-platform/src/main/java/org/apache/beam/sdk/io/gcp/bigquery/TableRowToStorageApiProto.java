@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -975,8 +976,16 @@ public class TableRowToStorageApiProto {
   }
 
   private static boolean isUnknownListEmpty(List<?> list) {
-    for (int i = 0, n = list.size(); i < n; i++) {
-      Object row = list.get(i);
+    if (list instanceof RandomAccess) {
+      for (int i = 0, n = list.size(); i < n; i++) {
+        Object row = list.get(i);
+        if (row != null && !isUnknownMapEmpty((Map<?, ?>) row)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (Object row : list) {
       if (row != null && !isUnknownMapEmpty((Map<?, ?>) row)) {
         return false;
       }
@@ -1484,6 +1493,9 @@ public class TableRowToStorageApiProto {
         return null;
       }
       List<AbstractMap<String, Object>> cells = (List<AbstractMap<String, Object>>) fValue;
+      if (!(cells instanceof RandomAccess)) {
+        cells = new ArrayList<>(cells);
+      }
       DynamicMessage.Builder builder = DynamicMessage.newBuilder(descriptor);
       List<FieldDescriptor> descriptorFields = descriptor.getFields();
       int cellsToProcess = cells.size();
@@ -2036,33 +2048,65 @@ public class TableRowToStorageApiProto {
         @Nullable TableRow savedParent = lazyUnknownOut.row;
         @Nullable List<TableRow> repeatedUnknowns = null;
         int nonNullIndex = 0;
-        for (int idx = 0, size = listValue.size(); idx < size; idx++) {
-          @Nullable Object o = listValue.get(idx);
-          if (o != null) { // repeated field cannot contain null.
-            lazyUnknownOut.row = null;
-            protoList.add(
-                singularFieldToProtoValueInternal(
-                    schemaInformation,
-                    fieldDescriptor,
-                    o,
-                    ignoreUnknownValues,
-                    allowMissingRequiredFields,
-                    null,
-                    lazyUnknownOut,
-                    collectedExceptions));
-            @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-            if (itemUnknown != null) {
-              if (repeatedUnknowns == null) {
-                repeatedUnknowns = new ArrayList<>(size);
-                for (int k = 0; k < nonNullIndex; k++) {
-                  repeatedUnknowns.add(new TableRow());
+        int size = listValue.size();
+        if (listValue instanceof RandomAccess) {
+          for (int idx = 0; idx < size; idx++) {
+            @Nullable Object o = listValue.get(idx);
+            if (o != null) { // repeated field cannot contain null.
+              lazyUnknownOut.row = null;
+              protoList.add(
+                  singularFieldToProtoValueInternal(
+                      schemaInformation,
+                      fieldDescriptor,
+                      o,
+                      ignoreUnknownValues,
+                      allowMissingRequiredFields,
+                      null,
+                      lazyUnknownOut,
+                      collectedExceptions));
+              @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+              if (itemUnknown != null) {
+                if (repeatedUnknowns == null) {
+                  repeatedUnknowns = new ArrayList<>(size);
+                  for (int k = 0; k < nonNullIndex; k++) {
+                    repeatedUnknowns.add(new TableRow());
+                  }
                 }
+                repeatedUnknowns.add(itemUnknown);
+              } else if (repeatedUnknowns != null) {
+                repeatedUnknowns.add(new TableRow());
               }
-              repeatedUnknowns.add(itemUnknown);
-            } else if (repeatedUnknowns != null) {
-              repeatedUnknowns.add(new TableRow());
+              nonNullIndex++;
             }
-            nonNullIndex++;
+          }
+        } else {
+          for (@Nullable Object o : listValue) {
+            if (o != null) { // repeated field cannot contain null.
+              lazyUnknownOut.row = null;
+              protoList.add(
+                  singularFieldToProtoValueInternal(
+                      schemaInformation,
+                      fieldDescriptor,
+                      o,
+                      ignoreUnknownValues,
+                      allowMissingRequiredFields,
+                      null,
+                      lazyUnknownOut,
+                      collectedExceptions));
+              @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+              if (itemUnknown != null) {
+                if (repeatedUnknowns == null) {
+                  repeatedUnknowns = new ArrayList<>(size);
+                  for (int k = 0; k < nonNullIndex; k++) {
+                    repeatedUnknowns.add(new TableRow());
+                  }
+                }
+                repeatedUnknowns.add(itemUnknown);
+              } else if (repeatedUnknowns != null) {
+                repeatedUnknowns.add(new TableRow());
+              }
+              nonNullIndex++;
+            }
           }
         }
         lazyUnknownOut.row = savedParent;
@@ -2074,9 +2118,24 @@ public class TableRowToStorageApiProto {
           }
           unknownFieldMap(parentRow, parentUnknownKey).put(parentUnknownKey, repeatedUnknowns);
         }
-      } else {
+      } else if (listValue instanceof RandomAccess) {
         for (int idx = 0, size = listValue.size(); idx < size; idx++) {
           @Nullable Object o = listValue.get(idx);
+          if (o != null) { // repeated field cannot contain null.
+            protoList.add(
+                singularFieldToProtoValueInternal(
+                    schemaInformation,
+                    fieldDescriptor,
+                    o,
+                    ignoreUnknownValues,
+                    allowMissingRequiredFields,
+                    getUnknownNestedFields,
+                    lazyUnknownOut,
+                    collectedExceptions));
+          }
+        }
+      } else {
+        for (@Nullable Object o : listValue) {
           if (o != null) { // repeated field cannot contain null.
             protoList.add(
                 singularFieldToProtoValueInternal(

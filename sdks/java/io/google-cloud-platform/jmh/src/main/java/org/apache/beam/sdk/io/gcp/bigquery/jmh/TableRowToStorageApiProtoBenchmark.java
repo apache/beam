@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.sdk.io.gcp.bigquery;
+package org.apache.beam.sdk.io.gcp.bigquery.jmh;
 
 import com.google.api.services.bigquery.model.TableCell;
 import com.google.api.services.bigquery.model.TableFieldSchema;
@@ -29,13 +29,11 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
-import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDynamicDestinations.MessageConverter;
+import org.apache.beam.sdk.io.gcp.bigquery.RowMutationInformation;
+import org.apache.beam.sdk.io.gcp.bigquery.StorageApiTableRowBenchmarkBridge;
+import org.apache.beam.sdk.io.gcp.bigquery.StorageApiTableRowBenchmarkBridge.TableRowConverterHandle;
+import org.apache.beam.sdk.io.gcp.bigquery.StorageApiWritePayload;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.ErrorCollector;
-import org.apache.beam.sdk.options.PipelineOptions;
-import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -50,7 +48,7 @@ import org.openjdk.jmh.annotations.Warmup;
 
 /**
  * JMH benchmarks for BigQuery Storage Write API {@link TableRow} to protobuf conversion through
- * {@link StorageApiDynamicDestinationsTableRow} and {@link TableRowToStorageApiProto}.
+ * {@code StorageApiDynamicDestinationsTableRow} and {@code TableRowToStorageApiProto}.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -61,49 +59,6 @@ public class TableRowToStorageApiProtoBenchmark {
 
   private static final int ROW_POOL_SIZE = 64;
   private static final int ROW_POOL_MASK = ROW_POOL_SIZE - 1;
-
-  private static final class StaticDynamicDestinations
-      extends DynamicDestinations<TableRow, TableDestination> {
-    private final TableDestination destination;
-    private final TableSchema schema;
-
-    StaticDynamicDestinations(String tableSpec, TableSchema schema) {
-      this.destination = new TableDestination(tableSpec, null);
-      this.schema = schema;
-    }
-
-    @Override
-    public TableDestination getDestination(@Nullable ValueInSingleWindow<TableRow> element) {
-      return destination;
-    }
-
-    @Override
-    public TableDestination getTable(TableDestination destination) {
-      return destination;
-    }
-
-    @Override
-    public TableSchema getSchema(TableDestination destination) {
-      return schema;
-    }
-  }
-
-  private static MessageConverter<TableRow> createConverter(
-      String tableSpec, TableSchema schema, boolean usesCdc, boolean autoSchemaUpdates) {
-    PipelineOptions options = PipelineOptionsFactory.create();
-    StorageApiDynamicDestinationsTableRow<TableRow, TableDestination> dynamicDestinations =
-        new StorageApiDynamicDestinationsTableRow<>(
-            new StaticDynamicDestinations(tableSpec, schema),
-            BigQueryIO.TableRowFormatFunction.fromSerializableFunction(row -> row),
-            null,
-            usesCdc,
-            CreateDisposition.CREATE_NEVER,
-            false,
-            autoSchemaUpdates,
-            false);
-    return dynamicDestinations.getMessageConverter(
-        new TableDestination(tableSpec, null), options, null, null);
-  }
 
   private static TableFieldSchema field(String name, String type) {
     return new TableFieldSchema().setName(name).setType(type).setMode("NULLABLE");
@@ -386,12 +341,12 @@ public class TableRowToStorageApiProtoBenchmark {
 
   @State(Scope.Benchmark)
   public static class BenchmarkState {
-    MessageConverter<TableRow> flatWideConverter;
-    MessageConverter<TableRow> flatWideCdcConverter;
-    MessageConverter<TableRow> nestedConverter;
-    MessageConverter<TableRow> nestedAutoUpdateConverter;
-    MessageConverter<TableRow> wideSparseConverter;
-    MessageConverter<TableRow> temporalHeavyConverter;
+    TableRowConverterHandle flatWideConverter;
+    TableRowConverterHandle flatWideCdcConverter;
+    TableRowConverterHandle nestedConverter;
+    TableRowConverterHandle nestedAutoUpdateConverter;
+    TableRowConverterHandle wideSparseConverter;
+    TableRowConverterHandle temporalHeavyConverter;
 
     TableRow[] flatWideTypedRows;
     TableRow[] flatWideJsonStringRows;
@@ -408,14 +363,24 @@ public class TableRowToStorageApiProtoBenchmark {
       TableSchema wideSparseSchema = buildWideSparseSchema();
       TableSchema temporalSchema = buildTemporalHeavySchema();
 
-      flatWideConverter = createConverter("proj:ds.flat_wide", flatWideSchema, false, false);
-      flatWideCdcConverter = createConverter("proj:ds.flat_wide_cdc", flatWideSchema, true, false);
-      nestedConverter = createConverter("proj:ds.nested", nestedSchema, false, false);
+      flatWideConverter =
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.flat_wide", flatWideSchema, false, false);
+      flatWideCdcConverter =
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.flat_wide_cdc", flatWideSchema, true, false);
+      nestedConverter =
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.nested", nestedSchema, false, false);
       nestedAutoUpdateConverter =
-          createConverter("proj:ds.nested_autoupdate", nestedSchema, false, true);
-      wideSparseConverter = createConverter("proj:ds.wide_sparse", wideSparseSchema, false, false);
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.nested_autoupdate", nestedSchema, false, true);
+      wideSparseConverter =
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.wide_sparse", wideSparseSchema, false, false);
       temporalHeavyConverter =
-          createConverter("proj:ds.temporal_heavy", temporalSchema, false, false);
+          StorageApiTableRowBenchmarkBridge.createTableRowConverter(
+              "proj:ds.temporal_heavy", temporalSchema, false, false);
 
       flatWideTypedRows = new TableRow[ROW_POOL_SIZE];
       flatWideJsonStringRows = new TableRow[ROW_POOL_SIZE];

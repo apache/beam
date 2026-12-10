@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -863,5 +864,47 @@ public class TableRowProtoEncoderTest {
                   null,
                   ErrorCollector.DONT_COLLECT));
     }
+  }
+
+  @Test
+  @SuppressWarnings("JdkObsolete")
+  public void testNonRandomAccessListParity() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                Arrays.asList(
+                    new TableFieldSchema().setName("tags").setType("STRING").setMode("REPEATED"),
+                    new TableFieldSchema()
+                        .setName("records")
+                        .setType("STRUCT")
+                        .setMode("REPEATED")
+                        .setFields(
+                            Collections.singletonList(
+                                new TableFieldSchema()
+                                    .setName("k")
+                                    .setType("STRING")
+                                    .setMode("NULLABLE")))));
+
+    LinkedList<Object> tags = new LinkedList<>(Arrays.asList("t1", null, "t2", "t3"));
+    LinkedList<Object> records =
+        new LinkedList<>(
+            Arrays.asList(
+                new TableRow().set("k", "a"),
+                null,
+                new TableRow().set("k", "b").set("extra", "u"),
+                new TableRow().set("k", "c")));
+
+    TableRow mapRow = new TableRow().set("tags", tags).set("records", records);
+    assertParity(schema, mapRow, false, false, true, true, true, null, null);
+    assertParity(schema, mapRow, false, false, true, true, false, null, null);
+
+    LinkedList<TableCell> cells =
+        new LinkedList<>(
+            Arrays.asList(
+                new TableCell().setV(tags),
+                new TableCell().setV(records),
+                new TableCell().setV("trailing")));
+    TableRow cellRow = new TableRow().setF(cells);
+    assertParity(schema, cellRow, false, false, true, true, true, null, null);
   }
 }

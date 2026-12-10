@@ -16,5 +16,5 @@
  * limitations under the License.
  */
 
-/** JMH benchmarks for BigQuery I/O transforms and conversions. */
+/** Package-private bridges exposing BigQuery Storage API internals to JMH benchmarks. */
 package org.apache.beam.sdk.io.gcp.bigquery;

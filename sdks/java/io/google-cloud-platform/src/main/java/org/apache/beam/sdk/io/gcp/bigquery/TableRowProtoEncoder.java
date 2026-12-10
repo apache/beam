@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.Set;
 import org.apache.beam.sdk.io.gcp.bigquery.CompiledMessageSchema.CompiledField;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.ErrorCollector;
@@ -188,6 +189,9 @@ final class TableRowProtoEncoder {
       @Nullable String changeSequenceNum,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
+    if (!(cells instanceof RandomAccess)) {
+      cells = new ArrayList<>(cells);
+    }
     CompiledField[] fields = schema.fieldsByPosition;
     int cellsSize = cells.size();
     int cellsToProcess = cellsSize;
@@ -515,31 +519,40 @@ final class TableRowProtoEncoder {
         @Nullable TableRow savedParent = lazyUnknownOut.row;
         @Nullable List<TableRow> repeatedUnknowns = null;
         int nonNullIndex = 0;
-        for (int i = 0; i < size; i++) {
-          @Nullable Object item = listValue.get(i);
-          if (item != null) {
-            lazyUnknownOut.row = null;
-            encodeSingularValue(
-                field,
-                writer,
-                item,
-                ignoreUnknownValues,
-                allowMissingRequiredFields,
-                lazyUnknownOut,
-                collectedExceptions);
-            @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-            if (itemUnknown != null) {
-              if (repeatedUnknowns == null) {
-                repeatedUnknowns = new ArrayList<>(size);
-                for (int k = 0; k < nonNullIndex; k++) {
-                  repeatedUnknowns.add(new TableRow());
-                }
-              }
-              repeatedUnknowns.add(itemUnknown);
-            } else if (repeatedUnknowns != null) {
-              repeatedUnknowns.add(new TableRow());
+        if (listValue instanceof RandomAccess) {
+          for (int i = 0; i < size; i++) {
+            @Nullable Object item = listValue.get(i);
+            if (item != null) {
+              repeatedUnknowns =
+                  encodeRepeatedStructItem(
+                      field,
+                      writer,
+                      item,
+                      size,
+                      nonNullIndex++,
+                      repeatedUnknowns,
+                      ignoreUnknownValues,
+                      allowMissingRequiredFields,
+                      lazyUnknownOut,
+                      collectedExceptions);
             }
-            nonNullIndex++;
+          }
+        } else {
+          for (@Nullable Object item : listValue) {
+            if (item != null) {
+              repeatedUnknowns =
+                  encodeRepeatedStructItem(
+                      field,
+                      writer,
+                      item,
+                      size,
+                      nonNullIndex++,
+                      repeatedUnknowns,
+                      ignoreUnknownValues,
+                      allowMissingRequiredFields,
+                      lazyUnknownOut,
+                      collectedExceptions);
+            }
           }
         }
         lazyUnknownOut.row = savedParent;
@@ -552,9 +565,22 @@ final class TableRowProtoEncoder {
           TableRowToStorageApiProto.unknownFieldMap(parentRow, parentUnknownKey)
               .put(parentUnknownKey, repeatedUnknowns);
         }
-      } else {
+      } else if (listValue instanceof RandomAccess) {
         for (int i = 0; i < size; i++) {
           @Nullable Object item = listValue.get(i);
+          if (item != null) {
+            encodeSingularValue(
+                field,
+                writer,
+                item,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                lazyUnknownOut,
+                collectedExceptions);
+          }
+        }
+      } else {
+        for (@Nullable Object item : listValue) {
           if (item != null) {
             encodeSingularValue(
                 field,
@@ -604,6 +630,42 @@ final class TableRowProtoEncoder {
         allowMissingRequiredFields,
         lazyUnknownOut,
         collectedExceptions);
+  }
+
+  private static @Nullable List<TableRow> encodeRepeatedStructItem(
+      CompiledField field,
+      ProtoWireBuffer writer,
+      Object item,
+      int listSize,
+      int nonNullIndex,
+      @Nullable List<TableRow> repeatedUnknowns,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      LazyUnknownFields lazyUnknownOut,
+      ErrorCollector collectedExceptions)
+      throws SchemaConversionException {
+    lazyUnknownOut.row = null;
+    encodeSingularValue(
+        field,
+        writer,
+        item,
+        ignoreUnknownValues,
+        allowMissingRequiredFields,
+        lazyUnknownOut,
+        collectedExceptions);
+    @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+    if (itemUnknown != null) {
+      if (repeatedUnknowns == null) {
+        repeatedUnknowns = new ArrayList<>(listSize);
+        for (int k = 0; k < nonNullIndex; k++) {
+          repeatedUnknowns.add(new TableRow());
+        }
+      }
+      repeatedUnknowns.add(itemUnknown);
+    } else if (repeatedUnknowns != null) {
+      repeatedUnknowns.add(new TableRow());
+    }
+    return repeatedUnknowns;
   }
 
   private static void encodeSingularValue(
