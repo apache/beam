@@ -85,6 +85,7 @@ public class PeriodicSequenceTest {
     PCollection<TimestampedValue<KV<Instant, Instant>>> result =
         p.apply(Create.of(0))
             .apply(
+                "CreateSequenceDefinition",
                 MapElements.into(TypeDescriptor.of(PeriodicSequence.SequenceDefinition.class))
                     .via(
                         ignored -> {
