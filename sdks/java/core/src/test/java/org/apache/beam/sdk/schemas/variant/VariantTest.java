@@ -138,7 +138,8 @@ public class VariantTest {
     assertEquals(VariantType.DOUBLE, vector("primitive_double").getType());
     assertEquals(1234567890.1234, vector("primitive_double").getDouble(), 0.0);
     assertEquals(VariantType.FLOAT, vector("primitive_float").getType());
-    assertEquals(1234567940.0f, vector("primitive_float").getFloat(), 0.0f);
+    // The vector stores 1234567940 as a FLOAT; 1.234568E9f is the same float value.
+    assertEquals(1.234568E9f, vector("primitive_float").getFloat(), 0.0f);
 
     assertEquals(VariantType.DECIMAL4, vector("primitive_decimal4").getType());
     assertEquals(new BigDecimal("12.34"), vector("primitive_decimal4").getDecimal());
