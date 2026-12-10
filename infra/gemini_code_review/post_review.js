@@ -247,26 +247,7 @@ async function postReview({ github, context, core, env = process.env }) {
 
   const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
   const totalBlockingCount = newBlockingCount + priorBlockingCount;
-  const hasNewFindings = inlineComments.length > 0 || unplacedNotes.length > 0;
   const readyForHuman = !parseFailed && totalBlockingCount === 0;
-
-  // Advisory norm: stay silent when a valid review produces zero verified findings
-  // (never approve or post "LGTM"), while still updating the ready-for-human label.
-  if (!parseFailed && !hasNewFindings) {
-    core.info(
-      `Gemini review for PR #${prNumber} found 0 verified findings ` +
-        `(prior unresolved Critical/High threads: ${priorBlockingCount}); skipping PR review comment.`
-    );
-    await syncReadyForHumanLabel({
-      github,
-      context,
-      core,
-      prNumber,
-      shouldApply: readyForHuman,
-      dryRun,
-    });
-    return;
-  }
 
   const baseSummary = parsed.summary
     ? String(parsed.summary).trim()
@@ -280,9 +261,15 @@ async function postReview({ github, context, core, env = process.env }) {
   }
   const footerLines = [];
   if (totalBlockingCount > 0) {
-    footerLines.push(
-      `*Action required before human review: address the Critical/High finding(s) above and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label.*`
-    );
+    if (newBlockingCount > 0) {
+      footerLines.push(
+        `*Action required before human review: address the Critical/High finding(s) above and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label.*`
+      );
+    } else {
+      footerLines.push(
+        `*Action required before human review: resolve the remaining unresolved Critical/High finding(s) on this PR and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label.*`
+      );
+    }
   }
   footerLines.push(
     '*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*'

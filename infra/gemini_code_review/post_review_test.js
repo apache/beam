@@ -82,7 +82,7 @@ function makeHarness({ removeNotFound = false } = {}) {
   return { github, core, context, reviews, addedLabels, removedLabels, logs, warnings };
 }
 
-test('postReview: stays silent and applies ready-for-human when 0 findings', async () => {
+test('postReview: posts COMMENT summary and applies ready-for-human when 0 findings', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -100,7 +100,10 @@ test('postReview: stays silent and applies ready-for-human when 0 findings', asy
         core: h.core,
         env: { PR_NUMBER: '101', DRY_RUN: 'false' },
       });
-      assert.equal(h.reviews.length, 0);
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.deepEqual(h.reviews[0].comments, []);
+      assert.match(h.reviews[0].body, /No issues found\./);
       assert.deepEqual(h.addedLabels, [
         { issue_number: 101, labels: ['ready-for-human'] },
       ]);
@@ -215,13 +218,15 @@ test('postReview: keeps ready-for-human removed if prior Critical/High bot threa
         core: h.core,
         env: { PR_NUMBER: '104', DRY_RUN: 'false' },
       });
-      assert.equal(h.reviews.length, 0);
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.match(h.reviews[0].body, /unresolved Critical\/High finding/);
       assert.deepEqual(h.addedLabels, []);
     }
   );
 });
 
-test('postReview: applies ready-for-human when prior Critical/High bot thread is resolved', async () => {
+test('postReview: posts COMMENT and applies ready-for-human when prior Critical/High bot thread is resolved', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -249,7 +254,9 @@ test('postReview: applies ready-for-human when prior Critical/High bot thread is
         core: h.core,
         env: { PR_NUMBER: '105', DRY_RUN: 'false' },
       });
-      assert.equal(h.reviews.length, 0);
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.match(h.reviews[0].body, /All clean\./);
       assert.deepEqual(h.addedLabels, [
         { issue_number: 105, labels: ['ready-for-human'] },
       ]);
