@@ -104,6 +104,8 @@ public class BeamFnControlClient {
     private final Object lock = new Object();
     private volatile boolean outboundObserverInitialized = false;
     private @Nullable List<BeamFnApi.InstructionRequest> pendingRequests = null;
+    private boolean pendingCompleted = false;
+    private @Nullable Throwable pendingError = null;
 
     InboundObserver(Executor executorService) {
       this.executor = executorService;
@@ -111,16 +113,23 @@ public class BeamFnControlClient {
 
     /**
      * Enables request dispatch once {@link BeamFnControlClient#outboundObserver} has been assigned
-     * and dispatches any requests that arrived while the outbound observer was being constructed.
+     * and delivers any requests or terminal events that arrived while the outbound observer was
+     * being constructed.
      */
     void start() {
+      boolean completeOnFinish = false;
+      @Nullable Throwable errorOnFinish = null;
       while (true) {
         List<BeamFnApi.InstructionRequest> requestsToDispatch;
         synchronized (lock) {
           if (pendingRequests == null || pendingRequests.isEmpty()) {
             outboundObserverInitialized = true;
             pendingRequests = null;
-            return;
+            completeOnFinish = pendingCompleted;
+            errorOnFinish = pendingError;
+            pendingCompleted = false;
+            pendingError = null;
+            break;
           }
           requestsToDispatch = pendingRequests;
           pendingRequests = null;
@@ -128,6 +137,11 @@ public class BeamFnControlClient {
         for (BeamFnApi.InstructionRequest request : requestsToDispatch) {
           dispatch(request);
         }
+      }
+      if (errorOnFinish != null) {
+        onFinish.completeExceptionally(errorOnFinish);
+      } else if (completeOnFinish) {
+        onFinish.complete(COMPLETED);
       }
     }
 
@@ -173,11 +187,29 @@ public class BeamFnControlClient {
 
     @Override
     public void onError(Throwable t) {
+      if (!outboundObserverInitialized) {
+        synchronized (lock) {
+          if (!outboundObserverInitialized) {
+            if (pendingError == null) {
+              pendingError = t;
+            }
+            return;
+          }
+        }
+      }
       onFinish.completeExceptionally(t);
     }
 
     @Override
     public void onCompleted() {
+      if (!outboundObserverInitialized) {
+        synchronized (lock) {
+          if (!outboundObserverInitialized) {
+            pendingCompleted = true;
+            return;
+          }
+        }
+      }
       onFinish.complete(COMPLETED);
     }
   }
