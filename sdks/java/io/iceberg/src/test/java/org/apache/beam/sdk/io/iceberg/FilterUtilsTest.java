@@ -31,6 +31,7 @@ import static org.apache.iceberg.expressions.Expressions.notEqual;
 import static org.apache.iceberg.expressions.Expressions.notIn;
 import static org.apache.iceberg.expressions.Expressions.notNull;
 import static org.apache.iceberg.expressions.Expressions.or;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.apache.iceberg.util.DateTimeUtil.daysFromDate;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
@@ -51,6 +52,7 @@ import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -66,12 +68,11 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.expressions.And;
+import org.apache.iceberg.expressions.Binder;
+import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
-import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
-import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -661,6 +662,35 @@ public class FilterUtilsTest {
     }
   }
 
+  /**
+   * Under SQL, NOT IN, <>, < and <= are unknown on a null value and leave the row out, also with
+   * the column on the right and when the comparison converts to a constant.
+   */
+  @Test
+  public void testComparisonsLeaveOutNullRows() {
+    Schema schema =
+        new Schema(
+            optional(1, "n", Types.IntegerType.get()),
+            optional(2, "ts", Types.TimestampType.withoutZone()));
+    Record nulls = GenericRecord.create(schema);
+    List<String> filters =
+        Arrays.asList(
+            "\"n\" NOT IN (1, 2)",
+            "\"n\" <> 1",
+            "\"n\" < 1",
+            "\"n\" <= 1",
+            "1 > \"n\"",
+            "\"ts\" <> '2025-05-03T10:30:05.123456789'");
+    List<String> keepingNulls = new ArrayList<>();
+    for (String filter : filters) {
+      Evaluator evaluator = new Evaluator(schema.asStruct(), convert(filter, schema));
+      if (evaluator.eval(nulls)) {
+        keepingNulls.add(filter);
+      }
+    }
+    assertEquals(ImmutableList.of(), keepingNulls);
+  }
+
   @Test
   public void testAnd() {
     TestCase.expecting(
@@ -855,8 +885,10 @@ public class FilterUtilsTest {
     void validate() {
       Preconditions.checkState(
           schema != null && filter != null, "TestCase has not been fully initialized yet");
-      Expression actual = convert(filter, schema);
-      checkEquals(expected, actual);
+      // The fields here are required, so binding drops the not-null check that FilterUtils adds to
+      // NOT IN, <>, < and <=.
+      Expression actual = Binder.bind(schema.asStruct(), convert(filter, schema), true);
+      assertTrue(filter, Binder.bind(schema.asStruct(), expected, true).isEquivalentTo(actual));
     }
   }
 
@@ -886,45 +918,4 @@ public class FilterUtilsTest {
           required(8, "field_8", Types.TimestampType.withoutZone()),
           required(9, "field_9", Types.StringType.get()),
           required(10, "field_10", Types.IntegerType.get()));
-
-  private static void checkEquals(Expression expectedExpr, Expression actualExpr) {
-    if (expectedExpr instanceof UnboundPredicate) {
-      assertTrue(actualExpr instanceof UnboundPredicate);
-    } else if (expectedExpr instanceof And) {
-      assertTrue(actualExpr instanceof And);
-      checkEqualsAnd((And) expectedExpr, (And) actualExpr);
-      return;
-    } else if (expectedExpr instanceof Or) {
-      assertTrue(actualExpr instanceof Or);
-      checkEqualsOr((Or) expectedExpr, (Or) actualExpr);
-      return;
-    } else {
-      assertEquals(expectedExpr, actualExpr);
-      return;
-    }
-
-    UnboundPredicate<?> expected = (UnboundPredicate<?>) expectedExpr;
-    UnboundPredicate<?> actual = (UnboundPredicate<?>) actualExpr;
-    assertEquals(expected.op(), actual.op());
-    assertEquals(expected.ref().name(), actual.ref().name());
-
-    ImmutableSet<Operation> inOperations = ImmutableSet.of(Operation.IN, Operation.NOT_IN);
-    if (inOperations.contains(expected.op())) {
-      assertEquals(expected.literals(), actual.literals());
-    } else {
-      assertEquals(expected.literal(), actual.literal());
-    }
-  }
-
-  private static void checkEqualsAnd(And expected, And actual) {
-    assertEquals(expected.op(), actual.op());
-    checkEquals(expected.left(), actual.left());
-    checkEquals(expected.right(), actual.right());
-  }
-
-  private static void checkEqualsOr(Or expected, Or actual) {
-    assertEquals(expected.op(), actual.op());
-    checkEquals(expected.left(), actual.left());
-    checkEquals(expected.right(), actual.right());
-  }
 }

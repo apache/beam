@@ -33,6 +33,7 @@ dependencies {
   implementation library.java.vendored_grpc_1_69_0
   implementation library.java.guava
   implementation library.java.hadoop_common
+  implementation library.java.jackson_databind
   runtimeOnly library.java.slf4j_jdk14
   testImplementation library.java.junit
   testImplementation library.java.hamcrest

@@ -255,14 +255,6 @@ class KafkaStreamsRunnerTest(portable_runner_test.PortableRunnerTest):
   def test_pardo_et_timer_with_no_reset_and_no_clear(self):
     raise unittest.SkipTest("https://github.com/apache/beam/issues/39629")
 
-  def test_windowing(self):
-    # Sessions, which are merging windows.
-    raise unittest.SkipTest("https://github.com/apache/beam/issues/39630")
-
-  def test_windowed_combine_per_key(self):
-    # The fixed and sliding parts pass; the sessions part does not, sessions being merging windows.
-    raise unittest.SkipTest("https://github.com/apache/beam/issues/39630")
-
   def test_reshuffle_after_custom_window(self):
     raise unittest.SkipTest("https://github.com/apache/beam/issues/39630")
 
