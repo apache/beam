@@ -988,6 +988,7 @@ class ExternalTransform(ptransform.PTransform):
               for tag, pcoll in proto.outputs.items()
           },
           display_data=proto.display_data,
+          annotations=proto.annotations,
           environment_id=proto.environment_id)
       context.transforms.put_proto(id, new_proto)
 
@@ -1006,6 +1007,7 @@ class ExternalTransform(ptransform.PTransform):
             tag: pcoll_renames.get(pcoll, pcoll)
             for tag, pcoll in self._expanded_transform.outputs.items()
         },
+        display_data=self._expanded_transform.display_data,
         annotations=self._expanded_transform.annotations,
         environment_id=self._expanded_transform.environment_id)
 

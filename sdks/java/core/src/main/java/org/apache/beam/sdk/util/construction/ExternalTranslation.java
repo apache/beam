@@ -29,7 +29,9 @@ import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Translating External transforms to proto. */
@@ -137,7 +139,9 @@ public class ExternalTranslation {
             .setUniqueName(proto.getUniqueName())
             .setSpec(proto.getSpec())
             .setEnvironmentId(proto.getEnvironmentId())
-            .addAllSubtransforms(proto.getSubtransformsList());
+            .addAllSubtransforms(proto.getSubtransformsList())
+            .addAllDisplayData(proto.getDisplayDataList())
+            .putAllAnnotations(proto.getAnnotationsMap());
         for (Map.Entry<String, String> inputEntry : proto.getInputsMap().entrySet()) {
           transformBuilder.putInputs(
               inputEntry.getKey(),
@@ -159,7 +163,18 @@ public class ExternalTranslation {
           .setSpec(expandedTransform.getSpec())
           .addAllSubtransforms(expandedTransform.getSubtransformsList())
           .setEnvironmentId(expandedTransform.getEnvironmentId())
+          .addAllDisplayData(expandedTransform.getDisplayDataList())
+          .addAllDisplayData(
+              DisplayDataTranslation.toProto(DisplayData.from(appliedPTransform.getTransform())))
+          .putAllAnnotations(expandedTransform.getAnnotationsMap())
           .putAllInputs(expandedTransform.getInputsMap());
+      // Local annotations attached to the ExpandableTransform override expansion-service
+      // annotations on key collision.
+      for (Map.Entry<String, byte[]> annotation :
+          appliedPTransform.getTransform().getAnnotations().entrySet()) {
+        rootTransformBuilder.putAnnotations(
+            annotation.getKey(), ByteString.copyFrom(annotation.getValue()));
+      }
       for (Map.Entry<String, String> outputEntry : expandedTransform.getOutputsMap().entrySet()) {
         rootTransformBuilder.putOutputs(
             outputEntry.getKey(),

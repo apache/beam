@@ -31,9 +31,11 @@ import mock
 import apache_beam as beam
 from apache_beam import ManagedReplacement
 from apache_beam import Pipeline
+from apache_beam.coders import BytesCoder
 from apache_beam.coders import RowCoder
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.portability.api import beam_expansion_api_pb2
+from apache_beam.portability.api import beam_runner_api_pb2
 from apache_beam.portability.api import external_transforms_pb2
 from apache_beam.portability.api import schema_pb2
 from apache_beam.portability.common_urns import ManagedTransforms
@@ -42,6 +44,7 @@ from apache_beam.runners.portability import expansion_service
 from apache_beam.runners.portability.expansion_service_test import FibTransform
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.transforms import display
 from apache_beam.transforms import external
 from apache_beam.transforms.external import MANAGED_SCHEMA_TRANSFORM_IDENTIFIER
 from apache_beam.transforms.external import AnnotationBasedPayloadBuilder
@@ -425,6 +428,108 @@ Caused by: java.lang.IllegalArgumentException: Received unknown SQL Dialect 'X'.
               servicer))
       mock_from_options.assert_called_once()
       self.assertIsNotNone(servicer._default_environment)
+
+  def test_annotations_and_display_data_preserved(self):
+    some_proto = BytesCoder().to_runner_api(None)
+
+    class AnnotatedExternalTransform(beam.ExternalTransform):
+      def annotations(self):
+        return {
+            **super().annotations(),
+            'local_str': 'local_val',
+            'local_bytes': b'bytes_val',
+            'local_proto': some_proto,
+            'shared_key': 'from_local',
+        }
+
+      def display_data(self):
+        return {'local_dd_key': 'local_dd_val'}
+
+    pipeline = beam.Pipeline()
+    external_transform = AnnotatedExternalTransform(
+        'beam:transforms:xlang:test:prefix',
+        ImplicitSchemaPayloadBuilder({'data': '0'}),
+        expansion_service.ExpansionServiceServicer())
+    with beam.transform_annotations(global_ctx='from_global'):
+      with pipeline.transform_annotations(pipeline_ctx='from_pipeline'):
+        _ = (
+            pipeline
+            | beam.Create(['a', 'b'])
+            | 'MyExternal' >> external_transform)
+
+    # Simulate annotations and display_data returned by the expansion service
+    # on both the root expanded transform and a nested expanded subtransform.
+    root_dd = beam_runner_api_pb2.DisplayData(
+        urn='beam:display_data:labelled:v1',
+        payload=beam_runner_api_pb2.LabelledPayload(
+            label='expanded_root_dd',
+            string_value='expanded_root_val',
+            key='expanded_root_dd',
+            namespace='test').SerializeToString())
+    nested_dd = beam_runner_api_pb2.DisplayData(
+        urn='beam:display_data:labelled:v1',
+        payload=beam_runner_api_pb2.LabelledPayload(
+            label='nested_dd',
+            string_value='nested_dd_val',
+            key='nested_dd',
+            namespace='test').SerializeToString())
+    external_transform._expanded_transform.annotations[
+        'schematransform_urn'] = b'beam:schematransform:test:v1'
+    external_transform._expanded_transform.annotations[
+        'shared_key'] = b'from_expansion_service'
+    external_transform._expanded_transform.display_data.append(root_dd)
+
+    nested_label = 'MyExternal/TestLabel'
+    nested_expanded = None
+    for transform in external_transform._expanded_components.transforms.values(
+    ):
+      if transform.unique_name == nested_label:
+        nested_expanded = transform
+        transform.annotations['nested_key'] = b'nested_val'
+        transform.display_data.append(nested_dd)
+    self.assertIsNotNone(nested_expanded)
+
+    proto = pipeline.to_runner_api()
+    transforms_by_name = {
+        t.unique_name: t
+        for t in proto.components.transforms.values()
+    }
+
+    root_proto = transforms_by_name['MyExternal']
+    self.assertEqual(
+        root_proto.annotations['schematransform_urn'],
+        b'beam:schematransform:test:v1')
+    self.assertEqual(root_proto.annotations['local_str'], b'local_val')
+    self.assertEqual(root_proto.annotations['local_bytes'], b'bytes_val')
+    self.assertEqual(
+        root_proto.annotations['local_proto'], some_proto.SerializeToString())
+    self.assertEqual(root_proto.annotations['global_ctx'], b'from_global')
+    self.assertEqual(root_proto.annotations['pipeline_ctx'], b'from_pipeline')
+    # Local annotations take precedence over expansion-service annotations on
+    # key collision.
+    self.assertEqual(root_proto.annotations['shared_key'], b'from_local')
+
+    expected_local_dd = display.DisplayData.create_from(
+        external_transform).to_proto()
+    self.assertIn(root_dd, root_proto.display_data)
+    for item in expected_local_dd:
+      self.assertIn(item, root_proto.display_data)
+
+    nested_proto = transforms_by_name[nested_label]
+    self.assertEqual(nested_proto.annotations['nested_key'], b'nested_val')
+    self.assertIn('python_type', nested_proto.annotations)
+    self.assertIn(nested_dd, nested_proto.display_data)
+
+    # Verify round-trip through Pipeline.from_runner_api preserves annotations.
+    round_tripped = Pipeline.from_runner_api(
+        proto, pipeline.runner, pipeline._options)
+    root_applied = round_tripped.transforms_stack[0].parts[1]
+    self.assertEqual(
+        root_applied.annotations['schematransform_urn'],
+        b'beam:schematransform:test:v1')
+    self.assertEqual(root_applied.annotations['local_str'], b'local_val')
+    self.assertEqual(
+        root_applied.parts[0].annotations['nested_key'], b'nested_val')
 
 
 class ExternalAnnotationPayloadTest(PayloadBase, unittest.TestCase):
