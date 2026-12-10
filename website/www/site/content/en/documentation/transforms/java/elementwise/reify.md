@@ -28,7 +28,7 @@ limitations under the License.
 Transforms for converting between explicit and implicit form of various Beam values.
 
 ## Examples
-See [Issue 42109](https://github.com/apache/beam/issues/42109) for updates.
+See [BEAM-7702](https://issues.apache.org/jira/browse/BEAM-7702) for updates.
 
 ## Related transforms
 * [WithTimestamps](/documentation/transforms/java/elementwise/withtimestamps)
