@@ -137,7 +137,7 @@ public class IcebergFilter implements BeamSqlTableFilter {
             numberOfInputRefs += childSupported.getRight();
           }
           // Predicate functions with multiple columns are unsupported.
-          isSupported = numberOfInputRefs < 2 && childSupported.getLeft();
+          isSupported = isSupported && numberOfInputRefs < 2 && childSupported.getLeft();
         }
       }
     } else if (node instanceof RexInputRef) {
