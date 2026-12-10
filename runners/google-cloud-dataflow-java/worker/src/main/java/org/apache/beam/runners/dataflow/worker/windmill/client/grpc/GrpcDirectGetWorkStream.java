@@ -19,8 +19,11 @@ package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.math.LongMath;
 import java.io.PrintWriter;
+import java.math.RoundingMode;
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -222,10 +225,24 @@ final class GrpcDirectGetWorkStream
 
     @Override
     public void onResponse(StreamingGetWorkResponseChunk response) {
-      workItemAssemblers
-          .computeIfAbsent(response.getStreamId(), unused -> new GetWorkResponseChunkAssembler())
-          .append(response)
-          .forEach(item -> consumeAssembledWorkItem(item, this));
+      List<AssembledWorkItem> assembledWorkItems =
+          workItemAssemblers
+              .computeIfAbsent(
+                  response.getStreamId(), unused -> new GetWorkResponseChunkAssembler())
+              .append(response);
+      // append() returns an empty list on partial chunks until a full WorkItem is assembled.
+      if (assembledWorkItems.isEmpty()) {
+        return;
+      }
+      long totalBytesReceived = 0;
+      for (AssembledWorkItem item : assembledWorkItems) {
+        totalBytesReceived += item.bufferedSize();
+        consumeAssembledWorkItem(item);
+      }
+      GetWorkBudget extension =
+          budgetTracker.recordReceivedAndComputeExtension(
+              assembledWorkItems.size(), totalBytesReceived, this);
+      maybeSendRequestExtension(this, extension);
     }
 
     @Override
@@ -285,8 +302,7 @@ final class GrpcDirectGetWorkStream
     trySend(HEALTH_CHECK_REQUEST);
   }
 
-  private void consumeAssembledWorkItem(
-      AssembledWorkItem assembledWorkItem, DirectGetWorkPhysicalStreamHandler responseStream) {
+  private void consumeAssembledWorkItem(AssembledWorkItem assembledWorkItem) {
     WorkItem workItem = assembledWorkItem.workItem();
     GetWorkResponseChunkAssembler.ComputationMetadata metadata =
         assembledWorkItem.computationMetadata();
@@ -298,10 +314,6 @@ final class GrpcDirectGetWorkStream
         metadata.drainMode(),
         assembledWorkItem.appliedFinalizeIds(),
         assembledWorkItem.latencyAttributions());
-    GetWorkBudget extension =
-        budgetTracker.recordReceivedAndComputeExtension(
-            assembledWorkItem.bufferedSize(), responseStream);
-    maybeSendRequestExtension(responseStream, extension);
   }
 
   private Work.ProcessingContext createProcessingContext(String computationId) {
@@ -397,18 +409,18 @@ final class GrpcDirectGetWorkStream
 
     @SuppressWarnings("ReferenceEquality")
     private synchronized GetWorkBudget recordReceivedAndComputeExtension(
-        long returnedBudget, DirectGetWorkPhysicalStreamHandler responseStream) {
+        long receivedItems, long receivedBytes, DirectGetWorkPhysicalStreamHandler responseStream) {
       // Draining items from a half-closed stream must not count toward the active stream's budget.
       if (responseStream != activeStream) {
         return GetWorkBudget.noBudget();
       }
-      recordBudgetReceived(returnedBudget);
+      recordBudgetReceived(receivedItems, receivedBytes);
       return computeAndRecordBudgetExtension();
     }
 
-    private synchronized void recordBudgetReceived(long returnedBudget) {
-      itemsReceived++;
-      bytesReceived += returnedBudget;
+    private synchronized void recordBudgetReceived(long receivedItems, long receivedBytes) {
+      itemsReceived += receivedItems;
+      bytesReceived += receivedBytes;
     }
 
     /**
@@ -422,13 +434,17 @@ final class GrpcDirectGetWorkStream
       long inFlightItems = itemsRequested - itemsReceived;
       long inFlightBytes = bytesRequested - bytesReceived;
 
+      // Refill once strictly less than 50% of max budget remains in flight (using ceiling division
+      // so odd budgets such as max=1 still refill at 0).
+      long halfMaxItems = LongMath.divide(maxGetWorkBudget.items(), 2, RoundingMode.CEILING);
+      long halfMaxBytes = LongMath.divide(maxGetWorkBudget.bytes(), 2, RoundingMode.CEILING);
+      if (inFlightItems >= halfMaxItems && inFlightBytes >= halfMaxBytes) {
+        return GetWorkBudget.noBudget();
+      }
+
       // Don't send negative budget extensions.
       long requestBytes = Math.max(0, maxGetWorkBudget.bytes() - inFlightBytes);
       long requestItems = Math.max(0, maxGetWorkBudget.items() - inFlightItems);
-
-      if (inFlightItems > requestItems / 2 && inFlightBytes > requestBytes / 2) {
-        return GetWorkBudget.noBudget();
-      }
       GetWorkBudget extension =
           GetWorkBudget.builder().setItems(requestItems).setBytes(requestBytes).build();
       // Record synchronously before returning so queued sends cannot cause duplicate extensions.

@@ -314,17 +314,29 @@ public class RowJson {
           Schema.LogicalType<Object, Object> logicalType =
               (Schema.LogicalType<Object, Object>) fieldType.getLogicalType();
           String identifier = logicalType.getIdentifier();
+          Object value;
           if (SqlTypes.DATE.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(fieldName, typeName, jsonParser, context, DATE_EXTRACTOR);
+            value = extractWithExtractor(fieldName, typeName, jsonParser, context, DATE_EXTRACTOR);
           } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(fieldName, typeName, jsonParser, context, TIME_EXTRACTOR);
+            value = extractWithExtractor(fieldName, typeName, jsonParser, context, TIME_EXTRACTOR);
           } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
-            return extractWithExtractor(
-                fieldName, typeName, jsonParser, context, LOCAL_DATETIME_EXTRACTOR);
+            value =
+                extractWithExtractor(
+                    fieldName, typeName, jsonParser, context, LOCAL_DATETIME_EXTRACTOR);
           } else {
-            return logicalType.toInputType(
-                extractJsonValue(fieldName, logicalType.getBaseType(), jsonParser, context));
+            value =
+                logicalType.toInputType(
+                    extractJsonValue(fieldName, logicalType.getBaseType(), jsonParser, context));
+            if (value == null) {
+              if (!fieldType.getNullable()) {
+                throw new IllegalArgumentException(
+                    String.format("%s is not nullable in field %s", fieldType, fieldName));
+              }
+              return null;
+            }
           }
+          // Preserve Row.Builder logical-type validation/normalization for Row.attachValues.
+          return logicalType.toInputType(logicalType.toBaseType(value));
         default:
           return extractJsonPrimitiveValue(fieldName, typeName, jsonParser, context);
       }

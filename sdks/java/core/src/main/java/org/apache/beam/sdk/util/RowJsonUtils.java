@@ -84,6 +84,8 @@ public class RowJsonUtils {
               .maxStringLength(sizeLimit)
               .build();
       jsonFactory.setStreamReadConstraints(streamReadConstraints);
+      jsonFactory.enable(
+          com.fasterxml.jackson.core.StreamReadFeature.USE_FAST_DOUBLE_PARSER.mappedFeature());
     }
   }
 
