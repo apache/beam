@@ -42,7 +42,6 @@ import static org.apache.beam.sdk.util.RowJsonValueExtractors.longValueExtractor
 import static org.apache.beam.sdk.util.RowJsonValueExtractors.shortValueExtractor;
 import static org.apache.beam.sdk.util.RowJsonValueExtractors.stringValueExtractor;
 import static org.apache.beam.sdk.util.RowJsonValueExtractors.timeValueExtractor;
-import static org.apache.beam.sdk.values.Row.toRow;
 
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
@@ -324,18 +323,30 @@ public class RowJson {
         Schema.LogicalType<Object, Object> logicalType =
             (Schema.LogicalType<Object, Object>) fieldValue.type().getLogicalType();
         String identifier = logicalType.getIdentifier();
+        Object value;
         if (SqlTypes.DATE.getIdentifier().equals(identifier)) {
-          return dateValueExtractor().extractValue(fieldValue.jsonValue());
+          value = dateValueExtractor().extractValue(fieldValue.jsonValue());
         } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
-          return timeValueExtractor().extractValue(fieldValue.jsonValue());
+          value = timeValueExtractor().extractValue(fieldValue.jsonValue());
         } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
-          return localDatetimeValueExtractor().extractValue(fieldValue.jsonValue());
+          value = localDatetimeValueExtractor().extractValue(fieldValue.jsonValue());
         } else {
-          return logicalType.toInputType(
-              extractJsonNodeValue(
-                  FieldValue.of(
-                      fieldValue.name(), logicalType.getBaseType(), fieldValue.jsonValue())));
+          value =
+              logicalType.toInputType(
+                  extractJsonNodeValue(
+                      FieldValue.of(
+                          fieldValue.name(), logicalType.getBaseType(), fieldValue.jsonValue())));
+          if (value == null) {
+            if (!fieldValue.type().getNullable()) {
+              throw new IllegalArgumentException(
+                  String.format(
+                      "%s is not nullable in field %s", fieldValue.type(), fieldValue.name()));
+            }
+            return null;
+          }
         }
+        // Preserve Row.Builder logical-type validation/normalization for Row.attachValues.
+        return logicalType.toInputType(logicalType.toBaseType(value));
       }
 
       return extractJsonPrimitiveValue(fieldValue);
@@ -351,15 +362,19 @@ public class RowJson {
                 + "' to Beam Row, it is not a JSON object. Currently only JSON objects can be parsed to Beam Rows");
       }
 
-      return rowFieldValue.rowSchema().getFields().stream()
-          .map(
-              schemaField ->
-                  extractJsonNodeValue(
-                      FieldValue.of(
-                          schemaField.getName(),
-                          schemaField.getType(),
-                          rowFieldValue.jsonFieldValue(schemaField.getName()))))
-          .collect(toRow(rowFieldValue.rowSchema()));
+      Schema rowSchema = rowFieldValue.rowSchema();
+      int fieldCount = rowSchema.getFieldCount();
+      @Nullable Object[] values = new Object[fieldCount];
+      for (int i = 0; i < fieldCount; i++) {
+        Field schemaField = rowSchema.getField(i);
+        values[i] =
+            extractJsonNodeValue(
+                FieldValue.of(
+                    schemaField.getName(),
+                    schemaField.getType(),
+                    rowFieldValue.jsonFieldValue(schemaField.getName())));
+      }
+      return Row.attachValues(rowSchema, values);
     }
 
     private Object jsonArrayToList(FieldValue arrayFieldValue) {
