@@ -28,7 +28,7 @@ dependencies {
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation library.java.influxdb_library
   implementation "com.squareup.okhttp3:okhttp:4.6.0"
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   testImplementation library.java.junit
   testImplementation library.java.mockito_core
   testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
