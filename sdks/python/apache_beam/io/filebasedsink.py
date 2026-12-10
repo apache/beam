@@ -67,6 +67,17 @@ def _delete_literal(paths):
   FileSystems.delete([literal(path) for path in paths])
 
 
+def _format_window_bound(timestamp):
+  """Formats a window bound for the window_utc part of a shard name.
+
+  The format is %Y-%m-%dT%H-%M-%S. to_utc_isoformat() also supports bounds that
+  datetime does not. For example, elements that GroupByKey or BatchElements
+  output in the global window have the timestamp of the end of the global
+  window, so FixedWindows assigns them to a window in the year 294247.
+  """
+  return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
+
+
 class FileBasedSink(iobase.Sink):
   """A sink to a GCS or local files.
 
@@ -259,8 +270,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     return ''.join([
         self.file_path_prefix.get(),
         self.shard_name_format % dict(
@@ -278,8 +289,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     prefix = self.file_path_prefix.get()
     suffix = self.file_name_suffix.get()
     if escape:

@@ -27,6 +27,8 @@ import pytz
 from google.protobuf import duration_pb2
 from google.protobuf import timestamp_pb2
 
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
+from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Duration
 from apache_beam.utils.timestamp import Timestamp
@@ -119,6 +121,27 @@ class TimestampTest(unittest.TestCase):
     timestamp = Timestamp(seconds=1458343379.123456)
     dt = timestamp.to_utc_datetime(has_tz=True)
     self.assertEqual(timestamp, Timestamp.from_utc_datetime(dt))
+
+  def test_to_utc_isoformat(self):
+    self.assertEqual(Timestamp(100).to_utc_isoformat(), '1970-01-01T00:01:40')
+    self.assertEqual(
+        Timestamp(1458343379.123456).to_utc_isoformat(),
+        '2016-03-18T23:22:59.123456')
+    # datetime does not support the years of MIN_TIMESTAMP and MAX_TIMESTAMP.
+    self.assertEqual(
+        MIN_TIMESTAMP.to_utc_isoformat(), '-290308-12-21T19:59:05.225000')
+    self.assertEqual(
+        MAX_TIMESTAMP.to_utc_isoformat(), '294247-01-10T04:00:54.775000')
+    # The first second after, the last second before, and the year before the
+    # years that datetime supports.
+    self.assertEqual(
+        Timestamp(253402300800).to_utc_isoformat(), '10000-01-01T00:00:00')
+    self.assertEqual(
+        Timestamp(-62135596801).to_utc_isoformat(), '0000-12-31T23:59:59')
+    self.assertEqual(
+        Timestamp(-62167219201).to_utc_isoformat(), '-0001-12-31T23:59:59')
+    with self.assertRaises(ValueError):
+      Timestamp(1, 1, precision=9).to_utc_isoformat()
 
   def test_arithmetic(self):
     # Supported operations.
