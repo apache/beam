@@ -1043,4 +1043,48 @@ public class RowTest {
     assertEquals(0, emptyRow.getFieldCount());
     assertTrue(emptyRow.getValues().isEmpty());
   }
+
+  @Test
+  public void testSlicedAndReadOnlyByteBufferEquality() {
+    byte[] expected = new byte[] {2, 3, 4};
+    ByteBuffer offsetSlice = ByteBuffer.wrap(new byte[] {99, 2, 3, 4, 99}, 1, 3).slice();
+    ByteBuffer prefixSlice = ByteBuffer.wrap(new byte[] {2, 3, 4, 99, 99}, 0, 3).slice();
+    ByteBuffer positioned = ByteBuffer.wrap(new byte[] {99, 2, 3, 4, 99}, 1, 3);
+    ByteBuffer readOnly = ByteBuffer.wrap(expected).asReadOnlyBuffer();
+    ByteBuffer direct = ByteBuffer.allocateDirect(expected.length);
+    direct.put(expected);
+    direct.flip();
+
+    Schema schema = Schema.of(Schema.Field.of("bytes", Schema.FieldType.BYTES));
+
+    Row rowFromBytes = Row.withSchema(schema).addValue(expected).build();
+    Row rowFromOffsetSlice = Row.withSchema(schema).addValue(offsetSlice).build();
+    Row rowFromPrefixSlice = Row.withSchema(schema).addValue(prefixSlice).build();
+    Row rowFromPositioned = Row.withSchema(schema).addValue(positioned).build();
+    Row rowFromReadOnly = Row.withSchema(schema).withFieldValue("bytes", readOnly).build();
+    Row rowFromDirect = Row.withSchema(schema).withFieldValue("bytes", direct).build();
+
+    assertEquals(rowFromBytes, rowFromOffsetSlice);
+    assertEquals(rowFromBytes, rowFromPrefixSlice);
+    assertEquals(rowFromBytes, rowFromPositioned);
+    assertEquals(rowFromBytes, rowFromReadOnly);
+    assertEquals(rowFromBytes, rowFromDirect);
+    assertTrue(Arrays.equals(expected, rowFromOffsetSlice.getBytes(0)));
+    assertTrue(Arrays.equals(expected, rowFromPrefixSlice.getBytes(0)));
+    assertTrue(Arrays.equals(expected, rowFromPositioned.getBytes(0)));
+    assertTrue(Arrays.equals(expected, rowFromReadOnly.getBytes(0)));
+    assertTrue(Arrays.equals(expected, rowFromDirect.getBytes(0)));
+
+    // Verify caller ByteBuffer position and limit are preserved.
+    assertEquals(0, offsetSlice.position());
+    assertEquals(3, offsetSlice.limit());
+    assertEquals(0, prefixSlice.position());
+    assertEquals(3, prefixSlice.limit());
+    assertEquals(1, positioned.position());
+    assertEquals(4, positioned.limit());
+    assertEquals(0, readOnly.position());
+    assertEquals(3, readOnly.limit());
+    assertEquals(0, direct.position());
+    assertEquals(3, direct.limit());
+  }
 }

@@ -77,16 +77,23 @@ class SchemaCoderHelpers {
     LogicalTypeCoder(LogicalType<InputT, BaseT> logicalType, Coder baseTypeCoder) {
       this.logicalType = logicalType;
       this.baseTypeCoder = baseTypeCoder;
-      this.isDateTime = logicalType.getBaseType().equals(FieldType.DATETIME);
+      this.isDateTime = logicalType.getBaseType().getTypeName() == TypeName.DATETIME;
+    }
+
+    private BaseT toBaseType(InputT value) {
+      if (value == null) {
+        return null;
+      }
+      BaseT baseType = logicalType.toBaseType(value);
+      if (isDateTime && baseType != null) {
+        baseType = (BaseT) ((ReadableInstant) baseType).toInstant();
+      }
+      return baseType;
     }
 
     @Override
     public void encode(InputT value, OutputStream outStream) throws CoderException, IOException {
-      BaseT baseType = logicalType.toBaseType(value);
-      if (isDateTime) {
-        baseType = (BaseT) ((ReadableInstant) baseType).toInstant();
-      }
-      baseTypeCoder.encode(baseType, outStream);
+      baseTypeCoder.encode(toBaseType(value), outStream);
     }
 
     @Override
@@ -114,22 +121,18 @@ class SchemaCoderHelpers {
 
     @Override
     public Object structuralValue(InputT value) {
-      if (baseTypeCoder.consistentWithEquals()) {
-        return logicalType.toBaseType(value);
-      } else {
-        return baseTypeCoder.structuralValue(logicalType.toBaseType(value));
-      }
+      return baseTypeCoder.structuralValue(toBaseType(value));
     }
 
     @Override
     public boolean isRegisterByteSizeObserverCheap(InputT value) {
-      return baseTypeCoder.isRegisterByteSizeObserverCheap(logicalType.toBaseType(value));
+      return baseTypeCoder.isRegisterByteSizeObserverCheap(toBaseType(value));
     }
 
     @Override
     public void registerByteSizeObserver(InputT value, ElementByteSizeObserver observer)
         throws Exception {
-      baseTypeCoder.registerByteSizeObserver(logicalType.toBaseType(value), observer);
+      baseTypeCoder.registerByteSizeObserver(toBaseType(value), observer);
     }
   }
 
