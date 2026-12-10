@@ -210,4 +210,3 @@ export function externalCommandNotAllowed(command: string): string {
     `Reviewers will be assigned automatically by \`pr-bot\` once checks and prerequisites are ready.`
   );
 }
-

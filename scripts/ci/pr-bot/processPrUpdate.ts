@@ -261,8 +261,9 @@ export async function handleReviewRequested(
       }
     }
     const lower = reviewerLogin.toLowerCase();
-    for (let i = reviewRequestedEvents.length - 1; i >= 0; i--) {
-      const ev = reviewRequestedEvents[i];
+    const eventsList = reviewRequestedEvents || [];
+    for (let i = eventsList.length - 1; i >= 0; i--) {
+      const ev = eventsList[i];
       if (
         ev.requested_reviewer?.login &&
         ev.requested_reviewer.login.toLowerCase() === lower
