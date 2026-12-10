@@ -25,6 +25,7 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: 'v*'
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
@@ -95,6 +96,7 @@ jobs:
   python_unit_tests:
     name: 'Python Unit Tests'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -138,6 +140,7 @@ jobs:
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

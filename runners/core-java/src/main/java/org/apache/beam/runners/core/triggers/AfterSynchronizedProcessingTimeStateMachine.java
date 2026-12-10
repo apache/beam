@@ -17,11 +17,11 @@
  */
 package org.apache.beam.runners.core.triggers;
 
+import com.google.common.base.Objects;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.transforms.SerializableFunction;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 

@@ -309,10 +309,6 @@ export async function processPull(
         await github.requestPrReviewers(pull.number, [chosenCommitter]);
         await github.nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
-        if (pull.head?.sha) {
-          prState.lastHeadSha = pull.head.sha;
-        }
-        prState.lastActionAt = Date.now();
 
         // Persist state
         await stateClient.writePrState(pull.number, prState);
@@ -390,10 +386,6 @@ export async function processPull(
   await github.nextActionReviewers(pull.number, pull.labels);
   prState.nextAction = "Reviewers";
   prState.reviewersAssignedAt = Date.now();
-  if (pull.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = Date.now();
 
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
