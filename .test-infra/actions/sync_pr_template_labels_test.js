@@ -86,7 +86,6 @@ test('syncPrTemplateLabels: adds needs-author-attestation for human PRs and exem
         get: async ({ pull_number }) => ({ data: pullsByNum[pull_number] }),
       },
       issues: {
-        listEvents: 'listEvents',
         addLabels: async ({ issue_number, labels }) => {
           added.push(`${issue_number}:${labels.join(',')}`);
         },
@@ -95,7 +94,6 @@ test('syncPrTemplateLabels: adds needs-author-attestation for human PRs and exem
         },
       },
     },
-    paginate: async () => [],
   };
 
   await syncPrTemplateLabels({
@@ -115,7 +113,7 @@ test('syncPrTemplateLabels: adds needs-author-attestation for human PRs and exem
   assert.deepEqual(removed, []);
 });
 
-test('syncPrTemplateLabels: removes attestation label when checked and respects manual committer removal of user-impact label', async () => {
+test('syncPrTemplateLabels: removes attestation label when checked and syncs user-impact labels', async () => {
   const added = [];
   const removed = [];
   const github = {
@@ -138,7 +136,6 @@ test('syncPrTemplateLabels: removes attestation label when checked and respects 
         }),
       },
       issues: {
-        listEvents: 'listEvents',
         addLabels: async ({ issue_number, labels }) => {
           added.push(`${issue_number}:${labels.join(',')}`);
         },
@@ -147,13 +144,6 @@ test('syncPrTemplateLabels: removes attestation label when checked and respects 
         },
       },
     },
-    paginate: async () => [
-      {
-        event: 'unlabeled',
-        label: { name: 'user-impact: bug' },
-        actor: { login: 'committer-user', type: 'User' },
-      },
-    ],
   };
 
   await syncPrTemplateLabels({
@@ -167,7 +157,7 @@ test('syncPrTemplateLabels: removes attestation label when checked and respects 
     '25:needs-author-attestation',
     '25:user-impact: feature',
   ]);
-  assert.deepEqual(added, ['25:user-impact: config']);
+  assert.deepEqual(added, ['25:user-impact: bug,user-impact: config']);
 });
 
 test('syncPrTemplateLabels: ignores empty or invalid PR_NUMBER without API calls', async () => {

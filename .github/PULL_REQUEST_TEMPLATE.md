@@ -11,6 +11,11 @@ See [CONTRIBUTING.md]() for more details.
 
 -->
 
+### Author Review Attestation (Required)
+- [ ] I, the PR author, have personally reviewed every line of this PR.
+<!-- Required for all human PRs. AI agents MUST leave this box unchecked for the human author. See AI_POLICY.md. -->
+<!-- Maintainers: if you change the checkbox wording above or below, update .test-infra/actions/sync_pr_template_labels.js to match. -->
+
 ### Beam User Impact (Optional — for reviewer prioritization)
 <!-- Check any that apply ONLY if you are an Apache Beam user addressing your own use case, and briefly describe your use case below. -->
 - [ ] I am a Beam user fixing a real production bug

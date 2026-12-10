@@ -62,40 +62,6 @@ function parseUserImpactLabels(body) {
   return labels;
 }
 
-/**
- * Returns the set of user-impact:* labels that were manually removed by a
- * non-bot user on this PR so subsequent PR Signal runs respect committer
- * triage overrides.
- */
-async function getManuallyRemovedUserImpactLabels(github, owner, repo, prNumber) {
-  const manuallyRemoved = new Set();
-  const events = await github.paginate(github.rest.issues.listEvents, {
-    owner,
-    repo,
-    issue_number: prNumber,
-    per_page: 100,
-  });
-  for (const event of events) {
-    if (
-      event.event === 'unlabeled' &&
-      event.label &&
-      typeof event.label.name === 'string' &&
-      USER_IMPACT_PATTERNS.some((p) => p.label === event.label.name) &&
-      !isBotUser(event.actor)
-    ) {
-      manuallyRemoved.add(event.label.name);
-    } else if (
-      event.event === 'labeled' &&
-      event.label &&
-      typeof event.label.name === 'string' &&
-      !isBotUser(event.actor)
-    ) {
-      manuallyRemoved.delete(event.label.name);
-    }
-  }
-  return manuallyRemoved;
-}
-
 async function removeLabelSafe(github, owner, repo, prNumber, name) {
   try {
     await github.rest.issues.removeLabel({
@@ -134,88 +100,70 @@ async function syncPrTemplateLabels({
     return;
   }
 
-  const prNumbers = [prNumber];
+  try {
+    const pull = (
+      await github.rest.pulls.get({
+        owner,
+        repo,
+        pull_number: prNumber,
+      })
+    ).data;
 
-  for (const prNumber of prNumbers) {
-    try {
-      const pull = (
-        await github.rest.pulls.get({
-          owner,
-          repo,
-          pull_number: prNumber,
-        })
-      ).data;
+    const existingLabels = new Set(
+      (pull.labels || []).map((l) => (typeof l === 'string' ? l : l.name))
+    );
 
-      const existingLabels = new Set(
-        (pull.labels || []).map((l) => (typeof l === 'string' ? l : l.name))
-      );
+    const toAdd = [];
+    const toRemove = [];
 
-      const toAdd = [];
-      const toRemove = [];
-
-      // 1. Human-review attestation label (applies to all human PRs; bots exempt)
-      const needsAttestation =
-        !isBotUser(pull.user) && !hasAuthorReviewAttestation(pull.body);
-      if (needsAttestation && !existingLabels.has(NEEDS_ATTESTATION_LABEL)) {
-        toAdd.push(NEEDS_ATTESTATION_LABEL);
-      } else if (
-        !needsAttestation &&
-        existingLabels.has(NEEDS_ATTESTATION_LABEL)
-      ) {
-        toRemove.push(NEEDS_ATTESTATION_LABEL);
-      }
-
-      // 2. Beam-user impact labels
-      const desiredUserImpact = new Set(parseUserImpactLabels(pull.body));
-      const missingDesiredUserImpact = [...desiredUserImpact].filter(
-        (label) => !existingLabels.has(label)
-      );
-
-      let manuallyRemoved = new Set();
-      if (missingDesiredUserImpact.length > 0) {
-        manuallyRemoved = await getManuallyRemovedUserImpactLabels(
-          github,
-          owner,
-          repo,
-          prNumber
-        );
-      }
-
-      for (const { label } of USER_IMPACT_PATTERNS) {
-        if (desiredUserImpact.has(label)) {
-          if (!existingLabels.has(label) && !manuallyRemoved.has(label)) {
-            toAdd.push(label);
-          }
-        } else if (existingLabels.has(label)) {
-          toRemove.push(label);
-        }
-      }
-
-      if (toAdd.length === 0 && toRemove.length === 0) {
-        core.info(`PR #${prNumber}: PR template labels already up to date`);
-        continue;
-      }
-
-      for (const label of toRemove) {
-        await removeLabelSafe(github, owner, repo, prNumber, label);
-      }
-      if (toAdd.length > 0) {
-        await github.rest.issues.addLabels({
-          owner,
-          repo,
-          issue_number: prNumber,
-          labels: toAdd,
-        });
-      }
-
-      core.info(
-        `PR #${prNumber}: template labels synced (added=[${toAdd.join(', ')}], removed=[${toRemove.join(', ')}])`
-      );
-    } catch (err) {
-      core.warning(
-        `Failed to sync PR template labels for PR #${prNumber}: ${err.message}`
-      );
+    // 1. Human-review attestation label (applies to all human PRs; bots exempt)
+    const needsAttestation =
+      !isBotUser(pull.user) && !hasAuthorReviewAttestation(pull.body);
+    if (needsAttestation && !existingLabels.has(NEEDS_ATTESTATION_LABEL)) {
+      toAdd.push(NEEDS_ATTESTATION_LABEL);
+    } else if (
+      !needsAttestation &&
+      existingLabels.has(NEEDS_ATTESTATION_LABEL)
+    ) {
+      toRemove.push(NEEDS_ATTESTATION_LABEL);
     }
+
+    // 2. Beam-user impact labels
+    const desiredUserImpact = new Set(parseUserImpactLabels(pull.body));
+    for (const { label } of USER_IMPACT_PATTERNS) {
+      if (desiredUserImpact.has(label)) {
+        if (!existingLabels.has(label)) {
+          toAdd.push(label);
+        }
+      } else if (existingLabels.has(label)) {
+        toRemove.push(label);
+      }
+    }
+
+    if (toAdd.length === 0 && toRemove.length === 0) {
+      core.info(`PR #${prNumber}: PR template labels already up to date`);
+      return;
+    }
+
+    for (const label of toRemove) {
+      await removeLabelSafe(github, owner, repo, prNumber, label);
+    }
+    if (toAdd.length > 0) {
+      await github.rest.issues.addLabels({
+        owner,
+        repo,
+        issue_number: prNumber,
+        labels: toAdd,
+      });
+    }
+
+    core.info(
+      `PR #${prNumber}: template labels synced (added=[${toAdd.join(', ')}], removed=[${toRemove.join(', ')}])`
+    );
+  } catch (err) {
+    core.warning(
+      `Failed to sync PR template labels for PR #${prNumber}: ${err.message}`
+    );
   }
 }
 
