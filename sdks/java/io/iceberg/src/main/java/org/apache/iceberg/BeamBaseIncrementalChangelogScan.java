@@ -69,6 +69,8 @@ import org.slf4j.LoggerFactory;
  *       {@code changelog.scan.include-delete-files} opt-in defaults to true.
  *   <li>Task specs carry the table schema, as in {@code ManifestGroup}, since the residual and
  *       partition fields may reference columns outside the projection.
+ *   <li>Delete indexes get every table schema, as in {@code DataScan}, so an equality delete still
+ *       applies after its column is dropped.
  * </ul>
  */
 @SuppressWarnings("nullness")
@@ -349,6 +351,7 @@ public class BeamBaseIncrementalChangelogScan
     DeleteFileIndex.Builder builder =
         DeleteFileIndex.builderFor(table().io(), deleteManifests)
             .specsById(table().specs())
+            .schemasById(schemas())
             .caseSensitive(isCaseSensitive())
             .filterData(filter());
 
@@ -452,6 +455,7 @@ public class BeamBaseIncrementalChangelogScan
                       ? EMPTY
                       : DeleteFileIndex.builderFor(added)
                           .specsById(table().specs())
+                          .schemasById(schemas())
                           .caseSensitive(isCaseSensitive())
                           .build());
               removedBySnapshot.put(snapshotId, removed);
@@ -1051,6 +1055,7 @@ public class BeamBaseIncrementalChangelogScan
 
       return DeleteFileIndex.builderFor(deleteFiles)
           .specsById(table().specs())
+          .schemasById(schemas())
           .caseSensitive(isCaseSensitive())
           .build();
     }
