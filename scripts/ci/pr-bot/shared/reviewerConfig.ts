@@ -19,7 +19,17 @@
 const yaml = require("js-yaml");
 const fs = require("fs");
 import { Label } from "./githubUtils";
-const { NO_MATCHING_LABEL } = require("./constants");
+const {
+  NO_MATCHING_LABEL,
+  DEFAULT_MAX_REVIEWS_PER_WINDOW,
+  DEFAULT_RATE_LIMIT_WINDOW_DAYS,
+} = require("./constants");
+
+export interface RateLimitConfig {
+  maxReviewsPerWindow: number;
+  windowDays: number;
+  reviewerOverrides: { [reviewer: string]: number };
+}
 
 export class ReviewerConfig {
   private config: any;
@@ -165,6 +175,27 @@ ${yaml.dump(this.config)}`;
     return this.getTrustedContributors().some(
       (contributor) => contributor.toLowerCase() === lower
     );
+  }
+
+  getRateLimitConfig(): RateLimitConfig {
+    const raw = this.config.rateLimit || {};
+    const maxReviewsPerWindow =
+      typeof raw.maxReviewsPerWindow === "number"
+        ? raw.maxReviewsPerWindow
+        : DEFAULT_MAX_REVIEWS_PER_WINDOW;
+    const windowDays =
+      typeof raw.windowDays === "number"
+        ? raw.windowDays
+        : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
+    const reviewerOverrides =
+      raw.reviewerOverrides && typeof raw.reviewerOverrides === "object"
+        ? raw.reviewerOverrides
+        : {};
+    return {
+      maxReviewsPerWindow,
+      windowDays,
+      reviewerOverrides,
+    };
   }
 
   private excludeFromReviewers(

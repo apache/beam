@@ -40,6 +40,11 @@ const configContents = `labels:
   exclusionList: []
 fallbackReviewers: ["testReviewer5", "testReviewer1", "testReviewer3"] # List of committers to use when no label matches
 trustedContributors: ["TrustedUser1", "trustedUser2"]
+rateLimit:
+  maxReviewsPerWindow: 10
+  windowDays: 10
+  reviewerOverrides:
+    testReviewer1: 5
 `;
 describe("ReviewerConfig", function () {
   before(function () {
@@ -267,6 +272,17 @@ describe("ReviewerConfig", function () {
       assert.equal(config.isTrustedContributor("TRUSTEDUSER2"), true);
       assert.equal(config.isTrustedContributor("externalUser"), false);
       assert.equal(config.isTrustedContributor(""), false);
+    });
+  });
+
+  describe("getRateLimitConfig()", function () {
+    it("should return configured rateLimit settings and overrides", function () {
+      const config = new ReviewerConfig(configPath);
+      assert.deepEqual(config.getRateLimitConfig(), {
+        maxReviewsPerWindow: 10,
+        windowDays: 10,
+        reviewerOverrides: { testReviewer1: 5 },
+      });
     });
   });
 });

@@ -226,3 +226,17 @@ export function awaitingAutomatedReview(): string {
     `Please address the Critical/High findings posted by the automated review and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
   );
 }
+
+export function queuedForReview(
+  label: string,
+  maxReviewsPerWindow: number,
+  windowDays: number
+): string {
+  const area = label === NO_MATCHING_LABEL ? "fallback reviewers" : `\`${label}\``;
+  return (
+    `All configured reviewers for ${area} are currently at their rolling review capacity ` +
+    `(${maxReviewsPerWindow} reviews per ${windowDays} days). ` +
+    `This PR has been added to the \`pending-review-queue\` (which is exempt from stale-PR auto-closing) ` +
+    `and will be assigned automatically in priority and FIFO order as soon as reviewer capacity opens up.`
+  );
+}

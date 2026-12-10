@@ -25,6 +25,7 @@ const commentStrings = require("./shared/commentStrings");
 const { ReviewerConfig } = require("./shared/reviewerConfig");
 const { PersistentState } = require("./shared/persistentState");
 const { Pr } = require("./shared/pr");
+const { ReviewerRateLimiter } = require("./shared/reviewerRateLimiter");
 const {
   REPO_OWNER,
   REPO,
@@ -33,8 +34,15 @@ const {
   AWAITING_TRIAGE_LABEL,
   NO_MATCHING_LABEL,
   READY_FOR_HUMAN_LABEL,
+  PENDING_REVIEW_QUEUE_LABEL,
+  USER_IMPACT_BUG_LABEL,
+  USER_IMPACT_CONFIG_LABEL,
+  USER_IMPACT_FEATURE_LABEL,
+  DEFAULT_MAX_REVIEWS_PER_WINDOW,
+  DEFAULT_RATE_LIMIT_WINDOW_DAYS,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
+import { RateLimitConfig } from "./shared/reviewerConfig";
 
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
   /^\s*-\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
@@ -46,6 +54,8 @@ const AUTOMATED_REVIEW_BOTS = new Set([
 
 export interface ProcessPullDeps {
   githubClient?: any;
+  reviewerAssignments?: any;
+  isCommitterFn?: (username: string) => Promise<boolean>;
   getChecksStatusFn?: (
     owner: string,
     repo: string,
@@ -63,7 +73,92 @@ export interface ProcessPullDeps {
     pullNumber: number,
     existingLabels: any[]
   ) => Promise<void>;
+  addLabelsFn?: (pullNumber: number, labels: string[]) => Promise<void>;
+  removeLabelFn?: (pullNumber: number, labelName: string) => Promise<void>;
   nowMs?: number;
+}
+
+export interface PrioritizedPullEntry {
+  pull: any;
+  tier: number;
+  queuedAt: number;
+}
+
+function resolveRateLimitConfig(reviewerConfig: any): RateLimitConfig {
+  if (typeof reviewerConfig?.getRateLimitConfig === "function") {
+    return reviewerConfig.getRateLimitConfig();
+  }
+  return {
+    maxReviewsPerWindow: DEFAULT_MAX_REVIEWS_PER_WINDOW,
+    windowDays: DEFAULT_RATE_LIMIT_WINDOW_DAYS,
+    reviewerOverrides: {},
+  };
+}
+
+async function loadReviewerAssignments(
+  stateClient: any,
+  provided?: any
+): Promise<any> {
+  if (provided) {
+    return provided;
+  }
+  if (typeof stateClient?.getReviewerAssignmentsState === "function") {
+    return await stateClient.getReviewerAssignmentsState();
+  }
+  return new ReviewerRateLimiter({});
+}
+
+// Classifies PR priority for queue draining (lower number = higher priority):
+//   0: Committers and trustedContributors
+//   1: External user-impact: bug
+//   2: External user-impact: config
+//   3: External user-impact: feature
+//   4: Other external / bot PRs
+export async function getPrPriorityTier(
+  pull: any,
+  reviewerConfig: any,
+  isCommitterFn: (username: string) => Promise<boolean> = github.checkIfCommitter
+): Promise<number> {
+  const author = pull?.user?.login || "";
+  if (
+    author &&
+    !github.isBotUser(pull?.user) &&
+    (await github.isCommitterOrTrustedContributor(
+      author,
+      reviewerConfig,
+      isCommitterFn
+    ))
+  ) {
+    return 0;
+  }
+  if (github.hasLabel(pull, USER_IMPACT_BUG_LABEL)) {
+    return 1;
+  }
+  if (github.hasLabel(pull, USER_IMPACT_CONFIG_LABEL)) {
+    return 2;
+  }
+  if (github.hasLabel(pull, USER_IMPACT_FEATURE_LABEL)) {
+    return 3;
+  }
+  return 4;
+}
+
+// Orders PRs by priority tier ascending, then strict FIFO within each tier
+// (earliest queuedAt if previously queued, otherwise earliest created_at).
+export function sortPullsByPriority(
+  entries: PrioritizedPullEntry[]
+): PrioritizedPullEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.tier !== b.tier) {
+      return a.tier - b.tier;
+    }
+    const aTime = a.queuedAt || Date.parse(a.pull?.created_at || "") || 0;
+    const bTime = b.queuedAt || Date.parse(b.pull?.created_at || "") || 0;
+    if (aTime !== bTime) {
+      return aTime - bTime;
+    }
+    return (a.pull?.number || 0) - (b.pull?.number || 0);
+  });
 }
 
 export function hasAuthorReviewAttestation(body?: string): boolean {
@@ -274,6 +369,15 @@ export async function processPull(
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
+  const addLabels =
+    deps.addLabelsFn ??
+    ((prNum: number, labels: string[]) =>
+      github.addLabels(prNum, labels, deps.githubClient));
+  const removeLabel =
+    deps.removeLabelFn ??
+    ((prNum: number, labelName: string) =>
+      github.removeLabelSafe(prNum, labelName, deps.githubClient));
+  const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
 
   if (pull.user.login === "dependabot[bot]") {
     const files = await github.getPrFiles(pull.number);
@@ -370,23 +474,45 @@ export async function processPull(
         let reviewersState = await stateClient.getReviewersForLabelState(
           labelOfReviewer
         );
-        const availableReviewers =
-          reviewerConfig.getReviewersForLabel(labelOfReviewer);
-        const fallbackReviewers = reviewerConfig.getFallbackReviewers();
+        const reviewerAssignments = await loadReviewerAssignments(
+          stateClient,
+          deps.reviewerAssignments
+        );
+        const availableReviewers = reviewerAssignments.filterEligibleReviewers(
+          reviewerConfig.getReviewersForLabel(labelOfReviewer),
+          rateLimitConfig,
+          nowMs
+        );
+        const fallbackReviewers = reviewerAssignments.filterEligibleReviewers(
+          reviewerConfig.getFallbackReviewers(),
+          rateLimitConfig,
+          nowMs
+        );
+        if (availableReviewers.length === 0 && fallbackReviewers.length === 0) {
+          console.log(
+            `PR ${pull.number}: all candidate committers for ${labelOfReviewer} are at rolling review capacity; deferring final-approval assignment`
+          );
+          return;
+        }
         const chosenCommitter = await reviewersState.assignNextCommitter(
           availableReviewers,
           fallbackReviewers
         );
         prState.reviewersAssignedForLabels[labelOfReviewer] = chosenCommitter;
         prState.committerAssigned = true;
+        reviewerAssignments.recordAssignment(
+          chosenCommitter,
+          pull.number,
+          nowMs
+        );
 
         // Set next action to committer
-        await github.addPrComment(
+        await addPrComment(
           pull.number,
           commentStrings.assignCommitter(chosenCommitter)
         );
-        await github.requestPrReviewers(pull.number, [chosenCommitter]);
-        await github.nextActionReviewers(pull.number, pull.labels);
+        await requestPrReviewers(pull.number, [chosenCommitter]);
+        await nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
 
         // Persist state
@@ -395,6 +521,9 @@ export async function processPull(
           labelOfReviewer,
           reviewersState
         );
+        if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+          await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+        }
 
         return;
       }
@@ -491,8 +620,14 @@ export async function processPull(
   }
   prState.commentedAboutFailingChecks = false;
 
-  // Pick reviewers to assign. Store them in reviewerStateToUpdate and update the prState object with those reviewers (and their associated labels)
-  let reviewerStateToUpdate: { [key: string]: typeof ReviewersForLabel } = {};
+  // Pick reviewers to assign under the global rolling review cap (never
+  // bypassed, even for Tier 0 committer PRs). If all candidates for the label
+  // are at capacity, place the PR in pending-review-queue.
+  const reviewerAssignments = await loadReviewerAssignments(
+    stateClient,
+    deps.reviewerAssignments
+  );
+  let reviewerStateToUpdate: { [key: string]: any } = {};
   let backupReviewersForLabels: { [key: string]: string } = {};
   const exclusionList = [pull.user.login];
   const reviewersForLabels: { [key: string]: string[] } =
@@ -505,17 +640,70 @@ export async function processPull(
   for (const label of labels) {
     let availableReviewers = reviewersForLabels[label];
     let reviewersState = await stateClient.getReviewersForLabelState(label);
-    let chosenReviewer = reviewersState.assignNextReviewer(availableReviewers);
-    let backupReviewer = reviewersState.getBackupReviewer(
+    let chosenReviewer = reviewerAssignments.selectReviewerWithCapacity(
       availableReviewers,
+      reviewersState.dateOfLastReviewAssignment,
+      rateLimitConfig,
+      nowMs
+    );
+    if (!chosenReviewer) {
+      console.log(
+        `PR ${pull.number}: all reviewers for label '${label}' are at rolling capacity (${rateLimitConfig.maxReviewsPerWindow}/${rateLimitConfig.windowDays}d); queueing in '${PENDING_REVIEW_QUEUE_LABEL}'`
+      );
+      if (!github.hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+        await addLabels(pull.number, [PENDING_REVIEW_QUEUE_LABEL]);
+        pull.labels = (pull.labels || []).concat([
+          { name: PENDING_REVIEW_QUEUE_LABEL },
+        ]);
+      }
+      if (!prState.queuedAt) {
+        prState.queuedAt = nowMs;
+      }
+      if (!prState.commentedAboutQueue) {
+        await addPrComment(
+          pull.number,
+          commentStrings.queuedForReview(
+            label,
+            rateLimitConfig.maxReviewsPerWindow,
+            rateLimitConfig.windowDays
+          )
+        );
+        prState.commentedAboutQueue = true;
+      }
+      await stateClient.writePrState(pull.number, prState);
+      return;
+    }
+
+    reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
+    const eligibleBackups = reviewerAssignments.filterEligibleReviewers(
+      availableReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    const eligibleFallbackBackups = reviewerAssignments.filterEligibleReviewers(
+      fallbackReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    let backupReviewer = reviewersState.getBackupReviewer(
+      eligibleBackups.length > 1 ? eligibleBackups : availableReviewers,
       chosenReviewer,
-      fallbackReviewers
+      eligibleFallbackBackups.length > 0
+        ? eligibleFallbackBackups
+        : fallbackReviewers
     );
     reviewerStateToUpdate[label] = reviewersState;
     prState.reviewersAssignedForLabels[label] = chosenReviewer;
     if (backupReviewer) {
       backupReviewersForLabels[label] = backupReviewer;
     }
+  }
+
+  const assignedReviewers = Object.values(
+    prState.reviewersAssignedForLabels
+  ) as string[];
+  for (const reviewer of assignedReviewers) {
+    reviewerAssignments.recordAssignment(reviewer, pull.number, nowMs);
   }
 
   console.log(`Assigning reviewers for PR ${pull.number}`);
@@ -526,14 +714,21 @@ export async function processPull(
       backupReviewers: backupReviewersForLabels,
     })
   );
-  await requestPrReviewers(
-    pull.number,
-    Object.values(prState.reviewersAssignedForLabels)
-  );
+  await requestPrReviewers(pull.number, assignedReviewers);
 
+  if (github.hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+    await removeLabel(pull.number, PENDING_REVIEW_QUEUE_LABEL);
+    pull.labels = (pull.labels || []).filter(
+      (l: any) =>
+        (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+        PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
+    );
+  }
   await nextActionReviewers(pull.number, pull.labels);
   prState.nextAction = "Reviewers";
   prState.reviewersAssignedAt = nowMs;
+  prState.queuedAt = 0;
+  prState.commentedAboutQueue = false;
 
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
@@ -542,6 +737,62 @@ export async function processPull(
       label,
       reviewerStateToUpdate[label]
     );
+  }
+  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+  }
+}
+
+export async function processOpenPulls(
+  openPulls: any[],
+  reviewerConfig: any,
+  stateClient: any,
+  deps: ProcessPullDeps = {}
+): Promise<void> {
+  const nowMs = deps.nowMs ?? Date.now();
+  const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
+  const reviewerAssignments = await loadReviewerAssignments(
+    stateClient,
+    deps.reviewerAssignments
+  );
+  reviewerAssignments.prune(rateLimitConfig.windowDays, nowMs);
+
+  const isCommitterBase = deps.isCommitterFn ?? github.checkIfCommitter;
+  const committerCache = new Map<string, boolean>();
+  const cachedIsCommitter = async (username: string): Promise<boolean> => {
+    const key = username.toLowerCase();
+    if (!committerCache.has(key)) {
+      committerCache.set(key, await isCommitterBase(username));
+    }
+    return committerCache.get(key)!;
+  };
+
+  const candidates: PrioritizedPullEntry[] = [];
+  for (const pull of openPulls) {
+    const prState = await stateClient.getPrState(pull.number);
+    if (!needsProcessed(pull, prState, nowMs)) {
+      continue;
+    }
+    const tier = await getPrPriorityTier(
+      pull,
+      reviewerConfig,
+      cachedIsCommitter
+    );
+    candidates.push({
+      pull,
+      tier,
+      queuedAt: prState.queuedAt || 0,
+    });
+  }
+
+  const ordered = sortPullsByPriority(candidates);
+  for (const entry of ordered) {
+    await processPull(entry.pull, reviewerConfig, stateClient, {
+      ...deps,
+      reviewerAssignments,
+      isCommitterFn: cachedIsCommitter,
+      nowMs,
+    });
   }
 }
 
@@ -560,9 +811,9 @@ async function processNewPrs() {
   );
 
   try {
-    for (const pull of openPulls) {
-      await processPull(pull, reviewerConfig, stateClient);
-    }
+    await processOpenPulls(openPulls, reviewerConfig, stateClient, {
+      githubClient,
+    });
   } finally {
     await stateClient.flush();
   }

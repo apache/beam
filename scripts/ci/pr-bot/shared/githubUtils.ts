@@ -141,6 +141,46 @@ export async function nextActionAuthor(
   });
 }
 
+export async function addLabels(
+  pullNumber: number,
+  labels: string[],
+  githubClient?: any
+) {
+  if (!labels || labels.length === 0) {
+    return;
+  }
+  const client = githubClient || getGitHubClient();
+  await client.rest.issues.addLabels({
+    owner: REPO_OWNER,
+    repo: REPO,
+    issue_number: pullNumber,
+    labels,
+  });
+}
+
+export async function removeLabelSafe(
+  pullNumber: number,
+  labelName: string,
+  githubClient?: any
+) {
+  const client = githubClient || getGitHubClient();
+  try {
+    await client.rest.issues.removeLabel({
+      owner: REPO_OWNER,
+      repo: REPO,
+      issue_number: pullNumber,
+      name: labelName,
+    });
+  } catch (err: any) {
+    if (err?.status === 404) {
+      return;
+    }
+    console.log(
+      `Unable to remove label '${labelName}' from PR ${pullNumber} (best effort): ${err}`
+    );
+  }
+}
+
 export async function closePr(pullNumber: number) {
   await getGitHubClient().rest.pulls.update({
     owner: REPO_OWNER,

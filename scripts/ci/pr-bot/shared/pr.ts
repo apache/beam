@@ -30,6 +30,8 @@ export class Pr {
   public commentedAboutMissingAttestation: boolean;
   public commentedAboutAutomatedReview: boolean;
   public autoRetriedRuns: { [key: string]: number };
+  public queuedAt: number;
+  public commentedAboutQueue: boolean;
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -43,6 +45,8 @@ export class Pr {
     this.commentedAboutMissingAttestation = false;
     this.commentedAboutAutomatedReview = false;
     this.autoRetriedRuns = {};
+    this.queuedAt = 0;
+    this.commentedAboutQueue = false;
 
     if (!propertyDictionary) {
       return;
@@ -86,6 +90,12 @@ export class Pr {
       }
       if ("autoRetriedRuns" in propertyDictionary) {
         this.autoRetriedRuns = { ...propertyDictionary["autoRetriedRuns"] };
+      }
+      if ("queuedAt" in propertyDictionary) {
+        this.queuedAt = propertyDictionary["queuedAt"];
+      }
+      if ("commentedAboutQueue" in propertyDictionary) {
+        this.commentedAboutQueue = propertyDictionary["commentedAboutQueue"];
       }
     }
   }

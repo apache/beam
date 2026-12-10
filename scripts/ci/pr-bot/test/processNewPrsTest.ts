@@ -19,14 +19,19 @@
 const assert = require("assert");
 const { Pr } = require("../shared/pr");
 const { ReviewersForLabel } = require("../shared/reviewersForLabel");
+const { ReviewerRateLimiter } = require("../shared/reviewerRateLimiter");
 const {
+  getPrPriorityTier,
   hasAuthorReviewAttestation,
+  processOpenPulls,
   processPull,
+  sortPullsByPriority,
 } = require("../processNewPrs");
 
 class FakeStateClient {
   public states: Map<number, any> = new Map();
   public labelStates: Map<string, any> = new Map();
+  public reviewerAssignments: any = new ReviewerRateLimiter({});
 
   constructor(initialStates: Record<number, any> = {}) {
     for (const [k, v] of Object.entries(initialStates)) {
@@ -50,6 +55,14 @@ class FakeStateClient {
 
   async writeReviewersForLabelState(label: string, state: any) {
     this.labelStates.set(label, state);
+  }
+
+  async getReviewerAssignmentsState() {
+    return this.reviewerAssignments;
+  }
+
+  async writeReviewerAssignmentsState(state: any) {
+    this.reviewerAssignments = state;
   }
 }
 
@@ -258,6 +271,185 @@ describe("processNewPrs gating", function () {
     assert.equal(comments.length, 1);
     assert(comments[0].includes("Checks are failing"));
     assert.deepEqual(requested, []);
+  });
+
+  it("classifies priority tiers and drains queue in priority + FIFO order under rolling cap", async function () {
+    const stateClient = new FakeStateClient({});
+    const rateLimitedConfig = {
+      getReviewersForLabels: () => ({ Python: ["alice"] }),
+      getFallbackReviewers: () => ["alice"],
+      isTrustedContributor: (u: string) => u === "trusted-dev",
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+
+    const generalOld = makePull({
+      number: 401,
+      created_at: "2026-12-01T10:00:00Z",
+      user: { login: "ext-general", type: "User" },
+      labels: [{ name: "Python" }, { name: "ready-for-human" }],
+    });
+    const featurePr = makePull({
+      number: 402,
+      created_at: "2026-12-01T11:00:00Z",
+      user: { login: "ext-feature", type: "User" },
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "user-impact: feature" },
+      ],
+    });
+    const bugPr = makePull({
+      number: 403,
+      created_at: "2026-12-02T10:00:00Z",
+      user: { login: "ext-bug", type: "User" },
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "user-impact: bug" },
+      ],
+    });
+    const trustedPr = makePull({
+      number: 404,
+      created_at: "2026-12-03T10:00:00Z",
+      user: { login: "trusted-dev", type: "User" },
+      labels: [{ name: "Python" }, { name: "ready-for-human" }],
+    });
+
+    assert.equal(
+      await getPrPriorityTier(trustedPr, rateLimitedConfig, async () => false),
+      0
+    );
+    assert.equal(
+      await getPrPriorityTier(bugPr, rateLimitedConfig, async () => false),
+      1
+    );
+    assert.equal(
+      await getPrPriorityTier(featurePr, rateLimitedConfig, async () => false),
+      3
+    );
+    assert.equal(
+      await getPrPriorityTier(generalOld, rateLimitedConfig, async () => false),
+      4
+    );
+
+    const assignedOrder: number[] = [];
+    const queuedLabels: number[] = [];
+    await processOpenPulls(
+      [generalOld, featurePr, bugPr, trustedPr],
+      rateLimitedConfig,
+      stateClient,
+      {
+        nowMs: NOW,
+        isCommitterFn: async () => false,
+        getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+        retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+        hasAutomatedReviewFn: async () => false,
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async (prNum: number) => {
+          assignedOrder.push(prNum);
+        },
+        nextActionReviewersFn: async () => {},
+        addLabelsFn: async (prNum: number, labels: string[]) => {
+          if (labels.includes("pending-review-queue")) {
+            queuedLabels.push(prNum);
+          }
+        },
+        removeLabelFn: async () => {},
+      }
+    );
+
+    // alice has cap 2: Tier 0 (404) and Tier 1 (403) claim the 2 slots;
+    // Tier 3 (402) and Tier 4 (401) are placed in pending-review-queue.
+    assert.deepEqual(assignedOrder, [404, 403]);
+    assert.deepEqual(queuedLabels, [402, 401]);
+    assert.equal((await stateClient.getPrState(402)).queuedAt, NOW);
+    assert.equal((await stateClient.getPrState(401)).commentedAboutQueue, true);
+  });
+
+  it("never bypasses the rolling cap even for Tier 0 committer PRs, and dequeues when capacity opens", async function () {
+    const stateClient = new FakeStateClient({});
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+    stateClient.reviewerAssignments.recordAssignment(
+      "alice",
+      999,
+      NOW - 9 * ONE_DAY_MS
+    );
+    const rateLimitedConfig = {
+      getReviewersForLabels: () => ({ Python: ["alice"] }),
+      getFallbackReviewers: () => ["alice"],
+      isTrustedContributor: () => false,
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const committerPr = makePull({
+      number: 405,
+      user: { login: "committer1", type: "User" },
+      labels: [{ name: "Python" }, { name: "ready-for-human" }],
+    });
+
+    const assigned: number[] = [];
+    const addedLabels: string[] = [];
+    const removedLabels: string[] = [];
+    const commonDeps = {
+      isCommitterFn: async (u: string) => u === "committer1",
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (prNum: number) => {
+        assigned.push(prNum);
+      },
+      nextActionReviewersFn: async () => {},
+      addLabelsFn: async (_prNum: number, labels: string[]) => {
+        addedLabels.push(...labels);
+      },
+      removeLabelFn: async (_prNum: number, labelName: string) => {
+        removedLabels.push(labelName);
+      },
+    };
+
+    // At NOW, alice is at 1/1 cap -> even Tier 0 committer PR must queue.
+    await processOpenPulls([committerPr], rateLimitedConfig, stateClient, {
+      ...commonDeps,
+      nowMs: NOW,
+    });
+    assert.deepEqual(assigned, []);
+    assert.deepEqual(addedLabels, ["pending-review-queue"]);
+
+    // 2 days later, PR #999 falls out of the 10-day window -> PR #405 dequeues.
+    await processOpenPulls([committerPr], rateLimitedConfig, stateClient, {
+      ...commonDeps,
+      nowMs: NOW + 2 * ONE_DAY_MS,
+    });
+    assert.deepEqual(assigned, [405]);
+    assert.deepEqual(removedLabels, ["pending-review-queue"]);
+    assert.equal((await stateClient.getPrState(405)).queuedAt, 0);
+  });
+
+  it("preserves FIFO ordering within the same priority tier", function () {
+    const ordered = sortPullsByPriority([
+      {
+        pull: { number: 12, created_at: "2026-12-02T10:00:00Z" },
+        tier: 1,
+        queuedAt: Date.parse("2026-12-03T10:00:00Z"),
+      },
+      {
+        pull: { number: 11, created_at: "2026-12-02T12:00:00Z" },
+        tier: 1,
+        queuedAt: Date.parse("2026-12-03T09:00:00Z"),
+      },
+    ]);
+    assert.deepEqual(
+      ordered.map((e: any) => e.pull.number),
+      [11, 12]
+    );
   });
 });
 
