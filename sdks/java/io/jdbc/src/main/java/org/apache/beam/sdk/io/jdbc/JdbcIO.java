@@ -17,14 +17,15 @@
  */
 package org.apache.beam.sdk.io.jdbc;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.jdbc.SchemaUtil.checkNullabilityForFields;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.net.URLClassLoader;
@@ -67,6 +68,7 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Filter;
+import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -91,13 +93,13 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
+import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.TypeDescriptors.TypeVariableExtractor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.apache.commons.dbcp2.BasicDataSource;
 import org.apache.commons.dbcp2.DataSourceConnectionFactory;
 import org.apache.commons.dbcp2.PoolableConnectionFactory;
@@ -238,6 +240,12 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code SELECT min(column), max(column) from table} when only number of partitions is
  *       provided, but not upper or lower bounds.
  * </ul>
+ *
+ * <p>Only rows with a partitioning column value between the lower and upper bound (both inclusive)
+ * are read. Rows where the partitioning column is {@code NULL} are not read unless {@link
+ * ReadWithPartitions#withIncludeNullPartitionColumn(boolean)} is set, in which case they are read
+ * with one additional query ({@code select * from table where column is null}). Depending on the
+ * database, that query may need a full table scan when {@code NULL} values are not indexed.
  *
  * <p><b>Should I use this transform?</b> Consider using this transform in the following situations:
  *
@@ -406,6 +414,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -424,6 +433,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -1465,6 +1475,9 @@ public class JdbcIO {
     abstract boolean getDisableAutoCommit();
 
     @Pure
+    abstract boolean getIncludeNullPartitionColumn();
+
+    @Pure
     abstract Builder<T, PartitionColumnT> toBuilder();
 
     @AutoValue.Builder
@@ -1500,6 +1513,9 @@ public class JdbcIO {
           JdbcReadWithPartitionsHelper<PartitionColumnT> partitionsHelper);
 
       abstract Builder<T, PartitionColumnT> setDisableAutoCommit(boolean disableAutoCommit);
+
+      abstract Builder<T, PartitionColumnT> setIncludeNullPartitionColumn(
+          boolean includeNullPartitionColumn);
 
       abstract ReadWithPartitions<T, PartitionColumnT> build();
     }
@@ -1575,10 +1591,31 @@ public class JdbcIO {
       return toBuilder().setUseBeamSchema(true).build();
     }
 
+    /**
+     * Whether to also read rows where the partition column is {@code NULL}. Defaults to false.
+     *
+     * <p>These rows never match the range queries, so they are read with one additional query
+     * ({@code select * from table where column is null}). Depending on the database, that query may
+     * need a full table scan when {@code NULL} values are not indexed.
+     */
+    public ReadWithPartitions<T, PartitionColumnT> withIncludeNullPartitionColumn(
+        boolean includeNullPartitionColumn) {
+      return toBuilder().setIncludeNullPartitionColumn(includeNullPartitionColumn).build();
+    }
+
+    /**
+     * The lowest value of the partition column to read, inclusive. Must be provided together with
+     * {@link #withUpperBound}. If neither is provided, the bounds are inferred from the table. Rows
+     * outside of the bounds are not read, and neither are rows where the partition column is {@code
+     * NULL} unless {@link #withIncludeNullPartitionColumn} is set.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withLowerBound(PartitionColumnT lowerBound) {
       return toBuilder().setLowerBound(lowerBound).build();
     }
 
+    /**
+     * The highest value of the partition column to read, inclusive. See {@link #withLowerBound}.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withUpperBound(PartitionColumnT upperBound) {
       return toBuilder().setUpperBound(upperBound).build();
     }
@@ -1640,14 +1677,21 @@ public class JdbcIO {
       PCollection<KV<Long, KV<PartitionColumnT, PartitionColumnT>>> params;
 
       if (getLowerBound() == null && getUpperBound() == null) {
+        // min and max are NULL for an empty or all-NULL column. The outer WHERE skips range
+        // generation in that case, as there is no range to read. HAVING is avoided here because
+        // not all databases support it without GROUP BY.
         String query =
             String.format(
-                "SELECT min(%s), max(%s) FROM %s", partitionColumn, partitionColumn, table);
+                "SELECT min_val, max_val FROM (SELECT min(%1$s) AS min_val, max(%1$s) AS max_val"
+                    + " FROM %2$s) beam_bounds WHERE min_val IS NOT NULL",
+                partitionColumn, table);
         if (getNumPartitions() == null) {
           query =
               String.format(
-                  "SELECT min(%s), max(%s), count(*) FROM %s",
-                  partitionColumn, partitionColumn, table);
+                  "SELECT min_val, max_val, row_count FROM (SELECT min(%1$s) AS min_val,"
+                      + " max(%1$s) AS max_val, count(*) AS row_count FROM %2$s) beam_bounds"
+                      + " WHERE min_val IS NOT NULL",
+                  partitionColumn, table);
         }
         params =
             input
@@ -1731,14 +1775,35 @@ public class JdbcIO {
               .withOutputParallelization(false)
               .withDisableAutoCommit(getDisableAutoCommit());
 
-      if (getUseBeamSchema()) {
-        checkStateNotNull(schema);
-        readAll = readAll.withCoder((Coder<T>) RowCoder.of(schema));
-      } else if (getCoder() != null) {
-        readAll = readAll.withCoder(getCoder());
+      @Nullable Coder<T> coder =
+          getUseBeamSchema() ? (Coder<T>) RowCoder.of(checkStateNotNull(schema)) : getCoder();
+      if (coder != null) {
+        readAll = readAll.withCoder(coder);
       }
 
-      return ranges.apply("Read ranges", readAll);
+      PCollection<T> rangeRows = ranges.apply("Read ranges", readAll);
+      if (!getIncludeNullPartitionColumn()) {
+        return rangeRows;
+      }
+
+      // NULL never matches the range condition, so rows with a NULL partition column are read
+      // with a separate query.
+      JdbcIO.Read<T> readNulls =
+          JdbcIO.<T>read()
+              .withDataSourceProviderFn(dataSourceProviderFn)
+              .withQuery(
+                  String.format("select * from %1$s where %2$s is null", table, partitionColumn))
+              .withRowMapper(rowMapper)
+              .withFetchSize(getFetchSize())
+              .withOutputParallelization(false)
+              .withDisableAutoCommit(getDisableAutoCommit());
+      if (coder != null) {
+        readNulls = readNulls.withCoder(coder);
+      }
+
+      return PCollectionList.of(rangeRows)
+          .and(input.apply("Read nulls", readNulls))
+          .apply("Flatten ranges and nulls", Flatten.pCollections());
     }
 
     @Override

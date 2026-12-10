@@ -26,9 +26,6 @@ export class Pr {
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
   public reviewersAssignedAt: number;
-  public lastProcessedEventId: number;
-  public lastHeadSha: string;
-  public lastActionAt: number;
   public commentedAboutDirectReviewerRequest: boolean;
 
   constructor(propertyDictionary) {
@@ -39,9 +36,6 @@ export class Pr {
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
     this.reviewersAssignedAt = 0;
-    this.lastProcessedEventId = 0;
-    this.lastHeadSha = "";
-    this.lastActionAt = 0;
     this.commentedAboutDirectReviewerRequest = false;
 
     if (!propertyDictionary) {
@@ -71,15 +65,6 @@ export class Pr {
       }
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
-      }
-      if ("lastProcessedEventId" in propertyDictionary) {
-        this.lastProcessedEventId = propertyDictionary["lastProcessedEventId"];
-      }
-      if ("lastHeadSha" in propertyDictionary) {
-        this.lastHeadSha = propertyDictionary["lastHeadSha"];
-      }
-      if ("lastActionAt" in propertyDictionary) {
-        this.lastActionAt = propertyDictionary["lastActionAt"];
       }
       if ("commentedAboutDirectReviewerRequest" in propertyDictionary) {
         this.commentedAboutDirectReviewerRequest =

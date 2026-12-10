@@ -291,6 +291,8 @@ If you didn't find the information you were looking for in this guide, please
 A great way to contribute is to join an existing effort. If you want to get involved but don’t have a project in mind, check our [list of open starter tasks](https://s.apache.org/beam-starter-tasks).
 For the most intensive efforts, check out the [roadmap](https://beam.apache.org/roadmap/).
 
+> **Prospective Google Summer of Code (GSoC) applicants:** Prior open or merged PRs to `apache/beam` will **not** be considered as a factor in GSoC selection. Instead, please showcase your Apache Beam usage (e.g., a custom component, pipeline, or benchmark) in your own public repository and link it in your proposal. See the [Beam GSoC guidelines](https://beam.apache.org/contribute/gsoc/) for details.
+
 ## Contributing to the Developer Documentation
 
 New contributors are often best equipped to find gaps in the developer documentation.

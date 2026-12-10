@@ -24,6 +24,9 @@ const {
   isCommitterOrTrustedContributor,
   removeRequestedReviewers,
   requestPrReviewers,
+  getPullNumberFromPayload,
+  getPrActionFromPayload,
+  getRequestedReviewerFromPayload,
 } = require("../shared/githubUtils");
 
 describe("githubUtils", function () {
@@ -198,6 +201,81 @@ describe("githubUtils", function () {
         ),
         false
       );
+    });
+  });
+
+  describe("PR signal env-var helpers", function () {
+    it("getPullNumberFromPayload() reads payload first, then PR_SIGNAL_PR_NUMBER", function () {
+      assert.equal(getPullNumberFromPayload({ issue: { number: 12 } }, {}), 12);
+      assert.equal(
+        getPullNumberFromPayload({ pull_request: { number: 34 } }, {}),
+        34
+      );
+      assert.equal(
+        getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "42084" }),
+        42084
+      );
+      assert.equal(
+        getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "0" }),
+        undefined
+      );
+      assert.equal(
+        getPullNumberFromPayload(
+          {},
+          { PR_SIGNAL_PR_NUMBER: "99999999999999999999" }
+        ),
+        undefined
+      );
+      assert.equal(
+        getPullNumberFromPayload({}, { PR_SIGNAL_PR_NUMBER: "bad" }),
+        undefined
+      );
+    });
+
+    it("getPrActionFromPayload() prefers PR_SIGNAL_ACTION and ignores workflow_run action", function () {
+      assert.equal(
+        getPrActionFromPayload(
+          { action: "completed", workflow_run: {} },
+          { PR_SIGNAL_ACTION: "synchronize" }
+        ),
+        "synchronize"
+      );
+      assert.equal(
+        getPrActionFromPayload({ action: "completed", workflow_run: {} }, {}),
+        undefined
+      );
+      assert.equal(
+        getPrActionFromPayload({ action: "ready_for_review" }, {}),
+        "ready_for_review"
+      );
+    });
+
+    it("getRequestedReviewerFromPayload() reads payload first, then PR_SIGNAL_REQUESTED_REVIEWER_*", function () {
+      assert.deepEqual(
+        getRequestedReviewerFromPayload(
+          { requested_reviewer: { login: "alice", type: "User" } },
+          {}
+        ),
+        { login: "alice", type: "User" }
+      );
+      assert.deepEqual(
+        getRequestedReviewerFromPayload(
+          {},
+          {
+            PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "bob",
+            PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+          }
+        ),
+        { login: "bob", type: "User" }
+      );
+      assert.deepEqual(
+        getRequestedReviewerFromPayload(
+          {},
+          { PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "carol" }
+        ),
+        { login: "carol" }
+      );
+      assert.equal(getRequestedReviewerFromPayload({}, {}), undefined);
     });
   });
 });

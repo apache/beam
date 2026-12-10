@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.metrics;
 
+import com.google.common.base.Joiner;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
 
 /** Standard {@link org.apache.beam.sdk.io.Source} Metrics. */
 public class SourceMetrics {

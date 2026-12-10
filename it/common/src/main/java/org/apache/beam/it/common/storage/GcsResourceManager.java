@@ -17,7 +17,7 @@
  */
 package org.apache.beam.it.common.storage;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.gax.paging.Page;
 import com.google.auth.Credentials;
@@ -29,6 +29,7 @@ import com.google.cloud.storage.NotificationInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageException;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,7 +44,6 @@ import org.apache.beam.it.common.artifacts.Artifact;
 import org.apache.beam.it.common.artifacts.ArtifactClient;
 import org.apache.beam.it.common.artifacts.GcsArtifact;
 import org.apache.beam.it.common.artifacts.utils.ArtifactUtils;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.junit.rules.TestName;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

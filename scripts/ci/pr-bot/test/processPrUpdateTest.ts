@@ -18,11 +18,7 @@
 
 const assert = require("assert");
 const { Pr } = require("../shared/pr");
-const {
-  reconcilePullUpdate,
-  findOpenPullsByHeadSha,
-  findRecentlyUpdatedOpenPulls,
-} = require("../processPrUpdate");
+const { handleReviewRequested } = require("../processPrUpdate");
 
 class FakeStateClient {
   public states: Map<number, any> = new Map();
@@ -61,635 +57,303 @@ function makeFakeReviewerConfig(labelMap: Record<string, string[]> = {}) {
   };
 }
 
-describe("processPrUpdate reconciliation", function () {
-  const NOW = Date.parse("2026-12-03T18:00:00Z");
-  const SHA_1 = "1111111111111111111111111111111111111111";
-  const SHA_2 = "2222222222222222222222222222222222222222";
-
-  it("shifts attention to reviewers on head SHA change (synchronize)", async function () {
-    const stateClient = new FakeStateClient({
-      101: {
-        reviewersAssignedForLabels: { python: "alice" },
-        nextAction: "Author",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 10,
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 101,
-      draft: false,
-      head: { sha: SHA_2 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Author" }, { name: "python" }],
-      requested_reviewers: [],
-    };
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient([]),
-      setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
-        calls.push(`reviewers:${tracking?.lastHeadSha}`);
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, [`reviewers:${SHA_2}`]);
-  });
-
-  it("shifts attention to author on convert_to_draft when PR is draft", async function () {
-    const stateClient = new FakeStateClient({
-      102: {
-        reviewersAssignedForLabels: { java: "bob" },
-        nextAction: "Reviewers",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 10,
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 102,
-      draft: true,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Reviewers" }],
-      requested_reviewers: [],
-    };
-    const events = [
-      {
-        id: 20,
-        event: "convert_to_draft",
-        created_at: "2026-12-03T17:55:00Z",
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async (_p, _pull, _sc, tracking) => {
-        calls.push(`author:${tracking?.lastProcessedEventId}`);
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, ["author:20"]);
-  });
-
-  it("calls processPull on ready_for_review when no reviewers are assigned", async function () {
-    const stateClient = new FakeStateClient({});
-    const calls: string[] = [];
-    const pull = {
-      number: 103,
-      draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "rust" }],
-      requested_reviewers: [],
-    };
-    const events = [
-      {
-        id: 30,
-        event: "ready_for_review",
-        created_at: "2026-12-03T17:58:00Z",
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async (p) => {
-        calls.push(`processPull:${p.number}`);
-      },
-    });
-
-    assert.deepEqual(calls, ["processPull:103"]);
-  });
-
-  it("records human reviewer and shifts attention on review_requested by committer/trusted actor", async function () {
-    const stateClient = new FakeStateClient({});
-    const calls: string[] = [];
-    const pull = {
-      number: 104,
-      draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "external-author" },
-      labels: [{ name: "python" }],
-      requested_reviewers: [{ login: "carol", type: "User" }],
-    };
-    const events = [
-      {
-        id: 40,
-        event: "review_requested",
-        created_at: "2026-12-03T17:50:00Z",
-        actor: { login: "committer1", type: "User" },
-        requested_reviewer: { login: "dependabot[bot]", type: "Bot" },
-      },
-      {
-        id: 41,
-        event: "review_requested",
-        created_at: "2026-12-03T17:51:00Z",
-        actor: { login: "committer1", type: "User" },
-        requested_reviewer: { login: "carol", type: "User" },
-      },
-    ];
-
-    await reconcilePullUpdate(
-      pull,
-      stateClient,
-      makeFakeReviewerConfig({ python: ["carol"] }),
-      {
-        nowMs: NOW,
-        githubClient: makeFakeGitHubClient(events),
-        isAuthorizedActorFn: async (login) => login === "committer1",
-        removeRequestedReviewersFn: async () => {
-          calls.push("remove");
-        },
-        addPrCommentFn: async () => {
-          calls.push("comment");
-        },
-        setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
-          calls.push(`reviewers:${tracking?.lastProcessedEventId}`);
-        },
-        setNextActionAuthorFn: async () => {
-          calls.push("author");
-        },
-        processPullFn: async () => {
-          calls.push("processPull");
-        },
-      }
-    );
-
-    const saved = await stateClient.getPrState(104);
-    assert.equal(saved.reviewersAssignedForLabels["python"], "carol");
-    assert.deepEqual(calls, ["reviewers:41"]);
-  });
-
-  it("auto-unassigns direct reviewer requests from non-committers and posts one-time notice", async function () {
+describe("processPrUpdate handleReviewRequested", function () {
+  it("auto-unassigns direct reviewer request from non-committer and comments once", async function () {
     const stateClient = new FakeStateClient({});
     const removed: string[][] = [];
     const comments: string[] = [];
-    const calls: string[] = [];
+    let shiftedToReviewers = false;
     const pull = {
-      number: 110,
+      number: 501,
       draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "external-author" },
+      user: { login: "ext-author" },
       labels: [{ name: "python" }],
-      requested_reviewers: [
-        { login: "carol", type: "User" },
-        { login: "dave", type: "User" },
-      ],
+      requested_reviewers: [{ login: "committer1", type: "User" }],
     };
     const events = [
       {
-        id: 42,
+        id: 1,
         event: "review_requested",
-        created_at: "2026-12-03T17:51:00Z",
-        actor: { login: "external-author", type: "User" },
-        requested_reviewer: { login: "carol", type: "User" },
-      },
-      {
-        id: 43,
-        event: "review_requested",
-        created_at: "2026-12-03T17:52:00Z",
-        actor: { login: "external-author", type: "User" },
-        requested_reviewer: { login: "dave", type: "User" },
+        requested_reviewer: { login: "committer1", type: "User" },
+        review_requester: { login: "ext-author", type: "User" },
       },
     ];
 
-    await reconcilePullUpdate(
+    await handleReviewRequested(
+      { workflow_run: {} },
       pull,
       stateClient,
-      makeFakeReviewerConfig({ python: ["carol"] }),
+      makeFakeReviewerConfig({ python: ["committer1"] }),
       {
-        nowMs: NOW,
         githubClient: makeFakeGitHubClient(events),
-        isAuthorizedActorFn: async () => false,
-        removeRequestedReviewersFn: async (_pr, reviewers) => {
-          removed.push(reviewers);
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "committer1",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
         },
-        addPrCommentFn: async (_pr, body) => {
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        addPrCommentFn: async (_num, body) => {
           comments.push(body);
         },
         setNextActionReviewersFn: async () => {
-          calls.push("reviewers");
-        },
-        setNextActionAuthorFn: async () => {
-          calls.push("author");
-        },
-        processPullFn: async () => {
-          calls.push("processPull");
+          shiftedToReviewers = true;
         },
       }
     );
 
-    const saved = await stateClient.getPrState(110);
-    assert.deepEqual(removed, [["carol", "dave"]]);
+    assert.deepEqual(removed, [["committer1"]]);
     assert.equal(comments.length, 1);
+    assert.ok(comments[0].includes("committer1"));
+    assert.equal(shiftedToReviewers, false);
+    assert.deepEqual(pull.requested_reviewers, []);
+    const saved = await stateClient.getPrState(501);
     assert.equal(saved.commentedAboutDirectReviewerRequest, true);
     assert.deepEqual(saved.reviewersAssignedForLabels, {});
-    assert.deepEqual(pull.requested_reviewers, []);
-    assert.deepEqual(calls, []);
 
-    // A second unauthorized request later should still unassign without re-commenting.
-    pull.requested_reviewers = [{ login: "eve", type: "User" }];
-    const laterEvents = [
-      ...events,
-      {
-        id: 44,
-        event: "review_requested",
-        created_at: "2026-12-03T18:05:00Z",
-        actor: { login: "external-author", type: "User" },
-        requested_reviewer: { login: "eve", type: "User" },
-      },
-    ];
-    await reconcilePullUpdate(
+    // Second unauthorized direct request on the same PR removes silently without re-commenting.
+    pull.requested_reviewers = [{ login: "committer2", type: "User" }];
+    events.push({
+      id: 2,
+      event: "review_requested",
+      requested_reviewer: { login: "committer2", type: "User" },
+      review_requester: { login: "ext-author", type: "User" },
+    });
+    await handleReviewRequested(
+      { workflow_run: {} },
       pull,
       stateClient,
-      makeFakeReviewerConfig({ python: ["eve"] }),
+      makeFakeReviewerConfig({ python: ["committer2"] }),
       {
-        nowMs: NOW + 10 * 60 * 1000,
-        githubClient: makeFakeGitHubClient(laterEvents),
-        isAuthorizedActorFn: async () => false,
-        removeRequestedReviewersFn: async (_pr, reviewers) => {
-          removed.push(reviewers);
+        githubClient: makeFakeGitHubClient(events),
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "committer2",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
         },
-        addPrCommentFn: async (_pr, body) => {
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        addPrCommentFn: async (_num, body) => {
           comments.push(body);
         },
         setNextActionReviewersFn: async () => {
-          calls.push("reviewers");
-        },
-        setNextActionAuthorFn: async () => {
-          calls.push("author");
-        },
-        processPullFn: async () => {
-          calls.push("processPull");
+          shiftedToReviewers = true;
         },
       }
     );
-
-    assert.deepEqual(removed, [["carol", "dave"], ["eve"]]);
+    assert.deepEqual(removed, [["committer1"], ["committer2"]]);
     assert.equal(comments.length, 1);
-    assert.deepEqual(calls, []);
   });
 
-  it("allows external author to re-request review from an already-assigned reviewer", async function () {
-    const stateClient = new FakeStateClient({
-      111: {
-        reviewersAssignedForLabels: { python: "carol" },
-        nextAction: "Author",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 10,
-      },
-    });
+  it("allows direct reviewer request from committer or trusted contributor", async function () {
+    const stateClient = new FakeStateClient({});
     const removed: string[][] = [];
-    const calls: string[] = [];
+    let shiftedToReviewers = false;
     const pull = {
-      number: 111,
+      number: 502,
       draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "external-author" },
-      labels: [{ name: "python" }, { name: "Next Action: Author" }],
-      requested_reviewers: [{ login: "carol", type: "User" }],
+      user: { login: "ext-author" },
+      labels: [{ name: "java" }],
+      requested_reviewers: [{ login: "committer2", type: "User" }],
     };
     const events = [
       {
-        id: 45,
+        id: 10,
         event: "review_requested",
-        created_at: "2026-12-03T17:55:00Z",
-        actor: { login: "external-author", type: "User" },
-        requested_reviewer: { login: "carol", type: "User" },
+        requested_reviewer: { login: "committer2", type: "User" },
+        review_requester: { login: "trusted-dev", type: "User" },
       },
     ];
 
-    await reconcilePullUpdate(
+    await handleReviewRequested(
+      { workflow_run: {} },
       pull,
       stateClient,
-      makeFakeReviewerConfig({ python: ["carol"] }),
+      makeFakeReviewerConfig({ java: ["committer2"] }),
       {
-        nowMs: NOW,
         githubClient: makeFakeGitHubClient(events),
-        isAuthorizedActorFn: async () => false,
-        removeRequestedReviewersFn: async (_pr, reviewers) => {
-          removed.push(reviewers);
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "committer2",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+        },
+        isAuthorizedActorFn: async (u) => u === "trusted-dev",
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
         },
         addPrCommentFn: async () => {
-          calls.push("comment");
+          throw new Error("Should not comment on authorized request");
         },
-        setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
-          calls.push(`reviewers:${tracking?.lastProcessedEventId}`);
-        },
-        setNextActionAuthorFn: async () => {
-          calls.push("author");
-        },
-        processPullFn: async () => {
-          calls.push("processPull");
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
         },
       }
     );
 
     assert.deepEqual(removed, []);
-    assert.deepEqual(calls, ["reviewers:45"]);
+    assert.equal(shiftedToReviewers, true);
+    const saved = await stateClient.getPrState(502);
+    assert.equal(saved.reviewersAssignedForLabels["java"], "committer2");
   });
 
-  it("does not replay events predating lastActionAt (e.g. after waiting on author comment)", async function () {
+  it("allows external author to re-request review from an already-assigned reviewer", async function () {
     const stateClient = new FakeStateClient({
-      105: {
-        reviewersAssignedForLabels: { go: "dave" },
-        nextAction: "Author",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 0,
-        lastActionAt: Date.parse("2026-12-03T17:55:00Z"),
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 105,
-      draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Author" }],
-      requested_reviewers: [],
-    };
-    const events = [
-      {
-        id: 50,
-        event: "ready_for_review",
-        created_at: "2026-12-03T17:50:00Z",
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, []);
-    assert.equal(stateClient.writeCount, 0);
-  });
-
-  it("is a complete no-op when nothing changed on a tracked PR", async function () {
-    const stateClient = new FakeStateClient({
-      106: {
-        reviewersAssignedForLabels: { python: "alice" },
-        nextAction: "Reviewers",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 60,
-        lastActionAt: Date.parse("2026-12-03T17:00:00Z"),
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 106,
-      draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Reviewers" }],
-      requested_reviewers: [],
-    };
-    const events = [
-      {
-        id: 60,
-        event: "ready_for_review",
-        created_at: "2026-12-03T16:59:00Z",
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, []);
-    assert.equal(stateClient.writeCount, 0);
-  });
-
-  it("handles convert_to_draft followed by ready_for_review without flapping to Author", async function () {
-    const stateClient = new FakeStateClient({
-      107: {
-        reviewersAssignedForLabels: { python: "alice" },
-        nextAction: "Author",
-        lastHeadSha: SHA_1,
-        lastProcessedEventId: 10,
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 107,
-      draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Author" }],
-      requested_reviewers: [],
-    };
-    const events = [
-      {
-        id: 70,
-        event: "convert_to_draft",
-        created_at: "2026-12-03T17:50:00Z",
-      },
-      {
-        id: 71,
-        event: "ready_for_review",
-        created_at: "2026-12-03T17:52:00Z",
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async (_p, _pull, _sc, tracking) => {
-        calls.push(`reviewers:${tracking?.lastProcessedEventId}`);
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, ["reviewers:71"]);
-  });
-
-  it("skips PRs when stopReviewerNotifications is true", async function () {
-    const stateClient = new FakeStateClient({
-      108: {
-        stopReviewerNotifications: true,
-        lastHeadSha: SHA_1,
-      },
-    });
-    const calls: string[] = [];
-    const pull = {
-      number: 108,
-      draft: false,
-      head: { sha: SHA_2 },
-      user: { login: "author" },
-      labels: [],
-      requested_reviewers: [],
-    };
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      githubClient: makeFakeGitHubClient([]),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, []);
-    assert.equal(stateClient.writeCount, 0);
-  });
-
-  it("seeds lastHeadSha once for legacy PRs on schedule without replaying old events", async function () {
-    const stateClient = new FakeStateClient({
-      109: {
+      503: {
         reviewersAssignedForLabels: { python: "alice" },
         nextAction: "Author",
       },
     });
-    const calls: string[] = [];
+    const removed: string[][] = [];
+    let shiftedToReviewers = false;
+    let paginateCalled = false;
     const pull = {
-      number: 109,
+      number: 503,
       draft: false,
-      head: { sha: SHA_1 },
-      user: { login: "author" },
-      labels: [{ name: "Next Action: Author" }],
-      requested_reviewers: [],
+      user: { login: "ext-author" },
+      labels: [{ name: "python" }],
+      requested_reviewers: [{ login: "alice", type: "User" }],
     };
-    const events = [
+
+    await handleReviewRequested(
+      { workflow_run: {} },
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["alice"] }),
       {
-        id: 90,
-        event: "ready_for_review",
-        created_at: "2026-11-20T12:00:00Z", // Older than lookback window
-      },
-    ];
-
-    await reconcilePullUpdate(pull, stateClient, makeFakeReviewerConfig(), {
-      nowMs: NOW,
-      isWorkflowRun: false,
-      githubClient: makeFakeGitHubClient(events),
-      setNextActionReviewersFn: async () => {
-        calls.push("reviewers");
-      },
-      setNextActionAuthorFn: async () => {
-        calls.push("author");
-      },
-      processPullFn: async () => {
-        calls.push("processPull");
-      },
-    });
-
-    assert.deepEqual(calls, []);
-    assert.equal(stateClient.writeCount, 1);
-    const saved = await stateClient.getPrState(109);
-    assert.equal(saved.lastHeadSha, SHA_1);
-    assert.equal(saved.lastProcessedEventId, 90);
-  });
-
-  it("resolves open PRs by head SHA using pulls.list before search fallback", async function () {
-    let searchCalled = false;
-    const fakeClient = {
-      rest: {
-        pulls: {
-          list: async () => ({
-            data: [
-              { number: 200, head: { sha: SHA_1 } },
-              { number: 201, head: { sha: SHA_2 } },
-            ],
-          }),
-        },
-        search: {
-          issuesAndPullRequests: async () => {
-            searchCalled = true;
-            return { data: { items: [] } };
+        githubClient: {
+          rest: { issues: { listEvents: "listEvents" } },
+          paginate: async () => {
+            paginateCalled = true;
+            return [];
           },
         },
-      },
-    };
-
-    const matches = await findOpenPullsByHeadSha(fakeClient, SHA_2);
-    assert.equal(searchCalled, false);
-    assert.deepEqual(
-      matches.map((p: any) => p.number),
-      [201]
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "alice",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+        },
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
+        },
+      }
     );
+
+    assert.equal(paginateCalled, false);
+    assert.deepEqual(removed, []);
+    assert.equal(shiftedToReviewers, true);
   });
 
-  it("stops paginating findRecentlyUpdatedOpenPulls once updated_at passes cutoff", async function () {
-    let pagesRead = 0;
-    const fakeClient = {
-      rest: { pulls: { list: "list" } },
-      paginate: {
-        iterator: async function* () {
-          pagesRead += 1;
-          yield {
-            data: [
-              { number: 301, updated_at: "2026-12-03T17:55:00Z" },
-              { number: 302, updated_at: "2026-12-03T17:40:00Z" },
-              { number: 303, updated_at: "2026-12-03T16:00:00Z" },
-            ],
-          };
-          pagesRead += 1;
-          yield {
-            data: [{ number: 304, updated_at: "2026-12-03T15:00:00Z" }],
-          };
-        },
-      },
+  it("allows bot-originated requests and ignores bot reviewers", async function () {
+    const stateClient = new FakeStateClient({});
+    const removed: string[][] = [];
+    let shiftedToReviewers = false;
+    const pull = {
+      number: 504,
+      draft: false,
+      user: { login: "ext-author" },
+      labels: [{ name: "go" }],
+      requested_reviewers: [
+        { login: "gemini-code-assist[bot]", type: "Bot" },
+        { login: "go-reviewer", type: "User" },
+      ],
     };
 
-    const recent = await findRecentlyUpdatedOpenPulls(
-      fakeClient,
-      35 * 60 * 1000,
-      100,
-      NOW
+    // Bot reviewer ignored
+    await handleReviewRequested(
+      { workflow_run: {} },
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ go: ["go-reviewer"] }),
+      {
+        githubClient: makeFakeGitHubClient([]),
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "gemini-code-assist[bot]",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "Bot",
+        },
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
+        },
+      }
     );
-    assert.equal(pagesRead, 1);
-    assert.deepEqual(
-      recent.map((p: any) => p.number),
-      [301, 302]
+    assert.deepEqual(removed, []);
+    assert.equal(shiftedToReviewers, false);
+
+    // Bot requester allowed
+    await handleReviewRequested(
+      { workflow_run: {} },
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ go: ["go-reviewer"] }),
+      {
+        githubClient: makeFakeGitHubClient([
+          {
+            id: 20,
+            event: "review_requested",
+            requested_reviewer: { login: "go-reviewer", type: "User" },
+            review_requester: { login: "github-actions[bot]", type: "Bot" },
+          },
+        ]),
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "go-reviewer",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+        },
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
+        },
+      }
     );
+    assert.deepEqual(removed, []);
+    assert.equal(shiftedToReviewers, true);
+  });
+
+  it("inspects pull.requested_reviewers on workflow_dispatch when PR_SIGNAL_REQUESTED_REVIEWER_LOGIN is absent", async function () {
+    const stateClient = new FakeStateClient({});
+    const removed: string[][] = [];
+    const pull = {
+      number: 505,
+      draft: false,
+      user: { login: "ext-author" },
+      labels: [{ name: "python" }],
+      requested_reviewers: [{ login: "committer1", type: "User" }],
+    };
+
+    await handleReviewRequested(
+      {},
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["committer1"] }),
+      {
+        githubClient: makeFakeGitHubClient([
+          {
+            id: 30,
+            event: "review_requested",
+            requested_reviewer: { login: "committer1", type: "User" },
+            review_requester: { login: "ext-author", type: "User" },
+          },
+        ]),
+        env: {},
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        addPrCommentFn: async () => {},
+        setNextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(removed, [["committer1"]]);
   });
 });
 
