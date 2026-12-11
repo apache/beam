@@ -351,6 +351,7 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
         operation.context.setResult(Preconditions.checkStateNotNull(operation.future).get());
         operation.onSuccess.accept(operation.context);
         operations.remove();
+        backoff.reset();
         return;
       }
     }

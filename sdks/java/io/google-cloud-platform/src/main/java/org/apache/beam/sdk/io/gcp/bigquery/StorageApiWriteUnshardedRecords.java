@@ -1388,6 +1388,9 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         Map<DestinationT, DestinationState> destMap = Preconditions.checkStateNotNull(destinations);
         if (canPipelineFlushes()) {
           for (DestinationState destinationState : destMap.values()) {
+            if (destinationState.pipelinedRetryManager != null) {
+              destinationState.pipelinedRetryManager.drainCompleted();
+            }
             if (!destinationState.pendingMessages.isEmpty()) {
               RetryManager<AppendRowsResponse, AppendRowsContext> rm =
                   destinationState.getOrCreatePipelinedRetryManager();
