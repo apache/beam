@@ -640,6 +640,98 @@ public class StorageApiDirectProtoSerializerTest {
             .set("arr", Arrays.asList("ok", null))
             .build();
     assertThrows(NullPointerException.class, () -> serializer.serialize(nullArrElem, null, null));
+
+    // Null value for a non-union Avro ARRAY field must throw IllegalArgumentException (matching
+    // AvroGenericRecordToStorageApiProto), rather than being silently skipped.
+    GenericData.Record nullNonUnionArray = new GenericData.Record(avroSchema);
+    nullNonUnionArray.put("req_id", 1L);
+    nullNonUnionArray.put(
+        "nested", new GenericRecordBuilder(nestedSchema).set("a", "x").set("b", 1L).build());
+    nullNonUnionArray.put("arr", null);
+    assertThrows(
+        IllegalArgumentException.class, () -> serializer.serialize(nullNonUnionArray, null, null));
+  }
+
+  @Test
+  public void testBeamRowRequiredValidationAndNestedSchemaMismatch() throws Exception {
+    Schema nestedExpected = Schema.builder().addStringField("s").addInt64Field("n").build();
+    Schema parentSchema =
+        Schema.builder().addInt64Field("req_id").addRowField("nested", nestedExpected).build();
+    com.google.cloud.bigquery.storage.v1.TableSchema protoTableSchema =
+        BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(parentSchema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, false);
+
+    // Beam schema missing a proto2 LABEL_REQUIRED field must be rejected at compile time.
+    Schema missingRequired = Schema.builder().addRowField("nested", nestedExpected).build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CompiledBeamRowSerializer.compile(missingRequired, descriptor));
+
+    // Nullable Beam field mapped to a proto2 LABEL_REQUIRED descriptor field must reject null.
+    Schema nullableReqSchema =
+        Schema.builder()
+            .addNullableInt64Field("req_id")
+            .addRowField("nested", nestedExpected)
+            .build();
+    CompiledBeamRowSerializer nullableReqSer =
+        CompiledBeamRowSerializer.compile(nullableReqSchema, descriptor);
+    Row rowWithNullReq =
+        Row.withSchema(nullableReqSchema)
+            .addValues(null, Row.withSchema(nestedExpected).addValues("ok", 1L).build())
+            .build();
+    assertThrows(
+        IllegalArgumentException.class, () -> nullableReqSer.serialize(rowWithNullReq, null, null));
+
+    // Nested Row with reordered fields [n, s] must fall back and preserve exact fields.
+    CompiledBeamRowSerializer parentSer =
+        CompiledBeamRowSerializer.compile(parentSchema, descriptor);
+    Schema nestedReordered = Schema.builder().addInt64Field("n").addStringField("s").build();
+    Row reorderedNestedRow = Row.withSchema(nestedReordered).addValues(99L, "swapped").build();
+    Row parentWithReorderedNested =
+        Row.withSchema(parentSchema).attachValues(7L, reorderedNestedRow);
+    byte[] directBytes = parentSer.serialize(parentWithReorderedNested, null, null);
+    DynamicMessage reference =
+        BeamRowToStorageApiProto.messageFromBeamRow(
+            descriptor, parentWithReorderedNested, null, (String) null);
+    assertEquals(reference, DynamicMessage.parseFrom(descriptor, directBytes));
+  }
+
+  @Test
+  public void testWideTableRowMixedCaseAndDuplicateFallback() throws Exception {
+    List<TableFieldSchema> fields = new ArrayList<>();
+    TableRow upperRow = new TableRow();
+    for (int i = 0; i < 70; i++) {
+      fields.add(new TableFieldSchema().setName("col_" + i).setType("INT64"));
+      upperRow.set("COL_" + i, (long) i);
+    }
+    TableSchema tableSchema = new TableSchema().setFields(fields);
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(tableSchema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(tableSchema, true, false);
+    CompiledTableRowSerializer serializer =
+        CompiledTableRowSerializer.compile(schemaInfo, descriptor, false, false);
+
+    byte[] directBytes = serializer.serialize(upperRow, null, null);
+    DynamicMessage reference =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            upperRow,
+            false,
+            false,
+            null,
+            null,
+            null,
+            ErrorCollector.DONT_COLLECT);
+    assertEquals(reference, DynamicMessage.parseFrom(descriptor, directBytes));
+
+    // Duplicate case-colliding key at field index >= 64 must trigger fallback.
+    TableRow collidingWide = upperRow.clone();
+    collidingWide.set("col_68", 999L);
+    assertThrows(
+        FallbackToDynamicMessageException.class,
+        () -> serializer.serialize(collidingWide, null, null));
   }
 
   @Test

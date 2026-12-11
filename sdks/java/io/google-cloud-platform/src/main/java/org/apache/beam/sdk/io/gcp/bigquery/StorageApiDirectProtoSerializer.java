@@ -374,6 +374,7 @@ final class StorageApiDirectProtoSerializer {
   static final class CompiledTableRowSerializer {
     private final String fullName;
     private final Map<String, CompiledTableRowField> fieldsByLowerName;
+    private final int largeFieldWords;
     private final int requiredFieldCount;
     private final long expectedRequiredMask;
     private final String[] requiredFieldLowerNames;
@@ -501,9 +502,11 @@ final class StorageApiDirectProtoSerializer {
       @Nullable FieldDescriptor cdcSqnFd =
           descriptor.findFieldByName(StorageApiCDC.CHANGE_SQN_COLUMN);
 
+      int largeWords = fieldIdx > 64 ? ((fieldIdx - 64 + 63) >>> 6) : 0;
       return new CompiledTableRowSerializer(
           schemaInformation.getFullName(),
           byName,
+          largeWords,
           reqIdx,
           expectedMask,
           reqNames,
@@ -517,6 +520,7 @@ final class StorageApiDirectProtoSerializer {
     private CompiledTableRowSerializer(
         String fullName,
         Map<String, CompiledTableRowField> fieldsByLowerName,
+        int largeFieldWords,
         int requiredFieldCount,
         long expectedRequiredMask,
         String[] requiredFieldLowerNames,
@@ -527,6 +531,7 @@ final class StorageApiDirectProtoSerializer {
         int cdcChangeSqnFieldNumber) {
       this.fullName = fullName;
       this.fieldsByLowerName = fieldsByLowerName;
+      this.largeFieldWords = largeFieldWords;
       this.requiredFieldCount = requiredFieldCount;
       this.expectedRequiredMask = expectedRequiredMask;
       this.requiredFieldLowerNames = requiredFieldLowerNames;
@@ -567,7 +572,7 @@ final class StorageApiDirectProtoSerializer {
       }
 
       long seenFieldMask = 0L;
-      @Nullable Set<String> seenMixedLarge = null;
+      long @Nullable [] seenFieldsLarge = null;
 
       Set<Map.Entry<String, Object>> entries;
       if (map.getClass() == TableRow.class && ((TableRow) map).getF() == null) {
@@ -578,10 +583,8 @@ final class StorageApiDirectProtoSerializer {
 
       for (Map.Entry<String, Object> entry : entries) {
         String rawKey = entry.getKey();
-        boolean exactMatch = true;
         @Nullable CompiledTableRowField field = fieldsByLowerName.get(rawKey);
         if (field == null) {
-          exactMatch = false;
           String lowerKey = rawKey.toLowerCase(Locale.getDefault());
           field = fieldsByLowerName.get(lowerKey);
           if (field == null) {
@@ -603,7 +606,7 @@ final class StorageApiDirectProtoSerializer {
           }
         }
 
-        // Detect duplicate case-colliding keys (e.g., "Foo" and "foo"): fall back to
+        // Detect duplicate case-colliding keys (e.g., "Foo" and "foo") in O(1): fall back to
         // DynamicMessage so last-wins semantics match TableRowToStorageApiProto (instead of
         // wire-level concatenation for REPEATED or merging for STRUCT).
         if (field.fieldIndex < 64) {
@@ -612,18 +615,16 @@ final class StorageApiDirectProtoSerializer {
             throw new FallbackToDynamicMessageException();
           }
           seenFieldMask |= bit;
-        } else if (!exactMatch) {
-          if (map.containsKey(field.lowerName)) {
+        } else {
+          if (seenFieldsLarge == null) {
+            seenFieldsLarge = new long[largeFieldWords];
+          }
+          int word = (field.fieldIndex - 64) >>> 6;
+          long bit = 1L << (field.fieldIndex & 63);
+          if ((seenFieldsLarge[word] & bit) != 0L) {
             throw new FallbackToDynamicMessageException();
           }
-          if (seenMixedLarge == null) {
-            seenMixedLarge = new HashSet<>();
-          }
-          if (!seenMixedLarge.add(field.lowerName)) {
-            throw new FallbackToDynamicMessageException();
-          }
-        } else if (seenMixedLarge != null && seenMixedLarge.contains(field.lowerName)) {
-          throw new FallbackToDynamicMessageException();
+          seenFieldsLarge[word] |= bit;
         }
 
         if (!allowMissingRequiredFields && field.isRequired) {
@@ -1026,6 +1027,7 @@ final class StorageApiDirectProtoSerializer {
       BeamFieldWriter[] writers = new BeamFieldWriter[n];
       boolean[] nullableArr = new boolean[n];
       String[] names = new String[n];
+      Set<String> matchedProtoFields = new HashSet<>(n);
       for (int i = 0; i < n; i++) {
         Field f = schema.getField(i);
         FieldType ft = f.getType();
@@ -1035,8 +1037,15 @@ final class StorageApiDirectProtoSerializer {
                 "Missing proto field %s",
                 f.getName());
         names[i] = fd.getName();
-        nullableArr[i] = fd.isOptional() || fd.isRepeated() || ft.getNullable();
+        matchedProtoFields.add(fd.getName());
+        nullableArr[i] = fd.isOptional() || fd.isRepeated();
         writers[i] = compileFieldWriter(fd, ft);
+      }
+      for (FieldDescriptor fd : descriptor.getFields()) {
+        if (fd.isRequired() && !matchedProtoFields.contains(fd.getName())) {
+          throw new IllegalArgumentException(
+              "Beam schema is missing required proto field " + fd.getName());
+        }
       }
       @Nullable FieldDescriptor cdcTypeFd =
           descriptor.findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN);
@@ -1211,12 +1220,21 @@ final class StorageApiDirectProtoSerializer {
           }
         case ROW:
           {
+            Descriptor nestedDescriptor = fd.getMessageType();
             CompiledBeamRowSerializer nested =
-                compile(Preconditions.checkArgumentNotNull(ft.getRowSchema()), fd.getMessageType());
+                compile(Preconditions.checkArgumentNotNull(ft.getRowSchema()), nestedDescriptor);
             return (v, cos, st, d) -> {
+              Row nestedRow = (Row) v;
               FastByteArrayOutputStream nestedOut = st.acquire(d + 1);
               CodedOutputStream nestedCos = CodedOutputStream.newInstance(nestedOut, 512);
-              nested.writeRow((Row) v, nestedCos, st, d + 1, null, null);
+              if (nested.matchesSchema(nestedRow.getSchema())) {
+                nested.writeRow(nestedRow, nestedCos, st, d + 1, null, null);
+              } else {
+                DynamicMessage msg =
+                    BeamRowToStorageApiProto.messageFromBeamRow(
+                        nestedDescriptor, nestedRow, null, (String) null);
+                msg.writeTo(nestedCos);
+              }
               nestedCos.flush();
               cos.writeByteArray(fieldNum, nestedOut.rawBuf(), 0, nestedOut.rawCount());
             };
@@ -1330,8 +1348,13 @@ final class StorageApiDirectProtoSerializer {
         }
         matchedProtoFields.add(fd.getName());
         // Never allow null to skip a proto2 LABEL_REQUIRED field, even if the Avro schema union
-        // permits null.
-        nullableArr[i] = fd.isOptional() || fd.isRepeated();
+        // permits null. For repeated fields (ARRAY/MAP), only permit null when the Avro schema is
+        // explicitly a UNION containing NULL (matching AvroGenericRecordToStorageApiProto).
+        boolean avroAllowsNull =
+            f.schema().getType() == org.apache.avro.Schema.Type.UNION
+                && f.schema().getTypes().stream()
+                    .anyMatch(t -> t.getType() == org.apache.avro.Schema.Type.NULL);
+        nullableArr[i] = fd.isOptional() || (fd.isRepeated() && avroAllowsNull);
         protoNames[i] = fd.getName();
         writers[i] = compileFieldWriter(fd, f.schema(), false);
       }
