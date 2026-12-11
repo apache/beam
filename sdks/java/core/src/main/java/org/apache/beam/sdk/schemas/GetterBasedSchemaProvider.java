@@ -25,6 +25,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.RandomAccess;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -342,6 +344,8 @@ public abstract class GetterBasedSchemaProvider implements SchemaProvider {
       final Schema schema;
       final Factory<List<FieldValueGetter<V, Object>>> factory;
       final @Nullable TypeDescriptor<?> valueType;
+
+      @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
       transient volatile @Nullable List<FieldValueGetter<V, Object>> cachedGetters;
 
       GetRow(
@@ -382,20 +386,42 @@ public abstract class GetterBasedSchemaProvider implements SchemaProvider {
       @Override
       Object convert(Collection collection) {
         List newList = new ArrayList(collection.size());
-        for (Object obj : collection) {
-          newList.add(converter.get(obj));
+        if (collection instanceof List && collection instanceof RandomAccess) {
+          List list = (List) collection;
+          for (int i = 0, n = list.size(); i < n; i++) {
+            @Nullable Object obj = list.get(i);
+            newList.add(obj == null ? null : converter.get(obj));
+          }
+        } else {
+          for (Object obj : collection) {
+            newList.add(converter.get(obj));
+          }
         }
         return newList;
+      }
+    }
+
+    private static final class GetterFunction
+        implements com.google.common.base.Function<Object, Object>, Serializable {
+      final FieldValueGetter converter;
+
+      GetterFunction(FieldValueGetter converter) {
+        this.converter = converter;
+      }
+
+      @Override
+      @SuppressWarnings("nullness")
+      public @Nullable Object apply(@Nullable Object input) {
+        return converter.get(input);
       }
     }
 
     static class GetCollection<T extends @NonNull Object> extends Converter<T, Collection> {
       final com.google.common.base.Function convertFn;
 
-      @SuppressWarnings("nullness")
       GetCollection(FieldValueGetter<T, Collection> getter, FieldValueGetter converter) {
         super(getter);
-        this.convertFn = converter::get;
+        this.convertFn = new GetterFunction(converter);
       }
 
       @Override
@@ -415,10 +441,9 @@ public abstract class GetterBasedSchemaProvider implements SchemaProvider {
     static class GetIterable<T extends @NonNull Object> extends Converter<T, Iterable> {
       final com.google.common.base.Function convertFn;
 
-      @SuppressWarnings("nullness")
       GetIterable(FieldValueGetter<T, Iterable> getter, FieldValueGetter converter) {
         super(getter);
-        this.convertFn = converter::get;
+        this.convertFn = new GetterFunction(converter);
       }
 
       @Override
@@ -500,6 +525,14 @@ public abstract class GetterBasedSchemaProvider implements SchemaProvider {
       Object convert(Object value) {
         // Getters are assumed to return the base type.
         return logicalType.toInputType(value);
+      }
+
+      @Override
+      public @Nullable Object getRaw(T object) {
+        // Do not bypass logicalType.toInputType via an underlying DirectLogicalTypeGetter.getRaw,
+        // which would skip precision validation (e.g. DateTime.MILLIS) or return the wrong type
+        // for custom LogicalTypes.
+        return get(object);
       }
     }
 

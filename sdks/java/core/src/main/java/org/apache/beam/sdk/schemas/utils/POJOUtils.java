@@ -432,20 +432,42 @@ public class POJOUtils {
                 : TypeCasting.to(TypeDescription.ForLoadedType.of(typeInformation.getRawType()));
 
         // StackManipulation that will read the value from the class field.
+        Field field = typeInformation.getField();
         StackManipulation readValue =
             new StackManipulation.Compound(
                 // Method param is offset 1 (offset 0 is the this parameter).
                 MethodVariableAccess.REFERENCE.loadFrom(1),
                 // Read the field from the object.
-                FieldAccess.forField(new ForLoadedField(typeInformation.getField())).read(),
+                FieldAccess.forField(new ForLoadedField(field)).read(),
                 cast);
 
-        StackManipulation stackManipulation =
-            new StackManipulation.Compound(
-                typeConversionsFactory
-                    .createGetterConversions(readValue)
-                    .convert(typeInformation.getType()),
-                MethodReturn.REFERENCE);
+        StackManipulation stackManipulation;
+        if (!field.getType().isPrimitive()
+            && !ByteBuddyUtils.isIdentityConversion(
+                s ->
+                    typeConversionsFactory
+                        .createGetterConversions(s)
+                        .convert(typeInformation.getType()))) {
+          // Spill non-primitive field once so null checks do not re-read a mutable field.
+          int tempLocal = numLocals;
+          numLocals++;
+          StackManipulation loadTemp = MethodVariableAccess.REFERENCE.loadFrom(tempLocal);
+          stackManipulation =
+              new StackManipulation.Compound(
+                  readValue,
+                  MethodVariableAccess.REFERENCE.storeAt(tempLocal),
+                  typeConversionsFactory
+                      .createGetterConversions(loadTemp)
+                      .convert(typeInformation.getType()),
+                  MethodReturn.REFERENCE);
+        } else {
+          stackManipulation =
+              new StackManipulation.Compound(
+                  typeConversionsFactory
+                      .createGetterConversions(readValue)
+                      .convert(typeInformation.getType()),
+                  MethodReturn.REFERENCE);
+        }
 
         StackManipulation.Size size = stackManipulation.apply(methodVisitor, implementationContext);
         return new Size(size.getMaximalSize(), numLocals);
@@ -545,6 +567,10 @@ public class POJOUtils {
 
           ForLoadedType convertedType =
               new ForLoadedType((Class) convertType.convert(typeInformation.getType()));
+          StackManipulation castParam =
+              convertedType.represents(Object.class)
+                  ? StackManipulation.Trivial.INSTANCE
+                  : TypeCasting.to(convertedType);
 
           // The instruction to read the parameter.
           StackManipulation readParameter =
@@ -552,7 +578,7 @@ public class POJOUtils {
                   MethodVariableAccess.REFERENCE.loadFrom(1),
                   IntegerConstant.forValue(i),
                   ArrayAccess.REFERENCE.load(),
-                  TypeCasting.to(convertedType));
+                  castParam);
 
           StackManipulation updateField =
               new StackManipulation.Compound(
@@ -659,12 +685,16 @@ public class POJOUtils {
           Field field = typeInformation.getField();
           ForLoadedType convertedType =
               new ForLoadedType((Class) convertType.convert(typeInformation.getType()));
+          StackManipulation castParam =
+              convertedType.represents(Object.class)
+                  ? StackManipulation.Trivial.INSTANCE
+                  : TypeCasting.to(convertedType);
           StackManipulation readParameter =
               new StackManipulation.Compound(
                   MethodVariableAccess.REFERENCE.loadFrom(1),
                   IntegerConstant.forValue(i),
                   ArrayAccess.REFERENCE.load(),
-                  TypeCasting.to(convertedType));
+                  castParam);
           ops.add(
               new StackManipulation.Compound(
                   MethodVariableAccess.REFERENCE.loadFrom(0),

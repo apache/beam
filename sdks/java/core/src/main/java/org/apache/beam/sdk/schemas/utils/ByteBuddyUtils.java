@@ -221,16 +221,80 @@ public class ByteBuddyUtils {
   }
 
   /**
-   * Accepts either an already-converted Java logical-type input value (passing it through with zero
-   * allocation) or its base representation (converting via {@link LogicalType#toInputType}).
+   * Accepts either a {@link LocalDate} (zero-allocation pass-through) or its {@link Long} base
+   * representation, returning {@code null} for {@code null}.
    */
-  @SuppressWarnings({"unchecked", "rawtypes"})
-  public static Object convertLogicalTypeForSetter(
-      LogicalType logicalType, Class<?> targetClass, Object value) {
-    if (targetClass.isInstance(value)) {
-      return value;
+  public static @Nullable LocalDate toLocalDate(@Nullable Object value) {
+    if (value instanceof LocalDate) {
+      return (LocalDate) value;
     }
-    return logicalType.toInputType(value);
+    return value == null ? null : JAVA_LOCAL_DATE_LOGICAL_TYPE.toInputType((Long) value);
+  }
+
+  /**
+   * Accepts either a {@link LocalTime} (zero-allocation pass-through) or its {@link Long} base
+   * representation, returning {@code null} for {@code null}.
+   */
+  public static @Nullable LocalTime toLocalTime(@Nullable Object value) {
+    if (value instanceof LocalTime) {
+      return (LocalTime) value;
+    }
+    return value == null ? null : JAVA_LOCAL_TIME_LOGICAL_TYPE.toInputType((Long) value);
+  }
+
+  /**
+   * Accepts either a {@link LocalDateTime} (zero-allocation pass-through) or its {@link
+   * org.apache.beam.sdk.values.Row} base representation, returning {@code null} for {@code null}.
+   */
+  public static @Nullable LocalDateTime toLocalDateTime(@Nullable Object value) {
+    if (value instanceof LocalDateTime) {
+      return (LocalDateTime) value;
+    }
+    return value == null
+        ? null
+        : JAVA_LOCAL_DATE_TIME_LOGICAL_TYPE.toInputType((org.apache.beam.sdk.values.Row) value);
+  }
+
+  /**
+   * Accepts either a {@link java.time.Instant} (zero-allocation pass-through) or its {@link
+   * org.apache.beam.sdk.values.Row} base representation, returning {@code null} for {@code null}.
+   */
+  public static java.time.@Nullable Instant toJavaInstant(@Nullable Object value) {
+    if (value instanceof java.time.Instant) {
+      return (java.time.Instant) value;
+    }
+    return value == null
+        ? null
+        : JAVA_INSTANT_LOGICAL_TYPE.toInputType((org.apache.beam.sdk.values.Row) value);
+  }
+
+  /**
+   * Accepts either a {@link UUID} (zero-allocation pass-through) or its {@link
+   * org.apache.beam.sdk.values.Row} base representation, returning {@code null} for {@code null}.
+   */
+  public static @Nullable UUID toUuid(@Nullable Object value) {
+    if (value instanceof UUID) {
+      return (UUID) value;
+    }
+    return value == null
+        ? null
+        : JAVA_UUID_LOGICAL_TYPE.toInputType((org.apache.beam.sdk.values.Row) value);
+  }
+
+  /** Maps a Java raw type to the typed null-safe setter helper in {@link ByteBuddyUtils}. */
+  private static String logicalTypeSetterHelperName(Class<?> rawType) {
+    if (LocalDate.class.equals(rawType)) {
+      return "toLocalDate";
+    } else if (LocalTime.class.equals(rawType)) {
+      return "toLocalTime";
+    } else if (LocalDateTime.class.equals(rawType)) {
+      return "toLocalDateTime";
+    } else if (java.time.Instant.class.equals(rawType)) {
+      return "toJavaInstant";
+    } else if (UUID.class.equals(rawType)) {
+      return "toUuid";
+    }
+    throw new IllegalArgumentException("Not an inferred logical type: " + rawType);
   }
 
   /** Maps a Java raw type to the static field name in {@link ByteBuddyUtils} that holds it. */
@@ -429,77 +493,103 @@ public class ByteBuddyUtils {
     return constants[ordinal];
   }
 
-  /** Returns {@code iterable} as a {@link List} without copying if it already is one. */
-  public static <T> List<T> ensureList(Iterable<T> iterable) {
-    if (iterable instanceof List) {
-      return (List<T>) iterable;
-    }
-    return Lists.newArrayList(iterable);
-  }
-
-  /** Returns {@code iterable} as an {@link ArrayList} without copying if it already is one. */
-  public static <T> ArrayList<T> ensureArrayList(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a materialized {@link ArrayList} without copying if it already is
+   * one, returning {@code null} for {@code null}. Lazy views (e.g. {@link Lists#transform}) and
+   * fixed-size {@link Arrays#asList} wrappers are copied into a mutable {@link ArrayList}.
+   */
+  public static <T> @Nullable ArrayList<T> ensureArrayList(@Nullable Iterable<T> iterable) {
     if (iterable instanceof ArrayList) {
       return (ArrayList<T>) iterable;
     }
-    return Lists.newArrayList(iterable);
+    return iterable == null ? null : Lists.newArrayList(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link LinkedList} without copying if it already is one. */
-  public static <T> LinkedList<T> ensureLinkedList(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link LinkedList} without copying if it already is one,
+   * returning {@code null} for {@code null}.
+   */
+  public static <T> @Nullable LinkedList<T> ensureLinkedList(@Nullable Iterable<T> iterable) {
     if (iterable instanceof LinkedList) {
       return (LinkedList<T>) iterable;
     }
-    return Lists.newLinkedList(iterable);
+    return iterable == null ? null : Lists.newLinkedList(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link Set} without copying if it already is one. */
-  public static <T> Set<T> ensureSet(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link Set} without copying if it already is one, returning
+   * {@code null} for {@code null}.
+   */
+  public static <T> @Nullable Set<T> ensureSet(@Nullable Iterable<T> iterable) {
     if (iterable instanceof Set) {
       return (Set<T>) iterable;
     }
-    return Sets.newHashSet(iterable);
+    return iterable == null ? null : Sets.newHashSet(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link HashSet} without copying if it already is one. */
-  public static <T> HashSet<T> ensureHashSet(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link HashSet} without copying if it already is one, returning
+   * {@code null} for {@code null}.
+   */
+  public static <T> @Nullable HashSet<T> ensureHashSet(@Nullable Iterable<T> iterable) {
     if (iterable instanceof HashSet) {
       return (HashSet<T>) iterable;
     }
-    return Sets.newHashSet(iterable);
+    return iterable == null ? null : Sets.newHashSet(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link LinkedHashSet} without copying if it already is one. */
-  public static <T> LinkedHashSet<T> ensureLinkedHashSet(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link LinkedHashSet} without copying if it already is one,
+   * returning {@code null} for {@code null}.
+   */
+  public static <T> @Nullable LinkedHashSet<T> ensureLinkedHashSet(@Nullable Iterable<T> iterable) {
     if (iterable instanceof LinkedHashSet) {
       return (LinkedHashSet<T>) iterable;
     }
-    return Sets.newLinkedHashSet(iterable);
+    return iterable == null ? null : Sets.newLinkedHashSet(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link SortedSet} without copying if it already is one. */
-  public static <T> SortedSet<T> ensureSortedSet(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link SortedSet} without copying if it already is one, returning
+   * {@code null} for {@code null}.
+   */
+  public static <T> @Nullable SortedSet<T> ensureSortedSet(@Nullable Iterable<T> iterable) {
     if (iterable instanceof SortedSet) {
       return (SortedSet<T>) iterable;
     }
     return ensureTreeSet(iterable);
   }
 
-  /** Returns {@code iterable} as a {@link TreeSet} without copying if it already is one. */
-  public static <T> TreeSet<T> ensureTreeSet(Iterable<T> iterable) {
+  /**
+   * Returns {@code iterable} as a {@link TreeSet} without copying if it already is one (preserving
+   * custom comparators for {@link SortedSet} inputs), returning {@code null} for {@code null}.
+   */
+  public static <T> @Nullable TreeSet<T> ensureTreeSet(@Nullable Iterable<T> iterable) {
     if (iterable instanceof TreeSet) {
       return (TreeSet<T>) iterable;
+    }
+    if (iterable == null) {
+      return null;
+    }
+    if (iterable instanceof SortedSet) {
+      return new TreeSet<>((SortedSet<T>) iterable);
     }
     TreeSet<T> result = new TreeSet<>();
     Iterables.addAll(result, iterable);
     return result;
   }
 
-  /** Returns {@code map} as a {@link HashMap} without copying if it already is one. */
+  /**
+   * Returns {@code map} as a {@link HashMap} without copying if it already is one, returning {@code
+   * null} for {@code null}.
+   */
   @SuppressWarnings("unchecked")
-  public static <K, V> HashMap<K, V> ensureHashMap(Map<K, V> map) {
+  public static <K, V> @Nullable HashMap<K, V> ensureHashMap(@Nullable Map<K, V> map) {
     if (map instanceof HashMap) {
       return (HashMap<K, V>) map;
+    }
+    if (map == null) {
+      return null;
     }
     if (map instanceof TransformingMap
         && ((TransformingMap<?, ?, ?, ?>) map).delegateMap instanceof HashMap) {
@@ -508,47 +598,76 @@ public class ByteBuddyUtils {
     return new HashMap<>(map);
   }
 
-  /** Returns {@code map} as a {@link LinkedHashMap} without copying if it already is one. */
-  public static <K, V> LinkedHashMap<K, V> ensureLinkedHashMap(Map<K, V> map) {
+  /**
+   * Returns {@code map} as a {@link LinkedHashMap} without copying if it already is one, returning
+   * {@code null} for {@code null}.
+   */
+  @SuppressWarnings("unchecked")
+  public static <K, V> @Nullable LinkedHashMap<K, V> ensureLinkedHashMap(@Nullable Map<K, V> map) {
     if (map instanceof LinkedHashMap) {
       return (LinkedHashMap<K, V>) map;
+    }
+    if (map == null) {
+      return null;
+    }
+    if (map instanceof TransformingMap
+        && ((TransformingMap<?, ?, ?, ?>) map).delegateMap instanceof LinkedHashMap) {
+      return (LinkedHashMap<K, V>) ((TransformingMap<?, ?, ?, ?>) map).delegateMap;
     }
     return new LinkedHashMap<>(map);
   }
 
-  /** Returns {@code map} as a {@link SortedMap} without copying if it already is one. */
-  public static <K, V> SortedMap<K, V> ensureSortedMap(Map<K, V> map) {
+  /**
+   * Returns {@code map} as a {@link SortedMap} without copying if it already is one, returning
+   * {@code null} for {@code null}.
+   */
+  public static <K, V> @Nullable SortedMap<K, V> ensureSortedMap(@Nullable Map<K, V> map) {
     if (map instanceof SortedMap) {
       return (SortedMap<K, V>) map;
     }
     return ensureTreeMap(map);
   }
 
-  /** Returns {@code map} as a {@link TreeMap} without copying if it already is one. */
+  /**
+   * Returns {@code map} as a {@link TreeMap} without copying if it already is one (preserving
+   * custom comparators for {@link SortedMap} inputs), returning {@code null} for {@code null}.
+   */
   @SuppressWarnings("unchecked")
-  public static <K, V> TreeMap<K, V> ensureTreeMap(Map<K, V> map) {
+  public static <K, V> @Nullable TreeMap<K, V> ensureTreeMap(@Nullable Map<K, V> map) {
     if (map instanceof TreeMap) {
       return (TreeMap<K, V>) map;
+    }
+    if (map == null) {
+      return null;
     }
     if (map instanceof TransformingMap
         && ((TransformingMap<?, ?, ?, ?>) map).delegateMap instanceof TreeMap) {
       return (TreeMap<K, V>) ((TransformingMap<?, ?, ?, ?>) map).delegateMap;
     }
+    if (map instanceof SortedMap) {
+      return new TreeMap<>((SortedMap<K, ? extends V>) map);
+    }
     return new TreeMap<>(map);
   }
 
-  /** Returns {@code map} as a {@link ConcurrentHashMap} without copying if it already is one. */
-  public static <K extends @NonNull Object, V extends @NonNull Object>
-      ConcurrentHashMap<K, V> ensureConcurrentHashMap(Map<K, V> map) {
+  /**
+   * Returns {@code map} as a {@link ConcurrentHashMap} without copying if it already is one,
+   * returning {@code null} for {@code null}.
+   */
+  public static <K extends @NonNull Object, V extends @NonNull Object> @Nullable
+      ConcurrentHashMap<K, V> ensureConcurrentHashMap(@Nullable Map<K, V> map) {
     if (map instanceof ConcurrentHashMap) {
       return (ConcurrentHashMap<K, V>) map;
     }
-    return new ConcurrentHashMap<>(map);
+    return map == null ? null : new ConcurrentHashMap<>(map);
   }
 
   /** Eagerly transforms {@code iterable} into a pre-sized {@link ArrayList} in a single pass. */
-  public static <FromT, DestT> ArrayList<DestT> transformToArrayList(
-      Iterable<FromT> iterable, Function<FromT, DestT> function) {
+  public static <FromT, DestT> @Nullable ArrayList<DestT> transformToArrayList(
+      @Nullable Iterable<FromT> iterable, Function<FromT, DestT> function) {
+    if (iterable == null) {
+      return null;
+    }
     if (iterable instanceof Collection) {
       Collection<FromT> col = (Collection<FromT>) iterable;
       ArrayList<DestT> result = new ArrayList<>(col.size());
@@ -803,12 +922,26 @@ public class ByteBuddyUtils {
 
   private static final String FUNCTION_INSTANCE_FIELD = "INSTANCE";
 
+  private static Class<?> unwrapArrayComponent(Class<?> clazz) {
+    while (clazz.isArray()) {
+      clazz = Preconditions.checkStateNotNull(clazz.getComponentType());
+    }
+    return clazz;
+  }
+
   // When processing a container (e.g. List<T>) we need to recursively process the element type.
   // This function generates a subclass of Function that can be used to recursively transform each
   // element of the container, exposing a public static INSTANCE field to avoid per-element
   // allocations.
   static Class<?> createCollectionTransformFunction(
       Type fromType, Type toType, Function<StackManipulation, StackManipulation> convertElement) {
+    Class<?> anchorType = unwrapArrayComponent((Class<?>) fromType);
+    if (anchorType.getClassLoader() == null && toType instanceof Class) {
+      Class<?> candidate = unwrapArrayComponent((Class<?>) toType);
+      if (candidate.getClassLoader() != null) {
+        anchorType = candidate;
+      }
+    }
     // Generate a TypeDescription for the class we want to generate.
     TypeDescription.Generic functionGenericType =
         TypeDescription.Generic.Builder.parameterizedType(
@@ -818,7 +951,7 @@ public class ByteBuddyUtils {
     DynamicType.Builder<Function<?, ?>> builder =
         (DynamicType.Builder)
             BYTE_BUDDY
-                .with(new InjectPackageStrategy((Class) fromType))
+                .with(new InjectPackageStrategy(anchorType))
                 .subclass(functionGenericType)
                 .defineField(
                     FUNCTION_INSTANCE_FIELD,
@@ -879,11 +1012,9 @@ public class ByteBuddyUtils {
         .visit(new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES))
         .make()
         .load(
-            ReflectHelpers.findClassLoader(((Class<?>) fromType).getClassLoader()),
+            ReflectHelpers.findClassLoader(anchorType.getClassLoader()),
             getClassLoadingStrategy(
-                ((Class<?>) fromType).getClassLoader() == null
-                    ? Function.class
-                    : (Class<?>) fromType))
+                anchorType.getClassLoader() == null ? Function.class : anchorType))
         .getLoaded();
   }
 
@@ -938,6 +1069,7 @@ public class ByteBuddyUtils {
   public static class TransformingMap<K1, V1, K2, V2> implements Map<K2, V2>, Serializable {
     private final Map<K2, V2> delegateMap;
 
+    @SuppressWarnings("unchecked")
     public TransformingMap(
         Map<K1, V1> sourceMap, Function<K1, K2> keyFunction, Function<V1, V2> valueFunction) {
       if (sourceMap instanceof SortedMap) {
@@ -945,11 +1077,17 @@ public class ByteBuddyUtils {
             (Map<K2, V2>)
                 Maps.newTreeMap(); // We don't support copying the comparator. Makes no sense if key
         // is changing.
+      } else if (sourceMap instanceof LinkedHashMap) {
+        delegateMap = Maps.newLinkedHashMapWithExpectedSize(sourceMap.size());
       } else {
         delegateMap = Maps.newHashMapWithExpectedSize(sourceMap.size());
       }
+      boolean convertKey = keyFunction != IDENTITY_FUNCTION;
+      boolean convertValue = valueFunction != IDENTITY_FUNCTION;
       for (Map.Entry<K1, V1> entry : sourceMap.entrySet()) {
-        delegateMap.put(keyFunction.apply(entry.getKey()), valueFunction.apply(entry.getValue()));
+        K2 k = convertKey ? keyFunction.apply(entry.getKey()) : (K2) entry.getKey();
+        V2 v = convertValue ? valueFunction.apply(entry.getValue()) : (V2) entry.getValue();
+        delegateMap.put(k, v);
       }
     }
 
@@ -1263,52 +1401,50 @@ public class ByteBuddyUtils {
         return readValue;
       }
 
-      // Otherwise, generate the following code:
-      //
-      // for ReadableInstant:
-      //   return new Instant(value.getMillis());
-      //
-      // for ReadablePartial:
-      //   return new Instant((value.toDateTime(Instant.EPOCH)).getMillis());
+      // For ReadableInstant (e.g. DateTime or ReadableInstant holding an Instant), call toInstant()
+      // which returns `this` with zero allocation when the runtime value is already an Instant.
+      if (ReadableInstant.class.isAssignableFrom(type.getRawType())) {
+        StackManipulation toInstant =
+            new Compound(
+                readValue,
+                TypeCasting.to(READABLE_INSTANT_TYPE),
+                MethodInvocation.invoke(
+                    READABLE_INSTANT_TYPE
+                        .getDeclaredMethods()
+                        .filter(
+                            ElementMatchers.named("toInstant")
+                                .and(ElementMatchers.takesArguments(0)))
+                        .getOnly()));
+        return new ShortCircuitReturnNull(readValue, toInstant);
+      }
 
+      // Otherwise, parameter is a ReadablePartial. Generate:
+      //   return new Instant((value.toDateTime(Instant.EPOCH)).getMillis());
       List<StackManipulation> stackManipulations = new ArrayList<>();
 
       // Create a new instance of the target type.
       stackManipulations.add(TypeCreation.of(INSTANT_TYPE));
       stackManipulations.add(Duplication.SINGLE);
 
-      // if value is ReadablePartial, convert it to ReadableInstant first
-      if (ReadablePartial.class.isAssignableFrom(type.getRawType())) {
-        // Generate the following code: .toDateTime(Instant.EPOCH)
+      // Load the parameter and cast it to ReadablePartial.
+      stackManipulations.add(readValue);
+      stackManipulations.add(TypeCasting.to(READABLE_PARTIAL_TYPE));
 
-        // Load the parameter and cast it to ReadablePartial.
-        stackManipulations.add(readValue);
-        stackManipulations.add(TypeCasting.to(READABLE_PARTIAL_TYPE));
+      // Get Instant.EPOCH
+      stackManipulations.add(
+          FieldAccess.forField(
+                  INSTANT_TYPE.getDeclaredFields().filter(ElementMatchers.named("EPOCH")).getOnly())
+              .read());
 
-        // Get Instant.EPOCH
-        stackManipulations.add(
-            FieldAccess.forField(
-                    INSTANT_TYPE
-                        .getDeclaredFields()
-                        .filter(ElementMatchers.named("EPOCH"))
-                        .getOnly())
-                .read());
-
-        // Call ReadablePartial.toDateTime
-        stackManipulations.add(
-            MethodInvocation.invoke(
-                READABLE_PARTIAL_TYPE
-                    .getDeclaredMethods()
-                    .filter(
-                        ElementMatchers.named("toDateTime")
-                            .and(ElementMatchers.takesArguments(READABLE_INSTANT_TYPE)))
-                    .getOnly()));
-      } else {
-        // Otherwise, parameter is already ReadableInstant.
-        // Load the parameter and cast it to ReadableInstant.
-        stackManipulations.add(readValue);
-        stackManipulations.add(TypeCasting.to(READABLE_INSTANT_TYPE));
-      }
+      // Call ReadablePartial.toDateTime
+      stackManipulations.add(
+          MethodInvocation.invoke(
+              READABLE_PARTIAL_TYPE
+                  .getDeclaredMethods()
+                  .filter(
+                      ElementMatchers.named("toDateTime")
+                          .and(ElementMatchers.takesArguments(READABLE_INSTANT_TYPE)))
+                  .getOnly()));
 
       // Call ReadableInstant.getMillis to extract the millis since the epoch.
       stackManipulations.add(
@@ -1639,7 +1775,7 @@ public class ByteBuddyUtils {
         result = createTransformingContainer(conversionFunction, readValue);
       }
       StackManipulation narrowed = narrowCollection(result, rawType, !elemNeedsConversion);
-      return new ShortCircuitReturnNull(readValue, narrowed);
+      return elemNeedsConversion ? new ShortCircuitReturnNull(readValue, narrowed) : narrowed;
     }
 
     @Override
@@ -1665,29 +1801,24 @@ public class ByteBuddyUtils {
                       collectionElementType.getRawType(),
                       (s) ->
                           getFactory().createSetterConversions(s).convert(collectionElementType)));
-          StackManipulation transformedList =
-              new Compound(
-                  readValue,
-                  loadFunctionInstance(conversionFunction),
-                  MethodInvocation.invoke(
-                      BYTE_BUDDY_UTILS_TYPE
-                          .getDeclaredMethods()
-                          .filter(ElementMatchers.named("transformToArrayList"))
-                          .getOnly()));
-          return new ShortCircuitReturnNull(readValue, transformedList);
+          return new Compound(
+              readValue,
+              loadFunctionInstance(conversionFunction),
+              MethodInvocation.invoke(
+                  BYTE_BUDDY_UTILS_TYPE
+                      .getDeclaredMethods()
+                      .filter(ElementMatchers.named("transformToArrayList"))
+                      .getOnly()));
         }
-        // If the element conversion is identity, only wrap/copy when the runtime value is not
-        // already of the required List/ArrayList type.
-        String helperName = rawType.equals(List.class) ? "ensureList" : "ensureArrayList";
-        StackManipulation ensured =
-            new Compound(
-                readValue,
-                MethodInvocation.invoke(
-                    BYTE_BUDDY_UTILS_TYPE
-                        .getDeclaredMethods()
-                        .filter(ElementMatchers.named(helperName))
-                        .getOnly()));
-        return new ShortCircuitReturnNull(readValue, ensured);
+        // Materialize into a mutable ArrayList unless the runtime value is already an ArrayList
+        // (avoids leaking lazy Lists.transform views or fixed-size Arrays.asList wrappers).
+        return new Compound(
+            readValue,
+            MethodInvocation.invoke(
+                BYTE_BUDDY_UTILS_TYPE
+                    .getDeclaredMethods()
+                    .filter(ElementMatchers.named("ensureArrayList"))
+                    .getOnly()));
       }
       StackManipulation result = readValue;
       if (elemNeedsConversion) {
@@ -1711,7 +1842,7 @@ public class ByteBuddyUtils {
                           .filter(ElementMatchers.named("ensureLinkedList"))
                           .getOnly()))
               : new Compound(result, TypeCasting.to(new ForLoadedType(rawType)));
-      return new ShortCircuitReturnNull(readValue, narrowed);
+      return elemNeedsConversion ? new ShortCircuitReturnNull(readValue, narrowed) : narrowed;
     }
 
     @Override
@@ -1780,27 +1911,18 @@ public class ByteBuddyUtils {
                         .getOnly()));
       }
       StackManipulation narrowed = narrowMap(result, rawType);
-      return new ShortCircuitReturnNull(readValue, narrowed);
+      return (!keyIdentity || !valueIdentity)
+          ? new ShortCircuitReturnNull(readValue, narrowed)
+          : narrowed;
     }
 
     @Override
     protected StackManipulation convertDateTime(TypeDescriptor<?> type) {
-      // Fast path: when target is org.joda.time.Instant or ReadableInstant, call toInstant()
-      // which returns `this` with zero allocation when value is already an Instant.
+      // Row normalizes DATETIME fields to org.joda.time.Instant and ConvertType casts inputs to
+      // Instant before setter conversions run, so Instant and ReadableInstant are exact identities.
       Class<?> rawType = type.getRawType();
       if (rawType.equals(Instant.class) || rawType.equals(ReadableInstant.class)) {
-        StackManipulation toInstant =
-            new Compound(
-                readValue,
-                TypeCasting.to(READABLE_INSTANT_TYPE),
-                MethodInvocation.invoke(
-                    READABLE_INSTANT_TYPE
-                        .getDeclaredMethods()
-                        .filter(
-                            ElementMatchers.named("toInstant")
-                                .and(ElementMatchers.takesArguments(0)))
-                        .getOnly()));
-        return new ShortCircuitReturnNull(readValue, toInstant);
+        return readValue;
       }
       // The setter might be called with a different subclass of ReadableInstant than the one stored
       // in this POJO. We must extract the value passed into the setter and copy it into an instance
@@ -1953,21 +2075,19 @@ public class ByteBuddyUtils {
 
     @Override
     protected StackManipulation convertLogicalType(TypeDescriptor<?> type) {
+      if (readValue == IDENTITY_PROBE) {
+        return StackManipulation.Illegal.INSTANCE;
+      }
       // Accepts either the Java input type directly (when FromRowUsingCreator skips toBaseType)
-      // or the LogicalType's base representation (for direct caller compatibility).
-      ForLoadedType loadedType = new ForLoadedType(type.getRawType());
-      StackManipulation stackManipulation =
-          new Compound(
-              loadLogicalType(type.getRawType()),
-              ClassConstant.of(loadedType),
-              readValue,
-              MethodInvocation.invoke(
-                  BYTE_BUDDY_UTILS_TYPE
-                      .getDeclaredMethods()
-                      .filter(ElementMatchers.named("convertLogicalTypeForSetter"))
-                      .getOnly()),
-              TypeCasting.to(loadedType));
-      return new ShortCircuitReturnNull(readValue, stackManipulation);
+      // or the LogicalType's base representation (for direct caller compatibility), handling null
+      // in the typed monomorphic helper.
+      return new Compound(
+          readValue,
+          MethodInvocation.invoke(
+              BYTE_BUDDY_UTILS_TYPE
+                  .getDeclaredMethods()
+                  .filter(ElementMatchers.named(logicalTypeSetterHelperName(type.getRawType())))
+                  .getOnly()));
     }
 
     @Override

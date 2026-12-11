@@ -19,13 +19,15 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
-import com.google.auto.value.AutoValue;
 import com.google.common.collect.Maps;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -62,6 +64,7 @@ import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.FieldValueHaver;
 import org.apache.beam.sdk.schemas.FieldValueSetter;
 import org.apache.beam.sdk.schemas.FieldValueTypeInformation;
+import org.apache.beam.sdk.schemas.JavaBeanSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.ConstructorCreateInstruction;
@@ -481,34 +484,35 @@ public class JavaBeanUtils {
   private static final int MAX_INLINED_SETTER_CREATOR_FIELDS = 128;
   private static final int MAX_SETTER_CREATORS_PER_CLASS = 32;
 
-  @AutoValue
-  abstract static class SetterCreatorKey {
-    abstract TypeDescriptorWithSchema<?> getTypeWithSchema();
+  private static final SchemaUserTypeCreator UNSUPPORTED_SETTER_CREATOR =
+      params -> {
+        throw new UnsupportedOperationException("Sentinel for unsupported setter creator");
+      };
 
-    abstract Class<?> getSupplierClass();
-
-    abstract Class<?> getFactoryClass();
-
-    static SetterCreatorKey create(
-        TypeDescriptorWithSchema<?> typeWithSchema, Class<?> supplierClass, Class<?> factoryClass) {
-      return new AutoValue_JavaBeanUtils_SetterCreatorKey(
-          typeWithSchema, supplierClass, factoryClass);
-    }
+  private static final class PerClassSetterCache {
+    final ConcurrentHashMap<TypeDescriptorWithSchema<?>, SchemaUserTypeCreator> creators =
+        new ConcurrentHashMap<>();
   }
 
   // Dedicated ClassValue-anchored cache for generated setter creators (separate from
   // CACHED_CREATORS used by constructor/static creators) so user ClassLoaders are never pinned.
-  private static final ClassValue<ConcurrentHashMap<SetterCreatorKey, SchemaUserTypeCreator>>
-      SETTER_CREATOR_CACHE =
-          new ClassValue<ConcurrentHashMap<SetterCreatorKey, SchemaUserTypeCreator>>() {
-            @Override
-            protected ConcurrentHashMap<SetterCreatorKey, SchemaUserTypeCreator> computeValue(
-                Class<?> type) {
-              return new ConcurrentHashMap<>();
-            }
-          };
+  // Only populated for the stateless built-in SetterTypeSupplier and DefaultTypeConversionsFactory.
+  private static final ClassValue<PerClassSetterCache> SETTER_CREATOR_CACHE =
+      new ClassValue<PerClassSetterCache>() {
+        @Override
+        protected PerClassSetterCache computeValue(Class<?> type) {
+          return new PerClassSetterCache();
+        }
+      };
 
-  private static boolean isClassAccessibleFromPackage(Class<?> clazz, @Nullable Package fromPkg) {
+  private static boolean isClassAccessibleFromPackage(
+      Class<?> clazz, @Nullable Package fromPkg, @Nullable ClassLoader fromLoader) {
+    while (clazz.isArray()) {
+      clazz = Preconditions.checkStateNotNull(clazz.getComponentType());
+    }
+    if (clazz.isPrimitive()) {
+      return true;
+    }
     if (clazz.isAnonymousClass() || clazz.isLocalClass() || clazz.isSynthetic()) {
       return false;
     }
@@ -528,10 +532,48 @@ public class JavaBeanUtils {
       }
       if (!Modifier.isPublic(m)) {
         Package cPkg = c.getPackage();
-        if (fromPkg == null || cPkg == null || !fromPkg.getName().equals(cPkg.getName())) {
+        if (fromPkg == null
+            || cPkg == null
+            || !fromPkg.getName().equals(cPkg.getName())
+            || c.getClassLoader() != fromLoader) {
           return false;
         }
       }
+    }
+    return true;
+  }
+
+  private static boolean isTypeAccessibleFromPackage(
+      Type type, @Nullable Package fromPkg, @Nullable ClassLoader fromLoader) {
+    if (type instanceof Class) {
+      return isClassAccessibleFromPackage((Class<?>) type, fromPkg, fromLoader);
+    } else if (type instanceof ParameterizedType) {
+      ParameterizedType pt = (ParameterizedType) type;
+      if (!isTypeAccessibleFromPackage(pt.getRawType(), fromPkg, fromLoader)) {
+        return false;
+      }
+      for (Type arg : pt.getActualTypeArguments()) {
+        if (!isTypeAccessibleFromPackage(arg, fromPkg, fromLoader)) {
+          return false;
+        }
+      }
+      return true;
+    } else if (type instanceof GenericArrayType) {
+      return isTypeAccessibleFromPackage(
+          ((GenericArrayType) type).getGenericComponentType(), fromPkg, fromLoader);
+    } else if (type instanceof WildcardType) {
+      WildcardType wt = (WildcardType) type;
+      for (Type bound : wt.getUpperBounds()) {
+        if (!isTypeAccessibleFromPackage(bound, fromPkg, fromLoader)) {
+          return false;
+        }
+      }
+      for (Type bound : wt.getLowerBounds()) {
+        if (!isTypeAccessibleFromPackage(bound, fromPkg, fromLoader)) {
+          return false;
+        }
+      }
+      return true;
     }
     return true;
   }
@@ -563,11 +605,65 @@ public class JavaBeanUtils {
         || pkgName.startsWith("jdk.")) {
       return null;
     }
+    ClassLoader beanLoader = clazz.getClassLoader();
     if (Modifier.isAbstract(clazz.getModifiers())
         || clazz.isInterface()
-        || !isClassAccessibleFromPackage(clazz, pkg)) {
+        || !isClassAccessibleFromPackage(clazz, pkg, beanLoader)) {
       return null;
     }
+    boolean canCache =
+        setterTypeSupplier.getClass() == JavaBeanSchema.SetterTypeSupplier.class
+            && typeConversionsFactory.getClass()
+                == ByteBuddyUtils.DefaultTypeConversionsFactory.class;
+    if (!canCache) {
+      return buildSetterCreator(
+          clazz,
+          pkg,
+          pkgName,
+          beanLoader,
+          typeDescriptor,
+          schema,
+          setterTypeSupplier,
+          typeConversionsFactory);
+    }
+    PerClassSetterCache perClassCache = SETTER_CREATOR_CACHE.get(clazz);
+    TypeDescriptorWithSchema<?> key = TypeDescriptorWithSchema.create(typeDescriptor, schema);
+    SchemaUserTypeCreator existing = perClassCache.creators.get(key);
+    if (existing != null) {
+      return existing == UNSUPPORTED_SETTER_CREATOR ? null : existing;
+    }
+    synchronized (perClassCache) {
+      existing = perClassCache.creators.get(key);
+      if (existing != null) {
+        return existing == UNSUPPORTED_SETTER_CREATOR ? null : existing;
+      }
+      if (perClassCache.creators.size() >= MAX_SETTER_CREATORS_PER_CLASS) {
+        return null;
+      }
+      SchemaUserTypeCreator created =
+          buildSetterCreator(
+              clazz,
+              pkg,
+              pkgName,
+              beanLoader,
+              typeDescriptor,
+              schema,
+              setterTypeSupplier,
+              typeConversionsFactory);
+      perClassCache.creators.put(key, created != null ? created : UNSUPPORTED_SETTER_CREATOR);
+      return created;
+    }
+  }
+
+  private static @Nullable SchemaUserTypeCreator buildSetterCreator(
+      Class<?> clazz,
+      Package pkg,
+      String pkgName,
+      @Nullable ClassLoader beanLoader,
+      TypeDescriptor<?> typeDescriptor,
+      Schema schema,
+      FieldValueTypeSupplier setterTypeSupplier,
+      TypeConversionsFactory typeConversionsFactory) {
     Constructor<?> defaultCtor;
     try {
       defaultCtor = clazz.getDeclaredConstructor();
@@ -582,7 +678,11 @@ public class JavaBeanUtils {
     if (setterTypes.size() != schema.getFieldCount()) {
       return null;
     }
+    TypeConversion<Type> convertType = typeConversionsFactory.createTypeConversion(true);
     for (FieldValueTypeInformation info : setterTypes) {
+      if (info == null) {
+        return null;
+      }
       Method m = info.getMethod();
       if (m == null) {
         return null;
@@ -592,12 +692,14 @@ public class JavaBeanUtils {
         return null;
       }
       Class<?> declClass = m.getDeclaringClass();
-      if (!isClassAccessibleFromPackage(declClass, pkg)) {
+      if (!isClassAccessibleFromPackage(declClass, pkg, beanLoader)) {
         return null;
       }
       if (!Modifier.isPublic(mMods)) {
         Package declPkg = declClass.getPackage();
-        if (declPkg == null || !pkgName.equals(declPkg.getName())) {
+        if (declPkg == null
+            || !pkgName.equals(declPkg.getName())
+            || declClass.getClassLoader() != beanLoader) {
           return null;
         }
       }
@@ -605,40 +707,18 @@ public class JavaBeanUtils {
       if (paramTypes.length != 1) {
         return null;
       }
-      Class<?> pType = paramTypes[0];
-      while (pType.isArray()) {
-        pType = pType.getComponentType();
+      if (!isClassAccessibleFromPackage(paramTypes[0], pkg, beanLoader)
+          || !isClassAccessibleFromPackage(m.getReturnType(), pkg, beanLoader)
+          || !isTypeAccessibleFromPackage(info.getType().getType(), pkg, beanLoader)) {
+        return null;
       }
-      if (!pType.isPrimitive() && !isClassAccessibleFromPackage(pType, pkg)) {
+      Type converted = convertType.convert(info.getType());
+      if (converted instanceof Class
+          && !isClassAccessibleFromPackage((Class<?>) converted, pkg, beanLoader)) {
         return null;
       }
     }
-    boolean canCache =
-        typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class;
-    if (!canCache) {
-      return tryCreateSetterCreator(clazz, setterTypes, typeConversionsFactory);
-    }
-    ConcurrentHashMap<SetterCreatorKey, SchemaUserTypeCreator> perClassCache =
-        SETTER_CREATOR_CACHE.get(clazz);
-    SetterCreatorKey key =
-        SetterCreatorKey.create(
-            TypeDescriptorWithSchema.create(typeDescriptor, schema),
-            setterTypeSupplier.getClass(),
-            typeConversionsFactory.getClass());
-    SchemaUserTypeCreator existing = perClassCache.get(key);
-    if (existing != null) {
-      return existing;
-    }
-    if (perClassCache.size() >= MAX_SETTER_CREATORS_PER_CLASS) {
-      return null;
-    }
-    SchemaUserTypeCreator created =
-        tryCreateSetterCreator(clazz, setterTypes, typeConversionsFactory);
-    if (created == null) {
-      return null;
-    }
-    SchemaUserTypeCreator prev = perClassCache.putIfAbsent(key, created);
-    return prev != null ? prev : created;
+    return tryCreateSetterCreator(clazz, setterTypes, typeConversionsFactory);
   }
 
   private static <T> @Nullable SchemaUserTypeCreator tryCreateSetterCreator(
@@ -717,12 +797,16 @@ public class JavaBeanUtils {
               Preconditions.checkStateNotNull(typeInfo.getMethod(), SETTER_WITH_NULL_METHOD_ERROR);
           TypeDescription.ForLoadedType convertedType =
               new TypeDescription.ForLoadedType((Class<?>) convertType.convert(typeInfo.getType()));
+          StackManipulation castParam =
+              convertedType.represents(Object.class)
+                  ? StackManipulation.Trivial.INSTANCE
+                  : TypeCasting.to(convertedType);
           StackManipulation readParam =
               new StackManipulation.Compound(
                   MethodVariableAccess.REFERENCE.loadFrom(1),
                   IntegerConstant.forValue(i),
                   ArrayAccess.REFERENCE.load(),
-                  TypeCasting.to(convertedType));
+                  castParam);
           StackManipulation convertedValue;
           if (typeInfo.getRawType().isPrimitive()
               || ByteBuddyUtils.isIdentityConversion(

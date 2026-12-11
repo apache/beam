@@ -639,19 +639,123 @@ public class JavaBeanUtilsTest {
               factory));
     }
 
-    // Per-class cache cap (32 distinct schemas).
+    // Per-class cache cap (32 distinct schemas) with stateless built-in SetterTypeSupplier.
     TypeDescriptor<CacheCapBean> capTd = TypeDescriptor.of(CacheCapBean.class);
-    FieldValueTypeSupplier capSupplier =
-        fixedSupplier(
-            Collections.singletonList(
-                FieldValueTypeInformation.forSetter(
-                    capTd, CacheCapBean.class.getMethod("setValue", String.class))));
+    SetterTypeSupplier builtInSupplier = new SetterTypeSupplier();
     for (int i = 0; i < 32; i++) {
-      Schema distinct = Schema.builder().addStringField("value_" + i).build();
-      assertNotNull(JavaBeanUtils.getSetterCreator(capTd, distinct, capSupplier, factory));
+      Schema distinct =
+          Schema.builder()
+              .addStringField("value")
+              .setOptions(Schema.Options.builder().setOption("k", FieldType.INT32, i).build())
+              .build();
+      assertNotNull(JavaBeanUtils.getSetterCreator(capTd, distinct, builtInSupplier, factory));
     }
-    Schema overflow = Schema.builder().addStringField("value_overflow").build();
-    assertNull(JavaBeanUtils.getSetterCreator(capTd, overflow, capSupplier, factory));
+    Schema overflow =
+        Schema.builder()
+            .addStringField("value")
+            .setOptions(Schema.Options.builder().setOption("k", FieldType.INT32, 99).build())
+            .build();
+    assertNull(JavaBeanUtils.getSetterCreator(capTd, overflow, builtInSupplier, factory));
+
+    // Missing setter in schema (null entry from sortBySchema) returns null instead of NPE.
+    Schema missingSetterSchema = Schema.builder().addStringField("nonExistentField").build();
+    assertNull(
+        JavaBeanUtils.getSetterCreator(capTd, missingSetterSchema, builtInSupplier, factory));
+
+    // Stateful custom suppliers of the same class do not collide in cache.
+    TypeDescriptor<TwoFieldBean> twoTd = TypeDescriptor.of(TwoFieldBean.class);
+    Schema oneFieldSchema = Schema.builder().addStringField("x").build();
+    SchemaUserTypeCreator creatorA =
+        JavaBeanUtils.getSetterCreator(
+            twoTd,
+            oneFieldSchema,
+            fixedSupplier(
+                Collections.singletonList(
+                    FieldValueTypeInformation.forSetter(
+                        twoTd, TwoFieldBean.class.getMethod("setA", String.class)))),
+            factory);
+    SchemaUserTypeCreator creatorB =
+        JavaBeanUtils.getSetterCreator(
+            twoTd,
+            oneFieldSchema,
+            fixedSupplier(
+                Collections.singletonList(
+                    FieldValueTypeInformation.forSetter(
+                        twoTd, TwoFieldBean.class.getMethod("setB", String.class)))),
+            factory);
+    assertNotNull(creatorA);
+    assertNotNull(creatorB);
+    TwoFieldBean resA = (TwoFieldBean) creatorA.create("va");
+    TwoFieldBean resB = (TwoFieldBean) creatorB.create("vb");
+    assertEquals("va", resA.getA());
+    assertNull(resA.getB());
+    assertNull(resB.getA());
+    assertEquals("vb", resB.getB());
+
+    // Generic bean with inaccessible private type argument and fluent setter returning private type
+    // must return null instead of caching a creator that fails with IllegalAccessError.
+    TypeDescriptor<GenericValueBean<PrivateParam>> genericPrivateTd =
+        new TypeDescriptor<GenericValueBean<PrivateParam>>() {};
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            genericPrivateTd,
+            Schema.builder().addStringField("value").build(),
+            builtInSupplier,
+            factory));
+    TypeDescriptor<PrivateReturnFluentBean> privReturnTd =
+        TypeDescriptor.of(PrivateReturnFluentBean.class);
+    assertNull(
+        JavaBeanUtils.getSetterCreator(
+            privReturnTd,
+            Schema.builder().addStringField("value").build(),
+            builtInSupplier,
+            factory));
+  }
+
+  public static class TwoFieldBean {
+    private String a;
+    private String b;
+
+    public String getA() {
+      return a;
+    }
+
+    public void setA(String a) {
+      this.a = a;
+    }
+
+    public String getB() {
+      return b;
+    }
+
+    public void setB(String b) {
+      this.b = b;
+    }
+  }
+
+  public static class GenericValueBean<T> {
+    private T value;
+
+    public T getValue() {
+      return value;
+    }
+
+    public void setValue(T value) {
+      this.value = value;
+    }
+  }
+
+  public static class PrivateReturnFluentBean {
+    private String value;
+
+    public String getValue() {
+      return value;
+    }
+
+    public PrivateParam setValue(String value) {
+      this.value = value;
+      return null;
+    }
   }
 
   @Test

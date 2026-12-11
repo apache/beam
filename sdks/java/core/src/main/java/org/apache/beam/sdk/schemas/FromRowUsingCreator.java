@@ -22,11 +22,10 @@ import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.base.Function;
-import com.google.common.collect.Collections2;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -57,37 +56,43 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
   private static final class ConverterPlan {
     final @Nullable Function[] fieldConverters;
     final boolean hasConversions;
+    final SchemaUserTypeCreator creator;
+    final boolean safeDirectRawArray;
 
-    ConverterPlan(@Nullable Function[] fieldConverters, boolean hasConversions) {
+    ConverterPlan(
+        @Nullable Function[] fieldConverters,
+        boolean hasConversions,
+        SchemaUserTypeCreator creator,
+        boolean safeDirectRawArray) {
       this.fieldConverters = fieldConverters;
       this.hasConversions = hasConversions;
+      this.creator = creator;
+      this.safeDirectRawArray = safeDirectRawArray;
     }
   }
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
   private transient volatile @MonotonicNonNull ConverterPlan converterPlan;
 
-  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient volatile @MonotonicNonNull SchemaUserTypeCreator cachedCreator;
+  private static boolean isBuiltInProvider(GetterBasedSchemaProvider provider) {
+    Class<?> providerClass = provider.getClass();
+    return providerClass == JavaFieldSchema.class
+        || providerClass == JavaBeanSchema.class
+        || providerClass == AutoValueSchema.class;
+  }
 
   public FromRowUsingCreator(
       TypeDescriptor<T> typeDescriptor, GetterBasedSchemaProvider schemaProvider) {
-    this(
-        typeDescriptor,
-        schemaProvider,
-        new CachingFactory<>(schemaProvider::schemaTypeCreator),
-        null);
+    this(typeDescriptor, schemaProvider, new CachingFactory<>(schemaProvider::schemaTypeCreator));
   }
 
   private FromRowUsingCreator(
       TypeDescriptor<T> typeDescriptor,
       GetterBasedSchemaProvider schemaProvider,
-      Factory<SchemaUserTypeCreator> schemaTypeCreatorFactory,
-      @Nullable ConverterPlan converterPlan) {
+      Factory<SchemaUserTypeCreator> schemaTypeCreatorFactory) {
     this.typeDescriptor = typeDescriptor;
     this.schemaProvider = schemaProvider;
     this.schemaTypeCreatorFactory = schemaTypeCreatorFactory;
-    this.converterPlan = converterPlan;
   }
 
   @Override
@@ -104,25 +109,23 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
         return (T) rowWithGetters.getGetterTarget();
       }
     }
-    Schema rowSchema = row.getSchema();
     ConverterPlan plan = this.converterPlan;
     if (plan == null) {
-      plan = initFieldConverters(rowSchema);
+      plan = initFieldConverters(row.getSchema());
     }
     @Nullable Function[] converters = plan.fieldConverters;
     int fieldCount = row.getFieldCount();
     checkState(converters.length == fieldCount, "Unexpected field count");
-
-    SchemaUserTypeCreator creator = this.cachedCreator;
-    if (creator == null) {
-      creator = schemaTypeCreatorFactory.create(typeDescriptor, rowSchema);
-      this.cachedCreator = creator;
-    }
+    SchemaUserTypeCreator creator = plan.creator;
 
     if (row instanceof RowWithStorage) {
       @Nullable Object[] rawArr = ((RowWithStorage) row).getRawArray();
       if (!plan.hasConversions) {
-        return (T) creator.create(rawArr);
+        return (T)
+            creator.create(
+                plan.safeDirectRawArray
+                    ? rawArr
+                    : Arrays.copyOf(rawArr, fieldCount, Object[].class));
       }
       Object[] params = new Object[fieldCount];
       for (int i = 0; i < fieldCount; ++i) {
@@ -177,7 +180,9 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
         hasConversions = true;
       }
     }
-    return new ConverterPlan(converters, hasConversions);
+    SchemaUserTypeCreator creator = schemaTypeCreatorFactory.create(typeDescriptor, schema);
+    return new ConverterPlan(
+        converters, hasConversions, creator, isBuiltInProvider(schemaProvider));
   }
 
   private static boolean needsConversion(FieldType type) {
@@ -198,10 +203,9 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
     if (!needsConversion(type)) {
       return null;
     } else if (TypeName.ROW.equals(type.getTypeName())) {
-      ConverterPlan nestedPlan =
-          fieldConverters(typeInfo.getType(), type.getRowSchema(), typeFactory);
-      return new FromRowUsingCreator(
-          typeInfo.getType(), schemaProvider, schemaTypeCreatorFactory, nestedPlan);
+      // Initialize nested ConverterPlan and creator lazily on first non-null nested Row so null
+      // nested fields and unused OneOf branches do not eagerly compile creators.
+      return new FromRowUsingCreator(typeInfo.getType(), schemaProvider, schemaTypeCreatorFactory);
     } else if (TypeName.ARRAY.equals(type.getTypeName())) {
       Function elementConverter =
           fieldConverter(type.getCollectionElementType(), typeInfo.getElementType(), typeFactory);
@@ -222,27 +226,27 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
       OneOfType oneOfType = type.getLogicalType(OneOfType.class);
       Schema schema = oneOfType.getOneOfSchema();
       Map<Integer, Function> readers = Maps.newHashMapWithExpectedSize(schema.getFieldCount());
-      oneOfType
-          .getCaseEnumType()
-          .getValuesMap()
-          .forEach(
-              (name, id) -> {
-                FieldType caseType = schema.getField(name).getType();
-                FieldValueTypeInformation caseTypeInfo =
-                    checkNotNull(typeInfo.getOneOfTypes().get(name));
-                Function converter = fieldConverter(caseType, caseTypeInfo, typeFactory);
-                readers.put(id, converter == null ? FieldConverter.IDENTITY : converter);
-              });
-      return new ConvertOneOf(oneOfType, readers);
+      boolean anyNonIdentity = false;
+      for (Map.Entry<String, Integer> entry :
+          oneOfType.getCaseEnumType().getValuesMap().entrySet()) {
+        String name = entry.getKey();
+        FieldType caseType = schema.getField(name).getType();
+        FieldValueTypeInformation caseTypeInfo = checkNotNull(typeInfo.getOneOfTypes().get(name));
+        Function converter = fieldConverter(caseType, caseTypeInfo, typeFactory);
+        if (converter != null) {
+          anyNonIdentity = true;
+          readers.put(entry.getValue(), converter);
+        } else {
+          readers.put(entry.getValue(), FieldConverter.IDENTITY);
+        }
+      }
+      return anyNonIdentity ? new ConvertOneOf(oneOfType, readers) : null;
     } else if (type.getTypeName().isLogicalType()) {
-      Class<?> providerClass = schemaProvider.getClass();
-      if ((providerClass == JavaFieldSchema.class
-              || providerClass == JavaBeanSchema.class
-              || providerClass == AutoValueSchema.class)
+      if (isBuiltInProvider(schemaProvider)
           && ByteBuddyUtils.matchesInferredLogicalType(
               type.getLogicalType(), typeInfo.getRawType())) {
-        // Generated setters accept the Java input type directly via convertLogicalTypeForSetter,
-        // avoiding the toBaseType -> toInputType round-trip allocation.
+        // Generated setters accept the Java input type directly via ByteBuddyUtils logical-type
+        // helpers, avoiding the toBaseType -> toInputType round-trip allocation.
         return null;
       }
       return new ConvertLogicalType<>(type.getLogicalType());
@@ -252,7 +256,7 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
 
   private interface FieldConverter<FieldT, ValueT>
       extends SerializableFunction<FieldT, ValueT>, Function<FieldT, ValueT> {
-    Function<Object, Object> IDENTITY = v -> v;
+    FieldConverter<Object, Object> IDENTITY = v -> v;
 
     ValueT convert(FieldT field);
 
@@ -270,15 +274,11 @@ class FromRowUsingCreator<T> implements SerializableFunction<Row, T>, Function<R
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public Collection convert(Collection collection) {
-      if (collection instanceof List) {
-        // For performance reasons if the input is a list, make sure that we produce a list.
-        // Otherwise Row unwrapping is forced to physically copy the collection into a new List
-        // object.
-        return Lists.transform((List) collection, converter);
-      } else {
-        return Collections2.transform(collection, converter);
-      }
+      // Eagerly materialize into a pre-sized ArrayList so downstream ensureArrayList/ensureList
+      // can pass through in O(1) without leaking lazy transforming views into user objects.
+      return ByteBuddyUtils.transformToArrayList(collection, converter);
     }
   }
 

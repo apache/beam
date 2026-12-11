@@ -27,6 +27,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.Lists;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.security.InvalidParameterException;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Hashtable;
@@ -122,13 +124,29 @@ public class ByteBuddyUtilsTest {
   @Test
   public void testConvertLogicalTypeForSetter() {
     LocalDate date = LocalDate.of(2026, 8, 1);
-    Date dateLogicalType = new Date();
-    assertSame(
-        date, ByteBuddyUtils.convertLogicalTypeForSetter(dateLogicalType, LocalDate.class, date));
-    assertEquals(
-        date,
-        ByteBuddyUtils.convertLogicalTypeForSetter(
-            dateLogicalType, LocalDate.class, dateLogicalType.toBaseType(date)));
+    assertSame(date, ByteBuddyUtils.toLocalDate(date));
+    assertEquals(date, ByteBuddyUtils.toLocalDate(new Date().toBaseType(date)));
+    assertNull(ByteBuddyUtils.toLocalDate(null));
+
+    LocalTime time = LocalTime.of(9, 15, 30);
+    assertSame(time, ByteBuddyUtils.toLocalTime(time));
+    assertEquals(time, ByteBuddyUtils.toLocalTime(new Time().toBaseType(time)));
+    assertNull(ByteBuddyUtils.toLocalTime(null));
+
+    LocalDateTime dt = LocalDateTime.of(2026, 8, 1, 9, 15, 30, 123);
+    assertSame(dt, ByteBuddyUtils.toLocalDateTime(dt));
+    assertEquals(dt, ByteBuddyUtils.toLocalDateTime(new DateTime().toBaseType(dt)));
+    assertNull(ByteBuddyUtils.toLocalDateTime(null));
+
+    java.time.Instant inst = java.time.Instant.ofEpochSecond(1_700_000_000L, 42);
+    assertSame(inst, ByteBuddyUtils.toJavaInstant(inst));
+    assertEquals(inst, ByteBuddyUtils.toJavaInstant(new NanosInstant().toBaseType(inst)));
+    assertNull(ByteBuddyUtils.toJavaInstant(null));
+
+    UUID uuid = UUID.randomUUID();
+    assertSame(uuid, ByteBuddyUtils.toUuid(uuid));
+    assertEquals(uuid, ByteBuddyUtils.toUuid(new UuidLogicalType().toBaseType(uuid)));
+    assertNull(ByteBuddyUtils.toUuid(null));
   }
 
   @Test
@@ -154,20 +172,28 @@ public class ByteBuddyUtilsTest {
 
   @Test
   public void testContainerHelpers() {
-    List<String> existingList = Arrays.asList("a", "bb");
-    assertSame(existingList, ByteBuddyUtils.ensureList(existingList));
-    LinkedHashSet<String> set = new LinkedHashSet<>(existingList);
-    List<String> copiedList = ByteBuddyUtils.ensureList(set);
-    assertNotSame(set, copiedList);
-    assertEquals(existingList, copiedList);
-
-    ArrayList<String> existingArrayList = new ArrayList<>(existingList);
+    List<String> fixedList = Arrays.asList("a", "bb");
+    ArrayList<String> existingArrayList = new ArrayList<>(fixedList);
     assertSame(existingArrayList, ByteBuddyUtils.ensureArrayList(existingArrayList));
-    ArrayList<String> copiedArrayList = ByteBuddyUtils.ensureArrayList(existingList);
-    assertNotSame(existingList, copiedArrayList);
-    assertEquals(existingList, copiedArrayList);
+    ArrayList<String> copiedFromFixed = ByteBuddyUtils.ensureArrayList(fixedList);
+    assertNotSame(fixedList, copiedFromFixed);
+    assertEquals(fixedList, copiedFromFixed);
+    copiedFromFixed.add("c");
+    assertEquals(3, copiedFromFixed.size());
 
-    // RandomAccess list, non-RandomAccess collection, and plain Iterable.
+    // Lazy Lists.transform view must be materialized into an ArrayList.
+    List<String> lazyView = Lists.transform(existingArrayList, s -> s + "!");
+    ArrayList<String> materialized = ByteBuddyUtils.ensureArrayList(lazyView);
+    assertNotSame(lazyView, materialized);
+    assertEquals(Arrays.asList("a!", "bb!"), materialized);
+
+    LinkedHashSet<String> set = new LinkedHashSet<>(fixedList);
+    ArrayList<String> copiedFromSet = ByteBuddyUtils.ensureArrayList(set);
+    assertNotSame(set, copiedFromSet);
+    assertEquals(fixedList, copiedFromSet);
+    assertNull(ByteBuddyUtils.ensureArrayList(null));
+
+    // RandomAccess list, non-RandomAccess collection, plain Iterable, and null.
     assertEquals(
         Arrays.asList(1, 2),
         ByteBuddyUtils.transformToArrayList(existingArrayList, String::length));
@@ -176,11 +202,12 @@ public class ByteBuddyUtilsTest {
         new Iterable<String>() {
           @Override
           public java.util.Iterator<String> iterator() {
-            return existingList.iterator();
+            return fixedList.iterator();
           }
         };
     assertEquals(
         Arrays.asList(1, 2), ByteBuddyUtils.transformToArrayList(plainIterable, String::length));
+    assertNull(ByteBuddyUtils.transformToArrayList(null, String::length));
   }
 
   @Test
@@ -345,6 +372,22 @@ public class ByteBuddyUtilsTest {
                 factory
                     .createSetterConversions(s)
                     .convert(new TypeDescriptor<CustomStringIterable>() {})));
+    // Joda Instant and ReadableInstant are exact setter identities (Row normalizes to Instant).
+    assertTrue(
+        ByteBuddyUtils.isIdentityConversion(
+            s -> factory.createSetterConversions(s).convert(TypeDescriptor.of(Instant.class))));
+    assertTrue(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(TypeDescriptor.of(ReadableInstant.class))));
+    assertTrue(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<Map<String, Instant>>() {})));
   }
 
   public static class CustomStringIterable implements Iterable<String> {
@@ -419,15 +462,50 @@ public class ByteBuddyUtilsTest {
     HashMap<String, String> unwrappedHash = ByteBuddyUtils.ensureHashMap(tmHash);
     assertEquals(Collections.singletonMap("k", "1"), unwrappedHash);
 
-    LinkedHashMap<String, Integer> lhm = new LinkedHashMap<>(singleton);
+    LinkedHashMap<String, Integer> lhm = new LinkedHashMap<>();
+    lhm.put("z", 1);
+    lhm.put("a", 2);
     assertSame(lhm, ByteBuddyUtils.ensureLinkedHashMap(lhm));
-    assertEquals(lhm, ByteBuddyUtils.ensureLinkedHashMap(singleton));
+    assertEquals(singleton, ByteBuddyUtils.ensureLinkedHashMap(singleton));
+    TransformingMap<String, Integer, String, String> tmLinked =
+        ByteBuddyUtils.getTransformingMap(
+            lhm,
+            (com.google.common.base.Function<String, String>)
+                (com.google.common.base.Function) ByteBuddyUtils.IDENTITY_FUNCTION,
+            Object::toString);
+    LinkedHashMap<String, String> unwrappedLinked = ByteBuddyUtils.ensureLinkedHashMap(tmLinked);
+    assertEquals(Arrays.asList("z", "a"), new ArrayList<>(unwrappedLinked.keySet()));
 
     TreeMap<String, Integer> tree = new TreeMap<>(singleton);
     assertSame(tree, ByteBuddyUtils.ensureSortedMap(tree));
     assertEquals(tree, ByteBuddyUtils.ensureSortedMap(singleton));
     assertSame(tree, ByteBuddyUtils.ensureTreeMap(tree));
     assertEquals(tree, ByteBuddyUtils.ensureTreeMap(singleton));
+    // Custom Comparator preservation for non-TreeSet/TreeMap SortedSet/SortedMap inputs.
+    TreeSet<String> revSet = new TreeSet<>(Comparator.reverseOrder());
+    revSet.addAll(Arrays.asList("a", "b"));
+    TreeSet<String> copiedRevSet =
+        ByteBuddyUtils.ensureTreeSet(Collections.unmodifiableSortedSet(revSet));
+    assertEquals(Arrays.asList("b", "a"), new ArrayList<>(copiedRevSet));
+    TreeMap<String, Integer> revMap = new TreeMap<>(Comparator.reverseOrder());
+    revMap.put("a", 1);
+    revMap.put("b", 2);
+    TreeMap<String, Integer> copiedRevMap =
+        ByteBuddyUtils.ensureTreeMap(Collections.unmodifiableSortedMap(revMap));
+    assertEquals(Arrays.asList("b", "a"), new ArrayList<>(copiedRevMap.keySet()));
+
+    // Null pass-through on all ensure* helpers.
+    assertNull(ByteBuddyUtils.ensureLinkedList(null));
+    assertNull(ByteBuddyUtils.ensureSet(null));
+    assertNull(ByteBuddyUtils.ensureHashSet(null));
+    assertNull(ByteBuddyUtils.ensureLinkedHashSet(null));
+    assertNull(ByteBuddyUtils.ensureSortedSet(null));
+    assertNull(ByteBuddyUtils.ensureTreeSet(null));
+    assertNull(ByteBuddyUtils.ensureHashMap(null));
+    assertNull(ByteBuddyUtils.ensureLinkedHashMap(null));
+    assertNull(ByteBuddyUtils.ensureSortedMap(null));
+    assertNull(ByteBuddyUtils.ensureTreeMap(null));
+    assertNull(ByteBuddyUtils.ensureConcurrentHashMap(null));
     TransformingMap<String, Integer, String, String> tmTree =
         ByteBuddyUtils.getTransformingMap(tree, k -> k, Object::toString);
     TreeMap<String, String> unwrappedTree = ByteBuddyUtils.ensureTreeMap(tmTree);
@@ -508,7 +586,7 @@ public class ByteBuddyUtilsTest {
     assertEquals(ll, created.fLinkedList);
     assertEquals("b", created.fConvLinkedList.get(0).toString());
     assertEquals(hm, created.fHashMap);
-    assertEquals(lhm, created.fLinkedHashMap);
+    assertEquals(new LinkedHashMap<>(singleton), created.fLinkedHashMap);
     assertEquals(tree, created.fSortedMap);
     assertEquals(tree, created.fNavigableMap);
     assertEquals(tree, created.fTreeMap);
@@ -564,7 +642,7 @@ public class ByteBuddyUtilsTest {
     pojo.valConvMap = Collections.singletonMap("k", new StringBuilder("v"));
     pojo.keyConvMap = Collections.singletonMap(new StringBuilder("k"), "v");
     pojo.bothConvMap = Collections.singletonMap(new StringBuilder("k"), new StringBuilder("v"));
-    pojo.idList = Arrays.asList("x", "y");
+    pojo.idList = new ArrayList<>(Arrays.asList("x", "y"));
     pojo.idArrayList = new ArrayList<>(Arrays.asList("p", "q"));
     pojo.convList = Collections.singletonList(new StringBuilder("cl"));
     pojo.convCol = Collections.singletonList(new StringBuilder("cc"));
@@ -597,6 +675,48 @@ public class ByteBuddyUtilsTest {
     assertEquals(pojo.instant, roundTripped.instant);
     assertEquals(pojo.readableInstant.toInstant(), roundTripped.readableInstant);
     assertSame(Color.GREEN, roundTripped.color);
+
+    // ReadableInstant holding an Instant returns the same Instant without allocating via getter.
+    pojo.readableInstant = Instant.ofEpochMilli(555L);
+    for (FieldValueGetter<MixedContainerAndInstantPojo, Object> g : getters) {
+      if ("readableInstant".equals(g.name())) {
+        assertSame(pojo.readableInstant, g.get(pojo));
+      }
+    }
+  }
+
+  enum PackagePrivateEnum {
+    ALPHA,
+    BETA
+  }
+
+  public static class PackagePrivateEnumListPojo {
+    public List<PackagePrivateEnum> enums;
+    public Color[] colorArray;
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testPackagePrivateEnumListAndArrayTransformFunctionLoading() {
+    TypeDescriptor<PackagePrivateEnumListPojo> td =
+        TypeDescriptor.of(PackagePrivateEnumListPojo.class);
+    Schema schema = POJOUtils.schemaFromPojoClass(td, JavaFieldTypeSupplier.INSTANCE);
+    SchemaUserTypeCreator creator =
+        POJOUtils.getSetFieldCreator(
+            td, schema, JavaFieldTypeSupplier.INSTANCE, DefaultTypeConversionsFactory.INSTANCE);
+    Object[] params = new Object[schema.getFieldCount()];
+    for (int i = 0; i < schema.getFieldCount(); i++) {
+      if ("enums".equals(schema.getField(i).getName())) {
+        params[i] = Arrays.asList(0, 1);
+      } else {
+        params[i] = Arrays.asList(1, 2);
+      }
+    }
+    PackagePrivateEnumListPojo created = (PackagePrivateEnumListPojo) creator.create(params);
+    assertEquals(Arrays.asList(PackagePrivateEnum.ALPHA, PackagePrivateEnum.BETA), created.enums);
+    assertEquals(2, created.colorArray.length);
+    assertSame(Color.GREEN, created.colorArray[0]);
+    assertSame(Color.BLUE, created.colorArray[1]);
   }
 
   @Test

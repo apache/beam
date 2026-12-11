@@ -19,14 +19,11 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
-import com.google.auto.value.AutoValue;
-import com.google.common.collect.Maps;
 import com.google.common.primitives.Primitives;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Type;
-import java.util.Map;
 import java.util.ServiceLoader;
 import javax.annotation.concurrent.GuardedBy;
 import net.bytebuddy.ByteBuddy;
@@ -73,27 +70,23 @@ public class ConvertHelpers {
   private static final Logger LOG = LoggerFactory.getLogger(ConvertHelpers.class);
   private static final Object lock = new Object();
   private static final ByteBuddy BYTE_BUDDY = new ByteBuddy();
-  private static final ClassValue<Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>>
-      CACHED_PRIMITIVE_CONVERTERS =
-          new ClassValue<Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>>() {
-            @Override
-            protected Map<ConvertPrimitiveKey, SerializableFunction<?, ?>> computeValue(
-                Class<?> type) {
-              return Maps.newConcurrentMap();
-            }
-          };
-
-  @AutoValue
-  abstract static class ConvertPrimitiveKey {
-    abstract @Nullable Type getExpectedInputType();
-
-    abstract TypeDescriptor<?> getOutputType();
-
-    static ConvertPrimitiveKey create(
-        @Nullable Type expectedInputType, TypeDescriptor<?> outputType) {
-      return new AutoValue_ConvertHelpers_ConvertPrimitiveKey(expectedInputType, outputType);
-    }
-  }
+  // Anchored directly to non-parameterized output classes so parameterized container types
+  // (e.g. List<UserEnum>) never pin user ClassLoaders on immortal bootstrap JDK classes.
+  private static final ClassValue<SerializableFunction<?, ?>> CACHED_PRIMITIVE_CONVERTERS =
+      new ClassValue<SerializableFunction<?, ?>>() {
+        @Override
+        protected SerializableFunction<?, ?> computeValue(Class<?> outputClass) {
+          TypeDescriptor<?> resolvedOutputType = TypeDescriptor.of(outputClass);
+          Type expectedInputType =
+              ByteBuddyUtils.DefaultTypeConversionsFactory.INSTANCE
+                  .createTypeConversion(false)
+                  .convert(resolvedOutputType);
+          return buildConvertPrimitive(
+              expectedInputType,
+              resolvedOutputType,
+              ByteBuddyUtils.DefaultTypeConversionsFactory.INSTANCE);
+        }
+      };
 
   /** Return value after converting a schema. */
   @SuppressFBWarnings(
@@ -197,9 +190,6 @@ public class ConvertHelpers {
               + fieldType);
     }
 
-    Type expectedInputType =
-        typeConversionsFactory.createTypeConversion(false).convert(outputTypeDescriptor);
-
     TypeDescriptor<?> outputType = outputTypeDescriptor;
     if (outputType.getRawType().isPrimitive()) {
       // A SerializableFunction can only return an Object type, so if the DoFn parameter is a
@@ -209,19 +199,16 @@ public class ConvertHelpers {
     }
 
     final TypeDescriptor<?> resolvedOutputType = outputType;
-    // Only cache for the stateless DefaultTypeConversionsFactory so stateful custom factories never
-    // collide in the shared map.
-    if (typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class) {
-      ConvertPrimitiveKey key = ConvertPrimitiveKey.create(expectedInputType, resolvedOutputType);
+    // Only cache for the stateless DefaultTypeConversionsFactory and non-parameterized output
+    // classes so stateful factories never collide and parameterized container types never pin
+    // user ClassLoaders onto bootstrap JDK classes.
+    if (typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class
+        && resolvedOutputType.getType() instanceof Class<?>) {
       return (SerializableFunction<?, OutputT>)
-          CACHED_PRIMITIVE_CONVERTERS
-              .get(resolvedOutputType.getRawType())
-              .computeIfAbsent(
-                  key,
-                  k ->
-                      buildConvertPrimitive(
-                          expectedInputType, resolvedOutputType, typeConversionsFactory));
+          CACHED_PRIMITIVE_CONVERTERS.get(resolvedOutputType.getRawType());
     }
+    Type expectedInputType =
+        typeConversionsFactory.createTypeConversion(false).convert(outputTypeDescriptor);
     return (SerializableFunction<?, OutputT>)
         buildConvertPrimitive(expectedInputType, resolvedOutputType, typeConversionsFactory);
   }

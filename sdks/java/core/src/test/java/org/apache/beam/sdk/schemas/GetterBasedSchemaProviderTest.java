@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -27,6 +28,8 @@ import static org.junit.Assert.assertTrue;
 import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -39,11 +42,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Test;
@@ -608,5 +613,158 @@ public class GetterBasedSchemaProviderTest {
     // Verify GetRawPassThrough getRaw() and name() via provider's getter factory.
     assertTrue(row.getSchema().hasField("date"));
     assertEquals(pojo.date, row.getValue(0));
+  }
+
+  public static class ChildPojo {
+    public String name;
+  }
+
+  public static class ParentWithChildListPojo {
+    public List<ChildPojo> children;
+  }
+
+  public static class DateTimePojo {
+    public LocalDateTime ts;
+  }
+
+  @Test
+  public void testListOfNestedPojoIsEagerlyMaterializedAndMutable() {
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<ParentWithChildListPojo> td = TypeDescriptor.of(ParentWithChildListPojo.class);
+    Schema schema = provider.schemaFor(td);
+    Schema childSchema =
+        schema.getField("children").getType().getCollectionElementType().getRowSchema();
+
+    Row row =
+        Row.withSchema(schema)
+            .attachValues(
+                Collections.singletonList(
+                    Collections.singletonList(Row.attachValues(childSchema, "c0"))));
+    ParentWithChildListPojo decoded = provider.fromRowFunction(td).apply(row);
+    assertTrue(decoded.children instanceof ArrayList);
+    // Repeated reads return the exact same object (not a lazy Lists.transform re-allocating).
+    ChildPojo first = decoded.children.get(0);
+    assertSame(first, decoded.children.get(0));
+    first.name = "mutated";
+    assertEquals("mutated", decoded.children.get(0).name);
+    // Returned list is mutable (matches master Lists.newArrayList behavior).
+    ChildPojo second = new ChildPojo();
+    second.name = "c1";
+    decoded.children.add(second);
+    assertEquals(2, decoded.children.size());
+  }
+
+  private static final TypeDescriptor<List<Long>> LONG_LIST_TD =
+      new TypeDescriptor<List<Long>>() {};
+  private static final TypeDescriptor<Iterable<Long>> LONG_ITER_TD =
+      new TypeDescriptor<Iterable<Long>>() {};
+
+  @Test
+  public void testRowWithGettersCollectionAndIterableAreSerializable() {
+    Date dateLogical = new Date();
+    Schema schema =
+        Schema.builder()
+            .addArrayField("dateList", FieldType.logicalType(dateLogical))
+            .addIterableField("dateIter", FieldType.logicalType(dateLogical))
+            .build();
+    List<FieldValueTypeInformation> infos =
+        Arrays.asList(
+            info("dateList", LONG_LIST_TD).toBuilder()
+                .setElementType(info("elem", TypeDescriptor.of(Long.class)))
+                .build(),
+            info("dateIter", LONG_ITER_TD).toBuilder()
+                .setElementType(info("elem", TypeDescriptor.of(Long.class)))
+                .build());
+    CustomProvider provider = new CustomProvider(schema, infos);
+    TypeDescriptor<CustomHolder> td = TypeDescriptor.of(CustomHolder.class);
+
+    LocalDate d = LocalDate.of(2026, 7, 4);
+    long epochDay = dateLogical.toBaseType(d);
+    CustomHolder holder =
+        new CustomHolder(
+            new Object[] {
+              Collections.singletonList(epochDay), Collections.singletonList(epochDay)
+            });
+    Row rowWithGetters = provider.toRowFunction(td).apply(holder);
+    Row cloned = SerializableUtils.clone(rowWithGetters);
+    assertEquals(Collections.singletonList(d), new ArrayList<>(cloned.getArray("dateList")));
+    assertEquals(d, cloned.getIterable("dateIter").iterator().next());
+  }
+
+  @Test
+  public void testGetLogicalInputTypeGetRawDoesNotBypassDateTimePrecisionValidation() {
+    Schema millisSchema = Schema.builder().addLogicalTypeField("ts", DateTime.MILLIS).build();
+    JavaFieldSchema provider =
+        new JavaFieldSchema() {
+          @Override
+          public <T> Schema schemaFor(TypeDescriptor<T> typeDescriptor) {
+            return millisSchema;
+          }
+        };
+    TypeDescriptor<DateTimePojo> td = TypeDescriptor.of(DateTimePojo.class);
+    DateTimePojo bad = new DateTimePojo();
+    bad.ts = LocalDateTime.of(2026, 1, 1, 12, 0, 0, 123_456_789);
+    Row row = provider.toRowFunction(td).apply(bad);
+    assertThrows(IllegalArgumentException.class, () -> row.getValue(0));
+    assertThrows(IllegalArgumentException.class, row::getValues);
+  }
+
+  @Test
+  public void testCustomProviderDoesNotReceiveMutableRowWithStorageBackingArray() {
+    Schema schema = Schema.builder().addStringField("s").build();
+    CustomProvider provider =
+        new CustomProvider(
+            schema, Collections.singletonList(info("s", TypeDescriptor.of(String.class))));
+    TypeDescriptor<CustomHolder> td = TypeDescriptor.of(CustomHolder.class);
+    RowWithStorage storage =
+        (RowWithStorage) Row.attachValues(schema, (Object[]) new String[] {"orig"});
+    CustomHolder decoded = provider.fromRowFunction(td).apply(storage);
+    assertNotSame(storage.getRawArray(), decoded.values);
+    assertEquals(Object[].class, decoded.values.getClass());
+    decoded.values[0] = 123;
+    assertEquals("orig", storage.getString(0));
+  }
+
+  public static class UncreatableNestedPojo {
+    public String value;
+
+    public UncreatableNestedPojo(String value) {
+      this.value = value;
+    }
+  }
+
+  public static class OuterWithNullableUncreatablePojo {
+    public String id;
+    public @Nullable UncreatableNestedPojo nested;
+  }
+
+  @Test
+  public void testNullNestedRowDoesNotEagerlyCompileNestedCreator() {
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<OuterWithNullableUncreatablePojo> td =
+        TypeDescriptor.of(OuterWithNullableUncreatablePojo.class);
+    Schema schema = provider.schemaFor(td);
+    Row rowWithNullNested = Row.withSchema(schema).withFieldValue("id", "ok").build();
+    OuterWithNullableUncreatablePojo decoded =
+        provider.fromRowFunction(td).apply(rowWithNullNested);
+    assertEquals("ok", decoded.id);
+    assertNull(decoded.nested);
+  }
+
+  @Test
+  public void testAllIdentityOneOfFromRowUsingCreator() {
+    OneOfType plainOneOf =
+        OneOfType.create(Field.of("s", FieldType.STRING), Field.of("i", FieldType.INT64));
+    Schema schema = Schema.builder().addLogicalTypeField("choice", plainOneOf).build();
+    Map<String, FieldValueTypeInformation> cases =
+        ImmutableMap.of(
+            "s", info("s", TypeDescriptor.of(String.class)),
+            "i", info("i", TypeDescriptor.of(Long.class)));
+    CustomProvider provider =
+        new CustomProvider(schema, Collections.singletonList(oneOfInfo("choice", cases)));
+    TypeDescriptor<CustomHolder> td = TypeDescriptor.of(CustomHolder.class);
+    OneOfType.Value val = plainOneOf.createValue("s", "hello");
+    CustomHolder decoded = provider.fromRowFunction(td).apply(Row.attachValues(schema, val));
+    assertSame(val, decoded.values[0]);
   }
 }

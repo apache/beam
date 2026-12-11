@@ -19,7 +19,6 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
-import com.google.auto.value.AutoValue;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.lang.reflect.Constructor;
@@ -58,6 +57,7 @@ import net.bytebuddy.implementation.bytecode.member.MethodReturn;
 import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
 import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.matcher.ElementMatchers;
+import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.FieldValueTypeInformation;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
@@ -175,7 +175,7 @@ public class AutoValueUtils {
                     c,
                     schema,
                     fieldValueTypeSupplier,
-                    new DefaultTypeConversionsFactory()))
+                    DefaultTypeConversionsFactory.INSTANCE))
         .orElse(null);
   }
 
@@ -228,29 +228,22 @@ public class AutoValueUtils {
     return true;
   }
 
-  // Anchor AutoValue builder creator caches to the user class via ClassValue so user ClassLoaders
-  // can be garbage collected cleanly, and key by supplier class + TypeDescriptor + Schema.
-  @AutoValue
-  abstract static class BuilderCreatorKey {
-    abstract TypeDescriptorWithSchema<?> getTypeWithSchema();
+  private static final int MAX_BUILDER_CREATORS_PER_CLASS = 32;
 
-    abstract Class<?> getSupplierClass();
-
-    static BuilderCreatorKey create(
-        TypeDescriptorWithSchema<?> typeWithSchema, Class<?> supplierClass) {
-      return new AutoValue_AutoValueUtils_BuilderCreatorKey(typeWithSchema, supplierClass);
-    }
+  private static final class PerClassBuilderCache {
+    final Map<TypeDescriptorWithSchema<?>, Optional<SchemaUserTypeCreator>> creators =
+        Maps.newConcurrentMap();
   }
 
-  private static final ClassValue<Map<BuilderCreatorKey, Optional<SchemaUserTypeCreator>>>
-      CACHED_BUILDER_CREATORS =
-          new ClassValue<Map<BuilderCreatorKey, Optional<SchemaUserTypeCreator>>>() {
-            @Override
-            protected Map<BuilderCreatorKey, Optional<SchemaUserTypeCreator>> computeValue(
-                Class<?> type) {
-              return Maps.newConcurrentMap();
-            }
-          };
+  // Anchor AutoValue builder creator caches to the user class via ClassValue so user ClassLoaders
+  // can be garbage collected cleanly. Only populated for the stateless built-in supplier.
+  private static final ClassValue<PerClassBuilderCache> CACHED_BUILDER_CREATORS =
+      new ClassValue<PerClassBuilderCache>() {
+        @Override
+        protected PerClassBuilderCache computeValue(Class<?> type) {
+          return new PerClassBuilderCache();
+        }
+      };
 
   /**
    * Try to find an accessible builder class for creating an AutoValue class. Otherwise return null.
@@ -259,19 +252,27 @@ public class AutoValueUtils {
       TypeDescriptor<?> typeDescriptor,
       Schema schema,
       FieldValueTypeSupplier fieldValueTypeSupplier) {
-    Map<BuilderCreatorKey, Optional<SchemaUserTypeCreator>> perClassCache =
-        CACHED_BUILDER_CREATORS.get(typeDescriptor.getRawType());
-    BuilderCreatorKey key =
-        BuilderCreatorKey.create(
-            TypeDescriptorWithSchema.create(typeDescriptor, schema),
-            fieldValueTypeSupplier.getClass());
-    return perClassCache
-        .computeIfAbsent(
-            key,
-            k ->
-                Optional.ofNullable(
-                    buildBuilderCreator(typeDescriptor, schema, fieldValueTypeSupplier)))
-        .orElse(null);
+    if (fieldValueTypeSupplier.getClass() != AutoValueSchema.AbstractGetterTypeSupplier.class) {
+      return buildBuilderCreator(typeDescriptor, schema, fieldValueTypeSupplier);
+    }
+    PerClassBuilderCache perClassCache = CACHED_BUILDER_CREATORS.get(typeDescriptor.getRawType());
+    TypeDescriptorWithSchema<?> key = TypeDescriptorWithSchema.create(typeDescriptor, schema);
+    Optional<SchemaUserTypeCreator> existing = perClassCache.creators.get(key);
+    if (existing != null) {
+      return existing.orElse(null);
+    }
+    synchronized (perClassCache) {
+      existing = perClassCache.creators.get(key);
+      if (existing != null) {
+        return existing.orElse(null);
+      }
+      SchemaUserTypeCreator created =
+          buildBuilderCreator(typeDescriptor, schema, fieldValueTypeSupplier);
+      if (perClassCache.creators.size() < MAX_BUILDER_CREATORS_PER_CLASS) {
+        perClassCache.creators.put(key, Optional.ofNullable(created));
+      }
+      return created;
+    }
   }
 
   private static @Nullable SchemaUserTypeCreator buildBuilderCreator(
@@ -376,7 +377,7 @@ public class AutoValueUtils {
 
     @Override
     public ByteCodeAppender appender(final Target implementationTarget) {
-      TypeConversionsFactory typeConversionsFactory = new DefaultTypeConversionsFactory();
+      TypeConversionsFactory typeConversionsFactory = DefaultTypeConversionsFactory.INSTANCE;
       ForLoadedType loadedBuilder = new ForLoadedType(builderClass);
       return (methodVisitor, implementationContext, instrumentedMethod) -> {
         // this + method parameters.

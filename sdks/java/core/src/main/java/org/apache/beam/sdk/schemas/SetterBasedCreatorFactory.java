@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.List;
@@ -46,8 +47,11 @@ class SetterBasedCreatorFactory implements Factory<SchemaUserTypeCreator> {
 
   /** Serializable creator caching the reflected no-arg constructor in a transient field. */
   private static final class SetterBasedCreator implements SchemaUserTypeCreator {
+    private static final Object[] EMPTY_ARGS = new Object[0];
     private final TypeDescriptor<?> typeDescriptor;
     private final FieldValueSetter[] setters;
+
+    @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
     private transient volatile @Nullable Constructor<?> cachedCtor;
 
     SetterBasedCreator(TypeDescriptor<?> typeDescriptor, FieldValueSetter[] setters) {
@@ -70,7 +74,7 @@ class SetterBasedCreatorFactory implements Factory<SchemaUserTypeCreator> {
           ctor = typeDescriptor.getRawType().getDeclaredConstructor();
           cachedCtor = ctor;
         }
-        object = ctor.newInstance();
+        object = ctor.newInstance(EMPTY_ARGS);
       } catch (NoSuchMethodException
           | IllegalAccessException
           | InvocationTargetException
