@@ -996,7 +996,7 @@ public class GroupIntoBatchesTest implements Serializable {
   public void testPreBatchDoFnMidBundleFlushWindowPaneAndMinTimestamp() {
     // StringUtf8Coder encoded size includes a 1-byte varint length prefix:
     // "123456" -> 7B, "abc" -> 4B (total 11B < 12B), "789012" -> 7B (total 18B >= 12B),
-    // triggering a mid-bundle flush of the largest key (k1) while preserving minTimestamp,
+    // triggering a mid-bundle flush of the oldest key (k1) while preserving minTimestamp,
     // window, and pane.
     GroupIntoBatches.PreBatchDoFn<String, String> fn =
         new GroupIntoBatches.PreBatchDoFn<>(12L, StringUtf8Coder.of(), StringUtf8Coder.of(), null);
@@ -1032,7 +1032,7 @@ public class GroupIntoBatchesTest implements Serializable {
     // Distinct key k2 in w2 (3 bytes -> total 9 < 10)
     fn.processElement(KV.of("k2", "abc"), new Instant(12_000), w2, onTimePane, out);
     assertEquals(0, midBundleOutputs.size());
-    // Second element for k1 in (w1, earlyPane) (6 bytes -> total 15 >= 10) -> flushes largest (k1)
+    // Second element for k1 in (w1, earlyPane) (6 bytes -> total 15 >= 10) -> flushes oldest (k1)
     fn.processElement(KV.of("k1", "789012"), new Instant(2_000), w1, earlyPane, out);
     assertEquals(1, midBundleOutputs.size());
 

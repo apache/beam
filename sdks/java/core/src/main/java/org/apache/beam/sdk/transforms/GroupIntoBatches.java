@@ -27,6 +27,7 @@ import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -539,8 +540,8 @@ public class GroupIntoBatches<K, InputT>
       buf.add(value, size, timestamp);
       bufferedBytes += size;
 
-      if (bufferedBytes >= maxInBundleBufferBytes) {
-        flushLargestKey(map, out);
+      while (bufferedBytes >= maxInBundleBufferBytes && !map.isEmpty()) {
+        flushOldestKey(map, out);
       }
     }
 
@@ -593,27 +594,23 @@ public class GroupIntoBatches<K, InputT>
       return Math.max(1L, size);
     }
 
-    private void flushLargestKey(
+    private void flushOldestKey(
         Map<WindowedKey, BufferedList<K, InputT>> map, OutputReceiver<KV<K, List<InputT>>> out) {
-      WindowedKey largestKey = null;
-      BufferedList<K, InputT> largestBuf = null;
-      for (Map.Entry<WindowedKey, BufferedList<K, InputT>> entry : map.entrySet()) {
-        if (largestBuf == null || entry.getValue().bytes > largestBuf.bytes) {
-          largestKey = entry.getKey();
-          largestBuf = entry.getValue();
-        }
+      Iterator<Map.Entry<WindowedKey, BufferedList<K, InputT>>> it = map.entrySet().iterator();
+      if (!it.hasNext()) {
+        return;
       }
-      if (largestKey != null && largestBuf != null) {
-        map.remove(largestKey);
-        bufferedBytes -= largestBuf.bytes;
-        MID_BUNDLE_FLUSHES.inc();
-        OUTPUT_LISTS.inc();
-        out.outputWindowedValue(
-            KV.of(largestBuf.key, largestBuf.items),
-            largestBuf.minTimestamp,
-            Collections.singletonList(largestBuf.window),
-            largestBuf.pane);
-      }
+      Map.Entry<WindowedKey, BufferedList<K, InputT>> oldest = it.next();
+      it.remove();
+      BufferedList<K, InputT> buf = oldest.getValue();
+      bufferedBytes -= buf.bytes;
+      MID_BUNDLE_FLUSHES.inc();
+      OUTPUT_LISTS.inc();
+      out.outputWindowedValue(
+          KV.of(buf.key, buf.items),
+          buf.minTimestamp,
+          Collections.singletonList(buf.window),
+          buf.pane);
     }
 
     private static final class BufferedList<K, InputT> {
