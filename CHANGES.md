@@ -67,7 +67,6 @@
 ## Bugfixes
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
-* (Python) Fixed `Reify.Window`, `Reify.WindowInValue` and `Reify.TimestampInValue` failing to encode their output when the input has an element type, for example the output of `beam.Create`. With untyped input, `Reify.Window` and `Reify.WindowInValue` now get different coders, which can break streaming update compatibility. To update safely specify the pipeline option `--update_compatibility_version=2.79.0` ([#41306](https://github.com/apache/beam/issues/41306)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -132,6 +131,7 @@
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
+* (Python) Fixed `Reify.Window`, `Reify.WindowInValue` and `Reify.TimestampInValue` failing to encode their output when the input has an element type, for example the output of `beam.Create`. With untyped input, `Reify.Window` and `Reify.WindowInValue` now get different coders, which can break streaming update compatibility. To update safely specify the pipeline option `--update_compatibility_version=2.79.0` ([#41306](https://github.com/apache/beam/issues/41306)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
