@@ -29,8 +29,8 @@ We'll work with two pieces:
   batch or streaming.
 * The **Iceberg CDC sink** applies those changes to another table by primary key, via merge-on-read.
 
-For the why and how behind the source, read
-[Read an Iceberg table's change stream with Apache Beam](/blog/iceberg-cdc-source/).
+For the why and how behind them, read the [source](/blog/iceberg-cdc-source/) and
+[sink](/blog/iceberg-cdc-sink/) blog posts.
 
 {{< language-switcher sql java py yaml >}}
 
@@ -43,6 +43,19 @@ For the why and how behind the source, read
   /* Expected rows: a small bordered table, only as wide as its content. */
   .expected-rows table { width: auto; }
   .expected-rows th, .expected-rows td { border: 1px solid #ddd; padding: 8px 12px; }
+  /* The Colab banner in the SQL "Before you begin". The whole card links to the notebook. */
+  a.colab-banner {
+    display: flex; align-items: center; gap: 16px; margin: 24px 0; padding: 16px 22px;
+    background: linear-gradient(90deg, #ffefe3, #fff8f2 60%, #fff);
+    border-left: 4px solid #ff6d00; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
+    color: inherit; text-decoration: none; transition: box-shadow .2s;
+  }
+  a.colab-banner:hover, a.colab-banner:focus {
+    color: inherit; text-decoration: none; box-shadow: 0 4px 14px rgba(255, 109, 0, .22);
+  }
+  .colab-banner img { flex: none; }
+  .colab-banner p { margin: 0; }
+  .colab-banner strong { font-weight: 500; text-decoration: underline; }
 </style>
 
 <section class="language-py language-yaml">
@@ -59,6 +72,13 @@ For the why and how behind the source, read
 You need Java 17 or later and the Beam SQL shell, version 2.79.0 or later. Pipelines run on your
 machine, and on Dataflow when you're ready to scale up.
 {{< /paragraph >}}
+
+<div class="language-sql">
+<a class="colab-banner" href="https://colab.research.google.com/github/{{< param branch_repo >}}/examples/notebooks/get-started/iceberg-cdc-quickstart.ipynb" target="_blank" rel="noopener">
+<img src="/images/colab/icon32.png" alt="" width="32" height="32">
+<p>You can also run this SQL guide directly in your browser with this <strong>Colab</strong>.</p>
+</a>
+</div>
 
 {{< paragraph class="language-java" >}}
 You need Java 17 or later and Beam 2.79.0 or later. This guide runs on the Java DirectRunner, and later on Dataflow when you're ready to scale up.
@@ -154,13 +174,6 @@ pip install 'apache-beam[yaml]>=2.79.0'
 </section>
 
 ## 1. Set up a catalog
-
-Use a Hadoop catalog in a local directory. No extra setup is needed. If you've run this guide
-before, delete the directory first, so you start with empty tables:
-
-{{< highlight >}}
-rm -rf /tmp/beam-iceberg-cdc-quickstart
-{{< /highlight >}}
 
 {{< paragraph class="language-sql" >}}
 Over the course of this quickstart, you'll create **three separate shells**.
@@ -908,6 +921,7 @@ And for the sink, when `mode` is `merge-on-read`:
 ## Learn more
 
 * [Read an Iceberg table's change stream with Apache Beam](/blog/iceberg-cdc-source/)
+* [Apply row-level changes to Iceberg with Apache Beam](/blog/iceberg-cdc-sink/)
 * [Iceberg CDC source design doc](https://s.apache.org/beam-iceberg-incremental-cdc-source)
 * [Iceberg CDC sink design doc](https://s.apache.org/beam-iceberg-cdc-sink)
 * [Apache Iceberg I/O connector](/documentation/io/built-in/iceberg/)
