@@ -1453,19 +1453,26 @@ class _CustomBigQueryStorageStreamSource(BoundedSource):
     read_rows_kwargs = {'retry_delay_callback': self.retry_delay_callback}
     if self.timeout is not None:
       read_rows_kwargs['timeout'] = self.timeout
-    row_iter = iter(
-        storage_client.read_rows(self.read_stream_name,
-                                 **read_rows_kwargs).rows())
-    row = next(row_iter, None)
-    # Handling the case where the user might provide very selective filters
-    # which can result in read_rows_response being empty.
-    if row is None:
-      return iter([])
+    rows_iterable = storage_client.read_rows(
+        self.read_stream_name, **read_rows_kwargs).rows()
 
-    while row is not None:
-      py_row = dict(map(lambda item: (item[0], item[1].as_py()), row.items()))
-      row = next(row_iter, None)
-      yield py_row
+    # Fast path: decode entire Arrow RecordBatch pages directly in C++ via
+    # to_pylist() instead of per-row / per-cell pa.Scalar iteration.
+    pages = getattr(rows_iterable, 'pages', None)
+    if pages is not None:
+      for page in pages:
+        parser = getattr(page, '_stream_parser', None)
+        msg = getattr(page, '_message', None)
+        if parser is not None and msg is not None:
+          batch = parser.to_arrow(msg)
+        else:
+          batch = page.to_arrow()
+        yield from batch.to_pylist()
+      return
+
+    row_iter = iter(rows_iterable)
+    for row in row_iter:
+      yield {k: v.as_py() for k, v in row.items()}
 
   def read_avro(self):
     storage_client = bigquery_tools.create_bq_storage_client(
@@ -1496,21 +1503,36 @@ class _ReadReadRowsResponsesWithFastAvro():
         json.loads(self.read_rows_response.avro_schema.schema))
     self.bytes_reader = io.BytesIO(
         self.read_rows_response.avro_rows.serialized_binary_rows)
+    self._gen = self._iter_rows()
+
+  def _iter_rows(self):
+    schemaless_reader = fastavro.schemaless_reader
+    schema = self.avro_schema
+    resp = self.read_rows_response
+    buf = self.bytes_reader
+    while resp is not None:
+      avro_rows = resp.avro_rows
+      row_count = getattr(avro_rows, 'row_count', 0)
+      if row_count > 0:
+        for _ in range(row_count):
+          yield schemaless_reader(buf, schema)
+      else:
+        while True:
+          try:
+            yield schemaless_reader(buf, schema)
+          except (StopIteration, EOFError):
+            break
+      resp = next(self.read_rows_iterator, None)
+      self.read_rows_response = resp
+      if resp is not None:
+        buf = io.BytesIO(resp.avro_rows.serialized_binary_rows)
+        self.bytes_reader = buf
 
   def __iter__(self):
-    return self
+    return self._gen
 
   def __next__(self):
-    try:
-      return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
-    except (StopIteration, EOFError):
-      self.read_rows_response = next(self.read_rows_iterator, None)
-      if self.read_rows_response is not None:
-        self.bytes_reader = io.BytesIO(
-            self.read_rows_response.avro_rows.serialized_binary_rows)
-        return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
-      else:
-        raise StopIteration
+    return next(self._gen)
 
 
 @deprecated(since='2.11.0', current="WriteToBigQuery")
