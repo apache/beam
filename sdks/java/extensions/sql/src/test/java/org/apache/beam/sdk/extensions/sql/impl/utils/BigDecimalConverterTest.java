@@ -17,9 +17,18 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.utils;
 
+import static org.apache.beam.sdk.schemas.Schema.TypeName.BYTE;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.DECIMAL;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.DOUBLE;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.FLOAT;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.INT16;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.INT32;
+import static org.apache.beam.sdk.schemas.Schema.TypeName.INT64;
 import static org.junit.Assert.assertNotNull;
 
+import com.google.common.collect.ImmutableSet;
 import java.math.BigDecimal;
+import java.util.Set;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.junit.Rule;
@@ -33,7 +42,9 @@ public class BigDecimalConverterTest {
 
   @Test
   public void testReturnsConverterForNumericTypes() {
-    for (TypeName numericType : TypeName.NUMERIC_TYPES) {
+    final Set<TypeName> numericTypes =
+        ImmutableSet.of(BYTE, INT16, INT32, INT64, DECIMAL, FLOAT, DOUBLE);
+    for (TypeName numericType : numericTypes) {
       SerializableFunction<BigDecimal, ? extends Number> converter =
           BigDecimalConverter.forSqlType(numericType);
 
