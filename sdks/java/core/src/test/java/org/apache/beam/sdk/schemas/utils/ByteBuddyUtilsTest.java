@@ -92,6 +92,9 @@ public class ByteBuddyUtilsTest {
     assertFalse(ByteBuddyUtils.matchesInferredLogicalType(new Time(), LocalDate.class));
     assertTrue(ByteBuddyUtils.matchesInferredLogicalType(new Time(), LocalTime.class));
     assertTrue(ByteBuddyUtils.matchesInferredLogicalType(new DateTime(), LocalDateTime.class));
+    assertTrue(ByteBuddyUtils.matchesInferredLogicalType(DateTime.of(9), LocalDateTime.class));
+    assertFalse(ByteBuddyUtils.matchesInferredLogicalType(DateTime.of(3), LocalDateTime.class));
+    assertFalse(ByteBuddyUtils.matchesInferredLogicalType(new Time(), LocalDateTime.class));
     assertTrue(
         ByteBuddyUtils.matchesInferredLogicalType(new NanosInstant(), java.time.Instant.class));
     assertFalse(

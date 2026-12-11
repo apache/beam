@@ -194,7 +194,11 @@ public class ByteBuddyUtils {
     } else if (LocalTime.class.equals(javaRawType)) {
       return lc == Time.class;
     } else if (LocalDateTime.class.equals(javaRawType)) {
-      return lc == DateTime.class;
+      if (lc != DateTime.class) {
+        return false;
+      }
+      Object arg = logicalType.getArgument();
+      return !(arg instanceof Integer) || (Integer) arg == 9;
     } else if (java.time.Instant.class.equals(javaRawType)) {
       return lc == NanosInstant.class;
     } else if (UUID.class.equals(javaRawType)) {
