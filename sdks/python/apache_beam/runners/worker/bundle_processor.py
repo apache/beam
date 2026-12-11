@@ -1141,8 +1141,16 @@ def only_element(iterable: Iterable[T]) -> T:
   return element
 
 
+def _normalize_dev_suffix(capability: str) -> str:
+  if capability.endswith('.dev'):
+    return capability[:-4] + '-dev'
+  return capability
+
+
 def _environments_compatible(submission: str, runtime: str) -> bool:
   if submission == runtime:
+    return True
+  if _normalize_dev_suffix(submission) == _normalize_dev_suffix(runtime):
     return True
   if 'rc' in submission and runtime in submission:
     # TODO(https://github.com/apache/beam/issues/28084): Loosen

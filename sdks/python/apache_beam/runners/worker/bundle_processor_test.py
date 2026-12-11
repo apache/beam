@@ -1136,12 +1136,16 @@ class MonitoringDataTest(unittest.TestCase):
     return BundleProcessor(frozenset(), descriptor, None, data_channel_factory)
 
   def test_monitoring_data_matches_monitoring_infos(self):
+    from apache_beam.internal import pickler
     from apache_beam.io.restriction_trackers import RestrictionProgress
     from apache_beam.metrics import monitoring_infos
     from apache_beam.metrics.cells import HistogramCellFactory
     from apache_beam.metrics.execution import _TypedMetricName
     from apache_beam.metrics.metricbase import MetricName
+    from apache_beam.runners.worker import operation_specs
     from apache_beam.runners.worker import statesampler
+    from apache_beam.transforms.core import Windowing
+    from apache_beam.transforms.window import GlobalWindows
     from apache_beam.utils.histogram import LinearBucket
 
     processor = self._build_processor_with_descriptor()
@@ -1168,58 +1172,52 @@ class MonitoringDataTest(unittest.TestCase):
             MetricName('ns', 'hist')))
     hist_cell.update(3)
 
-    # Add a DoOperation with duplicate None/'None' keys in tagged_receivers
-    # plus a side output tag.
-    main_recv = operations.ConsumerSet.create(
-        processor.counter_factory,
-        'do_step',
-        'out_main', [],
-        FastPrimitivesCoder(),
-        None,
-        None)
-    main_recv.opcounter.element_counter.update(11)
-    main_recv.opcounter.mean_byte_counter.update(100)
-    side_recv = operations.ConsumerSet.create(
-        processor.counter_factory,
-        'do_step',
-        'out_side', [],
-        FastPrimitivesCoder(),
-        None,
-        None)
-    side_recv.opcounter.element_counter.update(3)
-    side_recv.opcounter.mean_byte_counter.update(25)
-
-    do_op = operations.DoOperation.__new__(operations.DoOperation)
-    operations.Operation.__init__(
-        do_op,
+    # Create a real DoOperation via setup() so tagged_receivers naturally
+    # contains both None and 'None' for the main output plus a side output.
+    serialized_dofn = pickler.dumps(
+        (beam.DoFn(), [], {}, [], Windowing(GlobalWindows())))
+    do_spec = operation_specs.WorkerDoFn(
+        serialized_fn=serialized_dofn,
+        output_tags=['None', 'side', 'unmapped'],
+        input=None,
+        side_inputs=[],
+        output_coders=[
+            FastPrimitivesCoder(),
+            FastPrimitivesCoder(),
+            FastPrimitivesCoder(),
+        ])
+    do_op = operations.DoOperation(
         common.NameContext('do_step'),
-        mock.MagicMock(),
+        do_spec,
         processor.counter_factory,
         sampler)
-    do_op.receivers = [main_recv, side_recv]
-    do_op.tagged_receivers = {
-        None: main_recv,
-        'None': main_recv,
-        'side': side_recv,
-        'unmapped': side_recv,
-    }
+    do_op.setup()
+    do_op.receivers[0].opcounter.element_counter.update(11)
+    do_op.receivers[0].opcounter.mean_byte_counter.update(100)
+    do_op.receivers[1].opcounter.element_counter.update(3)
+    do_op.receivers[1].opcounter.mean_byte_counter.update(25)
     do_tag_map = {'None': 'pcoll_do_main', 'side': 'pcoll_do_side'}
 
-    # Add an SdfProcessSizedElements op with active progress.
-    sdf_op = operations.SdfProcessSizedElements.__new__(
-        operations.SdfProcessSizedElements)
-    operations.Operation.__init__(
-        sdf_op,
+    # Create a real SdfProcessSizedElements subclass overriding only
+    # current_element_progress (compatible with Cython cdef readonly attrs).
+    progress_holder = [RestrictionProgress(completed=4.5, remaining=1.5)]
+
+    class ProgressSdfOp(operations.SdfProcessSizedElements):
+      def current_element_progress(self):
+        return progress_holder[0]
+
+    sdf_spec = operation_specs.WorkerDoFn(
+        serialized_fn=serialized_dofn,
+        output_tags=[],
+        input=None,
+        side_inputs=[],
+        output_coders=[])
+    sdf_op = ProgressSdfOp(
         common.NameContext('sdf_step'),
-        mock.MagicMock(),
+        sdf_spec,
         processor.counter_factory,
         sampler)
-    sdf_op.receivers = []
-    sdf_op.tagged_receivers = {}
-    import threading
-    sdf_op.lock = threading.Lock()
-    progress_holder = [RestrictionProgress(completed=4.5, remaining=1.5)]
-    sdf_op.current_element_progress = lambda: progress_holder[0]
+    sdf_op.setup()
 
     # Add a custom Operation subclass overriding monitoring_infos (fallback).
     class CustomMonitoringOp(operations.Operation):
@@ -1282,6 +1280,18 @@ class MonitoringDataTest(unittest.TestCase):
     # Verify DoOperation deduplicates None/'None' tagged_receivers.
     self.assertEqual(
         len(do_op.pcollection_count_monitoring_infos(do_tag_map)), 4)
+
+  def test_environments_compatible_dev_suffix(self):
+    prefix = 'beam:version:sdk_base:apache/beam_python3.11_sdk:'
+    self.assertTrue(
+        bundle_processor._environments_compatible(
+            prefix + '2.72.0-dev', prefix + '2.72.0.dev'))
+    self.assertTrue(
+        bundle_processor._environments_compatible(
+            prefix + '2.72.0.dev', prefix + '2.72.0-dev'))
+    self.assertFalse(
+        bundle_processor._environments_compatible(
+            prefix + '2.72.0-dev', prefix + '2.73.0.dev'))
 
 
 if __name__ == '__main__':
