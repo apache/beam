@@ -60,6 +60,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
   public static final String TIME_FIELD_NAME = "Time";
   public static final Schema DATETIME_SCHEMA =
       Schema.builder().addInt64Field(DATE_FIELD_NAME).addInt64Field(TIME_FIELD_NAME).build();
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(DATETIME_SCHEMA);
 
   static final int MAX_PRECISION = 9;
 
@@ -123,31 +124,31 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
 
   @Override
   public Schema.FieldType getBaseType() {
-    return Schema.FieldType.row(DATETIME_SCHEMA);
+    return BASE_TYPE;
   }
 
   @Override
   public Row toBaseType(LocalDateTime input) {
     long nanoOfDay = input.toLocalTime().toNanoOfDay();
     checkState(
-        !hasPrecision() || nanoOfDay % scalingFactor == 0,
+        scalingFactor <= 1 || nanoOfDay % scalingFactor == 0,
         "DateTime logical type was configured with precision %s, but encountered %s, which has "
             + "finer digits.",
         precision,
         input);
-    return Row.withSchema(DATETIME_SCHEMA)
-        .addValues(input.toLocalDate().toEpochDay(), nanoOfDay)
-        .build();
+    return Row.attachValues(DATETIME_SCHEMA, input.toLocalDate().toEpochDay(), nanoOfDay);
   }
 
   @Override
+  @SuppressWarnings("ReferenceEquality")
   public LocalDateTime toInputType(Row base) {
+    boolean exactSchema = base.getSchema() == DATETIME_SCHEMA;
     long nanoOfDay =
         checkArgumentNotNull(
-            base.getInt64(TIME_FIELD_NAME),
+            exactSchema ? base.getInt64(1) : base.getInt64(TIME_FIELD_NAME),
             "While trying to convert to LocalDateTime: Row missing time field");
     checkArgument(
-        !hasPrecision() || nanoOfDay % scalingFactor == 0,
+        scalingFactor <= 1 || nanoOfDay % scalingFactor == 0,
         "While trying to convert to LocalDateTime: time field %s has digits finer than precision "
             + "%s. This likely indicates data corruption or a precision mismatch.",
         nanoOfDay,
@@ -155,7 +156,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
     return LocalDateTime.of(
         LocalDate.ofEpochDay(
             checkArgumentNotNull(
-                base.getInt64(DATE_FIELD_NAME),
+                exactSchema ? base.getInt64(0) : base.getInt64(DATE_FIELD_NAME),
                 "While trying to convert to LocalDateTime: Row missing date field")),
         LocalTime.ofNanoOfDay(nanoOfDay));
   }

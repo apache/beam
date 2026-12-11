@@ -19,23 +19,37 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType.Value;
 import org.apache.beam.sdk.values.Row;
+import org.joda.time.Chronology;
+import org.joda.time.DateTimeFieldType;
+import org.joda.time.DateTimeZone;
+import org.joda.time.ReadableInstant;
 import org.junit.Test;
 
 /** Unit tests for logical types. */
@@ -551,5 +565,565 @@ public class LogicalTypesTest {
     assertEquals("", dateTime.getArgument());
     LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
     assertEquals(nanos, dateTime.toInputType(dateTime.toBaseType(nanos)));
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> T javaSerializationRoundTrip(T obj) throws Exception {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(baos)) {
+      out.writeObject(obj);
+    }
+    try (ObjectInputStream in =
+        new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+      return (T) in.readObject();
+    }
+  }
+
+  @Test
+  public void testEnumerationSparseGapsAndErrors() {
+    // Dense with gaps (indices 1 and 3, gaps at 0 and 2).
+    EnumerationType denseGap = EnumerationType.create(ImmutableMap.of("FIRST", 1, "THIRD", 3));
+    assertEquals(FieldType.map(FieldType.STRING, FieldType.INT32), denseGap.getArgumentType());
+    assertSame(denseGap.valueOf(1), denseGap.valueOf("FIRST"));
+    assertSame(denseGap.valueOf(3), denseGap.valueOf("THIRD"));
+    for (int v : new int[] {Integer.MIN_VALUE, -1, 0, 1, Integer.MAX_VALUE}) {
+      assertEquals(Objects.hash(v), new EnumerationType.Value(v).hashCode());
+    }
+    assertEquals("FIRST", denseGap.getEnumName(1));
+    assertEquals("THIRD", denseGap.getEnumName(3));
+    assertNull(denseGap.getEnumName(-1));
+    assertNull(denseGap.getEnumName(0));
+    assertNull(denseGap.getEnumName(2));
+    assertNull(denseGap.getEnumName(10));
+    assertEquals(new EnumerationType.Value(-1), denseGap.valueOf(-1));
+    assertEquals(new EnumerationType.Value(2), denseGap.valueOf(2));
+    assertEquals(new EnumerationType.Value(10), denseGap.valueOf(10));
+    assertThrows(IllegalArgumentException.class, () -> denseGap.valueOf("UNKNOWN"));
+    assertThrows(
+        IllegalArgumentException.class, () -> denseGap.toString(new EnumerationType.Value(2)));
+    assertThrows(
+        IllegalArgumentException.class, () -> denseGap.toString(new EnumerationType.Value(-1)));
+
+    // Sparse: ID > 256.
+    EnumerationType largeId = EnumerationType.create(ImmutableMap.of("LOW", 10, "HIGH", 500));
+    assertSame(largeId.valueOf(500), largeId.valueOf("HIGH"));
+    assertEquals("HIGH", largeId.getEnumName(500));
+    assertEquals("LOW", largeId.toString(largeId.valueOf(10)));
+    assertNull(largeId.getEnumName(999));
+    assertEquals(new EnumerationType.Value(999), largeId.valueOf(999));
+    assertThrows(
+        IllegalArgumentException.class, () -> largeId.toString(new EnumerationType.Value(999)));
+
+    // Sparse: negative and extreme int IDs (exercises overflow-safe sorting & binary search).
+    EnumerationType negativeId =
+        EnumerationType.create(
+            ImmutableMap.of("MIN", Integer.MIN_VALUE, "NEG", -5, "MAX", Integer.MAX_VALUE));
+    assertSame(negativeId.valueOf(Integer.MIN_VALUE), negativeId.valueOf("MIN"));
+    assertSame(negativeId.valueOf(-5), negativeId.valueOf("NEG"));
+    assertSame(negativeId.valueOf(Integer.MAX_VALUE), negativeId.valueOf("MAX"));
+    assertEquals("MIN", negativeId.getEnumName(Integer.MIN_VALUE));
+    assertEquals("NEG", negativeId.getEnumName(-5));
+    assertEquals("MAX", negativeId.getEnumName(Integer.MAX_VALUE));
+    assertNull(negativeId.getEnumName(0));
+
+    // Sparse: max <= 256 but exceeds max(size * 2, 64).
+    EnumerationType sparseRatio = EnumerationType.create(ImmutableMap.of("A", 0, "B", 100));
+    assertSame(sparseRatio.valueOf(100), sparseRatio.valueOf("B"));
+    assertEquals("B", sparseRatio.getEnumName(100));
+    assertNull(sparseRatio.getEnumName(50));
+
+    // Empty enum.
+    EnumerationType empty = EnumerationType.create(Collections.emptyMap());
+    assertNull(empty.getEnumName(0));
+    assertEquals(new EnumerationType.Value(0), empty.valueOf(0));
+  }
+
+  @Test
+  public void testEnumerationReadsPreviouslySerializedForm() throws Exception {
+    // An EnumerationType serialized before a static initializer was added.
+    byte[] serialized =
+        Base64.getDecoder()
+            .decode(
+                "rO0ABXNyADhvcmcuYXBhY2hlLmJlYW0uc2RrLnNjaGVtYXMubG9naWNhbHR5cGVzLkVudW1l"
+                    + "cmF0aW9uVHlwZdLKpuy1JYs8AgACTAAKZW51bVZhbHVlc3QAIUxjb20vZ29vZ2xlL2NvbW1v"
+                    + "bi9jb2xsZWN0L0JpTWFwO0wABnZhbHVlc3QAEExqYXZhL3V0aWwvTGlzdDt4cHNyADdjb20u"
+                    + "Z29vZ2xlLmNvbW1vbi5jb2xsZWN0LkltbXV0YWJsZUJpTWFwJFNlcmlhbGl6ZWRGb3JtAAAA"
+                    + "AAAAAAACAAB4cgA1Y29tLmdvb2dsZS5jb21tb24uY29sbGVjdC5JbW11dGFibGVNYXAkU2Vy"
+                    + "aWFsaXplZEZvcm0AAAAAAAAAAAIAAkwABGtleXN0ABJMamF2YS9sYW5nL09iamVjdDtMAAZ2"
+                    + "YWx1ZXNxAH4ABnhwdXIAE1tMamF2YS5sYW5nLk9iamVjdDuQzlifEHMpbAIAAHhwAAAAAnQA"
+                    + "BUZJUlNUdAAGU0VDT05EdXEAfgAIAAAAAnNyABFqYXZhLmxhbmcuSW50ZWdlchLioKT3gYc4"
+                    + "AgABSQAFdmFsdWV4cgAQamF2YS5sYW5nLk51bWJlcoaslR0LlOCLAgAAeHAAAAABc3EAfgAN"
+                    + "AAAAAnNyABNqYXZhLnV0aWwuQXJyYXlMaXN0eIHSHZnHYZ0DAAFJAARzaXpleHAAAAACdwQA"
+                    + "AAACcQB+AApxAH4AC3g=");
+    EnumerationType deserialized;
+    try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(serialized))) {
+      deserialized = (EnumerationType) in.readObject();
+    }
+    assertEquals(
+        -3257607844867503300L,
+        ObjectStreamClass.lookup(EnumerationType.class).getSerialVersionUID());
+    assertEquals(1, deserialized.valueOf("FIRST").getValue());
+    assertSame(deserialized.valueOf(1), deserialized.valueOf("FIRST"));
+    assertEquals("SECOND", deserialized.toString(deserialized.valueOf(2)));
+    assertEquals(Integer.valueOf(2), deserialized.toBaseType(deserialized.valueOf("SECOND")));
+    assertEquals(deserialized.valueOf(1), deserialized.toInputType(1));
+  }
+
+  @Test
+  public void testOneOfAllScalarTypes() {
+    OneOfType oneOf =
+        OneOfType.create(
+            Field.of("str", FieldType.STRING),
+            Field.of("i64", FieldType.INT64),
+            Field.of("i32", FieldType.INT32),
+            Field.of("dbl", FieldType.DOUBLE),
+            Field.of("flt", FieldType.FLOAT),
+            Field.of("bool", FieldType.BOOLEAN),
+            Field.of("b", FieldType.BYTE),
+            Field.of("i16", FieldType.INT16),
+            Field.of("dec", FieldType.DECIMAL),
+            Field.of("bytes", FieldType.BYTES),
+            Field.of("dt", FieldType.DATETIME));
+
+    org.joda.time.Instant jodaInstant = new org.joda.time.Instant(1_700_000_000_000L);
+    org.joda.time.DateTime jodaDateTime =
+        new org.joda.time.DateTime(1_700_000_000_500L, DateTimeZone.UTC);
+
+    Map<String, Object> scalarValues =
+        ImmutableMap.<String, Object>builder()
+            .put("str", "hello")
+            .put("i64", 1234567890123L)
+            .put("i32", 42)
+            .put("dbl", 3.14)
+            .put("flt", 2.5f)
+            .put("bool", true)
+            .put("b", (byte) 7)
+            .put("i16", (short) 300)
+            .put("dec", new BigDecimal("12.34"))
+            .put("bytes", new byte[] {1, 2, 3})
+            .put("dt", jodaInstant)
+            .build();
+
+    for (Map.Entry<String, Object> entry : scalarValues.entrySet()) {
+      Value val = oneOf.createValue(entry.getKey(), entry.getValue());
+      assertEquals(
+          oneOf.getOneOfSchema().getField(entry.getKey()).getType(), oneOf.getFieldType(val));
+      Row baseRow = oneOf.toBaseType(val);
+      Value decoded = oneOf.toInputType(baseRow);
+      assertEquals(val.getCaseType(), decoded.getCaseType());
+      if (entry.getValue() instanceof byte[]) {
+        assertArrayEquals((byte[]) entry.getValue(), (byte[]) decoded.getValue());
+      } else {
+        assertEquals(entry.getValue(), decoded.getValue());
+        assertEquals(val, decoded);
+        assertEquals(Objects.hash(val.getCaseType(), val.getValue()), val.hashCode());
+      }
+    }
+
+    // ByteBuffer coercion on BYTES branch matches Row.Builder parity (array() semantics, including
+    // unflipped and sliced buffers).
+    ByteBuffer unflipped = ByteBuffer.allocate(4).putInt(42);
+    assertArrayEquals(
+        unflipped.array(),
+        (byte[])
+            oneOf.toInputType(oneOf.toBaseType(oneOf.createValue("bytes", unflipped))).getValue());
+    ByteBuffer sliced = ByteBuffer.wrap(new byte[] {9, 10, 11, 12, 13});
+    sliced.position(1);
+    sliced.limit(4);
+    assertArrayEquals(
+        new byte[] {9, 10, 11, 12, 13},
+        (byte[])
+            oneOf.toInputType(oneOf.toBaseType(oneOf.createValue("bytes", sliced))).getValue());
+
+    // AbstractInstant (non-Instant) coercion on DATETIME branch succeeds, while a custom
+    // non-AbstractInstant ReadableInstant throws ClassCastException (matching Row.Builder).
+    Value dtVal = oneOf.createValue("dt", jodaDateTime);
+    Value dtDecoded = oneOf.toInputType(oneOf.toBaseType(dtVal));
+    assertEquals(jodaDateTime.toInstant(), dtDecoded.getValue());
+    ReadableInstant customReadableInstant =
+        new ReadableInstant() {
+          @Override
+          public long getMillis() {
+            return 1000L;
+          }
+
+          @Override
+          public Chronology getChronology() {
+            return jodaDateTime.getChronology();
+          }
+
+          @Override
+          public DateTimeZone getZone() {
+            return DateTimeZone.UTC;
+          }
+
+          @Override
+          public int get(DateTimeFieldType type) {
+            return 0;
+          }
+
+          @Override
+          public boolean isSupported(DateTimeFieldType field) {
+            return false;
+          }
+
+          @Override
+          public org.joda.time.Instant toInstant() {
+            return new org.joda.time.Instant(1000L);
+          }
+
+          @Override
+          public boolean isEqual(ReadableInstant instant) {
+            return false;
+          }
+
+          @Override
+          public boolean isAfter(ReadableInstant instant) {
+            return false;
+          }
+
+          @Override
+          public boolean isBefore(ReadableInstant instant) {
+            return false;
+          }
+
+          @Override
+          public int compareTo(ReadableInstant o) {
+            return 0;
+          }
+        };
+    assertThrows(
+        ClassCastException.class,
+        () -> oneOf.toBaseType(oneOf.createValue("dt", customReadableInstant)));
+
+    // HashCode parity with Objects.hash(caseType, value), including null components.
+    assertNotEquals(oneOf.createValue("str", "a"), oneOf.createValue("str", "b"));
+    assertEquals(
+        Objects.hash(oneOf.getCaseEnumType().valueOf("str"), null),
+        new Value(oneOf.getCaseEnumType().valueOf("str"), null).hashCode());
+    assertEquals(Objects.hash(null, "a"), new Value(null, "a").hashCode());
+  }
+
+  @Test
+  public void testOneOfFallbackAndComplexTypes() {
+    Schema nestedSchema = Schema.builder().addStringField("s").build();
+    OneOfType oneOf =
+        OneOfType.create(
+            Field.of("str", FieldType.STRING),
+            Field.of("i64", FieldType.INT64),
+            Field.of("i32", FieldType.INT32),
+            Field.of("dbl", FieldType.DOUBLE),
+            Field.of("flt", FieldType.FLOAT),
+            Field.of("bool", FieldType.BOOLEAN),
+            Field.of("b", FieldType.BYTE),
+            Field.of("i16", FieldType.INT16),
+            Field.of("dec", FieldType.DECIMAL),
+            Field.of("bytes", FieldType.BYTES),
+            Field.of("dt", FieldType.DATETIME),
+            Field.of("row", FieldType.row(nestedSchema)),
+            Field.of("arr", FieldType.array(FieldType.STRING)),
+            Field.of("map", FieldType.map(FieldType.STRING, FieldType.INT32)),
+            Field.of("uuid", FieldType.logicalType(new UuidLogicalType())),
+            Field.of("num", FieldType.logicalType(FixedPrecisionNumeric.of(5, 2))));
+
+    // ROW and LOGICAL_TYPE fast paths, plus ARRAY/MAP fallback Row.Builder path.
+    Row nested = Row.withSchema(nestedSchema).addValue("inner").build();
+    assertEquals(
+        nested, oneOf.toInputType(oneOf.toBaseType(oneOf.createValue("row", nested))).getValue());
+    assertEquals(
+        Arrays.asList("x", "y"),
+        oneOf
+            .toInputType(oneOf.toBaseType(oneOf.createValue("arr", Arrays.asList("x", "y"))))
+            .getValue());
+    assertEquals(
+        ImmutableMap.of("k", 1),
+        oneOf
+            .toInputType(oneOf.toBaseType(oneOf.createValue("map", ImmutableMap.of("k", 1))))
+            .getValue());
+    UUID uuid = UUID.randomUUID();
+    assertEquals(
+        uuid, oneOf.toInputType(oneOf.toBaseType(oneOf.createValue("uuid", uuid))).getValue());
+    BigDecimal validDec = new BigDecimal("12.34");
+    assertEquals(
+        validDec,
+        oneOf.toInputType(oneOf.toBaseType(oneOf.createValue("num", validDec))).getValue());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> oneOf.toBaseType(oneOf.createValue("num", new BigDecimal("123456"))));
+
+    // Null value in Value bypasses fast path cleanly and yields an all-null row.
+    Row nullRow = oneOf.toBaseType(new Value(oneOf.getCaseEnumType().valueOf("str"), null));
+    assertThrows(IllegalArgumentException.class, () -> oneOf.toInputType(nullRow));
+
+    // Type mismatches on every fast-path branch throw ClassCastException.
+    Object badValue = new Object();
+    for (String field :
+        Arrays.asList(
+            "str", "i64", "i32", "dbl", "flt", "bool", "b", "i16", "dec", "bytes", "dt", "row",
+            "uuid")) {
+      assertThrows(
+          ClassCastException.class, () -> oneOf.toBaseType(oneOf.createValue(field, badValue)));
+    }
+  }
+
+  @Test
+  public void testOneOfSparseGapsErrorsAndSerialization() throws Exception {
+    // Dense with gap and non-monotonic enum IDs: indices 3 and 1 (gaps at 0 and 2).
+    OneOfType denseGap =
+        OneOfType.create(
+            Arrays.asList(Field.of("a", FieldType.STRING), Field.of("b", FieldType.INT32)),
+            ImmutableMap.of("a", 3, "b", 1));
+    assertEquals(
+        "a",
+        denseGap
+            .getCaseEnumType()
+            .toString(
+                denseGap
+                    .toInputType(denseGap.toBaseType(denseGap.createValue(3, "v")))
+                    .getCaseType()));
+    assertEquals(
+        42, denseGap.toInputType(denseGap.toBaseType(denseGap.createValue(1, 42))).getValue());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> denseGap.toBaseType(new Value(new EnumerationType.Value(-1), "v")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> denseGap.toBaseType(new Value(new EnumerationType.Value(2), "v")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> denseGap.toBaseType(new Value(new EnumerationType.Value(10), "v")));
+
+    // Error cases on toInputType: zero fields set and multiple fields set.
+    Row emptyUnionRow = Row.withSchema(denseGap.getOneOfSchema()).addValues(null, null).build();
+    assertThrows(IllegalArgumentException.class, () -> denseGap.toInputType(emptyUnionRow));
+    Row multiUnionRow = Row.withSchema(denseGap.getOneOfSchema()).addValues("s", 1).build();
+    assertThrows(IllegalArgumentException.class, () -> denseGap.toInputType(multiUnionRow));
+
+    // Sparse: ID > 256.
+    OneOfType sparseLarge =
+        OneOfType.create(
+            Arrays.asList(Field.of("a", FieldType.STRING), Field.of("b", FieldType.INT32)),
+            ImmutableMap.of("a", 10, "b", 500));
+    Value sparseVal = sparseLarge.createValue(500, 99);
+    assertEquals(sparseVal, sparseLarge.toInputType(sparseLarge.toBaseType(sparseVal)));
+    assertEquals(FieldType.INT32.withNullable(true), sparseLarge.getFieldType(sparseVal));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> sparseLarge.toBaseType(new Value(new EnumerationType.Value(999), 1)));
+
+    // Sparse: negative and extreme int IDs (exercises overflow-safe packed sorting & binary
+    // search).
+    OneOfType sparseNeg =
+        OneOfType.create(
+            Arrays.asList(
+                Field.of("min", FieldType.STRING),
+                Field.of("neg", FieldType.STRING),
+                Field.of("max", FieldType.INT32)),
+            ImmutableMap.of("min", Integer.MIN_VALUE, "neg", -1, "max", Integer.MAX_VALUE));
+    assertEquals(
+        "lo",
+        sparseNeg
+            .toInputType(sparseNeg.toBaseType(sparseNeg.createValue(Integer.MIN_VALUE, "lo")))
+            .getValue());
+    assertEquals(
+        "ok",
+        sparseNeg.toInputType(sparseNeg.toBaseType(sparseNeg.createValue(-1, "ok"))).getValue());
+    assertEquals(
+        9,
+        sparseNeg
+            .toInputType(sparseNeg.toBaseType(sparseNeg.createValue(Integer.MAX_VALUE, 9)))
+            .getValue());
+
+    // Sparse: max <= 256 but exceeds max(fieldCount * 2, 64).
+    OneOfType sparseRatio =
+        OneOfType.create(
+            Arrays.asList(Field.of("a", FieldType.STRING), Field.of("b", FieldType.INT32)),
+            ImmutableMap.of("a", 0, "b", 100));
+    assertEquals(
+        7,
+        sparseRatio
+            .toInputType(sparseRatio.toBaseType(sparseRatio.createValue(100, 7)))
+            .getValue());
+
+    // Empty OneOfType.
+    OneOfType emptyOneOf = OneOfType.create(Collections.emptyList());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> emptyOneOf.toBaseType(new Value(new EnumerationType.Value(0), "x")));
+
+    // Pinned serialVersionUID matches pre-change default UID.
+    assertEquals(
+        1082865313802084943L, ObjectStreamClass.lookup(OneOfType.class).getSerialVersionUID());
+
+    // Java serialization round-trip rebuilds transient lookupCache for both dense and sparse.
+    OneOfType deserializedDense = javaSerializationRoundTrip(denseGap);
+    assertEquals(denseGap.getBaseType(), deserializedDense.getBaseType());
+    assertEquals(
+        "hello",
+        deserializedDense
+            .toInputType(deserializedDense.toBaseType(deserializedDense.createValue("a", "hello")))
+            .getValue());
+
+    OneOfType deserializedSparse = javaSerializationRoundTrip(sparseLarge);
+    assertEquals(sparseLarge.getBaseType(), deserializedSparse.getBaseType());
+    assertEquals(
+        sparseVal, deserializedSparse.toInputType(deserializedSparse.toBaseType(sparseVal)));
+  }
+
+  @Test
+  public void testMicrosInstantAndNanosTypeSerialization() throws Exception {
+    MicrosInstant microsInstant = new MicrosInstant();
+    Instant instant = Instant.ofEpochSecond(1_700_000_000L, 123_456_000);
+    Row baseRow = microsInstant.toBaseType(instant);
+    assertEquals(instant, microsInstant.toInputType(baseRow));
+    assertEquals(baseRow.getSchema(), microsInstant.getBaseType().getRowSchema());
+    // Second call hits cached baseType.
+    assertSame(microsInstant.getBaseType(), microsInstant.getBaseType());
+    // Large micros (> Integer.MAX_VALUE / 1000) exercises 64-bit 1000L multiplication without int
+    // overflow.
+    Row largeMicrosRow = Row.withSchema(baseRow.getSchema()).addValues(100L, 5_000_000).build();
+    assertEquals(Instant.ofEpochSecond(105L, 0), microsInstant.toInputType(largeMicrosRow));
+    // Sub-microsecond precision throws AssertionError.
+    assertThrows(
+        AssertionError.class,
+        () -> microsInstant.toBaseType(Instant.ofEpochSecond(1_700_000_000L, 123_456_789)));
+
+    // Deserialized MicrosInstant, NanosInstant, and NanosDuration rebuild transient cachedBaseType.
+    MicrosInstant deserializedMicros = javaSerializationRoundTrip(microsInstant);
+    assertEquals(microsInstant.getBaseType(), deserializedMicros.getBaseType());
+    assertEquals(instant, deserializedMicros.toInputType(deserializedMicros.toBaseType(instant)));
+
+    NanosInstant nanosInstant = new NanosInstant();
+    NanosInstant deserializedNanos = javaSerializationRoundTrip(nanosInstant);
+    assertEquals(nanosInstant.getBaseType(), deserializedNanos.getBaseType());
+    assertSame(deserializedNanos.getBaseType(), deserializedNanos.getBaseType());
+
+    NanosDuration nanosDuration = new NanosDuration();
+    NanosDuration deserializedDuration = javaSerializationRoundTrip(nanosDuration);
+    assertEquals(nanosDuration.getBaseType(), deserializedDuration.getBaseType());
+    Duration dur = Duration.ofSeconds(12, 345);
+    assertEquals(dur, deserializedDuration.toInputType(deserializedDuration.toBaseType(dur)));
+  }
+
+  @Test
+  public void testDateTimeAndUuidFallbackFieldOrder() {
+    // DateTime with non-standard field order and structurally equal separate Schema instance both
+    // exercise the by-name lookup fallback.
+    Schema reversedDateTimeSchema =
+        Schema.builder()
+            .addInt64Field(DateTime.TIME_FIELD_NAME)
+            .addInt64Field(DateTime.DATE_FIELD_NAME)
+            .build();
+    LocalDateTime ldt = LocalDateTime.of(2020, 8, 13, 14, 15, 16, 123_000_000);
+    Row reversedDateTimeRow =
+        Row.withSchema(reversedDateTimeSchema)
+            .addValues(ldt.toLocalTime().toNanoOfDay(), ldt.toLocalDate().toEpochDay())
+            .build();
+    assertEquals(DateTime.DATETIME_SCHEMA, DateTime.MILLIS.getBaseType().getRowSchema());
+    assertEquals(ldt, DateTime.MILLIS.toInputType(reversedDateTimeRow));
+    Schema distinctDateTimeSchema =
+        Schema.builder()
+            .addInt64Field(DateTime.DATE_FIELD_NAME)
+            .addInt64Field(DateTime.TIME_FIELD_NAME)
+            .build();
+    Row distinctDateTimeRow =
+        Row.withSchema(distinctDateTimeSchema)
+            .addValues(ldt.toLocalDate().toEpochDay(), ldt.toLocalTime().toNanoOfDay())
+            .build();
+    assertEquals(ldt, DateTime.MILLIS.toInputType(distinctDateTimeRow));
+
+    // Malformed DateTime rows: Time is validated before Date is read, and nullable nulls throw.
+    Schema timeOnlySchema =
+        Schema.builder().addNullableInt64Field(DateTime.TIME_FIELD_NAME).build();
+    IllegalArgumentException missingTimeEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                DateTime.MILLIS.toInputType(Row.withSchema(timeOnlySchema).addValue(null).build()));
+    assertEquals(
+        "While trying to convert to LocalDateTime: Row missing time field",
+        missingTimeEx.getMessage());
+    Schema nullableDateTimeSchema =
+        Schema.builder()
+            .addNullableInt64Field(DateTime.DATE_FIELD_NAME)
+            .addNullableInt64Field(DateTime.TIME_FIELD_NAME)
+            .build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DateTime.MILLIS.toInputType(
+                Row.withSchema(nullableDateTimeSchema).addValues(null, 0L).build()));
+
+    // UuidLogicalType with reversed field order, structurally equal separate Schema, and nulls.
+    UuidLogicalType uuidType = new UuidLogicalType();
+    UUID uuid = UUID.randomUUID();
+    Schema reversedUuidSchema =
+        Schema.builder()
+            .addInt64Field(UuidLogicalType.LEAST_SIGNIFICANT_BITS_FIELD_NAME)
+            .addInt64Field(UuidLogicalType.MOST_SIGNIFICANT_BITS_FIELD_NAME)
+            .build();
+    Row reversedUuidRow =
+        Row.withSchema(reversedUuidSchema)
+            .addValues(uuid.getLeastSignificantBits(), uuid.getMostSignificantBits())
+            .build();
+    assertEquals(uuid, uuidType.toInputType(reversedUuidRow));
+    Schema nullableUuidSchema =
+        Schema.builder()
+            .addNullableInt64Field(UuidLogicalType.MOST_SIGNIFICANT_BITS_FIELD_NAME)
+            .addNullableInt64Field(UuidLogicalType.LEAST_SIGNIFICANT_BITS_FIELD_NAME)
+            .build();
+    assertThrows(
+        IllegalStateException.class,
+        () -> uuidType.toInputType(Row.withSchema(nullableUuidSchema).addValues(null, 1L).build()));
+    assertThrows(
+        IllegalStateException.class,
+        () -> uuidType.toInputType(Row.withSchema(nullableUuidSchema).addValues(1L, null).build()));
+  }
+
+  @Test
+  public void testFixedPrecisionNumericEdgeCases() throws Exception {
+    FixedPrecisionNumeric numeric = FixedPrecisionNumeric.of(5, 2);
+    // Null base passes through.
+    assertNull(numeric.toInputType(null));
+    // Scale > configured scale (3 > 2), precision <= 5, rounds losslessly (1.200 == 1.2).
+    BigDecimal trailingZeros = new BigDecimal("1.200");
+    assertEquals(trailingZeros, numeric.toInputType(trailingZeros));
+    // Second call reuses cached MathContext.
+    assertEquals(trailingZeros, numeric.toInputType(trailingZeros));
+    // Overflow after deserialization rebuilds transient MathContext.
+    FixedPrecisionNumeric deserialized = javaSerializationRoundTrip(numeric);
+    assertThrows(
+        IllegalArgumentException.class, () -> deserialized.toInputType(new BigDecimal("123456")));
+  }
+
+  @Test
+  public void testTimestampMissingFieldsAndSerialization() throws Exception {
+    // Missing subseconds (precision < 5, INT16) and missing seconds.
+    Schema nullableSmallSchema =
+        Schema.builder()
+            .addNullableInt64Field("seconds")
+            .addNullableInt16Field("subseconds")
+            .build();
+    Row missingSmallSub = Row.withSchema(nullableSmallSchema).addValues(100L, null).build();
+    assertThrows(
+        IllegalArgumentException.class, () -> Timestamp.MILLIS.toInputType(missingSmallSub));
+    Row missingSeconds = Row.withSchema(nullableSmallSchema).addValues(null, (short) 5).build();
+    assertThrows(
+        IllegalArgumentException.class, () -> Timestamp.MILLIS.toInputType(missingSeconds));
+
+    // Missing subseconds (precision >= 5, INT32).
+    Schema nullableLargeSchema =
+        Schema.builder()
+            .addNullableInt64Field("seconds")
+            .addNullableInt32Field("subseconds")
+            .build();
+    Row missingLargeSub = Row.withSchema(nullableLargeSchema).addValues(100L, null).build();
+    assertThrows(
+        IllegalArgumentException.class, () -> Timestamp.MICROS.toInputType(missingLargeSub));
+
+    // Deserialized Timestamp rebuilds transient cachedBaseType.
+    Timestamp deserialized = javaSerializationRoundTrip(Timestamp.MICROS);
+    assertEquals(Timestamp.MICROS.getBaseType(), deserialized.getBaseType());
+    assertSame(deserialized.getBaseType(), deserialized.getBaseType());
   }
 }
