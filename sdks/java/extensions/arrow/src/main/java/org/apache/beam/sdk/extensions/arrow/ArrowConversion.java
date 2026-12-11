@@ -339,11 +339,15 @@ public class ArrowConversion {
       RootAllocator allocator)
       throws IOException {
     vectorRoot.clear();
-    try (ReadChannel read = new ReadChannel(Channels.newChannel(inputStream))) {
-      try (ArrowRecordBatch arrowMessage =
-          MessageSerializer.deserializeRecordBatch(read, allocator)) {
-        vectorLoader.load(arrowMessage);
+    try (ReadChannel read = new ReadChannel(Channels.newChannel(inputStream));
+        ArrowRecordBatch arrowMessage = MessageSerializer.deserializeRecordBatch(read, allocator)) {
+      if (arrowMessage == null) {
+        throw new IOException("Failed to deserialize ArrowRecordBatch from empty stream");
       }
+      vectorLoader.load(arrowMessage);
+    } catch (Throwable t) {
+      vectorRoot.clear();
+      throw t;
     }
   }
 

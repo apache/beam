@@ -95,13 +95,19 @@ class BigQueryStorageArrowReader implements BigQueryStorageReader {
         throw t;
       }
     }
-    ArrowConversion.loadSerializedRecordBatch(
-        currentRoot,
-        currentLoader,
-        recordBatch.getSerializedRecordBatch().newInput(),
-        currentAlloc);
-    currentIterator.reset();
-    hasLoadedBatch = true;
+    try {
+      ArrowConversion.loadSerializedRecordBatch(
+          currentRoot,
+          currentLoader,
+          recordBatch.getSerializedRecordBatch().newInput(),
+          currentAlloc);
+      currentIterator.reset();
+      hasLoadedBatch = true;
+    } catch (Throwable t) {
+      rowCount = 0;
+      cleanUp();
+      throw t;
+    }
   }
 
   @Override
