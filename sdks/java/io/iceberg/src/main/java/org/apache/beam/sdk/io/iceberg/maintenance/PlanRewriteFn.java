@@ -280,9 +280,10 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     }
     if (estimate > heap) {
       LOG.warn(
-          "{}the commit may need about {} of heap, and this worker has {}. This rewrite may run into memory issues"
-              + " at commit time. Split the run into at  least {} with a partition filter or max-files-to-rewrite,"
-              + " or give planning and the commit more memory.",
+          "{}the commit may need about {} of heap, and this worker has {}. This rewrite may run"
+              + " into memory issues at commit time. Split the run into at least {} with a"
+              + " partition filter or max-files-to-rewrite, or give planning and the commit more"
+              + " memory.",
           prefix,
           size(estimate),
           size(heap),
