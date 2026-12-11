@@ -65,6 +65,7 @@ from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.sql import SqlTransform
 from apache_beam.transforms.userstate import CombiningValueStateSpec
 from apache_beam.transforms.util import LogElements
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.typehints import schemas
 from datetime import datetime
@@ -416,7 +417,7 @@ class AvroBase(object):
             equal_to([(
                 decimal.Decimal('12.34'),
                 timedelta(days=1, milliseconds=5),
-                local_ts,
+                DateTime.from_datetime(local_ts),
                 time(1, 2, 3, 4),
                 1234567890123,
                 42,

@@ -67,6 +67,7 @@ from apache_beam.io.iobase import Read
 from apache_beam.portability.api import schema_pb2
 from apache_beam.transforms import PTransform
 from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
 __all__ = [
@@ -579,6 +580,8 @@ _AvroSchemaType = Union[str, list, dict]
 AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES = {
     'long-timestamp-millis': Timestamp,
     'long-timestamp-micros': Timestamp,
+    'long-local-timestamp-millis': DateTime,
+    'long-local-timestamp-micros': DateTime,
     'int-date': datetime.date,
     'bytes-decimal': decimal.Decimal,
     'fixed-decimal': decimal.Decimal,
@@ -620,8 +623,8 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     return schemas.typing_to_runner_api(
         AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES[logical_key])
   elif logical_key in fastavro.read.LOGICAL_READERS:
-    # Other logical types fastavro decodes (time-*, local-timestamp-*,
-    # fixed-duration) give Python objects that have no matching Beam type.
+    # Other logical types fastavro decodes (time-*, fixed-duration) give
+    # Python objects that have no matching Beam type.
     # Unregistered or mismatched ones stay raw and keep their primitive type.
     return schemas.typing_to_runner_api(Any)
   elif type_name in AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES:
@@ -717,6 +720,9 @@ def avro_value_to_beam_value(
                                       schemas.ParameterizedTimestamp.urn()):
       return lambda value: (
           value if value is None else Timestamp.from_utc_datetime(value))
+    if beam_type.logical_type.urn == schemas.DateTimeLogicalType.urn():
+      return lambda value: (
+          value if value is None else DateTime.from_datetime(value))
     return lambda value: value
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
