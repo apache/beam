@@ -232,10 +232,10 @@ progress:
 				progTick.Stop()
 				continue progress
 			}
-			index, unknownIDs := j.ContributeTentativeMetrics(resp)
+			index, unknownIDs := j.ContributeTentativeMetrics(wk.ID, resp)
 			if len(unknownIDs) > 0 {
 				md := wk.MonitoringMetadata(ctx, unknownIDs)
-				j.AddMetricShortIDs(md)
+				j.AddMetricShortIDs(wk.ID, md)
 			}
 			slog.Debug("progress report", "bundle", rb, "index", index, "prevIndex", previousIndex)
 
@@ -312,12 +312,14 @@ progress:
 	// Tentative Data is ready, commit it to the main datastore.
 	slog.Debug("Execute: committing data", "bundle", rb, slog.Any("outputsWithData", maps.Keys(b.OutputData.Raw)), slog.Any("outputs", maps.Keys(s.OutputsToCoders)))
 
-	// Tally metrics immeadiately so they're available before
+	// Tally metrics immediately so they're available before
 	// pipeline termination.
-	unknownIDs := j.ContributeFinalMetrics(resp)
-	if len(unknownIDs) > 0 {
-		md := wk.MonitoringMetadata(ctx, unknownIDs)
-		j.AddMetricShortIDs(md)
+	if wk != nil {
+		unknownIDs := j.ContributeFinalMetrics(wk.ID, resp)
+		if len(unknownIDs) > 0 {
+			md := wk.MonitoringMetadata(ctx, unknownIDs)
+			j.AddMetricShortIDs(wk.ID, md)
+		}
 	}
 
 	// ProcessContinuation residuals are rescheduled after the specified delay.

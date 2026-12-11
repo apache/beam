@@ -574,48 +574,53 @@ func (k apiRequestLatenciesKey) Labels() map[string]string {
 	}
 }
 
+type shortIDKey struct {
+	workerID, shortID string
+}
+
 type metricsStore struct {
 	mu     sync.Mutex
 	accums [2]map[metricKey]metricAccumulator
 
-	shortIDsToKeys      map[string]metricKey
-	unprocessedPayloads [2]map[string][][]byte
+	shortIDsToKeys      map[shortIDKey]metricKey
+	unprocessedPayloads [2]map[shortIDKey][][]byte
 }
 
-func (m *metricsStore) AddShortIDs(resp *fnpb.MonitoringInfosMetadataResponse) {
+func (m *metricsStore) AddShortIDs(workerID string, resp *fnpb.MonitoringInfosMetadataResponse) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.shortIDsToKeys == nil {
-		m.shortIDsToKeys = map[string]metricKey{}
+		m.shortIDsToKeys = map[shortIDKey]metricKey{}
 	}
 
 	mis := resp.GetMonitoringInfo()
 	for short, mi := range mis {
-		if _, ok := m.shortIDsToKeys[short]; ok {
+		sk := shortIDKey{workerID: workerID, shortID: short}
+		if _, ok := m.shortIDsToKeys[sk]; ok {
 			continue
 		}
 		urn := mi.GetUrn()
 		ops, ok := mUrn2Ops[urn]
 		if !ok {
-			slog.Debug("unknown metrics urn", slog.String("shortID", short), slog.String("urn", urn), slog.String("type", mi.Type))
+			slog.Debug("unknown metrics urn", slog.String("workerID", workerID), slog.String("shortID", short), slog.String("urn", urn), slog.String("type", mi.Type))
 			for d := range m.unprocessedPayloads {
-				delete(m.unprocessedPayloads[d], short)
+				delete(m.unprocessedPayloads[d], sk)
 			}
 			continue
 		}
-		m.shortIDsToKeys[short] = ops.keyFn(urn, mi.GetLabels())
+		m.shortIDsToKeys[sk] = ops.keyFn(urn, mi.GetLabels())
 	}
 	for d, unprocessed := range m.unprocessedPayloads {
-		for short, payloads := range unprocessed {
-			key, ok := m.shortIDsToKeys[short]
+		for sk, payloads := range unprocessed {
+			key, ok := m.shortIDsToKeys[sk]
 			if !ok {
 				continue
 			}
 			for _, payload := range payloads {
 				m.accumulatePayload(durability(d), key, payload)
 			}
-			delete(unprocessed, short)
+			delete(unprocessed, sk)
 		}
 	}
 }
@@ -641,23 +646,24 @@ func (m *metricsStore) accumulatePayload(d durability, key metricKey, payload []
 	return a, true
 }
 
-func (m *metricsStore) contributeMetrics(d durability, mdata map[string][]byte) (map[string]int64, []string) {
+func (m *metricsStore) contributeMetrics(d durability, workerID string, mdata map[string][]byte) (map[string]int64, []string) {
 	var index, totalCount int64
 	if m.unprocessedPayloads[d] == nil {
-		m.unprocessedPayloads[d] = map[string][][]byte{}
+		m.unprocessedPayloads[d] = map[shortIDKey][][]byte{}
 	}
 	var missingShortIDs []string
 	for short, payload := range mdata {
-		key, ok := m.shortIDsToKeys[short]
+		sk := shortIDKey{workerID: workerID, shortID: short}
+		key, ok := m.shortIDsToKeys[sk]
 		if !ok {
 			missingShortIDs = append(missingShortIDs, short)
 			copied := bytes.Clone(payload)
 			switch d {
 			case committed:
-				m.unprocessedPayloads[d][short] = append(m.unprocessedPayloads[d][short], copied)
+				m.unprocessedPayloads[d][sk] = append(m.unprocessedPayloads[d][sk], copied)
 			case tentative:
 				// Progress updates send snapshots, so keep only the latest payload.
-				m.unprocessedPayloads[d][short] = [][]byte{copied}
+				m.unprocessedPayloads[d][sk] = [][]byte{copied}
 			}
 			continue
 		}
@@ -678,16 +684,16 @@ func (m *metricsStore) contributeMetrics(d durability, mdata map[string][]byte) 
 	}, missingShortIDs
 }
 
-func (m *metricsStore) ContributeTentativeMetrics(payloads *fnpb.ProcessBundleProgressResponse) (map[string]int64, []string) {
+func (m *metricsStore) ContributeTentativeMetrics(workerID string, payloads *fnpb.ProcessBundleProgressResponse) (map[string]int64, []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.contributeMetrics(tentative, payloads.GetMonitoringData())
+	return m.contributeMetrics(tentative, workerID, payloads.GetMonitoringData())
 }
 
-func (m *metricsStore) ContributeFinalMetrics(payloads *fnpb.ProcessBundleResponse) []string {
+func (m *metricsStore) ContributeFinalMetrics(workerID string, payloads *fnpb.ProcessBundleResponse) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, unknownIDs := m.contributeMetrics(committed, payloads.GetMonitoringData())
+	_, unknownIDs := m.contributeMetrics(committed, workerID, payloads.GetMonitoringData())
 	return unknownIDs
 }
 
