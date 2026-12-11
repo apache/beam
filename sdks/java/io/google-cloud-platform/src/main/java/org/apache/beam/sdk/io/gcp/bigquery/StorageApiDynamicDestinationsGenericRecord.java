@@ -71,6 +71,15 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
     final Schema avroSchema;
     final Descriptor descriptor;
     final @javax.annotation.Nullable Descriptor cdcDescriptor;
+    final StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
+        directCdcSerializer;
+    private volatile StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
+        cachedRecordSerializer;
+    private volatile StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
+        cachedCdcRecordSerializer;
+    private volatile org.apache.avro.@Nullable Schema incompatibleRecordSchema;
+    private volatile org.apache.avro.@Nullable Schema incompatibleCdcRecordSchema;
 
     GenericRecordConverter(DestinationT destination) throws Exception {
       avroSchema = schemaFactory.apply(getSchema(destination));
@@ -79,11 +88,18 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
 
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, false);
+      this.directSerializer =
+          StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
+              avroSchema, descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, true);
+        this.directCdcSerializer =
+            StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
+                avroSchema, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        this.directCdcSerializer = null;
       }
     }
 
@@ -91,29 +107,80 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
     public void updateSchemaFromTable() throws IOException, InterruptedException {}
 
     @Override
+    @SuppressWarnings("ReferenceEquality")
     public StorageApiWritePayload toMessage(
         T element,
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    @SuppressWarnings("ReferenceEquality")
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        org.joda.time.@Nullable Instant timestamp)
+        throws Exception {
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
+      StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer serializerToUse =
+          directSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        serializerToUse = Preconditions.checkStateNotNull(directCdcSerializer);
       }
-      Message msg =
-          AvroGenericRecordToStorageApiProto.messageFromGenericRecord(
-              descriptorToUse,
-              toGenericRecord.apply(new AvroWriteRequest<>(element, avroSchema)),
-              changeType,
-              changeSequenceNum);
+      GenericRecord record = toGenericRecord.apply(new AvroWriteRequest<>(element, avroSchema));
+      org.apache.avro.Schema recSchema = record.getSchema();
+      byte[] payloadBytes;
+      StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer activeSerializer =
+          null;
+      if (serializerToUse.matchesSchema(recSchema)) {
+        activeSerializer = serializerToUse;
+      } else {
+        boolean isCdc = rowMutationInformation != null;
+        StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer cached =
+            isCdc ? cachedCdcRecordSerializer : cachedRecordSerializer;
+        if (cached != null && cached.matchesSchema(recSchema)) {
+          activeSerializer = cached;
+        } else if (recSchema != (isCdc ? incompatibleCdcRecordSchema : incompatibleRecordSchema)) {
+          try {
+            StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer compiled =
+                StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
+                    recSchema, descriptorToUse);
+            if (isCdc) {
+              cachedCdcRecordSerializer = compiled;
+            } else {
+              cachedRecordSerializer = compiled;
+            }
+            activeSerializer = compiled;
+          } catch (RuntimeException e) {
+            if (isCdc) {
+              incompatibleCdcRecordSchema = recSchema;
+            } else {
+              incompatibleRecordSchema = recSchema;
+            }
+          }
+        }
+      }
+      if (activeSerializer != null) {
+        payloadBytes = activeSerializer.serialize(record, changeType, changeSequenceNum);
+      } else {
+        Message msg =
+            AvroGenericRecordToStorageApiProto.messageFromGenericRecord(
+                descriptorToUse, record, changeType, changeSequenceNum);
+        payloadBytes = msg.toByteArray();
+      }
       return StorageApiWritePayload.of(
-          msg.toByteArray(),
+          payloadBytes,
           null,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp);
     }
 
     @Override

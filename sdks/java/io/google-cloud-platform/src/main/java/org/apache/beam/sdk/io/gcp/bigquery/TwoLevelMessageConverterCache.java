@@ -20,12 +20,14 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.Serializable;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDynamicDestinations.MessageConverter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A cache for {@link MessageConverter} objects.
@@ -42,6 +44,8 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
     this.operationName = operationName;
   }
 
+  private static final AtomicLong CACHE_GENERATION = new AtomicLong();
+
   // Cache MessageConverters since creating them can be expensive. Cache is keyed by transform name
   // and the destination.
   private static final Cache<KV<String, ?>, MessageConverter<?>> CACHED_MESSAGE_CONVERTERS =
@@ -55,7 +59,14 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
   private final Cache<DestinationT, MessageConverter<ElementT>> localMessageConverters =
       CacheBuilder.newBuilder().expireAfterAccess(java.time.Duration.ofMinutes(15)).build();
 
+  // 1-entry fast path for the overwhelmingly common single/static-destination case (DoFn instances
+  // execute processElement single-threaded).
+  private transient @Nullable DestinationT lastDestination;
+  private transient @Nullable MessageConverter<ElementT> lastConverter;
+  private transient long lastGeneration = -1L;
+
   static void clear() {
+    CACHE_GENERATION.incrementAndGet();
     CACHED_MESSAGE_CONVERTERS.invalidateAll();
   }
 
@@ -66,16 +77,30 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       DatasetService datasetService,
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
+    long gen = CACHE_GENERATION.get();
+    MessageConverter<ElementT> cached = lastConverter;
+    DestinationT cachedDest = lastDestination;
+    if (cached != null
+        && lastGeneration == gen
+        && cachedDest != null
+        && (cachedDest == destination || cachedDest.equals(destination))) {
+      return cached;
+    }
     // Lookup first in the local cache, and fall back to the static cache if necessary.
-    return localMessageConverters.get(
-        destination,
-        () ->
-            (MessageConverter<ElementT>)
-                CACHED_MESSAGE_CONVERTERS.get(
-                    KV.of(operationName, destination),
-                    () ->
-                        dynamicDestinations.getMessageConverter(
-                            destination, pipelineOptions, datasetService, writeStreamService)));
+    MessageConverter<ElementT> result =
+        localMessageConverters.get(
+            destination,
+            () ->
+                (MessageConverter<ElementT>)
+                    CACHED_MESSAGE_CONVERTERS.get(
+                        KV.of(operationName, destination),
+                        () ->
+                            dynamicDestinations.getMessageConverter(
+                                destination, pipelineOptions, datasetService, writeStreamService)));
+    lastDestination = destination;
+    lastConverter = result;
+    lastGeneration = gen;
+    return result;
   }
 
   public KV<String, ShardedKey<?>> getAppendClientKey(ShardedKey<DestinationT> shardedKey) {

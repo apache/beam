@@ -65,6 +65,15 @@ public abstract class StorageApiWritePayload {
   static StorageApiWritePayload of(
       byte[] payload, @Nullable TableRow unknownFields, @Nullable TableRow failsafeTableRow)
       throws IOException {
+    return of(payload, unknownFields, failsafeTableRow, null);
+  }
+
+  static StorageApiWritePayload of(
+      byte[] payload,
+      @Nullable TableRow unknownFields,
+      @Nullable TableRow failsafeTableRow,
+      @Nullable Instant timestamp)
+      throws IOException {
     @Nullable byte[] unknownFieldsPayload = null;
     if (unknownFields != null) {
       unknownFieldsPayload = CoderUtils.encodeToByteArray(TableRowJsonCoder.of(), unknownFields);
@@ -78,7 +87,7 @@ public abstract class StorageApiWritePayload {
         .setPayload(payload)
         .setUnknownFieldsPayload(unknownFieldsPayload)
         .setFailsafeTableRowPayload(failsafeTableRowPayload)
-        .setTimestamp(null)
+        .setTimestamp(timestamp)
         .build();
   }
 
