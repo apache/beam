@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.Serializable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDynamicDestinations.MessageConverter;
@@ -45,6 +46,7 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
   }
 
   private static final AtomicLong CACHE_GENERATION = new AtomicLong();
+  private static final long FAST_CACHE_TTL_NANOS = TimeUnit.MINUTES.toNanos(5);
 
   // Cache MessageConverters since creating them can be expensive. Cache is keyed by transform name
   // and the destination.
@@ -59,11 +61,26 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
   private final Cache<DestinationT, MessageConverter<ElementT>> localMessageConverters =
       CacheBuilder.newBuilder().expireAfterAccess(java.time.Duration.ofMinutes(15)).build();
 
-  // 1-entry fast path for the overwhelmingly common single/static-destination case (DoFn instances
-  // execute processElement single-threaded).
-  private transient @Nullable DestinationT lastDestination;
-  private transient @Nullable MessageConverter<ElementT> lastConverter;
-  private transient long lastGeneration = -1L;
+  private static final class LastEntry<DestT, ElemT> {
+    final DestT destination;
+    final MessageConverter<ElemT> converter;
+    final long generation;
+    final long expireNanos;
+
+    LastEntry(
+        DestT destination, MessageConverter<ElemT> converter, long generation, long expireNanos) {
+      this.destination = destination;
+      this.converter = converter;
+      this.generation = generation;
+      this.expireNanos = expireNanos;
+    }
+  }
+
+  // 1-entry fast path for the overwhelmingly common single/static-destination case, bounded by a
+  // 5-minute TTL so Guava's 15-minute expireAfterAccess caches stay refreshed and clear() is
+  // respected cleanly.
+  private transient volatile @Nullable LastEntry<DestinationT, ElementT> lastEntry;
+  private transient volatile long localGeneration = 0L;
 
   static void clear() {
     CACHE_GENERATION.incrementAndGet();
@@ -78,13 +95,17 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
     long gen = CACHE_GENERATION.get();
-    MessageConverter<ElementT> cached = lastConverter;
-    DestinationT cachedDest = lastDestination;
-    if (cached != null
-        && lastGeneration == gen
-        && cachedDest != null
-        && (cachedDest == destination || cachedDest.equals(destination))) {
-      return cached;
+    long now = System.nanoTime();
+    @Nullable LastEntry<DestinationT, ElementT> entry = lastEntry;
+    if (entry != null
+        && entry.generation == gen
+        && now - entry.expireNanos < 0L
+        && (entry.destination == destination || entry.destination.equals(destination))) {
+      return entry.converter;
+    }
+    if (localGeneration != gen) {
+      localMessageConverters.invalidateAll();
+      localGeneration = gen;
     }
     // Lookup first in the local cache, and fall back to the static cache if necessary.
     MessageConverter<ElementT> result =
@@ -97,9 +118,7 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
                         () ->
                             dynamicDestinations.getMessageConverter(
                                 destination, pipelineOptions, datasetService, writeStreamService)));
-    lastDestination = destination;
-    lastConverter = result;
-    lastGeneration = gen;
+    lastEntry = new LastEntry<>(destination, result, gen, now + FAST_CACHE_TTL_NANOS);
     return result;
   }
 

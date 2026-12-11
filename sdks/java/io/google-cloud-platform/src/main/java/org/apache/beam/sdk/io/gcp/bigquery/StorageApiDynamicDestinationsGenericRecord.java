@@ -19,10 +19,13 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Message;
 import java.io.IOException;
+import java.util.Optional;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
@@ -74,12 +77,13 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
     final StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer directSerializer;
     final StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
         directCdcSerializer;
-    private volatile StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
-        cachedRecordSerializer;
-    private volatile StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer
-        cachedCdcRecordSerializer;
-    private volatile org.apache.avro.@Nullable Schema incompatibleRecordSchema;
-    private volatile org.apache.avro.@Nullable Schema incompatibleCdcRecordSchema;
+    // Bounded identity-keyed cache for dynamic per-record schemas that differ from avroSchema.
+    private final Cache<
+            Schema, Optional<StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer>>
+        dynamicSerializers = CacheBuilder.newBuilder().weakKeys().maximumSize(16).build();
+    private final @Nullable
+        Cache<Schema, Optional<StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer>>
+        dynamicCdcSerializers;
 
     GenericRecordConverter(DestinationT destination) throws Exception {
       avroSchema = schemaFactory.apply(getSchema(destination));
@@ -97,9 +101,11 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
         this.directCdcSerializer =
             StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
                 avroSchema, cdcDescriptor);
+        this.dynamicCdcSerializers = CacheBuilder.newBuilder().weakKeys().maximumSize(16).build();
       } else {
         cdcDescriptor = null;
         this.directCdcSerializer = null;
+        this.dynamicCdcSerializers = null;
       }
     }
 
@@ -143,30 +149,25 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
       if (serializerToUse.matchesSchema(recSchema)) {
         activeSerializer = serializerToUse;
       } else {
-        boolean isCdc = rowMutationInformation != null;
-        StorageApiDirectProtoSerializer.@Nullable CompiledGenericRecordSerializer cached =
-            isCdc ? cachedCdcRecordSerializer : cachedRecordSerializer;
-        if (cached != null && cached.matchesSchema(recSchema)) {
-          activeSerializer = cached;
-        } else if (recSchema != (isCdc ? incompatibleCdcRecordSchema : incompatibleRecordSchema)) {
-          try {
-            StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer compiled =
-                StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
-                    recSchema, descriptorToUse);
-            if (isCdc) {
-              cachedCdcRecordSerializer = compiled;
-            } else {
-              cachedRecordSerializer = compiled;
-            }
-            activeSerializer = compiled;
-          } catch (RuntimeException e) {
-            if (isCdc) {
-              incompatibleCdcRecordSchema = recSchema;
-            } else {
-              incompatibleRecordSchema = recSchema;
-            }
-          }
-        }
+        Cache<Schema, Optional<StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer>>
+            cache =
+                rowMutationInformation != null
+                    ? Preconditions.checkStateNotNull(dynamicCdcSerializers)
+                    : dynamicSerializers;
+        final Descriptor targetDescriptor = descriptorToUse;
+        Optional<StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer> cached =
+            cache.get(
+                recSchema,
+                () -> {
+                  try {
+                    return Optional.of(
+                        StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(
+                            recSchema, targetDescriptor));
+                  } catch (RuntimeException e) {
+                    return Optional.empty();
+                  }
+                });
+        activeSerializer = cached.orElse(null);
       }
       if (activeSerializer != null) {
         payloadBytes = activeSerializer.serialize(record, changeType, changeSequenceNum);

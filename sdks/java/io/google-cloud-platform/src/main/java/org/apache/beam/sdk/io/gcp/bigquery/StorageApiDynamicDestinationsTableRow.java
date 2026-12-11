@@ -186,7 +186,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     final TableRowToStorageApiProto.SchemaInformation schemaInformation;
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
-    final StorageApiDirectProtoSerializer.CompiledTableRowSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer directSerializer;
     final StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer directCdcSerializer;
 
     TableRowConverter(
@@ -242,17 +242,20 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
               Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, false);
-      boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
       this.directSerializer =
-          StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
-              schemaInformation, descriptor, ignoreUnknown, autoSchemaUpdates);
+          autoSchemaUpdates
+              ? null
+              : StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+                  schemaInformation, descriptor, ignoreUnknownValues, false);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, true);
         this.directCdcSerializer =
-            StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
-                schemaInformation, cdcDescriptor, ignoreUnknown, autoSchemaUpdates);
+            autoSchemaUpdates
+                ? null
+                : StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+                    schemaInformation, cdcDescriptor, ignoreUnknownValues, false);
       } else {
         cdcDescriptor = null;
         this.directCdcSerializer = null;
@@ -307,16 +310,17 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
-      StorageApiDirectProtoSerializer.CompiledTableRowSerializer serializerToUse = directSerializer;
+      StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer serializerToUse =
+          directSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
-        serializerToUse = Preconditions.checkStateNotNull(directCdcSerializer);
+        serializerToUse = directCdcSerializer;
       }
       // Fast path: direct CodedOutputStream serialization when autoSchemaUpdates is off,
       // ErrorCollector is DONT_COLLECT, and the TableRow uses map representation (not cell list f).
-      if (!autoSchemaUpdates
+      if (serializerToUse != null
           && collectedExceptions == TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT
           && !(tableRow.get("f") instanceof java.util.List)) {
         try {
@@ -326,9 +330,9 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
               null,
               formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
               timestamp);
-        } catch (UnsupportedOperationException fallback) {
-          // Nested list-style TableRow inside a struct: fall through to general DynamicMessage
-          // path.
+        } catch (StorageApiDirectProtoSerializer.FallbackToDynamicMessageException fallback) {
+          // Rare edge case (e.g. nested list-style TableRow inside a struct or duplicate
+          // case-colliding keys): fall through to general DynamicMessage path.
         }
       }
       // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into
