@@ -9146,9 +9146,12 @@ that for you. Your &lt;code>@ProcessElement&lt;/code> method should accept a par
 &lt;code>@Element&lt;/code>, which will be populated with the input element. In order to output
 elements, the method can also take a parameter of type &lt;code>OutputReceiver&lt;/code> which
 provides a method for emitting elements. The parameter types must match the input
-and output types of your &lt;code>DoFn&lt;/code> or the framework will raise an error. Note: &lt;code>@Element&lt;/code> and
-&lt;code>OutputReceiver&lt;/code> were introduced in Beam 2.5.0; if using an earlier release of Beam, a
-&lt;code>ProcessContext&lt;/code> parameter should be used instead.&lt;/p>
+and output types of your &lt;code>DoFn&lt;/code> or the framework will raise an error.&lt;/p>
+&lt;p class="language-java">&lt;code>@Element&lt;/code> and &lt;code>OutputReceiver&lt;/code> replace the older &lt;code>ProcessContext&lt;/code> parameter
+(&lt;code>c.element()&lt;/code>, &lt;code>c.output(...)&lt;/code>), which still works. Prefer them: a &lt;code>DoFn&lt;/code> that
+takes only the parameters it uses tells the runner which capabilities it needs,
+while a &lt;code>DoFn&lt;/code> that takes a &lt;code>ProcessContext&lt;/code> may use any of them, so the runner
+has to assume that it does.&lt;/p>
 &lt;p class="language-py language-typescript">Inside your &lt;code>DoFn&lt;/code> subclass, you&amp;rsquo;ll write a method &lt;code>process&lt;/code> where you provide
 the actual processing logic. You don&amp;rsquo;t need to manually extract the elements
 from the input collection; the Beam SDKs handle that for you. Your &lt;code>process&lt;/code> method
@@ -11607,6 +11610,12 @@ Other emitters output to their own PCollections in their defined parameter order
 first map a field to an iterable type and then follow this transform with an
 &lt;code>Explode&lt;/code> transform that will emit multiple values, one per value of the
 exploded field.&lt;/p>
+&lt;p class="language-java">To emit to tagged outputs, add a &lt;code>MultiOutputReceiver&lt;/code> parameter to your
+&lt;code>@ProcessElement&lt;/code> method and call &lt;code>get(tag).output(...)&lt;/code> on it, as in the example
+below. Prefer it over the older &lt;code>ProcessContext.output(TupleTag, T)&lt;/code> for the same
+reason as &lt;code>OutputReceiver&lt;/code>: a &lt;code>MultiOutputReceiver&lt;/code> parameter only lets the &lt;code>DoFn&lt;/code>
+emit outputs, while a &lt;code>ProcessContext&lt;/code> parameter gives it every capability, so the
+runner has to assume that it uses them all.&lt;/p>
 &lt;div class='language-java snippet'>
 &lt;div class="notebook-skip code-snippet">
 &lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">

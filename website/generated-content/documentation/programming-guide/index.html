@@ -658,9 +658,11 @@ that for you. Your <code>@ProcessElement</code> method should accept a parameter
 <code>@Element</code>, which will be populated with the input element. In order to output
 elements, the method can also take a parameter of type <code>OutputReceiver</code> which
 provides a method for emitting elements. The parameter types must match the input
-and output types of your <code>DoFn</code> or the framework will raise an error. Note: <code>@Element</code> and
-<code>OutputReceiver</code> were introduced in Beam 2.5.0; if using an earlier release of Beam, a
-<code>ProcessContext</code> parameter should be used instead.</p><p class="language-py language-typescript">Inside your <code>DoFn</code> subclass, you&rsquo;ll write a method <code>process</code> where you provide
+and output types of your <code>DoFn</code> or the framework will raise an error.</p><p class=language-java><code>@Element</code> and <code>OutputReceiver</code> replace the older <code>ProcessContext</code> parameter
+(<code>c.element()</code>, <code>c.output(...)</code>), which still works. Prefer them: a <code>DoFn</code> that
+takes only the parameters it uses tells the runner which capabilities it needs,
+while a <code>DoFn</code> that takes a <code>ProcessContext</code> may use any of them, so the runner
+has to assume that it does.</p><p class="language-py language-typescript">Inside your <code>DoFn</code> subclass, you&rsquo;ll write a method <code>process</code> where you provide
 the actual processing logic. You don&rsquo;t need to manually extract the elements
 from the input collection; the Beam SDKs handle that for you. Your <code>process</code> method
 should accept an argument <code>element</code>, which is the input element, and return an
@@ -2196,7 +2198,12 @@ The standard return is always the first PCollection returned from beam.ParDo.
 Other emitters output to their own PCollections in their defined parameter order.</p><p class=language-yaml><code>MapToFields</code> is always one-to-one. To perform a one-to-many mapping one can
 first map a field to an iterable type and then follow this transform with an
 <code>Explode</code> transform that will emit multiple values, one per value of the
-exploded field.</p><div class='language-java snippet'><div class="notebook-skip code-snippet"><a class=copy type=button data-bs-toggle=tooltip data-bs-placement=bottom title="Copy to clipboard"><img src=/images/copy-icon.svg></a><div class=highlight><pre tabindex=0 class=chroma><code class=language-java data-lang=java><span class=line><span class=cl><span class=c1>// Inside your ParDo&#39;s DoFn, you can emit an element to a specific output PCollection by providing a
+exploded field.</p><p class=language-java>To emit to tagged outputs, add a <code>MultiOutputReceiver</code> parameter to your
+<code>@ProcessElement</code> method and call <code>get(tag).output(...)</code> on it, as in the example
+below. Prefer it over the older <code>ProcessContext.output(TupleTag, T)</code> for the same
+reason as <code>OutputReceiver</code>: a <code>MultiOutputReceiver</code> parameter only lets the <code>DoFn</code>
+emit outputs, while a <code>ProcessContext</code> parameter gives it every capability, so the
+runner has to assume that it uses them all.</p><div class='language-java snippet'><div class="notebook-skip code-snippet"><a class=copy type=button data-bs-toggle=tooltip data-bs-placement=bottom title="Copy to clipboard"><img src=/images/copy-icon.svg></a><div class=highlight><pre tabindex=0 class=chroma><code class=language-java data-lang=java><span class=line><span class=cl><span class=c1>// Inside your ParDo&#39;s DoFn, you can emit an element to a specific output PCollection by providing a
 </span></span></span><span class=line><span class=cl><span class=c1>// MultiOutputReceiver to your process method, and passing in the appropriate TupleTag to obtain an OutputReceiver.
 </span></span></span><span class=line><span class=cl><span class=c1>// After your ParDo, extract the resulting output PCollections from the returned PCollectionTuple.
 </span></span></span><span class=line><span class=cl><span class=c1>// Based on the previous example, this shows the DoFn emitting to the main output and two additional outputs.
