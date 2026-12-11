@@ -17,9 +17,12 @@
  */
 package org.apache.beam.sdk.extensions.avro.schemas.utils;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.base.CaseFormat;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -31,14 +34,13 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import net.bytebuddy.description.type.TypeDescription.ForLoadedType;
@@ -80,6 +82,7 @@ import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -99,11 +102,6 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNullIf;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -246,17 +244,38 @@ public class AvroUtils {
     TypeWithNullability(org.apache.avro.Schema avroSchema) {
       if (avroSchema.getType() == org.apache.avro.Schema.Type.UNION) {
         List<org.apache.avro.Schema> types = avroSchema.getTypes();
+        int size = types.size();
+        // Fast path for the common 2-branch nullable Avro union: ["null", T] or [T, "null"].
+        if (size == 2) {
+          org.apache.avro.Schema first = types.get(0);
+          org.apache.avro.Schema second = types.get(1);
+          boolean firstNull = first.getType() == org.apache.avro.Schema.Type.NULL;
+          boolean secondNull = second.getType() == org.apache.avro.Schema.Type.NULL;
+          if (firstNull && !secondNull) {
+            type = second;
+            nullable = true;
+            return;
+          } else if (secondNull && !firstNull) {
+            type = first;
+            nullable = true;
+            return;
+          } else {
+            type = avroSchema;
+            nullable = false;
+            return;
+          }
+        }
 
-        // optional fields in AVRO have form of:
-        // {"name": "foo", "type": ["null", "something"]}
+        // General path for 0/1/3+ branch unions without allocating a stream pipeline.
+        List<org.apache.avro.Schema> nonNullTypes = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+          org.apache.avro.Schema branch = types.get(i);
+          if (branch.getType() != org.apache.avro.Schema.Type.NULL) {
+            nonNullTypes.add(branch);
+          }
+        }
 
-        // don't need recursion because nested unions aren't supported in AVRO
-        List<org.apache.avro.Schema> nonNullTypes =
-            types.stream()
-                .filter(x -> x.getType() != org.apache.avro.Schema.Type.NULL)
-                .collect(Collectors.toList());
-
-        if (nonNullTypes.size() == types.size() || nonNullTypes.isEmpty()) {
+        if (nonNullTypes.size() == size || nonNullTypes.isEmpty()) {
           // union without `null` or all 'null' union, keep as is.
           type = avroSchema;
           nullable = false;
@@ -814,15 +833,39 @@ public class AvroUtils {
   }
 
   private static class RowToGenericRecordFn implements SerializableFunction<Row, GenericRecord> {
+    private static final class CachedAvroSchema {
+      final Schema beamSchema;
+      final org.apache.avro.Schema avroSchema;
+
+      CachedAvroSchema(Schema beamSchema, org.apache.avro.Schema avroSchema) {
+        this.beamSchema = beamSchema;
+        this.avroSchema = avroSchema;
+      }
+    }
+
     private transient org.apache.avro.@Nullable Schema avroSchema;
+    private transient volatile @Nullable CachedAvroSchema cachedInferred;
 
     RowToGenericRecordFn(org.apache.avro.@Nullable Schema avroSchema) {
       this.avroSchema = avroSchema;
     }
 
     @Override
+    @SuppressWarnings("ReferenceEquality")
     public GenericRecord apply(Row input) {
-      return toGenericRecord(input, avroSchema);
+      org.apache.avro.Schema targetSchema = avroSchema;
+      if (targetSchema == null) {
+        Schema beamSchema = input.getSchema();
+        CachedAvroSchema cached = cachedInferred;
+        if (cached != null
+            && (cached.beamSchema == beamSchema || cached.beamSchema.equals(beamSchema))) {
+          targetSchema = cached.avroSchema;
+        } else {
+          targetSchema = toAvroSchema(beamSchema);
+          cachedInferred = new CachedAvroSchema(beamSchema, targetSchema);
+        }
+      }
+      return toGenericRecord(input, targetSchema);
     }
 
     @Override
@@ -1225,6 +1268,10 @@ public class AvroUtils {
           baseType =
               LogicalTypes.timeMillis()
                   .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT));
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          baseType =
+              LogicalTypes.timeMicros()
+                  .addToSchema(org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG));
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           baseType =
               LogicalTypes.timestampMicros()
@@ -1235,6 +1282,12 @@ public class AvroUtils {
             throw new RuntimeException(
                 "Timestamp logical type precision not supported:" + precision);
           }
+          baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
+          baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
+        } else if (NanosInstant.IDENTIFIER.equals(identifier)) {
+          // NanosInstant carries nanosecond values like Timestamp.NANOS, but has no
+          // precision argument. Avro has no timestamp-nanos logical type before 1.12,
+          // so the logical type is recorded as a schema property, as for Timestamp.NANOS.
           baseType = org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG);
           baseType.addProp("logicalType", TIMESTAMP_NANOS_LOGICAL_TYPE);
         } else {
@@ -1272,16 +1325,10 @@ public class AvroUtils {
     return fieldType.getNullable() ? ReflectData.makeNullable(baseType) : baseType;
   }
 
-  private static final Map<org.apache.avro.Schema, Function<Number, ? extends Number>>
-      NUMERIC_CONVERTERS =
-          ImmutableMap.of(
-              org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT), Number::intValue,
-              org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG), Number::longValue,
-              org.apache.avro.Schema.create(org.apache.avro.Schema.Type.FLOAT), Number::floatValue,
-              org.apache.avro.Schema.create(org.apache.avro.Schema.Type.DOUBLE),
-                  Number::doubleValue);
+  private static final Conversions.DecimalConversion DECIMAL_CONVERSION =
+      new Conversions.DecimalConversion();
 
-  /** Convert a value from Beam Row to a vlue used for Avro GenericRecord. */
+  /** Convert a value from Beam Row to a value used for Avro GenericRecord. */
   private static @Nullable Object genericFromBeamField(
       FieldType fieldType, org.apache.avro.Schema avroSchema, @Nullable Object value) {
     TypeWithNullability typeWithNullability = new TypeWithNullability(avroSchema);
@@ -1298,8 +1345,22 @@ public class AvroUtils {
       return value;
     }
 
-    if (NUMERIC_CONVERTERS.containsKey(typeWithNullability.type)) {
-      return NUMERIC_CONVERTERS.get(typeWithNullability.type).apply((Number) value);
+    org.apache.avro.Schema unwrapped = typeWithNullability.type;
+    if (value instanceof Number
+        && unwrapped.getLogicalType() == null
+        && unwrapped.getProp("logicalType") == null) {
+      switch (unwrapped.getType()) {
+        case INT:
+          return value instanceof Integer ? value : ((Number) value).intValue();
+        case LONG:
+          return value instanceof Long ? value : ((Number) value).longValue();
+        case FLOAT:
+          return value instanceof Float ? value : ((Number) value).floatValue();
+        case DOUBLE:
+          return value instanceof Double ? value : ((Number) value).doubleValue();
+        default:
+          break;
+      }
     }
 
     // TODO: should we use Avro Schema as the source-of-truth in general?
@@ -1320,7 +1381,7 @@ public class AvroUtils {
         BigDecimal decimal = (BigDecimal) value;
         LogicalType logicalType = typeWithNullability.type.getLogicalType();
         @SuppressWarnings("nullness")
-        ByteBuffer result = new Conversions.DecimalConversion().toBytes(decimal, null, logicalType);
+        ByteBuffer result = DECIMAL_CONVERSION.toBytes(decimal, null, logicalType);
         return result;
 
       case DATETIME:
@@ -1388,17 +1449,24 @@ public class AvroUtils {
           return (int) ((java.time.LocalDate) value).toEpochDay();
         } else if ("TIME".equals(identifier)) {
           return (int) ((Instant) value).getMillis();
+        } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+          return TimeUnit.NANOSECONDS.toMicros(((java.time.LocalTime) value).toNanoOfDay());
         } else if (SqlTypes.TIMESTAMP.getIdentifier().equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
           return TimeUnit.SECONDS.toMicros(instant.getEpochSecond())
               + TimeUnit.NANOSECONDS.toMicros(instant.getNano());
-        } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+        } else if (Timestamp.IDENTIFIER.equals(identifier)
+            || NanosInstant.IDENTIFIER.equals(identifier)) {
           java.time.Instant instant = (java.time.Instant) value;
-          // Use BigInteger to work around long overflows so that epochNanos = Long.MIN_VALUE can be
-          // supported. Instant always stores nanos as positive adjustment so the math will silently
-          // overflow with regular int64.
-          BigInteger epochSeconds = BigInteger.valueOf(instant.getEpochSecond());
-          BigInteger nanosOfSecond = BigInteger.valueOf(instant.getNano());
+          long secs = instant.getEpochSecond();
+          int nanos = instant.getNano();
+          // Fast path covering year ~1678 to ~2262 without BigInteger allocation.
+          if (secs > -9_223_372_036L && secs < 9_223_372_036L) {
+            return secs * 1_000_000_000L + nanos;
+          }
+          // Boundary fallback so epochNanos == Long.MIN_VALUE stays exact and overflows throw.
+          BigInteger epochSeconds = BigInteger.valueOf(secs);
+          BigInteger nanosOfSecond = BigInteger.valueOf(nanos);
           BigInteger epochNanos =
               epochSeconds.multiply(BigInteger.valueOf(1_000_000_000L)).add(nanosOfSecond);
           return epochNanos.longValueExact();
@@ -1410,7 +1478,9 @@ public class AvroUtils {
       case ITERABLE:
         Iterable iterable = (Iterable) value;
         List<@Nullable Object> translatedArray =
-            Lists.newArrayListWithExpectedSize(Iterables.size(iterable));
+            iterable instanceof Collection
+                ? new ArrayList<>(((Collection<?>) iterable).size())
+                : new ArrayList<>();
 
         for (Object arrayElement : iterable) {
           translatedArray.add(
@@ -1422,8 +1492,8 @@ public class AvroUtils {
         return translatedArray;
 
       case MAP:
-        Map<Object, @Nullable Object> map = Maps.newHashMap();
         Map<Object, Object> valueMap = (Map<Object, Object>) value;
+        Map<Object, @Nullable Object> map = Maps.newHashMapWithExpectedSize(valueMap.size());
         for (Map.Entry entry : valueMap.entrySet()) {
           Utf8 key = new Utf8((String) checkNotNull(entry.getKey()));
           map.put(
@@ -1445,19 +1515,21 @@ public class AvroUtils {
 
   private static @Nullable Object convertLogicalType(
       @Nonnull Object value,
-      @Nonnull org.apache.avro.Schema avroSchema,
+      @Nonnull TypeWithNullability type,
       @Nonnull FieldType fieldType,
       @Nonnull GenericData genericData) {
-    TypeWithNullability type = new TypeWithNullability(avroSchema);
 
     // TODO: Remove this workaround once Avro is upgraded to 1.12+ where timestamp-nanos
     if (TIMESTAMP_NANOS_LOGICAL_TYPE.equals(type.type.getProp("logicalType"))) {
       if (type.type.getType() == org.apache.avro.Schema.Type.LONG) {
         long nanos = (Long) value;
-        // Check if Beam expects Timestamp logical type
+        // Check if Beam expects a nanosecond timestamp logical type (Timestamp.NANOS
+        // or NanosInstant).
         if (fieldType.getTypeName() == TypeName.LOGICAL_TYPE
-            && org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
-                checkNotNull(fieldType.getLogicalType()).getIdentifier())) {
+            && (org.apache.beam.sdk.schemas.logicaltypes.Timestamp.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier())
+                || NanosInstant.IDENTIFIER.equals(
+                    checkNotNull(fieldType.getLogicalType()).getIdentifier()))) {
           long seconds = Math.floorDiv(nanos, 1_000_000_000L);
           long nanoAdjustment = Math.floorMod(nanos, 1_000_000_000L);
           return java.time.Instant.ofEpochSecond(seconds, nanoAdjustment);
@@ -1496,6 +1568,12 @@ public class AvroUtils {
       case "time-millis":
         return checkRawType(Integer.class, value, logicalType, rawType, conversion, convertedType);
       case "time-micros":
+        long timeMicros =
+            checkRawType(Long.class, value, logicalType, rawType, conversion, convertedType);
+        if (fieldType.isLogicalType(SqlTypes.TIME.getIdentifier())) {
+          return java.time.LocalTime.ofNanoOfDay(TimeUnit.MICROSECONDS.toNanos(timeMicros));
+        }
+        return timeMicros;
       case "timestamp-micros":
       case "local-timestamp-millis":
       case "local-timestamp-micros":
@@ -1514,9 +1592,8 @@ public class AvroUtils {
           ByteBuffer byteBuffer =
               checkRawType(
                   ByteBuffer.class, value, logicalType, rawType, conversion, convertedType);
-          Conversion<BigDecimal> decimalConversion = new Conversions.DecimalConversion();
           BigDecimal bigDecimal =
-              decimalConversion.fromBytes(byteBuffer.duplicate(), type.type, logicalType);
+              DECIMAL_CONVERSION.fromBytes(byteBuffer.duplicate(), type.type, logicalType);
           return convertDecimal(bigDecimal, fieldType);
         }
       case "uuid":
@@ -1544,13 +1621,12 @@ public class AvroUtils {
     if (value == null) {
       return null;
     }
-    Object convertedLogicalType = convertLogicalType(value, avroSchema, fieldType, genericData);
+    TypeWithNullability type = new TypeWithNullability(avroSchema);
+    Object convertedLogicalType = convertLogicalType(value, type, fieldType, genericData);
 
     if (convertedLogicalType != null) {
       return convertedLogicalType;
     }
-
-    TypeWithNullability type = new TypeWithNullability(avroSchema);
 
     switch (type.type.getType()) {
       case FIXED:
@@ -1648,8 +1724,25 @@ public class AvroUtils {
   }
 
   private static Object convertIntStrict(Integer value, FieldType fieldType) {
-    checkTypeName(fieldType.getTypeName(), TypeName.INT32, "int");
-    return value;
+    // toAvroSchema writes BYTE and INT16 fields as Avro ints, so they can be read back into
+    // those types as long as the value fits.
+    switch (fieldType.getTypeName()) {
+      case BYTE:
+        checkArgument(
+            value.intValue() == value.byteValue(),
+            "Can't convert 'int' value %s to BYTE: out of range",
+            value);
+        return value.byteValue();
+      case INT16:
+        checkArgument(
+            value.intValue() == value.shortValue(),
+            "Can't convert 'int' value %s to INT16: out of range",
+            value);
+        return value.shortValue();
+      default:
+        checkTypeName(fieldType.getTypeName(), TypeName.INT32, "int");
+        return value;
+    }
   }
 
   private static Object convertLongStrict(Long value, FieldType fieldType) {
@@ -1663,6 +1756,13 @@ public class AvroUtils {
   }
 
   private static Object convertDateStrict(Integer epochDays, FieldType fieldType) {
+    // toAvroSchema writes SqlTypes.DATE fields, backed by java.time.LocalDate, as Avro dates.
+    if (fieldType.getTypeName() == TypeName.LOGICAL_TYPE
+        && SqlTypes.DATE
+            .getIdentifier()
+            .equals(checkNotNull(fieldType.getLogicalType()).getIdentifier())) {
+      return java.time.LocalDate.ofEpochDay(epochDays);
+    }
     checkTypeName(fieldType.getTypeName(), TypeName.DATETIME, "date");
     return Instant.EPOCH.plus(Duration.standardDays(epochDays));
   }
@@ -1746,7 +1846,7 @@ public class AvroUtils {
           "Can't convert 'string' map keys to " + fieldType.getMapKeyType());
     }
 
-    Map<Object, Object> ret = new HashMap<>();
+    Map<Object, Object> ret = Maps.newHashMapWithExpectedSize(values.size());
 
     for (Map.Entry<CharSequence, Object> value : values.entrySet()) {
       ret.put(
@@ -1776,17 +1876,25 @@ public class AvroUtils {
     return new org.apache.avro.Schema.Parser().parse(schemaJson);
   }
 
+  private static final ClassValue<GenericData> SPECIFIC_MODEL_CACHE =
+      new ClassValue<GenericData>() {
+        @Override
+        protected GenericData computeValue(Class<?> type) {
+          try {
+            return (GenericData) FieldUtils.readStaticField(type, "MODEL$", true);
+          } catch (IllegalAccessException ex) {
+            throw new IllegalArgumentException(
+                "Unable to access MODEL$ field in SpecificRecordBase class", ex);
+          }
+        }
+      };
+
   static GenericData getGenericData(SpecificRecordBase record) {
     try {
       return record.getSpecificData();
     } catch (NoSuchMethodError e) {
-      try {
-        // SpecificRecordBase.getSpecificData() was not available in avro 182
-        return (GenericData) FieldUtils.readStaticField(record.getClass(), "MODEL$", true);
-      } catch (IllegalAccessException ex) {
-        throw new IllegalArgumentException(
-            "Unable to access MODEL$ field in SpecificRecordBase class", ex);
-      }
+      // SpecificRecordBase.getSpecificData() was not available in Avro 1.8.2.
+      return SPECIFIC_MODEL_CACHE.get(record.getClass());
     }
   }
 
@@ -1797,23 +1905,22 @@ public class AvroUtils {
       Object rawType,
       @Nullable Conversion<?> conversion,
       @Nullable Class<?> convertedType) {
-    String msg =
-        String.format(
-            "Value %s of class %s is not a supported type for logical type %s (%s). "
-                + "Underlying avro built-in raw type should be instance of %s. "
-                + "However it is instance of %s and has value %s ."
-                + "Generic data has conversion %s, convertedType %s",
-            value,
-            value.getClass(),
-            logicalType.getName(),
-            logicalType,
-            desiredRawType,
-            rawType.getClass(),
-            rawType,
-            conversion,
-            convertedType);
     if (!desiredRawType.isInstance(rawType)) {
-      throw new IllegalArgumentException(msg);
+      throw new IllegalArgumentException(
+          String.format(
+              "Value %s of class %s is not a supported type for logical type %s (%s). "
+                  + "Underlying avro built-in raw type should be instance of %s. "
+                  + "However it is instance of %s and has value %s ."
+                  + "Generic data has conversion %s, convertedType %s",
+              value,
+              value.getClass(),
+              logicalType.getName(),
+              logicalType,
+              desiredRawType,
+              rawType.getClass(),
+              rawType,
+              conversion,
+              convertedType));
     }
     return (T) rawType;
   }

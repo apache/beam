@@ -23,11 +23,11 @@ import com.google.auto.value.AutoValue;
 import com.google.cloud.ExceptionHandler;
 import com.google.cloud.ExceptionHandler.Interceptor;
 import com.google.cloud.RetryHelper;
+import com.google.common.collect.ImmutableSet;
 import java.io.Serializable;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 /**
  * A class that manages retrying of callables based on the exceptions they throw.

@@ -26,7 +26,9 @@ import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.util.StructLikeUtil;
 import org.apache.iceberg.util.StructProjection;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -40,12 +42,15 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 final class OverlapRange {
   private final Schema recordIdSchema;
   private final StructProjection recordIdProjection;
+  // the PK in Iceberg's internal form (e.g. a date as days since epoch), which idComp expects
+  private final InternalRecordWrapper recordId;
   private final Comparator<StructLike> idComp;
 
   private OverlapRange(
       Schema recordIdSchema, StructProjection recordIdProjection, Comparator<StructLike> idComp) {
     this.recordIdSchema = recordIdSchema;
     this.recordIdProjection = recordIdProjection;
+    this.recordId = new InternalRecordWrapper(recordIdSchema.asStruct());
     this.idComp = idComp;
   }
 
@@ -59,8 +64,9 @@ final class OverlapRange {
         scanConfig.recordIdSchema(), projection, scanConfig.recordIdComparator());
   }
 
-  StructProjection recordIdProjection() {
-    return recordIdProjection;
+  /** The PK of the record last passed to {@link #contains}, in Iceberg's internal form. */
+  StructLike recordId() {
+    return recordId;
   }
 
   Schema recordIdSchema() {
@@ -72,17 +78,21 @@ final class OverlapRange {
     if (beamBound == null) {
       return null;
     }
-    return IcebergUtils.beamRowToIcebergRecord(recordIdSchema, beamBound);
+    // copied, so comparisons don't convert the bound again each time
+    return StructLikeUtil.copy(
+        recordId.copyFor(IcebergUtils.beamRowToIcebergRecord(recordIdSchema, beamBound)));
   }
 
   /**
    * Wraps the record to project its Primary Key, then checks if the PK is within the overlap {@code
-   * [lower, upper]} (inclusive). Can be paired with a subsequent {@link #recordIdProjection()} call
-   * to fetch the PK value.
+   * [lower, upper]} (inclusive). Can be paired with a subsequent {@link #recordId()} call to fetch
+   * the PK value.
    *
-   * <p>Both ends are inclusive because the bounds are Iceberg file statistics (actual min/max PK
-   * values), making the overlap an intersection of two closed ranges. Note the error directions are
-   * not symmetric: being over-inclusive only costs extra buffering, since an unmatched record
+   * <p>Both ends are inclusive because the bounds come from Iceberg file metrics, making the
+   * overlap an intersection of two closed ranges. The metrics may be truncated (a string bound to
+   * 16 characters by default), so a bound need not be an actual PK, but both ends are conservative:
+   * no PK in the file is below the lower bound or above the upper bound. Note the error directions
+   * are not symmetric: being over-inclusive only costs extra buffering, since an unmatched record
    * resolves to the same {@code INSERT} / {@code DELETE} it would have been emitted as, whereas
    * excluding a boundary PK would split a genuine update into a spurious {@code INSERT} + {@code
    * DELETE}.
@@ -90,12 +100,11 @@ final class OverlapRange {
    * <p>If either bound is null, we conservatively assume it falls within the overlap.
    */
   boolean contains(Record rec, @Nullable StructLike lower, @Nullable StructLike upper) {
-    checkStateNotNull(recordIdProjection).wrap(rec);
+    recordId.wrap(checkStateNotNull(recordIdProjection).wrap(rec));
 
     if (lower == null || upper == null) {
       return true;
     }
-    return idComp.compare(recordIdProjection, lower) >= 0
-        && idComp.compare(recordIdProjection, upper) <= 0;
+    return idComp.compare(recordId, lower) >= 0 && idComp.compare(recordId, upper) <= 0;
   }
 }

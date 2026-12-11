@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.io.jms.JmsReadSchemaTransformProvider.ReadConf
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Preconditions;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
@@ -37,7 +38,6 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.joda.time.Duration;
 
 @AutoService(SchemaTransformProvider.class)
