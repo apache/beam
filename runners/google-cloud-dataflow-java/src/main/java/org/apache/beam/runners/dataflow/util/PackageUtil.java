@@ -166,12 +166,12 @@ public class PackageUtil implements Closeable {
     BackOff backoff = BackOffAdapter.toGcpBackOff(BACKOFF_FACTORY.backoff());
 
     while (true) {
-      if (alreadyStaged(attributes)) {
-        LOG.debug("Skipping file already staged: {} at {}", sourceDescription, target);
-        return StagingResult.cached(attributes);
-      }
-
       try {
+        if (alreadyStaged(attributes)) {
+          LOG.debug("Skipping file already staged: {} at {}", sourceDescription, target);
+          return StagingResult.cached(attributes);
+        }
+
         return tryStagePackage(attributes, createOptions);
       } catch (IOException ioException) {
 
