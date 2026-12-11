@@ -116,6 +116,7 @@
 ### API changes
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
+* (Java) JdbcIO schema inference now preserves declared precision and scale for JDBC `DECIMAL` columns using `FixedPrecisionNumeric`, matching `NUMERIC`. Previously these columns inferred plain `DECIMAL`; consumers that check `FieldType` directly or do not yet handle `FixedPrecisionNumeric` (such as `AvroUtils` and BigQuery Storage Write API) may be affected. Precision `<= 0` is now also treated as unspecified alongside `-1` and `Integer.MAX_VALUE`, so JDBC `NUMERIC` columns reported with precision `0` (such as unconstrained PostgreSQL `numeric` or Oracle `NUMBER` with `(0, -127)`) now infer plain `DECIMAL` instead of `FixedPrecisionNumeric(0, scale)` ([#41520](https://github.com/apache/beam/issues/41520)).
 
 ### Upgrade compatibility
 
@@ -234,7 +235,6 @@
 ### API changes
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
-* (Java) JdbcIO preserves reported precision and scale on inferred JDBC `DECIMAL` fields as `INT32` field options `beam:option:jdbc:decimal_precision:v1` and `beam:option:jdbc:decimal_scale:v1`. The fields use Beam's `DECIMAL` type. These options affect `Schema.equals()` comparisons with older inferred schemas or manually defined schemas that lack them. When column order is immaterial, use `Schema.equivalent()` to compare field names, types, and nullability independently of field options and order. Consumers that read by column index should verify column order separately ([#41520](https://github.com/apache/beam/issues/41520)).
 
 ### Upgrade compatibility
 

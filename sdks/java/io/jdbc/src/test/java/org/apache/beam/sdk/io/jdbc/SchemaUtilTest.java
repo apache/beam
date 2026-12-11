@@ -17,8 +17,6 @@
  */
 package org.apache.beam.sdk.io.jdbc;
 
-import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -45,6 +43,7 @@ import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.extensions.avro.schemas.utils.AvroUtils;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.values.Row;
 import org.joda.time.DateTime;
 import org.joda.time.LocalDate;
@@ -70,6 +69,7 @@ public class SchemaUtilTest {
             JdbcFieldInfo.of("char_col", Types.CHAR, 255),
             JdbcFieldInfo.of("date_col", Types.DATE),
             JdbcFieldInfo.of("decimal_col", Types.DECIMAL),
+            JdbcFieldInfo.of("decimal_fixed_col", Types.DECIMAL, 12, 4),
             JdbcFieldInfo.of("decimal_unspecified_precision_col", Types.DECIMAL, -1),
             JdbcFieldInfo.of("decimal_max_precision_col", Types.DECIMAL, Integer.MAX_VALUE),
             JdbcFieldInfo.of("double_col", Types.DOUBLE),
@@ -80,6 +80,9 @@ public class SchemaUtilTest {
             JdbcFieldInfo.of("longvarbinary_col", Types.LONGVARBINARY, 1024),
             JdbcFieldInfo.of("nchar_col", Types.NCHAR, 255),
             JdbcFieldInfo.of("numeric_col", Types.NUMERIC, 12, 4),
+            JdbcFieldInfo.of("numeric_zero_precision_col", Types.NUMERIC, 0),
+            JdbcFieldInfo.of("numeric_unspecified_precision_col", Types.NUMERIC, -1),
+            JdbcFieldInfo.of("numeric_max_precision_col", Types.NUMERIC, Integer.MAX_VALUE),
             JdbcFieldInfo.of("nvarchar_col", Types.NVARCHAR, 255),
             JdbcFieldInfo.of("real_col", Types.REAL),
             JdbcFieldInfo.of("smallint_col", Types.SMALLINT),
@@ -113,6 +116,7 @@ public class SchemaUtilTest {
             .addField("char_col", LogicalTypes.fixedLengthString(JDBCType.CHAR, 255))
             .addField("date_col", LogicalTypes.JDBC_DATE_TYPE)
             .addField("decimal_col", Schema.FieldType.DECIMAL)
+            .addField("decimal_fixed_col", LogicalTypes.numeric(12, 4))
             .addField("decimal_unspecified_precision_col", Schema.FieldType.DECIMAL)
             .addField("decimal_max_precision_col", Schema.FieldType.DECIMAL)
             .addField("double_col", Schema.FieldType.DOUBLE)
@@ -126,6 +130,9 @@ public class SchemaUtilTest {
                 "longvarbinary_col", LogicalTypes.variableLengthBytes(JDBCType.LONGVARBINARY, 1024))
             .addField("nchar_col", LogicalTypes.fixedLengthString(JDBCType.NCHAR, 255))
             .addField("numeric_col", LogicalTypes.numeric(12, 4))
+            .addField("numeric_zero_precision_col", Schema.FieldType.DECIMAL)
+            .addField("numeric_unspecified_precision_col", Schema.FieldType.DECIMAL)
+            .addField("numeric_max_precision_col", Schema.FieldType.DECIMAL)
             .addField("nvarchar_col", LogicalTypes.variableLengthString(JDBCType.NVARCHAR, 255))
             .addField("real_col", Schema.FieldType.FLOAT)
             .addField("smallint_col", Schema.FieldType.INT16)
@@ -142,63 +149,75 @@ public class SchemaUtilTest {
   }
 
   @Test
-  public void testToBeamSchemaDecimalPreservesPrecisionAndScale() throws SQLException {
-    for (boolean nullable : new boolean[] {false, true}) {
-      for (int scale : new int[] {2, -2}) {
-        Schema schema = SchemaUtil.toBeamSchema(decimalMetadata(12, scale, nullable));
-        SchemaApi.Schema proto = SchemaTranslation.schemaToProto(schema, false);
+  public void testToBeamSchemaDecimalAndNumericPreservePrecisionAndScale() throws SQLException {
+    for (int jdbcType : new int[] {Types.DECIMAL, Types.NUMERIC}) {
+      for (boolean nullable : new boolean[] {false, true}) {
+        for (int scale : new int[] {2, -2}) {
+          Schema expected =
+              Schema.of(
+                  Schema.Field.of(
+                      "amount", LogicalTypes.numeric(12, scale).withNullable(nullable)));
+          Schema schema = SchemaUtil.toBeamSchema(numericMetadata(jdbcType, 12, scale, nullable));
+          SchemaApi.Schema proto = SchemaTranslation.schemaToProto(schema, false);
 
-        assertEquals(
-            Schema.FieldType.DECIMAL.withNullable(nullable), schema.getField("amount").getType());
-        assertThat(
-            proto.getFields(0).getOptionsList(),
-            containsInAnyOrder(
-                int32Option("beam:option:jdbc:decimal_precision:v1", 12),
-                int32Option("beam:option:jdbc:decimal_scale:v1", scale)));
-        assertEquals(schema, SchemaTranslation.schemaFromProto(proto));
+          assertEquals(JDBCType.valueOf(jdbcType).toString(), expected, schema);
+          assertEquals(
+              FixedPrecisionNumeric.IDENTIFIER,
+              proto.getFields(0).getType().getLogicalType().getUrn());
+          assertEquals(schema, SchemaTranslation.schemaFromProto(proto));
+        }
       }
     }
   }
 
   @Test
-  public void testBeamRowMapperAcceptsDecimalValuesOutsideDeclaredPrecision() throws Exception {
-    Schema schema = SchemaUtil.toBeamSchema(decimalMetadata(4, 2, true));
-    SchemaUtil.BeamRowMapper mapper = SchemaUtil.BeamRowMapper.of(schema);
-    BigDecimal value = new BigDecimal("123.45");
-    ResultSet resultSet = mock(ResultSet.class);
-    when(resultSet.getBigDecimal(1)).thenReturn(value).thenReturn(null);
-    when(resultSet.wasNull()).thenReturn(false, true);
+  public void testToBeamSchemaDecimalAndNumericWithUnspecifiedPrecision() throws SQLException {
+    for (int jdbcType : new int[] {Types.DECIMAL, Types.NUMERIC}) {
+      for (int precision : new int[] {0, -1, Integer.MAX_VALUE}) {
+        for (int scale : new int[] {0, -127}) {
+          for (boolean nullable : new boolean[] {false, true}) {
+            Schema expected =
+                Schema.of(
+                    Schema.Field.of("amount", Schema.FieldType.DECIMAL.withNullable(nullable)));
+            Schema schema =
+                SchemaUtil.toBeamSchema(numericMetadata(jdbcType, precision, scale, nullable));
 
-    assertEquals(value, mapper.mapRow(resultSet).getDecimal(0));
-    assertNull(mapper.mapRow(resultSet).getDecimal(0));
+            assertEquals(
+                JDBCType.valueOf(jdbcType) + " precision=" + precision + " scale=" + scale,
+                expected,
+                schema);
+          }
+        }
+      }
+    }
   }
 
   @Test
-  public void testInferredDecimalWithZeroScaleConvertsToAvro() throws SQLException {
-    Schema schema = SchemaUtil.toBeamSchema(decimalMetadata(12, 0, false));
-    BigDecimal value = BigDecimal.valueOf(123);
-    Row row = Row.withSchema(schema).addValue(value).build();
+  public void testBeamRowMapperInferredDecimalAndNumeric() throws Exception {
+    BigDecimal value = new BigDecimal("123.45");
+    for (int jdbcType : new int[] {Types.DECIMAL, Types.NUMERIC}) {
+      Schema schema = SchemaUtil.toBeamSchema(numericMetadata(jdbcType, 12, 2, true));
+      SchemaUtil.BeamRowMapper mapper = SchemaUtil.BeamRowMapper.of(schema);
+      ResultSet resultSet = mock(ResultSet.class);
+      when(resultSet.getBigDecimal(1)).thenReturn(value).thenReturn(null);
+      when(resultSet.wasNull()).thenReturn(false, true);
 
-    assertEquals(
-        value, AvroUtils.toBeamRowStrict(AvroUtils.toGenericRecord(row), schema).getDecimal(0));
+      Row nonNullRow = mapper.mapRow(resultSet);
+      assertEquals(Row.withSchema(schema).addValue(value).build(), nonNullRow);
+      assertEquals(value, nonNullRow.getDecimal(0));
+
+      Row nullRow = mapper.mapRow(resultSet);
+      assertEquals(Row.withSchema(schema).addValue(null).build(), nullRow);
+      assertNull(nullRow.getDecimal(0));
+    }
   }
 
-  private static SchemaApi.Option int32Option(String name, int value) {
-    return SchemaApi.Option.newBuilder()
-        .setName(name)
-        .setType(SchemaApi.FieldType.newBuilder().setAtomicType(SchemaApi.AtomicType.INT32))
-        .setValue(
-            SchemaApi.FieldValue.newBuilder()
-                .setAtomicValue(SchemaApi.AtomicTypeValue.newBuilder().setInt32(value)))
-        .build();
-  }
-
-  private static ResultSetMetaData decimalMetadata(int precision, int scale, boolean nullable)
-      throws SQLException {
+  private static ResultSetMetaData numericMetadata(
+      int jdbcType, int precision, int scale, boolean nullable) throws SQLException {
     ResultSetMetaData metadata = mock(ResultSetMetaData.class);
     when(metadata.getColumnCount()).thenReturn(1);
     when(metadata.getColumnLabel(1)).thenReturn("amount");
-    when(metadata.getColumnType(1)).thenReturn(Types.DECIMAL);
+    when(metadata.getColumnType(1)).thenReturn(jdbcType);
     when(metadata.getPrecision(1)).thenReturn(precision);
     when(metadata.getScale(1)).thenReturn(scale);
     when(metadata.isNullable(1))
