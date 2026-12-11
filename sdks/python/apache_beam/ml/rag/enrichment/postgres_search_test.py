@@ -239,11 +239,11 @@ class TestBuildQuery(unittest.TestCase):
         'SELECT * FROM ('
         '(SELECT 0 AS __beam_query_index, id, content, metadata, '
         'embedding <=> CAST(:query_vector_0 AS vector) AS __beam_distance '
-        'FROM docs ORDER BY embedding <=> CAST(:query_vector_0 AS vector) '
+        'FROM docs ORDER BY __beam_distance '
         'LIMIT 2) UNION ALL '
         '(SELECT 1 AS __beam_query_index, id, content, metadata, '
         'embedding <=> CAST(:query_vector_1 AS vector) AS __beam_distance '
-        'FROM docs ORDER BY embedding <=> CAST(:query_vector_1 AS vector) '
+        'FROM docs ORDER BY __beam_distance '
         'LIMIT 2)) AS search_results '
         'ORDER BY __beam_query_index, __beam_distance')
     self.assertEqual(
@@ -260,7 +260,8 @@ class TestBuildQuery(unittest.TestCase):
     query, _ = _build_query(
         PostgresVectorSearchParameters(table_name='docs', distance=distance),
         [_item('a', [1.0, 0.0])])
-    self.assertEqual(query.count(f'embedding {operator} CAST('), 2)
+    self.assertEqual(query.count(f'embedding {operator} CAST('), 1)
+    self.assertIn('ORDER BY __beam_distance LIMIT', query)
 
   def test_custom_columns(self):
     query, _ = _build_query(
@@ -272,7 +273,7 @@ class TestBuildQuery(unittest.TestCase):
     self.assertIn(
         'SELECT 0 AS __beam_query_index, doc_id, '
         'vec <=> CAST(:query_vector_0 AS vector) AS __beam_distance '
-        'FROM public.docs ORDER BY vec <=>',
+        'FROM public.docs ORDER BY __beam_distance LIMIT',
         query)
 
   def test_filter_parameters_are_bound_per_item(self):
@@ -422,6 +423,7 @@ class TestPostgresVectorSearchEnrichmentHandler(unittest.TestCase):
     self.assertEqual(
         create_engine.call_args.kwargs['url'], 'postgresql+pg8000://')
     self.assertTrue(callable(create_engine.call_args.kwargs['creator']))
+    self.assertIs(create_engine.call_args.kwargs['pool_pre_ping'], True)
     self.assertTrue(engine.disposed)
     self.assertIsNone(handler._engine)
 

@@ -131,7 +131,11 @@ class PostgresVectorSearchParameters:
       and distances. Values of type ``vector`` are returned in pgvector's text
       form, such as ``'[1,0.5]'``.
     limit: Maximum number of matches to return per item. Must be positive.
-      Defaults to 3.
+      Defaults to 3. A search that uses an HNSW index returns at most
+      ``hnsw.ef_search`` rows (40 by default), so a larger limit also needs
+      a larger ``hnsw.ef_search``, for example with
+      ``connect_kwargs={'startup_params': {'hnsw.ef_search': '100'}}`` on
+      ``ExternalSQLDBConnectionConfig``.
     distance: The pgvector distance operator. Defaults to cosine distance.
     filter_template: Optional SQL condition that a row must meet to be
       returned, for example ``"metadata->>'language' = :language"``. Use named
@@ -306,7 +310,10 @@ class PostgresVectorSearchEnrichmentHandler(EnrichmentSourceHandler[InputT,
       try:
         self._engine = create_engine(
             url=self._connection_config.get_db_url(),
-            creator=self._create_connection_factory())
+            creator=self._create_connection_factory(),
+            # Replace a pooled connection that the server has closed, for
+            # example after a restart or failover, instead of failing a batch.
+            pool_pre_ping=True)
       except BaseException:
         # __exit__ isn't called when __enter__ fails, so release the Cloud SQL
         # connector here.
@@ -406,7 +413,7 @@ def _build_query(
     searches.append(
         f'(SELECT {i} AS {_QUERY_INDEX_ALIAS}, {select_columns}, '
         f'{distance} AS {_DISTANCE_ALIAS} FROM {p.table_name}{where} '
-        f'ORDER BY {distance} LIMIT {p.limit})')
+        f'ORDER BY {_DISTANCE_ALIAS} LIMIT {p.limit})')
   query = (
       f'SELECT * FROM ({" UNION ALL ".join(searches)}) AS search_results '
       f'ORDER BY {_QUERY_INDEX_ALIAS}, {_DISTANCE_ALIAS}')
