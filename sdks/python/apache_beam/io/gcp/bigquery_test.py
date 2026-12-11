@@ -1195,6 +1195,161 @@ class TestReadFromBigQueryQuotaProject(unittest.TestCase):
 
     mock_create_client.assert_called_once_with('my-billing-project')
 
+  @pytest.mark.uses_pyarrow
+  @mock.patch('apache_beam.io.gcp.bigquery_tools.create_bq_storage_client')
+  def test_stream_source_read_arrow_pages_and_fallback(
+      self, mock_create_client):
+    try:
+      import pyarrow as pa
+    except ImportError:
+      self.skipTest('pyarrow is not installed')
+
+    batch1 = pa.RecordBatch.from_pydict({'a': [1, 2], 'b': ['x', 'y']})
+    batch2 = pa.RecordBatch.from_pydict({'a': [3], 'b': [None]})
+
+    # 1. Page exposing _stream_parser.to_arrow(_message) and page exposing only to_arrow()
+    page_with_parser = mock.MagicMock()
+    page_with_parser._stream_parser.to_arrow.return_value = batch1
+    page_with_parser._message = 'raw_msg'
+
+    class _SimplePage:
+      def to_arrow(self):
+        return batch2
+
+    rows_with_pages = mock.MagicMock()
+    rows_with_pages.pages = [page_with_parser, _SimplePage()]
+    mock_client = mock.MagicMock()
+    mock_client.read_rows.return_value.rows.return_value = rows_with_pages
+    mock_create_client.return_value = mock_client
+
+    stream_source = beam_bq._CustomBigQueryStorageStreamSource(
+        read_stream_name='projects/p/locations/l/sessions/s/streams/stream1',
+        use_native_datetime=True)
+    self.assertEqual(
+        list(stream_source.read_arrow()), [{
+            'a': 1, 'b': 'x'
+        }, {
+            'a': 2, 'b': 'y'
+        }, {
+            'a': 3, 'b': None
+        }])
+    page_with_parser._stream_parser.to_arrow.assert_called_once_with('raw_msg')
+
+    # 2. Fallback when rows_iterable has no pages attribute
+    class _Scalar:
+      def __init__(self, val):
+        self._val = val
+
+      def as_py(self):
+        return self._val
+
+    mock_client.read_rows.return_value.rows.return_value = iter([{
+        'a': _Scalar(10), 'b': _Scalar('z')
+    }])
+    self.assertEqual(list(stream_source.read_arrow()), [{'a': 10, 'b': 'z'}])
+
+  @mock.patch('apache_beam.io.gcp.bigquery_tools.create_bq_storage_client')
+  def test_stream_source_read_avro_fastavro_row_counts(
+      self, mock_create_client):
+    import io as _io
+    import json as _json
+
+    import fastavro
+
+    raw_schema = {
+        'type': 'record',
+        'name': 'Row',
+        'fields': [
+            {
+                'name': 'id', 'type': 'long'
+            },
+            {
+                'name': 'val', 'type': ['null', 'string']
+            },
+        ],
+    }
+    parsed = fastavro.parse_schema(raw_schema)
+
+    def _encode_rows(rows):
+      buf = _io.BytesIO()
+      for r in rows:
+        fastavro.schemaless_writer(buf, parsed, r)
+      return buf.getvalue()
+
+    class _AvroSchema:
+      schema = _json.dumps(raw_schema)
+
+    class _AvroRows:
+      def __init__(self, payload, row_count=0):
+        self.serialized_binary_rows = payload
+        self.row_count = row_count
+
+    class _Resp:
+      def __init__(self, avro_rows, row_count=0):
+        self.avro_schema = _AvroSchema()
+        self.avro_rows = avro_rows
+        self.row_count = row_count
+
+    # Cover: (1) avro_rows.row_count > 0, (2) top-level resp.row_count > 0,
+    # (3) row_count == 0 EOF fallback, and (4) MagicMock non-int row_count fallback.
+    resp1 = _Resp(
+        _AvroRows(
+            _encode_rows([{
+                'id': 1, 'val': 'a'
+            }, {
+                'id': 2, 'val': None
+            }]),
+            row_count=2))
+    resp2 = _Resp(
+        _AvroRows(_encode_rows([{
+            'id': 3, 'val': 'c'
+        }]), row_count=0),
+        row_count=1)
+    resp3 = _Resp(
+        _AvroRows(
+            _encode_rows([{
+                'id': 4, 'val': 'd'
+            }, {
+                'id': 5, 'val': 'e'
+            }]),
+            row_count=0),
+        row_count=0)
+    resp4 = mock.MagicMock()
+    resp4.avro_schema.schema = _json.dumps(raw_schema)
+    resp4.avro_rows.serialized_binary_rows = _encode_rows([{
+        'id': 6, 'val': 'f'
+    }])
+
+    mock_client = mock.MagicMock()
+    mock_client.read_rows.return_value = iter([resp1, resp2, resp3, resp4])
+    mock_create_client.return_value = mock_client
+
+    stream_source = beam_bq._CustomBigQueryStorageStreamSource(
+        read_stream_name='projects/p/locations/l/sessions/s/streams/stream1',
+        use_native_datetime=False)
+    self.assertEqual(
+        list(stream_source.read_avro()),
+        [
+            {
+                'id': 1, 'val': 'a'
+            },
+            {
+                'id': 2, 'val': None
+            },
+            {
+                'id': 3, 'val': 'c'
+            },
+            {
+                'id': 4, 'val': 'd'
+            },
+            {
+                'id': 5, 'val': 'e'
+            },
+            {
+                'id': 6, 'val': 'f'
+            },
+        ])
+
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
 class TestWriteToBigQueryQuotaProject(unittest.TestCase):
