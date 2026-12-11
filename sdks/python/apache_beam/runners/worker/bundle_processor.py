@@ -1141,8 +1141,16 @@ def only_element(iterable: Iterable[T]) -> T:
   return element
 
 
+def _normalize_dev_suffix(capability: str) -> str:
+  if capability.endswith('.dev'):
+    return capability[:-4] + '-dev'
+  return capability
+
+
 def _environments_compatible(submission: str, runtime: str) -> bool:
   if submission == runtime:
+    return True
+  if _normalize_dev_suffix(submission) == _normalize_dev_suffix(runtime):
     return True
   if 'rc' in submission and runtime in submission:
     # TODO(https://github.com/apache/beam/issues/28084): Loosen
@@ -1252,6 +1260,13 @@ class BundleProcessor(object):
     for op in reversed(self.ops.values()):
       op.setup(self.data_sampler)
     self.splitting_lock = threading.Lock()
+    self._op_tag_to_pcoll = [(
+        transform_id,
+        op,
+        dict(self.process_bundle_descriptor.transforms[transform_id].outputs))
+                             for transform_id, op in self.ops.items()]
+    self._monitoring_plan_cache = None
+    self._monitoring_plan_lock = threading.Lock()
 
   def create_execution_tree(
       self, descriptor: beam_fn_api_pb2.ProcessBundleDescriptor
@@ -1528,13 +1543,239 @@ class BundleProcessor(object):
     """Returns the list of MonitoringInfos collected processing this bundle."""
     # Construct a new dict first to remove duplicates.
     all_monitoring_infos_dict = {}
-    for transform_id, op in self.ops.items():
-      tag_to_pcollection_id = self.process_bundle_descriptor.transforms[
-          transform_id].outputs
+    for transform_id, op, tag_to_pcollection_id in self._op_tag_to_pcoll:
       all_monitoring_infos_dict.update(
-          op.monitoring_infos(transform_id, dict(tag_to_pcollection_id)))
+          op.monitoring_infos(transform_id, tag_to_pcollection_id))
 
     return list(all_monitoring_infos_dict.values())
+
+  def _build_monitoring_plan(self, short_id_cache):
+    """Build immutable per-bundle short-id extraction plan for all ops."""
+    from apache_beam.metrics import cells as metric_cells
+    from apache_beam.portability.api import metrics_pb2 as _metrics_pb2
+
+    std_mon_fns = (
+        operations.Operation.monitoring_infos,
+        operations.SdfProcessSizedElements.monitoring_infos,
+        DataInputOperation.monitoring_infos,
+    )
+    std_exec_fns = (operations.Operation.execution_time_monitoring_infos, )
+    std_pcoll_fns = (
+        operations.Operation.pcollection_count_monitoring_infos,
+        operations.DoOperation.pcollection_count_monitoring_infos,
+    )
+    std_user_fns = (operations.Operation.user_monitoring_infos, )
+
+    exec_entries = []
+    pcoll_entries = []
+    data_input_entries = []
+    sdf_entries = []
+    user_entries = []
+    fallback_entries = []
+
+    def _reg_counter(urn, ptransform=None, pcollection=None):
+      return short_id_cache.get_short_id(
+          monitoring_infos.int64_counter(
+              urn, 0, ptransform=ptransform, pcollection=pcollection))
+
+    def _reg_dist(urn, pcollection=None):
+      return short_id_cache.get_short_id(
+          monitoring_infos.int64_distribution(
+              urn,
+              operations.DistributionData(0, 0, 0, 0),
+              pcollection=pcollection))
+
+    for transform_id, op, tag_to_pcoll in self._op_tag_to_pcoll:
+      op_cls = type(op)
+      if (op_cls.monitoring_infos not in std_mon_fns or
+          op_cls.execution_time_monitoring_infos not in std_exec_fns or
+          op_cls.pcollection_count_monitoring_infos not in std_pcoll_fns or
+          op_cls.user_monitoring_infos not in std_user_fns):
+        fallback_entries.append((transform_id, op, tag_to_pcoll))
+        continue
+
+      exec_entries.append((
+          op.scoped_start_state,
+          op.scoped_process_state,
+          op.scoped_finish_state,
+          _reg_counter(
+              monitoring_infos.START_BUNDLE_MSECS_URN, ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.PROCESS_BUNDLE_MSECS_URN,
+              ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.FINISH_BUNDLE_MSECS_URN,
+              ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.TOTAL_MSECS_URN, ptransform=transform_id),
+      ))
+
+      # PCollection element count & sampled byte size receivers
+      seen_pcolls = set()
+      if isinstance(op, operations.DoOperation) and op.tagged_receivers:
+        for tag, receiver in op.tagged_receivers.items():
+          tag_str = str(tag)
+          if tag_str not in tag_to_pcoll:
+            continue
+          pcoll_id = tag_to_pcoll[tag_str]
+          if pcoll_id in seen_pcolls:
+            continue
+          seen_pcolls.add(pcoll_id)
+          pcoll_entries.append((
+              receiver.opcounter,
+              _reg_counter(
+                  monitoring_infos.ELEMENT_COUNT_URN, pcollection=pcoll_id),
+              _reg_dist(
+                  monitoring_infos.SAMPLED_BYTE_SIZE_URN, pcollection=pcoll_id),
+          ))
+      if len(op.receivers) == 1 and len(tag_to_pcoll) == 1:
+        pcoll_id = next(iter(tag_to_pcoll.values()))
+        if pcoll_id not in seen_pcolls:
+          pcoll_entries.append((
+              op.receivers[0].opcounter,
+              _reg_counter(
+                  monitoring_infos.ELEMENT_COUNT_URN, pcollection=pcoll_id),
+              _reg_dist(
+                  monitoring_infos.SAMPLED_BYTE_SIZE_URN, pcollection=pcoll_id),
+          ))
+
+      if isinstance(op, DataInputOperation):
+        data_input_entries.append((
+            op,
+            _reg_counter(
+                monitoring_infos.DATA_CHANNEL_READ_INDEX,
+                ptransform=transform_id),
+        ))
+
+      if isinstance(op, operations.SdfProcessSizedElements):
+        comp_sid = short_id_cache.get_short_id(
+            _metrics_pb2.MonitoringInfo(
+                urn=monitoring_infos.WORK_COMPLETED_URN,
+                type=monitoring_infos.PROGRESS_TYPE,
+                labels=monitoring_infos.create_labels(ptransform=transform_id)))
+        rem_sid = short_id_cache.get_short_id(
+            _metrics_pb2.MonitoringInfo(
+                urn=monitoring_infos.WORK_REMAINING_URN,
+                type=monitoring_infos.PROGRESS_TYPE,
+                labels=monitoring_infos.create_labels(ptransform=transform_id)))
+        sdf_entries.append((
+            op,
+            comp_sid,
+            rem_sid,
+            coders.IterableCoder(coders.FloatCoder()).get_impl(),
+        ))
+
+      # User metrics container (per-op cache for key -> (short_id, cell_kind))
+      user_entries.append((transform_id, op.metrics_container, {}))
+
+    return (
+        short_id_cache,
+        exec_entries,
+        pcoll_entries,
+        data_input_entries,
+        sdf_entries,
+        user_entries,
+        fallback_entries,
+        metric_cells.CounterCell,
+        metric_cells.DistributionCell,
+    )
+
+  def monitoring_data(self, short_id_cache) -> dict[str, bytes]:
+    """Fast path returning short_id -> encoded payload bytes without proto churn."""
+    plan = self._monitoring_plan_cache
+    if plan is None or plan[0] is not short_id_cache:
+      with self._monitoring_plan_lock:
+        plan = self._monitoring_plan_cache
+        if plan is None or plan[0] is not short_id_cache:
+          plan = self._build_monitoring_plan(short_id_cache)
+          self._monitoring_plan_cache = plan
+
+    (
+        _,
+        exec_entries,
+        pcoll_entries,
+        data_input_entries,
+        sdf_entries,
+        user_entries,
+        fallback_entries,
+        counter_cell_cls,
+        dist_cell_cls,
+    ) = plan
+
+    enc_int = monitoring_infos.encode_int64
+    enc_dist = monitoring_infos.encode_distribution_values
+    out: dict[str, bytes] = {}
+
+    for (start_st, proc_st, fin_st, s_id, p_id, f_id, t_id) in exec_entries:
+      s_ms = start_st.sampled_msecs_int()
+      p_ms = proc_st.sampled_msecs_int()
+      f_ms = fin_st.sampled_msecs_int()
+      out[s_id] = enc_int(s_ms)
+      out[p_id] = enc_int(p_ms)
+      out[f_id] = enc_int(f_ms)
+      out[t_id] = enc_int(s_ms + p_ms + f_ms)
+
+    for opcounter, elem_sid, byte_sid in pcoll_entries:
+      out[elem_sid] = enc_int(opcounter.element_counter.value())
+      _, sum_v, cnt_v, min_v, max_v = opcounter.mean_byte_counter.value()
+      out[byte_sid] = enc_dist(cnt_v, sum_v, min_v, max_v)
+
+    for op, read_idx_sid in data_input_entries:
+      out[read_idx_sid] = enc_int(op.index)
+
+    for op, comp_sid, rem_sid, prog_coder_impl in sdf_entries:
+      with op.lock:
+        cur_prog = op.current_element_progress()
+        if cur_prog:
+          if cur_prog.completed_work:
+            comp = cur_prog.completed_work
+            rem = cur_prog.remaining_work
+          else:
+            comp = cur_prog.fraction_completed
+            rem = cur_prog.fraction_remaining
+          out[comp_sid] = prog_coder_impl.encode([comp])
+          out[rem_sid] = prog_coder_impl.encode([rem])
+
+    for transform_id, container, key_cache in user_entries:
+      metrics_dict = container.metrics
+      if not metrics_dict:
+        continue
+      with container.lock:
+        items = list(metrics_dict.items())
+      for key, cell in items:
+        cached = key_cache.get(key)
+        if cached is not None:
+          sid, kind = cached
+          if kind == 1:
+            out[sid] = enc_int(cell.get_cumulative())
+          elif kind == 2:
+            d = cell.get_cumulative()
+            out[sid] = enc_dist(d.count, d.sum, d.min, d.max)
+          elif kind == 0:
+            mi = cell.to_runner_api_monitoring_info(
+                key.metric_name, transform_id)
+            if mi is not None:
+              out[sid] = mi.payload
+        else:
+          mi = cell.to_runner_api_monitoring_info(key.metric_name, transform_id)
+          if mi is None:
+            key_cache[key] = (None, -1)
+          else:
+            sid = short_id_cache.get_short_id(mi)
+            if type(cell) is counter_cell_cls:
+              kind = 1
+            elif type(cell) is dist_cell_cls:
+              kind = 2
+            else:
+              kind = 0
+            key_cache[key] = (sid, kind)
+            out[sid] = mi.payload
+
+    for transform_id, op, tag_to_pcoll in fallback_entries:
+      for mi in op.monitoring_infos(transform_id, tag_to_pcoll).values():
+        out[short_id_cache.get_short_id(mi)] = mi.payload
+
+    return out
 
   def shutdown(self) -> None:
     for op in self.ops.values():

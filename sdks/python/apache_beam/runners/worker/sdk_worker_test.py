@@ -33,6 +33,7 @@ from apache_beam.coders import VarIntCoder
 from apache_beam.internal.metrics.metric import Metrics as InternalMetrics
 from apache_beam.metrics import monitoring_infos
 from apache_beam.metrics.execution import MetricsEnvironment
+from apache_beam.portability import common_urns
 from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.portability.api import beam_fn_api_pb2_grpc
 from apache_beam.portability.api import beam_runner_api_pb2
@@ -432,6 +433,82 @@ class SdkWorkerTest(unittest.TestCase):
     mock_bundle_processor.process_bundle.assert_called_once_with(
         instruction_id, 'stream_xyz')
 
+  def test_process_bundle_short_id_handshake_and_progress(self):
+    fresh_cache = sdk_worker.ShortIdCache()
+    sample_mi = monitoring_infos.int64_counter(
+        monitoring_infos.ELEMENT_COUNT_URN, 42, pcollection='pcoll_1')
+    expected_sid = fresh_cache.get_short_id(sample_mi)
+
+    mock_bp = mock.MagicMock()
+    mock_bp.process_bundle.return_value = ([], False)
+    mock_bp.monitoring_infos.return_value = [sample_mi]
+    mock_bp.monitoring_data.side_effect = lambda cache: {
+        expected_sid: sample_mi.payload
+    }
+    mock_bp.consuming_received_data = True
+    mock_bp.state_handler.process_instruction_id.return_value = (
+        contextlib.nullcontext())
+
+    bp_cache = mock.MagicMock()
+    bp_cache.runner_capabilities = frozenset(
+        [common_urns.runner_protocols.MONITORING_INFO_SHORT_IDS.urn])
+    bp_cache.get.return_value = mock_bp
+    bp_cache.lookup.return_value = mock_bp
+
+    with mock.patch.object(sdk_worker, 'SHORT_ID_CACHE', fresh_cache):
+      worker = SdkWorker(bp_cache)
+      req = beam_fn_api_pb2.ProcessBundleRequest(
+          process_bundle_descriptor_id='desc_1')
+      prog_req = beam_fn_api_pb2.ProcessBundleProgressRequest(
+          instruction_id='inst_1')
+
+      # Before runner requests short-ID metadata, worker populates both
+      # monitoring_infos and monitoring_data for compatibility.
+      self.assertFalse(fresh_cache.metadata_requested)
+      resp1 = worker.process_bundle(req, 'inst_1')
+      self.assertEqual(len(resp1.process_bundle.monitoring_infos), 1)
+      self.assertEqual(
+          dict(resp1.process_bundle.monitoring_data),
+          {expected_sid: sample_mi.payload})
+      mock_bp.monitoring_data.assert_not_called()
+
+      prog1 = worker.process_bundle_progress(prog_req, 'prog_1')
+      self.assertEqual(len(prog1.process_bundle_progress.monitoring_infos), 1)
+      self.assertEqual(
+          dict(prog1.process_bundle_progress.monitoring_data),
+          {expected_sid: sample_mi.payload})
+
+      # Runner resolves short-ID metadata -> handshake completes.
+      resolved = fresh_cache.get_infos([expected_sid])
+      self.assertIn(expected_sid, resolved)
+      self.assertTrue(fresh_cache.metadata_requested)
+
+      # Subsequent bundles and progress requests take the fast monitoring_data
+      # path and omit redundant MonitoringInfo protos.
+      resp2 = worker.process_bundle(req, 'inst_2')
+      self.assertEqual(len(resp2.process_bundle.monitoring_infos), 0)
+      self.assertEqual(
+          dict(resp2.process_bundle.monitoring_data),
+          {expected_sid: sample_mi.payload})
+      mock_bp.monitoring_data.assert_called_with(fresh_cache)
+
+      prog2 = worker.process_bundle_progress(prog_req, 'prog_2')
+      self.assertEqual(len(prog2.process_bundle_progress.monitoring_infos), 0)
+      self.assertEqual(
+          dict(prog2.process_bundle_progress.monitoring_data),
+          {expected_sid: sample_mi.payload})
+
+      # A worker without MONITORING_INFO_SHORT_IDS capability never omits
+      # monitoring_infos even after metadata_requested is True.
+      legacy_cache = mock.MagicMock()
+      legacy_cache.runner_capabilities = frozenset()
+      legacy_cache.get.return_value = mock_bp
+      legacy_worker = SdkWorker(legacy_cache)
+      mock_bp.monitoring_data.reset_mock()
+      legacy_resp = legacy_worker.process_bundle(req, 'inst_3')
+      self.assertEqual(len(legacy_resp.process_bundle.monitoring_infos), 1)
+      mock_bp.monitoring_data.assert_not_called()
+
   def test_cancelled_state_request_logs_info(self):
     state_handler = sdk_worker.GrpcStateHandler(mock.MagicMock())
     state_handler._context.process_instruction_id = 'bundle_1'
@@ -765,6 +842,7 @@ class ShortIdCacheTest(unittest.TestCase):
     ]
 
     cache = sdk_worker.ShortIdCache()
+    self.assertFalse(cache.metadata_requested)
 
     for case in test_cases:
       self.assertEqual(
@@ -776,6 +854,7 @@ class ShortIdCacheTest(unittest.TestCase):
     # metadata (everything but the payload) matches the originals
     actual_recovered_infos = cache.get_infos(
         case.expected_short_id for case in test_cases).values()
+    self.assertTrue(cache.metadata_requested)
     for recoveredInfo, case in zip(actual_recovered_infos, test_cases):
       self.assertEqual(
           monitoringInfoMetadata(case.info),
