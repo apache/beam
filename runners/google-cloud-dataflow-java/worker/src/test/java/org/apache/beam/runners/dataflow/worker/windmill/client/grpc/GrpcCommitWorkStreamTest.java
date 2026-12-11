@@ -663,6 +663,79 @@ public class GrpcCommitWorkStreamTest {
   }
 
   @Test
+  public void testCommitWorkItem_multiplePhysicalStreams_oldStreamFailsWithPendingOnNewStream()
+      throws Exception {
+    AtomicReference<Throwable> executorFailure = new AtomicReference<>();
+    TriggeredScheduledExecutorService triggeredExecutor =
+        new TriggeredScheduledExecutorService() {
+          @Override
+          protected void afterExecute(Runnable r, Throwable t) {
+            super.afterExecute(r, t);
+            if (t != null) {
+              executorFailure.compareAndSet(null, t);
+            }
+          }
+        };
+    GrpcCommitWorkStream commitWorkStream =
+        createCommitWorkStreamWithPhysicalStreamHandover(triggeredExecutor);
+    FakeWindmillGrpcService.CommitStreamInfo streamInfo = waitForConnectionAndConsumeHeader();
+
+    Windmill.WorkItemCommitRequest workItemCommitRequest = createTestCommit(1);
+    CompletableFuture<Windmill.CommitStatus> commitStatusFuture = new CompletableFuture<>();
+    try (WindmillStream.CommitWorkStream.RequestBatcher batcher = commitWorkStream.batcher()) {
+      assertTrue(
+          batcher.commitWorkItem(
+              COMPUTATION_ID, workItemCommitRequest, commitStatusFuture::complete));
+    }
+
+    Windmill.StreamingCommitWorkRequest request = streamInfo.requests.take();
+    assertThat(request.getCommitChunkList()).hasSize(1);
+
+    // Rotate physical stream while commit 1 is still unacked on the old stream.
+    assertTrue(triggeredExecutor.unblockNextFuture());
+    FakeWindmillGrpcService.CommitStreamInfo streamInfo2 = waitForConnectionAndConsumeHeader();
+    fakeService.expectNoMoreStreams();
+
+    // Send commit 2 on the new stream and leave it unacked when stream 1 fails.
+    Windmill.WorkItemCommitRequest workItemCommitRequest2 = createTestCommit(2);
+    CompletableFuture<Windmill.CommitStatus> commitStatusFuture2 = new CompletableFuture<>();
+    try (WindmillStream.CommitWorkStream.RequestBatcher batcher = commitWorkStream.batcher()) {
+      assertTrue(
+          batcher.commitWorkItem(
+              COMPUTATION_ID, workItemCommitRequest2, commitStatusFuture2::complete));
+    }
+    Windmill.StreamingCommitWorkRequest request2 = streamInfo2.requests.take();
+    assertThat(request2.getCommitChunkList()).hasSize(1);
+    assertThat(
+            Windmill.WorkItemCommitRequest.parseFrom(
+                request2.getCommitChunk(0).getSerializedWorkItemCommit()))
+        .isEqualTo(workItemCommitRequest2);
+
+    // Fail old stream while commit 2 is still pending on stream 2. Commit 1 must be resent
+    // on stream 2 without throwing on the pending commit 2 entry.
+    streamInfo.responseObserver.onError(new RuntimeException("test error"));
+    Windmill.StreamingCommitWorkRequest request3 = streamInfo2.requests.poll(5, TimeUnit.SECONDS);
+    assertNotNull(request3);
+    assertThat(request3.getCommitChunkList()).hasSize(1);
+    assertThat(
+            Windmill.WorkItemCommitRequest.parseFrom(
+                request3.getCommitChunk(0).getSerializedWorkItemCommit()))
+        .isEqualTo(workItemCommitRequest);
+
+    streamInfo2.responseObserver.onNext(
+        Windmill.StreamingCommitResponse.newBuilder().addRequestId(1).addRequestId(2).build());
+    assertThat(commitStatusFuture.get()).isEqualTo(Windmill.CommitStatus.OK);
+    assertThat(commitStatusFuture2.get()).isEqualTo(Windmill.CommitStatus.OK);
+
+    commitWorkStream.halfClose();
+    streamInfo2.responseObserver.onCompleted();
+    assertTrue(commitWorkStream.awaitTermination(10, TimeUnit.SECONDS));
+    triggeredExecutor.shutdown();
+    assertTrue(triggeredExecutor.awaitTermination(5, TimeUnit.SECONDS));
+    assertThat(executorFailure.get()).isNull();
+  }
+
+  @Test
   public void testCommitWorkItem_multiplePhysicalStreams_newStreamFailsWhileEmpty()
       throws Exception {
     TriggeredScheduledExecutorService triggeredExecutor = new TriggeredScheduledExecutorService();

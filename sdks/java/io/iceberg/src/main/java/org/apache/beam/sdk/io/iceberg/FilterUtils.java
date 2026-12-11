@@ -25,6 +25,7 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -176,6 +177,12 @@ public class FilterUtils {
             kind,
             expression.toString());
 
+    Expression converted = convertOperation(operation, call, schema);
+    return leaveOutNullsAsSqlDoes(operation, call, schema, converted);
+  }
+
+  private static Expression convertOperation(Operation operation, SqlBasicCall call, Schema schema)
+      throws SqlParseException {
     switch (operation) {
       case IS_NULL:
         return Expressions.isNull(getOnlyChildName(call));
@@ -231,6 +238,50 @@ public class FilterUtils {
         throw new IllegalArgumentException(
             String.format("Unsupported operation '%s' in filter expression: %s", operation, call));
     }
+  }
+
+  /**
+   * Iceberg evaluates these to true on a null value: nulls compare lower than any value, and notEq
+   * and notIn negate eq and in. Under SQL they are unknown on null and leave the row out.
+   */
+  private static final Set<Operation> TRUE_ON_NULL =
+      ImmutableSet.of(Operation.LT, Operation.LT_EQ, Operation.NOT_EQ, Operation.NOT_IN);
+
+  /** Comparisons whose column can stand on either side. */
+  private static final Set<Operation> COMPARISONS =
+      ImmutableSet.of(
+          Operation.LT, Operation.LT_EQ, Operation.GT, Operation.GT_EQ, Operation.NOT_EQ);
+
+  /**
+   * Decided by the operation as read with the column first, not by the converted form, so that a
+   * comparison converted to a constant is guarded too.
+   */
+  private static Expression leaveOutNullsAsSqlDoes(
+      Operation operation, SqlBasicCall call, Schema schema, Expression converted) {
+    SqlIdentifier column;
+    Operation onColumn;
+    if (operation == Operation.NOT_IN) {
+      column = call.operand(0);
+      onColumn = operation;
+    } else if (!COMPARISONS.contains(operation)) {
+      return converted;
+    } else if (call.operand(0) instanceof SqlIdentifier) {
+      column = call.operand(0);
+      onColumn = operation;
+    } else {
+      column = call.operand(1);
+      onColumn = operation.flipLR();
+    }
+    if (!TRUE_ON_NULL.contains(onColumn)) {
+      return converted;
+    }
+    // Mapping SQL's unknown to false is right only because the filter grammar has no NOT.
+    return Expressions.and(Expressions.notNull(columnNameOf(column, schema)), converted);
+  }
+
+  private static String columnNameOf(SqlIdentifier column, Schema schema) {
+    Types.NestedField field = schema.caseInsensitiveFindField(getFieldName(column));
+    return schema.findColumnName(field.fieldId());
   }
 
   private static String getOnlyChildName(SqlBasicCall call) {
@@ -350,8 +401,9 @@ public class FilterUtils {
 
   /**
    * Rounds a finer value to the neighboring microsecond that keeps the same rows, since the column
-   * holds nothing between the two. No row equals the value, and every row differs from it, null
-   * ones included as with {@code notEqual}.
+   * holds nothing between the two. No row equals the value, and every non-null row differs from it;
+   * the null guard in {@link #leaveOutNullsAsSqlDoes} then leaves out the null rows, as for any
+   * {@code <>}.
    */
   private static Expression roundToMicros(Expression comparison, TypeID type, Object value) {
     if (!isFinerThanMicros(type, value)) {

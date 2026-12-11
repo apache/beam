@@ -42,6 +42,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.fn.harness.FnHarness;
+import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.LogEntry;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleRequest.CacheToken;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
@@ -186,8 +187,8 @@ public class ProcessBundleBenchmark {
                         loggingServer.getApiServiceDescriptor(),
                         controlServer.getApiServiceDescriptor(),
                         null,
-                        ManagedChannelFactory.createDefault(),
-                        OutboundObserverFactory.clientDirect(),
+                        HarnessStreamFactories.create(
+                            pipelineOptions, ManagedChannelFactory.createDefault()),
                         Caches.fromOptions(pipelineOptions));
                   } catch (Exception e) {
                     throw new RuntimeException(e);

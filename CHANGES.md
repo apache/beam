@@ -79,7 +79,71 @@
 * ([#X](https://github.com/apache/beam/issues/X)).
 -->
 
-# [2.79.0] - Unreleased
+# [2.80.0] - Unreleased
+
+## Highlights
+
+* New highly anticipated feature X added to Python SDK ([#X](https://github.com/apache/beam/issues/X)).
+* New highly anticipated feature Y added to Java SDK ([#Y](https://github.com/apache/beam/issues/Y)).
+
+## I/Os
+
+* Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+
+## Improvements
+
+[comment]: # "generic improvements if not covered in following sections."
+
+### New Feature
+
+* X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+
+### Performance
+
+* Optimized (Java/Python) SDK ([#X](https://github.com/apache/beam/issues/X)).
+* Optimized (Dataflow/Flink) runner ([#X](https://github.com/apache/beam/issues/X)).
+
+## Breaking Changes
+
+[comment]: # "generic breaking changes if not covered in following sections."
+
+* Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+
+### Package upgrades
+
+[comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
+
+### API changes
+
+[comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
+
+### Upgrade compatibility
+
+[comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
+
+* X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
+
+## Deprecations
+
+* X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
+
+## Bugfixes
+
+* (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
+* (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
+* Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+
+## Security Fixes
+
+* Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
+
+## Known Issues
+
+[comment]: # ( When updating known issues after release, make sure also update website blog in website/www/site/content/blog.)
+* ([#X](https://github.com/apache/beam/issues/X)).
+
+# [2.79.0] - 2026-12-??
 
 ## Highlights
 
@@ -103,7 +167,7 @@
 * (Python) Made `beam.managed.ICEBERG_CDC` public, for reading an Iceberg table's inserts, updates and deletes with `beam.managed.Read` ([#41654](https://github.com/apache/beam/pull/41654)).
 * (Java) `HL7v2Message` now exposes the parsed content of an HL7v2 message through `getParsedData()`, so HL7v2IO users who do not use schematized parsing can read it ([#20452](https://github.com/apache/beam/issues/20452)).
 * (Java/YAML) The Spanner write SchemaTransform (`spanner_write:v1`, YAML `WriteToSpanner`) can emit each committed batch's mutation count and commit timestamp on a `write_results` output (`emit_write_results`), and now accepts `priority`, `max_commit_delay_millis`, `transaction_tag` and `exclude_txn_from_change_streams` ([#22480](https://github.com/apache/beam/issues/22480)).
-* (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* [IcebergIO] is now compliant with encrypted tables ([#39808](https://github.com/apache/beam/issues/39808)).
 
 ## Improvements
 
@@ -123,10 +187,12 @@
 * (Python) vLLM model handlers accept a `prefix_batching_config` to batch requests that share a prompt prefix, and publish a capacity-based autoscaling signal (`num_loaded_models_<model_identifier>`, estimated from vLLM's completion rate and in-flight requests) so Dataflow's GPU autoscaling scales vLLM workers with load (tunable via `autoscaling_config`). Other model-server handlers can publish the same signal with `apache_beam.ml.inference.autoscaling_metrics.PrometheusNumLoadedModelsPublisher` ([#40907](https://github.com/apache/beam/pull/40907)) ([#40908](https://github.com/apache/beam/pull/40908)).
 * (Go) Added pass-through registration for fixed and variable length string and bytes logical types ([#39684](https://github.com/apache/beam/issues/39684)).
 * (Java) Added `LogElements.stdout()`, which prints elements with `System.out.println` instead of logging them through SLF4J, so they still show up when no SLF4J provider is on the classpath ([#41573](https://github.com/apache/beam/pull/41573)).
+* (Java/Python/Go) When an AI coding agent (for example Claude Code, Gemini CLI or Cursor) submits a Dataflow job, the runner adds `agent-name/<name>` (a name from a fixed list) to the client header of its Dataflow API requests, as the Google Cloud CLI does ([details](https://beam.apache.org/documentation/runners/dataflow/#ai-coding-agents)) ([#42068](https://github.com/apache/beam/issues/42068)).
 * (Python) `OnnxModelHandlerNumpy` and the XGBoost model handlers now support model updates through `model_metadata_pcoll`, for example with `WatchFilePattern`. ONNX predictions now also set `model_id` ([#41384](https://github.com/apache/beam/issues/41384)).
 * (Java) SpannerIO's write now reports a `spanner_write_bytes` counter with the estimated size of the mutations it has committed, so a running write shows its progress in bytes ([#20319](https://github.com/apache/beam/issues/20319)).
 * (Java/Python) Added DateTime as a new portable logical type (`datetime:v1`). Java `DateTime` takes an optional precision (`DateTime.of(p)`, `MILLIS`, `MICROS`, `NANOS`). Without one, like `SqlTypes.DATETIME`, it keeps every digit, as before. Python maps it to the new `apache_beam.utils.timestamp.DateTime` ([#41550](https://github.com/apache/beam/pull/41550)).
 * [Iceberg Java] Adds v3 nanosecond timestamps: `timestamptz_ns` (as `Timestamp.NANOS` or `Timestamp.of(7-9)`) and `timestamp_ns` (as `DateTime.NANOS` or `DateTime.of(7-9)`) ([#41912](https://github.com/apache/beam/pull/41912)).
+* (YAML) Added `OpenAIModelHandler` to Beam YAML `RunInference` ([#42023](https://github.com/apache/beam/issues/42023)).
 
 ### Performance
 
@@ -162,6 +228,7 @@
 ### Package upgrades
 
 [comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
+* (Python) The `gcp` extra now allows `google-cloud-aiplatform` 2.x (`>=1.26.0,<3.0`, previously `<2.0`), so `apache-beam[gcp]` can be installed alongside packages that require `google-cloud-aiplatform>=2`, such as recent Apache Airflow Google providers ([#42099](https://github.com/apache/beam/issues/42099)).
 * (Python) Upgraded the `vllm` extra to vLLM 0.32.0, which requires `openai>=2.25.0`, `transformers>=5.16.1`, and `torch==2.13.0` ([#41005](https://github.com/apache/beam/issues/41005)).
 * (Python) Python SDK container images (including ML images) and the Python expansion service image are now based on Debian 13 (trixie) instead of Debian 12 (bookworm). Custom images that extend `apache/beam_python3.X_sdk` and install system packages may need updates for packages renamed in trixie (for example, versioned libraries). Native extensions built from source now use GCC 14. To stay on bookworm, build a custom image from `python:3.X-bookworm` and copy `/opt/apache/beam` from the Beam SDK image (see [custom containers](https://beam.apache.org/documentation/runtime/environments/#modify-existing-base-image)) ([#41458](https://github.com/apache/beam/issues/41458)).
 
@@ -176,6 +243,7 @@
 
 ## Deprecations
 
+* (Java/Python) Deprecated the Google Cloud Video Intelligence transforms (`org.apache.beam.sdk.extensions.ml.VideoIntelligence` in Java and `apache_beam.ml.gcp.videointelligenceml.AnnotateVideo` / `AnnotateVideoWithContext` in Python), as the Google Cloud Video Intelligence API is deprecated and no longer generally available to projects without prior access ([#40084](https://github.com/apache/beam/issues/40084)).
 * X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Bugfixes
@@ -211,6 +279,7 @@
 * (Python/Dataflow) Fixed metric queries raising `KeyError` when a metric has only tentative or committed data ([#41076](https://github.com/apache/beam/issues/41076)).
 * (Java) IcebergIO now writes `uuid` values as given instead of hashing them, and no longer wraps `Timestamp.MICROS` values outside about 1677 to 2262. This is a breaking change: rows written earlier with this sink will keep the old values, so new CDC writes keyed on a `uuid` column won't match them ([#41250](https://github.com/apache/beam/pull/41250)).
 * (Java) Fixed IcebergIO CDC reads on tables with a `date`, `time`, `timestamp`, `timestamptz` or `fixed` column in the primary key, which could crash or split an update into a DELETE and an INSERT ([#41583](https://github.com/apache/beam/pull/41583)).
+* (Go) Fixed `window.NewFixedWindows` and `window.NewSlidingWindows` assigning a timestamp before the epoch to a later window that does not contain it: more than one window before the epoch for fixed windows, and any timestamp before the epoch that is not a multiple of the period for sliding windows ([#41725](https://github.com/apache/beam/issues/41725)).
 * (Java) BigQuery Storage Write API successful-row output now propagates fused downstream exceptions instead of allowing the bundle to succeed with missing downstream results ([#40004](https://github.com/apache/beam/pull/40004)).
 * (Python) Fixed `HuggingFaceModelHandlerTensor` passing `inference_args` instead of the device to a custom `inference_fn` ([#41085](https://github.com/apache/beam/issues/41085)).
 * (Python) `SklearnModelHandlerPandas` now passes `inference_args` to the model's `predict`, as `SklearnModelHandlerNumpy` does. Before, they were dropped without an error. Both handlers now raise a clear error when `predict` returns several outputs, for example with `return_std=True`, instead of mixing them up across examples ([#41385](https://github.com/apache/beam/issues/41385)).
