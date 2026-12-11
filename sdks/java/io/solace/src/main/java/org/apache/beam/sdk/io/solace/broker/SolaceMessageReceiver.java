@@ -17,13 +17,13 @@
  */
 package org.apache.beam.sdk.io.solace.broker;
 
+import com.google.common.collect.ImmutableSet;
 import com.solacesystems.jcsmp.BytesXMLMessage;
 import com.solacesystems.jcsmp.FlowReceiver;
 import com.solacesystems.jcsmp.JCSMPException;
 import com.solacesystems.jcsmp.StaleSessionException;
 import java.io.IOException;
 import org.apache.beam.sdk.io.solace.RetryCallableManager;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 public class SolaceMessageReceiver implements MessageReceiver {
   public static final int DEFAULT_ADVANCE_TIMEOUT_IN_MILLIS = 100;

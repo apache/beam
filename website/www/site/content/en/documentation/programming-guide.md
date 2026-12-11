@@ -1095,9 +1095,15 @@ that for you. Your `@ProcessElement` method should accept a parameter tagged wit
 `@Element`, which will be populated with the input element. In order to output
 elements, the method can also take a parameter of type `OutputReceiver` which
 provides a method for emitting elements. The parameter types must match the input
-and output types of your `DoFn` or the framework will raise an error. Note: `@Element` and
-`OutputReceiver` were introduced in Beam 2.5.0; if using an earlier release of Beam, a
-`ProcessContext` parameter should be used instead.
+and output types of your `DoFn` or the framework will raise an error.
+{{< /paragraph >}}
+
+{{< paragraph class="language-java">}}
+`@Element` and `OutputReceiver` replace the older `ProcessContext` parameter
+(`c.element()`, `c.output(...)`), which still works. Prefer them: a `DoFn` that
+takes only the parameters it uses tells the runner which capabilities it needs,
+while a `DoFn` that takes a `ProcessContext` may use any of them, so the runner
+has to assume that it does.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py language-typescript" >}}
@@ -2677,6 +2683,15 @@ Other emitters output to their own PCollections in their defined parameter order
 first map a field to an iterable type and then follow this transform with an
 `Explode` transform that will emit multiple values, one per value of the
 exploded field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-java">}}
+To emit to tagged outputs, add a `MultiOutputReceiver` parameter to your
+`@ProcessElement` method and call `get(tag).output(...)` on it, as in the example
+below. Prefer it over the older `ProcessContext.output(TupleTag, T)` for the same
+reason as `OutputReceiver`: a `MultiOutputReceiver` parameter only lets the `DoFn`
+emit outputs, while a `ProcessContext` parameter gives it every capability, so the
+runner has to assume that it uses them all.
 {{< /paragraph >}}
 
 {{< highlight java >}}
