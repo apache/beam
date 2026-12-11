@@ -18,17 +18,41 @@
 package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
+import javax.inject.Inject
+import org.gradle.api.Action
 import org.gradle.api.Project
+import org.gradle.api.Task
 import org.gradle.api.file.ConfigurableFileTree
+import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.services.BuildServiceSpec
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.workers.WorkerExecutor
 
 /** The settings that the task groups of the Rust SDK build share. */
 @CompileStatic
 class RustSdkBuild {
+
+  /** Provides Gradle's {@link WorkerExecutor} to non-task classes. */
+  abstract static class RustWorkerAccess {
+    @Inject
+    RustWorkerAccess() {}
+
+    @Inject
+    abstract WorkerExecutor getWorkerExecutor()
+  }
+
+  /** Serializes tasks that invoke Cargo against the shared target directory. */
+  abstract static class RustCargoLockService implements BuildService<BuildServiceParameters.None> {}
+
   final Project project
   final RustSdkExtension extension
   final BeamVersions versions
+  final WorkerExecutor workerExecutor
+  /** Limits concurrent Cargo commands on the shared target directory to one. */
+  final Provider<RustCargoLockService> cargoLock
   /** The root of the Cargo workspace. */
   final File rustDir
   final CargoWorkspace workspace
@@ -48,19 +72,30 @@ class RustSdkBuild {
 
   final List<File> modelProtoDirs
   final List<File> workspaceRootFiles
+  final File workspaceTestManifest
   /** The {@code test_<pkg>} task of each crate. */
-  final Map<String, TaskProvider<Exec>> testTasks = new LinkedHashMap<>()
+  final Map<String, TaskProvider<Task>> testTasks = new LinkedHashMap<>()
 
   RustSdkBuild(Project project, RustSdkExtension extension) {
     this.project = project
     this.extension = extension
     versions = new BeamVersions(project)
+    workerExecutor = project.objects.newInstance(RustWorkerAccess).workerExecutor
+    cargoLock = project.gradle.sharedServices.registerIfAbsent(
+        "rustCargoLock_${project.path.replace(':', '_')}".toString(),
+        RustCargoLockService.class,
+        { BuildServiceSpec<BuildServiceParameters.None> spec ->
+          spec.maxParallelUsages.set(1)
+        } as Action<BuildServiceSpec<BuildServiceParameters.None>>)
     rustDir = new File(project.rootDir, 'sdks/rust')
 
     selectedPkg = (project.findProperty('pkg') ?: project.findProperty('package'))?.toString()
     onlyFeatures = project.findProperty('onlyFeatures')?.toString()
     featureScope = (selectedPkg != null && onlyFeatures != null)
-        ? ['--no-default-features', '--features', onlyFeatures] : new ArrayList<String>()
+        ? (onlyFeatures.trim().isEmpty()
+            ? ['--no-default-features']
+            : ['--no-default-features', '--features', onlyFeatures])
+        : new ArrayList<String>()
     cargoScope = (selectedPkg != null ? ['-p', selectedPkg] : workspaceScope) + featureScope
     testArgs = project.findProperty('testArgs')?.toString()?.tokenize() ?: new ArrayList<String>()
     noFailFast = project.gradle.startParameter.continueOnFailure
@@ -70,7 +105,7 @@ class RustSdkBuild {
     memberTomls.include('**/Cargo.toml')
     memberTomls.exclude('Cargo.toml', 'target/**', 'container/**', 'build/**', 'examples/build/**')
     workspace = new CargoWorkspace(
-        rustDir, memberTomls.files.sort { File f -> f.absolutePath }, selectedPkg, onlyFeatures)
+        rustDir, memberTomls.files.toList().sort { File f -> f.absolutePath }, selectedPkg, onlyFeatures)
 
     modelProtoDirs = [
       'model/pipeline/src/main/proto',
@@ -82,16 +117,38 @@ class RustSdkBuild {
       new File(rustDir, 'Cargo.lock'),
       new File(project.rootDir, 'gradle.properties'),
     ]
+    workspaceTestManifest = buildFile('test-results/cargo/workspace-test-manifest.tsv')
   }
 
   /** Registers an Exec task that runs {@code cargo <args>} in the workspace root. */
   TaskProvider<Exec> cargoTask(String name, String taskGroup, String text, List<String> args) {
+    Map<String, String> env = versions.cargoEnv()
     return project.tasks.register(name, Exec) { Exec task ->
       task.group = taskGroup
       task.description = text
       task.workingDir(rustDir)
+      task.environment(env)
       task.commandLine(['cargo'] + args)
     }
+  }
+
+  /** The Cargo target directory, honoring {@code CARGO_TARGET_DIR} when set. */
+  File cargoTargetDir() {
+    return resolveCargoDir('CARGO_TARGET_DIR', new File(rustDir, 'target'))
+  }
+
+  /** The Cargo build directory for intermediate artifacts, honoring {@code CARGO_BUILD_BUILD_DIR}. */
+  File cargoBuildDir() {
+    return resolveCargoDir('CARGO_BUILD_BUILD_DIR', cargoTargetDir())
+  }
+
+  private File resolveCargoDir(String envVar, File fallback) {
+    String envDir = System.getenv(envVar)?.trim()
+    if (envDir) {
+      File dir = new File(envDir)
+      return dir.isAbsolute() ? dir : new File(rustDir, envDir)
+    }
+    return fallback
   }
 
   /** The crates of the default {@code test}: all but the benchmark crates. */
@@ -109,6 +166,13 @@ class RustSdkBuild {
     }
   }
 
+  /** The library inputs of these crates. */
+  List<File> libInputs(Collection<String> packages) {
+    List<File> inputs = []
+    packages.each { String pkg -> inputs.addAll(workspace.libInputFiles(pkg)) }
+    return inputs
+  }
+
   /** The library and test inputs of these crates. */
   List<Object> libAndTestInputs(Collection<String> packages) {
     List<Object> inputs = []
@@ -122,6 +186,14 @@ class RustSdkBuild {
   /** A file in the build directory of the project. */
   File buildFile(String path) {
     return new File(project.layout.buildDirectory.get().asFile, path)
+  }
+
+  /** Stops a subprocess and all of its descendant processes. */
+  static void destroyProcessTree(Process proc) {
+    proc.descendants().forEach { ProcessHandle h -> h.destroyForcibly() }
+    if (proc.alive) {
+      proc.destroyForcibly()
+    }
   }
 
   /** Writes the stamp file that marks a task with no other output as done. */
