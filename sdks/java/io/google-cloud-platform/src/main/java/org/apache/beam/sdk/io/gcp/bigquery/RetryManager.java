@@ -187,6 +187,10 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
       this.hasSucceeded = hasSucceeded;
     }
 
+    boolean isDone() {
+      return waiter.getCount() == 0;
+    }
+
     void await() throws InterruptedException {
       waiter.await();
     }
@@ -304,7 +308,18 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
     return operations.stream().map(o -> o.context).collect(Collectors.toList());
   }
 
-  void await() throws Exception {
+  boolean isHeadDone() {
+    Operation<ResultT, ContextT> head = this.operations.peek();
+    return head != null && head.callback != null && head.callback.isDone();
+  }
+
+  void drainCompleted() throws Exception {
+    while (isHeadDone()) {
+      awaitHead();
+    }
+  }
+
+  void awaitHead() throws Exception {
     while (!this.operations.isEmpty()) {
       Operation<ResultT, ContextT> operation = this.operations.element();
       boolean failed = operation.await();
@@ -320,6 +335,7 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
                 operations.stream().map(o -> o.context).collect(Collectors.toList()));
         if (retryType == RetryType.DONT_RETRY) {
           operations.clear();
+          return;
         } else {
           checkState(RetryType.RETRY_ALL_OPERATIONS == retryType);
           if (!BackOffUtils.next(Sleeper.DEFAULT, backoff)) {
@@ -335,7 +351,14 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
         operation.context.setResult(Preconditions.checkStateNotNull(operation.future).get());
         operation.onSuccess.accept(operation.context);
         operations.remove();
+        return;
       }
+    }
+  }
+
+  void await() throws Exception {
+    while (!this.operations.isEmpty()) {
+      awaitHead();
     }
   }
 }

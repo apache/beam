@@ -23,6 +23,7 @@ import com.google.cloud.bigquery.storage.v1.ProtoRows;
 import com.google.common.collect.Lists;
 import com.google.common.collect.PeekingIterator;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
@@ -69,6 +70,9 @@ abstract class AppendRowsPacket {
     List<StoragePayloadWithDeadline> mismatchedRows = Lists.newArrayList();
     ProtoRows.Builder inserts = ProtoRows.newBuilder();
     long bytesSize = 0;
+    final boolean fastPathNoSchemaChange =
+        !schemaChangeDetectorHelper.isAutoUpdateSchema()
+            && !schemaChangeDetectorHelper.isCheckPayloadUnknownFields();
     try {
       while (underlyingIterator.hasNext()) {
         // Make sure that we don't exceed the maxByteSize over multiple elements. A single
@@ -83,10 +87,25 @@ abstract class AppendRowsPacket {
         StorageApiWritePayload storagePayload = payload.getStoragePayload();
 
         @Nullable TableRow failsafeTableRow = null;
-        try {
-          failsafeTableRow = storagePayload.getFailsafeTableRow();
-        } catch (IOException e) {
-          // Do nothing, table row will be generated later from row bytes
+        if (storagePayload.getFailsafeTableRowPayload() != null) {
+          try {
+            failsafeTableRow = storagePayload.getFailsafeTableRow();
+          } catch (IOException e) {
+            // Do nothing, table row will be generated later from row bytes
+          }
+        }
+
+        if (fastPathNoSchemaChange && storagePayload.getSchemaHash() == null) {
+          ByteString byteString = UnsafeByteOperations.unsafeWrap(storagePayload.getPayload());
+          Instant timestamp = storagePayload.getTimestamp();
+          if (timestamp == null) {
+            timestamp = elementTimestamp;
+          }
+          inserts.addSerializedRows(byteString);
+          timestamps.add(timestamp);
+          failsafeRows.add(failsafeTableRow);
+          bytesSize += byteString.size();
+          continue;
         }
 
         // If autoUpdateSchema is set, we try to automatically merge in unknown fields.
