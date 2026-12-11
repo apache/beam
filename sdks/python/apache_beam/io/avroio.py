@@ -575,12 +575,14 @@ _AvroSchemaType = Union[str, list, dict]
 
 # fastavro decodes these logical types to Python objects, so the Beam field
 # must use the matching Python type rather than the underlying primitive.
+# Keyed like fastavro.read.LOGICAL_READERS, on f'{type}-{logicalType}'.
 AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES = {
-    'timestamp-millis': Timestamp,
-    'timestamp-micros': Timestamp,
-    'date': datetime.date,
-    'decimal': decimal.Decimal,
-    'uuid': str,
+    'long-timestamp-millis': Timestamp,
+    'long-timestamp-micros': Timestamp,
+    'int-date': datetime.date,
+    'bytes-decimal': decimal.Decimal,
+    'fixed-decimal': decimal.Decimal,
+    'string-uuid': str,
 }
 
 
@@ -613,13 +615,14 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     # Union type
     return avro_union_type_to_beam_type(avro_type)
   type_name = avro_type['type']
-  logical_type = avro_type.get('logicalType')
-  if logical_type in AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES:
+  logical_key = f"{type_name}-{avro_type.get('logicalType')}"
+  if logical_key in AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES:
     return schemas.typing_to_runner_api(
-        AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES[logical_type])
-  elif logical_type is not None and type_name in ('int', 'long'):
-    # Other logical types (time-*, local-timestamp-*) also decode to Python
-    # objects that have no matching Beam type.
+        AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES[logical_key])
+  elif logical_key in fastavro.read.LOGICAL_READERS:
+    # Other logical types fastavro decodes (time-*, local-timestamp-*,
+    # fixed-duration) give Python objects that have no matching Beam type.
+    # Unregistered or mismatched ones stay raw and keep their primitive type.
     return schemas.typing_to_runner_api(Any)
   elif type_name in AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES:
     return schema_pb2.FieldType(
@@ -708,7 +711,10 @@ def avro_value_to_beam_value(
         {name: convert(value[name])
          for (name, convert) in converters.items()})
   elif type_info == "logical_type":
-    if beam_type.logical_type.urn == schemas.MicrosInstant.urn():
+    # typing_to_runner_api(Timestamp) can give any of these timestamp types.
+    if beam_type.logical_type.urn in (schemas.MicrosInstant.urn(),
+                                      schemas.MillisInstant.urn(),
+                                      schemas.ParameterizedTimestamp.urn()):
       return lambda value: (
           value if value is None else Timestamp.from_utc_datetime(value))
     return lambda value: value

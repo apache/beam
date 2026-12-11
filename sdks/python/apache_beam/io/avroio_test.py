@@ -69,6 +69,7 @@ from apache_beam.utils.timestamp import Timestamp
 from apache_beam.typehints import schemas
 from datetime import datetime
 from datetime import time
+from datetime import timedelta
 from datetime import timezone
 
 
@@ -297,6 +298,130 @@ class AvroBase(object):
                     str(uid),
                     time(0, 0)),
             ]))
+
+  def test_read_as_rows_with_more_logical_types(self):
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    local_ts = datetime(2024, 1, 2, 3, 4, 5, 678000)
+    avro_schema = {
+        'type': 'record',
+        'name': 'T',
+        'fields': [
+            {
+                'name': 'fixed_amount',
+                'type': {
+                    'type': 'fixed',
+                    'name': 'FixedAmount',
+                    'size': 8,
+                    'logicalType': 'decimal',
+                    'precision': 10,
+                    'scale': 2
+                }
+            },
+            {
+                'name': 'duration',
+                'type': {
+                    'type': 'fixed',
+                    'name': 'Duration',
+                    'size': 12,
+                    'logicalType': 'duration'
+                }
+            },
+            {
+                'name': 'local_ts',
+                'type': {
+                    'type': 'long', 'logicalType': 'local-timestamp-micros'
+                }
+            },
+            {
+                'name': 'time_micros',
+                'type': {
+                    'type': 'long', 'logicalType': 'time-micros'
+                }
+            },
+            # Not registered in fastavro, so read as a plain long.
+            {
+                'name': 'nanos',
+                'type': {
+                    'type': 'long', 'logicalType': 'timestamp-nanos'
+                }
+            },
+            # Wrong base type for timestamp-micros, so read as a plain int.
+            {
+                'name': 'mismatched',
+                'type': {
+                    'type': 'int', 'logicalType': 'timestamp-micros'
+                }
+            },
+            {
+                'name': 'nested',
+                'type': {
+                    'type': 'record',
+                    'name': 'Nested',
+                    'fields': [{
+                        'name': 'ts',
+                        'type': {
+                            'type': 'long', 'logicalType': 'timestamp-millis'
+                        }
+                    }]
+                }
+            },
+            {
+                'name': 'days',
+                'type': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'int', 'logicalType': 'date'
+                    }
+                }
+            },
+        ]
+    }
+    records = [{
+        'fixed_amount': decimal.Decimal('12.34'),
+        'duration': timedelta(days=1, milliseconds=5),
+        'local_ts': local_ts,
+        'time_micros': time(1, 2, 3, 4),
+        'nanos': 1234567890123,
+        'mismatched': 42,
+        'nested': {
+            'ts': ts
+        },
+        'days': [ts.date(), ts.date() + timedelta(days=1)],
+    }]
+
+    def to_tuple(r):
+      return (
+          r.fixed_amount,
+          r.duration,
+          r.local_ts,
+          r.time_micros,
+          r.nanos,
+          r.mismatched,
+          r.nested.ts,
+          list(r.days))
+
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'logical.avro')
+      with open(path, 'wb') as f:
+        writer(f, parse_schema(avro_schema), records)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(path, as_rows=True)
+            # Reshuffle so that the rows go through the RowCoder.
+            | beam.Reshuffle()
+            | beam.Map(to_tuple))
+        assert_that(
+            readback,
+            equal_to([(
+                decimal.Decimal('12.34'),
+                timedelta(days=1, milliseconds=5),
+                local_ts,
+                time(1, 2, 3, 4),
+                1234567890123,
+                42,
+                Timestamp.from_utc_datetime(ts),
+                [ts.date(), ts.date() + timedelta(days=1)])]))
 
   @pytest.mark.xlang_sql_expansion_service
   @unittest.skipIf(
