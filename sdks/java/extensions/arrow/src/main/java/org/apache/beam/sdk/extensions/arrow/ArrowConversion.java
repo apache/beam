@@ -22,6 +22,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -30,7 +32,14 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.Float4Vector;
+import org.apache.arrow.vector.Float8Vector;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarBinaryVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorLoader;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
@@ -40,7 +49,6 @@ import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.util.Text;
-import org.apache.beam.sdk.schemas.CachingFactory;
 import org.apache.beam.sdk.schemas.Factory;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.Schema;
@@ -320,6 +328,29 @@ public class ArrowConversion {
     return new RecordBatchRowIterator(schema, vectorSchemaRoot);
   }
 
+  /**
+   * Loads a serialized Arrow IPC {@link ArrowRecordBatch} into a reusable {@link VectorSchemaRoot}
+   * using an existing {@link VectorLoader} and {@link RootAllocator}.
+   */
+  public static void loadSerializedRecordBatch(
+      VectorSchemaRoot vectorRoot,
+      VectorLoader vectorLoader,
+      InputStream inputStream,
+      RootAllocator allocator)
+      throws IOException {
+    vectorRoot.clear();
+    try (ReadChannel read = new ReadChannel(Channels.newChannel(inputStream));
+        ArrowRecordBatch arrowMessage = MessageSerializer.deserializeRecordBatch(read, allocator)) {
+      if (arrowMessage == null) {
+        throw new IOException("Failed to deserialize ArrowRecordBatch from empty stream");
+      }
+      vectorLoader.load(arrowMessage);
+    } catch (Throwable t) {
+      vectorRoot.clear();
+      throw t;
+    }
+  }
+
   @SuppressWarnings("nullness")
   public static RecordBatchRowIterator rowsFromSerializedRecordBatch(
       org.apache.arrow.vector.types.pojo.Schema arrowSchema,
@@ -327,15 +358,14 @@ public class ArrowConversion {
       RootAllocator allocator)
       throws IOException {
     VectorSchemaRoot vectorRoot = VectorSchemaRoot.create(arrowSchema, allocator);
-    VectorLoader vectorLoader = new VectorLoader(vectorRoot);
-    vectorRoot.clear();
-    try (ReadChannel read = new ReadChannel(Channels.newChannel(inputStream))) {
-      try (ArrowRecordBatch arrowMessage =
-          MessageSerializer.deserializeRecordBatch(read, allocator)) {
-        vectorLoader.load(arrowMessage);
-      }
+    try {
+      VectorLoader vectorLoader = new VectorLoader(vectorRoot);
+      loadSerializedRecordBatch(vectorRoot, vectorLoader, inputStream, allocator);
+      return rowsFromRecordBatch(ArrowSchemaTranslator.toBeamSchema(arrowSchema), vectorRoot);
+    } catch (Throwable t) {
+      vectorRoot.close();
+      throw t;
     }
-    return rowsFromRecordBatch(ArrowSchemaTranslator.toBeamSchema(arrowSchema), vectorRoot);
   }
 
   public static org.apache.arrow.vector.types.pojo.Schema arrowSchemaFromInput(InputStream input)
@@ -348,10 +378,12 @@ public class ArrowConversion {
   public static class RecordBatchRowIterator implements Iterator<Row>, AutoCloseable {
     private static final ArrowValueConverterVisitor valueConverterVisitor =
         new ArrowValueConverterVisitor();
+    private static final TypeDescriptor<Integer> INTEGER_TYPE_DESCRIPTOR =
+        TypeDescriptor.of(Integer.class);
     private final Schema schema;
     private final VectorSchemaRoot vectorSchemaRoot;
-    private final Factory<List<FieldValueGetter<Integer, Object>>> fieldValueGetters;
-    private Integer currRowIndex;
+    private final List<FieldValueGetter<Integer, Object>> resolvedGetters;
+    private int currRowIndex;
 
     private static class FieldVectorListValueGetterFactory
         implements Factory<List<FieldValueGetter<Integer, Object>>> {
@@ -368,46 +400,171 @@ public class ArrowConversion {
       @Override
       public List<FieldValueGetter<Integer, Object>> create(
           TypeDescriptor<?> typeDescriptor, Schema schema) {
-        return this.fieldVectors.stream()
-            .map(
-                (fieldVector) -> {
-                  Optional<Function<Object, Object>> optionalValue =
-                      fieldVector.getField().getFieldType().getType().accept(valueConverterVisitor);
-                  if (!optionalValue.isPresent()) {
-                    return new FieldValueGetter<Integer, Object>() {
-                      @Nullable
-                      @Override
-                      public Object get(Integer rowIndex) {
-                        return fieldVector.getObject(rowIndex);
-                      }
-
-                      @Override
-                      public String name() {
-                        return fieldVector.getField().getName();
-                      }
-                    };
-                  } else {
-                    Function<Object, Object> conversionFunction = optionalValue.get();
-                    return new FieldValueGetter<Integer, Object>() {
-                      @Nullable
-                      @Override
-                      public Object get(Integer rowIndex) {
-                        Object value = fieldVector.getObject(rowIndex);
-                        if (value == null) {
-                          return null;
-                        }
-
-                        return conversionFunction.apply(value);
-                      }
-
-                      @Override
-                      public String name() {
-                        return fieldVector.getField().getName();
-                      }
-                    };
+        List<FieldValueGetter<Integer, Object>> getters = new ArrayList<>(this.fieldVectors.size());
+        for (FieldVector fieldVector : this.fieldVectors) {
+          final String fieldName = fieldVector.getField().getName();
+          if (fieldVector instanceof VarCharVector) {
+            final VarCharVector vec = (VarCharVector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    if (vec.isNull(idx)) {
+                      return null;
+                    }
+                    return new String(vec.get(idx), StandardCharsets.UTF_8);
                   }
-                })
-            .collect(Collectors.toList());
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof BigIntVector) {
+            final BigIntVector vec = (BigIntVector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : vec.get(idx);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof Float8Vector) {
+            final Float8Vector vec = (Float8Vector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : vec.get(idx);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof IntVector) {
+            final IntVector vec = (IntVector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : vec.get(idx);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof Float4Vector) {
+            final Float4Vector vec = (Float4Vector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : vec.get(idx);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof BitVector) {
+            final BitVector vec = (BitVector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : (vec.get(idx) != 0);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          } else if (fieldVector instanceof VarBinaryVector) {
+            final VarBinaryVector vec = (VarBinaryVector) fieldVector;
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    int idx = rowIndex;
+                    return vec.isNull(idx) ? null : vec.get(idx);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+            continue;
+          }
+          Optional<Function<Object, Object>> optionalValue =
+              fieldVector.getField().getFieldType().getType().accept(valueConverterVisitor);
+          if (!optionalValue.isPresent()) {
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    return fieldVector.getObject(rowIndex);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+          } else {
+            Function<Object, Object> conversionFunction = optionalValue.get();
+            getters.add(
+                new FieldValueGetter<Integer, Object>() {
+                  @Nullable
+                  @Override
+                  public Object get(Integer rowIndex) {
+                    Object value = fieldVector.getObject(rowIndex);
+                    if (value == null) {
+                      return null;
+                    }
+
+                    return conversionFunction.apply(value);
+                  }
+
+                  @Override
+                  public String name() {
+                    return fieldName;
+                  }
+                });
+          }
+        }
+        return getters;
       }
     }
 
@@ -564,9 +721,18 @@ public class ArrowConversion {
     private RecordBatchRowIterator(Schema schema, VectorSchemaRoot vectorSchemaRoot) {
       this.schema = schema;
       this.vectorSchemaRoot = vectorSchemaRoot;
-      this.fieldValueGetters =
-          new CachingFactory<>(
-              FieldVectorListValueGetterFactory.of(vectorSchemaRoot.getFieldVectors()));
+      this.resolvedGetters =
+          FieldVectorListValueGetterFactory.of(vectorSchemaRoot.getFieldVectors())
+              .create(INTEGER_TYPE_DESCRIPTOR, schema);
+      this.currRowIndex = 0;
+    }
+
+    /**
+     * Resets iteration back to row 0 after reloading the underlying {@link VectorSchemaRoot}.
+     * Callers must consume all previously returned lazy {@link Row} instances before reloading the
+     * {@link VectorSchemaRoot}.
+     */
+    public void reset() {
       this.currRowIndex = 0;
     }
 
@@ -585,12 +751,8 @@ public class ArrowConversion {
       if (!hasNext()) {
         throw new IllegalStateException("There are no more Rows.");
       }
-      Row result =
-          Row.withSchema(schema)
-              .withFieldValueGetters(
-                  this.fieldValueGetters, this.currRowIndex, TypeDescriptor.of(Integer.class));
-      this.currRowIndex += 1;
-      return result;
+      int rowIdx = this.currRowIndex++;
+      return Row.withFieldValueGetters(schema, resolvedGetters, rowIdx, INTEGER_TYPE_DESCRIPTOR);
     }
   }
 
