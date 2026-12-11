@@ -2462,6 +2462,82 @@ public class DataflowRunnerTest implements Serializable {
   }
 
   @Test
+  public void testStreamingGroupIntoBatchesWithPreBatchingOverride() throws IOException {
+    PipelineOptions options = buildPipelineOptions();
+    options.as(StreamingOptions.class).setStreaming(true);
+    Pipeline p = Pipeline.create(options);
+    p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
+        .apply(
+            "GroupIntoBatchesPreBatched",
+            GroupIntoBatches.<String, String>ofSize(2).withPreBatching());
+    p.run();
+
+    AtomicBoolean sawStreamingOverride = new AtomicBoolean(false);
+    AtomicBoolean sawPreBatchStep = new AtomicBoolean(false);
+    p.traverseTopologically(
+        new PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(Node node) {
+            if (node.getTransform() instanceof GroupIntoBatchesOverride.StreamingGroupIntoBatches) {
+              sawStreamingOverride.set(true);
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+
+          @Override
+          public void visitPrimitiveTransform(Node node) {
+            if (node.getFullName().contains("PreBatch")) {
+              sawPreBatchStep.set(true);
+            }
+          }
+        });
+    assertTrue(sawStreamingOverride.get());
+    assertTrue(sawPreBatchStep.get());
+  }
+
+  @Test
+  public void testStreamingGroupIntoBatchesWithShardedKeyAndPreBatchingOverride()
+      throws IOException {
+    PipelineOptions options = buildPipelineOptions();
+    List<String> experiments =
+        new ArrayList<>(
+            ImmutableList.of(
+                GcpOptions.STREAMING_ENGINE_EXPERIMENT, GcpOptions.WINDMILL_SERVICE_EXPERIMENT));
+    DataflowPipelineOptions dataflowOptions = options.as(DataflowPipelineOptions.class);
+    dataflowOptions.setExperiments(experiments);
+    dataflowOptions.setStreaming(true);
+    Pipeline p = Pipeline.create(options);
+    p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
+        .apply(
+            "GroupIntoBatchesShardedPreBatched",
+            GroupIntoBatches.<String, String>ofSize(2).withPreBatching().withShardedKey());
+    p.run();
+
+    AtomicBoolean sawShardedOverride = new AtomicBoolean(false);
+    AtomicBoolean sawPreBatchStep = new AtomicBoolean(false);
+    p.traverseTopologically(
+        new PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(Node node) {
+            if (node.getTransform()
+                instanceof GroupIntoBatchesOverride.StreamingGroupIntoBatchesWithShardedKey) {
+              sawShardedOverride.set(true);
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+
+          @Override
+          public void visitPrimitiveTransform(Node node) {
+            if (node.getFullName().contains("PreBatch")) {
+              sawPreBatchStep.set(true);
+            }
+          }
+        });
+    assertTrue(sawShardedOverride.get());
+    assertTrue(sawPreBatchStep.get());
+  }
+
+  @Test
   public void testPubsubSinkOverride() throws IOException {
     PipelineOptions options = buildPipelineOptions();
     List<String> experiments =
