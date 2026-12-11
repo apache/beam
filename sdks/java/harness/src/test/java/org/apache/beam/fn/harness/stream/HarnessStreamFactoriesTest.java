@@ -25,12 +25,15 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.fn.harness.data.BeamFnDataGrpcClient;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.model.fnexecution.v1.BeamFnControlGrpc;
 import org.apache.beam.model.fnexecution.v1.BeamFnDataGrpc;
@@ -88,21 +91,21 @@ public class HarnessStreamFactoriesTest {
     assertDirectMaxMessages(factories.getControl().getOutboundObserverFactory(), 0);
 
     assertEquals(
-        Integer.valueOf(100 * 1024 * 1024),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getData().getChannelFactory(),
             BeamFnDataGrpc.getDataMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(100 * 1024 * 1024),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getState().getChannelFactory().withDirectExecutor(),
             BeamFnStateGrpc.getStateMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(20 * 1024 * 1024),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getControl().getChannelFactory(),
             BeamFnControlGrpc.getControlMethod(),
@@ -164,13 +167,12 @@ public class HarnessStreamFactoriesTest {
   }
 
   @Test
-  public void testClampsThresholdAboveMaxOnReadyThreshold() {
+  public void testLargeTotalBufferSizeUsesPerStreamReservedThreshold() {
     AtomicReference<CallOptions> capturedOptions = new AtomicReference<>();
     ManagedChannelFactory baseFactory = captureChannelFactory(capturedOptions);
     PipelineOptions options =
         PipelineOptionsFactory.fromArgs(
-                "--dataOutboundBufferSizeBytes="
-                    + (HarnessStreamFactories.MAX_ON_READY_THRESHOLD_BYTES + 1L),
+                "--dataOutboundBufferSizeBytes=" + (3L * 1024 * 1024 * 1024),
                 "--stateOutboundBufferSizeBytes=" + (Integer.MAX_VALUE + 1L))
             .create();
 
@@ -179,14 +181,14 @@ public class HarnessStreamFactoriesTest {
     assertDirectMaxMessages(factories.getData().getOutboundObserverFactory(), 0);
     assertDirectMaxMessages(factories.getState().getOutboundObserverFactory(), 0);
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.MAX_ON_READY_THRESHOLD_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getData().getChannelFactory(),
             BeamFnDataGrpc.getDataMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.MAX_ON_READY_THRESHOLD_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getState().getChannelFactory(),
             BeamFnStateGrpc.getStateMethod(),
@@ -428,6 +430,193 @@ public class HarnessStreamFactoriesTest {
     } finally {
       if (channel != null) {
         channel.shutdownNow();
+      }
+      server.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testNettyLoopbackSharedPoolAcrossMultipleNamedStreams() throws Exception {
+    // Total 6 MiB across 2 named streams (1 MiB reserved each -> 4 MiB common pool -> 0.5 MiB
+    // soft-reserve each, 3 MiB slop). Stream A can take up to ~4.5 MiB (1 + 0.5 + 3) and blocks;
+    // Stream B still gets its 1 MiB reserved + 0.5 MiB soft-reserve while Stream A is stalled;
+    // draining Stream A wakes Stream B to finish.
+    long totalBufferBytes = 6L * 1024 * 1024;
+    int messagePayloadBytes = 256 * 1024;
+    int totalMessagesPerStream = 28; // 7 MiB per stream (> 6 MiB total)
+
+    CountDownLatch twoStreamsOpened = new CountDownLatch(2);
+    AtomicInteger totalReceived = new AtomicInteger();
+    CountDownLatch allReceived = new CountDownLatch(totalMessagesPerStream * 2);
+    List<ServerCallStreamObserver<Elements>> serverObservers =
+        Collections.synchronizedList(new ArrayList<>());
+
+    Server server =
+        NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
+            .flowControlWindow(65535)
+            .maxInboundMessageSize(Integer.MAX_VALUE)
+            .addService(
+                new BeamFnDataGrpc.BeamFnDataImplBase() {
+                  @Override
+                  public StreamObserver<Elements> data(StreamObserver<Elements> responseObserver) {
+                    ServerCallStreamObserver<Elements> serverObserver =
+                        (ServerCallStreamObserver<Elements>) responseObserver;
+                    serverObserver.disableAutoRequest();
+                    serverObservers.add(serverObserver);
+                    twoStreamsOpened.countDown();
+                    return new StreamObserver<Elements>() {
+                      @Override
+                      public void onNext(Elements value) {
+                        totalReceived.incrementAndGet();
+                        allReceived.countDown();
+                      }
+
+                      @Override
+                      public void onError(Throwable t) {}
+
+                      @Override
+                      public void onCompleted() {
+                        serverObserver.onCompleted();
+                      }
+                    };
+                  }
+                })
+            .build();
+    server.start();
+    BeamFnDataGrpcClient dataClient = null;
+    try {
+      PipelineOptions options =
+          PipelineOptionsFactory.fromArgs("--dataOutboundBufferSizeBytes=" + totalBufferBytes)
+              .create();
+      HarnessStreamFactories factories = HarnessStreamFactories.create(options);
+      dataClient =
+          new BeamFnDataGrpcClient(
+              factories.getData().getChannelFactory()::forDescriptor,
+              factories.getData().getOutboundObserverFactory());
+      ApiServiceDescriptor descriptor =
+          ApiServiceDescriptor.newBuilder().setUrl("localhost:" + server.getPort()).build();
+
+      StreamObserver<Elements> streamA = dataClient.getOutboundObserver(descriptor, "stream-a");
+      StreamObserver<Elements> streamB = dataClient.getOutboundObserver(descriptor, "stream-b");
+
+      assertTrue(
+          "Timed out waiting for both server streams",
+          twoStreamsOpened.await(10, TimeUnit.SECONDS));
+
+      Elements message =
+          Elements.newBuilder()
+              .addData(
+                  Elements.Data.newBuilder()
+                      .setInstructionId("inst")
+                      .setTransformId("tx")
+                      .setData(ByteString.copyFrom(new byte[messagePayloadBytes]))
+                      .build())
+              .build();
+
+      AtomicInteger sentA = new AtomicInteger();
+      AtomicInteger sentB = new AtomicInteger();
+      CountDownLatch doneA = new CountDownLatch(1);
+      CountDownLatch doneB = new CountDownLatch(1);
+      AtomicReference<Throwable> errorRef = new AtomicReference<>();
+
+      Thread threadA =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < totalMessagesPerStream; i++) {
+                    streamA.onNext(message);
+                    sentA.incrementAndGet();
+                  }
+                  streamA.onCompleted();
+                } catch (Throwable t) {
+                  errorRef.compareAndSet(null, t);
+                } finally {
+                  doneA.countDown();
+                }
+              },
+              "shared-pool-sender-a");
+      threadA.start();
+
+      Thread threadB = null;
+      try {
+        // Wait for Stream A to fill its reserved + soft-reserve + slop and block.
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadlineNanos
+            && doneA.getCount() > 0
+            && !(sentA.get() > 0 && threadA.getState() == Thread.State.TIMED_WAITING)) {
+          Thread.sleep(10);
+        }
+        int sentABeforeB = sentA.get();
+        assertNull("Sender threw unexpectedly", errorRef.get());
+        assertTrue(
+            "Expected Stream A to block below 7 MiB (shared pool limit ~4.5 MiB), sent "
+                + sentABeforeB,
+            sentABeforeB < totalMessagesPerStream);
+        assertTrue(
+            "Expected Stream A to send beyond 1 MiB reserved via pool (>= 12 x 256 KiB), sent "
+                + sentABeforeB,
+            sentABeforeB >= 12);
+
+        // Now start Stream B while Stream A is stalled: Stream B must still make progress using
+        // its 1 MiB reserved + 0.5 MiB soft-reserve before blocking.
+        threadB =
+            new Thread(
+                () -> {
+                  try {
+                    for (int i = 0; i < totalMessagesPerStream; i++) {
+                      streamB.onNext(message);
+                      sentB.incrementAndGet();
+                    }
+                    streamB.onCompleted();
+                  } catch (Throwable t) {
+                    errorRef.compareAndSet(null, t);
+                  } finally {
+                    doneB.countDown();
+                  }
+                },
+                "shared-pool-sender-b");
+        threadB.start();
+
+        long deadlineB = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadlineB
+            && doneB.getCount() > 0
+            && !(sentB.get() > 0 && threadB.getState() == Thread.State.TIMED_WAITING)) {
+          Thread.sleep(10);
+        }
+        int sentBWhileAStalled = sentB.get();
+        assertNull("Sender threw unexpectedly", errorRef.get());
+        assertTrue(
+            "Expected Stream B to send at least 1 MiB reserved + soft-reserve (>= 4 x 256 KiB), "
+                + "sent "
+                + sentBWhileAStalled,
+            sentBWhileAStalled >= 4);
+        assertTrue(
+            "Expected Stream B to block before completing all " + totalMessagesPerStream,
+            sentBWhileAStalled < totalMessagesPerStream);
+
+        // Drain both streams on the server -> both senders unblock and complete cleanly.
+        for (ServerCallStreamObserver<Elements> observer : serverObservers) {
+          observer.request(totalMessagesPerStream);
+        }
+
+        assertTrue("Timed out waiting for Stream A", doneA.await(10, TimeUnit.SECONDS));
+        assertTrue("Timed out waiting for Stream B", doneB.await(10, TimeUnit.SECONDS));
+        assertTrue(
+            "Timed out waiting for server to receive all messages",
+            allReceived.await(10, TimeUnit.SECONDS));
+        assertNull("Sender threw unexpectedly", errorRef.get());
+        assertEquals(totalMessagesPerStream * 2, totalReceived.get());
+      } finally {
+        threadA.interrupt();
+        threadA.join(5000);
+        if (threadB != null) {
+          threadB.interrupt();
+          threadB.join(5000);
+        }
+      }
+    } finally {
+      if (dataClient != null) {
+        dataClient.close();
       }
       server.shutdownNow();
     }
