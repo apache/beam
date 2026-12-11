@@ -347,10 +347,16 @@ public final class CdcReadUtils {
 
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
 
     CloseableIterable<Record> records =
         createReader(task, table, scanConfig, requiredSchema, eqResidual);
@@ -474,10 +480,16 @@ public final class CdcReadUtils {
     // of "has position delete" + "matches eq stats"
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
     CloseableIterable<Record> records =
         createReader(
             task,
