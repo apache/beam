@@ -888,8 +888,8 @@ public class TableSetupTest {
   }
 
   /**
-   * Exactly matching types resolve, including a non-null input column or list element on an
-   * OPTIONAL one.
+   * Matching types resolve, including a non-null input column or list element on an OPTIONAL one,
+   * an iterable for a list, and a struct whose fields match in different ways.
    */
   @Test
   public void acceptsMatchingTypesAndNonNullInputForOptionalTableColumn() {
@@ -900,19 +900,29 @@ public class TableSetupTest {
             Types.NestedField.optional(
                 3, "tags", Types.ListType.ofOptional(4, Types.StringType.get())),
             Types.NestedField.optional(
-                5, "prices", Types.ListType.ofOptional(6, Types.DecimalType.of(9, 2))));
+                5, "prices", Types.ListType.ofOptional(6, Types.DecimalType.of(9, 2))),
+            Types.NestedField.optional(
+                7,
+                "payment",
+                Types.StructType.of(
+                    Types.NestedField.optional(8, "amount", Types.DecimalType.of(9, 2)),
+                    Types.NestedField.optional(9, "paid_at", Types.TimestampType.withZone()))));
     TableIdentifier id = uniqueId("types_ok");
     CdcSinkTestUtils.createTable(
         catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
     // 'name' and the list elements non-null in the input against the table's optional ones: the
-    // safe direction. A Beam DECIMAL creates no decimal column, so 'prices' matches by Beam type
-    // only.
+    // safe direction. A Beam DECIMAL creates no decimal column, so 'prices', an iterable here,
+    // matches by Beam type only. In 'payment' it sits next to a DATETIME, which only matches by
+    // the timestamptz column it creates.
     Schema nonNull =
         Schema.builder()
             .addInt32Field("id")
             .addStringField("name")
             .addNullableArrayField("tags", Schema.FieldType.STRING)
-            .addNullableArrayField("prices", Schema.FieldType.DECIMAL)
+            .addNullableIterableField("prices", Schema.FieldType.DECIMAL)
+            .addNullableRowField(
+                "payment",
+                Schema.builder().addDecimalField("amount").addDateTimeField("paid_at").build())
             .build();
     TableSetup setup = tableSetup(cfg().build(), new TestDestinations(nonNull, null, null));
 

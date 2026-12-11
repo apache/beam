@@ -450,8 +450,8 @@ final class TableSetup implements Serializable {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!fits(inputType.withNullable(false), tableType.withNullable(false))
-          && !takes(columns.get(i).type(), icebergType(inputType))) {
+      if (!fits(
+          inputType.withNullable(false), tableType.withNullable(false), columns.get(i).type())) {
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
                 + destString
@@ -476,40 +476,62 @@ final class TableSetup implements Serializable {
   }
 
   /**
-   * Whether values of {@code input} fit {@code table}: the same type, nullable only where it is.
+   * Whether values of {@code input} fit {@code table}, the Beam type of Iceberg {@code column}. The
+   * input may be nullable only where the table is, and each leaf needs the table's type or one the
+   * column {@link #takes}, so a struct can hold a decimal next to a DATETIME. An iterable fits a
+   * list.
    */
-  private static boolean fits(Schema.FieldType input, Schema.FieldType table) {
-    if ((input.getNullable() && !table.getNullable())
-        || input.getTypeName() != table.getTypeName()) {
+  private static boolean fits(Schema.FieldType input, Schema.FieldType table, Type column) {
+    if (input.getNullable() && !table.getNullable()) {
       return false;
     }
     switch (table.getTypeName()) {
       case ARRAY:
-      case ITERABLE:
-        return fits(
-            checkStateNotNull(input.getCollectionElementType()),
-            checkStateNotNull(table.getCollectionElementType()));
-      case MAP:
-        return fits(
-                checkStateNotNull(input.getMapKeyType()), checkStateNotNull(table.getMapKeyType()))
-            && fits(
-                checkStateNotNull(input.getMapValueType()),
-                checkStateNotNull(table.getMapValueType()));
-      case ROW:
-        Schema inputRow = checkStateNotNull(input.getRowSchema());
-        Schema tableRow = checkStateNotNull(table.getRowSchema());
-        if (!inputRow.getFieldNames().equals(tableRow.getFieldNames())) {
-          return false;
+        if (input.getTypeName().isCollectionType()) {
+          return fits(
+              checkStateNotNull(input.getCollectionElementType()),
+              checkStateNotNull(table.getCollectionElementType()),
+              column.asListType().elementType());
         }
-        for (int i = 0; i < tableRow.getFieldCount(); i++) {
-          if (!fits(inputRow.getField(i).getType(), tableRow.getField(i).getType())) {
+        break;
+      case MAP:
+        if (input.getTypeName() == Schema.TypeName.MAP) {
+          Types.MapType mapType = column.asMapType();
+          return fits(
+                  checkStateNotNull(input.getMapKeyType()),
+                  checkStateNotNull(table.getMapKeyType()),
+                  mapType.keyType())
+              && fits(
+                  checkStateNotNull(input.getMapValueType()),
+                  checkStateNotNull(table.getMapValueType()),
+                  mapType.valueType());
+        }
+        break;
+      case ROW:
+        if (input.getTypeName() == Schema.TypeName.ROW) {
+          Schema inputRow = checkStateNotNull(input.getRowSchema());
+          Schema tableRow = checkStateNotNull(table.getRowSchema());
+          if (!inputRow.getFieldNames().equals(tableRow.getFieldNames())) {
             return false;
           }
+          List<Types.NestedField> columnFields = column.asStructType().fields();
+          for (int i = 0; i < tableRow.getFieldCount(); i++) {
+            if (!fits(
+                inputRow.getField(i).getType(),
+                tableRow.getField(i).getType(),
+                columnFields.get(i).type())) {
+              return false;
+            }
+          }
+          return true;
         }
-        return true;
+        break;
       default:
-        return input.withNullable(false).equals(table.withNullable(false));
+        if (input.withNullable(false).equals(table.withNullable(false))) {
+          return true;
+        }
     }
+    return takes(column, icebergType(input));
   }
 
   /**
