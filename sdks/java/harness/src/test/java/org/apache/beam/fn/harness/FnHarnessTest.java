@@ -17,6 +17,8 @@
  */
 package org.apache.beam.fn.harness;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.inOrder;
@@ -26,11 +28,16 @@ import static org.mockito.Mockito.when;
 import com.google.auto.service.AutoService;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.InstructionRequest;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.InstructionResponse;
@@ -38,6 +45,8 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi.LogControl;
 import org.apache.beam.model.fnexecution.v1.BeamFnControlGrpc;
 import org.apache.beam.model.fnexecution.v1.BeamFnLoggingGrpc;
 import org.apache.beam.model.pipeline.v1.Endpoints;
+import org.apache.beam.sdk.fn.channel.ManagedChannelFactory;
+import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
 import org.apache.beam.sdk.fn.test.TestStreams;
 import org.apache.beam.sdk.harness.JvmInitializer;
 import org.apache.beam.sdk.options.ExecutorOptions;
@@ -45,8 +54,14 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.TextFormat;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.CallOptions;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Channel;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientCall;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientInterceptor;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.MethodDescriptor;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ServerBuilder;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.junit.Rule;
 import org.junit.Test;
@@ -183,5 +198,139 @@ public class FnHarnessTest {
     inOrder.verify(environmentVariableMock, atLeastOnce()).apply(any());
     inOrder.verify(beforeProcessingMock).accept(any());
     inOrder.verify(instructionResponses).add(INSTRUCTION_RESPONSE);
+  }
+
+  @Test
+  public void testPerStreamOutboundBufferSizeOptions() throws Exception {
+    runHarnessAndVerifyOnReadyThresholds(PipelineOptionsFactory.create(), 20 * 1024 * 1024);
+    runHarnessAndVerifyOnReadyThresholds(
+        PipelineOptionsFactory.fromArgs("--controlOutboundBufferSizeBytes=4096").create(), 4096);
+    runHarnessAndVerifyOnReadyThresholds(
+        PipelineOptionsFactory.fromArgs("--controlOutboundBufferSizeBytes=0").create(), null);
+    runHarnessAndVerifyOnReadyThresholds(
+        PipelineOptionsFactory.fromArgs("--experiments=beam_fn_api_buffered_stream").create(),
+        null);
+  }
+
+  @Test
+  public void testLegacySingleOutboundObserverFactoryDoesNotSetControlThreshold() throws Exception {
+    runHarnessAndVerifyOnReadyThresholds(
+        PipelineOptionsFactory.fromArgs("--controlOutboundBufferSizeBytes=4096").create(),
+        /* useLegacySingleFactory= */ true,
+        null);
+  }
+
+  private void runHarnessAndVerifyOnReadyThresholds(
+      PipelineOptions options, Integer expectedControlThreshold) throws Exception {
+    runHarnessAndVerifyOnReadyThresholds(
+        options, /* useLegacySingleFactory= */ false, expectedControlThreshold);
+  }
+
+  @SuppressWarnings("deprecation")
+  private void runHarnessAndVerifyOnReadyThresholds(
+      PipelineOptions options, boolean useLegacySingleFactory, Integer expectedControlThreshold)
+      throws Exception {
+    Map<String, CallOptions> capturedCallOptions = new ConcurrentHashMap<>();
+    ClientInterceptor captureInterceptor =
+        new ClientInterceptor() {
+          @Override
+          public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+              MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+            capturedCallOptions.put(method.getFullMethodName(), callOptions);
+            return next.newCall(method, callOptions);
+          }
+        };
+
+    String loggingServerName = "logging-" + UUID.randomUUID();
+    String controlServerName = "control-" + UUID.randomUUID();
+    Server loggingServer =
+        InProcessServerBuilder.forName(loggingServerName)
+            .addService(
+                new BeamFnLoggingGrpc.BeamFnLoggingImplBase() {
+                  @Override
+                  public StreamObserver<BeamFnApi.LogEntry.List> logging(
+                      StreamObserver<LogControl> responseObserver) {
+                    return TestStreams.<BeamFnApi.LogEntry.List>withOnNext(entries -> {})
+                        .withOnCompleted(responseObserver::onCompleted)
+                        .build();
+                  }
+                })
+            .build();
+    loggingServer.start();
+    try {
+      Server controlServer =
+          InProcessServerBuilder.forName(controlServerName)
+              .addService(
+                  new BeamFnControlGrpc.BeamFnControlImplBase() {
+                    @Override
+                    public StreamObserver<InstructionResponse> control(
+                        StreamObserver<InstructionRequest> responseObserver) {
+                      CountDownLatch waitForResponses = new CountDownLatch(1);
+                      options
+                          .as(ExecutorOptions.class)
+                          .getScheduledExecutorService()
+                          .execute(
+                              () -> {
+                                responseObserver.onNext(INSTRUCTION_REQUEST);
+                                Uninterruptibles.awaitUninterruptibly(waitForResponses);
+                                responseObserver.onCompleted();
+                              });
+                      return TestStreams.<InstructionResponse>withOnNext(
+                              t -> waitForResponses.countDown())
+                          .withOnCompleted(waitForResponses::countDown)
+                          .build();
+                    }
+                  })
+              .build();
+      controlServer.start();
+      try {
+        Endpoints.ApiServiceDescriptor loggingDescriptor =
+            Endpoints.ApiServiceDescriptor.newBuilder().setUrl(loggingServerName).build();
+        Endpoints.ApiServiceDescriptor controlDescriptor =
+            Endpoints.ApiServiceDescriptor.newBuilder().setUrl(controlServerName).build();
+
+        if (useLegacySingleFactory) {
+          FnHarness.main(
+              "id",
+              options,
+              Collections.emptySet(),
+              loggingDescriptor,
+              controlDescriptor,
+              null,
+              ManagedChannelFactory.createInProcess()
+                  .withInterceptors(Collections.singletonList(captureInterceptor)),
+              OutboundObserverFactory.clientDirect(),
+              Caches.fromOptions(options));
+        } else {
+          FnHarness.main(
+              "id",
+              options,
+              Collections.emptySet(),
+              loggingDescriptor,
+              controlDescriptor,
+              null,
+              HarnessStreamFactories.create(
+                  options,
+                  ManagedChannelFactory.createInProcess()
+                      .withInterceptors(Collections.singletonList(captureInterceptor))),
+              Caches.fromOptions(options));
+        }
+      } finally {
+        controlServer.shutdownNow();
+      }
+    } finally {
+      loggingServer.shutdownNow();
+    }
+
+    CallOptions controlCallOptions =
+        capturedCallOptions.get(BeamFnControlGrpc.getControlMethod().getFullMethodName());
+    CallOptions loggingCallOptions =
+        capturedCallOptions.get(BeamFnLoggingGrpc.getLoggingMethod().getFullMethodName());
+    if (expectedControlThreshold == null) {
+      assertNull(controlCallOptions.getOnReadyThreshold());
+    } else {
+      assertEquals(expectedControlThreshold, controlCallOptions.getOnReadyThreshold());
+    }
+    assertNull(loggingCallOptions.getOnReadyThreshold());
   }
 }

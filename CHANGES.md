@@ -107,6 +107,8 @@
 
 [comment]: # "generic breaking changes if not covered in following sections."
 
+* Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+
 ### Package upgrades
 
 [comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
@@ -129,6 +131,7 @@
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Fixed `FixedWindows`, `SlidingWindows` and `CalendarWindows` assigning a timestamp before their start (more than one window before the epoch, or before the starting day, month or year of `CalendarWindows`) to a later window that does not contain it, and `CalendarWindows.months` and `CalendarWindows.years` beginning on a day that some months lack (such as the 31st or February 29) ending a window before the next one begins ([#41601](https://github.com/apache/beam/issues/41601)).
+* (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

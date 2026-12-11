@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import org.apache.beam.runners.core.StateInternals;
 import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateTag;
@@ -269,6 +270,32 @@ class KafkaStreamsStateInternals<K> implements StateInternals {
 
     public void clear() {
       store.delete(compositeKey(namespace, id));
+    }
+
+    // Every state() call binds a new object, and merging windows relies on equals() to tell the
+    // cell it is merging into apart from the cells it merges from (see StateMerging.mergeBags).
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof KafkaStreamsStateInternals<?>.AbstractState<?>)) {
+        return false;
+      }
+      KafkaStreamsStateInternals<?>.AbstractState<?> other =
+          (KafkaStreamsStateInternals<?>.AbstractState<?>) o;
+      return namespace.equals(other.namespace)
+          && id.equals(other.id)
+          && Arrays.equals(ownerKey(), other.ownerKey());
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(namespace, id, Arrays.hashCode(ownerKey()));
+    }
+
+    private byte[] ownerKey() {
+      return encodedKey;
     }
 
     ReadableState<Boolean> isEmptyState() {
