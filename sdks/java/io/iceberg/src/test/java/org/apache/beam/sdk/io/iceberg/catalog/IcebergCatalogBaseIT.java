@@ -33,6 +33,9 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.api.services.storage.model.StorageObject;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.LocalDateTime;
@@ -61,6 +64,7 @@ import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -81,9 +85,6 @@ import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.CombinedScanTask;
@@ -113,6 +114,8 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.encryption.InputFilesDecryptor;
+import org.apache.iceberg.exceptions.ForbiddenException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileIO;
@@ -121,6 +124,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.PartitionUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -188,11 +192,26 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
 
   public void catalogCleanup(List<Namespace> namespaces) throws IOException {
     for (Namespace namespace : namespaces) {
-      for (TableIdentifier identifier : catalog.listTables(namespace)) {
-        catalog.dropTable(identifier);
-      }
-      if (catalog instanceof SupportsNamespaces) {
-        ((SupportsNamespaces) catalog).dropNamespace(namespace);
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+          for (TableIdentifier identifier : catalog.listTables(namespace)) {
+            catalog.dropTable(identifier);
+          }
+          if (catalog instanceof SupportsNamespaces) {
+            ((SupportsNamespaces) catalog).dropNamespace(namespace);
+          }
+          break;
+        } catch (ForbiddenException e) {
+          if (attempt == 3) {
+            throw e;
+          }
+          try {
+            Thread.sleep(SETUP_TEARDOWN_SLEEP_MS * attempt);
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting to retry catalog cleanup", ie);
+          }
+        }
       }
     }
   }
@@ -220,6 +239,7 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
   @Before
   public void setUp() throws Exception {
     OPTIONS.as(DirectOptions.class).setTargetParallelism(1);
+    pipeline.getOptions().as(DirectOptions.class).setTargetParallelism(1);
     warehouse = warehouse(getClass());
     namespacesToCleanup.add(namespace());
     catalog = createCatalog();
@@ -1020,6 +1040,70 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     assertThat(
         returnedRecords,
         containsInAnyOrder(expectedRows.stream().map(RECORD_FUNC::apply).toArray()));
+  }
+
+  /**
+   * Iceberg v3 nanosecond timestamps keep all nine digits through a filtered read and a write that
+   * creates the destination table. The values sit 1 ns apart, so the filter only works if it
+   * compares nanoseconds.
+   */
+  @Test
+  public void testWriteReadNanosTimestamps() throws IOException {
+    // Hive can't create timestamp_ns columns, and Google lists them as unsupported in BigQuery
+    // and Lakehouse.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema nanosSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addLogicalTypeField("datetime_tz_ns", Timestamp.NANOS)
+            .addLogicalTypeField("datetime_ns", DateTime.NANOS)
+            .build();
+    java.time.Instant instant = java.time.Instant.parse("2025-01-01T00:00:00.123456789Z");
+    LocalDateTime dateTime = LocalDateTime.parse("2025-01-01T00:00:00.123456789");
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(
+                i ->
+                    Row.withSchema(nanosSchema)
+                        .addValues(i, instant.plusNanos(i), dateTime.plusNanos(i))
+                        .build())
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            beamSchemaToIcebergSchema(nanosSchema),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "nanos.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    Map<String, Object> readConfig = new HashMap<>(managedIcebergConfig(tableId()));
+    readConfig.put("filter", "\"datetime_tz_ns\" > '2025-01-01T00:00:00.123456793'");
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    writeConfig.put("partition_fields", Arrays.asList("hour(datetime_tz_ns)"));
+
+    PCollection<Row> read =
+        pipeline.apply("read", Managed.read(ICEBERG).withConfig(readConfig)).getSinglePCollection();
+    assertEquals(nanosSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.TimestampNanoType.withZone(), written.schema().findType("datetime_tz_ns"));
+    assertEquals(Types.TimestampNanoType.withoutZone(), written.schema().findType("datetime_ns"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
+                .filter(row -> checkStateNotNull(row.getInt64("id")) > 4)
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
   }
 
   @Test

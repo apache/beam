@@ -17,12 +17,13 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming.translation.batch;
 
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.batch.DoFnRunnerFactory.simple;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.helpers.EncoderHelpers.oneOfEncoder;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 import static org.apache.spark.sql.functions.col;
 
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
@@ -38,8 +39,8 @@ import org.apache.beam.runners.spark.structuredstreaming.metrics.MetricsAccumula
 import org.apache.beam.runners.spark.structuredstreaming.translation.PipelineTranslator.TranslationState;
 import org.apache.beam.runners.spark.structuredstreaming.translation.PipelineTranslator.UnresolvedTranslation;
 import org.apache.beam.runners.spark.structuredstreaming.translation.TransformTranslator;
-import org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions.SideInputValues;
 import org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions.SparkSideInputReader;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -48,12 +49,9 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignature;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
-import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoder;
 import org.apache.spark.sql.TypedColumn;
@@ -63,7 +61,7 @@ import scala.Tuple2;
 /**
  * Translator for {@link ParDo.MultiOutput} based on {@link DoFnRunners#simpleRunner}.
  *
- * <p>Each tag is encoded as individual column with a respective schema & encoder each.
+ * <p>Each tag is encoded as individual column with a respective schema and encoder each.
  *
  * <p>Stateful {@link org.apache.beam.sdk.transforms.DoFn DoFns}, those using timers, and those
  * annotated with {@link DoFn.RequiresTimeSortedInput} are translated by {@link
@@ -72,7 +70,8 @@ import scala.Tuple2;
  * <p>TODO:
  * <li>Add support for SplittableDoFn
  */
-class ParDoTranslatorBatch<InputT, OutputT>
+@Internal
+public class ParDoTranslatorBatch<InputT, OutputT>
     extends TransformTranslator<
         PCollection<? extends InputT>, PCollectionTuple, ParDo.MultiOutput<InputT, OutputT>> {
 
@@ -113,7 +112,7 @@ class ParDoTranslatorBatch<InputT, OutputT>
 
     PCollection<InputT> input = (PCollection<InputT>) cxt.getInput();
     SideInputReader sideInputReader =
-        createSideInputReader(transform.getSideInputs().values(), cxt);
+        SparkSideInputReader.create(transform.getSideInputs().values(), cxt);
     MetricsAccumulator metrics = MetricsAccumulator.getInstance(cxt.getSparkSession());
 
     TupleTag<OutputT> mainOut = transform.getMainOutputTag();
@@ -143,7 +142,10 @@ class ParDoTranslatorBatch<InputT, OutputT>
       // Persist as wide rows with one column per TupleTag to support different schemas
       Dataset<Tuple2<Integer, WindowedValue<Object>>> allTagsDS =
           cxt.getDataset(input).mapPartitions(doFnMapper, oneOfEncoder(encoders));
-      allTagsDS.persist(storageLevel);
+      // A streaming Dataset cannot be persisted, each consumed tag reruns the DoFn, see #41198.
+      if (!allTagsDS.isStreaming()) {
+        allTagsDS.persist(storageLevel);
+      }
 
       // divide into separate output datasets per tag
       for (TupleTag<?> tag : outputs.keySet()) {
@@ -215,7 +217,7 @@ class ParDoTranslatorBatch<InputT, OutputT>
    * <p>This can help to avoid unnecessary caching in case of multiple outputs if only {@code
    * mainTag} is consumed.
    */
-  static Map<TupleTag<?>, PCollection<?>> skipUnconsumedOutputs(
+  public static Map<TupleTag<?>, PCollection<?>> skipUnconsumedOutputs(
       Map<TupleTag<?>, PCollection<?>> outputs,
       TupleTag<?> mainTag,
       TupleTagList otherTags,
@@ -239,7 +241,7 @@ class ParDoTranslatorBatch<InputT, OutputT>
     }
   }
 
-  static Map<String, Integer> tagsColumnIndex(Collection<TupleTag<?>> tags) {
+  public static Map<String, Integer> tagsColumnIndex(Collection<TupleTag<?>> tags) {
     Map<String, Integer> index = Maps.newHashMapWithExpectedSize(tags.size());
     for (TupleTag<?> tag : tags) {
       index.put(tag.getId(), index.size());
@@ -249,7 +251,7 @@ class ParDoTranslatorBatch<InputT, OutputT>
 
   /** List of encoders indexed by column index, as assigned by {@code tagIdColIdx}. */
   @SuppressWarnings("rawtypes") // generic array creation
-  static List<Encoder<WindowedValue<Object>>> createEncoders(
+  public static List<Encoder<WindowedValue<Object>>> createEncoders(
       Map<TupleTag<?>, PCollection<?>> outputs,
       Map<String, Integer> tagIdColIdx,
       TransformTranslator<?, ?, ?>.Context ctx) {
@@ -260,23 +262,5 @@ class ParDoTranslatorBatch<InputT, OutputT>
       encoders[colIdx] = ctx.windowedEncoder((Coder) e.getValue().getCoder());
     }
     return Arrays.asList(encoders);
-  }
-
-  /** Broadcasts {@code views}, if any, and exposes them as a {@link SideInputReader}. */
-  static <T> SideInputReader createSideInputReader(
-      Collection<PCollectionView<?>> views, TranslationState cxt) {
-    if (views.isEmpty()) {
-      return SparkSideInputReader.empty();
-    }
-    Map<String, Broadcast<SideInputValues<?>>> broadcasts =
-        Maps.newHashMapWithExpectedSize(views.size());
-    for (PCollectionView<?> view : views) {
-      PCollection<T> pCol = checkStateNotNull((PCollection<T>) view.getPCollection());
-      // get broadcasted SideInputValues for pCol, if not available use loader function
-      Broadcast<SideInputValues<T>> broadcast =
-          cxt.getSideInputBroadcast(pCol, SideInputValues.loader(pCol));
-      broadcasts.put(view.getTagInternal().getId(), (Broadcast) broadcast);
-    }
-    return SparkSideInputReader.create(broadcasts);
   }
 }

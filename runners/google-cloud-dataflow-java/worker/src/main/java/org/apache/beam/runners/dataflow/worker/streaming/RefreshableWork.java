@@ -17,11 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming;
 
+import com.google.common.collect.ImmutableList;
 import org.apache.beam.runners.dataflow.worker.DataflowExecutionStateSampler;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** View of {@link Work} that exposes an interface for work refreshing. */
 @Internal

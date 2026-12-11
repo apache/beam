@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.stream.Collectors.toList;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.cloud.ByteArray;
 import com.google.cloud.Timestamp;
@@ -397,6 +397,8 @@ final class StructUtils {
         return struct.getBigDecimal(column);
       case STRING:
         return struct.getString(column);
+      case UUID:
+        return struct.getUuid(column).toString();
       case ARRAY:
         return getStructArrayValue(
             struct, struct.getColumnType(column).getArrayElementType(), field);
@@ -458,6 +460,10 @@ final class StructUtils {
         return struct.getDoubleList(column);
       case STRING:
         return struct.getStringList(column);
+      case UUID:
+        return struct.getUuidList(column).stream()
+            .<@Nullable String>map(u -> u == null ? null : u.toString())
+            .collect(toList());
       case NUMERIC:
         return struct.getBigDecimalList(column);
       case ARRAY:

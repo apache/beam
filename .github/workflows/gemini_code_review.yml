@@ -1,9 +1,10 @@
-# Licensed to the Apache Software Foundation (ASF) under one or more
-# contributor license agreements.  See the NOTICE file distributed with
-# this work for additional information regarding copyright ownership.
-# The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance with
-# the License.  You may obtain a copy of the License at
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
@@ -16,8 +17,9 @@
 name: Gemini Enterprise Code Review
 
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["PR Signal"]
+    types: [completed]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -26,66 +28,131 @@ on:
         description: 'Pull Request number to review'
         required: true
         type: number
+      dry_run:
+        description: 'Run full review and print formatted comments to logs/summary without posting to the PR'
+        required: false
+        default: false
+        type: boolean
 
-permissions: read-all
-
-concurrency:
-  group: gemini-code-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
-  cancel-in-progress: true
+permissions: {}
 
 jobs:
-  gemini-review:
-    name: Gemini Enterprise PR Review
+  # Lightweight pre-check on ubuntu-latest so synchronize/draft/already-reviewed
+  # PR Signal events never spin up a self-hosted runner.
+  resolve:
+    name: Resolve PR for Gemini Review
     if: >-
       github.repository == 'apache/beam' &&
       (
-        (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success'
+        ) ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/gemini review')) ||
         github.event_name == 'workflow_dispatch'
       )
-    runs-on: [self-hosted, ubuntu-24.04, main]
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
     permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      should_review: ${{ steps.resolve.outputs.should_review }}
+    steps:
+      - name: Checkout resolver scripts from master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          sparse-checkout: .test-infra/actions/*
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download PR signal metadata artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-signal-event
+          path: ${{ runner.temp }}/pr-signal-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR signal metadata
+        id: signal
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const readPrSignalEvent = require(path.resolve('.test-infra/actions/read_pr_signal_event.js'));
+            await readPrSignalEvent({ github, context, core });
+
+      - name: Resolve target PR and check eligibility
+        id: resolve
+        uses: actions/github-script@v9
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          PR_SIGNAL_PR_NUMBER: ${{ steps.signal.outputs.pr_number }}
+          PR_SIGNAL_ACTION: ${{ steps.signal.outputs.action }}
+          PR_SIGNAL_DRAFT: ${{ steps.signal.outputs.draft }}
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const resolveGeminiReviewPr = require(path.resolve('.test-infra/actions/resolve_gemini_review_pr.js'));
+            await resolveGeminiReviewPr({ github, context, core });
+
+  gemini-review:
+    name: Gemini Enterprise PR Review
+    needs: resolve
+    if: needs.resolve.outputs.should_review == 'true'
+    concurrency:
+      group: gemini-code-review-pr-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: true
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    timeout-minutes: 30
+    permissions:
+      checks: read
       contents: read
       pull-requests: write
 
     steps:
-      - name: Check for existing Gemini review from draft
-        id: check_draft_review
-        if: github.event_name == 'pull_request_target' && github.event.action == 'ready_for_review'
+      # Check out only the trusted default branch (master), never untrusted PR code.
+      - name: Checkout trusted base branch
+        uses: actions/checkout@v7
+        with:
+          ref: 'master'
+          path: repo
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Prepare read-only PR context
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
         with:
+          retries: 3
           script: |
-            const prNumber = Number(process.env.PR_NUMBER);
-            const reviews = await github.paginate(github.rest.pulls.listReviews, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              per_page: 100,
-            });
-            const reviewedInDraft = reviews.some(
-              r =>
-                r.user &&
-                r.user.login === 'github-actions[bot]' &&
-                typeof r.body === 'string' &&
-                r.body.includes('/gemini review')
-            );
-            if (reviewedInDraft) {
-              core.info(`PR #${prNumber} was already reviewed by Gemini while in draft; skipping automatic review on ready_for_review.`);
-            }
-            core.setOutput('reviewed_in_draft', reviewedInDraft ? 'true' : 'false');
+            const path = require('path');
+            const prepareContext = require(path.resolve('repo/infra/gemini_code_review/prepare_context.js'));
+            await prepareContext({ github, context, core });
+
+      # Pure read-only git log + non-executing formatters/linters on copied head files (never imports or runs PR code).
+      - name: Collect recent history and non-executing static checks
+        shell: bash
+        run: bash repo/infra/gemini_code_review/collect_static_checks.sh
 
       - name: Setup Node.js
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Run Gemini Enterprise Code Review Agent
         id: gemini_review
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         shell: bash
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
@@ -94,155 +161,27 @@ jobs:
           GOOGLE_CLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID || 'apache-beam-testing' }}
           GOOGLE_CLOUD_LOCATION: 'global'
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-argon' }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          PR_URL="https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
-
-          mkdir -p .gemini
-          cat << 'EOF' > .gemini/settings.json
-          {
-            "model": {
-              "maxSessionTurns": 25
-            },
-            "experimental": {
-              "directWebFetch": true
-            },
-            "tools": {
-              "core": [
-                "web_fetch"
-              ]
-            }
-          }
-          EOF
-
-          cat << 'EOF' > prompt_template.txt
-          You are an autonomous Apache Beam code review agent running on the Gemini Enterprise Agent Platform.
-          Review Pull Request: __PR_URL__
-
-          Respond with ONLY a single valid JSON object matching this exact schema (no markdown prose outside the JSON):
-          {
-            "summary": "## 📋 Review Summary\n\n2-3 sentence high-level assessment.\n\n## 🔍 General Feedback\n- Key architectural or cross-file observations.",
-            "comments": [
-              {
-                "path": "relative/path/to/file.ext",
-                "line": 123,
-                "side": "RIGHT",
-                "severity": "🟠 High",
-                "body": "Clear explanation of why this is an issue and how to fix it.",
-                "suggestion": "optional exact replacement for the single target line without backticks, or null"
-              }
-            ]
-          }
-          EOF
-          sed "s|__PR_URL__|${PR_URL}|g" prompt_template.txt > prompt.txt
-
-          npx --yes @google/gemini-cli@0.37.1 \
-            --yolo \
-            --model "${GEMINI_MODEL}" \
-            --prompt "$(cat prompt.txt)" \
-            --output-format json \
-            < /dev/null \
-            > gemini_raw_output.json
-
-          if jq -e . gemini_raw_output.json >/dev/null 2>&1; then
-            jq -r '.response // ""' gemini_raw_output.json > gemini_response.txt
-          else
-            cp gemini_raw_output.json gemini_response.txt
-          fi
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+        run: bash repo/infra/gemini_code_review/run_review_agent.sh
 
       - name: Post PR Review to GitHub
-        if: steps.check_draft_review.outputs.reviewed_in_draft != 'true'
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
         with:
           script: |
-            const fs = require('fs');
-            const prNumber = Number(process.env.PR_NUMBER);
-            const rawResponse = fs.existsSync('gemini_response.txt')
-              ? fs.readFileSync('gemini_response.txt', 'utf8').trim()
-              : '';
-            if (!rawResponse) {
-              core.warning('Gemini agent returned an empty response; skipping PR review submission.');
-              return;
-            }
+            const path = require('path');
+            const postReview = require(path.resolve('repo/infra/gemini_code_review/post_review.js'));
+            await postReview({ github, context, core });
 
-            let parsed;
-            const fencedMatch = rawResponse.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-            const candidateJson = fencedMatch ? fencedMatch[1].trim() : rawResponse;
-            try {
-              parsed = JSON.parse(candidateJson);
-            } catch (firstErr) {
-              const firstBrace = rawResponse.indexOf('{');
-              const lastBrace = rawResponse.lastIndexOf('}');
-              if (firstBrace !== -1 && lastBrace > firstBrace) {
-                try {
-                  parsed = JSON.parse(rawResponse.slice(firstBrace, lastBrace + 1));
-                } catch {
-                  parsed = { summary: rawResponse, comments: [] };
-                }
-              } else {
-                parsed = { summary: rawResponse, comments: [] };
-              }
-            }
-
-            const inlineComments = [];
-            if (Array.isArray(parsed.comments)) {
-              for (const item of parsed.comments) {
-                if (!item || !item.path || !item.body || !Number.isInteger(Number(item.line)) || Number(item.line) <= 0) {
-                  continue;
-                }
-                const side = item.side === 'LEFT' ? 'LEFT' : 'RIGHT';
-                const line = Number(item.line);
-                const severityPrefix = item.severity ? `**${item.severity}**: ` : '';
-                let commentBody = `${severityPrefix}${item.body.trim()}`;
-
-                if (item.suggestion && String(item.suggestion).trim() !== '' && item.suggestion !== 'null') {
-                  commentBody += `\n\n\`\`\`suggestion\n${String(item.suggestion).replace(/\r\n/g, '\n')}\n\`\`\``;
-                }
-
-                inlineComments.push({
-                  path: item.path,
-                  line,
-                  side,
-                  body: commentBody,
-                });
-              }
-            }
-
-            const baseSummary = parsed.summary
-              ? String(parsed.summary).trim()
-              : '## 📋 Review Summary\n\nAutomated code review completed.';
-            const reviewBody = `${baseSummary}\n\n---\n*💡 Tip: Comment \`/gemini review\` on this pull request to trigger a new Gemini code review.*`;
-
-            try {
-              await github.rest.pulls.createReview({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber,
-                event: 'COMMENT',
-                body: reviewBody,
-                comments: inlineComments,
-              });
-              core.info(`Posted Gemini review on PR #${prNumber} with ${inlineComments.length} inline comment(s).`);
-            } catch (reviewErr) {
-              core.warning(`Failed to post inline review comments (${reviewErr.message}); falling back to summary-only review.`);
-              const allNotes = inlineComments.map(
-                c => `- **\`${c.path}\` (line ${c.line})**: ${c.body}`
-              );
-              const fallbackBody = [
-                reviewBody,
-                allNotes.length > 0 ? '## 💬 Inline Findings\n\n' + allNotes.join('\n\n') : '',
-              ].filter(Boolean).join('\n\n');
-
-              await github.rest.pulls.createReview({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber,
-                event: 'COMMENT',
-                body: fallbackBody,
-              });
-            }
+      - name: Clean up temporary review files
+        if: always()
+        shell: bash
+        run: |
+          rm -rf pr_context verifier_only .gemini hunter_prompt.txt verifier_prompt.txt repair_prompt.txt gemini_hunter_raw.json gemini_raw_output.json gemini_repair_raw.json gemini_response.txt gemini_response_broken.txt gemini_repair_candidate.txt GEMINI_TRUSTED_GUIDE_*.md
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "${RUNNER_TEMP}/gemini_review_threads.json"
+          fi

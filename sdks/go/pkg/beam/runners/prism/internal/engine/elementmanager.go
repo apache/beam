@@ -771,12 +771,15 @@ func (em *ElementManager) StateForBundle(rb RunBundle) TentativeData {
 					linkMap[w] = wlinkMap
 				}
 				var mm map[string][][]byte
-				if len(data.Multimap) > 0 {
-					mm = map[string][][]byte{}
-					for uk, v := range data.Multimap {
-						// Clone the "holding" slice, but refer to the existing data bytes.
-						mm[uk] = append([][]byte(nil), v...)
+				for uk, v := range data.Multimap {
+					if len(v) == 0 {
+						continue
 					}
+					if mm == nil {
+						mm = map[string][][]byte{}
+					}
+					// Clone the "holding" slice, but refer to the existing data bytes.
+					mm[uk] = append([][]byte(nil), v...)
 				}
 				// Clone the "holding" slice, but refer to the existing data bytes.
 				wlinkMap[key] = StateData{
@@ -1997,7 +2000,7 @@ keysPerBundle:
 					timerCleared = true
 					continue // Timer has "fired" already, so this can be ignored.
 				}
-				if e.timestamp != lastSet.firing {
+				if e.sequence < 0 || e.timestamp != lastSet.firing || e.holdTimestamp != lastSet.hold {
 					timerCleared = true
 					continue
 				}
@@ -2311,7 +2314,15 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 		// triggers don't hold back the watermark, so no holds are in the triggered bundle.
 		var pendingAdjustment int
 		var elems []element
-		state := ss.state[LinkID{}][e.window][string(e.keyBytes)]
+		wv, ok := ss.state[LinkID{}][e.window]
+		if !ok {
+			// The window's trigger state has already been garbage collected because
+			// the output watermark passed the end of the window (e.g. the final
+			// on-time pane fired). The window is closed, so this stale
+			// AfterProcessingTime timer must not produce another pane.
+			return toProcess, panesInBundle, 0
+		}
+		state := wv[string(e.keyBytes)]
 		endOfWindowReached := e.window.MaxTimestamp() < ss.input
 		ready := ss.strat.IsTriggerReady(triggerInput{
 			newElementCount:    0,
@@ -2326,7 +2337,7 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 			elems, pendingAdjustment = ss.buildTriggeredBundle(em, string(e.keyBytes), e.window)
 			toProcess = append(toProcess, elems...)
 
-			ss.state[LinkID{}][e.window][string(e.keyBytes)] = state
+			wv[string(e.keyBytes)] = state
 
 			panesInBundle = append(panesInBundle, bundlePane{})
 		}

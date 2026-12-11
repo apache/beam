@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.jms;
 
+import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.apache.beam.sdk.io.UnboundedSource.UnboundedReader.BACKLOG_UNKNOWN;
 import static org.apache.beam.sdk.io.jms.CommonJms.PASSWORD;
 import static org.apache.beam.sdk.io.jms.CommonJms.QUEUE;
@@ -25,7 +26,6 @@ import static org.apache.beam.sdk.io.jms.CommonJms.USERNAME;
 import static org.apache.beam.sdk.io.jms.CommonJms.toSerializableFunction;
 import static org.apache.beam.sdk.io.jms.JmsIO.Writer.JMS_IO_PRODUCER_METRIC_NAME;
 import static org.apache.beam.sdk.io.jms.JmsIO.Writer.PUBLICATION_RETRIES_METRIC_NAME;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
@@ -45,6 +45,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.base.Throwables;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
@@ -92,7 +93,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableBiFunction;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.apache.qpid.jms.JmsAcknowledgeCallback;
 import org.apache.qpid.jms.JmsConnectionFactory;
 import org.apache.qpid.jms.message.JmsTextMessage;
@@ -620,6 +620,46 @@ public class JmsIOTest {
     restored.finalizeCheckpoint();
 
     assertEquals(7, count(QUEUE));
+  }
+
+  @Test
+  public void testCheckpointTakenForProgressIsAcknowledgedWithTheNextOne() throws Exception {
+    UnboundedJmsReader reader = setupReaderForTest();
+    assertTrue(startWithRetry(reader));
+    for (int i = 0; i < 3; i++) {
+      assertTrue(advanceWithRetry(reader));
+    }
+
+    // a checkpoint that is never finalized, as when Beam's SDF wrapper reports progress
+    reader.getCheckpointMark();
+
+    assertTrue(advanceWithRetry(reader));
+    assertTrue(advanceWithRetry(reader));
+    assertEquals(10, count(QUEUE));
+
+    // finalizing the checkpoint that ends the bundle acks the 6 messages read
+    reader.getCheckpointMark().finalizeCheckpoint();
+
+    assertEquals(4, count(QUEUE));
+  }
+
+  @Test
+  public void testResumingFromCheckpointAcknowledgesIt() throws Exception {
+    UnboundedJmsReader reader = setupReaderForTest();
+    assertTrue(startWithRetry(reader));
+    assertTrue(advanceWithRetry(reader));
+    assertTrue(advanceWithRetry(reader));
+    JmsCheckpointMark mark = (JmsCheckpointMark) reader.getCheckpointMark();
+    assertEquals(10, count(QUEUE));
+
+    // the finalize callback is lost, and the runner recreates the reader from the checkpoint
+    JmsIO.UnboundedJmsSource<?> source = (JmsIO.UnboundedJmsSource<?>) reader.getCurrentSource();
+    JmsCheckpointMark restored = CoderUtils.clone(source.getCheckpointMarkCoder(), mark);
+    UnboundedJmsReader recreated = source.createReader(PipelineOptionsFactory.create(), restored);
+
+    assertEquals(7, count(QUEUE));
+    recreated.close();
+    reader.close();
   }
 
   @Test

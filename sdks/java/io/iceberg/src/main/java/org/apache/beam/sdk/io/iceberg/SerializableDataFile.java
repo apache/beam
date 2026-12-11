@@ -20,6 +20,10 @@ package org.apache.beam.sdk.io.iceberg;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Equivalence;
+import com.google.common.collect.Maps;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -30,9 +34,6 @@ import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Equivalence;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
@@ -191,7 +192,7 @@ public abstract class SerializableDataFile {
               f.specId(), spec.specId()));
     }
     // jsonPartition is the primary (handles evolved specs, special characters).
-    // partitionPath is the fallback for values that don't round-trip through JSON.
+    // partitionPath doesn't parse back reliably, so only elements from before jsonPartition use it.
     String jsonPartition = SingleValueParser.toJson(spec.partitionType(), f.partition());
     String partitionPath = spec.partitionToPath(f.partition());
 
@@ -260,13 +261,7 @@ public abstract class SerializableDataFile {
 
     @Nullable String jsonPartition = getJsonPartition();
     if (jsonPartition != null) {
-      try {
-        builder = builder.withPartition(partition(partitionSpec));
-      } catch (RuntimeException e) {
-        // Some partition values (e.g. NaN / Infinity floating-point) don't round-trip through the
-        // JSON representation; fall back to the partition-path string, which handles them.
-        builder = builder.withPartitionPath(getPartitionPath());
-      }
+      builder = builder.withPartition(partition(partitionSpec));
     } else {
       // Elements decoded from a pre-jsonPartition release carry only the partition path.
       builder = builder.withPartitionPath(getPartitionPath());
@@ -276,8 +271,8 @@ public abstract class SerializableDataFile {
 
   @VisibleForTesting
   StructLike partition(PartitionSpec spec) {
-    return (StructLike)
-        SingleValueParser.fromJson(spec.partitionType(), checkStateNotNull(getJsonPartition()));
+    return PartitionUtils.partitionFromJson(
+        spec.partitionType(), checkStateNotNull(getJsonPartition()));
   }
 
   // ByteBuddyUtils has trouble converting Map value type ByteBuffer
@@ -347,6 +342,25 @@ public abstract class SerializableDataFile {
         && Objects.equals(getFirstRowId(), that.getFirstRowId());
   }
 
+  @SuppressFBWarnings(
+      value = "HE_INHERITS_EQUALS_USE_HASHCODE",
+      justification =
+          "Guava Equivalence overrides equals() only for annotations and retains Object identity"
+              + " semantics.")
+  private static final class ByteArrayEquivalence extends Equivalence<byte[]> {
+    @Override
+    protected boolean doEquivalent(byte[] a, byte[] b) {
+      return Arrays.equals(a, b);
+    }
+
+    @Override
+    protected int doHash(byte[] bytes) {
+      return Arrays.hashCode(bytes);
+    }
+  }
+
+  private static final Equivalence<byte[]> BYTE_ARRAY_EQUIVALENCE = new ByteArrayEquivalence();
+
   static boolean mapEquals(
       @Nullable Map<Integer, byte[]> map1, @Nullable Map<Integer, byte[]> map2) {
     if (map1 == null && map2 == null) {
@@ -354,20 +368,8 @@ public abstract class SerializableDataFile {
     } else if (map1 == null || map2 == null) {
       return false;
     }
-    Equivalence<byte[]> byteArrayEquivalence =
-        new Equivalence<byte[]>() {
-          @Override
-          protected boolean doEquivalent(byte[] a, byte[] b) {
-            return Arrays.equals(a, b);
-          }
 
-          @Override
-          protected int doHash(byte[] bytes) {
-            return Arrays.hashCode(bytes);
-          }
-        };
-
-    return Maps.difference(map1, map2, byteArrayEquivalence).areEqual();
+    return Maps.difference(map1, map2, BYTE_ARRAY_EQUIVALENCE).areEqual();
   }
 
   @Override

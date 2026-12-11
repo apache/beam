@@ -21,6 +21,7 @@
 import bz2
 import glob
 import gzip
+import json
 import logging
 import os
 import platform
@@ -1639,6 +1640,39 @@ class TextSinkTest(unittest.TestCase):
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
 
+  def test_write_pipeline_outputs_final_file_paths(self):
+    # assert_that groups the output, which failed the job on Prism while it was
+    # timestamped past the end of the global window (#41245).
+    expected = [self.path + '-%05d-of-00003' % i for i in range(3)]
+    with TestPipeline() as pipeline:
+      file_paths = (
+          pipeline
+          | beam.core.Create(self.lines)
+          | 'Write' >> WriteToText(self.path, num_shards=3))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(self.path + '*')), expected)
+
+  def test_write_pipeline_output_timestamps_in_global_window(self):
+    # Output timestamped past the end of the global window is dropped, or fails
+    # the job, when it is grouped downstream (#41245).
+    def output_timestamp(unused_path, ts=beam.DoFn.TimestampParam):
+      # Emit the timestamp as a value, so assert_that can group it either way.
+      return beam.window.TimestampedValue(ts, 0)
+
+    for num_shards in (0, 3):
+      with TestPipeline() as pipeline:
+        timestamps = (
+            pipeline
+            | beam.core.Create(self.lines)
+            | 'Write' >> WriteToText(
+                self.path + '-%d' % num_shards, num_shards=num_shards)
+            | beam.Map(output_timestamp))
+        assert_that(
+            timestamps,
+            equal_to([beam.window.GlobalWindow().max_timestamp()] *
+                     max(num_shards, 1)))
+
   def test_write_pipeline_auto_compression(self):
     with TestPipeline() as pipeline:
       pcoll = pipeline | beam.core.Create(self.lines)
@@ -1889,6 +1923,48 @@ class JsonTest(unittest.TestCase):
 
         _ = pcoll | beam.Map(check_types)
 
+  def test_float_precision(self):
+    records = [
+        beam.Row(id=1, x=0.1234567890123),
+        beam.Row(id=2, x=1e-11),
+        beam.Row(id=3, x=0.1234567890123456),
+    ]
+
+    def write_and_read(**kwargs):
+      with tempfile.TemporaryDirectory() as dest:
+        with TestPipeline() as p:
+          _ = p | beam.Create(records) | beam.io.WriteToJson(
+              os.path.join(dest, 'out'), **kwargs)
+        written = []
+        for path in glob.glob(os.path.join(dest, 'out*')):
+          with open(path) as f:
+            written.extend(json.loads(line) for line in f if line.strip())
+        return written
+
+    # By default pandas' maximum of 15 decimal places is used: the first two
+    # values are preserved, while the third needs 16 decimal places and is
+    # therefore rounded to 15.
+    self.assertCountEqual(
+        write_and_read(),
+        [{
+            'id': 1, 'x': 0.1234567890123
+        }, {
+            'id': 2, 'x': 1e-11
+        }, {
+            'id': 3, 'x': 0.123456789012346
+        }])
+
+    # An explicit double_precision is honored (pandas' own default is 10).
+    self.assertCountEqual(
+        write_and_read(double_precision=10),
+        [{
+            'id': 1, 'x': 0.123456789
+        }, {
+            'id': 2, 'x': 0.0
+        }, {
+            'id': 3, 'x': 0.123456789
+        }])
+
 
 class GenerateEvent(beam.PTransform):
   @staticmethod
@@ -2009,6 +2085,30 @@ class WriteStreamingTest(unittest.TestCase):
   def tearDown(self):
     if os.path.exists(self.tempdir):
       shutil.rmtree(self.tempdir)
+
+  def test_write_streaming_outputs_final_file_paths(self):
+    prefix = os.path.join(self.tempdir, 'output')
+    expected = [
+        prefix + '-[0.0, 10.0)-00000-of-00001.txt',
+        prefix + '-[10.0, 20.0)-00000-of-00001.txt',
+    ]
+    with TestPipeline() as p:
+      file_paths = (
+          p
+          | TestStream().advance_watermark_to(0).add_elements([
+              beam.window.TimestampedValue('a', 1),
+              beam.window.TimestampedValue('b', 2)
+          ]).advance_watermark_to(15).add_elements([
+              beam.window.TimestampedValue('c', 16)
+          ]).advance_watermark_to_infinity()
+          | WriteToText(
+              prefix,
+              file_name_suffix='.txt',
+              num_shards=1,
+              triggering_frequency=10))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(glob.escape(prefix) + '*')), expected)
 
   def test_write_streaming_2_shards_default_shard_name_template(
       self, num_shards=2):
