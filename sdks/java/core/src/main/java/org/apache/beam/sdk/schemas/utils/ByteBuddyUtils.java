@@ -26,6 +26,7 @@ import com.google.common.collect.Collections2;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.google.common.primitives.Primitives;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
@@ -43,13 +44,25 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.SortedSet;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.NamingStrategy;
 import net.bytebuddy.NamingStrategy.SuffixingRandom.BaseNameResolver;
@@ -430,6 +443,107 @@ public class ByteBuddyUtils {
       return (ArrayList<T>) iterable;
     }
     return Lists.newArrayList(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link LinkedList} without copying if it already is one. */
+  public static <T> LinkedList<T> ensureLinkedList(Iterable<T> iterable) {
+    if (iterable instanceof LinkedList) {
+      return (LinkedList<T>) iterable;
+    }
+    return Lists.newLinkedList(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link Set} without copying if it already is one. */
+  public static <T> Set<T> ensureSet(Iterable<T> iterable) {
+    if (iterable instanceof Set) {
+      return (Set<T>) iterable;
+    }
+    return Sets.newHashSet(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link HashSet} without copying if it already is one. */
+  public static <T> HashSet<T> ensureHashSet(Iterable<T> iterable) {
+    if (iterable instanceof HashSet) {
+      return (HashSet<T>) iterable;
+    }
+    return Sets.newHashSet(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link LinkedHashSet} without copying if it already is one. */
+  public static <T> LinkedHashSet<T> ensureLinkedHashSet(Iterable<T> iterable) {
+    if (iterable instanceof LinkedHashSet) {
+      return (LinkedHashSet<T>) iterable;
+    }
+    return Sets.newLinkedHashSet(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link SortedSet} without copying if it already is one. */
+  public static <T> SortedSet<T> ensureSortedSet(Iterable<T> iterable) {
+    if (iterable instanceof SortedSet) {
+      return (SortedSet<T>) iterable;
+    }
+    return ensureTreeSet(iterable);
+  }
+
+  /** Returns {@code iterable} as a {@link TreeSet} without copying if it already is one. */
+  public static <T> TreeSet<T> ensureTreeSet(Iterable<T> iterable) {
+    if (iterable instanceof TreeSet) {
+      return (TreeSet<T>) iterable;
+    }
+    TreeSet<T> result = new TreeSet<>();
+    Iterables.addAll(result, iterable);
+    return result;
+  }
+
+  /** Returns {@code map} as a {@link HashMap} without copying if it already is one. */
+  @SuppressWarnings("unchecked")
+  public static <K, V> HashMap<K, V> ensureHashMap(Map<K, V> map) {
+    if (map instanceof HashMap) {
+      return (HashMap<K, V>) map;
+    }
+    if (map instanceof TransformingMap
+        && ((TransformingMap<?, ?, ?, ?>) map).delegateMap instanceof HashMap) {
+      return (HashMap<K, V>) ((TransformingMap<?, ?, ?, ?>) map).delegateMap;
+    }
+    return new HashMap<>(map);
+  }
+
+  /** Returns {@code map} as a {@link LinkedHashMap} without copying if it already is one. */
+  public static <K, V> LinkedHashMap<K, V> ensureLinkedHashMap(Map<K, V> map) {
+    if (map instanceof LinkedHashMap) {
+      return (LinkedHashMap<K, V>) map;
+    }
+    return new LinkedHashMap<>(map);
+  }
+
+  /** Returns {@code map} as a {@link SortedMap} without copying if it already is one. */
+  public static <K, V> SortedMap<K, V> ensureSortedMap(Map<K, V> map) {
+    if (map instanceof SortedMap) {
+      return (SortedMap<K, V>) map;
+    }
+    return ensureTreeMap(map);
+  }
+
+  /** Returns {@code map} as a {@link TreeMap} without copying if it already is one. */
+  @SuppressWarnings("unchecked")
+  public static <K, V> TreeMap<K, V> ensureTreeMap(Map<K, V> map) {
+    if (map instanceof TreeMap) {
+      return (TreeMap<K, V>) map;
+    }
+    if (map instanceof TransformingMap
+        && ((TransformingMap<?, ?, ?, ?>) map).delegateMap instanceof TreeMap) {
+      return (TreeMap<K, V>) ((TransformingMap<?, ?, ?, ?>) map).delegateMap;
+    }
+    return new TreeMap<>(map);
+  }
+
+  /** Returns {@code map} as a {@link ConcurrentHashMap} without copying if it already is one. */
+  public static <K extends @NonNull Object, V extends @NonNull Object>
+      ConcurrentHashMap<K, V> ensureConcurrentHashMap(Map<K, V> map) {
+    if (map instanceof ConcurrentHashMap) {
+      return (ConcurrentHashMap<K, V>) map;
+    }
+    return new ConcurrentHashMap<>(map);
   }
 
   /** Eagerly transforms {@code iterable} into a pre-sized {@link ArrayList} in a single pass. */
@@ -1408,16 +1522,79 @@ public class ByteBuddyUtils {
       return new ShortCircuitReturnNull(readValue, stackManipulation);
     }
 
+    private static StackManipulation narrowCollection(
+        StackManipulation value, Class<?> rawType, boolean valueIsCollection) {
+      String helperName = null;
+      if (rawType.equals(Collection.class)) {
+        return valueIsCollection ? value : new Compound(value, TypeCasting.to(COLLECTION_TYPE));
+      } else if (rawType.equals(Set.class)) {
+        helperName = "ensureSet";
+      } else if (rawType.equals(HashSet.class)) {
+        helperName = "ensureHashSet";
+      } else if (rawType.equals(LinkedHashSet.class)) {
+        helperName = "ensureLinkedHashSet";
+      } else if (rawType.equals(SortedSet.class)) {
+        helperName = "ensureSortedSet";
+      } else if (rawType.equals(NavigableSet.class) || rawType.equals(TreeSet.class)) {
+        helperName = "ensureTreeSet";
+      }
+      if (helperName != null) {
+        return new Compound(
+            value,
+            MethodInvocation.invoke(
+                BYTE_BUDDY_UTILS_TYPE
+                    .getDeclaredMethods()
+                    .filter(ElementMatchers.named(helperName))
+                    .getOnly()));
+      }
+      return new Compound(value, TypeCasting.to(new ForLoadedType(rawType)));
+    }
+
+    private static StackManipulation narrowMap(StackManipulation value, Class<?> rawType) {
+      String helperName = null;
+      if (rawType.equals(Map.class)) {
+        return value;
+      } else if (rawType.equals(HashMap.class)) {
+        helperName = "ensureHashMap";
+      } else if (rawType.equals(LinkedHashMap.class)) {
+        helperName = "ensureLinkedHashMap";
+      } else if (rawType.equals(SortedMap.class)) {
+        helperName = "ensureSortedMap";
+      } else if (rawType.equals(NavigableMap.class) || rawType.equals(TreeMap.class)) {
+        helperName = "ensureTreeMap";
+      } else if (rawType.equals(ConcurrentMap.class) || rawType.equals(ConcurrentHashMap.class)) {
+        helperName = "ensureConcurrentHashMap";
+      }
+      if (helperName != null) {
+        return new Compound(
+            value,
+            MethodInvocation.invoke(
+                BYTE_BUDDY_UTILS_TYPE
+                    .getDeclaredMethods()
+                    .filter(ElementMatchers.named(helperName))
+                    .getOnly()));
+      }
+      return new Compound(value, TypeCasting.to(new ForLoadedType(rawType)));
+    }
+
     @Override
     protected StackManipulation convertIterable(TypeDescriptor<?> type) {
+      Class<?> rawType = type.getRawType();
+      boolean exactIterable = rawType.equals(Iterable.class);
       final TypeDescriptor<?> iterableElementType =
           Preconditions.checkArgumentNotNull(ReflectUtils.getIterableComponentType(type));
-      if (!iterableElementType.hasUnresolvedParameters()
-          && !isIdentityConversion(
-              s -> getFactory().createSetterConversions(s).convert(iterableElementType))) {
-        if (readValue == IDENTITY_PROBE) {
-          return StackManipulation.Illegal.INSTANCE;
-        }
+      boolean elemNeedsConversion =
+          !iterableElementType.hasUnresolvedParameters()
+              && !isIdentityConversion(
+                  s -> getFactory().createSetterConversions(s).convert(iterableElementType));
+      if (!elemNeedsConversion && exactIterable) {
+        return readValue;
+      }
+      if (readValue == IDENTITY_PROBE) {
+        return StackManipulation.Illegal.INSTANCE;
+      }
+      StackManipulation result = readValue;
+      if (elemNeedsConversion) {
         Type rowElementType = getFactory().createTypeConversion(false).convert(iterableElementType);
         ForLoadedType conversionFunction =
             new ForLoadedType(
@@ -1425,24 +1602,32 @@ public class ByteBuddyUtils {
                     TypeDescriptor.of(rowElementType).getRawType(),
                     iterableElementType.getRawType(),
                     (s) -> getFactory().createSetterConversions(s).convert(iterableElementType)));
-        StackManipulation transformedContainer =
-            createTransformingContainer(conversionFunction, readValue);
-        return new ShortCircuitReturnNull(readValue, transformedContainer);
-      } else {
-        return readValue;
+        result = createTransformingContainer(conversionFunction, readValue);
       }
+      if (!exactIterable) {
+        result = new Compound(result, TypeCasting.to(new ForLoadedType(rawType)));
+      }
+      return elemNeedsConversion ? new ShortCircuitReturnNull(readValue, result) : result;
     }
 
     @Override
     protected StackManipulation convertCollection(TypeDescriptor<?> type) {
+      Class<?> rawType = type.getRawType();
+      boolean exactCollection = rawType.equals(Collection.class);
       final TypeDescriptor<?> collectionElementType =
           Preconditions.checkArgumentNotNull(ReflectUtils.getIterableComponentType(type));
-      if (!collectionElementType.hasUnresolvedParameters()
-          && !isIdentityConversion(
-              s -> getFactory().createSetterConversions(s).convert(collectionElementType))) {
-        if (readValue == IDENTITY_PROBE) {
-          return StackManipulation.Illegal.INSTANCE;
-        }
+      boolean elemNeedsConversion =
+          !collectionElementType.hasUnresolvedParameters()
+              && !isIdentityConversion(
+                  s -> getFactory().createSetterConversions(s).convert(collectionElementType));
+      if (!elemNeedsConversion && exactCollection) {
+        return readValue;
+      }
+      if (readValue == IDENTITY_PROBE) {
+        return StackManipulation.Illegal.INSTANCE;
+      }
+      StackManipulation result = readValue;
+      if (elemNeedsConversion) {
         Type rowElementType =
             getFactory().createTypeConversion(false).convert(collectionElementType);
         ForLoadedType conversionFunction =
@@ -1451,12 +1636,10 @@ public class ByteBuddyUtils {
                     TypeDescriptor.of(rowElementType).getRawType(),
                     collectionElementType.getRawType(),
                     (s) -> getFactory().createSetterConversions(s).convert(collectionElementType)));
-        StackManipulation transformedContainer =
-            createTransformingContainer(conversionFunction, readValue);
-        return new ShortCircuitReturnNull(readValue, transformedContainer);
-      } else {
-        return readValue;
+        result = createTransformingContainer(conversionFunction, readValue);
       }
+      StackManipulation narrowed = narrowCollection(result, rawType, !elemNeedsConversion);
+      return new ShortCircuitReturnNull(readValue, narrowed);
     }
 
     @Override
@@ -1464,11 +1647,50 @@ public class ByteBuddyUtils {
       if (readValue == IDENTITY_PROBE) {
         return StackManipulation.Illegal.INSTANCE;
       }
+      Class<?> rawType = type.getRawType();
       final TypeDescriptor<?> collectionElementType =
           Preconditions.checkArgumentNotNull(ReflectUtils.getIterableComponentType(type));
-      if (!collectionElementType.hasUnresolvedParameters()
-          && !isIdentityConversion(
-              s -> getFactory().createSetterConversions(s).convert(collectionElementType))) {
+      boolean elemNeedsConversion =
+          !collectionElementType.hasUnresolvedParameters()
+              && !isIdentityConversion(
+                  s -> getFactory().createSetterConversions(s).convert(collectionElementType));
+      if (rawType.equals(List.class) || rawType.isAssignableFrom(ArrayList.class)) {
+        if (elemNeedsConversion) {
+          Type rowElementType =
+              getFactory().createTypeConversion(false).convert(collectionElementType);
+          ForLoadedType conversionFunction =
+              new ForLoadedType(
+                  createCollectionTransformFunction(
+                      TypeDescriptor.of(rowElementType).getRawType(),
+                      collectionElementType.getRawType(),
+                      (s) ->
+                          getFactory().createSetterConversions(s).convert(collectionElementType)));
+          StackManipulation transformedList =
+              new Compound(
+                  readValue,
+                  loadFunctionInstance(conversionFunction),
+                  MethodInvocation.invoke(
+                      BYTE_BUDDY_UTILS_TYPE
+                          .getDeclaredMethods()
+                          .filter(ElementMatchers.named("transformToArrayList"))
+                          .getOnly()));
+          return new ShortCircuitReturnNull(readValue, transformedList);
+        }
+        // If the element conversion is identity, only wrap/copy when the runtime value is not
+        // already of the required List/ArrayList type.
+        String helperName = rawType.equals(List.class) ? "ensureList" : "ensureArrayList";
+        StackManipulation ensured =
+            new Compound(
+                readValue,
+                MethodInvocation.invoke(
+                    BYTE_BUDDY_UTILS_TYPE
+                        .getDeclaredMethods()
+                        .filter(ElementMatchers.named(helperName))
+                        .getOnly()));
+        return new ShortCircuitReturnNull(readValue, ensured);
+      }
+      StackManipulation result = readValue;
+      if (elemNeedsConversion) {
         Type rowElementType =
             getFactory().createTypeConversion(false).convert(collectionElementType);
         ForLoadedType conversionFunction =
@@ -1477,52 +1699,49 @@ public class ByteBuddyUtils {
                     TypeDescriptor.of(rowElementType).getRawType(),
                     collectionElementType.getRawType(),
                     (s) -> getFactory().createSetterConversions(s).convert(collectionElementType)));
-        StackManipulation transformedList =
-            new Compound(
-                readValue,
-                loadFunctionInstance(conversionFunction),
-                MethodInvocation.invoke(
-                    BYTE_BUDDY_UTILS_TYPE
-                        .getDeclaredMethods()
-                        .filter(ElementMatchers.named("transformToArrayList"))
-                        .getOnly()));
-        return new ShortCircuitReturnNull(readValue, transformedList);
+        result = createTransformingContainer(conversionFunction, readValue);
       }
-      // If the element conversion is identity, only wrap/copy when the runtime value is not
-      // already of the required List/ArrayList type.
-      String helperName = type.getRawType().equals(List.class) ? "ensureList" : "ensureArrayList";
-      StackManipulation ensured =
-          new Compound(
-              readValue,
-              MethodInvocation.invoke(
-                  BYTE_BUDDY_UTILS_TYPE
-                      .getDeclaredMethods()
-                      .filter(ElementMatchers.named(helperName))
-                      .getOnly()));
-      return new ShortCircuitReturnNull(readValue, ensured);
+      StackManipulation narrowed =
+          rawType.equals(LinkedList.class)
+              ? new Compound(
+                  result,
+                  MethodInvocation.invoke(
+                      BYTE_BUDDY_UTILS_TYPE
+                          .getDeclaredMethods()
+                          .filter(ElementMatchers.named("ensureLinkedList"))
+                          .getOnly()))
+              : new Compound(result, TypeCasting.to(new ForLoadedType(rawType)));
+      return new ShortCircuitReturnNull(readValue, narrowed);
     }
 
     @Override
     protected StackManipulation convertMap(TypeDescriptor<?> type) {
+      Class<?> rawType = type.getRawType();
+      boolean exactMap = rawType.equals(Map.class);
       final TypeDescriptor<?> keyElementType =
           Preconditions.checkArgumentNotNull(ReflectUtils.getMapType(type, 0));
       final TypeDescriptor<?> valueElementType =
           Preconditions.checkArgumentNotNull(ReflectUtils.getMapType(type, 1));
 
-      if (!keyElementType.hasUnresolvedParameters()
-          && !valueElementType.hasUnresolvedParameters()) {
-        boolean keyIdentity =
-            isIdentityConversion(
-                s -> getFactory().createSetterConversions(s).convert(keyElementType));
-        boolean valueIdentity =
-            isIdentityConversion(
-                s -> getFactory().createSetterConversions(s).convert(valueElementType));
-        if (keyIdentity && valueIdentity) {
-          return readValue;
-        }
-        if (readValue == IDENTITY_PROBE) {
-          return StackManipulation.Illegal.INSTANCE;
-        }
+      boolean canInspectEntries =
+          !keyElementType.hasUnresolvedParameters() && !valueElementType.hasUnresolvedParameters();
+      boolean keyIdentity =
+          !canInspectEntries
+              || isIdentityConversion(
+                  s -> getFactory().createSetterConversions(s).convert(keyElementType));
+      boolean valueIdentity =
+          !canInspectEntries
+              || isIdentityConversion(
+                  s -> getFactory().createSetterConversions(s).convert(valueElementType));
+
+      if (keyIdentity && valueIdentity && exactMap) {
+        return readValue;
+      }
+      if (readValue == IDENTITY_PROBE) {
+        return StackManipulation.Illegal.INSTANCE;
+      }
+      StackManipulation result = readValue;
+      if (!keyIdentity || !valueIdentity) {
         StackManipulation loadKeyFn;
         if (keyIdentity) {
           loadKeyFn = loadIdentityFunction();
@@ -1549,7 +1768,7 @@ public class ByteBuddyUtils {
                       (s) -> getFactory().createSetterConversions(s).convert(valueElementType)));
           loadValueFn = loadFunctionInstance(valueConversionFunction);
         }
-        StackManipulation transformedMap =
+        result =
             new Compound(
                 readValue,
                 loadKeyFn,
@@ -1559,9 +1778,9 @@ public class ByteBuddyUtils {
                         .getDeclaredMethods()
                         .filter(ElementMatchers.named("getTransformingMap"))
                         .getOnly()));
-        return new ShortCircuitReturnNull(readValue, transformedMap);
       }
-      return readValue;
+      StackManipulation narrowed = narrowMap(result, rawType);
+      return new ShortCircuitReturnNull(readValue, narrowed);
     }
 
     @Override

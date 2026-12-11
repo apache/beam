@@ -43,8 +43,14 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.FieldValueSetter;
@@ -679,5 +685,161 @@ public class JavaBeanUtilsTest {
             new GetterTypeSupplier().get(TypeDescriptor.of(LogicalFieldsBean.class), schema).get(0),
             new CustomTypeConversionsFactory());
     assertFalse(customGetter instanceof DirectLogicalTypeGetter);
+  }
+
+  public static class ContainerSubtypesBean {
+    private Set<String> strSet;
+    private HashSet<String> strHashSet;
+    private LinkedList<String> strLinkedList;
+    private HashMap<String, Integer> strIntHashMap;
+    private TreeMap<String, Integer> strIntTreeMap;
+    private Set<StringBuilder> convSet;
+    private HashMap<String, StringBuilder> convHashMap;
+
+    public Set<String> getStrSet() {
+      return strSet;
+    }
+
+    public void setStrSet(Set<String> strSet) {
+      this.strSet = strSet;
+    }
+
+    public HashSet<String> getStrHashSet() {
+      return strHashSet;
+    }
+
+    public void setStrHashSet(HashSet<String> strHashSet) {
+      this.strHashSet = strHashSet;
+    }
+
+    public LinkedList<String> getStrLinkedList() {
+      return strLinkedList;
+    }
+
+    public void setStrLinkedList(LinkedList<String> strLinkedList) {
+      this.strLinkedList = strLinkedList;
+    }
+
+    public HashMap<String, Integer> getStrIntHashMap() {
+      return strIntHashMap;
+    }
+
+    public void setStrIntHashMap(HashMap<String, Integer> strIntHashMap) {
+      this.strIntHashMap = strIntHashMap;
+    }
+
+    public TreeMap<String, Integer> getStrIntTreeMap() {
+      return strIntTreeMap;
+    }
+
+    public void setStrIntTreeMap(TreeMap<String, Integer> strIntTreeMap) {
+      this.strIntTreeMap = strIntTreeMap;
+    }
+
+    public Set<StringBuilder> getConvSet() {
+      return convSet;
+    }
+
+    public void setConvSet(Set<StringBuilder> convSet) {
+      this.convSet = convSet;
+    }
+
+    public HashMap<String, StringBuilder> getConvHashMap() {
+      return convHashMap;
+    }
+
+    public void setConvHashMap(HashMap<String, StringBuilder> convHashMap) {
+      this.convHashMap = convHashMap;
+    }
+  }
+
+  @Test
+  @SuppressWarnings("JdkObsolete")
+  public void testSetterCreatorWithSetAndHashMapSubtypes() {
+    TypeDescriptor<ContainerSubtypesBean> td = TypeDescriptor.of(ContainerSubtypesBean.class);
+    Schema schema = JavaBeanUtils.schemaFromJavaBeanClass(td, GetterTypeSupplier.INSTANCE);
+
+    // Must generate a direct ByteBuddy setter creator without VerifyError / null fallback.
+    SchemaUserTypeCreator creator =
+        JavaBeanUtils.getSetterCreator(
+            td, schema, new SetterTypeSupplier(), DefaultTypeConversionsFactory.INSTANCE);
+    assertNotNull(creator);
+
+    // Passing Row-style List and singletonMap inputs converts cleanly into exact subtype setters.
+    List<String> listInput = Arrays.asList("a", "b");
+    Object[] fromRowStyleParams = new Object[schema.getFieldCount()];
+    for (int i = 0; i < schema.getFieldCount(); i++) {
+      switch (schema.getField(i).getName()) {
+        case "strSet":
+        case "strHashSet":
+        case "strLinkedList":
+        case "convSet":
+          fromRowStyleParams[i] = listInput;
+          break;
+        case "strIntHashMap":
+        case "strIntTreeMap":
+          fromRowStyleParams[i] = Collections.singletonMap("k", 42);
+          break;
+        case "convHashMap":
+          fromRowStyleParams[i] = Collections.singletonMap("k", "val");
+          break;
+        default:
+          throw new AssertionError("Unexpected field: " + schema.getField(i).getName());
+      }
+    }
+    ContainerSubtypesBean fromRowStyle = (ContainerSubtypesBean) creator.create(fromRowStyleParams);
+    assertEquals(new HashSet<>(listInput), fromRowStyle.getStrSet());
+    assertEquals(new HashSet<>(listInput), fromRowStyle.getStrHashSet());
+    assertEquals(new LinkedList<>(listInput), fromRowStyle.getStrLinkedList());
+    assertEquals(new HashMap<>(Collections.singletonMap("k", 42)), fromRowStyle.getStrIntHashMap());
+    assertEquals(new TreeMap<>(Collections.singletonMap("k", 42)), fromRowStyle.getStrIntTreeMap());
+    assertEquals(2, fromRowStyle.getConvSet().size());
+    assertEquals("val", fromRowStyle.getConvHashMap().get("k").toString());
+
+    // Passing already-matching subtype instances preserves identity (zero copy).
+    HashSet<String> exactSet = new HashSet<>(listInput);
+    LinkedList<String> exactList = new LinkedList<>(listInput);
+    HashMap<String, Integer> exactMap = new HashMap<>(Collections.singletonMap("k", 42));
+    TreeMap<String, Integer> exactTreeMap = new TreeMap<>(Collections.singletonMap("k", 42));
+    Object[] exactParams = new Object[schema.getFieldCount()];
+    for (int i = 0; i < schema.getFieldCount(); i++) {
+      switch (schema.getField(i).getName()) {
+        case "strSet":
+        case "strHashSet":
+          exactParams[i] = exactSet;
+          break;
+        case "strLinkedList":
+          exactParams[i] = exactList;
+          break;
+        case "strIntHashMap":
+          exactParams[i] = exactMap;
+          break;
+        case "strIntTreeMap":
+          exactParams[i] = exactTreeMap;
+          break;
+        default:
+          exactParams[i] = null;
+          break;
+      }
+    }
+    ContainerSubtypesBean fromExact = (ContainerSubtypesBean) creator.create(exactParams);
+    assertSame(exactSet, fromExact.getStrSet());
+    assertSame(exactSet, fromExact.getStrHashSet());
+    assertSame(exactList, fromExact.getStrLinkedList());
+    assertSame(exactMap, fromExact.getStrIntHashMap());
+    assertSame(exactTreeMap, fromExact.getStrIntTreeMap());
+    assertNull(fromExact.getConvSet());
+    assertNull(fromExact.getConvHashMap());
+
+    // Also verify end-to-end JavaBeanSchema toRow -> fromRow round-trip.
+    JavaBeanSchema provider = new JavaBeanSchema();
+    ContainerSubtypesBean roundTripped =
+        provider.fromRowFunction(td).apply(provider.toRowFunction(td).apply(fromRowStyle));
+    assertEquals(fromRowStyle.getStrSet(), roundTripped.getStrSet());
+    assertEquals(fromRowStyle.getStrHashSet(), roundTripped.getStrHashSet());
+    assertEquals(fromRowStyle.getStrLinkedList(), roundTripped.getStrLinkedList());
+    assertEquals(fromRowStyle.getStrIntHashMap(), roundTripped.getStrIntHashMap());
+    assertEquals(fromRowStyle.getStrIntTreeMap(), roundTripped.getStrIntTreeMap());
+    assertEquals("val", roundTripped.getConvHashMap().get("k").toString());
   }
 }

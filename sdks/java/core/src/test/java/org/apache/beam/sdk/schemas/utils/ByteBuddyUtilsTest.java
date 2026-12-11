@@ -33,16 +33,31 @@ import java.security.InvalidParameterException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Hashtable;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
+import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.Vector;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.JavaFieldSchema.JavaFieldTypeSupplier;
 import org.apache.beam.sdk.schemas.Schema;
@@ -296,6 +311,223 @@ public class ByteBuddyUtilsTest {
                 factory
                     .createSetterConversions(s)
                     .convert(new TypeDescriptor<Map<StringBuilder, String>>() {})));
+    // Narrowing container subtypes must NOT be treated as identity conversions.
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s -> factory.createSetterConversions(s).convert(new TypeDescriptor<Set<String>>() {})));
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<HashSet<String>>() {})));
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<LinkedList<String>>() {})));
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<HashMap<String, Integer>>() {})));
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<TreeMap<String, Integer>>() {})));
+    assertFalse(
+        ByteBuddyUtils.isIdentityConversion(
+            s ->
+                factory
+                    .createSetterConversions(s)
+                    .convert(new TypeDescriptor<CustomStringIterable>() {})));
+  }
+
+  public static class CustomStringIterable implements Iterable<String> {
+    private final List<String> delegate;
+
+    public CustomStringIterable(List<String> delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Iterator<String> iterator() {
+      return delegate.iterator();
+    }
+  }
+
+  public static class ContainerSubtypesPojo {
+    public Set<String> fSet;
+    public HashSet<String> fHashSet;
+    public LinkedHashSet<String> fLinkedHashSet;
+    public SortedSet<String> fSortedSet;
+    public NavigableSet<String> fNavigableSet;
+    public TreeSet<String> fTreeSet;
+    public Set<StringBuilder> fConvSet;
+    public LinkedList<String> fLinkedList;
+    public LinkedList<StringBuilder> fConvLinkedList;
+    public HashMap<String, Integer> fHashMap;
+    public LinkedHashMap<String, Integer> fLinkedHashMap;
+    public SortedMap<String, Integer> fSortedMap;
+    public NavigableMap<String, Integer> fNavigableMap;
+    public TreeMap<String, Integer> fTreeMap;
+    public ConcurrentMap<String, Integer> fConcurrentMap;
+    public ConcurrentHashMap<String, Integer> fConcurrentHashMap;
+    public HashMap<String, StringBuilder> fConvHashMap;
+    public TreeMap<String, StringBuilder> fConvTreeMap;
+    public ArrayDeque<String> fQueue;
+    public Vector<String> fVector;
+    public Hashtable<String, Integer> fHashtable;
+    public CustomStringIterable fCustomIter;
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "JdkObsolete"})
+  public void testContainerSubtypeEnsureHelpersAndPojoCreator() {
+    // Direct helper tests covering both zero-copy pass-through and conversion branches.
+    List<String> list = Arrays.asList("b", "a");
+    LinkedList<String> ll = new LinkedList<>(list);
+    assertSame(ll, ByteBuddyUtils.ensureLinkedList(ll));
+    assertEquals(ll, ByteBuddyUtils.ensureLinkedList(list));
+
+    Set<String> hs = new HashSet<>(list);
+    assertSame(hs, ByteBuddyUtils.ensureSet(hs));
+    assertEquals(hs, ByteBuddyUtils.ensureSet(list));
+    assertSame(hs, ByteBuddyUtils.ensureHashSet(hs));
+    assertEquals(hs, ByteBuddyUtils.ensureHashSet(list));
+
+    LinkedHashSet<String> lhs = new LinkedHashSet<>(list);
+    assertSame(lhs, ByteBuddyUtils.ensureLinkedHashSet(lhs));
+    assertEquals(lhs, ByteBuddyUtils.ensureLinkedHashSet(list));
+
+    TreeSet<String> ts = new TreeSet<>(list);
+    assertSame(ts, ByteBuddyUtils.ensureSortedSet(ts));
+    assertEquals(ts, ByteBuddyUtils.ensureSortedSet(list));
+    assertSame(ts, ByteBuddyUtils.ensureTreeSet(ts));
+    assertEquals(ts, ByteBuddyUtils.ensureTreeSet(list));
+
+    Map<String, Integer> singleton = Collections.singletonMap("k", 1);
+    HashMap<String, Integer> hm = new HashMap<>(singleton);
+    assertSame(hm, ByteBuddyUtils.ensureHashMap(hm));
+    assertEquals(hm, ByteBuddyUtils.ensureHashMap(singleton));
+    TransformingMap<String, Integer, String, String> tmHash =
+        ByteBuddyUtils.getTransformingMap(hm, k -> k, Object::toString);
+    HashMap<String, String> unwrappedHash = ByteBuddyUtils.ensureHashMap(tmHash);
+    assertEquals(Collections.singletonMap("k", "1"), unwrappedHash);
+
+    LinkedHashMap<String, Integer> lhm = new LinkedHashMap<>(singleton);
+    assertSame(lhm, ByteBuddyUtils.ensureLinkedHashMap(lhm));
+    assertEquals(lhm, ByteBuddyUtils.ensureLinkedHashMap(singleton));
+
+    TreeMap<String, Integer> tree = new TreeMap<>(singleton);
+    assertSame(tree, ByteBuddyUtils.ensureSortedMap(tree));
+    assertEquals(tree, ByteBuddyUtils.ensureSortedMap(singleton));
+    assertSame(tree, ByteBuddyUtils.ensureTreeMap(tree));
+    assertEquals(tree, ByteBuddyUtils.ensureTreeMap(singleton));
+    TransformingMap<String, Integer, String, String> tmTree =
+        ByteBuddyUtils.getTransformingMap(tree, k -> k, Object::toString);
+    TreeMap<String, String> unwrappedTree = ByteBuddyUtils.ensureTreeMap(tmTree);
+    assertEquals(Collections.singletonMap("k", "1"), unwrappedTree);
+    // TransformingMap backed by TreeMap into ensureHashMap copies into HashMap.
+    assertEquals(Collections.singletonMap("k", "1"), ByteBuddyUtils.ensureHashMap(tmTree));
+    // TransformingMap backed by HashMap into ensureTreeMap copies into TreeMap.
+    assertEquals(Collections.singletonMap("k", "1"), ByteBuddyUtils.ensureTreeMap(tmHash));
+
+    ConcurrentHashMap<String, Integer> chm = new ConcurrentHashMap<>(singleton);
+    assertSame(chm, ByteBuddyUtils.ensureConcurrentHashMap(chm));
+    assertEquals(chm, ByteBuddyUtils.ensureConcurrentHashMap(singleton));
+
+    // POJO creator bytecode verification and runtime conversion for all container subtypes.
+    TypeDescriptor<ContainerSubtypesPojo> td = TypeDescriptor.of(ContainerSubtypesPojo.class);
+    Schema schema = POJOUtils.schemaFromPojoClass(td, JavaFieldTypeSupplier.INSTANCE);
+    SchemaUserTypeCreator creator =
+        POJOUtils.getSetFieldCreator(
+            td, schema, JavaFieldTypeSupplier.INSTANCE, DefaultTypeConversionsFactory.INSTANCE);
+
+    Object[] params = new Object[schema.getFieldCount()];
+    ArrayDeque<String> deque = new ArrayDeque<>(list);
+    Vector<String> vec = new Vector<>(list);
+    Hashtable<String, Integer> ht = new Hashtable<>(singleton);
+    CustomStringIterable customIter = new CustomStringIterable(list);
+    for (int i = 0; i < schema.getFieldCount(); i++) {
+      String name = schema.getField(i).getName();
+      switch (name) {
+        case "fSet":
+        case "fHashSet":
+        case "fLinkedHashSet":
+        case "fSortedSet":
+        case "fNavigableSet":
+        case "fTreeSet":
+        case "fConvSet":
+        case "fLinkedList":
+        case "fConvLinkedList":
+          params[i] = list;
+          break;
+        case "fHashMap":
+        case "fLinkedHashMap":
+        case "fSortedMap":
+        case "fNavigableMap":
+        case "fTreeMap":
+        case "fConcurrentMap":
+        case "fConcurrentHashMap":
+          params[i] = singleton;
+          break;
+        case "fConvHashMap":
+        case "fConvTreeMap":
+          params[i] = Collections.singletonMap("k", "v");
+          break;
+        case "fQueue":
+          params[i] = deque;
+          break;
+        case "fVector":
+          params[i] = vec;
+          break;
+        case "fHashtable":
+          params[i] = ht;
+          break;
+        case "fCustomIter":
+          params[i] = customIter;
+          break;
+        default:
+          throw new AssertionError("Unexpected field: " + name);
+      }
+    }
+
+    ContainerSubtypesPojo created = (ContainerSubtypesPojo) creator.create(params);
+    assertEquals(hs, created.fSet);
+    assertEquals(hs, created.fHashSet);
+    assertEquals(lhs, created.fLinkedHashSet);
+    assertEquals(ts, created.fSortedSet);
+    assertEquals(ts, created.fNavigableSet);
+    assertEquals(ts, created.fTreeSet);
+    assertEquals(2, created.fConvSet.size());
+    assertEquals(ll, created.fLinkedList);
+    assertEquals("b", created.fConvLinkedList.get(0).toString());
+    assertEquals(hm, created.fHashMap);
+    assertEquals(lhm, created.fLinkedHashMap);
+    assertEquals(tree, created.fSortedMap);
+    assertEquals(tree, created.fNavigableMap);
+    assertEquals(tree, created.fTreeMap);
+    assertEquals(chm, created.fConcurrentMap);
+    assertEquals(chm, created.fConcurrentHashMap);
+    assertEquals("v", created.fConvHashMap.get("k").toString());
+    assertEquals("v", created.fConvTreeMap.get("k").toString());
+    assertSame(deque, created.fQueue);
+    assertSame(vec, created.fVector);
+    assertSame(ht, created.fHashtable);
+    assertSame(customIter, created.fCustomIter);
+
+    // Null values short-circuit cleanly.
+    ContainerSubtypesPojo allNull =
+        (ContainerSubtypesPojo) creator.create(new Object[schema.getFieldCount()]);
+    assertNull(allNull.fSet);
+    assertNull(allNull.fHashMap);
+    assertNull(allNull.fLinkedList);
+    assertNull(allNull.fCustomIter);
   }
 
   public static class MixedContainerAndInstantPojo {
@@ -419,6 +651,25 @@ public class ByteBuddyUtilsTest {
                 new CustomTypeConversionsFactory());
     assertNotSame(customFn1, customFn2);
     assertEquals("world", customFn1.apply("world").toString());
+
+    // Container narrowing conversions (Collection -> Set, Map -> HashMap) must not return identity.
+    SerializableFunction<Collection<String>, Set<String>> setFn =
+        (SerializableFunction)
+            ConvertHelpers.getConvertPrimitive(
+                FieldType.array(FieldType.STRING),
+                new TypeDescriptor<Set<String>>() {},
+                defaultFactory);
+    assertEquals(new HashSet<>(Arrays.asList("a", "b")), setFn.apply(Arrays.asList("a", "b")));
+
+    SerializableFunction<Map<String, Integer>, HashMap<String, Integer>> mapFn =
+        (SerializableFunction)
+            ConvertHelpers.getConvertPrimitive(
+                FieldType.map(FieldType.STRING, FieldType.INT32),
+                new TypeDescriptor<HashMap<String, Integer>>() {},
+                defaultFactory);
+    assertEquals(
+        new HashMap<>(Collections.singletonMap("k", 7)),
+        mapFn.apply(Collections.singletonMap("k", 7)));
 
     // Mismatched field type throws IllegalArgumentException.
     assertThrows(

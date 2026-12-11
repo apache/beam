@@ -73,8 +73,15 @@ public class ConvertHelpers {
   private static final Logger LOG = LoggerFactory.getLogger(ConvertHelpers.class);
   private static final Object lock = new Object();
   private static final ByteBuddy BYTE_BUDDY = new ByteBuddy();
-  private static final Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>
-      CACHED_PRIMITIVE_CONVERTERS = Maps.newConcurrentMap();
+  private static final ClassValue<Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>>
+      CACHED_PRIMITIVE_CONVERTERS =
+          new ClassValue<Map<ConvertPrimitiveKey, SerializableFunction<?, ?>>>() {
+            @Override
+            protected Map<ConvertPrimitiveKey, SerializableFunction<?, ?>> computeValue(
+                Class<?> type) {
+              return Maps.newConcurrentMap();
+            }
+          };
 
   @AutoValue
   abstract static class ConvertPrimitiveKey {
@@ -207,11 +214,13 @@ public class ConvertHelpers {
     if (typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class) {
       ConvertPrimitiveKey key = ConvertPrimitiveKey.create(expectedInputType, resolvedOutputType);
       return (SerializableFunction<?, OutputT>)
-          CACHED_PRIMITIVE_CONVERTERS.computeIfAbsent(
-              key,
-              k ->
-                  buildConvertPrimitive(
-                      expectedInputType, resolvedOutputType, typeConversionsFactory));
+          CACHED_PRIMITIVE_CONVERTERS
+              .get(resolvedOutputType.getRawType())
+              .computeIfAbsent(
+                  key,
+                  k ->
+                      buildConvertPrimitive(
+                          expectedInputType, resolvedOutputType, typeConversionsFactory));
     }
     return (SerializableFunction<?, OutputT>)
         buildConvertPrimitive(expectedInputType, resolvedOutputType, typeConversionsFactory);

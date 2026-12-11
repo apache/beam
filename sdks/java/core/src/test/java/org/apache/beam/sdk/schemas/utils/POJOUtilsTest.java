@@ -41,9 +41,17 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.description.type.TypeDescription;
 import net.bytebuddy.dynamic.DynamicType;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodCall;
@@ -382,5 +390,91 @@ public class POJOUtilsTest {
                 .get(0),
             new CustomTypeConversionsFactory());
     assertFalse(customGetter instanceof DirectLogicalTypeGetter);
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "JdkObsolete"})
+  public void testChunkedWidePojoWithSetAndHashMapFields() throws Exception {
+    // >128 fields triggers SetFieldChunkInstruction; include Set/HashSet/HashMap/TreeMap/LinkedList
+    // to verify chunked bytecode passes JVM verification and narrows container types cleanly.
+    DynamicType.Builder<Object> builder =
+        new ByteBuddy()
+            .subclass(Object.class)
+            .name(POJOUtilsTest.class.getPackage().getName() + ".GeneratedWideContainerPojo135")
+            .modifiers(Modifier.PUBLIC);
+    for (int i = 0; i < 130; i++) {
+      builder = builder.defineField("f" + i, int.class, Modifier.PUBLIC);
+    }
+    builder =
+        builder
+            .defineField(
+                "fSet",
+                TypeDescription.Generic.Builder.parameterizedType(Set.class, String.class).build(),
+                Modifier.PUBLIC)
+            .defineField(
+                "fHashSet",
+                TypeDescription.Generic.Builder.parameterizedType(HashSet.class, String.class)
+                    .build(),
+                Modifier.PUBLIC)
+            .defineField(
+                "fHashMap",
+                TypeDescription.Generic.Builder.parameterizedType(
+                        HashMap.class, String.class, Integer.class)
+                    .build(),
+                Modifier.PUBLIC)
+            .defineField(
+                "fTreeMap",
+                TypeDescription.Generic.Builder.parameterizedType(
+                        TreeMap.class, String.class, Integer.class)
+                    .build(),
+                Modifier.PUBLIC)
+            .defineField(
+                "fLinkedList",
+                TypeDescription.Generic.Builder.parameterizedType(LinkedList.class, String.class)
+                    .build(),
+                Modifier.PUBLIC);
+    Class<?> wideClass =
+        builder
+            .make()
+            .load(POJOUtilsTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+            .getLoaded();
+
+    TypeDescriptor<Object> td = TypeDescriptor.of((Class<Object>) wideClass);
+    Schema schema = POJOUtils.schemaFromPojoClass(td, JavaFieldTypeSupplier.INSTANCE);
+    assertEquals(135, schema.getFieldCount());
+
+    SchemaUserTypeCreator creator =
+        POJOUtils.getSetFieldCreator(
+            td, schema, JavaFieldTypeSupplier.INSTANCE, DefaultTypeConversionsFactory.INSTANCE);
+
+    List<String> listInput = Arrays.asList("x", "y");
+    Object[] params = new Object[schema.getFieldCount()];
+    for (int i = 0; i < schema.getFieldCount(); i++) {
+      String name = schema.getField(i).getName();
+      switch (name) {
+        case "fSet":
+        case "fHashSet":
+        case "fLinkedList":
+          params[i] = listInput;
+          break;
+        case "fHashMap":
+        case "fTreeMap":
+          params[i] = Collections.singletonMap("k", 9);
+          break;
+        default:
+          params[i] = Integer.parseInt(name.substring(1));
+          break;
+      }
+    }
+    Object instance = creator.create(params);
+    assertEquals(new HashSet<>(listInput), wideClass.getField("fSet").get(instance));
+    assertEquals(new HashSet<>(listInput), wideClass.getField("fHashSet").get(instance));
+    assertEquals(new LinkedList<>(listInput), wideClass.getField("fLinkedList").get(instance));
+    assertEquals(
+        new HashMap<>(Collections.singletonMap("k", 9)),
+        wideClass.getField("fHashMap").get(instance));
+    assertEquals(
+        new TreeMap<>(Collections.singletonMap("k", 9)),
+        wideClass.getField("fTreeMap").get(instance));
   }
 }
