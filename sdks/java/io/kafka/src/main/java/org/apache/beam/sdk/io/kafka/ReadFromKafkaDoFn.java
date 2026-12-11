@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.io.UnboundedSource.UnboundedReader;
 import org.apache.beam.sdk.io.kafka.KafkaIO.ReadSourceDescriptors;
 import org.apache.beam.sdk.io.kafka.KafkaIOUtils.MovingAvg;
 import org.apache.beam.sdk.io.kafka.KafkaUnboundedReader.TimestampPolicyContext;
@@ -54,7 +55,6 @@ import org.apache.beam.sdk.transforms.splittabledofn.GrowableOffsetRangeTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.ManualWatermarkEstimator;
 import org.apache.beam.sdk.transforms.splittabledofn.OffsetRangeTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
-import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.HasProgress;
 import org.apache.beam.sdk.transforms.splittabledofn.UnsplittableRestrictionTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimator;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimators.MonotonicallyIncreasing;
@@ -550,7 +550,8 @@ abstract class ReadFromKafkaDoFn<K, V>
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {
-            updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+            updateWatermarkManually(
+                timestampPolicy, watermarkEstimator, expectedOffset, latestOffsetEstimator.get());
           }
           return ProcessContinuation.resume();
         }
@@ -561,6 +562,10 @@ abstract class ReadFromKafkaDoFn<K, V>
         long rawSizesCount = 0L;
         long rawSizesMin = Long.MAX_VALUE;
         long rawSizesMax = Long.MIN_VALUE;
+        final @Nullable TimestampPolicyContext timestampPolicyContext =
+            timestampPolicy == null
+                ? null
+                : createTimestampPolicyContext(expectedOffset, latestOffsetEstimator.get());
         try {
           for (ConsumerRecord<byte[], byte[]> rawRecord : rawRecords) {
             if (!tracker.tryClaim(rawRecord.offset())) {
@@ -593,10 +598,9 @@ abstract class ReadFromKafkaDoFn<K, V>
               Instant outputTimestamp;
               // The outputTimestamp and watermark will be computed by timestampPolicy, where the
               // WatermarkEstimator should be a manual one.
-              if (timestampPolicy != null) {
-                TimestampPolicyContext context =
-                    updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
-                outputTimestamp = timestampPolicy.getTimestampForRecord(context, kafkaRecord);
+              if (timestampPolicy != null && timestampPolicyContext != null) {
+                outputTimestamp =
+                    timestampPolicy.getTimestampForRecord(timestampPolicyContext, kafkaRecord);
               } else {
                 Preconditions.checkStateNotNull(this.extractOutputTimestampFn);
                 outputTimestamp = extractOutputTimestampFn.apply(kafkaRecord);
@@ -613,15 +617,16 @@ abstract class ReadFromKafkaDoFn<K, V>
                   null,
                   e,
                   "Failure deserializing Key or Value of Kakfa record reading from Kafka");
-              if (timestampPolicy != null) {
-                updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
-              }
             }
           }
         } finally {
           if (rawSizesCount > 0L) {
             avgRecordSize.update((double) rawSizesSum, rawSizesCount);
             rawSizes.update(rawSizesSum, rawSizesCount, rawSizesMin, rawSizesMax);
+          }
+          if (timestampPolicy != null) {
+            updateWatermarkManually(
+                timestampPolicy, watermarkEstimator, expectedOffset, latestOffsetEstimator.get());
           }
         }
 
@@ -635,7 +640,8 @@ abstract class ReadFromKafkaDoFn<K, V>
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {
-            updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+            updateWatermarkManually(
+                timestampPolicy, watermarkEstimator, expectedOffset, latestOffsetEstimator.get());
           }
         }
 
@@ -652,10 +658,6 @@ abstract class ReadFromKafkaDoFn<K, V>
             estimatedBacklogBytes);
       }
 
-      if (timestampPolicy != null) {
-        updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
-      }
-
       return ProcessContinuation.resume();
     } finally {
       kafkaMetrics.flushBufferedMetrics();
@@ -669,17 +671,24 @@ abstract class ReadFromKafkaDoFn<K, V>
         .anyMatch(partitionInfo -> partitionInfo.partition() == topicPartition.partition());
   }
 
-  private TimestampPolicyContext updateWatermarkManually(
+  private static TimestampPolicyContext createTimestampPolicyContext(
+      long expectedOffset, long latestOffset) {
+    final long messageBacklog =
+        latestOffset >= 0 && expectedOffset >= 0 && latestOffset >= expectedOffset
+            ? latestOffset - expectedOffset
+            : UnboundedReader.BACKLOG_UNKNOWN;
+    return new TimestampPolicyContext(messageBacklog, Instant.now());
+  }
+
+  private void updateWatermarkManually(
       TimestampPolicy<K, V> timestampPolicy,
       WatermarkEstimator<Instant> watermarkEstimator,
-      RestrictionTracker<OffsetRange, Long> tracker) {
+      long expectedOffset,
+      long latestOffset) {
     checkState(watermarkEstimator instanceof ManualWatermarkEstimator);
-    TimestampPolicyContext context =
-        new TimestampPolicyContext(
-            (long) ((HasProgress) tracker).getProgress().getWorkRemaining(), Instant.now());
+    TimestampPolicyContext context = createTimestampPolicyContext(expectedOffset, latestOffset);
     ((ManualWatermarkEstimator<Instant>) watermarkEstimator)
         .setWatermark(ensureTimestampWithinBounds(timestampPolicy.getWatermark(context)));
-    return context;
   }
 
   @GetRestrictionCoder
