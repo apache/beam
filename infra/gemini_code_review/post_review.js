@@ -196,7 +196,10 @@ async function postReview({ github, context, core, env = process.env }) {
       if (!item || !item.path || !item.body) {
         continue;
       }
-      if (isBlockingSeverity(item.severity)) {
+      if (
+        isBlockingSeverity(item.severity) ||
+        BLOCKING_BODY_PREFIX_RE.test(String(item.body))
+      ) {
         newBlockingCount += 1;
       }
       const side = item.side === 'LEFT' ? 'LEFT' : 'RIGHT';
@@ -282,8 +285,8 @@ async function postReview({ github, context, core, env = process.env }) {
   if (totalBlockingCount > 0) {
     const scopeNote =
       newBlockingCount > 0
-        ? 'please address the Critical/High/Medium finding(s) above'
-        : 'please resolve the remaining unresolved Critical/High/Medium finding(s) on this PR';
+        ? 'please address the Critical/High/Medium finding(s) above (and mark addressed review threads as resolved)'
+        : 'please resolve the remaining unresolved Critical/High/Medium finding(s) on this PR (marking the review threads as resolved)';
     footerLines.push(
       `*Action required before human review: ${scopeNote} and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label. Our reviewer-assignment bot may not assign a human reviewer until these issues are resolved; if you need help working through the findings, please reach out to [dev@beam.apache.org](https://beam.apache.org/community/contact-us/).*`
     );

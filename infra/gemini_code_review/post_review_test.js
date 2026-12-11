@@ -191,6 +191,7 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
         assert.equal(h.reviews.length, 1);
         assert.equal(h.reviews[0].event, 'COMMENT');
         assert.match(h.reviews[0].body, /Action required before human review/);
+        assert.match(h.reviews[0].body, /mark addressed review threads as resolved/);
         assert.match(h.reviews[0].body, /may not assign a human reviewer/);
         assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
         assert.match(h.reviews[0].body, /ready-for-human/);
@@ -201,6 +202,43 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
       }
     );
   }
+});
+
+test('postReview: detects blocking severity prefix embedded in item.body when item.severity is omitted', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Found a blocking issue.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 12,
+            side: 'RIGHT',
+            body: '**🟠 High**: Null dereference on empty batch.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '109', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.match(h.reviews[0].body, /Action required before human review/);
+      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.removedLabels, [
+        { issue_number: 109, name: 'ready-for-human' },
+      ]);
+    }
+  );
 });
 
 test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bot thread in pr_context/threads.json is unresolved', async () => {
