@@ -84,6 +84,24 @@ class RunnerApiTest(unittest.TestCase):
         set(proto.capabilities),
         set(environments.python_sdk_docker_capabilities()))
 
+  def test_sdk_base_version_capability_normalizes_dev_suffix(self):
+    from unittest import mock
+    with mock.patch.object(
+        DockerEnvironment,
+        'default_docker_image',
+        return_value='apache/beam_python3.11_sdk:2.72.0.dev'):
+      self.assertEqual(
+          environments.sdk_base_version_capability(),
+          environments.SDK_VERSION_CAPABILITY_PREFIX +
+          'apache/beam_python3.11_sdk:2.72.0-dev')
+    with mock.patch.object(DockerEnvironment,
+                           'default_docker_image',
+                           return_value='apache/beam_python3.11_sdk:2.72.0'):
+      self.assertEqual(
+          environments.sdk_base_version_capability(),
+          environments.SDK_VERSION_CAPABILITY_PREFIX +
+          'apache/beam_python3.11_sdk:2.72.0')
+
 
 class EnvironmentOptionsTest(unittest.TestCase):
   def setUp(self) -> None:

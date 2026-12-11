@@ -522,12 +522,8 @@ def distribution_payload_combiner(payload_a, payload_b):
   coder = coders.VarIntCoder()
   (count_a, sum_a, min_a, max_a) = _decode_distribution(coder, payload_a)
   (count_b, sum_b, min_b, max_b) = _decode_distribution(coder, payload_b)
-  return _encode_distribution(
-      coder,
-      count_a + count_b,
-      sum_a + sum_b,
-      min(min_a, min_b),
-      max(max_a, max_b))
+  return encode_distribution_values(
+      count_a + count_b, sum_a + sum_b, min(min_a, min_b), max(max_a, max_b))
 
 
 _KNOWN_COMBINERS = {
@@ -570,14 +566,6 @@ def _decode_gauge(coder, payload):
   return (time_ms / 1000.0, coder.get_impl().decode_from_stream(stream, True))
 
 
-def _encode_gauge(coder, timestamp, value):
-  timestamp_coder = coders.VarIntCoder().get_impl()
-  stream = coder_impl.create_OutputStream()
-  timestamp_coder.encode_to_stream(int(timestamp * 1000), stream, True)
-  coder.get_impl().encode_to_stream(value, stream, True)
-  return stream.get()
-
-
 def _decode_distribution(value_coder, payload):
   """Returns a tuple of (count, sum, min, max)."""
   count_coder = coders.VarIntCoder().get_impl()
@@ -588,14 +576,3 @@ def _decode_distribution(value_coder, payload):
       value_coder.decode_from_stream(stream, True),
       value_coder.decode_from_stream(stream, True),
       value_coder.decode_from_stream(stream, True))
-
-
-def _encode_distribution(value_coder, count, sum, min, max):
-  count_coder = coders.VarIntCoder().get_impl()
-  value_coder = value_coder.get_impl()
-  stream = coder_impl.create_OutputStream()
-  count_coder.encode_to_stream(count, stream, True)
-  value_coder.encode_to_stream(sum, stream, True)
-  value_coder.encode_to_stream(min, stream, True)
-  value_coder.encode_to_stream(max, stream, True)
-  return stream.get()

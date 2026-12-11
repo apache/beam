@@ -1610,6 +1610,8 @@ class BundleProcessor(object):
           if tag_str not in tag_to_pcoll:
             continue
           pcoll_id = tag_to_pcoll[tag_str]
+          if pcoll_id in seen_pcolls:
+            continue
           seen_pcolls.add(pcoll_id)
           pcoll_entries.append((
               receiver.opcounter,
@@ -1752,9 +1754,9 @@ class BundleProcessor(object):
             key_cache[key] = (None, -1)
           else:
             sid = short_id_cache.get_short_id(mi)
-            if isinstance(cell, counter_cell_cls):
+            if type(cell) is counter_cell_cls:
               kind = 1
-            elif isinstance(cell, dist_cell_cls):
+            elif type(cell) is dist_cell_cls:
               kind = 2
             else:
               kind = 0

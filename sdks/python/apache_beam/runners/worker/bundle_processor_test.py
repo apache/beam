@@ -1097,7 +1097,191 @@ class NamedDataStreamsTest(unittest.TestCase):
         source_port, 'named_stream')
     data_channel_factory.create_data_channel.assert_any_call(
         sink_port, 'named_stream')
+    self.assertEqual(mock_channel_named.output_stream.call_count, 1)
     mock_channel_named.output_stream.assert_called_once_with('inst_2', SINK_ID)
+
+
+class MonitoringDataTest(unittest.TestCase):
+  def _build_processor_with_descriptor(self):
+    descriptor = beam_fn_api_pb2.ProcessBundleDescriptor(id='mon_desc')
+    coder_id = 'coder'
+    descriptor.coders[
+        coder_id].spec.urn = common_urns.StandardCoders.Enum.BYTES.urn
+
+    descriptor.pcollections['pcoll_in'].unique_name = 'pcoll_in'
+    descriptor.pcollections['pcoll_in'].coder_id = coder_id
+    descriptor.pcollections['pcoll_out'].unique_name = 'pcoll_out'
+    descriptor.pcollections['pcoll_out'].coder_id = coder_id
+
+    src = descriptor.transforms['source']
+    src.spec.urn = bundle_processor.DATA_INPUT_URN
+    src_port = beam_fn_api_pb2.RemoteGrpcPort(coder_id=coder_id)
+    src_port.api_service_descriptor.url = 'localhost:123'
+    src.spec.payload = src_port.SerializeToString()
+    src.outputs['None'] = 'pcoll_in'
+
+    sink = descriptor.transforms['sink']
+    sink.spec.urn = bundle_processor.DATA_OUTPUT_URN
+    sink_port = beam_fn_api_pb2.RemoteGrpcPort(coder_id=coder_id)
+    sink_port.api_service_descriptor.url = 'localhost:123'
+    sink.spec.payload = sink_port.SerializeToString()
+    sink.inputs['None'] = 'pcoll_in'
+    sink.outputs['None'] = 'pcoll_out'
+
+    data_channel_factory = mock.MagicMock()
+    mock_channel = mock.MagicMock()
+    mock_channel.input_elements.return_value = []
+    data_channel_factory.create_data_channel.return_value = mock_channel
+
+    return BundleProcessor(frozenset(), descriptor, None, data_channel_factory)
+
+  def test_monitoring_data_matches_monitoring_infos(self):
+    from apache_beam.io.restriction_trackers import RestrictionProgress
+    from apache_beam.metrics import monitoring_infos
+    from apache_beam.metrics.cells import HistogramCellFactory
+    from apache_beam.metrics.execution import _TypedMetricName
+    from apache_beam.metrics.metricbase import MetricName
+    from apache_beam.runners.worker import statesampler
+    from apache_beam.utils.histogram import LinearBucket
+
+    processor = self._build_processor_with_descriptor()
+    sampler = statesampler.StateSampler('test', processor.counter_factory)
+
+    # Set DataInputOperation index and pcollection counters.
+    src_op = processor.ops['source']
+    src_op.index = 17
+    src_op.receivers[0].opcounter.element_counter.update(5)
+    src_op.receivers[0].opcounter.mean_byte_counter.update(42)
+
+    # Add user metrics of every type (including HistogramCell returning None).
+    src_op.metrics_container.get_counter(MetricName('ns', 'cnt')).inc(12)
+    src_op.metrics_container.get_distribution(MetricName('ns',
+                                                         'dist')).update(7)
+    src_op.metrics_container.get_distribution(MetricName('ns',
+                                                         'dist')).update(19)
+    src_op.metrics_container.get_gauge(MetricName('ns', 'gauge')).set(99)
+    src_op.metrics_container.get_string_set(MetricName('ns',
+                                                       'sset')).add('alpha')
+    hist_cell = src_op.metrics_container.get_metric_cell(
+        _TypedMetricName(
+            HistogramCellFactory(LinearBucket(0, 1, 10)),
+            MetricName('ns', 'hist')))
+    hist_cell.update(3)
+
+    # Add a DoOperation with duplicate None/'None' keys in tagged_receivers
+    # plus a side output tag.
+    main_recv = operations.ConsumerSet.create(
+        processor.counter_factory,
+        'do_step',
+        'out_main', [],
+        FastPrimitivesCoder(),
+        None,
+        None)
+    main_recv.opcounter.element_counter.update(11)
+    main_recv.opcounter.mean_byte_counter.update(100)
+    side_recv = operations.ConsumerSet.create(
+        processor.counter_factory,
+        'do_step',
+        'out_side', [],
+        FastPrimitivesCoder(),
+        None,
+        None)
+    side_recv.opcounter.element_counter.update(3)
+    side_recv.opcounter.mean_byte_counter.update(25)
+
+    do_op = operations.DoOperation.__new__(operations.DoOperation)
+    operations.Operation.__init__(
+        do_op,
+        common.NameContext('do_step'),
+        mock.MagicMock(),
+        processor.counter_factory,
+        sampler)
+    do_op.receivers = [main_recv, side_recv]
+    do_op.tagged_receivers = {
+        None: main_recv,
+        'None': main_recv,
+        'side': side_recv,
+        'unmapped': side_recv,
+    }
+    do_tag_map = {'None': 'pcoll_do_main', 'side': 'pcoll_do_side'}
+
+    # Add an SdfProcessSizedElements op with active progress.
+    sdf_op = operations.SdfProcessSizedElements.__new__(
+        operations.SdfProcessSizedElements)
+    operations.Operation.__init__(
+        sdf_op,
+        common.NameContext('sdf_step'),
+        mock.MagicMock(),
+        processor.counter_factory,
+        sampler)
+    sdf_op.receivers = []
+    sdf_op.tagged_receivers = {}
+    import threading
+    sdf_op.lock = threading.Lock()
+    progress_holder = [RestrictionProgress(completed=4.5, remaining=1.5)]
+    sdf_op.current_element_progress = lambda: progress_holder[0]
+
+    # Add a custom Operation subclass overriding monitoring_infos (fallback).
+    class CustomMonitoringOp(operations.Operation):
+      def monitoring_infos(self, transform_id, tag_to_pcollection_id):
+        infos = super().monitoring_infos(transform_id, tag_to_pcollection_id)
+        custom = monitoring_infos.int64_counter(
+            'beam:metric:custom:test:v1', 123, ptransform=transform_id)
+        infos[monitoring_infos.to_key(custom)] = custom
+        return infos
+
+    custom_op = CustomMonitoringOp(
+        common.NameContext('custom_step'),
+        mock.MagicMock(),
+        processor.counter_factory,
+        sampler)
+    custom_op.receivers = []
+
+    processor._op_tag_to_pcoll.extend([
+        ('do_transform', do_op, do_tag_map),
+        ('sdf_transform', sdf_op, {}),
+        ('custom_transform', custom_op, {}),
+    ])
+    processor._monitoring_plan_cache = None
+
+    cache = sdk_worker.ShortIdCache()
+
+    def assert_parity():
+      fast = processor.monitoring_data(cache)
+      slow = {
+          cache.get_short_id(mi): mi.payload
+          for mi in processor.monitoring_infos()
+      }
+      self.assertEqual(fast, slow)
+
+    # First call builds the plan and populates user metric key_cache.
+    assert_parity()
+
+    # Mutate metrics and switch SDF progress to fraction_completed/remaining,
+    # then call again to exercise cached fast paths (kind 1, 2, 0, -1).
+    src_op.index = 29
+    src_op.metrics_container.get_counter(MetricName('ns', 'cnt')).inc(5)
+    src_op.metrics_container.get_distribution(MetricName('ns',
+                                                         'dist')).update(33)
+    src_op.metrics_container.get_gauge(MetricName('ns', 'gauge')).set(105)
+    src_op.metrics_container.get_string_set(MetricName('ns',
+                                                       'sset')).add('beta')
+    progress_holder[0] = RestrictionProgress(completed=0.0, remaining=1.0)
+    assert_parity()
+
+    # Verify switching ShortIdCache rebuilds the plan cleanly.
+    cache2 = sdk_worker.ShortIdCache()
+    fast2 = processor.monitoring_data(cache2)
+    slow2 = {
+        cache2.get_short_id(mi): mi.payload
+        for mi in processor.monitoring_infos()
+    }
+    self.assertEqual(fast2, slow2)
+    self.assertIs(processor._monitoring_plan_cache[0], cache2)
+
+    # Verify DoOperation deduplicates None/'None' tagged_receivers.
+    self.assertEqual(
+        len(do_op.pcollection_count_monitoring_infos(do_tag_map)), 4)
 
 
 if __name__ == '__main__':

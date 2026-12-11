@@ -1024,6 +1024,8 @@ class DoOperation(Operation):
         if tag_str not in tag_to_pcollection_id:
           continue
         pcollection_id = tag_to_pcollection_id[tag_str]
+        if pcollection_id in seen_pcollections:
+          continue
         seen_pcollections.add(pcollection_id)
         mi = monitoring_infos.int64_counter(
             monitoring_infos.ELEMENT_COUNT_URN,
