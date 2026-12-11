@@ -459,16 +459,16 @@ func Test_metricsStore_CollidingShortIDsAcrossWorkers(t *testing.T) {
 	if diff := cmp.Diff([]string{"1"}, unknown); diff != "" {
 		t.Fatalf("wk1 unknown diff (-want,+got):\n%s", diff)
 	}
-	ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
-		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"1": distInfo},
-	})
-
 	unknown = ms.ContributeFinalMetrics("wk2", &fnpb.ProcessBundleResponse{
 		MonitoringData: map[string][]byte{"1": {5}},
 	})
 	if diff := cmp.Diff([]string{"1"}, unknown); diff != "" {
 		t.Fatalf("wk2 unknown diff (-want,+got):\n%s", diff)
 	}
+
+	ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"1": distInfo},
+	})
 	ms.AddShortIDs("wk2", &fnpb.MonitoringInfosMetadataResponse{
 		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"1": sumInfo},
 	})
