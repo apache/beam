@@ -1512,8 +1512,9 @@ class _ReadReadRowsResponsesWithFastAvro():
     buf = self.bytes_reader
     while resp is not None:
       avro_rows = resp.avro_rows
-      row_count = getattr(avro_rows, 'row_count', 0)
-      if row_count > 0:
+      row_count = (
+          getattr(avro_rows, 'row_count', 0) or getattr(resp, 'row_count', 0))
+      if isinstance(row_count, int) and row_count > 0:
         for _ in range(row_count):
           yield schemaless_reader(buf, schema)
       else:
