@@ -83,6 +83,7 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 - Link to the issue in PR description
 - Pre-commit tests run automatically (or after maintainer approval for external forks)
 - If tests fail unrelated to your change, comment: `retest this please`
+- Never check `Beam User Impact` checkboxes in the PR template unless explicitly confirmed by the human author
 
 ### 6. Code Review
 - Reviewers are auto-assigned within a few hours
