@@ -146,8 +146,6 @@
 
 ## Highlights
 
-* New highly anticipated feature X added to Python SDK ([#X](https://github.com/apache/beam/issues/X)).
-* New highly anticipated feature Y added to Java SDK ([#Y](https://github.com/apache/beam/issues/Y)).
 * (Java) Spark 4 runner: the Structured Streaming runner now supports streaming pipelines ([#36841](https://github.com/apache/beam/issues/36841)).
 * (Python) Multiple core SDK performance improvements across windowing and timestamps, `DoFn`/batching/worker hot paths, core combiners, and bounded file writes; see the Performance section below for details. <!-- no-issue-link: summarize performance improvements -->
 * (Java) Multiple core SDK, Fn harness, and Dataflow worker performance improvements across coders, windowing, `Schema`/`Row`, state caching, and worker execution hot paths; see the Performance section below for details. <!-- no-issue-link: summarize performance improvements -->
@@ -170,11 +168,8 @@
 
 ## Improvements
 
-[comment]: # "generic improvements if not covered in following sections."
-
 ### New Feature
 
-* X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) Added an experimental `beam` command. `beam run FILE.yaml` runs a Beam YAML pipeline like `python -m apache_beam.yaml.main --yaml_pipeline_file=FILE.yaml`, with documented exit codes, and Ctrl-C cancels the pipeline. `beam pipe --from SOURCE --to SINK` reads and writes CSV, JSON, Parquet or Avro files, and `--dry-run` prints the equivalent pipeline to save and run with `beam run`. `beam sql` launches the Beam SQL shell (`BeamSqlLine`) sharing `~/.beam/cache/` with `scripts/beam-sql.sh` ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Added support for Protobuf 7.x ([#40580](https://github.com/apache/beam/issues/40580)).
 * (Go) Added the standard `millis_instant` and `decimal` logical types for cross-language rows ([#39684](https://github.com/apache/beam/issues/39684)).
@@ -195,8 +190,6 @@
 
 ### Performance
 
-* Optimized (Java/Python) SDK ([#X](https://github.com/apache/beam/issues/X)).
-* Optimized (Dataflow/Flink) runner ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Flink runner: enabled three batch-only `GroupByKey`/`Combine` optimizations by default (each can be disabled with `=false`) — `--lazyBatchGroupingInputs` (keeps values encoded until accessed), `--lengthPrefixBatchRecords` (prefixes records with encoded length so Flink's sorter spills without decoding/re-encoding), and `--sortedBatchCombine` (uses a sort-based operator for global-window default-trigger combines instead of keyed state and timers) ([#40607](https://github.com/apache/beam/issues/40607)).
 * (Java) Flink runner: improved batch load balancing by distributing `Reshuffle` elements round-robin from deterministic, scattered start channels instead of random ones (so consecutive busy subtasks also spread over all receivers), and by re-splitting and balancing bounded sources (e.g. BigQuery exports) across source readers ([#40607](https://github.com/apache/beam/issues/40607)).
 * (Python) Optimized windowing and timestamp primitives to avoid per-element allocations: fixed `GlobalWindow` singleton re-initialization in `__init__` ([#40910](https://github.com/apache/beam/pull/40910)); switched `FixedWindows`/`SlidingWindows`/`Sessions.assign` ([#41135](https://github.com/apache/beam/pull/41135)) and `IntervalWindow` `<`/`intersects`/`union` ([#41136](https://github.com/apache/beam/pull/41136)) to direct integer microsecond arithmetic; and precomputed epoch/regex constants with direct `__le__`/`__gt__` comparisons in `Timestamp` and `Duration` ([#41110](https://github.com/apache/beam/pull/41110)).
@@ -215,35 +208,26 @@
 
 ## Breaking Changes
 
-[comment]: # "generic breaking changes if not covered in following sections."
 * (Java) Flink runner: batch pipelines now assign source splits to readers statically by default instead of lazily. Set `--sourceStaticSplitThresholdMb=0` to restore lazy assignment ([#40607](https://github.com/apache/beam/issues/40607)).
 * (Python) Datatable support in the XGBoost model handler has been removed. ([#41586](https://github.com/apache/beam/issues/41586)).
 * (Java) IcebergIO AddFiles follows Iceberg 1.12 on Parquet `TIMESTAMP(NANOS)` files: a column it creates from one is `timestamp_ns` or `timestamptz_ns`, which needs `format-version` 3, and with schema evolution such a file conflicts with an existing `timestamp` or `timestamptz` column ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/YAML) The JDBC read schema transforms (`ReadFromJdbc`, `ReadFromMySql`, `ReadFromPostgres`, `ReadFromSqlServer`, `ReadFromOracle`, and Managed JDBC sources) now reject negative `fetch_size` values at pipeline construction instead of silently ignoring them and using the default 50,000; `-2147483648` (`Integer.MIN_VALUE`) is only accepted for MySQL and generic `ReadFromJdbc` without a non-MySQL `jdbc_type` ([#26661](https://github.com/apache/beam/issues/26661)).
 * (Python) RAG `VertexAIImageEmbeddings` now accepts only image bytes or GCS URIs by default. Set `allow_local_paths=True` to read local file paths ([#41957](https://github.com/apache/beam/pull/41957)).
 * (Python) RAG `HuggingfaceImageEmbeddings` now accepts only image bytes or remote URIs (for example `gs://`) by default. Set `allow_local_paths=True` to read local file paths ([#42020](https://github.com/apache/beam/pull/42020)).
-* X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ### Package upgrades
 
-[comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
 * (Python) The `gcp` extra now allows `google-cloud-aiplatform` 2.x (`>=1.26.0,<3.0`, previously `<2.0`), so `apache-beam[gcp]` can be installed alongside packages that require `google-cloud-aiplatform>=2`, such as recent Apache Airflow Google providers ([#42099](https://github.com/apache/beam/issues/42099)).
 * (Python) Upgraded the `vllm` extra to vLLM 0.32.0, which requires `openai>=2.25.0`, `transformers>=5.16.1`, and `torch==2.13.0` ([#41005](https://github.com/apache/beam/issues/41005)).
 * (Python) Python SDK container images (including ML images) and the Python expansion service image are now based on Debian 13 (trixie) instead of Debian 12 (bookworm). Custom images that extend `apache/beam_python3.X_sdk` and install system packages may need updates for packages renamed in trixie (for example, versioned libraries). Native extensions built from source now use GCC 14. To stay on bookworm, build a custom image from `python:3.X-bookworm` and copy `/opt/apache/beam` from the Beam SDK image (see [custom containers](https://beam.apache.org/documentation/runtime/environments/#modify-existing-base-image)) ([#41458](https://github.com/apache/beam/issues/41458)).
 
-### API changes
-
-[comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
-
 ### Upgrade compatibility
 
-[comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 * (Java) `HL7v2MessageCoder` now includes parsed message data in its encoded representation. The wire format is not compatible with previous versions; existing streaming pipelines using HL7v2IO or this coder may require a fresh deployment rather than an in-place update ([#20452](https://github.com/apache/beam/issues/20452)).
 
 ## Deprecations
 
 * (Java/Python) Deprecated the Google Cloud Video Intelligence transforms (`org.apache.beam.sdk.extensions.ml.VideoIntelligence` in Java and `apache_beam.ml.gcp.videointelligenceml.AnnotateVideo` / `AnnotateVideoWithContext` in Python), as the Google Cloud Video Intelligence API is deprecated and no longer generally available to projects without prior access ([#40084](https://github.com/apache/beam/issues/40084)).
-* X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Bugfixes
 
@@ -290,7 +274,6 @@
 * (Python) Fixed `WriteToJson` silently rounding floats to 10 decimal places: it now defaults pandas' `double_precision` to 15, so values such as `0.1234567890123` and `1e-11` are written correctly. Floats that need 16-17 significant digits may still be rounded ([#41102](https://github.com/apache/beam/issues/41102)).
 * (Java) [IcebergIO] Writes that use the side input table cache now preserve vended storage credentials instead of default to worker credentials ([#41248](https://github.com/apache/beam/issues/41248)).
 * (Java) Fixed IcebergIO's `filter` truncating a value more precise than a microsecond, such as `ts < '2025-05-03T10:30:05.123456789'`, on a `timestamp` or `timestamptz` column, which could return the wrong rows. The comparison is now exact ([#41912](https://github.com/apache/beam/pull/41912)).
-* Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) Fixed the DataFrame API losing the names of the group keys in the index of `groupby(...).describe()`, so that the result can be converted with `to_pcollection(..., include_indexes=True)` ([#20967](https://github.com/apache/beam/issues/20967)).
 * (Python) Fixed `to_pcollection` failing with a `TypeError` on the result of a DataFrame `groupby(...).skew()` over integer or boolean columns, whose schema was inferred as integer although the result is a float ([#41305](https://github.com/apache/beam/issues/41305)).
 * (Java) Makes some fixes to IcebergIO's hash distribution mode, which sometimes wrote incorrect partition values. ([#41012](https://github.com/apache/beam/issues/41012)).
@@ -327,17 +310,11 @@
 
 ## Security Fixes
 
-* Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
 * Updated the Go toolchain used to build the SDK container `boot` binaries and the Go SDK to go1.26.10, which fixes the Go standard library CVEs reported against go1.26.2 ([#41056](https://github.com/apache/beam/issues/41056)).
 * (Python) Updated `ml_cpu` extras in `sdks/python/setup.py`: `torch` to `2.13.0+cpu` ([#41478](https://github.com/apache/beam/pull/41478)) and `transformers` to `<5.21.0` ([#41630](https://github.com/apache/beam/pull/41630)).
 * (TypeScript) Updated dependencies in `sdks/typescript`: `js-yaml` to `4.3.2` ([#41363](https://github.com/apache/beam/pull/41363)), `protobufjs` to `7.6.6` ([#41398](https://github.com/apache/beam/pull/41398)), `minimatch` to `^11.0.1` ([#41415](https://github.com/apache/beam/pull/41415)), and `uuid` to `^11.1.1` (replacing direct `uuid.v4` calls with `crypto.randomUUID`) ([#41599](https://github.com/apache/beam/pull/41599)).
 * Advisories fixed across the dependency updates above (146 unique CVEs, 10 GHSA-only, see [#42026](https://github.com/apache/beam/pull/42026) for details). <!-- no-issue-link: PR linked inline -->
 * (Java) Hardened `ElasticsearchIO.DocToBulk` to validate each input record as a single JSON object with no trailing tokens (preventing `_bulk` NDJSON framing and JSON wrapper injection) and added `ErrorHandler<BadRecord, ?>` support via `withErrorHandler(...)` ([#41923](https://github.com/apache/beam/issues/41923)).
-
-## Known Issues
-
-[comment]: # ( When updating known issues after release, make sure also update website blog in website/www/site/content/blog.)
-* ([#X](https://github.com/apache/beam/issues/X)).
 
 # [2.78.0] - 2026-11-17
 
