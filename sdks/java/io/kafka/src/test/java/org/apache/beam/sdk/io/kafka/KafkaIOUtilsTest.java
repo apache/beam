@@ -64,4 +64,22 @@ public class KafkaIOUtilsTest {
     assertEquals(false, offsetConfig.get(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
     assertEquals("read_uncommitted", offsetConfig.get(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
   }
+
+  @Test
+  public void testMovingAvgInitialValue() {
+    KafkaIOUtils.MovingAvg defaultAvg = new KafkaIOUtils.MovingAvg();
+    assertEquals(0.0, defaultAvg.get(), 0.0);
+
+    KafkaIOUtils.MovingAvg singleUpdateAvg = new KafkaIOUtils.MovingAvg(1.0);
+    assertEquals(1.0, singleUpdateAvg.get(), 0.0);
+    singleUpdateAvg.update(10.0);
+    assertEquals(10.0, singleUpdateAvg.get(), 0.0);
+
+    KafkaIOUtils.MovingAvg batchUpdateAvg = new KafkaIOUtils.MovingAvg(1.0);
+    assertEquals(1.0, batchUpdateAvg.get(), 0.0);
+    batchUpdateAvg.update(30.0, 3L);
+    assertEquals(10.0, batchUpdateAvg.get(), 0.0);
+    batchUpdateAvg.update(50.0, 2L);
+    assertEquals(16.0, batchUpdateAvg.get(), 0.0);
+  }
 }

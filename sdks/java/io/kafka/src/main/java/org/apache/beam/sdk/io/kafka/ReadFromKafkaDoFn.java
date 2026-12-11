@@ -26,10 +26,10 @@ import com.google.common.base.Stopwatch;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
-import com.google.common.cache.RemovalCause;
-import com.google.common.cache.RemovalNotification;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.PeekingIterator;
 import com.google.common.io.Closeables;
 import com.google.common.primitives.UnsignedLong;
 import java.time.Duration;
@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.io.kafka.KafkaIO.ReadSourceDescriptors;
 import org.apache.beam.sdk.io.kafka.KafkaIOUtils.MovingAvg;
@@ -214,53 +215,42 @@ abstract class ReadFromKafkaDoFn<K, V>
     this.checkStopReadingFn = transform.getCheckStopReadingFn();
     this.badRecordRouter = transform.getBadRecordRouter();
     this.recordTag = recordTag;
-    this.avgRecordSizeCacheSupplier =
+    this.statsCacheSupplier =
         new MemoizingPerInstantiationSerializableSupplier<>(
             () ->
                 CacheBuilder.newBuilder()
                     .concurrencyLevel(Runtime.getRuntime().availableProcessors())
-                    .weakValues()
+                    .expireAfterAccess(Duration.ofMinutes(1))
                     .build(
-                        new CacheLoader<KafkaSourceDescriptor, MovingAvg>() {
+                        new CacheLoader<KafkaSourceDescriptor, PartitionStats>() {
                           @Override
-                          public MovingAvg load(KafkaSourceDescriptor kafkaSourceDescriptor)
-                              throws Exception {
-                            return new MovingAvg();
+                          public PartitionStats load(KafkaSourceDescriptor sourceDescriptor) {
+                            return new PartitionStats();
                           }
                         }));
-    this.latestOffsetEstimatorCacheSupplier =
+    this.contextCacheSupplier =
         new MemoizingPerInstantiationSerializableSupplier<>(
             () ->
                 CacheBuilder.newBuilder()
                     .concurrencyLevel(Runtime.getRuntime().availableProcessors())
-                    .weakValues()
+                    .expireAfterAccess(Duration.ofMinutes(1))
+                    .<KafkaSourceDescriptor, AtomicReference<@Nullable PartitionContext>>
+                        removalListener(
+                            notification -> {
+                              final @Nullable AtomicReference<@Nullable PartitionContext> slot =
+                                  notification.getValue();
+                              if (slot != null) {
+                                final @Nullable PartitionContext value = slot.getAndSet(null);
+                                if (value != null) {
+                                  value.consumer.close();
+                                }
+                              }
+                            })
                     .build(
-                        new CacheLoader<KafkaSourceDescriptor, AtomicLong>() {
+                        new CacheLoader<
+                            KafkaSourceDescriptor, AtomicReference<@Nullable PartitionContext>>() {
                           @Override
-                          public AtomicLong load(final KafkaSourceDescriptor sourceDescriptor) {
-                            LOG.info("Creating end offset estimator for {}", sourceDescriptor);
-                            return new AtomicLong(Long.MIN_VALUE);
-                          }
-                        }));
-    this.pollConsumerCacheSupplier =
-        new MemoizingPerInstantiationSerializableSupplier<>(
-            () ->
-                CacheBuilder.newBuilder()
-                    .concurrencyLevel(Runtime.getRuntime().availableProcessors())
-                    .weakValues()
-                    .removalListener(
-                        (RemovalNotification<KafkaSourceDescriptor, Consumer<byte[], byte[]>>
-                                notification) -> {
-                          final @Nullable Consumer<byte[], byte[]> value;
-                          if (notification.getCause() == RemovalCause.COLLECTED
-                              && (value = notification.getValue()) != null) {
-                            value.close();
-                          }
-                        })
-                    .build(
-                        new CacheLoader<KafkaSourceDescriptor, Consumer<byte[], byte[]>>() {
-                          @Override
-                          public Consumer<byte[], byte[]> load(
+                          public AtomicReference<@Nullable PartitionContext> load(
                               KafkaSourceDescriptor sourceDescriptor) {
                             LOG.info(
                                 "Creating Kafka consumer for restriction processing for {}",
@@ -272,7 +262,7 @@ abstract class ReadFromKafkaDoFn<K, V>
                                 consumerFactoryFn.apply(config);
                             consumer.assign(
                                 Collections.singleton(sourceDescriptor.getTopicPartition()));
-                            return consumer;
+                            return new AtomicReference<>(new PartitionContext(consumer));
                           }
                         }));
     this.consumerPollingTimeout =
@@ -297,23 +287,36 @@ abstract class ReadFromKafkaDoFn<K, V>
 
   private final TupleTag<KV<KafkaSourceDescriptor, KafkaRecord<K, V>>> recordTag;
 
-  private final SerializableSupplier<LoadingCache<KafkaSourceDescriptor, MovingAvg>>
-      avgRecordSizeCacheSupplier;
+  private static final class PartitionStats {
+    final MovingAvg avgRecordSize = new MovingAvg(1.0);
+    final AtomicLong latestOffsetEstimator = new AtomicLong(Long.MIN_VALUE);
+  }
 
-  private final SerializableSupplier<LoadingCache<KafkaSourceDescriptor, AtomicLong>>
-      latestOffsetEstimatorCacheSupplier;
+  private static final PeekingIterator<ConsumerRecord<byte[], byte[]>> EMPTY_PEEKING_ITERATOR =
+      Iterators.peekingIterator(Collections.emptyIterator());
 
-  private final SerializableSupplier<LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>>>
-      pollConsumerCacheSupplier;
+  private static final class PartitionContext {
+    final Consumer<byte[], byte[]> consumer;
+    PeekingIterator<ConsumerRecord<byte[], byte[]>> pendingRecords = EMPTY_PEEKING_ITERATOR;
 
-  private transient @MonotonicNonNull LoadingCache<KafkaSourceDescriptor, MovingAvg>
-      avgRecordSizeCache;
+    PartitionContext(Consumer<byte[], byte[]> consumer) {
+      this.consumer = consumer;
+    }
+  }
 
-  private transient @MonotonicNonNull LoadingCache<KafkaSourceDescriptor, AtomicLong>
-      latestOffsetEstimatorCache;
+  private final SerializableSupplier<LoadingCache<KafkaSourceDescriptor, PartitionStats>>
+      statsCacheSupplier;
 
-  private transient @MonotonicNonNull LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>>
-      pollConsumerCache;
+  private final SerializableSupplier<
+          LoadingCache<KafkaSourceDescriptor, AtomicReference<@Nullable PartitionContext>>>
+      contextCacheSupplier;
+
+  private transient @MonotonicNonNull LoadingCache<KafkaSourceDescriptor, PartitionStats>
+      statsCache;
+
+  private transient @MonotonicNonNull LoadingCache<
+          KafkaSourceDescriptor, AtomicReference<@Nullable PartitionContext>>
+      contextCache;
 
   // Initialized in setup() and closed in teardown().
   private transient @Nullable Deserializer<K> keyDeserializerInstance = null;
@@ -328,49 +331,62 @@ abstract class ReadFromKafkaDoFn<K, V>
   @VisibleForTesting
   static final String RAW_SIZE_METRIC_PREFIX = KafkaUnboundedReader.RAW_SIZE_METRIC_PREFIX;
 
+  @RequiresNonNull({"contextCache"})
+  private PartitionContext checkoutContext(KafkaSourceDescriptor sourceDescriptor) {
+    PartitionContext partitionContext;
+    while ((partitionContext = this.contextCache.getUnchecked(sourceDescriptor).getAndSet(null))
+        == null) {
+      this.contextCache.invalidate(sourceDescriptor);
+    }
+    return partitionContext;
+  }
+
   @GetInitialRestriction
-  @RequiresNonNull({"pollConsumerCache"})
+  @RequiresNonNull({"contextCache"})
   public OffsetRange initialRestriction(@Element KafkaSourceDescriptor kafkaSourceDescriptor) {
-    final LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>> pollConsumerCache =
-        this.pollConsumerCache;
-
-    final Consumer<byte[], byte[]> consumer = pollConsumerCache.getUnchecked(kafkaSourceDescriptor);
-
+    final PartitionContext partitionContext = checkoutContext(kafkaSourceDescriptor);
     final long startOffset;
     final long stopOffset;
+    try {
+      final Consumer<byte[], byte[]> consumer = partitionContext.consumer;
 
-    final @Nullable Long startReadOffset = kafkaSourceDescriptor.getStartReadOffset();
-    final @Nullable Instant startReadTime = kafkaSourceDescriptor.getStartReadTime();
-    if (startReadOffset != null) {
-      startOffset = startReadOffset;
-    } else if (startReadTime != null) {
-      startOffset =
-          Preconditions.checkStateNotNull(
-                  consumer
-                      .offsetsForTimes(
-                          Collections.singletonMap(
-                              kafkaSourceDescriptor.getTopicPartition(), startReadTime.getMillis()))
-                      .get(kafkaSourceDescriptor.getTopicPartition()))
-              .offset();
-    } else {
-      startOffset = consumer.position(kafkaSourceDescriptor.getTopicPartition());
-    }
+      final @Nullable Long startReadOffset = kafkaSourceDescriptor.getStartReadOffset();
+      final @Nullable Instant startReadTime = kafkaSourceDescriptor.getStartReadTime();
+      if (startReadOffset != null) {
+        startOffset = startReadOffset;
+      } else if (startReadTime != null) {
+        startOffset =
+            Preconditions.checkStateNotNull(
+                    consumer
+                        .offsetsForTimes(
+                            Collections.singletonMap(
+                                kafkaSourceDescriptor.getTopicPartition(),
+                                startReadTime.getMillis()))
+                        .get(kafkaSourceDescriptor.getTopicPartition()))
+                .offset();
+      } else {
+        startOffset = consumer.position(kafkaSourceDescriptor.getTopicPartition());
+      }
 
-    final @Nullable Long stopReadOffset = kafkaSourceDescriptor.getStopReadOffset();
-    final @Nullable Instant stopReadTime = kafkaSourceDescriptor.getStopReadTime();
-    if (stopReadOffset != null) {
-      stopOffset = stopReadOffset;
-    } else if (stopReadTime != null) {
-      stopOffset =
-          Preconditions.checkStateNotNull(
-                  consumer
-                      .offsetsForTimes(
-                          Collections.singletonMap(
-                              kafkaSourceDescriptor.getTopicPartition(), stopReadTime.getMillis()))
-                      .get(kafkaSourceDescriptor.getTopicPartition()))
-              .offset();
-    } else {
-      stopOffset = Long.MAX_VALUE;
+      final @Nullable Long stopReadOffset = kafkaSourceDescriptor.getStopReadOffset();
+      final @Nullable Instant stopReadTime = kafkaSourceDescriptor.getStopReadTime();
+      if (stopReadOffset != null) {
+        stopOffset = stopReadOffset;
+      } else if (stopReadTime != null) {
+        stopOffset =
+            Preconditions.checkStateNotNull(
+                    consumer
+                        .offsetsForTimes(
+                            Collections.singletonMap(
+                                kafkaSourceDescriptor.getTopicPartition(),
+                                stopReadTime.getMillis()))
+                        .get(kafkaSourceDescriptor.getTopicPartition()))
+                .offset();
+      } else {
+        stopOffset = Long.MAX_VALUE;
+      }
+    } finally {
+      this.contextCache.put(kafkaSourceDescriptor, new AtomicReference<>(partitionContext));
     }
 
     final OffsetRange initialRestriction = new OffsetRange(startOffset, stopOffset);
@@ -412,16 +428,10 @@ abstract class ReadFromKafkaDoFn<K, V>
   }
 
   @GetSize
-  @RequiresNonNull({"avgRecordSizeCache", "latestOffsetEstimatorCache"})
+  @RequiresNonNull({"statsCache"})
   public double getSize(
       @Element KafkaSourceDescriptor kafkaSourceDescriptor, @Restriction OffsetRange offsetRange) {
-    final LoadingCache<KafkaSourceDescriptor, MovingAvg> avgRecordSizeCache =
-        this.avgRecordSizeCache;
-
-    // If present, estimates the record size to offset gap ratio. Compacted topics may hold less
-    // records than the estimated offset range due to record deletion within a partition.
-    final @Nullable MovingAvg avgRecordSize =
-        avgRecordSizeCache.getIfPresent(kafkaSourceDescriptor);
+    final @Nullable PartitionStats stats = this.statsCache.getIfPresent(kafkaSourceDescriptor);
     // The tracker estimates the offset range by subtracting the last claimed position from the
     // currently observed end offset for the partition belonging to this split.
     final double estimatedOffsetRange =
@@ -430,18 +440,13 @@ abstract class ReadFromKafkaDoFn<K, V>
     // Before processing elements, we don't have a good estimated size of records.
     // When processing elements, a moving average estimates the size of records.
     // Return the estimated offset range scaled by the estimated size if present.
-    return avgRecordSize == null
-        ? estimatedOffsetRange
-        : estimatedOffsetRange * avgRecordSize.get();
+    return stats == null ? estimatedOffsetRange : estimatedOffsetRange * stats.avgRecordSize.get();
   }
 
   @NewTracker
-  @RequiresNonNull({"latestOffsetEstimatorCache"})
+  @RequiresNonNull({"statsCache"})
   public UnsplittableRestrictionTracker<OffsetRange, Long> restrictionTracker(
       @Element KafkaSourceDescriptor kafkaSourceDescriptor, @Restriction OffsetRange restriction) {
-    final LoadingCache<KafkaSourceDescriptor, AtomicLong> latestOffsetEstimatorCache =
-        this.latestOffsetEstimatorCache;
-
     if (restriction.getTo() < Long.MAX_VALUE) {
       return new UnsplittableRestrictionTracker<>(new OffsetRangeTracker(restriction));
     }
@@ -449,29 +454,22 @@ abstract class ReadFromKafkaDoFn<K, V>
     // Offset estimators are cached per topic-partition so that the latest known end offset updated
     // by processElement() can be reused across restrictionTracker() and getSize() calls.
     final AtomicLong latestOffsetEstimator =
-        latestOffsetEstimatorCache.getUnchecked(kafkaSourceDescriptor);
+        this.statsCache.getUnchecked(kafkaSourceDescriptor).latestOffsetEstimator;
     return new UnsplittableRestrictionTracker<>(
         new GrowableOffsetRangeTracker(restriction.getFrom(), latestOffsetEstimator::get));
   }
 
   @ProcessElement
-  @RequiresNonNull({"avgRecordSizeCache", "latestOffsetEstimatorCache", "pollConsumerCache"})
+  @RequiresNonNull({"statsCache", "contextCache"})
   public ProcessContinuation processElement(
       @Element KafkaSourceDescriptor kafkaSourceDescriptor,
       RestrictionTracker<OffsetRange, Long> tracker,
       WatermarkEstimator<Instant> watermarkEstimator,
       MultiOutputReceiver receiver)
       throws Exception {
-    final LoadingCache<KafkaSourceDescriptor, MovingAvg> avgRecordSizeCache =
-        this.avgRecordSizeCache;
-    final LoadingCache<KafkaSourceDescriptor, AtomicLong> latestOffsetEstimatorCache =
-        this.latestOffsetEstimatorCache;
-    final LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>> pollConsumerCache =
-        this.pollConsumerCache;
-
-    final MovingAvg avgRecordSize = avgRecordSizeCache.get(kafkaSourceDescriptor);
-    final AtomicLong latestOffsetEstimator = latestOffsetEstimatorCache.get(kafkaSourceDescriptor);
-    final Consumer<byte[], byte[]> consumer = pollConsumerCache.get(kafkaSourceDescriptor);
+    final PartitionStats stats = this.statsCache.get(kafkaSourceDescriptor);
+    final MovingAvg avgRecordSize = stats.avgRecordSize;
+    final AtomicLong latestOffsetEstimator = stats.latestOffsetEstimator;
     final Deserializer<K> keyDeserializerInstance =
         Preconditions.checkStateNotNull(this.keyDeserializerInstance);
     final Deserializer<V> valueDeserializerInstance =
@@ -485,74 +483,92 @@ abstract class ReadFromKafkaDoFn<K, V>
         Metrics.gauge(
             METRIC_NAMESPACE, RAW_SIZE_METRIC_PREFIX + "backlogBytes_" + topicPartition.toString());
 
-    // Stop processing current TopicPartition when it's time to stop.
-    if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
-      // Attempt to claim the last element in the restriction, such that the restriction tracker
-      // doesn't throw an exception when checkDone is called
-      tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
-      return ProcessContinuation.stop();
-    }
-    // If there is a timestampPolicyFactory, create the TimestampPolicy for current
-    // TopicPartition.
-    TimestampPolicy<K, V> timestampPolicy = null;
-    if (timestampPolicyFactory != null) {
-      timestampPolicy =
-          timestampPolicyFactory.createTimestampPolicy(
-              topicPartition, Optional.ofNullable(watermarkEstimator.currentWatermark()));
-    }
-
-    Duration remainingTimeout = this.consumerPollingTimeout;
-    long expectedOffset = tracker.currentRestriction().getFrom();
-    consumer.resume(Collections.singleton(topicPartition));
-    consumer.seek(topicPartition, expectedOffset);
-    final Stopwatch pollTimer = Stopwatch.createUnstarted();
-
+    final PartitionContext partitionContext = checkoutContext(kafkaSourceDescriptor);
+    final Consumer<byte[], byte[]> consumer = partitionContext.consumer;
     final KafkaMetrics kafkaMetrics = KafkaSinkMetrics.kafkaMetrics();
     try {
-      while (Duration.ZERO.compareTo(remainingTimeout) < 0) {
-        // TODO: Remove this timer and use the existing fetch-latency-avg	metric.
-        // A consumer will often have prefetches waiting to be returned immediately in which case
-        // this timer may contribute more latency than it measures.
-        // See https://shipilev.net/blog/2014/nanotrusting-nanotime/ for more information.
-        pollTimer.reset().start();
-        // Fetch the next records.
-        final ConsumerRecords<byte[], byte[]> rawRecords = consumer.poll(remainingTimeout);
-        final Duration elapsed = pollTimer.elapsed();
+      // Stop processing current TopicPartition when it's time to stop.
+      if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
+        partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
+        consumer.pause(Collections.singleton(topicPartition));
+        // Attempt to claim the last element in the restriction, such that the restriction tracker
+        // doesn't throw an exception when checkDone is called
+        tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
+        return ProcessContinuation.stop();
+      }
+      // If there is a timestampPolicyFactory, create the TimestampPolicy for current
+      // TopicPartition.
+      TimestampPolicy<K, V> timestampPolicy = null;
+      if (timestampPolicyFactory != null) {
+        timestampPolicy =
+            timestampPolicyFactory.createTimestampPolicy(
+                topicPartition, Optional.ofNullable(watermarkEstimator.currentWatermark()));
+      }
+
+      Duration remainingTimeout = this.consumerPollingTimeout;
+      long expectedOffset = tracker.currentRestriction().getFrom();
+      consumer.resume(Collections.singleton(topicPartition));
+      if (!partitionContext.pendingRecords.hasNext()
+          || partitionContext.pendingRecords.peek().offset() != expectedOffset) {
+        partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
+        long currentPosition = -1L;
         try {
-          final long position = consumer.position(topicPartition);
-          consumer
-              .currentLag(topicPartition)
-              .ifPresent(lag -> latestOffsetEstimator.lazySet(position + lag));
-        } catch (InvalidOffsetException e) {
-          // The position is undefined or out of range.
-          latestOffsetEstimator.lazySet(Long.MIN_VALUE);
+          currentPosition = consumer.position(topicPartition);
         } catch (KafkaException e) {
-          // Wakeups, interrupts, authentication failures, authorization failures, timeouts and
-          // unrecoverable errors can be ignored. This routine is reattempted on every iteration
-          // and fallback methods would likely trigger the same unrecoverable errors.
+          // Position is undefined or unavailable; fall through to seek.
         }
-
-        try {
-          remainingTimeout = remainingTimeout.minus(elapsed);
-        } catch (ArithmeticException e) {
-          remainingTimeout = Duration.ZERO;
+        if (currentPosition != expectedOffset) {
+          consumer.seek(topicPartition, expectedOffset);
         }
-        kafkaMetrics.updateSuccessfulRpcMetrics(topicPartition.topic(), elapsed);
+      }
+      final Stopwatch pollTimer = Stopwatch.createUnstarted();
 
-        // No progress when the polling timeout expired.
-        // Self-checkpoint and move to process the next element.
-        if (rawRecords == ConsumerRecords.<byte[], byte[]>empty()) {
-          consumer.pause(Collections.singleton(topicPartition));
+      while (Duration.ZERO.compareTo(remainingTimeout) < 0) {
+        if (!partitionContext.pendingRecords.hasNext()) {
+          // TODO: Remove this timer and use the existing fetch-latency-avg metric.
+          // A consumer will often have prefetches waiting to be returned immediately in which case
+          // this timer may contribute more latency than it measures.
+          // See https://shipilev.net/blog/2014/nanotrusting-nanotime/ for more information.
+          pollTimer.reset().start();
+          // Fetch the next records.
+          final ConsumerRecords<byte[], byte[]> rawRecords = consumer.poll(remainingTimeout);
+          final Duration elapsed = pollTimer.elapsed();
+          try {
+            final long position = consumer.position(topicPartition);
+            consumer
+                .currentLag(topicPartition)
+                .ifPresent(lag -> latestOffsetEstimator.lazySet(position + lag));
+          } catch (InvalidOffsetException e) {
+            // The position is undefined or out of range.
+            latestOffsetEstimator.lazySet(Long.MIN_VALUE);
+          } catch (KafkaException e) {
+            // Wakeups, interrupts, authentication failures, authorization failures, timeouts and
+            // unrecoverable errors can be ignored. This routine is reattempted on every iteration
+            // and fallback methods would likely trigger the same unrecoverable errors.
+          }
 
-          if (!topicPartitionExists(
-              kafkaSourceDescriptor.getTopicPartition(),
-              consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
-            return ProcessContinuation.stop();
+          try {
+            remainingTimeout = remainingTimeout.minus(elapsed);
+          } catch (ArithmeticException e) {
+            remainingTimeout = Duration.ZERO;
           }
-          if (timestampPolicy != null) {
-            updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+          kafkaMetrics.updateSuccessfulRpcMetrics(topicPartition.topic(), elapsed);
+
+          // No progress when the polling timeout expired.
+          // Self-checkpoint and move to process the next element.
+          if (rawRecords == ConsumerRecords.<byte[], byte[]>empty()) {
+            if (!topicPartitionExists(
+                kafkaSourceDescriptor.getTopicPartition(),
+                consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
+              consumer.pause(Collections.singleton(topicPartition));
+              return ProcessContinuation.stop();
+            }
+            if (timestampPolicy != null) {
+              updateWatermarkManually(timestampPolicy, watermarkEstimator, tracker);
+            }
+            return ProcessContinuation.resume();
           }
-          return ProcessContinuation.resume();
+          partitionContext.pendingRecords = Iterators.peekingIterator(rawRecords.iterator());
         }
 
         // Visible progress within the consumer polling timeout.
@@ -561,14 +577,15 @@ abstract class ReadFromKafkaDoFn<K, V>
         long rawSizesCount = 0L;
         long rawSizesMin = Long.MAX_VALUE;
         long rawSizesMax = Long.MIN_VALUE;
+        final PeekingIterator<ConsumerRecord<byte[], byte[]>> pendingRecords =
+            partitionContext.pendingRecords;
         try {
-          for (ConsumerRecord<byte[], byte[]> rawRecord : rawRecords) {
+          while (pendingRecords.hasNext()) {
+            ConsumerRecord<byte[], byte[]> rawRecord = pendingRecords.peek();
             if (!tracker.tryClaim(rawRecord.offset())) {
-              consumer.seek(topicPartition, rawRecord.offset());
-              consumer.pause(Collections.singleton(topicPartition));
-
               return ProcessContinuation.stop();
             }
+            pendingRecords.next();
             expectedOffset = rawRecord.offset() + 1;
             try {
               KafkaRecord<K, V> kafkaRecord =
@@ -618,6 +635,7 @@ abstract class ReadFromKafkaDoFn<K, V>
               }
             }
           }
+          partitionContext.pendingRecords = EMPTY_PEEKING_ITERATOR;
         } finally {
           if (rawSizesCount > 0L) {
             avgRecordSize.update((double) rawSizesSum, rawSizesCount);
@@ -629,9 +647,6 @@ abstract class ReadFromKafkaDoFn<K, V>
         // Claim up to the current position.
         if (expectedOffset < (expectedOffset = consumer.position(topicPartition))) {
           if (!tracker.tryClaim(expectedOffset - 1)) {
-            consumer.seek(topicPartition, expectedOffset - 1);
-            consumer.pause(Collections.singleton(topicPartition));
-
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {
@@ -658,6 +673,7 @@ abstract class ReadFromKafkaDoFn<K, V>
 
       return ProcessContinuation.resume();
     } finally {
+      this.contextCache.put(kafkaSourceDescriptor, new AtomicReference<>(partitionContext));
       kafkaMetrics.flushBufferedMetrics();
     }
   }
@@ -688,11 +704,10 @@ abstract class ReadFromKafkaDoFn<K, V>
   }
 
   @Setup
-  @EnsuresNonNull({"avgRecordSizeCache", "latestOffsetEstimatorCache", "pollConsumerCache"})
+  @EnsuresNonNull({"statsCache", "contextCache"})
   public void setup() throws Exception {
-    avgRecordSizeCache = avgRecordSizeCacheSupplier.get();
-    latestOffsetEstimatorCache = latestOffsetEstimatorCacheSupplier.get();
-    pollConsumerCache = pollConsumerCacheSupplier.get();
+    statsCache = statsCacheSupplier.get();
+    contextCache = contextCacheSupplier.get();
 
     keyDeserializerInstance = keyDeserializerProvider.getDeserializer(consumerConfig, true);
     valueDeserializerInstance = valueDeserializerProvider.getDeserializer(consumerConfig, false);
@@ -702,14 +717,11 @@ abstract class ReadFromKafkaDoFn<K, V>
   }
 
   @Teardown
-  @RequiresNonNull({"avgRecordSizeCache", "latestOffsetEstimatorCache", "pollConsumerCache"})
+  @RequiresNonNull({"statsCache", "contextCache"})
   public void teardown() throws Exception {
-    final LoadingCache<KafkaSourceDescriptor, MovingAvg> avgRecordSizeCache =
-        this.avgRecordSizeCache;
-    final LoadingCache<KafkaSourceDescriptor, AtomicLong> latestOffsetEstimatorCache =
-        this.latestOffsetEstimatorCache;
-    final LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>> pollConsumerCache =
-        this.pollConsumerCache;
+    final LoadingCache<KafkaSourceDescriptor, PartitionStats> statsCache = this.statsCache;
+    final LoadingCache<KafkaSourceDescriptor, AtomicReference<@Nullable PartitionContext>>
+        contextCache = this.contextCache;
 
     try {
       if (valueDeserializerInstance != null) {
@@ -727,10 +739,9 @@ abstract class ReadFromKafkaDoFn<K, V>
       checkStopReadingFn.teardown();
     }
 
-    // Allow the cache to perform clean up tasks when this instance is about to be deleted.
-    avgRecordSizeCache.cleanUp();
-    latestOffsetEstimatorCache.cleanUp();
-    pollConsumerCache.cleanUp();
+    // Allow the caches to perform clean up tasks when this instance is about to be deleted.
+    statsCache.cleanUp();
+    contextCache.cleanUp();
   }
 
   private static Instant ensureTimestampWithinBounds(Instant timestamp) {
