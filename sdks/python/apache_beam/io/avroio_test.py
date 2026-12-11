@@ -16,6 +16,7 @@
 #
 # pytype: skip-file
 
+import decimal
 import glob
 import json
 import logging
@@ -27,6 +28,7 @@ import re
 import shutil
 import tempfile
 import unittest
+import uuid
 from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any
@@ -63,9 +65,13 @@ from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.sql import SqlTransform
 from apache_beam.transforms.userstate import CombiningValueStateSpec
 from apache_beam.transforms.util import LogElements
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.typehints import schemas
 from datetime import datetime
+from datetime import time
+from datetime import timedelta
+from datetime import timezone
 
 
 class _Point(NamedTuple):
@@ -194,6 +200,229 @@ class AvroBase(object):
             | avroio.ReadFromAvro(path + '*', as_rows=True)
             | beam.Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
+  def test_read_as_rows_with_logical_types(self):
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    avro_schema = {
+        'type': 'record',
+        'name': 'T',
+        'fields': [
+            {
+                'name': 'ts_millis',
+                'type': {
+                    'type': 'long', 'logicalType': 'timestamp-millis'
+                }
+            },
+            {
+                'name': 'ts_micros',
+                'type': [
+                    'null', {
+                        'type': 'long', 'logicalType': 'timestamp-micros'
+                    }
+                ]
+            },
+            {
+                'name': 'day', 'type': {
+                    'type': 'int', 'logicalType': 'date'
+                }
+            },
+            {
+                'name': 'amount',
+                'type': {
+                    'type': 'bytes',
+                    'logicalType': 'decimal',
+                    'precision': 10,
+                    'scale': 2
+                }
+            },
+            {
+                'name': 'id', 'type': {
+                    'type': 'string', 'logicalType': 'uuid'
+                }
+            },
+            {
+                'name': 'time',
+                'type': {
+                    'type': 'int', 'logicalType': 'time-millis'
+                }
+            },
+        ]
+    }
+    records = [
+        {
+            'ts_millis': ts,
+            'ts_micros': ts,
+            'day': ts.date(),
+            'amount': decimal.Decimal('12.34'),
+            'id': uid,
+            'time': time(1, 2, 3)
+        },
+        {
+            'ts_millis': ts,
+            'ts_micros': None,
+            'day': ts.date(),
+            'amount': decimal.Decimal('-0.50'),
+            'id': uid,
+            'time': time(0, 0)
+        },
+    ]
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'logical.avro')
+      with open(path, 'wb') as f:
+        writer(f, parse_schema(avro_schema), records)
+      expected_ts = Timestamp.from_utc_datetime(ts)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(path, as_rows=True)
+            # Reshuffle so that the rows go through the RowCoder.
+            | beam.Reshuffle()
+            | beam.Map(
+                lambda r:
+                (r.ts_millis, r.ts_micros, r.day, r.amount, r.id, r.time)))
+        assert_that(
+            readback,
+            equal_to([
+                (
+                    expected_ts,
+                    expected_ts,
+                    ts.date(),
+                    decimal.Decimal('12.34'),
+                    str(uid),
+                    time(1, 2, 3)),
+                (
+                    expected_ts,
+                    None,
+                    ts.date(),
+                    decimal.Decimal('-0.50'),
+                    str(uid),
+                    time(0, 0)),
+            ]))
+
+  def test_read_as_rows_with_more_logical_types(self):
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    local_ts = datetime(2024, 1, 2, 3, 4, 5, 678000)
+    avro_schema = {
+        'type': 'record',
+        'name': 'T',
+        'fields': [
+            {
+                'name': 'fixed_amount',
+                'type': {
+                    'type': 'fixed',
+                    'name': 'FixedAmount',
+                    'size': 8,
+                    'logicalType': 'decimal',
+                    'precision': 10,
+                    'scale': 2
+                }
+            },
+            {
+                'name': 'duration',
+                'type': {
+                    'type': 'fixed',
+                    'name': 'Duration',
+                    'size': 12,
+                    'logicalType': 'duration'
+                }
+            },
+            {
+                'name': 'local_ts',
+                'type': {
+                    'type': 'long', 'logicalType': 'local-timestamp-micros'
+                }
+            },
+            {
+                'name': 'time_micros',
+                'type': {
+                    'type': 'long', 'logicalType': 'time-micros'
+                }
+            },
+            # Not registered in fastavro, so read as a plain long.
+            {
+                'name': 'nanos',
+                'type': {
+                    'type': 'long', 'logicalType': 'timestamp-nanos'
+                }
+            },
+            # Wrong base type for timestamp-micros, so read as a plain int.
+            {
+                'name': 'mismatched',
+                'type': {
+                    'type': 'int', 'logicalType': 'timestamp-micros'
+                }
+            },
+            {
+                'name': 'nested',
+                'type': {
+                    'type': 'record',
+                    'name': 'Nested',
+                    'fields': [{
+                        'name': 'ts',
+                        'type': {
+                            'type': 'long', 'logicalType': 'timestamp-millis'
+                        }
+                    }]
+                }
+            },
+            {
+                'name': 'days',
+                'type': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'int', 'logicalType': 'date'
+                    }
+                }
+            },
+        ]
+    }
+    records = [{
+        'fixed_amount': decimal.Decimal('12.34'),
+        'duration': timedelta(days=1, milliseconds=5),
+        'local_ts': local_ts,
+        'time_micros': time(1, 2, 3, 4),
+        'nanos': 1234567890123,
+        'mismatched': 42,
+        'nested': {
+            'ts': ts
+        },
+        'days': [ts.date(), ts.date() + timedelta(days=1)],
+    }]
+
+    def to_tuple(r):
+      return (
+          r.fixed_amount,
+          r.duration,
+          r.local_ts,
+          r.time_micros,
+          r.nanos,
+          r.mismatched,
+          r.nested.ts,
+          list(r.days))
+
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'logical.avro')
+      with open(path, 'wb') as f:
+        writer(f, parse_schema(avro_schema), records)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(path, as_rows=True)
+            # Reshuffle so that the rows go through the RowCoder.
+            | beam.Reshuffle()
+            | beam.Map(to_tuple))
+        assert_that(
+            readback,
+            equal_to([(
+                decimal.Decimal('12.34'),
+                timedelta(days=1, milliseconds=5),
+                DateTime.from_datetime(local_ts),
+                time(1, 2, 3, 4),
+                1234567890123,
+                42,
+                Timestamp.from_utc_datetime(ts),
+                [ts.date(), ts.date() + timedelta(days=1)])]))
 
   @pytest.mark.xlang_sql_expansion_service
   @unittest.skipIf(
