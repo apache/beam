@@ -211,6 +211,25 @@ public class VariantTest {
     assertEquals(123L, observation.getField("value").getField("temperature").getLong());
     assertEquals("lava monster", nested.getField("species").getField("name").getString());
     assertEquals(6789L, nested.getField("species").getField("population").getLong());
+
+    // 1-byte field ids with 2-byte field offsets (more than 255 bytes of field data).
+    Variant wideOffsets = vector("object_wide_offsets");
+    assertEquals(ImmutableList.of("id", "padding"), wideOffsets.fieldNames());
+    assertEquals(1L, wideOffsets.getField("id").getLong());
+    assertEquals("x".repeat(300), wideOffsets.getField("padding").getString());
+
+    // 2-byte field ids (262 dictionary keys) with 1-byte offsets in the nested object, and a
+    // 4-byte element count (is_large) in the outer object.
+    Variant wideFieldIds = vector("object_wide_field_ids");
+    assertEquals(261, wideFieldIds.objectSize());
+    assertEquals("f000", wideFieldIds.fieldNames().get(0));
+    assertEquals("nested", wideFieldIds.fieldNames().get(260));
+    for (int i = 0; i < 260; i++) {
+      assertEquals(i % 128, wideFieldIds.getField(String.format("f%03d", i)).getLong());
+    }
+    Variant last = wideFieldIds.getField("nested");
+    assertEquals(ImmutableList.of("last"), last.fieldNames());
+    assertEquals(1L, last.getField("last").getLong());
   }
 
   @Test
