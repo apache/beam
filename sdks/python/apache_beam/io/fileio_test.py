@@ -50,6 +50,7 @@ from apache_beam.transforms import trigger
 from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import GlobalWindow
 from apache_beam.transforms.window import IntervalWindow
+from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.timestamp import Timestamp
 
 warnings.filterwarnings(
@@ -1235,6 +1236,18 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
         namer(IntervalWindow(0, 100), None, 1, 5, None, None),
         '/path/to/file'
         '-1970-01-01T00:00:00-1970-01-01T00:01:40-00001-of-00005.txt')
+
+  def test_format_window_bound(self):
+    self.assertEqual(
+        fileio._format_window_bound(Timestamp(100)), '1970-01-01T00:01:40')
+    # datetime does not support the year of the end of the global window, or
+    # of MIN_TIMESTAMP.
+    self.assertEqual(
+        fileio._format_window_bound(GlobalWindow().max_timestamp()),
+        '294247-01-09T04:00:54.774999')
+    self.assertEqual(
+        fileio._format_window_bound(MIN_TIMESTAMP),
+        '-290308-12-21T19:59:05.225000')
 
 
 if __name__ == '__main__':
