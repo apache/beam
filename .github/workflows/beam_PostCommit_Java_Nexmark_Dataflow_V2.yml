@@ -61,7 +61,7 @@ env:
     --baseInfluxMeasurement=nexmark 
     --exportSummaryToInfluxDB=true 
     --influxRetentionPolicy=forever 
-    --influxTags={"runnerVersion":"V2","javaVersion":"8"} 
+    --influxTags={"runnerVersion":"V2"} 
     --region=us-central1 
     --suite=STRESS 
     --numWorkers=4 

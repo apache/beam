@@ -140,55 +140,18 @@ tasks.register('verifyFnApiWorker', Test) {
 tasks.register('postCommitLegacyWorker', Test) {
     dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
     def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
+    // When testJavaVersion is unset or matches the Gradle JVM version, WordCountIT/WindowedWordCountIT
+    // are already exercised in PreCommit on the default Java version, so exclude them here.
+    def testJavaVersion = project.findProperty('testJavaVersion') as String
+    def sameJavaVersion = !testJavaVersion || JavaVersion.toVersion(testJavaVersion) == JavaVersion.current()
+    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: sameJavaVersion ? 'exclude' : 'include')
 }
 
 tasks.register('javaPostCommit') {
     dependsOn postCommitLegacyWorker
-}
-
-tasks.register('postCommitLegacyWorkerJava8', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "8"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'only')
-}
-
-tasks.register('java8PostCommit') {
-    dependsOn postCommitLegacyWorkerJava8
-}
-
-tasks.register('postCommitLegacyWorkerJava17', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "17"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'only')
-}
-
-tasks.register('java17PostCommit') {
-    dependsOn postCommitLegacyWorkerJava17
-}
-
-tasks.register('postCommitLegacyWorkerJava21', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "21"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
-}
-
-tasks.register('java21PostCommit') {
-    dependsOn postCommitLegacyWorkerJava21
-}
-
-tasks.register('postCommitLegacyWorkerJava25', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "25"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
-}
-
-tasks.register('java25PostCommit') {
-    dependsOn postCommitLegacyWorkerJava25
+    if (project.hasProperty("testJavaVersion")) {
+        dependsOn ":sdks:java:testing:test-utils:verifyJavaVersion${project.property("testJavaVersion")}"
+    }
 }
 
 tasks.register('preCommit') {

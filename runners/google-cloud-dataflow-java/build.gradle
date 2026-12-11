@@ -889,11 +889,15 @@ tasks.register('examplesJavaRunnerV2IntegrationTest', Test.class) {
 
   systemProperty "beamTestPipelineOptions", JsonOutput.toJson(runnerV2PipelineOptions)
 
-  // examplesJavaRunnerV2PreCommit task already covers running WordCountIT/WindowedWordCountIT so
-  // this postCommit integration test excludes them.
   include '**/*IT.class'
-  exclude '**/WordCountIT.class'
-  exclude '**/WindowedWordCountIT.class'
+  def testJavaVersion = project.findProperty('testJavaVersion') as String
+  def sameJavaVersion = !testJavaVersion || JavaVersion.toVersion(testJavaVersion) == JavaVersion.current()
+  if (sameJavaVersion) {
+    // examplesJavaRunnerV2PreCommit task already covers running WordCountIT/WindowedWordCountIT
+    // on the default Java version so this postCommit integration test excludes them.
+    exclude '**/WordCountIT.class'
+    exclude '**/WindowedWordCountIT.class'
+  }
   exclude '**/TopWikipediaSessionsIT.class'
   exclude '**/AutoCompleteIT.class'
   // TODO(https://github.com/apache/beam/issues/20593): test times out.
