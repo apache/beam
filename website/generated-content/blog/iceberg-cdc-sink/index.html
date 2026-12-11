@@ -118,7 +118,7 @@ stamps and skips the windows that already landed. Each run gets a random <code>s
 as further reuses will be interpreted as duplicates and will be skipped at commit time.</p><p>A change that arrives after its window has closed will be considered late. Instead of landing in the table, it goes
 to the sink&rsquo;s <code>dead_letter</code> output, so watch the <code>deadLetterRecords</code> counter. Changes more than
 <code>allowed_lateness_seconds</code> late (six hours by default) are dropped.</p><h2 id=try-it>Try it</h2><p>You can use the CDC sink feature starting with the Beam SDK 2.79.0 version, in Java, Python, YAML
-and Beam SQL. Java also has <code>IcebergIO.writeCdcRows</code>. This works for table format v2 or v3.
+and Beam SQL. This works for table format v2 or v3.
 Equality deletes are not allowed in v4, and the sink will later be updated to accommodate that.</p><p>Start with the <strong><a href=/documentation/io/built-in/iceberg-cdc/>Iceberg CDC quickstart</a></strong>. Before you go
 to production, read its
 <a href=/documentation/io/built-in/iceberg-cdc/#what-to-know-before-production>production notes</a>. For

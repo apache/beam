@@ -220,7 +220,7 @@ to the sink&amp;rsquo;s &lt;code>dead_letter&lt;/code> output, so watch the &lt;
 &lt;code>allowed_lateness_seconds&lt;/code> late (six hours by default) are dropped.&lt;/p>
 &lt;h2 id="try-it">Try it&lt;/h2>
 &lt;p>You can use the CDC sink feature starting with the Beam SDK 2.79.0 version, in Java, Python, YAML
-and Beam SQL. Java also has &lt;code>IcebergIO.writeCdcRows&lt;/code>. This works for table format v2 or v3.
+and Beam SQL. This works for table format v2 or v3.
 Equality deletes are not allowed in v4, and the sink will later be updated to accommodate that.&lt;/p>
 &lt;p>Start with the &lt;strong>&lt;a href="/documentation/io/built-in/iceberg-cdc/">Iceberg CDC quickstart&lt;/a>&lt;/strong>. Before you go
 to production, read its

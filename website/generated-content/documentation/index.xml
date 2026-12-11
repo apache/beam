@@ -2902,6 +2902,19 @@ div.language-switcher { display: none !important; }
 /* Expected rows: a small bordered table, only as wide as its content. */
 .expected-rows table { width: auto; }
 .expected-rows th, .expected-rows td { border: 1px solid #ddd; padding: 8px 12px; }
+/* The Colab banner in the SQL "Before you begin". The whole card links to the notebook. */
+a.colab-banner {
+display: flex; align-items: center; gap: 16px; margin: 24px 0; padding: 16px 22px;
+background: linear-gradient(90deg, #ffefe3, #fff8f2 60%, #fff);
+border-left: 4px solid #ff6d00; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
+color: inherit; text-decoration: none; transition: box-shadow .2s;
+}
+a.colab-banner:hover, a.colab-banner:focus {
+color: inherit; text-decoration: none; box-shadow: 0 4px 14px rgba(255, 109, 0, .22);
+}
+.colab-banner img { flex: none; }
+.colab-banner p { margin: 0; }
+.colab-banner strong { font-weight: 500; text-decoration: underline; }
 &lt;/style>
 &lt;section class="language-py language-yaml">
 &lt;div class="alert alert-warning">
@@ -2911,6 +2924,12 @@ div.language-switcher { display: none !important; }
 &lt;h2 id="before-you-begin">Before you begin&lt;/h2>
 &lt;p class="language-sql">You need Java 17 or later and the Beam SQL shell, version 2.79.0 or later. Pipelines run on your
 machine, and on Dataflow when you&amp;rsquo;re ready to scale up.&lt;/p>
+&lt;div class="language-sql">
+&lt;a class="colab-banner" href="https://colab.research.google.com/github/apache/beam/blob/master/examples/notebooks/get-started/iceberg-cdc-quickstart.ipynb" target="_blank" rel="noopener">
+&lt;img src="/images/colab/icon32.png" alt="" width="32" height="32">
+&lt;p>You can also run this SQL guide directly in your browser with this &lt;strong>Colab&lt;/strong>.&lt;/p>
+&lt;/a>
+&lt;/div>
 &lt;p class="language-java">You need Java 17 or later and Beam 2.79.0 or later. This guide runs on the Java DirectRunner, and later on Dataflow when you&amp;rsquo;re ready to scale up.&lt;/p>
 &lt;p class="language-py language-yaml">You need Python 3.11 or later and Beam 2.79.0 or later. You also need Java 17 or later on your &lt;code>PATH&lt;/code>, since the
 Iceberg transforms run in Java. The streaming steps use the
@@ -3001,16 +3020,6 @@ Iceberg transforms run in Java. The streaming steps use the
 &lt;/div>
 &lt;/section>
 &lt;h2 id="1-set-up-a-catalog">1. Set up a catalog&lt;/h2>
-&lt;p>Use a Hadoop catalog in a local directory. No extra setup is needed. If you&amp;rsquo;ve run this guide
-before, delete the directory first, so you start with empty tables:&lt;/p>
-&lt;div class="snippet">
-&lt;div class="notebook-skip code-snippet without_switcher">
-&lt;a class="copy" type="button" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Copy to clipboard">
-&lt;img src="/images/copy-icon.svg"/>
-&lt;/a>
-&lt;pre tabindex="0">&lt;code>rm -rf /tmp/beam-iceberg-cdc-quickstart&lt;/code>&lt;/pre>
-&lt;/div>
-&lt;/div>
 &lt;p class="language-sql">Over the course of this quickstart, you&amp;rsquo;ll create &lt;strong>three separate shells&lt;/strong>.&lt;/p>
 &lt;p class="language-sql">Start the first one, then create the catalog and a database:&lt;/p>
 &lt;p>
