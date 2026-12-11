@@ -25,4 +25,5 @@
 --iterations=1
 --num_workers=5
 --autoscaling_algorithm=NONE
+--worker_machine_type=e2-highmem-2
 --runner=DataflowRunner
