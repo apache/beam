@@ -238,8 +238,8 @@ jobs:
         EOF
         EOF_DELIM="EOF_$(openssl rand -hex 16)"
         {
-          echo "JAVA_TOOL_OPTIONS<<${EOF_DELIM}"
-          echo "${JAVA_TOOL_OPTIONS:+${JAVA_TOOL_OPTIONS} }-Djava.util.logging.config.file=${LOG_PROPS}"
+          echo "JDK_JAVA_OPTIONS<<${EOF_DELIM}"
+          echo "${JDK_JAVA_OPTIONS:+${JDK_JAVA_OPTIONS} }-Djava.util.logging.config.file=${LOG_PROPS}"
           echo "${EOF_DELIM}"
         } >> "${GITHUB_ENV}"
 
