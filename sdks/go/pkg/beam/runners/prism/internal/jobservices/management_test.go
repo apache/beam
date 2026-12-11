@@ -219,7 +219,7 @@ func TestServer(t *testing.T) {
 
 			shortIDCount := "elemCount"
 			shortIDSize := "elemSize"
-			j.AddMetricShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+			j.AddMetricShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 				MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 					shortIDCount: {
 						Urn:  metricsx.UrnToString(metricsx.UrnElementCount),
@@ -230,7 +230,7 @@ func TestServer(t *testing.T) {
 					},
 				},
 			})
-			j.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+			j.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 				MonitoringData: map[string][]byte{
 					shortIDCount: countData,
 					shortIDSize:  sizeData,
