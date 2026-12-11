@@ -1053,6 +1053,49 @@ public class TableSetupTest {
   // -------------------------------------------------------------------------------------------
 
   /** Resolves a fresh {@code day(ts)}-partitioned destination under {@code config}. */
+  /**
+   * Spark's default: optional list elements and map values. Non-null input ones fit them, also for
+   * decimal, fixed and uuid, whose Iceberg type the input can't recreate.
+   */
+  @Test
+  public void acceptsNonNullInputElementsForOptionalTableElements() {
+    assertResolvesWithTagsColumn(
+        "decimal_list",
+        Types.ListType.ofOptional(3, Types.DecimalType.of(9, 2)),
+        Schema.FieldType.array(Schema.FieldType.DECIMAL));
+    assertResolvesWithTagsColumn(
+        "fixed_list",
+        Types.ListType.ofOptional(3, Types.FixedType.ofLength(4)),
+        Schema.FieldType.array(Schema.FieldType.BYTES));
+    assertResolvesWithTagsColumn(
+        "uuid_list",
+        Types.ListType.ofOptional(3, Types.UUIDType.get()),
+        Schema.FieldType.array(Schema.FieldType.BYTES));
+    assertResolvesWithTagsColumn(
+        "decimal_map",
+        Types.MapType.ofOptional(3, 4, Types.StringType.get(), Types.DecimalType.of(9, 2)),
+        Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.DECIMAL));
+  }
+
+  /** Resolves a table of {@code id} and an optional {@code tags} column against the input type. */
+  private void assertResolvesWithTagsColumn(
+      String prefix, Type tableType, Schema.FieldType inputType) {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "tags", tableType));
+    TableIdentifier id = uniqueId(prefix);
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
+    Schema input = Schema.builder().addInt32Field("id").addNullableField("tags", inputType).build();
+    TableSetup setup = tableSetup(cfg().build(), new TestDestinations(input, null, null));
+    TableSetup.Dest dest = setup.get(id.toString(), input);
+
+    // the sink keeps the input's types, which the column takes
+    assertThat(
+        dest.cdcDataSchema().getField("tags").getType(), equalTo(inputType.withNullable(true)));
+  }
+
   private TableSetup.Dest partitionedDest(CdcWriteConfig config, String prefix) {
     org.apache.iceberg.Schema schema = timestampSchema();
     TableIdentifier id = uniqueId(prefix);
