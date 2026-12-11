@@ -3026,16 +3026,16 @@ class ReifyTest(unittest.TestCase):
           'runtime_type_check': True
       }, False),
       (
-          'compat_2_78_0',
+          'compat_2_79_0',
           {
-              'update_compatibility_version': '2.78.0'
+              'update_compatibility_version': '2.79.0'
           },
           True,
       ),
       (
-          'compat_2_78_0_runtime_type_check',
+          'compat_2_79_0_runtime_type_check',
           {
-              'update_compatibility_version': '2.78.0',
+              'update_compatibility_version': '2.79.0',
               'runtime_type_check': True
           },
           True,
@@ -3046,8 +3046,8 @@ class ReifyTest(unittest.TestCase):
     # the output types of the transforms.
     ts_hint = typehints.Tuple[str, TimestampedValue]
     if legacy_hints:
-      # An input that worked on 2.78.0: the key type is kept and the value is
-      # Any, so WindowInValue keeps the key coder it had in 2.78.0.
+      # An input that worked on 2.79.0: the key type is kept and the value is
+      # Any, so WindowInValue keeps the key coder it had in 2.79.0.
       input_hint = typehints.Tuple[str, typehints.Any]
       window_hint = typehints.Any
       window_in_value_hint = typehints.Tuple[str, typehints.Any]
