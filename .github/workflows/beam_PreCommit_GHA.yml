@@ -19,10 +19,10 @@ on:
   push:
     tags: ['v*']
     branches: ['master', 'release-*']
-    paths: ['.github/**/*.yml', '.test-infra/actions/**']
+    paths: ['.github/**/*.yml', '.test-infra/actions/**', 'infra/gemini_code_review/**']
   pull_request:
     branches: ['master', 'release-*' ]
-    paths: ['.github/**/*.yml', '.test-infra/actions/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
+    paths: ['.github/**/*.yml', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
   schedule:
   - cron: '0 */6 * * *'
   workflow_dispatch:
@@ -99,13 +99,13 @@ jobs:
       uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
       with:
         advanced-security: true
-    - name: Setup Node.js for .test-infra/actions tests
+    - name: Setup Node.js for workflow and review script tests
       uses: actions/setup-node@v7
       with:
         node-version: '24'
         package-manager-cache: false
-    - name: Run .test-infra/actions unit tests
-      run: node --test .test-infra/actions/*_test.js
+    - name: Run workflow and review script unit tests
+      run: node --test .test-infra/actions/*_test.js infra/gemini_code_review/*_test.js
     - name: run GHA PreCommit script
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:
