@@ -73,7 +73,7 @@ def commonConfig = { Map args ->
     def runWordCount = args?.runWordCount ?: 'only'
 
     def actualDataflowWorkerJar = args.dataflowWorkerJar
-    def actualWorkerHarnessContainerImage = args.workerHarnessContainerImage ?: ''
+    def actualWorkerHarnessContainerImage = args.workerHarnessContainerImage
     def actualGcsTempRoot = args.gcsTempRoot ?: gcsTempRoot
     def additionalOptions = args.additionalOptions ?: []
 
@@ -98,8 +98,18 @@ def commonConfig = { Map args ->
                "--region=${gcpRegion}",
                "--tempRoot=${actualGcsTempRoot}",
                "--runner=TestDataflowRunner",
-               "--dataflowWorkerJar=${actualDataflowWorkerJar}",
-               "--workerHarnessContainerImage=${actualWorkerHarnessContainerImage}"]
+               "--dataflowWorkerJar=${actualDataflowWorkerJar}"]
+       def effectiveJavaVersion = project.findProperty('testJavaVersion')
+               ? JavaVersion.toVersion(project.findProperty('testJavaVersion') as String)
+               : JavaVersion.current()
+       if (actualWorkerHarnessContainerImage) {
+           preCommitBeamTestPipelineOptions += ["--workerHarnessContainerImage=${actualWorkerHarnessContainerImage}"]
+       } else if (effectiveJavaVersion == JavaVersion.VERSION_11) {
+           // Set workerHarnessContainerImage to empty to make Dataflow pick up the non-versioned
+           // container image (currently on Java 11), which handles a staged worker jar.
+           // For other Java versions, omit it so the client picks up the current beam-master container.
+           preCommitBeamTestPipelineOptions += ["--workerHarnessContainerImage="]
+       }
        preCommitBeamTestPipelineOptions += additionalOptions
        systemProperty "beamTestPipelineOptions", JsonOutput.toJson(preCommitBeamTestPipelineOptions)
      }
