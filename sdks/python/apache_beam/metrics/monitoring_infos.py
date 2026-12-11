@@ -207,6 +207,25 @@ def create_labels(ptransform=None, namespace=None, name=None, pcollection=None):
   return labels
 
 
+_VARINT_CODER_IMPL = coders.VarIntCoder().get_impl()
+
+
+def encode_int64(value: int) -> bytes:
+  """Encode a signed int64 value using the singleton VarIntCoderImpl."""
+  return _VARINT_CODER_IMPL.encode(value)
+
+
+def encode_distribution_values(
+    count: int, sum_val: int, min_val: int, max_val: int) -> bytes:
+  """Encode an int64 distribution payload without allocating coder objects."""
+  stream = coder_impl.create_OutputStream()
+  _VARINT_CODER_IMPL.encode_to_stream(count, stream, True)
+  _VARINT_CODER_IMPL.encode_to_stream(sum_val, stream, True)
+  _VARINT_CODER_IMPL.encode_to_stream(min_val, stream, True)
+  _VARINT_CODER_IMPL.encode_to_stream(max_val, stream, True)
+  return stream.get()
+
+
 def int64_user_counter(
     namespace, name, metric, ptransform=None) -> metrics_pb2.MonitoringInfo:
   """Return the counter monitoring info for the specifed URN, metric and labels.
@@ -218,7 +237,7 @@ def int64_user_counter(
   """
   labels = create_labels(ptransform=ptransform, namespace=namespace, name=name)
   if isinstance(metric, int):
-    metric = coders.VarIntCoder().encode(metric)
+    metric = _VARINT_CODER_IMPL.encode(metric)
   return create_monitoring_info(
       USER_COUNTER_URN, SUM_INT64_TYPE, metric, labels)
 
@@ -237,10 +256,12 @@ def int64_counter(
     ptransform: The ptransform id used as a label.
     pcollection: The pcollection id used as a label.
   """
-  labels = labels or {}
-  labels.update(create_labels(ptransform=ptransform, pcollection=pcollection))
+  if labels:
+    labels.update(create_labels(ptransform=ptransform, pcollection=pcollection))
+  else:
+    labels = create_labels(ptransform=ptransform, pcollection=pcollection)
   if isinstance(metric, int):
-    metric = coders.VarIntCoder().encode(metric)
+    metric = _VARINT_CODER_IMPL.encode(metric)
   return create_monitoring_info(urn, SUM_INT64_TYPE, metric, labels)
 
 
@@ -254,8 +275,8 @@ def int64_user_distribution(
     ptransform: The ptransform id used as a label.
   """
   labels = create_labels(ptransform=ptransform, namespace=namespace, name=name)
-  payload = _encode_distribution(
-      coders.VarIntCoder(), metric.count, metric.sum, metric.min, metric.max)
+  payload = encode_distribution_values(
+      metric.count, metric.sum, metric.min, metric.max)
   return create_monitoring_info(
       USER_DISTRIBUTION_URN, DISTRIBUTION_INT64_TYPE, payload, labels)
 
@@ -274,8 +295,8 @@ def int64_distribution(
     pcollection: The pcollection id used as a label.
   """
   labels = create_labels(ptransform=ptransform, pcollection=pcollection)
-  payload = _encode_distribution(
-      coders.VarIntCoder(), metric.count, metric.sum, metric.min, metric.max)
+  payload = encode_distribution_values(
+      metric.count, metric.sum, metric.min, metric.max)
   return create_monitoring_info(urn, DISTRIBUTION_INT64_TYPE, payload, labels)
 
 
@@ -291,14 +312,15 @@ def int64_user_gauge(
   """
   labels = create_labels(ptransform=ptransform, namespace=namespace, name=name)
   if isinstance(metric, GaugeData):
-    coder = coders.VarIntCoder()
-    value = metric.value
-    timestamp = metric.timestamp
+    stream = coder_impl.create_OutputStream()
+    _VARINT_CODER_IMPL.encode_to_stream(
+        int(metric.timestamp * 1000), stream, True)
+    _VARINT_CODER_IMPL.encode_to_stream(metric.value, stream, True)
+    payload = stream.get()
   else:
     raise TypeError(
         'Expected GaugeData metric type but received %s with value %s' %
         (type(metric), metric))
-  payload = _encode_gauge(coder, timestamp, value)
   return create_monitoring_info(
       USER_GAUGE_URN, LATEST_INT64_TYPE, payload, labels)
 
@@ -320,8 +342,8 @@ def int64_gauge(urn, metric, ptransform=None) -> metrics_pb2.MonitoringInfo:
     raise TypeError(
         'Expected int metric type but received %s with value %s' %
         (type(metric), metric))
-  coder = coders.VarIntCoder()
-  payload = coder.encode(time_ms) + coder.encode(value)
+  payload = _VARINT_CODER_IMPL.encode(time_ms) + _VARINT_CODER_IMPL.encode(
+      value)
   return create_monitoring_info(urn, LATEST_INT64_TYPE, payload, labels)
 
 

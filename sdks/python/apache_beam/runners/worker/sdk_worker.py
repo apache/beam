@@ -49,6 +49,7 @@ import grpc
 from apache_beam.coders import coder_impl
 from apache_beam.metrics import monitoring_infos
 from apache_beam.metrics.execution import MetricsEnvironment
+from apache_beam.portability import common_urns
 from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.portability.api import beam_fn_api_pb2_grpc
 from apache_beam.portability.api import metrics_pb2
@@ -109,6 +110,7 @@ class ShortIdCache(object):
     self._last_short_id = 0
     self._info_key_to_short_id = {}  # type: Dict[FrozenSet, str]
     self._short_id_to_info = {}  # type: Dict[str, metrics_pb2.MonitoringInfo]
+    self.metadata_requested = False
 
   def get_short_id(self, monitoring_info):
     # type: (metrics_pb2.MonitoringInfo) -> str
@@ -117,6 +119,9 @@ class ShortIdCache(object):
     not assigned already.
     """
     key = monitoring_infos.to_key(monitoring_info)
+    short_id = self._info_key_to_short_id.get(key)
+    if short_id is not None:
+      return short_id
     with self._lock:
       try:
         return self._info_key_to_short_id[key]
@@ -141,6 +146,7 @@ class ShortIdCache(object):
 
     Throws KeyError if an unassigned short ID is encountered.
     """
+    self.metadata_requested = True
     return {
         short_id: self._short_id_to_info[short_id]
         for short_id in short_ids
@@ -671,6 +677,9 @@ class SdkWorker(object):
     # type: (...) -> None
     self.bundle_processor_cache = bundle_processor_cache
     self.profiler_factory = profiler_factory
+    self._runner_accepts_short_ids = (
+        common_urns.runner_protocols.MONITORING_INFO_SHORT_IDS.urn
+        in (getattr(bundle_processor_cache, 'runner_capabilities', None) or ()))
 
   def do_instruction(self, request):
     # type: (beam_fn_api_pb2.InstructionRequest) -> beam_fn_api_pb2.InstructionResponse
@@ -717,17 +726,28 @@ class SdkWorker(object):
           delayed_applications, requests_finalization = (
               bundle_processor.process_bundle(
                   instruction_id, getattr(request, 'data_stream_id', '')))
-          monitoring_infos = bundle_processor.monitoring_infos()
-          response = beam_fn_api_pb2.InstructionResponse(
-              instruction_id=instruction_id,
-              process_bundle=beam_fn_api_pb2.ProcessBundleResponse(
-                  residual_roots=delayed_applications,
-                  monitoring_infos=monitoring_infos,
-                  monitoring_data={
-                      SHORT_ID_CACHE.get_short_id(info): info.payload
-                      for info in monitoring_infos
-                  },
-                  requires_finalization=requests_finalization))
+          if (self._runner_accepts_short_ids and
+              SHORT_ID_CACHE.metadata_requested and
+              hasattr(bundle_processor, 'monitoring_data')):
+            monitoring_data = bundle_processor.monitoring_data(SHORT_ID_CACHE)
+            response = beam_fn_api_pb2.InstructionResponse(
+                instruction_id=instruction_id,
+                process_bundle=beam_fn_api_pb2.ProcessBundleResponse(
+                    residual_roots=delayed_applications,
+                    monitoring_data=monitoring_data,
+                    requires_finalization=requests_finalization))
+          else:
+            monitoring_infos = bundle_processor.monitoring_infos()
+            response = beam_fn_api_pb2.InstructionResponse(
+                instruction_id=instruction_id,
+                process_bundle=beam_fn_api_pb2.ProcessBundleResponse(
+                    residual_roots=delayed_applications,
+                    monitoring_infos=monitoring_infos,
+                    monitoring_data={
+                        SHORT_ID_CACHE.get_short_id(info): info.payload
+                        for info in monitoring_infos
+                    },
+                    requires_finalization=requests_finalization))
       # Don't release here if finalize is needed.
       if not requests_finalization:
         self.bundle_processor_cache.release(instruction_id)
@@ -769,8 +789,17 @@ class SdkWorker(object):
       return beam_fn_api_pb2.InstructionResponse(
           instruction_id=instruction_id, error=traceback.format_exc())
     if processor:
-      monitoring_infos = processor.monitoring_infos()
       consuming_received_data = processor.consuming_received_data
+      if (self._runner_accepts_short_ids and
+          SHORT_ID_CACHE.metadata_requested and
+          hasattr(processor, 'monitoring_data')):
+        return beam_fn_api_pb2.InstructionResponse(
+            instruction_id=instruction_id,
+            process_bundle_progress=beam_fn_api_pb2.
+            ProcessBundleProgressResponse(
+                monitoring_data=processor.monitoring_data(SHORT_ID_CACHE),
+                consuming_received_data=consuming_received_data))
+      monitoring_infos = processor.monitoring_infos()
     else:
       # Return an empty response if we aren't running. This can happen
       # if the ProcessBundleRequest has not started or already finished.

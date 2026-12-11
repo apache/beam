@@ -110,7 +110,7 @@ cdef class ImpulseReadOperation(Operation):
 
 cdef class DoOperation(Operation):
   cdef DoFnRunner dofn_runner
-  cdef object tagged_receivers
+  cdef readonly object tagged_receivers
   cdef object side_input_maps
   cdef object user_state_context
   cdef public dict timer_inputs
@@ -121,7 +121,7 @@ cdef class DoOperation(Operation):
 
 
 cdef class SdfProcessSizedElements(DoOperation):
-  cdef object lock
+  cdef readonly object lock
   cdef object element_start_output_bytes
 
 cdef class SdfTruncateSizedRestrictions(DoOperation):

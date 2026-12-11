@@ -1016,15 +1016,15 @@ class DoOperation(Operation):
     # type: (Dict[str, str]) -> Dict[FrozenSet, metrics_pb2.MonitoringInfo]
 
     """Returns the element count MonitoringInfo collected by this operation."""
-    infos = super(
-        DoOperation,
-        self).pcollection_count_monitoring_infos(tag_to_pcollection_id)
-
     if self.tagged_receivers:
+      infos = {}
+      seen_pcollections = set()
       for tag, receiver in self.tagged_receivers.items():
-        if str(tag) not in tag_to_pcollection_id:
+        tag_str = str(tag)
+        if tag_str not in tag_to_pcollection_id:
           continue
-        pcollection_id = tag_to_pcollection_id[str(tag)]
+        pcollection_id = tag_to_pcollection_id[tag_str]
+        seen_pcollections.add(pcollection_id)
         mi = monitoring_infos.int64_counter(
             monitoring_infos.ELEMENT_COUNT_URN,
             receiver.opcounter.element_counter.value(),
@@ -1037,7 +1037,16 @@ class DoOperation(Operation):
             DistributionData(sum, count, min, max),
             pcollection=pcollection_id)
         infos[monitoring_infos.to_key(sampled_byte_count)] = sampled_byte_count
-    return infos
+      if (len(self.receivers) == 1 and len(tag_to_pcollection_id) == 1 and
+          next(iter(tag_to_pcollection_id.values())) not in seen_pcollections):
+        infos.update(
+            super(
+                DoOperation,
+                self).pcollection_count_monitoring_infos(tag_to_pcollection_id))
+      return infos
+    return super(
+        DoOperation,
+        self).pcollection_count_monitoring_infos(tag_to_pcollection_id)
 
   def _get_runtime_performance_hints(self):
     fns = pickler.loads(self.spec.serialized_fn)
