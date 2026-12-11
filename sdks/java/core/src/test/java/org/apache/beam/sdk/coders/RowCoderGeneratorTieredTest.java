@@ -498,7 +498,8 @@ public class RowCoderGeneratorTieredTest {
     assertThrows(
         CoderException.class, () -> CoderUtils.decodeFromByteArray(v2Coder, negNull.toByteArray()));
 
-    // isRegisterByteSizeObserverCheap for null, cheap, short string, >1024 string, and list fields.
+    // isRegisterByteSizeObserverCheap for null, cheap, non-null string (UTF-8 scan is O(len)),
+    // and list fields.
     Schema mixed =
         Schema.builder()
             .addInt32Field("i")
@@ -508,7 +509,8 @@ public class RowCoderGeneratorTieredTest {
     Coder<Row> mixedCoder = RowCoderGenerator.generate(mixed);
     assertFalse(mixedCoder.isRegisterByteSizeObserverCheap(null));
     assertTrue(mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, null, null)));
-    assertTrue(mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, "abc", null)));
+    assertFalse(
+        mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, "abc", null)));
     StringBuilder longStr = new StringBuilder();
     for (int i = 0; i < 1100; i++) {
       longStr.append('a');

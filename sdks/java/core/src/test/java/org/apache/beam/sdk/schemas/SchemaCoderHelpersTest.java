@@ -234,7 +234,7 @@ public class SchemaCoderHelpersTest {
     RowCoder rowCoder = RowCoder.of(expensiveSchema);
     assertEquals(31 + expensiveSchema.hashCode(), rowCoder.hashCode());
     Row shortRow = Row.withSchema(expensiveSchema).addValues("hello").build();
-    assertTrue(rowCoder.isRegisterByteSizeObserverCheap(shortRow));
+    assertFalse(rowCoder.isRegisterByteSizeObserverCheap(shortRow));
     StringBuilder longStr = new StringBuilder();
     for (int i = 0; i < 1100; i++) {
       longStr.append('x');
