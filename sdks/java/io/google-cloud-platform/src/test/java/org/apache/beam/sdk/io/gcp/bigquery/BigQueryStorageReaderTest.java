@@ -21,17 +21,30 @@ import static java.util.Arrays.asList;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryIOStorageReadTest.field;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
+import com.google.cloud.bigquery.storage.v1.ArrowRecordBatch;
 import com.google.cloud.bigquery.storage.v1.ArrowSchema;
 import com.google.cloud.bigquery.storage.v1.AvroSchema;
+import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.ipc.WriteChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.avro.generic.GenericRecord;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -76,6 +89,88 @@ public class BigQueryStorageReaderTest {
   public void bigQueryStorageReaderFactory_avroReader() throws Exception {
     BigQueryStorageReader reader = BigQueryStorageReaderFactory.getReader(AVRO_READ_SESSION);
     assertThat(reader, instanceOf(BigQueryStorageAvroReader.class));
+  }
+
+  @Test
+  public void arrowReaderReusesBuffersAcrossMultipleBatchesAndClosesCleanly() throws Exception {
+    org.apache.arrow.vector.types.pojo.Schema nullableSchema =
+        new org.apache.arrow.vector.types.pojo.Schema(
+            asList(
+                org.apache.arrow.vector.types.pojo.Field.nullable("name", new ArrowType.Utf8()),
+                org.apache.arrow.vector.types.pojo.Field.nullable(
+                    "number", new ArrowType.Int(64, true))));
+    ReadSession nullableSession =
+        ReadSession.newBuilder()
+            .setName("readSession")
+            .setArrowSchema(
+                ArrowSchema.newBuilder()
+                    .setSerializedSchema(serializeArrowSchema(nullableSchema))
+                    .build())
+            .build();
+    try (BigQueryStorageArrowReader reader = new BigQueryStorageArrowReader(nullableSession)) {
+      assertTrue(reader.readyForNextReadResponse());
+
+      for (int batch = 0; batch < 5; batch++) {
+        ReadRowsResponse response =
+            ReadRowsResponse.newBuilder()
+                .setArrowRecordBatch(
+                    ArrowRecordBatch.newBuilder()
+                        .setRowCount(2)
+                        .setSerializedRecordBatch(
+                            serializeArrowBatch(
+                                nullableSchema,
+                                new String[] {"row-" + batch, null},
+                                new Long[] {(long) batch * 10, null})))
+                .build();
+        reader.processReadRowsResponse(response);
+        assertEquals(2L, reader.getRowCount());
+        assertFalse(reader.readyForNextReadResponse());
+
+        GenericRecord first = reader.readSingleRecord();
+        assertEquals("row-" + batch, first.get("name").toString());
+        assertEquals((long) batch * 10, first.get("number"));
+
+        GenericRecord second = reader.readSingleRecord();
+        assertNull(second.get("name"));
+        assertNull(second.get("number"));
+        assertTrue(reader.readyForNextReadResponse());
+
+        reader.resetBuffer();
+        assertEquals(0L, reader.getRowCount());
+        assertTrue(reader.readyForNextReadResponse());
+      }
+    }
+  }
+
+  private static ByteString serializeArrowBatch(
+      org.apache.arrow.vector.types.pojo.Schema schema, String[] names, Long[] numbers)
+      throws IOException {
+    try (RootAllocator alloc = new RootAllocator(Long.MAX_VALUE);
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, alloc)) {
+      VarCharVector nameVec = (VarCharVector) root.getVector("name");
+      BigIntVector numVec = (BigIntVector) root.getVector("number");
+      nameVec.allocateNew(names.length);
+      numVec.allocateNew(numbers.length);
+      for (int i = 0; i < names.length; i++) {
+        if (names[i] == null) {
+          nameVec.setNull(i);
+        } else {
+          nameVec.setSafe(i, names[i].getBytes(StandardCharsets.UTF_8));
+        }
+        if (numbers[i] == null) {
+          numVec.setNull(i);
+        } else {
+          numVec.setSafe(i, numbers[i]);
+        }
+      }
+      root.setRowCount(names.length);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (org.apache.arrow.vector.ipc.message.ArrowRecordBatch batch =
+          new VectorUnloader(root).getRecordBatch()) {
+        MessageSerializer.serialize(new WriteChannel(Channels.newChannel(out)), batch);
+      }
+      return ByteString.copyFrom(out.toByteArray());
+    }
   }
 
   private static ByteString serializeArrowSchema(
