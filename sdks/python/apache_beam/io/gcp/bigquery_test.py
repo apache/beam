@@ -1195,10 +1195,14 @@ class TestReadFromBigQueryQuotaProject(unittest.TestCase):
 
     mock_create_client.assert_called_once_with('my-billing-project')
 
+  @pytest.mark.uses_pyarrow
   @mock.patch('apache_beam.io.gcp.bigquery_tools.create_bq_storage_client')
   def test_stream_source_read_arrow_pages_and_fallback(
       self, mock_create_client):
-    import pyarrow as pa
+    try:
+      import pyarrow as pa
+    except ImportError:
+      self.skipTest('pyarrow is not installed')
 
     batch1 = pa.RecordBatch.from_pydict({'a': [1, 2], 'b': ['x', 'y']})
     batch2 = pa.RecordBatch.from_pydict({'a': [3], 'b': [None]})
