@@ -1141,7 +1141,22 @@ public class RowTest {
     assertThrows(
         IllegalArgumentException.class, () -> builder.withFieldValue("nested.no_such_field", 1));
     assertThrows(IllegalArgumentException.class, () -> builder.withFieldValue("name.child", 1));
+    assertThrows(IllegalArgumentException.class, () -> builder.withFieldValue("nested.", 1));
+    assertThrows(
+        IllegalArgumentException.class, () -> builder.withFieldValue("nested..innerInt", 1));
+    assertThrows(IllegalArgumentException.class, () -> builder.withFieldValue(".name", 1));
     assertEquals(base, builder.build());
+
+    Row.FieldValueBuilder deepBuilder = Row.fromRow(outer);
+    assertThrows(
+        IllegalArgumentException.class, () -> deepBuilder.withFieldValue("mid.nested.", 1));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> deepBuilder.withFieldValue("mid.nested..innerStr", 1));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> deepBuilder.withFieldValue("mid.nested.innerStr[x]", 1));
+    assertEquals(outer, deepBuilder.build());
 
     // 5-level deep dotted path (exercises int[4] -> int[8] resize in FieldOverrides).
     Schema d5Schema = Schema.builder().addStringField("leaf").build();
@@ -1212,19 +1227,22 @@ public class RowTest {
   }
 
   @Test
-  public void testBuilderCopyOnWriteReuseAndFailedBuild() {
+  public void testBuilderReuseFailedBuildAndAttachValues() {
     Schema schema = Schema.builder().addStringField("a").addInt32Field("b").build();
     Row.Builder builder = Row.withSchema(schema).addValue("x").addValue(1);
     Row first = builder.build();
     Row second = builder.build();
     assertEquals(first, second);
-    // Throwing build() must not mark the builder as built / valid.
+    // Throwing build() leaves the builder invalid on retry.
     Row.Builder bad = Row.withSchema(schema).addValue(null).addValue(1);
     assertThrows(IllegalArgumentException.class, bad::build);
     assertThrows(IllegalArgumentException.class, bad::build);
-    // Post-build mutation clones values before adding.
+    // Post-build mutation does not affect already-built Rows.
     assertThrows(IllegalArgumentException.class, () -> builder.addValue("extra").build());
     assertEquals(2, first.getFieldCount());
+    // Varargs attachValues on a fresh Builder (lazily initialized values == null).
+    Row attached = Row.withSchema(schema).attachValues("x", 1);
+    assertEquals(first, attached);
   }
 
   @Test

@@ -77,10 +77,10 @@ public class RowBuilderBenchmarkTest {
         equalTo(
             FieldAccessDescriptor.create()
                 .withNestedField(
-                    FieldDescriptor.builder().setFieldName("outer").build(),
+                    "outer",
                     FieldAccessDescriptor.create()
                         .withNestedField(
-                            FieldDescriptor.builder().setFieldName("child").build(),
+                            "child",
                             FieldAccessDescriptor.withFields(
                                 FieldDescriptor.builder().setFieldName("child_id").build())))));
     assertThat(
@@ -88,10 +88,8 @@ public class RowBuilderBenchmarkTest {
         equalTo(
             FieldAccessDescriptor.create()
                 .withNestedField(
-                    FieldDescriptor.builder().setFieldName("outer").build(),
+                    "outer",
                     FieldAccessDescriptor.create()
-                        .withNestedField(
-                            FieldDescriptor.builder().setFieldName("child").build(),
-                            FieldAccessDescriptor.withAllFields()))));
+                        .withNestedField("child", FieldAccessDescriptor.withAllFields()))));
   }
 }

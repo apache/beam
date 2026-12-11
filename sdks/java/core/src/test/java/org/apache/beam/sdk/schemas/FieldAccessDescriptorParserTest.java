@@ -99,6 +99,17 @@ public class FieldAccessDescriptorParserTest {
   }
 
   @Test
+  public void testFirstNonIdentifierChar() {
+    assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("abc_1$", 0));
+    assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("a.bc", 2));
+    assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("abc", 3));
+    assertEquals(0, FieldAccessDescriptorParser.firstNonIdentifierChar(".abc", 0));
+    assertEquals(1, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b.c", 0));
+    assertEquals(3, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b.c", 2));
+    assertEquals(3, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b[]", 2));
+  }
+
+  @Test
   public void testSimpleIdentifierAndWildcardParseParityWithAntlr() {
     FieldAccessDescriptor expected =
         FieldAccessDescriptor.withFields(
@@ -121,7 +132,7 @@ public class FieldAccessDescriptorParserTest {
     FieldAccessDescriptor expectedTwo =
         FieldAccessDescriptor.create()
             .withNestedField(
-                FieldDescriptor.builder().setFieldName("a").build(),
+                "a",
                 FieldAccessDescriptor.withFields(
                     FieldDescriptor.builder().setFieldName("b").build()));
     assertEquals(expectedTwo, FieldAccessDescriptorParser.parse("a.b"));
@@ -130,31 +141,26 @@ public class FieldAccessDescriptorParserTest {
     FieldAccessDescriptor expectedThree =
         FieldAccessDescriptor.create()
             .withNestedField(
-                FieldDescriptor.builder().setFieldName("a").build(),
+                "a",
                 FieldAccessDescriptor.create()
                     .withNestedField(
-                        FieldDescriptor.builder().setFieldName("b").build(),
+                        "b",
                         FieldAccessDescriptor.withFields(
                             FieldDescriptor.builder().setFieldName("c").build())));
     assertEquals(expectedThree, FieldAccessDescriptorParser.parse("a.b.c"));
     assertEquals(expectedThree, FieldAccessDescriptorParser.parse(" a.b.c "));
 
     FieldAccessDescriptor expectedOneWildcard =
-        FieldAccessDescriptor.create()
-            .withNestedField(
-                FieldDescriptor.builder().setFieldName("a").build(),
-                FieldAccessDescriptor.withAllFields());
+        FieldAccessDescriptor.create().withNestedField("a", FieldAccessDescriptor.withAllFields());
     assertEquals(expectedOneWildcard, FieldAccessDescriptorParser.parse("a.*"));
     assertEquals(expectedOneWildcard, FieldAccessDescriptorParser.parse(" a.* "));
 
     FieldAccessDescriptor expectedTwoWildcard =
         FieldAccessDescriptor.create()
             .withNestedField(
-                FieldDescriptor.builder().setFieldName("a").build(),
+                "a",
                 FieldAccessDescriptor.create()
-                    .withNestedField(
-                        FieldDescriptor.builder().setFieldName("b").build(),
-                        FieldAccessDescriptor.withAllFields()));
+                    .withNestedField("b", FieldAccessDescriptor.withAllFields()));
     assertEquals(expectedTwoWildcard, FieldAccessDescriptorParser.parse("a.b.*"));
     assertEquals(expectedTwoWildcard, FieldAccessDescriptorParser.parse(" a.b.* "));
 
@@ -164,8 +170,17 @@ public class FieldAccessDescriptorParserTest {
     assertEquals(
         FieldAccessDescriptorParser.parse(" a.b{} "), FieldAccessDescriptorParser.parse("a.b{}"));
 
-    // Non-terminal wildcard must still throw via ANTLR fallback.
+    // Malformed paths and non-terminal wildcards must throw IllegalArgumentException via ANTLR.
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse(""));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("."));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse(".a"));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.b."));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a..b"));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.b-c"));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.b[x]"));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.b{x}"));
     assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("*.b"));
     assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.*.b"));
+    assertThrows(IllegalArgumentException.class, () -> FieldAccessDescriptorParser.parse("a.*.*"));
   }
 }

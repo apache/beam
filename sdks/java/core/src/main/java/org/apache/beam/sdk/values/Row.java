@@ -782,7 +782,6 @@ public abstract class Row implements Serializable {
   public static class Builder {
     private @Nullable List<@Nullable Object> values;
     private final Schema schema;
-    private boolean built;
 
     Builder(Schema schema) {
       this.schema = schema;
@@ -791,9 +790,6 @@ public abstract class Row implements Serializable {
     private List<@Nullable Object> ensureValues() {
       if (this.values == null) {
         this.values = new ArrayList<>(schema.getFieldCount());
-      } else if (this.built) {
-        this.values = new ArrayList<>(this.values);
-        this.built = false;
       }
       return this.values;
     }
@@ -909,12 +905,7 @@ public abstract class Row implements Serializable {
         throw invalidFieldCountException(schema, values.size());
       }
 
-      if (built) {
-        return new RowWithStorage(schema, new ArrayList<>(values));
-      }
-      Row row = RowUtils.captureRowInPlace(schema, values);
-      built = true;
-      return row;
+      return RowUtils.captureRow(schema, values);
     }
   }
 
@@ -946,7 +937,7 @@ public abstract class Row implements Serializable {
           if (values.size() != schema.getFieldCount()) {
             throw invalidFieldCountException(schema, values.size());
           }
-          return RowUtils.captureRowInPlace(schema, values);
+          return RowUtils.captureRow(schema, values);
         });
   }
 
@@ -1010,7 +1001,7 @@ public abstract class Row implements Serializable {
             String.format("%s is not nullable in field %s", field.getType(), field.getName()));
       }
     }
-    return new RowWithStorage(schema, Collections.nCopies(fieldCount, null));
+    return new RowWithStorage(schema, new Object[fieldCount]);
   }
 
   /** Returns an equivalent {@link Row} with fields lexicographically sorted by their name. */

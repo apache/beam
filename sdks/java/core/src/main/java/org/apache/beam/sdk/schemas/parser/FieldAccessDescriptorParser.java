@@ -101,6 +101,25 @@ public class FieldAccessDescriptorParser {
     return true;
   }
 
+  /**
+   * Returns the index of the first character in {@code expr} starting at {@code start} that is not
+   * a valid {@code IDENTIFIER} character ({@code [a-zA-Z0-9_$]}), or {@code -1} if all remaining
+   * characters are valid identifier characters.
+   *
+   * @param expr the selector string to scan
+   * @param start inclusive start index in {@code [0, expr.length()]}
+   * @return the index of the first non-identifier character, or {@code -1} if none is found
+   */
+  public static int firstNonIdentifierChar(String expr, int start) {
+    int len = expr.length();
+    for (int i = start; i < len; i++) {
+      if (!isIdentifierChar(expr.charAt(i))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   private static @Nullable FieldAccessDescriptor tryParseSimpleDottedPath(
       String expr, int firstDot) {
     int len = expr.length();
@@ -142,9 +161,7 @@ public class FieldAccessDescriptorParser {
     while (end > 0) {
       int prevDot = expr.lastIndexOf('.', end - 1);
       String seg = expr.substring(prevDot + 1, end);
-      descriptor =
-          FieldAccessDescriptor.create()
-              .withNestedField(FieldDescriptor.builder().setFieldName(seg).build(), descriptor);
+      descriptor = FieldAccessDescriptor.create().withNestedField(seg, descriptor);
       end = prevDot;
     }
     return descriptor;
@@ -157,24 +174,13 @@ public class FieldAccessDescriptorParser {
         if (len == 1 && expr.charAt(0) == '*') {
           return FieldAccessDescriptor.withAllFields();
         }
-        int dotIdx = -1;
-        boolean simple = true;
-        for (int i = 0; i < len; i++) {
-          char c = expr.charAt(i);
-          if (!isIdentifierChar(c)) {
-            if (c == '.' && i > 0) {
-              dotIdx = i;
-            }
-            simple = false;
-            break;
-          }
-        }
-        if (simple) {
+        int nonIdent = firstNonIdentifierChar(expr, 0);
+        if (nonIdent < 0) {
           return FieldAccessDescriptor.withFields(
               FieldDescriptor.builder().setFieldName(expr).build());
         }
-        if (dotIdx > 0) {
-          FieldAccessDescriptor fast = tryParseSimpleDottedPath(expr, dotIdx);
+        if (nonIdent > 0 && expr.charAt(nonIdent) == '.') {
+          FieldAccessDescriptor fast = tryParseSimpleDottedPath(expr, nonIdent);
           if (fast != null) {
             return fast;
           }

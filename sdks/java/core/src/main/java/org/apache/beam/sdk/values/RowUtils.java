@@ -41,18 +41,15 @@ import org.joda.time.base.AbstractInstant;
 
 class RowUtils {
 
-  /** Validates and copies {@code rawValues} in-place, transferring ownership to the new Row. */
-  static Row captureRowInPlace(Schema schema, List<@Nullable Object> rawValues) {
+  /** Validates and copies {@code rawValues} into a fresh backing array for the new Row. */
+  static Row captureRow(Schema schema, List<@Nullable Object> rawValues) {
     int fieldCount = schema.getFieldCount();
+    @Nullable Object[] captured = new Object[fieldCount];
     for (int i = 0; i < fieldCount; i++) {
       Schema.Field field = schema.getField(i);
-      @Nullable Object raw = rawValues.get(i);
-      @Nullable Object captured = captureValue(field.getType(), raw, field.getName());
-      if (captured != raw) {
-        rawValues.set(i, captured);
-      }
+      captured[i] = captureValue(field.getType(), rawValues.get(i), field.getName());
     }
-    return new RowWithStorage(schema, rawValues);
+    return new RowWithStorage(schema, captured);
   }
 
   /**
@@ -280,13 +277,8 @@ class RowUtils {
         Entry<FieldDescriptor, FieldAccessDescriptor> entry =
             Iterables.getOnlyElement(fieldAccessDescriptor.getNestedFieldsAccessed().entrySet());
         int fieldId = checkNotNull(entry.getKey().getFieldId());
-        Schema.Field field = currentSchema.getField(fieldId);
-        @Nullable Schema nestedSchema = field.getType().getRowSchema();
-        if (nestedSchema == null) {
-          throw new IllegalArgumentException(
-              String.format(
-                  "Cannot apply nested field override to non-ROW field %s", field.getName()));
-        }
+        Schema nestedSchema =
+            checkNotNull(currentSchema.getField(fieldId).getType().getRowSchema());
         FieldAccessNode child = getOrCreateNested(fieldId, nestedSchema.getFieldCount());
         child.addOverride(entry.getValue(), value, nestedSchema);
       }
@@ -296,7 +288,7 @@ class RowUtils {
       int count = schema.getFieldCount();
       @Nullable Object @Nullable [] vals = this.values;
       @Nullable FieldAccessNode @Nullable [] nested = this.nestedAccess;
-      List<@Nullable Object> result = new ArrayList<>(count);
+      @Nullable Object[] result = new Object[count];
       if (nested == null) {
         for (int i = 0; i < count; i++) {
           Schema.Field field = schema.getField(i);
@@ -306,7 +298,7 @@ class RowUtils {
           } else {
             raw = (sourceRow != null) ? sourceRow.getValue(i) : null;
           }
-          result.add(captureValue(field.getType(), raw, field.getName()));
+          result[i] = captureValue(field.getType(), raw, field.getName());
         }
       } else {
         for (int i = 0; i < count; i++) {
@@ -322,12 +314,12 @@ class RowUtils {
                 (directVal != UNSET)
                     ? (Row) directVal
                     : (sourceRow != null ? sourceRow.getValue(i) : null);
-            result.add(child.apply(checkNotNull(fieldType.getRowSchema()), nestedSource));
+            result[i] = child.apply(checkNotNull(fieldType.getRowSchema()), nestedSource);
           } else if (directVal != UNSET) {
-            result.add(captureValue(fieldType, directVal, field.getName()));
+            result[i] = captureValue(fieldType, directVal, field.getName());
           } else {
             @Nullable Object raw = (sourceRow != null) ? sourceRow.getValue(i) : null;
-            result.add(captureValue(fieldType, raw, field.getName()));
+            result[i] = captureValue(fieldType, raw, field.getName());
           }
         }
       }
@@ -362,23 +354,25 @@ class RowUtils {
       if (fieldPath == null || fieldPath.isEmpty()) {
         return false;
       }
-      if (FieldAccessDescriptorParser.isSimpleIdentifier(fieldPath)) {
+      int firstNonIdent = FieldAccessDescriptorParser.firstNonIdentifierChar(fieldPath, 0);
+      if (firstNonIdent < 0) {
         if (rootSchema.hasField(fieldPath)) {
           setDirect(rootSchema.indexOf(fieldPath), value);
           return true;
         }
         return false;
       }
-      return tryAddDottedPathOverride(fieldPath, value);
-    }
-
-    private boolean tryAddDottedPathOverride(String fieldPath, @Nullable Object value) {
-      int len = fieldPath.length();
-      int firstDot = fieldPath.indexOf('.');
-      if (firstDot <= 0 || firstDot == len - 1) {
+      if (firstNonIdent == 0 || fieldPath.charAt(firstNonIdent) != '.') {
         return false;
       }
-      if (!FieldAccessDescriptorParser.isSimpleIdentifier(fieldPath, 0, firstDot)) {
+      return tryAddDottedPathOverride(fieldPath, value, firstNonIdent);
+    }
+
+    private boolean tryAddDottedPathOverride(
+        String fieldPath, @Nullable Object value, int firstDot) {
+      int len = fieldPath.length();
+      int secondStart = firstDot + 1;
+      if (secondStart >= len) {
         return false;
       }
       String firstSeg = fieldPath.substring(0, firstDot);
@@ -390,13 +384,11 @@ class RowUtils {
       if (secondSchema == null) {
         return false;
       }
-      int secondDot = fieldPath.indexOf('.', firstDot + 1);
-      if (secondDot < 0) {
+      int secondNonIdent =
+          FieldAccessDescriptorParser.firstNonIdentifierChar(fieldPath, secondStart);
+      if (secondNonIdent < 0) {
         // Common 2-segment dotted path ("nested.field"): zero auxiliary array allocation.
-        if (!FieldAccessDescriptorParser.isSimpleIdentifier(fieldPath, firstDot + 1, len)) {
-          return false;
-        }
-        String leafSeg = fieldPath.substring(firstDot + 1, len);
+        String leafSeg = fieldPath.substring(secondStart, len);
         if (!secondSchema.hasField(leafSeg)) {
           return false;
         }
@@ -404,22 +396,28 @@ class RowUtils {
         getOrCreateNested(firstId, secondSchema.getFieldCount()).setDirect(leafId, value);
         return true;
       }
-      return tryAddDeepDottedPathOverride(fieldPath, value, firstId, secondSchema, firstDot + 1);
+      if (secondNonIdent == secondStart || fieldPath.charAt(secondNonIdent) != '.') {
+        return false;
+      }
+      return tryAddDeepDottedPathOverride(
+          fieldPath, value, firstId, secondSchema, secondStart, secondNonIdent);
     }
 
     private boolean tryAddDeepDottedPathOverride(
-        String fieldPath, @Nullable Object value, int firstId, Schema secondSchema, int start) {
+        String fieldPath,
+        @Nullable Object value,
+        int firstId,
+        Schema secondSchema,
+        int start,
+        int nextDot) {
       int len = fieldPath.length();
       int[] fieldIds = new int[4];
       fieldIds[0] = firstId;
       int depth = 1;
       Schema currentSchema = secondSchema;
+      int nonIdent = nextDot;
       while (true) {
-        int nextDot = fieldPath.indexOf('.', start);
-        int end = (nextDot < 0) ? len : nextDot;
-        if (!FieldAccessDescriptorParser.isSimpleIdentifier(fieldPath, start, end)) {
-          return false;
-        }
+        int end = (nonIdent < 0) ? len : nonIdent;
         String seg = fieldPath.substring(start, end);
         if (!currentSchema.hasField(seg)) {
           return false;
@@ -429,7 +427,7 @@ class RowUtils {
           fieldIds = Arrays.copyOf(fieldIds, fieldIds.length * 2);
         }
         fieldIds[depth++] = id;
-        if (nextDot < 0) {
+        if (nonIdent < 0) {
           break;
         }
         @Nullable Schema nextSchema = currentSchema.getField(id).getType().getRowSchema();
@@ -437,7 +435,14 @@ class RowUtils {
           return false;
         }
         currentSchema = nextSchema;
-        start = nextDot + 1;
+        start = nonIdent + 1;
+        if (start >= len) {
+          return false;
+        }
+        nonIdent = FieldAccessDescriptorParser.firstNonIdentifierChar(fieldPath, start);
+        if (nonIdent >= 0 && (nonIdent == start || fieldPath.charAt(nonIdent) != '.')) {
+          return false;
+        }
       }
       // Commit using cached fieldIds with no second substring() / indexOf() pass.
       FieldAccessNode node = this;
