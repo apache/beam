@@ -142,7 +142,7 @@ jobs:
           path: '**/build/reports/spotbugs/*.html'
       - name: Publish SpotBugs Results
         uses: jwgmeligmeyling/spotbugs-github-action@v1.2
-        if: ${{ always() && matrix.is_build_job }}
+        if: ${{ always() && matrix.is_build_job && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         with:
           name: Publish SpotBugs
           path: '**/build/reports/spotbugs/*.html'
