@@ -1775,11 +1775,8 @@ public abstract class RowCoderGenerator {
         if (fv == null) {
           continue;
         }
-        if (kinds[pos] == FieldKind.STRING) {
-          if (((String) fv).length() > 1024) {
-            return false;
-          }
-        } else if (!localCoders[pos].isRegisterByteSizeObserverCheap(fv)) {
+        if (kinds[pos] == FieldKind.STRING
+            || !localCoders[pos].isRegisterByteSizeObserverCheap(fv)) {
           return false;
         }
       }
