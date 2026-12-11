@@ -22,15 +22,15 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -115,8 +115,8 @@ public class OverlapRangeTest {
 
     assertTrue(range.contains(compositePkRecord("acct", 7), lower, upper));
 
-    assertEquals("acct", range.recordIdProjection().get(0, String.class));
-    assertEquals(7, (int) range.recordIdProjection().get(1, Integer.class));
+    assertEquals("acct", range.recordId().get(0, String.class));
+    assertEquals(7, (int) range.recordId().get(1, Integer.class));
   }
 
   private OverlapRange overlapRange(org.apache.iceberg.Schema schema) throws IOException {

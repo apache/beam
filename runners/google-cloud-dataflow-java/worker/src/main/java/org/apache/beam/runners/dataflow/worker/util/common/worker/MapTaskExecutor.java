@@ -17,13 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Lists;
 import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.beam.runners.core.metrics.ExecutionStateTracker;
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -143,6 +143,18 @@ public class MapTaskExecutor implements WorkExecutor {
     }
 
     return (ReadOperation) readOperation;
+  }
+
+  public List<ParDoOperation> getParDoOperations() {
+    List<ParDoOperation> parDoOperations = Lists.newArrayList();
+    if (operations != null) {
+      for (Operation op : operations) {
+        if (op instanceof ParDoOperation) {
+          parDoOperations.add((ParDoOperation) op);
+        }
+      }
+    }
+    return parDoOperations;
   }
 
   public boolean supportsRestart() {

@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.fn.stream;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import java.util.concurrent.ExecutorService;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
@@ -50,7 +52,23 @@ public abstract class OutboundObserverFactory {
    * unbuffered flow control. All {@link StreamObserver}s created by this factory are thread safe.
    */
   public static OutboundObserverFactory clientDirect() {
-    return new DirectClient();
+    return clientDirectWithMaxMessagesBeforeCheck(
+        DirectStreamObserver.DEFAULT_MAX_MESSAGES_BEFORE_CHECK);
+  }
+
+  /**
+   * Create an {@link OutboundObserverFactory} for client-side RPCs using basic unbuffered flow
+   * control with the specified number of messages to send before checking {@code isReady()} on
+   * {@link DirectStreamObserver} streams (0 checks {@code isReady()} before every message). All
+   * {@link StreamObserver}s created by this factory are thread safe.
+   */
+  public static OutboundObserverFactory clientDirectWithMaxMessagesBeforeCheck(
+      int maxMessagesBeforeCheck) {
+    checkArgument(
+        maxMessagesBeforeCheck >= 0,
+        "maxMessagesBeforeCheck must be non-negative: %s",
+        maxMessagesBeforeCheck);
+    return new DirectClient(maxMessagesBeforeCheck);
   }
 
   /** Like {@link #clientDirect} but for server-side RPCs. */
@@ -84,6 +102,12 @@ public abstract class OutboundObserverFactory {
       BasicFactory<ReqT, RespT> baseOutboundObserverFactory, StreamObserver<ReqT> inboundObserver);
 
   private static class DirectClient extends OutboundObserverFactory {
+    private final int maxMessagesBeforeCheck;
+
+    private DirectClient(int maxMessagesBeforeCheck) {
+      this.maxMessagesBeforeCheck = maxMessagesBeforeCheck;
+    }
+
     @Override
     public <ReqT, RespT> StreamObserver<RespT> outboundObserverFor(
         BasicFactory<ReqT, RespT> baseOutboundObserverFactory,
@@ -95,7 +119,7 @@ public abstract class OutboundObserverFactory {
       CallStreamObserver<RespT> outboundObserver =
           (CallStreamObserver<RespT>)
               baseOutboundObserverFactory.outboundObserverFor(inboundObserver);
-      return new DirectStreamObserver<>(phaser, outboundObserver);
+      return new DirectStreamObserver<>(phaser, outboundObserver, maxMessagesBeforeCheck);
     }
   }
 
