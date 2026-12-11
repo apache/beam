@@ -100,15 +100,36 @@ public class BeamRowToStorageApiProto {
           .put(TypeName.BYTE, o -> ((Byte) o).longValue())
           .put(TypeName.INT32, o -> ((Integer) o).longValue())
           .put(TypeName.INT64, Functions.identity())
-          .put(TypeName.FLOAT, o -> Double.valueOf(o.toString()))
+          .put(TypeName.FLOAT, BeamRowToStorageApiProto::floatToProtoDouble)
           .put(TypeName.DOUBLE, Function.identity())
           .put(TypeName.STRING, Function.identity())
           .put(TypeName.BOOLEAN, Function.identity())
           // A Beam DATETIME is actually a timestamp, not a DateTime.
-          .put(TypeName.DATETIME, o -> ((ReadableInstant) o).getMillis() * 1000)
+          .put(TypeName.DATETIME, o -> jodaInstantToMicros((ReadableInstant) o))
           .put(TypeName.BYTES, BeamRowToStorageApiProto::toProtoByteString)
           .put(TypeName.DECIMAL, o -> serializeBigDecimalToNumeric((BigDecimal) o))
           .build();
+
+  static long jodaInstantToMicros(ReadableInstant instant) {
+    return instant.getMillis() * 1000L;
+  }
+
+  static double floatToProtoDouble(Object value) {
+    return Double.parseDouble(value.toString());
+  }
+
+  static long instantToMicros(Instant instant) {
+    return ChronoUnit.MICROS.between(Instant.EPOCH, instant);
+  }
+
+  static long instantNanosToSeconds(Instant instant) {
+    return instant.getEpochSecond();
+  }
+
+  @SuppressWarnings("JavaInstantGetSecondsGetNano")
+  static long instantNanosToPicos(Instant instant) {
+    return instant.getNano() * 1000L;
+  }
 
   private static ByteString toProtoByteString(Object o) {
     if (o instanceof byte[]) {
@@ -127,24 +148,35 @@ public class BeamRowToStorageApiProto {
   // A map of supported logical types to their encoding functions.
   static final Map<String, BiFunction<LogicalType<?, ?>, Object, Object>> LOGICAL_TYPE_ENCODERS =
       ImmutableMap.<String, BiFunction<LogicalType<?, ?>, Object, Object>>builder()
-          .put(
-              SqlTypes.DATE.getIdentifier(),
-              (logicalType, value) -> (int) ((LocalDate) value).toEpochDay())
-          .put(
-              SqlTypes.TIME.getIdentifier(),
-              (logicalType, value) -> CivilTimeEncoder.encodePacked64TimeMicros((LocalTime) value))
+          .put(SqlTypes.DATE.getIdentifier(), (logicalType, value) -> encodeDate((LocalDate) value))
+          .put(SqlTypes.TIME.getIdentifier(), (logicalType, value) -> encodeTime((LocalTime) value))
           .put(
               SqlTypes.DATETIME.getIdentifier(),
-              (logicalType, value) ->
-                  CivilTimeEncoder.encodePacked64DatetimeMicros((LocalDateTime) value))
+              (logicalType, value) -> encodeDateTime((LocalDateTime) value))
           .put(
               SqlTypes.TIMESTAMP.getIdentifier(),
-              (logicalType, value) -> ChronoUnit.MICROS.between(Instant.EPOCH, (Instant) value))
+              (logicalType, value) -> instantToMicros((Instant) value))
           .put(
               EnumerationType.IDENTIFIER,
               (logicalType, value) ->
-                  ((EnumerationType) logicalType).toString((EnumerationType.Value) value))
+                  encodeEnum((EnumerationType) logicalType, (EnumerationType.Value) value))
           .build();
+
+  static int encodeDate(LocalDate date) {
+    return (int) date.toEpochDay();
+  }
+
+  static long encodeTime(LocalTime time) {
+    return CivilTimeEncoder.encodePacked64TimeMicros(time);
+  }
+
+  static long encodeDateTime(LocalDateTime dateTime) {
+    return CivilTimeEncoder.encodePacked64DatetimeMicros(dateTime);
+  }
+
+  static String encodeEnum(EnumerationType enumType, EnumerationType.Value value) {
+    return enumType.toString(value);
+  }
 
   /**
    * Forwards ({@code changeSequenceNum}) to {@link #messageFromBeamRow(Descriptor, Row, String,
@@ -375,8 +407,8 @@ public class BeamRowToStorageApiProto {
 
   private static DynamicMessage buildTimestampPicosMessage(
       Descriptor timestampPicosDescriptor, Instant instant) {
-    long seconds = instant.getEpochSecond();
-    long picoseconds = instant.getNano() * 1000L; // nanos → picos
+    long seconds = instantNanosToSeconds(instant);
+    long picoseconds = instantNanosToPicos(instant);
 
     return DynamicMessage.newBuilder(timestampPicosDescriptor)
         .setField(
@@ -443,10 +475,15 @@ public class BeamRowToStorageApiProto {
   }
 
   static ByteString serializeBigDecimalToNumeric(BigDecimal o) {
-    return serializeBigDecimal(o, NUMERIC_SCALE, MAX_NUMERIC_VALUE, MIN_NUMERIC_VALUE, "Numeric");
+    return ByteString.copyFrom(serializeBigDecimalToNumericBytes(o));
   }
 
-  private static ByteString serializeBigDecimal(
+  static byte[] serializeBigDecimalToNumericBytes(BigDecimal o) {
+    return serializeBigDecimalBytes(
+        o, NUMERIC_SCALE, MAX_NUMERIC_VALUE, MIN_NUMERIC_VALUE, "Numeric");
+  }
+
+  private static byte[] serializeBigDecimalBytes(
       BigDecimal v, int scale, BigDecimal maxValue, BigDecimal minValue, String typeName) {
     if (v.scale() > scale) {
       throw new IllegalArgumentException(
@@ -462,6 +499,6 @@ public class BeamRowToStorageApiProto {
     // order. BigInteger requires the same encoding but in big endian order, therefore we must
     // reverse the bytes that come from the proto.
     Bytes.reverse(bytes);
-    return ByteString.copyFrom(bytes);
+    return bytes;
   }
 }
