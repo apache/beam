@@ -16,6 +16,7 @@
 #
 # pytype: skip-file
 
+import copy
 import unittest
 from dataclasses import dataclass
 from unittest import mock
@@ -132,10 +133,19 @@ class MessageFromStringTest(unittest.TestCase):
     # RunInference reuses the same inference_args dict for every batch.
     client = mock.MagicMock()
     client.messages.create.return_value = _make_fake_response("ok")
-    inference_args = {'max_tokens': 2048, 'temperature': 0.5}
+    inference_args = {
+        'max_tokens': 2048,
+        'temperature': 0.5,
+        'output_config': {
+            'format': {
+                'type': 'text'
+            }
+        },
+    }
+    expected = copy.deepcopy(inference_args)
     message_from_string(_TEST_MODEL, ['a'], client, inference_args)
     message_from_string(_TEST_MODEL, ['b'], client, inference_args)
-    self.assertEqual(inference_args, {'max_tokens': 2048, 'temperature': 0.5})
+    self.assertEqual(inference_args, expected)
     for call_args in client.messages.create.call_args_list:
       self.assertEqual(call_args.kwargs['max_tokens'], 2048)
 
@@ -158,10 +168,18 @@ class MessageFromConversationTest(unittest.TestCase):
     client = mock.MagicMock()
     client.messages.create.return_value = _make_fake_response("ok")
     convo = [{"role": "user", "content": "hi"}]
-    inference_args = {'max_tokens': 2048}
+    inference_args = {
+        'max_tokens': 2048,
+        'output_config': {
+            'format': {
+                'type': 'text'
+            }
+        },
+    }
+    expected = copy.deepcopy(inference_args)
     message_from_conversation(_TEST_MODEL, [convo], client, inference_args)
     message_from_conversation(_TEST_MODEL, [convo], client, inference_args)
-    self.assertEqual(inference_args, {'max_tokens': 2048})
+    self.assertEqual(inference_args, expected)
     for call_args in client.messages.create.call_args_list:
       self.assertEqual(call_args.kwargs['max_tokens'], 2048)
 

@@ -290,6 +290,6 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
     Returns:
       An iterable of PredictionResults.
     """
-    inference_args = {**self._default_inference_args, **(inference_args or {})}
+    inference_args = self._default_inference_args | (inference_args or {})
     responses = self.request_fn(self.model_name, batch, model, inference_args)
     return utils._convert_to_result(batch, responses, self.model_name)
