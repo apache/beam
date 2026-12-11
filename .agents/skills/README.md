@@ -61,6 +61,16 @@ Detailed instructions...
 
 ## Adding New Skills
 
-1. Create a new folder under `.agent/skills/`
+1. Create a new folder under `.agents/skills/`
 2. Add a `SKILL.md` with YAML frontmatter (`name`, `description`)
 3. Write clear, actionable instructions in the markdown body
+
+## Claude Code support
+
+Claude Code users may need to create a symlink to the '.agents/skills' directory provided here for the skills to be available in the environment. For example,
+
+```
+mkdir -p .claude
+ln -s ../.agents/skills .claude/skills
+```
+

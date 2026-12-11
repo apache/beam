@@ -76,8 +76,12 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 > **AGENT DIRECTIVE**: modification to **Core Components** carries an inherently elevated risk of silent regression across distributed runners. Refer to `.github/autolabeler.yml` under the `"core"` label for the authoritative list of core component paths (including `sdks/java/core`, `runners/core-*`, `model`, `sdks/python/apache_beam/transforms|coders`, `sdks/go/pkg/beam/core`, `FileIO`, and `GCS`). If you are an AI agent modifying files matched by these paths, **evaluate your changes with scrutiny.**
 
 ### 5. Create Pull Request
+- Follow [AI_POLICY.md](../../../AI_POLICY.md) and [AGENTS.md](../../../AGENTS.md):
+  - **Open PRs as draft** when prepared by an agent; **never** check the `- [ ] I, the PR author, have personally reviewed every line of this PR.` attestation checkbox on behalf of the human author.
+  - Keep PR descriptions **concise** (what changed, why, exact tests run, and caveats/unknowns—avoid verbose walls of text).
+  - Contributors without write access are capped at **3 open non-draft PRs** at a time.
 - Link to the issue in PR description
-- Pre-commit tests run automatically
+- Pre-commit tests run automatically (or after maintainer approval for external forks)
 - If tests fail unrelated to your change, comment: `retest this please`
 
 ### 6. Code Review
@@ -92,6 +96,7 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 - Avoid huge mega-changes
 - Add follow-up changes as "fixup" commits (don't squash until approved)
 - Squash fixup commits after approval
+- **Replies to review comments must be written by a human**—never post autonomous or unedited LLM replies on GitHub
 
 ### For Reviewers
 - PRs can only be merged by [Beam committers](https://home.apache.org/phonebook.html?pmc=beam)

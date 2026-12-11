@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.aws2.auth;
 
+import com.google.common.annotations.VisibleForTesting;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.util.Arrays;
@@ -24,7 +25,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.com.google.auth.oauth2.GoogleCredenti
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.auth.oauth2.IdTokenCredentials;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.auth.oauth2.IdTokenProvider;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.auth.oauth2.IdTokenProvider.Option;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /**
  * A OIDC web identity token provider implementation that uses the application default credentials

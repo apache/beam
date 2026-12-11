@@ -37,6 +37,14 @@ Example usage::
       request_fn=chat_completion_from_string,
   )
 
+  # Reads the API key from Google Cloud Secret Manager when the client is
+  # created on the workers, so that the key is not stored in the pipeline.
+  model_handler = OpenAIModelHandler(
+      model_name='gpt-4o-mini',
+      api_key_secret='projects/my-project/secrets/openai-key/versions/latest',
+      request_fn=chat_completion_from_string,
+  )
+
   # With system prompt and structured output passed via inference_args
   inference_args = {
       'system': 'You are a helpful assistant that responds concisely.',
@@ -66,23 +74,35 @@ Example usage::
     )
 """
 
+# Support forward references
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import Optional
 from typing import TypeVar
-
-from openai import APIConnectionError
-from openai import APIStatusError
-from openai import OpenAI
+from typing import Union
 
 from apache_beam.ml.inference import utils
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.ml.inference.base import RemoteModelHandler
 from apache_beam.ml.inference.base import _validate_batching_args
+from apache_beam.utils.secret import Secret
+
+# openai is intentionally not imported at module import time. It is only
+# needed for sending requests when the pipeline is executed (for example, on
+# the workers), and should not be required for constructing and submitting
+# pipelines.
+# Following import is kept for type checking, but not actually imported by
+# Python during execution.
+if TYPE_CHECKING:
+  from openai import OpenAI
 
 __all__ = [
     'OpenAIModelHandler',
@@ -121,11 +141,63 @@ def _retry_on_appropriate_error(exception: Exception) -> bool:
     True if the exception is retriable (429, 5xx, or connection error),
     False otherwise.
   """
+  try:
+    from openai import APIConnectionError
+    from openai import APIStatusError
+  except ImportError:
+    # OpenAI API errors can only be raised if openai is installed.
+    return False
   if isinstance(exception, APIConnectionError):
     return True
   if isinstance(exception, APIStatusError):
     return exception.status_code == 429 or exception.status_code >= 500
   return False
+
+
+def _import_openai() -> ModuleType:
+  """Returns the openai module, importing it lazily."""
+  try:
+    import openai
+  except ImportError as e:
+    raise ImportError(
+        'openai is required to send requests to OpenAI, e.g. for '
+        'OpenAIModelHandler and OpenAITextEmbeddings. Please install it '
+        'using `pip install openai` in the environment where the pipeline is '
+        'executed (for example, on the workers).') from e
+  return openai
+
+
+def _parse_api_key_secret(
+    api_key: Optional[str],
+    api_key_secret: Optional[Union[str, Secret]]) -> Optional[Secret]:
+  """Validates the API key arguments and returns the API key Secret, if any.
+
+  The value of the secret is not fetched here, i.e. when constructing the
+  pipeline, but by _get_api_key() when the client is created on the workers.
+  """
+  if api_key_secret is None:
+    return None
+  if api_key:
+    raise ValueError('Only one of api_key and api_key_secret can be set.')
+  return utils._parse_secret(api_key_secret, 'api_key_secret')
+
+
+def _get_api_key(api_key: Optional[str],
+                 api_key_secret: Optional[Secret]) -> Optional[str]:
+  """Returns the API key, reading it from api_key_secret if that is set."""
+  if api_key_secret is None:
+    return api_key
+  # Secret values often end with a newline, e.g. when created using
+  # `echo $KEY | gcloud secrets create ...`, which is not part of the key.
+  api_key = api_key_secret.get_str().strip()
+  if not api_key:
+    # Fails instead of creating a client without an API key, which would
+    # either fail with a less clear authentication error or silently fall back
+    # to the OPENAI_API_KEY environment variable.
+    raise ValueError(
+        'The API key read from api_key_secret is empty. Make sure that the '
+        'secret version contains the OpenAI API key.')
+  return api_key
 
 
 def _fan_out(fn: Callable[[_InputT], _OutputT],
@@ -245,13 +317,17 @@ def embedding_from_string(
   return sorted(response.data, key=lambda x: x.index)
 
 
-class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
+# Unlike annotations, generic base class arguments are evaluated when the class
+# is defined, so the OpenAI type is quoted (as a forward reference) to avoid
+# importing openai. Type checkers resolve it via the TYPE_CHECKING import.
+class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, 'OpenAI']):
   def __init__(
       self,
       model_name: str,
       request_fn: Callable[[str, Sequence[Any], OpenAI, dict[str, Any]], Any],
       api_key: Optional[str] = None,
       *,
+      api_key_secret: Optional[Union[str, Secret]] = None,
       organization: Optional[str] = None,
       project: Optional[str] = None,
       base_url: Optional[str] = None,
@@ -280,6 +356,10 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
     shared across bundle-processing threads, so pooled HTTP connections are
     reused across batches.
 
+    The ``openai`` package is only needed where the pipeline is executed (for
+    example, on the workers), not for constructing and submitting the
+    pipeline.
+
     Args:
       model_name: the OpenAI model to send requests to (e.g.
         'gpt-4o', 'gpt-4o-mini', 'text-embedding-3-small').
@@ -287,8 +367,22 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
         model name, batch, client, and inference_args and return the
         responses from OpenAI. Built-in options are chat_completion_from_string,
         chat_completion_from_conversation, and embedding_from_string.
-      api_key: the OpenAI API key. If not provided, the client will
-        look for the OPENAI_API_KEY environment variable.
+      api_key: the OpenAI API key. The key is serialized with the pipeline;
+        use api_key_secret to avoid that. If neither api_key nor
+        api_key_secret is provided, the client will look for the
+        OPENAI_API_KEY environment variable.
+      api_key_secret: optional secret that contains the OpenAI API key. The
+        key is read from the secret when the client is created on the
+        workers, so it is not stored in the pipeline. This can be the
+        resource name of a Google Cloud Secret Manager secret version (e.g.
+        'projects/<project>/secrets/<secret>/versions/<version>'), or of a
+        secret to use its latest version (e.g.
+        'projects/<project>/secrets/<secret>'). The service account of the
+        workers needs access to the secret, e.g. through the Secret Manager
+        Secret Accessor role (roles/secretmanager.secretAccessor). A Beam
+        secret string (e.g. 'type:GcpSecret;version_name:...') or an
+        apache_beam.utils.secret.Secret is also accepted. Cannot be combined
+        with api_key.
       organization: optional OpenAI organization ID. If not provided,
         the client will look for the OPENAI_ORG_ID environment variable.
       project: optional OpenAI project ID. If not provided, the client
@@ -361,6 +455,7 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
     self.model_name = model_name
     self.request_fn = request_fn
     self.api_key = api_key
+    self.api_key_secret = _parse_api_key_secret(api_key, api_key_secret)
     self.organization = organization
     self.project = project
     self.base_url = base_url
@@ -381,12 +476,16 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
     ``RemoteModelHandler`` retry and client-side throttling mechanics are the
     sole retry layer. If api_key, organization, project, base_url, or
     client_args were provided at construction time, they are passed to the
-    OpenAI constructor. Otherwise, the client falls back to standard
-    environment variables (OPENAI_API_KEY, OPENAI_ORG_ID, etc.).
+    OpenAI constructor. If api_key_secret was provided, the API key is read
+    from the secret here, i.e. on the workers. Otherwise, the client falls
+    back to standard environment variables (OPENAI_API_KEY, OPENAI_ORG_ID,
+    etc.).
     """
+    openai = _import_openai()
     params: dict[str, Any] = {'max_retries': 0}
-    if self.api_key is not None:
-      params['api_key'] = self.api_key
+    api_key = _get_api_key(self.api_key, self.api_key_secret)
+    if api_key is not None:
+      params['api_key'] = api_key
     if self.organization is not None:
       params['organization'] = self.organization
     if self.project is not None:
@@ -395,7 +494,7 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, OpenAI]):
       params['base_url'] = self.base_url
     if self.client_args is not None:
       params.update(self.client_args)
-    return OpenAI(**params)
+    return openai.OpenAI(**params)
 
   def request(
       self,

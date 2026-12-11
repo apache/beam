@@ -23,11 +23,11 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.collect.ImmutableMap;
 import org.apache.beam.sdk.options.SdkHarnessOptions.DefaultMaxCacheMemoryUsageMb;
 import org.apache.beam.sdk.options.SdkHarnessOptions.SdkHarnessLogLevelOverrides;
 import org.apache.beam.sdk.testing.RestoreSystemProperties;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
@@ -190,5 +190,36 @@ public class SdkHarnessOptionsTest {
     SdkHarnessOptions.configureOpenTelemetry(options);
 
     assertEquals("none", System.getProperty("google.otel.auth.target.signals"));
+  }
+
+  @Test
+  public void testOutboundBufferSizeDefaults() {
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    assertEquals(100L * 1024 * 1024, options.getDataOutboundBufferSizeBytes());
+    assertEquals(100L * 1024 * 1024, options.getStateOutboundBufferSizeBytes());
+    assertEquals(20L * 1024 * 1024, options.getControlOutboundBufferSizeBytes());
+  }
+
+  @Test
+  public void testOutboundBufferSizeOverrides() {
+    SdkHarnessOptions custom =
+        PipelineOptionsFactory.fromArgs(
+                "--dataOutboundBufferSizeBytes=3221225472",
+                "--stateOutboundBufferSizeBytes=8192",
+                "--controlOutboundBufferSizeBytes=1024")
+            .as(SdkHarnessOptions.class);
+    assertEquals(3L * 1024 * 1024 * 1024, custom.getDataOutboundBufferSizeBytes());
+    assertEquals(8192L, custom.getStateOutboundBufferSizeBytes());
+    assertEquals(1024L, custom.getControlOutboundBufferSizeBytes());
+
+    SdkHarnessOptions disabled =
+        PipelineOptionsFactory.fromArgs(
+                "--dataOutboundBufferSizeBytes=0",
+                "--stateOutboundBufferSizeBytes=0",
+                "--controlOutboundBufferSizeBytes=0")
+            .as(SdkHarnessOptions.class);
+    assertEquals(0L, disabled.getDataOutboundBufferSizeBytes());
+    assertEquals(0L, disabled.getStateOutboundBufferSizeBytes());
+    assertEquals(0L, disabled.getControlOutboundBufferSizeBytes());
   }
 }
