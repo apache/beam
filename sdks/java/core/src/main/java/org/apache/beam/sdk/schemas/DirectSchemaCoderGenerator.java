@@ -141,8 +141,6 @@ public final class DirectSchemaCoderGenerator {
   private static final String CODER_TYPE = "org/apache/beam/sdk/coders/Coder";
   private static final String OBSERVER_TYPE =
       "org/apache/beam/sdk/util/common/ElementByteSizeObserver";
-  private static final String OBSERVABLE_ITERABLE_TYPE =
-      "org/apache/beam/sdk/util/common/ElementByteSizeObservableIterable";
   private static final String VARINT_TYPE = "org/apache/beam/sdk/util/VarInt";
   private static final String OUT_DESC = "Ljava/io/OutputStream;";
   private static final String IN_DESC = "Ljava/io/InputStream;";
@@ -1013,10 +1011,6 @@ public final class DirectSchemaCoderGenerator {
             .intercept(
                 new DecodeImpl(targetClass, specsByEncPos, staticEncoding, hasNullableFields))
             .method(
-                ElementMatchers.named("isRegisterByteSizeObserverCheap")
-                    .and(ElementMatchers.takesArguments(1)))
-            .intercept(new IsCheapImpl(targetClass, specsByEncPos))
-            .method(
                 ElementMatchers.named("registerByteSizeObserver")
                     .and(ElementMatchers.takesArguments(2)))
             .intercept(
@@ -1034,25 +1028,6 @@ public final class DirectSchemaCoderGenerator {
         .make(typePool)
         .load(targetLoader, getClassLoadingStrategy(targetClass))
         .getLoaded();
-  }
-
-  private static boolean kindNeedsIsCheapCheck(FieldKind kind) {
-    switch (kind) {
-      case STRING:
-      case LIST_STRING:
-      case LIST_INT:
-      case LIST_LONG:
-      case LIST_DOUBLE:
-      case LIST_ROW:
-      case MAP_STRING_LONG:
-      case MAP_STRING_STRING:
-      case MAP_STRING_INT:
-      case MAP_STRING_DOUBLE:
-      case SUB_ROW:
-        return true;
-      default:
-        return false;
-    }
   }
 
   private static boolean kindHasDynamicByteSize(FieldKind kind) {
@@ -1082,10 +1057,8 @@ public final class DirectSchemaCoderGenerator {
     int[] refSlotByPos = new int[count];
     int refCount = 0;
     boolean[] chunkHasRefs = new boolean[chunkCount];
-    boolean[] chunkNeedsIsCheap = new boolean[chunkCount];
     boolean[] chunkHasNullable = new boolean[chunkCount];
     boolean[] chunkNeedsByteSize = new boolean[chunkCount];
-    boolean anyNeedsIsCheap = false;
     for (int c = 0; c < chunkCount; c++) {
       int start = c * DIRECT_CHUNK_SIZE;
       int end = Math.min(start + DIRECT_CHUNK_SIZE, count);
@@ -1096,10 +1069,6 @@ public final class DirectSchemaCoderGenerator {
           chunkHasRefs[c] = true;
         } else {
           refSlotByPos[pos] = -1;
-        }
-        if (kindNeedsIsCheapCheck(spec.kind)) {
-          chunkNeedsIsCheap[c] = true;
-          anyNeedsIsCheap = true;
         }
         if (spec.nullable) {
           chunkHasNullable[c] = true;
@@ -1169,13 +1138,6 @@ public final class DirectSchemaCoderGenerator {
                 .intercept(new DecodeChunkImpl(specsByEncPos, start, end, true));
       }
 
-      if (chunkNeedsIsCheap[c]) {
-        builder =
-            builder
-                .defineMethod("isCheapC" + c, boolean.class, Visibility.PRIVATE)
-                .withParameters(targetClass)
-                .intercept(new IsCheapChunkImpl(specsByEncPos, start, end));
-      }
       if (chunkNeedsByteSize[c]) {
         builder =
             builder
@@ -1210,10 +1172,6 @@ public final class DirectSchemaCoderGenerator {
                     staticEncoding,
                     hasNullableFields,
                     needsScratch))
-            .method(
-                ElementMatchers.named("isRegisterByteSizeObserverCheap")
-                    .and(ElementMatchers.takesArguments(1)))
-            .intercept(new ChunkedIsCheapImpl(targetClass, chunkNeedsIsCheap, anyNeedsIsCheap))
             .method(
                 ElementMatchers.named("registerByteSizeObserver")
                     .and(ElementMatchers.takesArguments(2)))
@@ -2581,84 +2539,6 @@ public final class DirectSchemaCoderGenerator {
     mv.visitLabel(nonNullArg);
   }
 
-  private static void emitIsCheapRange(
-      MethodVisitor mv, FieldSpec[] specs, int start, int end, int objSlot, int tempSlot) {
-    for (int pos = start; pos < end; pos++) {
-      FieldSpec spec = specs[pos];
-      switch (spec.kind) {
-        case STRING:
-          emitReadMember(mv, objSlot, spec);
-          mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
-          Label sOk = new Label();
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitJumpInsn(Opcodes.IFNULL, sOk);
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "length", "()I", false);
-          pushInt(mv, 1024);
-          mv.visitJumpInsn(Opcodes.IF_ICMPLE, sOk);
-          mv.visitInsn(Opcodes.ICONST_0);
-          mv.visitInsn(Opcodes.IRETURN);
-          mv.visitLabel(sOk);
-          break;
-        case LIST_STRING:
-        case LIST_INT:
-        case LIST_LONG:
-        case LIST_DOUBLE:
-        case LIST_ROW:
-          // Cheap when null or an ElementByteSizeObservableIterable (matches ListCoder).
-          emitReadMember(mv, objSlot, spec);
-          mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
-          Label lOk = new Label();
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitJumpInsn(Opcodes.IFNULL, lOk);
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitTypeInsn(Opcodes.INSTANCEOF, OBSERVABLE_ITERABLE_TYPE);
-          mv.visitJumpInsn(Opcodes.IFNE, lOk);
-          mv.visitInsn(Opcodes.ICONST_0);
-          mv.visitInsn(Opcodes.IRETURN);
-          mv.visitLabel(lOk);
-          break;
-        case MAP_STRING_LONG:
-        case MAP_STRING_STRING:
-        case MAP_STRING_INT:
-        case MAP_STRING_DOUBLE:
-          // Only cheap when null (matches RowCoderGenerator delegating to MapCoder).
-          emitReadMember(mv, objSlot, spec);
-          Label cOk = new Label();
-          mv.visitJumpInsn(Opcodes.IFNULL, cOk);
-          mv.visitInsn(Opcodes.ICONST_0);
-          mv.visitInsn(Opcodes.IRETURN);
-          mv.visitLabel(cOk);
-          break;
-        case SUB_ROW:
-          emitReadMember(mv, objSlot, spec);
-          mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
-          Label rOk = new Label();
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitJumpInsn(Opcodes.IFNULL, rOk);
-          mv.visitVarInsn(Opcodes.ALOAD, 0);
-          mv.visitFieldInsn(
-              Opcodes.GETFIELD, BASE_TYPE, "subCoders", "[Lorg/apache/beam/sdk/coders/Coder;");
-          pushInt(mv, spec.encPos);
-          mv.visitInsn(Opcodes.AALOAD);
-          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
-          mv.visitMethodInsn(
-              Opcodes.INVOKEVIRTUAL,
-              CODER_TYPE,
-              "isRegisterByteSizeObserverCheap",
-              "(Ljava/lang/Object;)Z",
-              false);
-          mv.visitJumpInsn(Opcodes.IFNE, rOk);
-          mv.visitInsn(Opcodes.ICONST_0);
-          mv.visitInsn(Opcodes.IRETURN);
-          mv.visitLabel(rOk);
-          break;
-        default:
-          break;
-      }
-    }
-  }
-
   private static long computeFixedConstBytes(
       FieldSpec[] specs, boolean staticEncoding, boolean hasNullableFields) {
     long constBytes = 0L;
@@ -2688,44 +2568,6 @@ public final class DirectSchemaCoderGenerator {
       }
     }
     return constBytes;
-  }
-
-  private static final class IsCheapImpl implements Implementation {
-    private final Class<?> targetClass;
-    private final FieldSpec[] specs;
-
-    IsCheapImpl(Class<?> targetClass, FieldSpec[] specs) {
-      this.targetClass = targetClass;
-      this.specs = specs;
-    }
-
-    @Override
-    public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      return instrumentedType;
-    }
-
-    @Override
-    public ByteCodeAppender appender(Target target) {
-      return (mv, context, method) -> {
-        // Slots: 0=this, 1=rawValue, 2=typedObj, 3=tempRef
-        // Return false on null, strings > 1024 chars, non-null Maps, or non-observable Collections.
-        Label nonNull = new Label();
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitJumpInsn(Opcodes.IFNONNULL, nonNull);
-        mv.visitInsn(Opcodes.ICONST_0);
-        mv.visitInsn(Opcodes.IRETURN);
-        mv.visitLabel(nonNull);
-
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(targetClass));
-        mv.visitVarInsn(Opcodes.ASTORE, 2);
-
-        emitIsCheapRange(mv, specs, 0, specs.length, 2, 3);
-        mv.visitInsn(Opcodes.ICONST_1);
-        mv.visitInsn(Opcodes.IRETURN);
-        return new ByteCodeAppender.Size(4, 4);
-      };
-    }
   }
 
   private static final class ByteSizeImpl implements Implementation {
@@ -3784,96 +3626,6 @@ public final class DirectSchemaCoderGenerator {
             false);
         mv.visitInsn(Opcodes.ATHROW);
         return new ByteCodeAppender.Size(8, 11);
-      };
-    }
-  }
-
-  private static final class IsCheapChunkImpl implements Implementation {
-    private final FieldSpec[] specs;
-    private final int start;
-    private final int end;
-
-    IsCheapChunkImpl(FieldSpec[] specs, int start, int end) {
-      this.specs = specs;
-      this.start = start;
-      this.end = end;
-    }
-
-    @Override
-    public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      return instrumentedType;
-    }
-
-    @Override
-    public ByteCodeAppender appender(Target target) {
-      return (mv, context, method) -> {
-        // Instance slots: 0=this, 1=obj, 2=tempRef
-        emitIsCheapRange(mv, specs, start, end, 1, 2);
-        mv.visitInsn(Opcodes.ICONST_1);
-        mv.visitInsn(Opcodes.IRETURN);
-        return new ByteCodeAppender.Size(4, 3);
-      };
-    }
-  }
-
-  private static final class ChunkedIsCheapImpl implements Implementation {
-    private final Class<?> targetClass;
-    private final boolean[] chunkNeedsIsCheap;
-    private final boolean anyNeedsIsCheap;
-
-    ChunkedIsCheapImpl(Class<?> targetClass, boolean[] chunkNeedsIsCheap, boolean anyNeedsIsCheap) {
-      this.targetClass = targetClass;
-      this.chunkNeedsIsCheap = chunkNeedsIsCheap;
-      this.anyNeedsIsCheap = anyNeedsIsCheap;
-    }
-
-    @Override
-    public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      return instrumentedType;
-    }
-
-    @Override
-    public ByteCodeAppender appender(Target target) {
-      return (mv, context, method) -> {
-        // Slots: 0=this, 1=rawValue [, 2=obj]
-        Label nonNull = new Label();
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitJumpInsn(Opcodes.IFNONNULL, nonNull);
-        mv.visitInsn(Opcodes.ICONST_0);
-        mv.visitInsn(Opcodes.IRETURN);
-        mv.visitLabel(nonNull);
-
-        if (!anyNeedsIsCheap) {
-          mv.visitInsn(Opcodes.ICONST_1);
-          mv.visitInsn(Opcodes.IRETURN);
-          return new ByteCodeAppender.Size(2, 2);
-        }
-
-        String ownerInternal = target.getInstrumentedType().getInternalName();
-        String targetDesc = Type.getDescriptor(targetClass);
-        String chunkDesc = "(" + targetDesc + ")Z";
-
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(targetClass));
-        mv.visitVarInsn(Opcodes.ASTORE, 2);
-
-        for (int c = 0; c < chunkNeedsIsCheap.length; c++) {
-          if (!chunkNeedsIsCheap[c]) {
-            continue;
-          }
-          Label ok = new Label();
-          mv.visitVarInsn(Opcodes.ALOAD, 0);
-          mv.visitVarInsn(Opcodes.ALOAD, 2);
-          mv.visitMethodInsn(
-              Opcodes.INVOKESPECIAL, ownerInternal, "isCheapC" + c, chunkDesc, false);
-          mv.visitJumpInsn(Opcodes.IFNE, ok);
-          mv.visitInsn(Opcodes.ICONST_0);
-          mv.visitInsn(Opcodes.IRETURN);
-          mv.visitLabel(ok);
-        }
-        mv.visitInsn(Opcodes.ICONST_1);
-        mv.visitInsn(Opcodes.IRETURN);
-        return new ByteCodeAppender.Size(3, 3);
       };
     }
   }

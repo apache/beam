@@ -773,9 +773,10 @@ public class DirectSchemaCoderTest {
     byte[] truncated = Arrays.copyOf(bytes, bytes.length - 2);
     assertThrows(IOException.class, () -> coder.decode(new ByteArrayInputStream(truncated)));
 
-    // Empty collection vs null-element checks.
+    // DirectSchemaCoder inherits Coder.isRegisterByteSizeObserverCheap -> false so callers sample
+    // records instead of running per-element byte-size scans.
     assertFalse(coder.isRegisterByteSizeObserverCheap(null));
-    assertTrue(coder.isRegisterByteSizeObserverCheap(item));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(item));
     NestedItem longStr = new NestedItem(repeatChar('z', 2000), 1, 2.0);
     assertFalse(coder.isRegisterByteSizeObserverCheap(longStr));
 
@@ -1159,7 +1160,7 @@ public class DirectSchemaCoderTest {
     pojo.tags = tags;
     pojo.items = items;
 
-    assertTrue(coder.isRegisterByteSizeObserverCheap(pojo));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(pojo));
     ElementByteSizeObserver obs =
         new ElementByteSizeObserver() {
           @Override
@@ -1534,7 +1535,7 @@ public class DirectSchemaCoderTest {
       byte[] rowBytes = encode(rowCoder, asRow);
       assertArrayEquals(rowBytes, directBytes);
 
-      assertTrue(coder.isRegisterByteSizeObserverCheap(sample));
+      assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
       assertEquals(directBytes.length, observeSize(coder, sample));
 
       Wide140Pojo decodedDirect = coder.decode(new ByteArrayInputStream(directBytes));
@@ -2215,7 +2216,7 @@ public class DirectSchemaCoderTest {
       byte[] rowBytes = encode(rowCoder, asRow);
       assertArrayEquals(rowBytes, directBytes);
 
-      assertTrue(coder.isRegisterByteSizeObserverCheap(sample));
+      assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
       assertEquals(directBytes.length, observeSize(coder, sample));
 
       Wide68Bean decoded = coder.decode(new ByteArrayInputStream(directBytes));
@@ -2555,7 +2556,6 @@ public class DirectSchemaCoderTest {
       byte[] gettersBytes = encode(c70, gettersRow);
       assertArrayEquals(storageBytes, gettersBytes);
       assertEquals(storageRow, c70.decode(new ByteArrayInputStream(gettersBytes)));
-      assertTrue(c70.isRegisterByteSizeObserverCheap(gettersRow));
       assertEquals(gettersBytes.length, observeSize(c70, gettersRow));
 
       // Non-RandomAccess list on wide non-nullable / static schema.
@@ -2586,7 +2586,7 @@ public class DirectSchemaCoderTest {
     byte[] staticNullBytes = encode(c70StaticNull, r70StaticNull);
     assertEquals(r70StaticNull, c70StaticNull.decode(new ByteArrayInputStream(staticNullBytes)));
 
-    // Wide all-int schema exercises !needsDecodeScratch (0 ScratchPool checkouts) and O(1) isCheap.
+    // Wide all-int schema exercises !needsDecodeScratch (0 ScratchPool checkouts).
     Schema.Builder intOnlyB = Schema.builder();
     Object[] intOnlyVals = new Object[70];
     for (int i = 0; i < 70; i++) {
@@ -2598,7 +2598,6 @@ public class DirectSchemaCoderTest {
     Row intOnlyRow = Row.attachValues(intOnlyS, intOnlyVals);
     byte[] intOnlyBytes = encode(intOnlyC, intOnlyRow);
     assertEquals(intOnlyRow, intOnlyC.decode(new ByteArrayInputStream(intOnlyBytes)));
-    assertTrue(intOnlyC.isRegisterByteSizeObserverCheap(intOnlyRow));
     assertEquals(intOnlyBytes.length, observeSize(intOnlyC, intOnlyRow));
 
     // Rich 70-field wide RowCoder touching coders, elemCoders, mid-chunk emitFlush, and all kinds.
@@ -3907,13 +3906,13 @@ public class DirectSchemaCoderTest {
     assertEquals(
         asRow, coder.getToRowFunction().apply(coder.decode(new ByteArrayInputStream(directBytes))));
 
-    // IsCheapChunkImpl: ArrayList -> false; CountingObservableCollection -> true & lazy;
-    // long String (>1024) -> false; nested long String -> false; null -> false.
+    // DirectSchemaCoder returns false for isRegisterByteSizeObserverCheap (preserving sampling),
+    // while registerByteSizeObserver still uses lazy observation for CountingObservableCollection.
     assertFalse(coder.isRegisterByteSizeObserverCheap(null));
     assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
     sample.fTags = new CountingObservableCollection<>(Arrays.asList("a", "b"));
     sample.fItems = new CountingObservableCollection<>(Collections.singletonList(sample.fNested));
-    assertTrue(coder.isRegisterByteSizeObserverCheap(sample));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
     ElementByteSizeObserver lazyObs =
         new ElementByteSizeObserver() {
           @Override
@@ -3921,17 +3920,6 @@ public class DirectSchemaCoderTest {
         };
     coder.registerByteSizeObserver(sample, lazyObs);
     assertTrue(lazyObs.getIsLazy());
-
-    StringBuilder sb = new StringBuilder(1100);
-    for (int i = 0; i < 1100; i++) {
-      sb.append('x');
-    }
-    sample.fStr = sb.toString();
-    assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
-    sample.fStr = "short";
-    sample.fNested = new NestedItem(sb.toString(), 1, 1.0);
-    assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
-    sample.fNested = new NestedItem("ok", 1, 1.0);
 
     // Null in non-nullable reference field throws RuntimeException in encode and byteSize.
     sample.fStr = null;
@@ -4022,7 +4010,7 @@ public class DirectSchemaCoderTest {
             .getToRowFunction()
             .apply(reorderedCoder.decode(new ByteArrayInputStream(reordDirect))));
 
-    // All-primitive wide POJO (!needsScratch decode & O(1) !anyNeedsIsCheap).
+    // All-primitive wide POJO (!needsScratch decode).
     SchemaCoder<Wide68PrimitivesPojo> primCoder =
         registry.getSchemaCoder(Wide68PrimitivesPojo.class);
     assertTrue(primCoder.hasDirectCoder());
@@ -4031,7 +4019,7 @@ public class DirectSchemaCoderTest {
     prim.i33 = -22;
     prim.l00 = 1_000_000_000L;
     prim.l33 = -99L;
-    assertTrue(primCoder.isRegisterByteSizeObserverCheap(prim));
+    assertFalse(primCoder.isRegisterByteSizeObserverCheap(prim));
     assertFalse(primCoder.isRegisterByteSizeObserverCheap(null));
     byte[] primBytes = encode(primCoder, prim);
     assertEquals(primBytes.length, observeSize(primCoder, prim));
@@ -4039,12 +4027,12 @@ public class DirectSchemaCoderTest {
         primCoder.getToRowFunction().apply(prim),
         primCoder.getToRowFunction().apply(primCoder.decode(new ByteArrayInputStream(primBytes))));
 
-    // Nullable Map + SUB_ROW IsCheapChunkImpl & evolution/primitive-null/truncated-stream errors.
+    // Nullable Map + SUB_ROW & evolution/primitive-null/truncated-stream errors.
     SchemaCoder<Wide68MapNullablePojo> mapCoder =
         registry.getSchemaCoder(Wide68MapNullablePojo.class);
     assertTrue(mapCoder.hasDirectCoder());
     Wide68MapNullablePojo mp = new Wide68MapNullablePojo();
-    assertTrue(mapCoder.isRegisterByteSizeObserverCheap(mp));
+    assertFalse(mapCoder.isRegisterByteSizeObserverCheap(mp));
     mp.fMap = ImmutableMap.of("k", 7L);
     assertFalse(mapCoder.isRegisterByteSizeObserverCheap(mp));
     byte[] mpBytes = encode(mapCoder, mp);
