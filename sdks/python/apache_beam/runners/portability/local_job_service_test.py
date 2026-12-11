@@ -18,8 +18,7 @@
 
 import logging
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.options import pipeline_options
 from apache_beam.portability.api import beam_job_api_pb2

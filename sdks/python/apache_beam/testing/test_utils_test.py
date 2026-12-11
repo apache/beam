@@ -26,8 +26,7 @@ import sys
 import tempfile
 import types
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io.filesystem import BeamIOError
 from apache_beam.io.filesystems import FileSystems

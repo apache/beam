@@ -35,8 +35,7 @@ import argparse
 import base64
 import json
 from decimal import Decimal
-
-import mock
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam.io import iobase

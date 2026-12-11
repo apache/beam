@@ -30,9 +30,9 @@ import secrets
 import time
 import unittest
 import uuid
+from unittest import mock
 
 import hamcrest as hc
-import mock
 import pytest
 import pytz
 import requests

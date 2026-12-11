@@ -22,8 +22,7 @@
 
 import logging
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io.aws.clients.s3 import messages
 from apache_beam.io.filesystem import BeamIOError

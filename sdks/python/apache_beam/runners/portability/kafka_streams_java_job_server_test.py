@@ -20,8 +20,7 @@
 import logging
 import tempfile
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.options import pipeline_options
 from apache_beam.runners.portability.kafka_streams_runner import KafkaStreamsJarJobServer

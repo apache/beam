@@ -21,8 +21,7 @@
 
 import subprocess
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.utils import processes
 

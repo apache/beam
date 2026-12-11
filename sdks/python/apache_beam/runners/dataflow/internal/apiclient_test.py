@@ -30,8 +30,7 @@ import sys
 import threading
 import time
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io.filesystems import FileSystems
 from apache_beam.metrics.cells import DistributionData

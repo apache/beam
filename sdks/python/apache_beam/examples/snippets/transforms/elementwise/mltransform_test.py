@@ -21,8 +21,7 @@
 
 import unittest
 from io import StringIO
-
-import mock
+from unittest import mock
 
 from apache_beam.testing.test_pipeline import TestPipeline
 

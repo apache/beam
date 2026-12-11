@@ -24,9 +24,9 @@ import logging
 import os
 import sys
 import unittest
+from unittest import mock
 
 import hamcrest as hc
-import mock
 from parameterized import parameterized
 
 from apache_beam.options.pipeline_options import AwsOptions

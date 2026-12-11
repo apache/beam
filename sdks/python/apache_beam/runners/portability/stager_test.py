@@ -26,8 +26,8 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-import mock
 import pytest
 
 from apache_beam.internal import pickler

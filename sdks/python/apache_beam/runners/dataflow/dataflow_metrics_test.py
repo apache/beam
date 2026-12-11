@@ -25,8 +25,8 @@ the DataflowMetrics class.
 
 import types
 import unittest
+from unittest import mock
 
-import mock
 from google.protobuf import json_format
 
 from apache_beam import DoFn

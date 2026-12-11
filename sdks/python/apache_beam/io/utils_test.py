@@ -18,8 +18,7 @@
 # pytype: skip-file
 
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io import OffsetRangeTracker
 from apache_beam.io import source_test_utils

@@ -35,8 +35,8 @@ import unittest
 import uuid
 from datetime import datetime
 from datetime import timezone
+from unittest import mock
 
-import mock
 import psycopg2
 import pyarrow as pa
 import pyarrow.parquet as pq

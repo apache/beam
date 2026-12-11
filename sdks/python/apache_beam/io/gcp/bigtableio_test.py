@@ -25,9 +25,8 @@ import uuid
 from datetime import datetime
 from datetime import timezone
 from random import choice
-
-from mock import MagicMock
-from mock import patch
+from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import apache_beam as beam
 from apache_beam.internal.metrics.metric import ServiceCallMetric

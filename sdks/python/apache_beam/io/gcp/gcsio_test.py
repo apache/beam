@@ -23,8 +23,7 @@ import os
 import random
 import unittest
 from datetime import datetime
-
-import mock
+from unittest import mock
 
 from apache_beam import version as beam_version
 from apache_beam.metrics.execution import MetricsContainer

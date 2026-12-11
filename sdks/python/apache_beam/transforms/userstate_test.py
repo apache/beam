@@ -23,8 +23,8 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
-import mock
 import pytest
 
 import apache_beam as beam

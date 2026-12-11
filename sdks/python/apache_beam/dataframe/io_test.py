@@ -26,8 +26,8 @@ from datetime import datetime
 from datetime import timezone
 from io import BytesIO
 from io import StringIO
+from unittest import mock
 
-import mock
 import pandas as pd
 import pandas.testing
 import pyarrow

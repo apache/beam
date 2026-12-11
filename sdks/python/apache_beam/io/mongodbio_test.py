@@ -22,8 +22,8 @@ import random
 import unittest
 from typing import Union
 from unittest import TestCase
+from unittest import mock
 
-import mock
 from bson import ObjectId
 from bson import objectid
 from parameterized import parameterized_class

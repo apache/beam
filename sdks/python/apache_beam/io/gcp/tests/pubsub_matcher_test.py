@@ -21,8 +21,8 @@
 
 import logging
 import unittest
+from unittest import mock
 
-import mock
 from hamcrest import assert_that as hc_assert_that
 
 from apache_beam.io.gcp.pubsub import PubsubMessage

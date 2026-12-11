@@ -25,8 +25,8 @@ import platform
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
-import mock
 from parameterized import param
 from parameterized import parameterized
 

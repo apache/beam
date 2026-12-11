@@ -22,9 +22,9 @@
 
 import logging
 import unittest
+from unittest import mock
 
 import hamcrest as hc
-import mock
 import pytest
 
 import apache_beam as beam

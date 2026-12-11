@@ -23,8 +23,8 @@ import unittest
 from typing import Any
 from typing import NamedTuple
 from typing import Optional
+from unittest import mock
 
-import mock
 import yaml
 
 import apache_beam as beam

@@ -23,10 +23,10 @@ import contextlib
 import logging
 import unittest
 from collections import namedtuple
+from unittest import mock
 
 import grpc
 import hamcrest as hc
-import mock
 
 from apache_beam.coders import FastPrimitivesCoder
 from apache_beam.coders import VarIntCoder

@@ -23,10 +23,10 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock
+from unittest.mock import patch
 
 from hamcrest import assert_that as hc_assert_that
-from mock import Mock
-from mock import patch
 
 from apache_beam.io.localfilesystem import LocalFileSystem
 from apache_beam.runners.runner import PipelineResult

@@ -20,8 +20,7 @@
 # pytype: skip-file
 
 import unittest
-
-import mock
+from unittest import mock
 
 from apache_beam.io.iobase import WatermarkEstimator
 from apache_beam.io.watermark_estimators import ManualWatermarkEstimator

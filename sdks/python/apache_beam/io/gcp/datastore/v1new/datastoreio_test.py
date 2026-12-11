@@ -22,11 +22,10 @@
 import datetime
 import math
 import unittest
-
-from mock import MagicMock
-from mock import call
-from mock import patch
-from mock import ANY
+from unittest.mock import ANY
+from unittest.mock import MagicMock
+from unittest.mock import call
+from unittest.mock import patch
 
 # Protect against environments where datastore library is not available.
 try:

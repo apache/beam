@@ -25,8 +25,8 @@ import tempfile
 import unittest
 from collections.abc import Iterable
 from typing import Any
+from unittest import mock
 
-import mock
 import numpy
 from parameterized import parameterized
 

@@ -20,8 +20,8 @@
 
 import os
 import unittest
+from unittest import mock
 
-import mock
 from httplib2 import ProxyInfo
 
 from apache_beam.internal.http_client import DEFAULT_HTTP_TIMEOUT_SECONDS

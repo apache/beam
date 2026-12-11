@@ -21,8 +21,8 @@
 
 import logging
 import unittest
+from unittest import mock
 
-import mock
 from hamcrest.core.assert_that import assert_that as hc_assert_that
 from hamcrest.core.base_matcher import BaseMatcher
 
