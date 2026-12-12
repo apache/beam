@@ -97,6 +97,7 @@
 
 ### New Feature
 
+* (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ### Performance

@@ -259,6 +259,13 @@ message LogicalTypes {
     //     precision, a value can have any digits.
     DATETIME = 10 [(org.apache.beam.model.pipeline.v1.beam_urn) =
       "beam:logical_type:datetime:v1"];
+
+    // A URN for Null type
+    //   - Representation type: STRING
+    //     A field that is always null. Since null is its only value, nothing
+    //     is ever encoded with the representation.
+    NULL = 13 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:null:v1"];
   }
 }
 

@@ -34,6 +34,7 @@ import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType.Value;
 import org.apache.beam.sdk.values.Row;
 import org.junit.Test;
@@ -551,5 +552,19 @@ public class LogicalTypesTest {
     assertEquals("", dateTime.getArgument());
     LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
     assertEquals(nanos, dateTime.toInputType(dateTime.toBaseType(nanos)));
+  }
+
+  @Test
+  public void testNullType() {
+    Schema schema =
+        Schema.builder().addNullableField("u", FieldType.logicalType(new NullType())).build();
+    assertEquals(FieldType.STRING, new NullType().getBaseType());
+    // the field only holds null
+    assertThrows(ClassCastException.class, () -> Row.withSchema(schema).addValue("abc").build());
+
+    // other SDKs send it without a Java payload
+    Schema decoded =
+        SchemaTranslation.schemaFromProto(SchemaTranslation.schemaToProto(schema, false));
+    assertEquals(NullType.class, decoded.getField("u").getType().getLogicalType().getClass());
   }
 }
