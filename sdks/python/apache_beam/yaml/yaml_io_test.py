@@ -16,10 +16,10 @@
 #
 
 import datetime
+import gzip
 import io
 import json
 import logging
-import gzip
 import os
 import shutil
 import tempfile
@@ -1103,7 +1103,9 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
     # 'not_a_number' record fails type conversion.
     with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
       p, result = self.read_with_errors(
-          'ReadFromCsv', path, 'comment: "#"\n          filename_column: source')
+          'ReadFromCsv',
+          path,
+          'comment: "#"\n          filename_column: source')
     self.assertEqual(
         result['good'].element_type.get_type_for('name'), Optional[str])
     with p:
@@ -1191,6 +1193,15 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           result['errors'] | beam.Map(lambda e: e.element.record),
           equal_to(['"b,2\n']),
           label='CheckErrors')
+
+  def test_split_csv_records_ignores_comment_in_field_count(self):
+    # A comment with a separator in it, after a multi-line field, does
+    # not count as extra fields. A comment character inside a quoted
+    # field is part of the field.
+    lines = ['name,count # a,b,c\n', '"x\n', 'y",1 #c,d\n', '"p\n', '#q",2\n']
+    self.assertEqual(
+        list(yaml_io._split_csv_records(lines, comment='#')),
+        ['name,count # a,b,c\n', '"x\ny",1 #c,d\n', '"p\n#q",2\n'])
 
   def test_read_compressed_csv_with_error_handling(self):
     path = self.write_file(

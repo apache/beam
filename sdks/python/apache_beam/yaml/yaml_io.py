@@ -364,6 +364,18 @@ def _split_csv_records(lines, sep=',', comment=None):
       yield line
     at_end.append(True)
 
+  def count_fields(row, text):
+    # A comment after the last field is not a field, but csv counts it.
+    if comment and comment in text:
+      try:
+        return len(
+            pd.read_csv(
+                io.StringIO(text), header=None, sep=sep,
+                comment=comment).columns)
+      except Exception:  # pylint: disable=broad-except
+        pass
+    return len(row)
+
   lines = iter(lines)
   num_fields = None
   while True:
@@ -375,11 +387,12 @@ def _split_csv_records(lines, sep=',', comment=None):
         if at_end and pending:
           # The file ended inside a quoted field.
           break
-        if len(pending) > 1 and num_fields not in (None, len(row)):
+        if len(pending) > 1 and num_fields is not None and (count_fields(
+            row, ''.join(pending)) != num_fields):
           # Most likely an unclosed quote that ended at a later quote.
           break
         if num_fields is None and row:
-          num_fields = len(row)
+          num_fields = count_fields(row, ''.join(pending))
         yield ''.join(pending)
         pending.clear()
       else:
