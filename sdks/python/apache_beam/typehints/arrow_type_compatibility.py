@@ -446,8 +446,8 @@ class PyarrowArrayBatchConverter(BatchConverter):
     convert = _to_arrow_value_fn(self._arrow_type)
     if convert is None:
       return pa.array(list(elements), type=self._arrow_type)
-    return pa.array(
-        [convert(element) for element in elements], type=self._arrow_type)
+    return pa.array([convert(element) for element in elements],
+                    type=self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""

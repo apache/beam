@@ -337,10 +337,10 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
             }
         }, {
             'city': 'SF', 'geo': None
-        }, None])
+        },
+         None])
 
   def test_produce_batch_with_dataclass_namedtuple_and_dict_rows(self):
-
     class Address(NamedTuple):
       city: Optional[str]
       zip: Optional[str]
@@ -380,7 +380,9 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     converter = BatchConverter.from_typehints(
         element_type=self._address_type(), batch_type=pa.Array)
     elements = [
-        Row(city='NYC', zip='10001'), None, {
+        Row(city='NYC', zip='10001'),
+        None,
+        {
             'city': 'SF', 'zip': '94105'
         },
     ]
@@ -400,12 +402,22 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
         ('id', Optional[int]),
         ('address', Optional[self._address_type()]),
     ])
-    for batch_type, elem_type in [(pa.Table, element_type),
-                                  (pa.Array, self._address_type())]:
+    cases = [
+        (
+            pa.Table,
+            element_type,
+            [Row(id=1, address=Row(city='NYC', zip='10001'))]),
+        (
+            pa.Array,
+            self._address_type(),
+            [Row(city='NYC', zip='10001'), None]),
+    ]
+    for batch_type, elem_type, elements in cases:
       converter = BatchConverter.from_typehints(
           element_type=elem_type, batch_type=batch_type)
       restored = pickle.loads(pickle.dumps(converter))
-      self.assertEqual(restored, converter)
+      self.assertEqual(
+          restored.produce_batch(elements), converter.produce_batch(elements))
 
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):
