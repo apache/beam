@@ -585,6 +585,7 @@ public class AvroIO {
    */
   public static <UserT, OutputT> TypedWrite<UserT, Void, OutputT> writeCustomType(
       Class<OutputT> recordClass) {
+    AvroClassSecurityCompat.trust(recordClass);
     return AvroIO.<UserT, OutputT>defaultWriteBuilder().setRecordClass(recordClass).build();
   }
 
@@ -2072,6 +2073,7 @@ public class AvroIO {
    * elements of the given generated class, like {@link #write(Class)}.
    */
   public static <ElementT> Sink<ElementT> sink(final Class<ElementT> clazz) {
+    AvroClassSecurityCompat.trust(clazz);
     return new AutoValue_AvroIO_Sink.Builder<ElementT>()
         .setJsonSchema(ReflectData.get().getSchema(clazz).toString())
         .setMetadata(ImmutableMap.of())

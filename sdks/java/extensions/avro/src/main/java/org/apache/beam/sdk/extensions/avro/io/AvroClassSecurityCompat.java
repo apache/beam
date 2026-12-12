@@ -38,8 +38,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * future change) causes this shim to silently no-op rather than fail the pipeline.
  *
  * <p>When present, newly-registered classes are added to Avro's *global* trusted-class predicate,
- * composed together with Avro's own {@code DEFAULT} predicate so that the JDK-core allowlist and
- * the {@code -Dorg.apache.avro.SERIALIZABLE_CLASSES} / {@code SERIALIZABLE_PACKAGES} system
+ * composed together with the initially installed global predicate so that the JDK-core allowlist
+ * and the {@code -Dorg.apache.avro.SERIALIZABLE_CLASSES} / {@code SERIALIZABLE_PACKAGES} system
  * property support (which backs {@link
  * org.apache.beam.sdk.options.SdkHarnessOptions#getAvroSerializableClasses()}) keep working
  * unchanged.
@@ -58,9 +58,12 @@ public final class AvroClassSecurityCompat {
   private static volatile @Nullable Boolean available = null;
 
   // All classes Beam has asked to be trusted so far. Guarded by the class monitor; rebuilt into a
-  // fresh composite predicate (against Avro's DEFAULT) on every change, since
+  // fresh composite predicate (against the initial global predicate) on every change, since
   // ClassSecurityValidator.composite(...) takes a fixed snapshot rather than being additive.
   private static final Set<String> REGISTERED = new LinkedHashSet<>();
+  private static final Set<Class<?>> WALKED =
+      java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+  private static @org.checkerframework.checker.nullness.qual.Nullable Object initialPredicate;
 
   private AvroClassSecurityCompat() {}
 
@@ -69,8 +72,21 @@ public final class AvroClassSecurityCompat {
    * is present on the runtime classpath (Avro 1.12.2+). No-ops on older Avro, and never throws: a
    * reflection failure here must not break pipeline construction or execution.
    */
+  @SuppressWarnings("nullness") // ReflectData tolerates a null class loader
   static synchronized void trust(Class<?> type) {
+    if (!isAvailable() || WALKED.contains(type)) {
+      return;
+    }
+    // Top-level first, so that schema induction is allowed to load it.
     trustNames(java.util.Collections.singleton(type.getName()));
+    try {
+      trustSchema(new org.apache.avro.reflect.ReflectData(type.getClassLoader()).getSchema(type));
+      if (REGISTERED.contains(type.getName())) {
+        WALKED.add(type);
+      }
+    } catch (RuntimeException e) {
+      LOG.log(Level.WARNING, "Could not derive an Avro schema to trust types nested in " + type, e);
+    }
   }
 
   /**
@@ -110,22 +126,50 @@ public final class AvroClassSecurityCompat {
     String candidate = dotted;
     int lastDot = candidate.length();
     while (true) {
-      try {
-        Class.forName(candidate, false, AvroClassSecurityCompat.class.getClassLoader());
-        return candidate; // real binary name, matches what Avro will later validate against.
-      } catch (ClassNotFoundException e) {
-        lastDot = candidate.lastIndexOf('.', lastDot - 1);
-        if (lastDot < 0) {
-          return dotted; // couldn't resolve a real class; fall back to the dotted name.
-        }
-        candidate = candidate.substring(0, lastDot) + "$" + candidate.substring(lastDot + 1);
+      if (canLoad(candidate, Thread.currentThread().getContextClassLoader())
+          || canLoad(candidate, AvroClassSecurityCompat.class.getClassLoader())) {
+        return candidate;
       }
+      lastDot = candidate.lastIndexOf('.', lastDot - 1);
+      if (lastDot < 0) {
+        return dotted;
+      }
+      candidate = candidate.substring(0, lastDot) + "$" + candidate.substring(lastDot + 1);
+    }
+  }
+
+  private static boolean canLoad(
+      String name, @org.checkerframework.checker.nullness.qual.Nullable ClassLoader loader) {
+    if (loader == null) {
+      return false;
+    }
+    try {
+      Class.forName(name, false, loader);
+      return true;
+    } catch (ClassNotFoundException | LinkageError e) {
+      return false;
     }
   }
 
   private static void collectNames(Schema schema, Set<Schema> visiting, Set<String> out) {
     if (!visiting.add(schema)) {
       return; // guard against recursive schemas
+    }
+    for (String prop : new String[] {"java-class", "java-key-class", "java-element-class"}) {
+      String propClass = schema.getProp(prop);
+      if (propClass != null) {
+        out.add(propClass);
+      }
+    }
+    // Avro attaches these properties to STRING/ARRAY/MAP schemas for @Stringable-annotated
+    // types, custom Collection element types, and custom Map key types respectively; each is
+    // resolved independently via ClassUtils.forName and must be trusted the same as a
+    // RECORD/ENUM/FIXED's own name.
+    for (String prop : new String[] {"java-class", "java-key-class", "java-element-class"}) {
+      String propClass = schema.getProp(prop);
+      if (propClass != null) {
+        out.add(propClass);
+      }
     }
     switch (schema.getType()) {
       case RECORD:
@@ -160,18 +204,19 @@ public final class AvroClassSecurityCompat {
     if (!isAvailable()) {
       return;
     }
-    boolean changed = false;
+    Set<String> added = new LinkedHashSet<>();
     for (String name : names) {
       if (REGISTERED.add(name)) {
-        changed = true;
+        added.add(name);
       }
     }
-    if (!changed) {
+    if (added.isEmpty()) {
       return; // nothing new; avoid rebuilding/reinstalling the global predicate for nothing.
     }
     try {
       installComposite();
     } catch (ReflectiveOperationException | RuntimeException e) {
+      REGISTERED.removeAll(added);
       LOG.log(
           Level.WARNING,
           "Failed to register "
@@ -217,10 +262,13 @@ public final class AvroClassSecurityCompat {
     Method buildMethod = builderClass.getMethod("build");
     Object beamPredicate = buildMethod.invoke(builder);
 
-    // ClassSecurityPredicate defaultPredicate = ClassSecurityValidator.DEFAULT;
-    Object defaultPredicate = validatorClass.getField("DEFAULT").get(null);
+    // ClassSecurityPredicate initial = ClassSecurityValidator.getGlobal(); (first call only)
+    if (initialPredicate == null) {
+      initialPredicate = validatorClass.getMethod("getGlobal").invoke(null);
+    }
+    Object defaultPredicate = initialPredicate;
 
-    // ClassSecurityPredicate composite = ClassSecurityValidator.composite(DEFAULT, beamPredicate);
+    // ClassSecurityPredicate composite = ClassSecurityValidator.composite(initial, beamPredicate);
     Object predicateArray = Array.newInstance(predicateClass, 2);
     Array.set(predicateArray, 0, defaultPredicate);
     Array.set(predicateArray, 1, beamPredicate);
