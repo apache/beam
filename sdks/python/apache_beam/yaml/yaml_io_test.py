@@ -1359,6 +1359,21 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
       _ = beam.Pipeline() | yaml_io.read_from_csv(
           path, error_handling={'output': 'good'})
 
+  def test_read_csv_with_error_handling_filename_column_is_a_column(self):
+    path = self.write_file('input.csv', b'name,source\na,x\nb,y,extra\n')
+    p, result = self.read_with_errors(
+        'ReadFromCsv', path, extra_config='filename_column: source')
+    with p:
+      # The column is replaced with the file path, as without error_handling.
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a', source=path)]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['b,y,extra\n']),
+          label='CheckErrors')
+
   def test_read_csv_without_error_handling_fails(self):
     path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
     with self.assertRaises(Exception):

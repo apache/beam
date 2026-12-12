@@ -184,9 +184,16 @@ def read_from_csv(
           f'The file header {list(df.columns)} does not match {columns}.')
     return df
 
+  def header_columns(header):
+    try:
+      return list(
+          pd.read_csv(io.StringIO(header), sep=sep, comment=comment,
+                      nrows=0).columns)
+    except Exception:  # pylint: disable=broad-except
+      return []
+
   def parse_file(lines, proxy):
     dtypes = proxy.dtypes.to_dict()
-    dtypes.pop(filename_column, None)
     header = None
     for record in _split_csv_records(lines, sep, comment):
       if isinstance(record, _UndecodableLine):
@@ -196,6 +203,11 @@ def read_from_csv(
         continue
       if header is None:
         header = record
+        # The filename column is added after parsing. If the file already
+        # has a column with that name, it is parsed and then replaced, as
+        # ReadFromCsv does without error_handling.
+        if filename_column not in header_columns(header):
+          dtypes.pop(filename_column, None)
       else:
         yield record, functools.partial(parse_record, header, record, dtypes)
 
