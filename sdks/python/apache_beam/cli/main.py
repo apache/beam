@@ -29,7 +29,8 @@ pipeline (see `pipe_spec`) and runs it like `beam run`. `--dry-run` prints
 that pipeline instead, ready to save, edit and `beam run`.
 
 `beam sql` launches the interactive Apache Beam SQL shell (`BeamSqlLine`),
-caching shaded JARs in `~/.beam/cache/` compatibly with `scripts/beam-sql.sh`.
+caching Maven dependencies in `~/.beam/cache/` compatibly with
+`scripts/beam-sql.sh`. Use `--uber-jar` to build a self-contained JAR instead.
 
 On top of that, the CLI gives command-line users and scripts what they rely on:
 errors without tracebacks unless `--verbose` is given, documented exit codes,
@@ -113,10 +114,11 @@ examples:
 
 Without -e or -f, `beam sql` opens an interactive BeamSqlLine prompt.
 Built-in table types (`text` for CSV, `avro`, `datagen`, `bigquery`, `pubsub`,
-`bigtable`) work out of the box; pass `--io` to bundle optional connectors
+`bigtable`) work out of the box; pass `--io` to include optional connectors
 such as `parquet`, `kafka`, `iceberg`, or `delta` (`beam sql --list-ios`).
-Builds a shaded Beam SQL JAR once with Maven Wrapper and caches it in
+Resolves Maven dependencies once and caches the classpath in
 ~/.beam/cache/ (sharing the cache with scripts/beam-sql.sh). Requires Java 11+.
+Use --uber-jar to build and cache a self-contained JAR instead.
 Every other argument is passed through to BeamSqlLine.
 """ + _EXIT_CODES
 
@@ -216,7 +218,7 @@ def _build_parser():
       help='run Beam SQL queries or open the interactive SQL shell',
       description=(
           'Launch the Apache Beam SQL shell (BeamSqlLine) interactively, or '
-          'execute SQL statements with -e / -f, caching shaded JARs in '
+          'execute SQL statements with -e / -f, caching dependencies in '
           '~/.beam/cache/ compatibly with scripts/beam-sql.sh.'),
       epilog=_SQL_EPILOG,
       formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -250,6 +252,10 @@ def _build_parser():
       action='store_true',
       help='list available runners on Maven Central and exit')
   sql_parser.add_argument(
+      '--uber-jar',
+      action='store_true',
+      help='build a self-contained JAR instead of using a Maven classpath')
+  sql_parser.add_argument(
       '--debug',
       action='store_true',
       help='print Maven and Java commands as they run')
@@ -274,6 +280,7 @@ def _sql(args, sqlline_args):
         list_versions=args.list_versions,
         list_ios=args.list_ios,
         list_runners=args.list_runners,
+        uber_jar=args.uber_jar,
         debug=args.debug,
         sqlline_args=sqlline_args)
   except sql.SqlError as e:

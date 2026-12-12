@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-"""Integration tests for `beam sql` (`BeamSqlLine` + shaded IO connectors).
+"""Integration tests for `beam sql` (`BeamSqlLine` + resolved IO connectors).
 
 Skipped during normal offline unit-test runs unless `--test-pipeline-options`
 is provided (as in `sdks/python/test-suites/direct/common.gradle`'s
@@ -114,7 +114,7 @@ class SqlShellIT(unittest.TestCase):
               'query.sql',
           ])
         self.assertEqual(rc_f, 0)
-        self.assertIn('Using cached Beam SQL JAR:', cached_err.getvalue())
+        self.assertIn('Using cached Beam SQL classpath.', cached_err.getvalue())
     finally:
       os.chdir(old_cwd)
 

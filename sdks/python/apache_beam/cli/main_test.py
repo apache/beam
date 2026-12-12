@@ -697,8 +697,16 @@ class SqlCliTest(unittest.TestCase):
         list_versions=False,
         list_ios=False,
         list_runners=False,
+        uber_jar=False,
         debug=False,
         sqlline_args=['--help'])
+
+  def test_uber_jar_flag_is_consumed_before_forwarding_shell_arguments(self):
+    with mock.patch('apache_beam.cli.sql.run', return_value=0) as run:
+      code, _, _ = _run_cli(['sql', '--uber-jar', '-e', 'SELECT 1'])
+    self.assertEqual(code, cli.EXIT_OK)
+    self.assertTrue(run.call_args.kwargs['uber_jar'])
+    self.assertEqual(run.call_args.kwargs['sqlline_args'], ['-e', 'SELECT 1'])
 
   def test_maps_sql_error_to_cli_exit_code_without_traceback(self):
     with mock.patch('apache_beam.cli.sql.run',
