@@ -1163,6 +1163,35 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           equal_to(['"b,2\n', 'c,4,extra\n']),
           label='CheckErrors')
 
+  def test_read_csv_with_error_handling_unclosed_quote_before_quote(self):
+    path = self.write_file(
+        'input.csv',
+        b'name,count\n'
+        b'a,1\n'
+        b'"b,2\n'
+        b'c,3\n'
+        b'd,4\n'
+        b'e,"5"\n'
+        b'"f\ng",6\n')
+    # The unclosed quote should not take c and d with it, up to the
+    # quote on the e line. A real multi-line field (f, g) is still read.
+    p, result = self.read_with_errors('ReadFromCsv', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='c', count=3),
+              beam.Row(name='d', count=4),
+              beam.Row(name='e', count=5),
+              beam.Row(name='f\ng', count=6),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['"b,2\n']),
+          label='CheckErrors')
+
   def test_read_compressed_csv_with_error_handling(self):
     path = self.write_file(
         'input.csv.gz', gzip.compress(b'name,count\na,1\nb,2,extra\n'))

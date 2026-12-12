@@ -318,6 +318,10 @@ def _split_csv_records(lines, sep=',', comment=None):
   only the first line of that record is yielded as a record of its own,
   and reading starts again from the next line. So one bad quote does not
   take the rest of the file with it.
+
+  The same happens when a record that spans several lines has a different
+  number of fields than the first record (the header). So an unclosed
+  quote does not take the good records up to the next quote with it.
   """
   def feed(source, pending, at_end):
     for line in source:
@@ -328,14 +332,20 @@ def _split_csv_records(lines, sep=',', comment=None):
     at_end.append(True)
 
   lines = iter(lines)
+  num_fields = None
   while True:
     pending = []
     at_end = []
     try:
-      for _ in csv.reader(feed(lines, pending, at_end), delimiter=sep):
+      for row in csv.reader(feed(lines, pending, at_end), delimiter=sep):
         if at_end and pending:
           # The file ended inside a quoted field.
           break
+        if len(pending) > 1 and num_fields not in (None, len(row)):
+          # Most likely an unclosed quote that ended at a later quote.
+          break
+        if num_fields is None and row:
+          num_fields = len(row)
         yield ''.join(pending)
         pending.clear()
       else:
