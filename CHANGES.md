@@ -109,6 +109,7 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+* (Java) `ServerFactory.create` now listens on the host in the service descriptor. Java job servers, including Flink and Spark, listen on `localhost` by default. To accept remote connections or use published container ports, use fixed job and artifact ports and set `--job-host=0.0.0.0` ([#41006](https://github.com/apache/beam/pull/41006)).
 
 ### Package upgrades
 
