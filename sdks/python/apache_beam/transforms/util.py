@@ -126,6 +126,7 @@ T = TypeVar('T')
 U = TypeVar('U')
 
 RESHUFFLE_TYPEHINT_BREAKING_CHANGE_VERSION = "2.64.0"
+REIFY_TYPEHINT_BREAKING_CHANGE_VERSION = "2.80.0"
 
 
 class CoGroupByKey(PTransform):
@@ -2453,7 +2454,7 @@ class Reify(object):
       return pcoll | ParDo(self.add_timestamp_info)
 
   @typehints.with_input_types(T)
-  @typehints.with_output_types(T)
+  @typehints.with_output_types(Any)
   class Window(PTransform):
     """PTransform to convert an element in a PCollection into a tuple of
     (element, timestamp, window), wrapped in a TimestampedValue with it's
@@ -2464,10 +2465,16 @@ class Reify(object):
       yield TimestampedValue((element, timestamp, window), timestamp)
 
     def expand(self, pcoll):
-      return pcoll | ParDo(self.add_window_info)
+      if pcoll.pipeline.options.is_compat_version_prior_to(
+          REIFY_TYPEHINT_BREAKING_CHANGE_VERSION):
+        return pcoll | ParDo(self.add_window_info).with_output_types(Any)
+      return (
+          pcoll
+          | ParDo(self.add_window_info).with_input_types(T).with_output_types(
+              tuple[T, Timestamp, window.BoundedWindow]))
 
   @typehints.with_input_types(tuple[K, V])
-  @typehints.with_output_types(tuple[K, V])
+  @typehints.with_output_types(tuple[K, TimestampedValue])
   class TimestampInValue(PTransform):
     """PTransform to wrap the Value in a KV pair in a TimestampedValue with
     the element's associated timestamp."""
@@ -2480,7 +2487,7 @@ class Reify(object):
       return pcoll | ParDo(self.add_timestamp_info)
 
   @typehints.with_input_types(tuple[K, V])
-  @typehints.with_output_types(tuple[K, V])
+  @typehints.with_output_types(tuple[K, Any])
   class WindowInValue(PTransform):
     """PTransform to convert the Value in a KV pair into a tuple of
     (value, timestamp, window), with the whole element being wrapped inside a
@@ -2492,7 +2499,14 @@ class Reify(object):
       yield TimestampedValue((key, (value, timestamp, window)), timestamp)
 
     def expand(self, pcoll):
-      return pcoll | ParDo(self.add_window_info)
+      if pcoll.pipeline.options.is_compat_version_prior_to(
+          REIFY_TYPEHINT_BREAKING_CHANGE_VERSION):
+        return pcoll | ParDo(self.add_window_info).with_input_types(
+            tuple[K, V]).with_output_types(tuple[K, Any])
+      return (
+          pcoll | ParDo(self.add_window_info).with_input_types(
+              tuple[K, V]).with_output_types(
+                  tuple[K, tuple[V, Timestamp, window.BoundedWindow]]))
 
 
 class Regex(object):

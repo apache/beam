@@ -26,6 +26,7 @@ See additional runtime_type_check=True tests in ptransform_test.py.
 # ruff: noqa: UP006
 import os
 import tempfile
+import typing
 import unittest
 from typing import Iterable
 from typing import Tuple
@@ -37,6 +38,7 @@ from apache_beam.options.pipeline_options import TypeOptions
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.transforms.window import TimestampedValue
 from apache_beam.typehints import decorators
 from apache_beam.typehints import with_input_types
 from apache_beam.typehints import with_output_types
@@ -80,6 +82,21 @@ class MyDoFnBadAnnotation(MyDoFn):
   def process(self, element: int, *args, **kwargs) -> int:
     # Should raise an exception about return type not being iterable.
     return super().process()
+
+
+@typing.runtime_checkable
+class _HasName(typing.Protocol):
+  name: str
+
+
+class _Named:
+  def __init__(self, name):
+    self.name = name
+
+
+class _EmitNamed(beam.DoFn):
+  def process(self, element):
+    yield _Named(element)
 
 
 class RuntimeTypeCheckTest(unittest.TestCase):
@@ -133,6 +150,43 @@ class RuntimeTypeCheckTest(unittest.TestCase):
       dofn = MyDoFnBadAnnotation(f.name)
       with self.assertRaisesRegex(ValueError, r'int.*is not iterable'):
         _ = self.p | beam.Create([1, 2, 3]) | beam.ParDo(dofn)
+
+  def test_timestamped_value_output_checks_wrapped_value(self):
+    # Runners unwrap TimestampedValue, so the output hint applies to its value
+    # unless the hint itself accepts TimestampedValue.
+    def timestamped(e) -> Iterable[int]:
+      yield TimestampedValue(e, 0)
+
+    def timestamped_hint(e) -> Iterable[TimestampedValue]:
+      yield TimestampedValue(e, 0)
+
+    result = (
+        self.p
+        | 'Create' >> beam.Create([1, 2])
+        | 'Wrapped' >> beam.FlatMap(timestamped)
+        | 'Hinted' >> beam.FlatMap(timestamped_hint))
+    assert_that(result, equal_to([1, 2]))
+    self.p.run()
+
+    p = TestPipeline(
+        'FnApiRunner', options=PipelineOptions(runtime_type_check=True))
+    with self.assertRaisesRegex(Exception,
+                                r'output should be.*int.*received.*str'):
+      _ = p | beam.Create(['a']) | beam.FlatMap(timestamped)
+      p.run()
+
+  def test_runtime_checkable_protocol_with_attribute_members(self):
+    # issubclass() is not supported for protocols with non-method members, so
+    # an output hint like this must not break the TimestampedValue detection.
+    p = TestPipeline(
+        'FnApiRunner', options=PipelineOptions(runtime_type_check=True))
+    result = (
+        p
+        | beam.Create(['a', 'b'])
+        | beam.ParDo(_EmitNamed()).with_output_types(_HasName)
+        | beam.Map(lambda n: n.name))
+    assert_that(result, equal_to(['a', 'b']))
+    p.run()
 
 
 class PerformanceRuntimeTypeCheckTest(unittest.TestCase):
