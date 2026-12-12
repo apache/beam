@@ -295,6 +295,9 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
         return null; // no need to update schema ahead if table does not exist
       }
     } catch (IOException | InterruptedException e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       LOG.warn("Failed to get table {} with {}", tableReference, e.toString());
       throw new RuntimeException(e);
     }
@@ -355,6 +358,9 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
                   jobService.startLoadJob(jobRef, loadConfig, content, reservation);
                 }
               } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
                 LOG.warn("Schema update load job {} failed with {}", jobRef, e.toString());
                 throw new RuntimeException(e);
               }
@@ -370,6 +376,7 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
               try {
                 return jobService.pollJob(jobRef, BatchLoads.LOAD_JOB_POLL_MAX_RETRIES);
               } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
               }
             },
@@ -383,6 +390,9 @@ public class UpdateSchemaDestination<DestinationT extends @NonNull Object>
               try {
                 return jobService.getJob(jobRef);
               } catch (InterruptedException | IOException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
                 throw new RuntimeException(e);
               }
             },
