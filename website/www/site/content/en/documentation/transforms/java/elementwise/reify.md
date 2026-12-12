@@ -28,7 +28,10 @@ limitations under the License.
 Transforms for converting between explicit and implicit form of various Beam values.
 
 ## Examples
-See [BEAM-7702](https://issues.apache.org/jira/browse/BEAM-7702) for updates.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="java" path="SDK_JAVA_Reify" show="main_section" >}}
+{{< /playground >}}
 
 ## Related transforms
 * [WithTimestamps](/documentation/transforms/java/elementwise/withtimestamps)
