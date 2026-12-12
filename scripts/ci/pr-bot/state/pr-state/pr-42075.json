@@ -1,7 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "no-matching-label": "jrmccluskey"
+    "no-matching-label": "jrmccluskey",
+    "java": "reuvenlax"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
