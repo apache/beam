@@ -242,6 +242,21 @@ class MetricsTest(unittest.TestCase):
     self.assertEqual(
         res.metrics().query(names=['not_a_metric'])['counters'], [])
 
+    # Keyword values are added to the filter's existing values.
+    metric_results = res.metrics().query(
+        MetricsFilter().with_name('metrics_user_counter_element'),
+        names=['metrics_static_counter_element'])
+    self.assertEqual(
+        sorted(
+            result.key.metric.name
+            for result in metric_results['counters']),
+        ['metrics_static_counter_element', 'metrics_user_counter_element'])
+
+    # An empty iterable adds nothing.
+    self.assertEqual(
+        res.metrics().query(names=[])['counters'],
+        res.metrics().query()['counters'])
+
     # Verify user distribution counter.
     metric_results = res.metrics().query()
     matcher = MetricResultMatcher(

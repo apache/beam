@@ -336,7 +336,9 @@ class MetricResults(object):
         result.metrics().query(names=['empty_lines'])
         result.metrics().query(namespaces=['wordcount'], steps=['Split'])
 
-    Keyword arguments are combined with ``filter`` when both are given.
+    Each keyword is added to the corresponding field of ``filter``, as if
+    chained with ``with_names``, ``with_namespaces`` or ``with_steps``, so the
+    match widens rather than narrows. An empty iterable adds nothing.
 
     It should return a dictionary, with lists of each kind of metric, and
     each list contains the corresponding kind of MetricResult. Like so:
