@@ -22,6 +22,7 @@ import static java.util.Collections.singletonList;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -52,6 +53,7 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateRequest;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateResponse;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.BigEndianLongCoder;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
@@ -65,6 +67,7 @@ import org.apache.beam.sdk.coders.StructuredCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.MultimapState;
 import org.apache.beam.sdk.state.OrderedListState;
@@ -72,8 +75,11 @@ import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.transforms.Combine;
+import org.apache.beam.sdk.transforms.CombineWithContext;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.Materializations;
+import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
@@ -81,6 +87,7 @@ import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.transforms.windowing.WindowFn;
 import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
+import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.KV;
@@ -1213,6 +1220,170 @@ public class FnApiStateAccessorTest {
 
     supplier.reset();
     assertEquals(0, supplier.getL2CacheSize());
+  }
+
+  private static FnApiStateAccessor<String> createStringAccessor(
+      BeamFnStateClient client,
+      AtomicReference<String> instructionId,
+      AtomicReference<String> currentKey) {
+    return createAccessor(
+        StringUtf8Coder.of(),
+        GlobalWindow.Coder.INSTANCE,
+        client,
+        instructionId,
+        new AtomicReference<>(Collections.emptyList()),
+        Caches.noop(),
+        Caches.noop(),
+        Collections.emptyMap(),
+        currentKey,
+        new AtomicReference<>(GlobalWindow.INSTANCE));
+  }
+
+  @Test
+  public void testValueStateIntraBundleUpdatesNullAndReset() {
+    FakeBeamFnStateClient client =
+        new FakeBeamFnStateClient(StringUtf8Coder.of(), Collections.emptyMap());
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    FnApiStateAccessor<String> accessor =
+        createStringAccessor(client, instructionId, new AtomicReference<>("k1"));
+
+    StateSpec<ValueState<String>> spec = StateSpecs.value(StringUtf8Coder.of());
+    ValueState<String> state = accessor.bindValue("v", spec, StringUtf8Coder.of());
+    state.write("v1");
+    assertEquals("v1", state.read());
+    state.clear();
+    assertNull(state.read());
+    state.write("v2");
+    state.write("v3");
+    accessor.finalizeState();
+
+    instructionId.set("bundle-2");
+    assertEquals("v3", accessor.bindValue("v", spec, StringUtf8Coder.of()).read());
+    accessor.finalizeState();
+
+    // NullableCoder write(null) overrides an existing persisted value.
+    Coder<String> nullableCoder = NullableCoder.of(StringUtf8Coder.of());
+    StateSpec<ValueState<String>> nullableSpec = StateSpecs.value(nullableCoder);
+    instructionId.set("bundle-3");
+    accessor.bindValue("nv", nullableSpec, nullableCoder).write("non-null");
+    accessor.finalizeState();
+    instructionId.set("bundle-4");
+    ValueState<String> nullableState = accessor.bindValue("nv", nullableSpec, nullableCoder);
+    nullableState.write(null);
+    assertNull(nullableState.read());
+    accessor.finalizeState();
+    instructionId.set("bundle-5");
+    assertNull(accessor.bindValue("nv", nullableSpec, nullableCoder).read());
+    accessor.finalizeState();
+
+    // reset() discards uncommitted writes so the next bundle sees the last finalized value.
+    instructionId.set("bundle-6");
+    accessor.bindValue("v", spec, StringUtf8Coder.of()).write("uncommitted");
+    accessor.reset();
+    instructionId.set("bundle-7");
+    assertEquals("v3", accessor.bindValue("v", spec, StringUtf8Coder.of()).read());
+    accessor.finalizeState();
+  }
+
+  @Test
+  public void testCombiningStateAccumulationClearAndMultiAccumMerge() throws Exception {
+    Combine.BinaryCombineLongFn sumFn = Sum.ofLongs();
+    Coder<long[]> accumCoder = sumFn.getAccumulatorCoder(null, BigEndianLongCoder.of());
+    StateKey multiAccumKey =
+        StateKey.newBuilder()
+            .setBagUserState(
+                StateKey.BagUserState.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setUserStateId("multi")
+                    .setWindow(encodeValue(GlobalWindow.Coder.INSTANCE, GlobalWindow.INSTANCE))
+                    .setKey(encodeValue(StringUtf8Coder.of(), "k1")))
+            .build();
+    FakeBeamFnStateClient client =
+        new FakeBeamFnStateClient(
+            accumCoder, ImmutableMap.of(multiAccumKey, asList(new long[] {10L}, new long[] {20L})));
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    FnApiStateAccessor<String> accessor =
+        createStringAccessor(client, instructionId, new AtomicReference<>("k1"));
+
+    StateSpec<CombiningState<Long, long[], Long>> spec = StateSpecs.combining(accumCoder, sumFn);
+
+    // Empty state accumulates add() and addAccum() within a bundle and persists across bundles.
+    CombiningState<Long, long[], Long> sumState =
+        accessor.bindCombining("sum", spec, accumCoder, sumFn);
+    assertTrue(sumState.isEmpty().read());
+    assertEquals(Long.valueOf(0L), sumState.read());
+    sumState.add(3L);
+    sumState.add(4L);
+    sumState.addAccum(new long[] {5L});
+    assertFalse(sumState.isEmpty().read());
+    assertEquals(Long.valueOf(12L), sumState.read());
+    accessor.finalizeState();
+
+    instructionId.set("bundle-2");
+    assertEquals(Long.valueOf(12L), accessor.bindCombining("sum", spec, accumCoder, sumFn).read());
+    accessor.finalizeState();
+
+    // Multiple remote accumulators merge on read; clear() + add() replaces prior state.
+    instructionId.set("bundle-3");
+    CombiningState<Long, long[], Long> multiState =
+        accessor.bindCombining("multi", spec, accumCoder, sumFn);
+    assertEquals(Long.valueOf(30L), multiState.read());
+    multiState.add(5L);
+    accessor.finalizeState();
+
+    instructionId.set("bundle-4");
+    CombiningState<Long, long[], Long> replaced =
+        accessor.bindCombining("multi", spec, accumCoder, sumFn);
+    replaced.clear();
+    assertTrue(replaced.isEmpty().read());
+    replaced.add(7L);
+    accessor.finalizeState();
+
+    instructionId.set("bundle-5");
+    CombiningState<Long, long[], Long> cleared =
+        accessor.bindCombining("multi", spec, accumCoder, sumFn);
+    assertEquals(Long.valueOf(7L), cleared.read());
+    cleared.clear();
+    accessor.finalizeState();
+
+    instructionId.set("bundle-6");
+    CombiningState<Long, long[], Long> verifyEmpty =
+        accessor.bindCombining("multi", spec, accumCoder, sumFn);
+    assertTrue(verifyEmpty.isEmpty().read());
+    assertEquals(Long.valueOf(0L), verifyEmpty.read());
+    accessor.finalizeState();
+
+    // CombiningState with context persists across bundles.
+    CombineWithContext.CombineFnWithContext<Long, long[], Long> ctxSumFn =
+        CombineFnUtil.toFnWithContext(sumFn);
+    StateSpec<CombiningState<Long, long[], Long>> ctxSpec =
+        StateSpecs.combining(accumCoder, ctxSumFn);
+    instructionId.set("bundle-7");
+    accessor.bindCombiningWithContext("ctx", ctxSpec, accumCoder, ctxSumFn).add(11L);
+    accessor.finalizeState();
+
+    instructionId.set("bundle-8");
+    assertEquals(
+        Long.valueOf(11L),
+        accessor.bindCombiningWithContext("ctx", ctxSpec, accumCoder, ctxSumFn).read());
+    accessor.finalizeState();
+  }
+
+  @Test
+  public void testUserStateSeparatesSameIdAcrossStateKinds() {
+    FakeBeamFnStateClient client = new FakeBeamFnStateClient(Collections.emptyMap());
+    FnApiStateAccessor<String> accessor =
+        createStringAccessor(
+            client, new AtomicReference<>("bundle-1"), new AtomicReference<>("k1"));
+
+    BagState<String> bag = accessor.bindBag("shared", StateSpecs.bag(), StringUtf8Coder.of());
+    SetState<String> set = accessor.bindSet("shared", StateSpecs.set(), StringUtf8Coder.of());
+    OrderedListState<String> ordered =
+        accessor.bindOrderedList(
+            "shared", StateSpecs.orderedList(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertNotSame(bag, set);
+    assertNotSame(bag, ordered);
+    assertNotSame(set, ordered);
   }
 
   private StateKey multimapKeysStateKey() throws IOException {

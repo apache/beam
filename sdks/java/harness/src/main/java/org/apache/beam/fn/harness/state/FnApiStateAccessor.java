@@ -242,9 +242,101 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
+  private enum UserStateKind {
+    BAG,
+    MULTIMAP_KEYS,
+    ORDERED_LIST
+  }
+
+  private enum BufferStatus {
+    UNLOADED,
+    EMPTY,
+    PRESENT
+  }
+
+  private static final int MAX_RETAINED_CACHE_SIZE = 1024;
+
+  /**
+   * Lightweight bundle-local lookup key for user state objects within this {@link
+   * FnApiStateAccessor}. Because {@link #ptransformId} is fixed per accessor instance, {@code
+   * (kind, stateId, window, key)} is a 1-to-1 bijection with the corresponding {@link StateKey}
+   * user-state proto, avoiding per-element protobuf allocations on cache hits.
+   */
+  private static final class UserStateLookupKey {
+    private @Nullable UserStateKind kind;
+    private @Nullable String stateId;
+    private @Nullable ByteString window;
+    private @Nullable ByteString key;
+    private int hash;
+
+    UserStateLookupKey() {}
+
+    private UserStateLookupKey(
+        UserStateKind kind, String stateId, ByteString window, ByteString key, int hash) {
+      this.kind = kind;
+      this.stateId = stateId;
+      this.window = window;
+      this.key = key;
+      this.hash = hash;
+    }
+
+    static int computeHash(UserStateKind kind, String stateId, ByteString window, ByteString key) {
+      int h = kind.ordinal();
+      h = 31 * h + stateId.hashCode();
+      h = 31 * h + window.hashCode();
+      h = 31 * h + key.hashCode();
+      return h;
+    }
+
+    static UserStateLookupKey of(
+        UserStateKind kind, String stateId, ByteString window, ByteString key) {
+      return new UserStateLookupKey(
+          kind, stateId, window, key, computeHash(kind, stateId, window, key));
+    }
+
+    void set(UserStateKind kind, String stateId, ByteString window, ByteString key) {
+      this.kind = kind;
+      this.stateId = stateId;
+      this.window = window;
+      this.key = key;
+      this.hash = computeHash(kind, stateId, window, key);
+    }
+
+    void clear() {
+      this.kind = null;
+      this.stateId = null;
+      this.window = null;
+      this.key = null;
+      this.hash = 0;
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof UserStateLookupKey)) {
+        return false;
+      }
+      UserStateLookupKey other = (UserStateLookupKey) o;
+      return hash == other.hash
+          && kind == other.kind
+          && Objects.equals(stateId, other.stateId)
+          && Objects.equals(window, other.window)
+          && Objects.equals(key, other.key);
+    }
+  }
+
   private final PipelineOptions pipelineOptions;
   private final Set<String> runnerCapabilities;
-  private final Map<StateKey, Object> stateKeyObjectCache;
+  private Map<StateKey, Object> sideInputObjectCache;
+  private Map<UserStateLookupKey, Object> userStateObjectCache;
+  private final UserStateLookupKey userStateLookupKey;
   private final Map<TupleTag<?>, SideInputSpec> sideInputSpecMap;
   private final BeamFnStateClient beamFnStateClient;
   private final String ptransformId;
@@ -275,7 +367,9 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<BoundedWindow> windowCoder) {
     this.pipelineOptions = pipelineOptions;
     this.runnerCapabilities = runnerCapabilities;
-    this.stateKeyObjectCache = Maps.newHashMap();
+    this.sideInputObjectCache = Maps.newHashMap();
+    this.userStateObjectCache = Maps.newHashMap();
+    this.userStateLookupKey = new UserStateLookupKey();
     this.sideInputSpecMap = sideInputSpecMap;
     this.beamFnStateClient = beamFnStateClient;
     this.ptransformId = ptransformId;
@@ -353,7 +447,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 tag));
     }
     return (T)
-        stateKeyObjectCache.computeIfAbsent(
+        sideInputObjectCache.computeIfAbsent(
             cacheKeyBuilder.build(),
             key -> {
               switch (sideInputSpec.getAccessPattern()) {
@@ -406,97 +500,296 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return sideInputSpecMap.isEmpty();
   }
 
+  private @Nullable Object lookupUserState(
+      UserStateKind kind, String id, ByteString encodedWindow, ByteString encodedKey) {
+    userStateLookupKey.set(kind, id, encodedWindow, encodedKey);
+    return userStateObjectCache.get(userStateLookupKey);
+  }
+
+  private <T> T putUserState(
+      UserStateKind kind, String id, ByteString encodedWindow, ByteString encodedKey, T state) {
+    userStateObjectCache.put(UserStateLookupKey.of(kind, id, encodedWindow, encodedKey), state);
+    return state;
+  }
+
+  /**
+   * Bundle-local buffered {@link ValueState} that keeps the latest value in memory within a single
+   * bundle and flushes mutations once during {@link #finalizeState()}.
+   */
+  private static final class BufferedValueState<T> implements ValueState<T> {
+    private final BagUserState<T> impl;
+    private BufferStatus status = BufferStatus.UNLOADED;
+    private @Nullable T cachedValue;
+    private boolean dirty;
+    private boolean prefetched;
+
+    BufferedValueState(BagUserState<T> impl) {
+      this.impl = impl;
+    }
+
+    private void loadIfNeeded() {
+      if (status == BufferStatus.UNLOADED) {
+        Iterator<T> value = impl.get().iterator();
+        if (value.hasNext()) {
+          cachedValue = value.next();
+          status = BufferStatus.PRESENT;
+        } else {
+          cachedValue = null;
+          status = BufferStatus.EMPTY;
+        }
+      }
+    }
+
+    @Override
+    public void clear() {
+      status = BufferStatus.EMPTY;
+      cachedValue = null;
+      dirty = true;
+    }
+
+    @Override
+    public void write(T input) {
+      status = BufferStatus.PRESENT;
+      cachedValue = input;
+      dirty = true;
+    }
+
+    @Override
+    public T read() {
+      loadIfNeeded();
+      return status == BufferStatus.PRESENT ? cachedValue : null;
+    }
+
+    @Override
+    public ValueState<T> readLater() {
+      if (status == BufferStatus.UNLOADED && !prefetched) {
+        prefetched = true;
+        impl.get().prefetch();
+      }
+      return this;
+    }
+
+    void flushAndClose() throws Exception {
+      if (dirty) {
+        // write() does not read remote state first, so always clear before writing the new value.
+        impl.clear();
+        if (status == BufferStatus.PRESENT) {
+          impl.append(cachedValue);
+        }
+      }
+      impl.asyncClose();
+    }
+  }
+
+  /**
+   * Bundle-local buffered {@link CombiningState} that accumulates in memory within a single bundle
+   * and flushes once during {@link #finalizeState()}.
+   */
+  private static final class BufferedCombiningState<ElementT, AccumT, ResultT>
+      implements CombiningState<ElementT, AccumT, ResultT> {
+    private final BagUserState<AccumT> impl;
+    private final CombineFn<ElementT, AccumT, ResultT> combineFn;
+    private final ReadableState<Boolean> isEmptyState;
+    private BufferStatus status = BufferStatus.UNLOADED;
+    private @Nullable AccumT cachedAccum;
+    private boolean remoteHadValue;
+    private boolean cleared;
+    private boolean dirty;
+    private boolean prefetched;
+
+    BufferedCombiningState(
+        BagUserState<AccumT> impl, CombineFn<ElementT, AccumT, ResultT> combineFn) {
+      this.impl = impl;
+      this.combineFn = combineFn;
+      this.isEmptyState =
+          new ReadableState<Boolean>() {
+            @Override
+            public Boolean read() {
+              loadIfNeeded();
+              return status == BufferStatus.EMPTY;
+            }
+
+            @Override
+            public ReadableState<Boolean> readLater() {
+              BufferedCombiningState.this.readLater();
+              return this;
+            }
+          };
+    }
+
+    private void loadIfNeeded() {
+      if (status == BufferStatus.UNLOADED) {
+        Iterator<AccumT> iterator = impl.get().iterator();
+        if (iterator.hasNext()) {
+          AccumT first = iterator.next();
+          if (iterator.hasNext()) {
+            List<AccumT> all = new ArrayList<>();
+            all.add(first);
+            while (iterator.hasNext()) {
+              all.add(iterator.next());
+            }
+            cachedAccum = combineFn.mergeAccumulators(all);
+          } else {
+            cachedAccum = first;
+          }
+          remoteHadValue = true;
+          status = BufferStatus.PRESENT;
+        } else {
+          remoteHadValue = false;
+          status = BufferStatus.EMPTY;
+        }
+      }
+    }
+
+    @Override
+    public AccumT getAccum() {
+      loadIfNeeded();
+      if (status == BufferStatus.PRESENT) {
+        return cachedAccum;
+      }
+      return combineFn.createAccumulator();
+    }
+
+    @Override
+    public void addAccum(AccumT accum) {
+      loadIfNeeded();
+      if (status == BufferStatus.PRESENT) {
+        cachedAccum = combineFn.mergeAccumulators(ImmutableList.of(cachedAccum, accum));
+      } else {
+        cachedAccum = accum;
+      }
+      status = BufferStatus.PRESENT;
+      dirty = true;
+    }
+
+    @Override
+    public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
+      return combineFn.mergeAccumulators(accumulators);
+    }
+
+    @Override
+    public CombiningState<ElementT, AccumT, ResultT> readLater() {
+      if (status == BufferStatus.UNLOADED && !prefetched) {
+        prefetched = true;
+        impl.get().prefetch();
+      }
+      return this;
+    }
+
+    @Override
+    public ResultT read() {
+      loadIfNeeded();
+      if (status == BufferStatus.PRESENT) {
+        return combineFn.extractOutput(cachedAccum);
+      }
+      return combineFn.defaultValue();
+    }
+
+    @Override
+    public void add(ElementT value) {
+      loadIfNeeded();
+      AccumT base = (status == BufferStatus.PRESENT) ? cachedAccum : combineFn.createAccumulator();
+      cachedAccum = combineFn.addInput(base, value);
+      status = BufferStatus.PRESENT;
+      dirty = true;
+    }
+
+    @Override
+    public ReadableState<Boolean> isEmpty() {
+      return isEmptyState;
+    }
+
+    @Override
+    public void clear() {
+      status = BufferStatus.EMPTY;
+      cachedAccum = null;
+      cleared = true;
+      dirty = true;
+    }
+
+    void flushAndClose() throws Exception {
+      if (dirty) {
+        if (status == BufferStatus.EMPTY) {
+          impl.clear();
+        } else {
+          // Skip remote clear when appending to a remote bag already loaded as empty.
+          if (cleared || remoteHadValue) {
+            impl.clear();
+          }
+          impl.append(cachedAccum);
+        }
+      }
+      impl.asyncClose();
+    }
+  }
+
   @Override
   public <T> ValueState<T> bindValue(String id, StateSpec<ValueState<T>> spec, Coder<T> coder) {
-    return (ValueState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new ValueState<T>() {
-                  private final BagUserState<T> impl = createBagUserState(key, coder);
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-
-                  @Override
-                  public void write(T input) {
-                    impl.clear();
-                    impl.append(input);
-                  }
-
-                  @Override
-                  public T read() {
-                    Iterator<T> value = impl.get().iterator();
-                    if (value.hasNext()) {
-                      return value.next();
-                    } else {
-                      return null;
-                    }
-                  }
-
-                  @Override
-                  public ValueState<T> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-                };
-              }
-            });
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.BAG, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (ValueState<T>) cached;
+    }
+    StateKey key = createBagUserStateKey(id, encodedWindow, encodedKey);
+    BufferedValueState<T> state = new BufferedValueState<>(newBagUserState(key, coder));
+    stateFinalizers.add(state::flushAndClose);
+    return putUserState(UserStateKind.BAG, id, encodedWindow, encodedKey, state);
   }
 
   @Override
   public <T> BagState<T> bindBag(String id, StateSpec<BagState<T>> spec, Coder<T> elemCoder) {
-    return (BagState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.BAG, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (BagState<T>) cached;
+    }
+    StateKey key = createBagUserStateKey(id, encodedWindow, encodedKey);
+    return putUserState(
+        UserStateKind.BAG,
+        id,
+        encodedWindow,
+        encodedKey,
+        new BagState<T>() {
+          private final BagUserState<T> impl = createBagUserState(key, elemCoder);
+
+          @Override
+          public void add(T value) {
+            impl.append(value);
+          }
+
+          @Override
+          public ReadableState<Boolean> isEmpty() {
+            return new ReadableState<Boolean>() {
               @Override
-              public Object apply(StateKey key) {
-                return new BagState<T>() {
-                  private final BagUserState<T> impl = createBagUserState(key, elemCoder);
-
-                  @Override
-                  public void add(T value) {
-                    impl.append(value);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public @Nullable Boolean read() {
-                        return !impl.get().iterator().hasNext();
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public Iterable<T> read() {
-                    return observeIterable(impl.get(), elemCoder);
-                  }
-
-                  @Override
-                  public BagState<T> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-                };
+              public @Nullable Boolean read() {
+                return !impl.get().iterator().hasNext();
               }
-            });
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public Iterable<T> read() {
+            return observeIterable(impl.get(), elemCoder);
+          }
+
+          @Override
+          public BagState<T> readLater() {
+            impl.get().prefetch();
+            return this;
+          }
+
+          @Override
+          public void clear() {
+            impl.clear();
+          }
+        });
   }
 
   /**
@@ -515,86 +808,90 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   @Override
   public <T> SetState<T> bindSet(String id, StateSpec<SetState<T>> spec, Coder<T> elemCoder) {
-    return (SetState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.MULTIMAP_KEYS, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (SetState<T>) cached;
+    }
+    StateKey key = createMultimapKeysUserStateKey(id, encodedWindow, encodedKey);
+    return putUserState(
+        UserStateKind.MULTIMAP_KEYS,
+        id,
+        encodedWindow,
+        encodedKey,
+        new SetState<T>() {
+          private final MultimapUserState<T, Void> impl =
+              createMultimapUserState(key, elemCoder, VoidCoder.of());
+
+          @Override
+          public void clear() {
+            impl.clear();
+          }
+
+          @Override
+          public ReadableState<Boolean> contains(T t) {
+            return new ReadableState<Boolean>() {
               @Override
-              public Object apply(StateKey key) {
-                return new SetState<T>() {
-                  private final MultimapUserState<T, Void> impl =
-                      createMultimapUserState(key, elemCoder, VoidCoder.of());
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> contains(T t) {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public Boolean read() {
-                        return !Iterables.isEmpty(impl.get(t));
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.get(t).prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> addIfAbsent(T t) {
-                    boolean isEmpty = Iterables.isEmpty(impl.get(t));
-                    if (isEmpty) {
-                      impl.put(t, null);
-                    }
-                    return ReadableStates.immediate(isEmpty);
-                  }
-
-                  @Override
-                  public void remove(T t) {
-                    impl.remove(t);
-                  }
-
-                  @Override
-                  public void add(T value) {
-                    impl.remove(value);
-                    impl.put(value, null);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public Boolean read() {
-                        return Iterables.isEmpty(impl.keys());
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.keys().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public Iterable<T> read() {
-                    return observeIterable(impl.keys(), elemCoder);
-                  }
-
-                  @Override
-                  public SetState<T> readLater() {
-                    impl.keys().prefetch();
-                    return this;
-                  }
-                };
+              public Boolean read() {
+                return !Iterables.isEmpty(impl.get(t));
               }
-            });
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                impl.get(t).prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Boolean> addIfAbsent(T t) {
+            boolean isEmpty = Iterables.isEmpty(impl.get(t));
+            if (isEmpty) {
+              impl.put(t, null);
+            }
+            return ReadableStates.immediate(isEmpty);
+          }
+
+          @Override
+          public void remove(T t) {
+            impl.remove(t);
+          }
+
+          @Override
+          public void add(T value) {
+            impl.remove(value);
+            impl.put(value, null);
+          }
+
+          @Override
+          public ReadableState<Boolean> isEmpty() {
+            return new ReadableState<Boolean>() {
+              @Override
+              public Boolean read() {
+                return Iterables.isEmpty(impl.keys());
+              }
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                impl.keys().prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public Iterable<T> read() {
+            return observeIterable(impl.keys(), elemCoder);
+          }
+
+          @Override
+          public SetState<T> readLater() {
+            impl.keys().prefetch();
+            return this;
+          }
+        });
   }
 
   @Override
@@ -603,137 +900,138 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<MapState<KeyT, ValueT>> spec,
       Coder<KeyT> mapKeyCoder,
       Coder<ValueT> mapValueCoder) {
-    return (MapState<KeyT, ValueT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.MULTIMAP_KEYS, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (MapState<KeyT, ValueT>) cached;
+    }
+    StateKey key = createMultimapKeysUserStateKey(id, encodedWindow, encodedKey);
+    return putUserState(
+        UserStateKind.MULTIMAP_KEYS,
+        id,
+        encodedWindow,
+        encodedKey,
+        new MapState<KeyT, ValueT>() {
+          private final MultimapUserState<KeyT, ValueT> impl =
+              createMultimapUserState(key, mapKeyCoder, mapValueCoder);
+
+          @Override
+          public void clear() {
+            impl.clear();
+          }
+
+          @Override
+          public void put(KeyT key, ValueT value) {
+            impl.remove(key);
+            impl.put(key, value);
+          }
+
+          @Override
+          public ReadableState<ValueT> computeIfAbsent(
+              KeyT key, Function<? super KeyT, ? extends ValueT> mappingFunction) {
+            Iterable<ValueT> values = impl.get(key);
+            if (Iterables.isEmpty(values)) {
+              impl.put(key, mappingFunction.apply(key));
+            }
+            return ReadableStates.immediate(Iterables.getOnlyElement(values, null));
+          }
+
+          @Override
+          public void remove(KeyT key) {
+            impl.remove(key);
+          }
+
+          @Override
+          public ReadableState<ValueT> get(KeyT key) {
+            return getOrDefault(key, null);
+          }
+
+          @Override
+          public ReadableState<ValueT> getOrDefault(KeyT key, @Nullable ValueT defaultValue) {
+            return new ReadableState<ValueT>() {
               @Override
-              public Object apply(StateKey key) {
-                return new MapState<KeyT, ValueT>() {
-                  private final MultimapUserState<KeyT, ValueT> impl =
-                      createMultimapUserState(key, mapKeyCoder, mapValueCoder);
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-
-                  @Override
-                  public void put(KeyT key, ValueT value) {
-                    impl.remove(key);
-                    impl.put(key, value);
-                  }
-
-                  @Override
-                  public ReadableState<ValueT> computeIfAbsent(
-                      KeyT key, Function<? super KeyT, ? extends ValueT> mappingFunction) {
-                    Iterable<ValueT> values = impl.get(key);
-                    if (Iterables.isEmpty(values)) {
-                      impl.put(key, mappingFunction.apply(key));
-                    }
-                    return ReadableStates.immediate(Iterables.getOnlyElement(values, null));
-                  }
-
-                  @Override
-                  public void remove(KeyT key) {
-                    impl.remove(key);
-                  }
-
-                  @Override
-                  public ReadableState<ValueT> get(KeyT key) {
-                    return getOrDefault(key, null);
-                  }
-
-                  @Override
-                  public ReadableState<ValueT> getOrDefault(
-                      KeyT key, @Nullable ValueT defaultValue) {
-                    return new ReadableState<ValueT>() {
-                      @Override
-                      public @Nullable ValueT read() {
-                        Iterable<ValueT> values = impl.get(key);
-                        return Iterables.getOnlyElement(values, defaultValue);
-                      }
-
-                      @Override
-                      public ReadableState<ValueT> readLater() {
-                        impl.get(key).prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<KeyT>> keys() {
-                    return new ReadableState<Iterable<KeyT>>() {
-                      @Override
-                      public Iterable<KeyT> read() {
-                        return observeIterable(impl.keys(), mapKeyCoder);
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<KeyT>> readLater() {
-                        impl.keys().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<ValueT>> values() {
-                    return new ReadableState<Iterable<ValueT>>() {
-                      @Override
-                      public Iterable<ValueT> read() {
-                        return observeIterable(
-                            Iterables.transform(impl.keys(), key -> get(key).read()),
-                            mapValueCoder);
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<ValueT>> readLater() {
-                        entries().readLater();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> entries() {
-                    return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
-                      @Override
-                      public Iterable<Map.Entry<KeyT, ValueT>> read() {
-                        Iterable<KeyT> keys = impl.keys();
-                        return Iterables.transform(
-                            keys, key -> Maps.immutableEntry(key, get(key).read()));
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> readLater() {
-                        // Start prefetching the keys. We would need to block to start prefetching
-                        // the values.
-                        keys().readLater();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public Boolean read() {
-                        return Iterables.isEmpty(impl.keys());
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        keys().readLater();
-                        return this;
-                      }
-                    };
-                  }
-                };
+              public @Nullable ValueT read() {
+                Iterable<ValueT> values = impl.get(key);
+                return Iterables.getOnlyElement(values, defaultValue);
               }
-            });
+
+              @Override
+              public ReadableState<ValueT> readLater() {
+                impl.get(key).prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Iterable<KeyT>> keys() {
+            return new ReadableState<Iterable<KeyT>>() {
+              @Override
+              public Iterable<KeyT> read() {
+                return observeIterable(impl.keys(), mapKeyCoder);
+              }
+
+              @Override
+              public ReadableState<Iterable<KeyT>> readLater() {
+                impl.keys().prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Iterable<ValueT>> values() {
+            return new ReadableState<Iterable<ValueT>>() {
+              @Override
+              public Iterable<ValueT> read() {
+                return observeIterable(
+                    Iterables.transform(impl.keys(), key -> get(key).read()), mapValueCoder);
+              }
+
+              @Override
+              public ReadableState<Iterable<ValueT>> readLater() {
+                entries().readLater();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> entries() {
+            return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
+              @Override
+              public Iterable<Map.Entry<KeyT, ValueT>> read() {
+                Iterable<KeyT> keys = impl.keys();
+                return Iterables.transform(keys, key -> Maps.immutableEntry(key, get(key).read()));
+              }
+
+              @Override
+              public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> readLater() {
+                // Start prefetching the keys. We would need to block to start prefetching
+                // the values.
+                keys().readLater();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Boolean> isEmpty() {
+            return new ReadableState<Boolean>() {
+              @Override
+              public Boolean read() {
+                return Iterables.isEmpty(impl.keys());
+              }
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                keys().readLater();
+                return this;
+              }
+            };
+          }
+        });
   }
 
   @Override
@@ -742,188 +1040,193 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<MultimapState<KeyT, ValueT>> spec,
       Coder<KeyT> keyCoder,
       Coder<ValueT> valueCoder) {
-    return (MultimapState<KeyT, ValueT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.MULTIMAP_KEYS, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (MultimapState<KeyT, ValueT>) cached;
+    }
+    StateKey stateKey = createMultimapKeysUserStateKey(id, encodedWindow, encodedKey);
+    return putUserState(
+        UserStateKind.MULTIMAP_KEYS,
+        id,
+        encodedWindow,
+        encodedKey,
+        new MultimapState<KeyT, ValueT>() {
+          private final MultimapUserState<KeyT, ValueT> impl =
+              createMultimapUserState(stateKey, keyCoder, valueCoder);
+
+          @Override
+          public void put(KeyT key, ValueT value) {
+            impl.put(key, value);
+          }
+
+          @Override
+          public ReadableState<Iterable<ValueT>> get(KeyT key) {
+            return new ReadableState<Iterable<ValueT>>() {
               @Override
-              public Object apply(StateKey stateKey) {
-                return new MultimapState<KeyT, ValueT>() {
-                  private final MultimapUserState<KeyT, ValueT> impl =
-                      createMultimapUserState(stateKey, keyCoder, valueCoder);
-
-                  @Override
-                  public void put(KeyT key, ValueT value) {
-                    impl.put(key, value);
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<ValueT>> get(KeyT key) {
-                    return new ReadableState<Iterable<ValueT>>() {
-                      @Override
-                      public Iterable<ValueT> read() {
-                        return observeIterable(impl.get(key), valueCoder);
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<ValueT>> readLater() {
-                        impl.get(key).prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public void remove(KeyT key) {
-                    impl.remove(key);
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<KeyT>> keys() {
-                    return new ReadableState<Iterable<KeyT>>() {
-                      @Override
-                      public Iterable<KeyT> read() {
-                        return observeIterable(impl.keys(), keyCoder);
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<KeyT>> readLater() {
-                        impl.keys().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> entries() {
-                    return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
-                      @Override
-                      public Iterable<Map.Entry<KeyT, ValueT>> read() {
-                        return impl.entries();
-                      }
-
-                      @Override
-                      public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> readLater() {
-                        impl.entries().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> containsKey(KeyT key) {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public Boolean read() {
-                        return !Iterables.isEmpty(impl.get(key));
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.get(key).prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public Boolean read() {
-                        return Iterables.isEmpty(impl.keys());
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.keys().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-                };
+              public Iterable<ValueT> read() {
+                return observeIterable(impl.get(key), valueCoder);
               }
-            });
+
+              @Override
+              public ReadableState<Iterable<ValueT>> readLater() {
+                impl.get(key).prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public void remove(KeyT key) {
+            impl.remove(key);
+          }
+
+          @Override
+          public ReadableState<Iterable<KeyT>> keys() {
+            return new ReadableState<Iterable<KeyT>>() {
+              @Override
+              public Iterable<KeyT> read() {
+                return observeIterable(impl.keys(), keyCoder);
+              }
+
+              @Override
+              public ReadableState<Iterable<KeyT>> readLater() {
+                impl.keys().prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> entries() {
+            return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
+              @Override
+              public Iterable<Map.Entry<KeyT, ValueT>> read() {
+                return impl.entries();
+              }
+
+              @Override
+              public ReadableState<Iterable<Map.Entry<KeyT, ValueT>>> readLater() {
+                impl.entries().prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Boolean> containsKey(KeyT key) {
+            return new ReadableState<Boolean>() {
+              @Override
+              public Boolean read() {
+                return !Iterables.isEmpty(impl.get(key));
+              }
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                impl.get(key).prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public ReadableState<Boolean> isEmpty() {
+            return new ReadableState<Boolean>() {
+              @Override
+              public Boolean read() {
+                return Iterables.isEmpty(impl.keys());
+              }
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                impl.keys().prefetch();
+                return this;
+              }
+            };
+          }
+
+          @Override
+          public void clear() {
+            impl.clear();
+          }
+        });
   }
 
   @Override
   public <T> OrderedListState<T> bindOrderedList(
       String id, StateSpec<OrderedListState<T>> spec, Coder<T> elemCoder) {
-    return (OrderedListState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createOrderedListUserStateKey(id),
-            new Function<StateKey, Object>() {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.ORDERED_LIST, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (OrderedListState<T>) cached;
+    }
+    StateKey key = createOrderedListUserStateKey(id, encodedWindow, encodedKey);
+    return putUserState(
+        UserStateKind.ORDERED_LIST,
+        id,
+        encodedWindow,
+        encodedKey,
+        new OrderedListState<T>() {
+          private final OrderedListUserState<T> impl = createOrderedListUserState(key, elemCoder);
+          private final TimestampedValueCoder<T> timestampedValueCoder =
+              TimestampedValueCoder.of(elemCoder);
+
+          @Override
+          public void clear() {
+            impl.clear();
+          }
+
+          @Override
+          public void add(TimestampedValue<T> value) {
+            impl.add(value);
+          }
+
+          @Override
+          public ReadableState<Boolean> isEmpty() {
+            return new ReadableState<Boolean>() {
               @Override
-              public Object apply(StateKey key) {
-                return new OrderedListState<T>() {
-                  private final OrderedListUserState<T> impl =
-                      createOrderedListUserState(key, elemCoder);
-                  private final TimestampedValueCoder<T> timestampedValueCoder =
-                      TimestampedValueCoder.of(elemCoder);
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-
-                  @Override
-                  public void add(TimestampedValue<T> value) {
-                    impl.add(value);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public @Nullable Boolean read() {
-                        return !impl.read().iterator().hasNext();
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Nullable
-                  @Override
-                  public Iterable<TimestampedValue<T>> read() {
-                    return readRange(
-                        Instant.ofEpochMilli(Long.MIN_VALUE), Instant.ofEpochMilli(Long.MAX_VALUE));
-                  }
-
-                  @Override
-                  public GroupingState<TimestampedValue<T>, Iterable<TimestampedValue<T>>>
-                      readLater() {
-                    return this;
-                  }
-
-                  @Override
-                  public Iterable<TimestampedValue<T>> readRange(
-                      Instant minTimestamp, Instant limitTimestamp) {
-                    return observeIterable(
-                        impl.readRange(minTimestamp, limitTimestamp), timestampedValueCoder);
-                  }
-
-                  @Override
-                  public void clearRange(Instant minTimestamp, Instant limitTimestamp) {
-                    impl.clearRange(minTimestamp, limitTimestamp);
-                  }
-
-                  @Override
-                  public OrderedListState<T> readRangeLater(
-                      Instant minTimestamp, Instant limitTimestamp) {
-                    return this;
-                  }
-                };
+              public @Nullable Boolean read() {
+                return !impl.read().iterator().hasNext();
               }
-            });
+
+              @Override
+              public ReadableState<Boolean> readLater() {
+                return this;
+              }
+            };
+          }
+
+          @Nullable
+          @Override
+          public Iterable<TimestampedValue<T>> read() {
+            return readRange(
+                Instant.ofEpochMilli(Long.MIN_VALUE), Instant.ofEpochMilli(Long.MAX_VALUE));
+          }
+
+          @Override
+          public GroupingState<TimestampedValue<T>, Iterable<TimestampedValue<T>>> readLater() {
+            return this;
+          }
+
+          @Override
+          public Iterable<TimestampedValue<T>> readRange(
+              Instant minTimestamp, Instant limitTimestamp) {
+            return observeIterable(
+                impl.readRange(minTimestamp, limitTimestamp), timestampedValueCoder);
+          }
+
+          @Override
+          public void clearRange(Instant minTimestamp, Instant limitTimestamp) {
+            impl.clearRange(minTimestamp, limitTimestamp);
+          }
+
+          @Override
+          public OrderedListState<T> readRangeLater(Instant minTimestamp, Instant limitTimestamp) {
+            return this;
+          }
+        });
   }
 
   @Override
@@ -932,90 +1235,19 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<CombiningState<ElementT, AccumT, ResultT>> spec,
       Coder<AccumT> accumCoder,
       CombineFn<ElementT, AccumT, ResultT> combineFn) {
-    return (CombiningState<ElementT, AccumT, ResultT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                // TODO: Support squashing accumulators depending on whether we know of all
-                // remote accumulators and local accumulators or just local accumulators.
-                return new CombiningState<ElementT, AccumT, ResultT>() {
-                  private final BagUserState<AccumT> impl = createBagUserState(key, accumCoder);
-
-                  @Override
-                  public AccumT getAccum() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return iterator.next();
-                    }
-                    return combineFn.createAccumulator();
-                  }
-
-                  @Override
-                  public void addAccum(AccumT accum) {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-
-                    // Only merge if there was a prior value
-                    if (iterator.hasNext()) {
-                      accum = combineFn.mergeAccumulators(ImmutableList.of(iterator.next(), accum));
-                      // Since there was a prior value, we need to clear.
-                      impl.clear();
-                    }
-
-                    impl.append(accum);
-                  }
-
-                  @Override
-                  public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
-                    return combineFn.mergeAccumulators(accumulators);
-                  }
-
-                  @Override
-                  public CombiningState<ElementT, AccumT, ResultT> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-
-                  @Override
-                  public ResultT read() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return combineFn.extractOutput(iterator.next());
-                    }
-                    return combineFn.defaultValue();
-                  }
-
-                  @Override
-                  public void add(ElementT value) {
-                    AccumT newAccumulator = combineFn.addInput(getAccum(), value);
-                    impl.clear();
-                    impl.append(newAccumulator);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public @Nullable Boolean read() {
-                        return !impl.get().iterator().hasNext();
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.get().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-                };
-              }
-            });
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.BAG, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (CombiningState<ElementT, AccumT, ResultT>) cached;
+    }
+    StateKey key = createBagUserStateKey(id, encodedWindow, encodedKey);
+    // TODO: Support squashing accumulators depending on whether we know of all
+    // remote accumulators and local accumulators or just local accumulators.
+    BufferedCombiningState<ElementT, AccumT, ResultT> state =
+        new BufferedCombiningState<>(newBagUserState(key, accumCoder), combineFn);
+    stateFinalizers.add(state::flushAndClose);
+    return putUserState(UserStateKind.BAG, id, encodedWindow, encodedKey, state);
   }
 
   @Override
@@ -1025,32 +1257,34 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
           StateSpec<CombiningState<ElementT, AccumT, ResultT>> spec,
           Coder<AccumT> accumCoder,
           CombineFnWithContext<ElementT, AccumT, ResultT> combineFn) {
-    return (CombiningState<ElementT, AccumT, ResultT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            key ->
-                bindCombining(
-                    id,
-                    spec,
-                    accumCoder,
-                    CombineFnUtil.bindContext(
-                        combineFn,
-                        new StateContext<BoundedWindow>() {
-                          @Override
-                          public PipelineOptions getPipelineOptions() {
-                            return pipelineOptions;
-                          }
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupUserState(UserStateKind.BAG, id, encodedWindow, encodedKey);
+    if (cached != null) {
+      return (CombiningState<ElementT, AccumT, ResultT>) cached;
+    }
+    return bindCombining(
+        id,
+        spec,
+        accumCoder,
+        CombineFnUtil.bindContext(
+            combineFn,
+            new StateContext<BoundedWindow>() {
+              @Override
+              public PipelineOptions getPipelineOptions() {
+                return pipelineOptions;
+              }
 
-                          @Override
-                          public <T> T sideInput(PCollectionView<T> view) {
-                            return get(view, currentWindowSupplier.get());
-                          }
+              @Override
+              public <T> T sideInput(PCollectionView<T> view) {
+                return get(view, currentWindowSupplier.get());
+              }
 
-                          @Override
-                          public BoundedWindow window() {
-                            return currentWindowSupplier.get();
-                          }
-                        })));
+              @Override
+              public BoundedWindow window() {
+                return currentWindowSupplier.get();
+              }
+            }));
   }
 
   /**
@@ -1177,14 +1411,18 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return Caches.subCache(bundleCache.get(), stateKey);
   }
 
+  /** Creates a {@link BagUserState} without registering a finalizer; caller owns closing it. */
+  private <T> BagUserState<T> newBagUserState(StateKey stateKey, Coder<T> valueCoder) {
+    return new BagUserState<>(
+        getCacheFor(stateKey),
+        beamFnStateClient,
+        processBundleInstructionId.get(),
+        stateKey,
+        valueCoder);
+  }
+
   private <T> BagUserState<T> createBagUserState(StateKey stateKey, Coder<T> valueCoder) {
-    BagUserState<T> rval =
-        new BagUserState<>(
-            getCacheFor(stateKey),
-            beamFnStateClient,
-            processBundleInstructionId.get(),
-            stateKey,
-            valueCoder);
+    BagUserState<T> rval = newBagUserState(stateKey, valueCoder);
     stateFinalizers.add(rval::asyncClose);
     return rval;
   }
@@ -1246,12 +1484,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private StateKey createBagUserStateKey(String stateId) {
+  private StateKey createBagUserStateKey(
+      String stateId, ByteString encodedWindow, ByteString encodedKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getBagUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1282,12 +1521,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private StateKey createMultimapKeysUserStateKey(String stateId) {
+  private StateKey createMultimapKeysUserStateKey(
+      String stateId, ByteString encodedWindow, ByteString encodedKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getMultimapKeysUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1317,12 +1557,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private StateKey createOrderedListUserStateKey(String stateId) {
+  private StateKey createOrderedListUserStateKey(
+      String stateId, ByteString encodedWindow, ByteString encodedKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getOrderedListUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1340,14 +1581,32 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     } catch (Exception e) {
       throw new IllegalStateException(e);
     } finally {
-      stateFinalizers.clear();
-      stateKeyObjectCache.clear();
-      if (encodedCurrentKeySupplier != null) {
-        encodedCurrentKeySupplier.reset();
-      }
-      if (encodedCurrentWindowSupplier != null) {
-        encodedCurrentWindowSupplier.reset();
-      }
+      reset();
+    }
+  }
+
+  /**
+   * Clears all bundle-local state without flushing pending mutations. Safe to invoke between
+   * bundles or after bundle teardown/reset.
+   */
+  public void reset() {
+    stateFinalizers.clear();
+    if (sideInputObjectCache.size() > MAX_RETAINED_CACHE_SIZE) {
+      sideInputObjectCache = Maps.newHashMap();
+    } else {
+      sideInputObjectCache.clear();
+    }
+    if (userStateObjectCache.size() > MAX_RETAINED_CACHE_SIZE) {
+      userStateObjectCache = Maps.newHashMap();
+    } else {
+      userStateObjectCache.clear();
+    }
+    userStateLookupKey.clear();
+    if (encodedCurrentKeySupplier != null) {
+      encodedCurrentKeySupplier.reset();
+    }
+    if (encodedCurrentWindowSupplier != null) {
+      encodedCurrentWindowSupplier.reset();
     }
   }
 }
