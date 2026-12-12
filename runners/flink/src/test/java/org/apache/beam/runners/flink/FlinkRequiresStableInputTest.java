@@ -52,7 +52,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.util.FilePatternMatchingShardedFile;
@@ -213,9 +212,6 @@ public class FlinkRequiresStableInputTest {
         .apply(
             "Single-PairWithRandomKey",
             MapElements.via(new RequiresStableInputIT.PairWithRandomKeyFn()))
-        // need Reshuffle due to https://github.com/apache/beam/issues/24655
-        // can be removed once fixed
-        .apply(Reshuffle.of())
         .apply(
             "Single-MakeSideEffectAndThenFail",
             ParDo.of(
@@ -225,9 +221,6 @@ public class FlinkRequiresStableInputTest {
         .apply(
             "Multi-PairWithRandomKey",
             MapElements.via(new RequiresStableInputIT.PairWithRandomKeyFn()))
-        // need Reshuffle due to https://github.com/apache/beam/issues/24655
-        // can be removed once fixed
-        .apply(Reshuffle.of())
         .apply(
             "Multi-MakeSideEffectAndThenFail",
             ParDo.of(

@@ -61,7 +61,16 @@ public interface FlinkPortablePipelineTranslator<
 
   Set<String> knownUrns();
 
-  default RunnerApi.Pipeline prepareForTranslation(RunnerApi.Pipeline pipeline) {
+  /**
+   * Returns true if this translator buffers the input of stages that require stable input. Fusion
+   * is only broken before ParDos that require stable input if this is true.
+   */
+  default boolean supportsStableInput() {
+    return true;
+  }
+
+  default RunnerApi.Pipeline prepareForTranslation(
+      RunnerApi.Pipeline pipeline, FlinkPipelineOptions options) {
     // Expand any splittable ParDos within the graph to enable sizing and splitting of bundles.
     RunnerApi.Pipeline pipelineWithSdfExpanded =
         ProtoOverrides.updateTransform(
@@ -79,7 +88,10 @@ public interface FlinkPortablePipelineTranslator<
         trimmedPipeline.getComponents().getTransformsMap().values().stream()
                 .anyMatch(proto -> ExecutableStage.URN.equals(proto.getSpec().getUrn()))
             ? trimmedPipeline
-            : GreedyPipelineFuser.fuse(trimmedPipeline).toPipeline();
+            : GreedyPipelineFuser.fuse(
+                    trimmedPipeline,
+                    supportsStableInput() && options.getBreakFusionBeforeStableInput())
+                .toPipeline();
 
     return fusedPipeline;
   }

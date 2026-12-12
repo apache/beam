@@ -307,6 +307,75 @@ public class GreedyStageFuserTest {
   }
 
   @Test
+  public void materializesWithStableInputConsumerWhenBreakingBeforeStableInput() {
+    // (impulse.out) -> parDo -> (parDo.out)
+    // (parDo.out) -> stable -> stable.out
+    // stable requires stable input, which prevents it from fusing with an upstream ParDo
+    PTransform parDoTransform =
+        PTransform.newBuilder()
+            .putInputs("input", "impulse.out")
+            .putOutputs("output", "parDo.out")
+            .setSpec(
+                FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                    .setPayload(
+                        ParDoPayload.newBuilder()
+                            .setDoFn(FunctionSpec.newBuilder())
+                            .build()
+                            .toByteString()))
+            .setEnvironmentId("common")
+            .build();
+    PTransform stableTransform =
+        PTransform.newBuilder()
+            .putInputs("input", "parDo.out")
+            .putOutputs("output", "stable.out")
+            .setSpec(
+                FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                    .setPayload(
+                        ParDoPayload.newBuilder()
+                            .setDoFn(FunctionSpec.newBuilder())
+                            .setRequiresStableInput(true)
+                            .build()
+                            .toByteString()))
+            .setEnvironmentId("common")
+            .build();
+
+    QueryablePipeline p =
+        QueryablePipeline.forPrimitivesIn(
+            partialComponents.toBuilder()
+                .putTransforms("parDo", parDoTransform)
+                .putPcollections(
+                    "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
+                .putTransforms("stable", stableTransform)
+                .putPcollections(
+                    "stable.out", PCollection.newBuilder().setUniqueName("stable.out").build())
+                .putEnvironments("common", Environments.createDockerEnvironment("common"))
+                .build());
+    Set<PTransformNode> initialNodes =
+        ImmutableSet.of(PipelineNode.pTransform("parDo", parDoTransform));
+
+    ExecutableStage withBreak =
+        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes, true);
+    assertThat(
+        withBreak.getOutputPCollections(),
+        contains(
+            PipelineNode.pCollection(
+                "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())));
+    assertThat(withBreak, hasSubtransforms("parDo"));
+
+    ExecutableStage withoutBreak =
+        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes, false);
+    assertThat(withoutBreak.getOutputPCollections(), emptyIterable());
+    assertThat(withoutBreak, hasSubtransforms("parDo", "stable"));
+
+    ExecutableStage defaultFusion =
+        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes);
+    assertThat(defaultFusion.getOutputPCollections(), emptyIterable());
+    assertThat(defaultFusion, hasSubtransforms("parDo", "stable"));
+  }
+
+  @Test
   public void materializesWithConsumerWithTimer() {
     // (impulse.out) -> parDo -> (parDo.out)
     // (parDo.out) -> timer -> timer.out

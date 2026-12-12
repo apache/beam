@@ -104,7 +104,7 @@ public class FlinkPipelineRunner implements PortablePipelineRunner {
     FlinkPortablePipelineTranslator.Executor executor =
         translator.translate(
             translator.createTranslationContext(jobInfo, pipelineOptions, confDir, filesToStage),
-            translator.prepareForTranslation(pipeline));
+            translator.prepareForTranslation(pipeline, pipelineOptions));
     final JobExecutionResult result = executor.execute(pipelineOptions.getJobName());
 
     return createPortablePipelineResult(result, pipelineOptions);

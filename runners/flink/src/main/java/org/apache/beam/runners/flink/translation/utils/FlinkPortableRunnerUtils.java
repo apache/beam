@@ -54,7 +54,8 @@ public class FlinkPortableRunnerUtils {
   }
 
   public static boolean requiresStableInput(RunnerApi.ExecutableStagePayload payload) {
-
+    // Only plain ParDos are checked. The expanded steps of a splittable ParDo that requires stable
+    // input do not enable buffering.
     return payload.getComponents().getTransformsMap().values().stream()
         .filter(t -> t.getSpec().getUrn().equals(PTransformTranslation.PAR_DO_TRANSFORM_URN))
         .anyMatch(

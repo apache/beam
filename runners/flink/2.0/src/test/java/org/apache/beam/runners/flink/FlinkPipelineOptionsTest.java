@@ -103,6 +103,7 @@ public class FlinkPipelineOptionsTest {
     assertThat(options.isStreaming(), is(false));
     assertThat(options.getMaxBundleSize(), is(5000L));
     assertThat(options.getMaxBundleTimeMills(), is(10000L));
+    assertThat(options.getBreakFusionBeforeStableInput(), is(true));
 
     // In streaming mode bundle size and bundle time are shorter
     FlinkPipelineOptions optionsStreaming = FlinkPipelineOptions.defaults();

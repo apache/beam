@@ -419,6 +419,22 @@ public interface FlinkPipelineOptions
   void setEnableStableInputDrain(Boolean enableStableInputDrain);
 
   @Description(
+      "Portable pipelines run with the streaming (DataStream) translator only; it has no effect on "
+          + "the DataSet batch translator. If true, a ParDo that requires stable input "
+          + "(@RequiresStableInput) always starts its own fused stage: it is not fused behind the "
+          + "transforms that produce its input, and it does not share a stage with other consumers "
+          + "of that input. This makes the stable input buffering apply to the ParDo's own input. "
+          + "Disabling it restores the earlier fusion, where a non-deterministic transform fused "
+          + "before a stable ParDo can produce different elements when the stage is retried. "
+          + "Changing this setting changes the stage layout, which may affect restoring from a "
+          + "savepoint. To disable it, pass --breakFusionBeforeStableInput=false from Java, or the "
+          + "bare flag --break_fusion_before_stable_input from Python.")
+  @Default.Boolean(true)
+  Boolean getBreakFusionBeforeStableInput();
+
+  void setBreakFusionBeforeStableInput(Boolean breakFusionBeforeStableInput);
+
+  @Description(
       "Set a slot sharing group for all bounded sources. This is required when using Datastream to have the same scheduling behaviour as the Dataset API.")
   @Default.Boolean(true)
   Boolean getForceSlotSharingGroup();

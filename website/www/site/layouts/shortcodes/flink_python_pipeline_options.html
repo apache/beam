@@ -38,6 +38,11 @@ Should be called before running the tests.
   <td></td>
 </tr>
 <tr>
+  <td><code>break_fusion_before_stable_input</code></td>
+  <td>Portable pipelines run with the streaming (DataStream) translator only; it has no effect on the DataSet batch translator. If true, a ParDo that requires stable input (@RequiresStableInput) always starts its own fused stage: it is not fused behind the transforms that produce its input, and it does not share a stage with other consumers of that input. This makes the stable input buffering apply to the ParDo's own input. Disabling it restores the earlier fusion, where a non-deterministic transform fused before a stable ParDo can produce different elements when the stage is retried. Changing this setting changes the stage layout, which may affect restoring from a savepoint. To disable it, pass --breakFusionBeforeStableInput=false from Java, or the bare flag --break_fusion_before_stable_input from Python.</td>
+  <td>Default: <code>true</code></td>
+</tr>
+<tr>
   <td><code>checkpoint_timeout_millis</code></td>
   <td>The maximum time in milliseconds that a checkpoint may take before being discarded.</td>
   <td>Default: <code>-1</code></td>

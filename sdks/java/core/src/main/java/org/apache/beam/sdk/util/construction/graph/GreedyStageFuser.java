@@ -68,6 +68,19 @@ public class GreedyStageFuser {
       QueryablePipeline pipeline,
       PipelineNode.PCollectionNode inputPCollection,
       Set<PipelineNode.PTransformNode> initialNodes) {
+    return forGrpcPortRead(pipeline, inputPCollection, initialNodes, false);
+  }
+
+  /**
+   * Like {@link #forGrpcPortRead(QueryablePipeline, PipelineNode.PCollectionNode, Set)}. If {@code
+   * breakBeforeStableInput} is true, a ParDo that requires stable input is never fused into this
+   * stage beyond the initial nodes.
+   */
+  public static ExecutableStage forGrpcPortRead(
+      QueryablePipeline pipeline,
+      PipelineNode.PCollectionNode inputPCollection,
+      Set<PipelineNode.PTransformNode> initialNodes,
+      boolean breakBeforeStableInput) {
     checkArgument(
         !initialNodes.isEmpty(),
         "%s must contain at least one %s.",
@@ -107,7 +120,7 @@ public class GreedyStageFuser {
         continue;
       }
       PCollectionFusibility fusibility =
-          canFuse(pipeline, candidate, environment, fusedCollections);
+          canFuse(pipeline, candidate, environment, fusedCollections, breakBeforeStableInput);
       switch (fusibility) {
         case MATERIALIZE:
           materializedPCollections.add(candidate);
@@ -171,11 +184,17 @@ public class GreedyStageFuser {
       QueryablePipeline pipeline,
       PipelineNode.PCollectionNode candidate,
       Environment environment,
-      Set<PipelineNode.PCollectionNode> fusedPCollections) {
+      Set<PipelineNode.PCollectionNode> fusedPCollections,
+      boolean breakBeforeStableInput) {
     for (PipelineNode.PTransformNode consumer : pipeline.getPerElementConsumers(candidate)) {
       if (anyInputsSideInputs(consumer, pipeline)
           || !GreedyPCollectionFusers.canFuse(
-              consumer, environment, candidate, fusedPCollections, pipeline)) {
+              consumer,
+              environment,
+              candidate,
+              fusedPCollections,
+              pipeline,
+              breakBeforeStableInput)) {
         // Some of the consumers can't be fused into this subgraph, so the PCollection has to be
         // materialized.
         // TODO: Potentially, some of the consumers can be fused back into this stage later

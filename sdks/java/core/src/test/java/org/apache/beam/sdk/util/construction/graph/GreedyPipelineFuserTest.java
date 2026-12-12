@@ -29,6 +29,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
@@ -1357,5 +1358,373 @@ public class GreedyPipelineFuserTest {
                         .stream())
             .collect(Collectors.toList()),
         containsInAnyOrder(read1Output.getUniqueName(), read2Output.getUniqueName()));
+  }
+
+  private static final ParDoPayload PLAIN_PAYLOAD =
+      ParDoPayload.newBuilder().setDoFn(FunctionSpec.newBuilder()).build();
+  private static final ParDoPayload STABLE_PAYLOAD =
+      ParDoPayload.newBuilder()
+          .setDoFn(FunctionSpec.newBuilder())
+          .setRequiresStableInput(true)
+          .build();
+
+  private static PTransform pyTransform(
+      String name, String urn, String input, String output, ParDoPayload payload) {
+    return PTransform.newBuilder()
+        .setUniqueName(name)
+        .putInputs("input", input)
+        .putOutputs("output", output)
+        .setSpec(FunctionSpec.newBuilder().setUrn(urn).setPayload(payload.toByteString()))
+        .setEnvironmentId("py")
+        .build();
+  }
+
+  private static PTransform pyParDo(
+      String name, String input, String output, ParDoPayload payload) {
+    return pyTransform(name, PTransformTranslation.PAR_DO_TRANSFORM_URN, input, output, payload);
+  }
+
+  /** Components with impulse -> read -> (read.out), where read is a ParDo in "py". */
+  private Components.Builder withRead() {
+    return partialComponents.toBuilder()
+        .putTransforms("read", pyParDo("Read", "impulse.out", "read.out", PLAIN_PAYLOAD))
+        .putPcollections("read.out", pc("read.out"));
+  }
+
+  private static Pipeline pipelineRequiringStableInput(
+      Components components, String... otherRequirements) {
+    return Pipeline.newBuilder()
+        .setComponents(components)
+        .addRequirements(ParDoTranslation.REQUIRES_STABLE_INPUT_URN)
+        .addAllRequirements(Arrays.asList(otherRequirements))
+        .build();
+  }
+
+  /** Describes each stage by its input, transforms and outputs, for comparing two fusions. */
+  private static Set<String> stageLayout(FusedPipeline fused) {
+    return fused.getFusedStages().stream()
+        .map(
+            stage ->
+                stage.getInputPCollection().getId()
+                    + " -> "
+                    + stage.getTransforms().stream()
+                        .map(PTransformNode::getId)
+                        .sorted()
+                        .collect(Collectors.toList())
+                    + " -> "
+                    + stage.getOutputPCollections().stream()
+                        .map(PCollectionNode::getId)
+                        .sorted()
+                        .collect(Collectors.toList()))
+        .collect(Collectors.toSet());
+  }
+
+  /**
+   * Asserts that fusing without the break, explicitly or through {@link
+   * GreedyPipelineFuser#fuse(Pipeline)}, gives the same stages, and returns that fusion.
+   */
+  private static FusedPipeline fuseWithoutBreak(Pipeline p) {
+    FusedPipeline defaultFusion = GreedyPipelineFuser.fuse(p);
+    FusedPipeline disabled = GreedyPipelineFuser.fuse(p, false);
+    assertThat(stageLayout(disabled), equalTo(stageLayout(defaultFusion)));
+    assertThat(
+        disabled.getRunnerExecutedTransforms(),
+        equalTo(defaultFusion.getRunnerExecutedTransforms()));
+    return defaultFusion;
+  }
+
+  /*
+   * impulse -> .out -> read -> .out -> stable -> .out
+   * becomes, when breaking before stable input,
+   * (impulse.out) -> read -> (read.out)
+   * (read.out) -> stable
+   */
+  @Test
+  public void stableParDoRootsStageWhenBreakingBeforeStableInput() {
+    Components components =
+        withRead()
+            .putTransforms("stable", pyParDo("Stable", "read.out", "stable.out", STABLE_PAYLOAD))
+            .putPcollections("stable.out", pc("stable.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    assertThat(
+        GreedyPipelineFuser.fuse(p, true).getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("read.out")
+                .withTransforms("read"),
+            ExecutableStageMatcher.withInput("read.out").withNoOutputs().withTransforms("stable")));
+    assertThat(
+        fuseWithoutBreak(p).getFusedStages(),
+        contains(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withNoOutputs()
+                .withTransforms("read", "stable")));
+  }
+
+  /*
+   * impulse -> .out -> read -> .out --> stable -> .out
+   *                                  \
+   *                                   -> sibling -> .out
+   * becomes, when breaking before stable input,
+   * (impulse.out) -> read -> (read.out)
+   * (read.out) -> stable
+   * (read.out) -> sibling
+   */
+  @Test
+  public void stableParDoDoesNotShareStageWithSiblingWhenBreakingBeforeStableInput() {
+    Components components =
+        withRead()
+            .putTransforms("stable", pyParDo("Stable", "read.out", "stable.out", STABLE_PAYLOAD))
+            .putPcollections("stable.out", pc("stable.out"))
+            .putTransforms("sibling", pyParDo("Sibling", "read.out", "sibling.out", PLAIN_PAYLOAD))
+            .putPcollections("sibling.out", pc("sibling.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    assertThat(
+        GreedyPipelineFuser.fuse(p, true).getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("read.out")
+                .withTransforms("read"),
+            ExecutableStageMatcher.withInput("read.out").withNoOutputs().withTransforms("stable"),
+            ExecutableStageMatcher.withInput("read.out")
+                .withNoOutputs()
+                .withTransforms("sibling")));
+    assertThat(
+        fuseWithoutBreak(p).getFusedStages(),
+        contains(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withNoOutputs()
+                .withTransforms("read", "stable", "sibling")));
+  }
+
+  /*
+   * impulse -> .out -> read -> .out --> stableA -> .out
+   *                                  \
+   *                                   -> stableB -> .out
+   * becomes, when breaking before stable input,
+   * (impulse.out) -> read -> (read.out)
+   * (read.out) -> stableA
+   * (read.out) -> stableB
+   */
+  @Test
+  public void stableParDosOnSameInputUseSeparateStagesWhenBreakingBeforeStableInput() {
+    Components components =
+        withRead()
+            .putTransforms("stableA", pyParDo("StableA", "read.out", "stableA.out", STABLE_PAYLOAD))
+            .putPcollections("stableA.out", pc("stableA.out"))
+            .putTransforms("stableB", pyParDo("StableB", "read.out", "stableB.out", STABLE_PAYLOAD))
+            .putPcollections("stableB.out", pc("stableB.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    assertThat(
+        GreedyPipelineFuser.fuse(p, true).getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("read.out")
+                .withTransforms("read"),
+            ExecutableStageMatcher.withInput("read.out").withNoOutputs().withTransforms("stableA"),
+            ExecutableStageMatcher.withInput("read.out")
+                .withNoOutputs()
+                .withTransforms("stableB")));
+    assertThat(
+        fuseWithoutBreak(p).getFusedStages(),
+        contains(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withNoOutputs()
+                .withTransforms("read", "stableA", "stableB")));
+  }
+
+  /*
+   * impulse -> .out -> read -> .out -> stable -> .out -> after -> .out
+   * becomes, when breaking before stable input,
+   * (impulse.out) -> read -> (read.out)
+   * (read.out) -> stable -> stable.out -> after
+   */
+  @Test
+  public void parDoAfterStableParDoFusesIntoItsStageWhenBreakingBeforeStableInput() {
+    Components components =
+        withRead()
+            .putTransforms("stable", pyParDo("Stable", "read.out", "stable.out", STABLE_PAYLOAD))
+            .putPcollections("stable.out", pc("stable.out"))
+            .putTransforms("after", pyParDo("After", "stable.out", "after.out", PLAIN_PAYLOAD))
+            .putPcollections("after.out", pc("after.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    assertThat(
+        GreedyPipelineFuser.fuse(p, true).getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("read.out")
+                .withTransforms("read"),
+            ExecutableStageMatcher.withInput("read.out")
+                .withNoOutputs()
+                .withTransforms("stable", "after")));
+    assertThat(
+        fuseWithoutBreak(p).getFusedStages(),
+        contains(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withNoOutputs()
+                .withTransforms("read", "stable", "after")));
+  }
+
+  /*
+   * impulse -> .out -> read -> .out -> groupByKey -> .out -> stable -> .out
+   * becomes, with or without breaking before stable input,
+   * (impulse.out) -> read -> (read.out)
+   * (groupByKey.out) -> stable
+   */
+  @Test
+  public void stableParDoAfterGroupByKeyGetsNoExtraStage() {
+    Components components =
+        withRead()
+            .putTransforms(
+                "groupByKey",
+                PTransform.newBuilder()
+                    .setUniqueName("GroupByKey")
+                    .putInputs("input", "read.out")
+                    .putOutputs("output", "groupByKey.out")
+                    .setSpec(
+                        FunctionSpec.newBuilder()
+                            .setUrn(PTransformTranslation.GROUP_BY_KEY_TRANSFORM_URN))
+                    .build())
+            .putPcollections("groupByKey.out", pc("groupByKey.out"))
+            .putTransforms(
+                "stable", pyParDo("Stable", "groupByKey.out", "stable.out", STABLE_PAYLOAD))
+            .putPcollections("stable.out", pc("stable.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    FusedPipeline withBreak = GreedyPipelineFuser.fuse(p, true);
+    assertThat(
+        withBreak.getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("read.out")
+                .withTransforms("read"),
+            ExecutableStageMatcher.withInput("groupByKey.out")
+                .withNoOutputs()
+                .withTransforms("stable")));
+    assertThat(stageLayout(withBreak), equalTo(stageLayout(fuseWithoutBreak(p))));
+  }
+
+  /*
+   * impulse -> .out -> parDo -> .out -> timer -> .out
+   * where timer requires stable input and has a timer, so it reads and writes timer.out.
+   * becomes, with or without breaking before stable input,
+   * (impulse.out) -> parDo -> (parDo.out)
+   * (parDo.out) -> timer, with timer.out kept inside the stage
+   */
+  @Test
+  public void stableParDoWithTimerKeepsTimerPCollectionInItsStage() {
+    PTransform timerTransform =
+        PTransform.newBuilder()
+            .setUniqueName("TimerParDo")
+            .putInputs("input", "parDo.out")
+            .putInputs("timer", "timer.out")
+            .putOutputs("timer", "timer.out")
+            .putOutputs("output", "output.out")
+            .setSpec(
+                FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                    .setPayload(
+                        ParDoPayload.newBuilder()
+                            .setDoFn(FunctionSpec.newBuilder())
+                            .setRequiresStableInput(true)
+                            .putTimerFamilySpecs("timer", TimerFamilySpec.getDefaultInstance())
+                            .build()
+                            .toByteString()))
+            .setEnvironmentId("py")
+            .build();
+    Components components =
+        partialComponents.toBuilder()
+            .putTransforms("parDo", pyParDo("ParDo", "impulse.out", "parDo.out", PLAIN_PAYLOAD))
+            .putPcollections("parDo.out", pc("parDo.out"))
+            .putTransforms("timer", timerTransform)
+            .putPcollections("timer.out", pc("timer.out"))
+            .putPcollections("output.out", pc("output.out"))
+            .build();
+    Pipeline p =
+        pipelineRequiringStableInput(components, ParDoTranslation.REQUIRES_STATEFUL_PROCESSING_URN);
+
+    FusedPipeline withBreak = GreedyPipelineFuser.fuse(p, true);
+    assertThat(
+        withBreak.getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("parDo.out")
+                .withTransforms("parDo"),
+            ExecutableStageMatcher.withInput("parDo.out").withNoOutputs().withTransforms("timer")));
+    ExecutableStage timerStage =
+        getOnlyElement(
+            withBreak.getFusedStages().stream()
+                .filter(stage -> stage.getInputPCollection().getId().equals("parDo.out"))
+                .collect(Collectors.toList()));
+    assertThat(timerStage.getTimers(), hasSize(1));
+    assertThat(stageLayout(withBreak), equalTo(stageLayout(fuseWithoutBreak(p))));
+  }
+
+  /*
+   * The expanded steps of a splittable ParDo that requires stable input fuse as they do without
+   * the break, because only plain ParDos are considered.
+   * impulse -> .out -> read -> .out -> pair -> .out -> split -> .out --> process -> .out
+   *                                                                   \
+   *                                                                    -> sibling -> .out
+   * becomes, with or without breaking before stable input,
+   * (impulse.out) -> read -> pair -> split -> (split.out)
+   * (split.out) -> process, sibling
+   */
+  @Test
+  public void splittableParDoStepsAreUnaffectedByBreakingBeforeStableInput() {
+    Components components =
+        withRead()
+            .putTransforms(
+                "pair",
+                pyTransform(
+                    "Pair",
+                    PTransformTranslation.SPLITTABLE_PAIR_WITH_RESTRICTION_URN,
+                    "read.out",
+                    "pair.out",
+                    STABLE_PAYLOAD))
+            .putPcollections("pair.out", pc("pair.out"))
+            .putTransforms(
+                "split",
+                pyTransform(
+                    "Split",
+                    PTransformTranslation.SPLITTABLE_SPLIT_AND_SIZE_RESTRICTIONS_URN,
+                    "pair.out",
+                    "split.out",
+                    STABLE_PAYLOAD))
+            .putPcollections("split.out", pc("split.out"))
+            .putTransforms(
+                "process",
+                pyTransform(
+                    "Process",
+                    PTransformTranslation.SPLITTABLE_PROCESS_SIZED_ELEMENTS_AND_RESTRICTIONS_URN,
+                    "split.out",
+                    "process.out",
+                    STABLE_PAYLOAD))
+            .putPcollections("process.out", pc("process.out"))
+            .putTransforms("sibling", pyParDo("Sibling", "split.out", "sibling.out", PLAIN_PAYLOAD))
+            .putPcollections("sibling.out", pc("sibling.out"))
+            .build();
+    Pipeline p = pipelineRequiringStableInput(components);
+
+    FusedPipeline withBreak = GreedyPipelineFuser.fuse(p, true);
+    assertThat(
+        withBreak.getFusedStages(),
+        containsInAnyOrder(
+            ExecutableStageMatcher.withInput("impulse.out")
+                .withOutputs("split.out")
+                .withTransforms("read", "pair", "split"),
+            ExecutableStageMatcher.withInput("split.out")
+                .withNoOutputs()
+                .withTransforms("process", "sibling")));
+    assertThat(stageLayout(withBreak), equalTo(stageLayout(fuseWithoutBreak(p))));
   }
 }
