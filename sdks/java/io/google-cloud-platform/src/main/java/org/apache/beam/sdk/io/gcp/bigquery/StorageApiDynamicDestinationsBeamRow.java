@@ -36,6 +36,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 /** Storage API DynamicDestinations used when the input is a Beam Row. */
 class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Object>
     extends StorageApiDynamicDestinations<T, DestinationT> {
+  private final Schema schema;
   private final TableSchema tableSchema;
   private final SerializableFunction<T, Row> toRow;
   private final @Nullable
@@ -43,6 +44,7 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       formatRecordOnFailureFunction;
 
   private final boolean usesCdc;
+  private transient volatile @Nullable BeamRowConverter memoizedConverter;
 
   StorageApiDynamicDestinationsBeamRow(
       DynamicDestinations<T, DestinationT> inner,
@@ -53,6 +55,7 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
           formatRecordOnFailureFunction,
       boolean usesCdc) {
     super(inner);
+    this.schema = schema;
     this.tableSchema = BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema);
     this.toRow = toRow;
     this.formatRecordOnFailureFunction = formatRecordOnFailureFunction;
@@ -66,22 +69,32 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       DatasetService datasetService,
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
-    return new BeamRowConverter();
+    BeamRowConverter converter = memoizedConverter;
+    if (converter == null) {
+      converter = new BeamRowConverter();
+      memoizedConverter = converter;
+    }
+    return converter;
   }
 
   class BeamRowConverter implements MessageConverter<T> {
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final @Nullable CompiledBeamRowSerializer rowSerializer;
+    final @Nullable CompiledBeamRowSerializer cdcRowSerializer;
 
     BeamRowConverter() throws Exception {
       this.descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(tableSchema, true, false);
+      this.rowSerializer = CompiledBeamRowSerializer.compile(schema, this.descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 Preconditions.checkStateNotNull(tableSchema), true, true);
+        this.cdcRowSerializer = CompiledBeamRowSerializer.compile(schema, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        this.cdcRowSerializer = null;
       }
     }
 
@@ -107,16 +120,25 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
+      @Nullable CompiledBeamRowSerializer serializerToUse = rowSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        serializerToUse = cdcRowSerializer;
       }
-      Message msg =
-          BeamRowToStorageApiProto.messageFromBeamRow(
-              descriptorToUse, toRow.apply(element), changeType, changeSequenceNum);
+      Row row = toRow.apply(element);
+      byte[] payloadBytes;
+      if (serializerToUse != null && row.getSchema().equals(schema)) {
+        payloadBytes = serializerToUse.serialize(row, changeType, changeSequenceNum);
+      } else {
+        Message msg =
+            BeamRowToStorageApiProto.messageFromBeamRow(
+                descriptorToUse, row, changeType, changeSequenceNum);
+        payloadBytes = msg.toByteArray();
+      }
       return StorageApiWritePayload.of(
-          msg.toByteArray(),
+          payloadBytes,
           null,
           formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
     }
