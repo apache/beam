@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.ReadUtils;
@@ -45,6 +46,7 @@ import org.apache.iceberg.data.DeleteFilter;
 import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.DeleteCounter;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.expressions.Expression;
@@ -169,7 +171,7 @@ public final class CdcReadUtils {
     return new GenericDeleteFilter(
         encryptingIO(table),
         dataFilePath,
-        table.schema(),
+        ReadUtils.fieldLookup(table),
         outputSchema,
         deletes.stream()
             .map(sdf -> sdf.createDeleteFile(table.specs(), table.sortOrders()))
@@ -186,7 +188,7 @@ public final class CdcReadUtils {
     return new GenericDeleteReader(
         encryptingIO(table),
         dataFilePath,
-        table.schema(),
+        ReadUtils.fieldLookup(table),
         outputSchema,
         deletes.stream()
             .map(sdf -> sdf.createDeleteFile(table.specs(), table.sortOrders()))
@@ -345,10 +347,16 @@ public final class CdcReadUtils {
 
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
 
     CloseableIterable<Record> records =
         createReader(task, table, scanConfig, requiredSchema, eqResidual);
@@ -472,10 +480,16 @@ public final class CdcReadUtils {
     // of "has position delete" + "matches eq stats"
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
     CloseableIterable<Record> records =
         createReader(
             task,
@@ -651,10 +665,10 @@ public final class CdcReadUtils {
     public GenericDeleteFilter(
         EncryptingFileIO io,
         String dataFilePath,
-        Schema tableSchema,
+        Function<Integer, Types.NestedField> fieldLookup,
         Schema requiredSchema,
         List<DeleteFile> deleteFiles) {
-      super(dataFilePath, deleteFiles, tableSchema, requiredSchema);
+      super(dataFilePath, deleteFiles, fieldLookup, requiredSchema, new DeleteCounter(), true);
       this.io = io;
       this.asStructLike = new InternalRecordWrapper(requiredSchema().asStruct());
     }
@@ -684,11 +698,11 @@ public final class CdcReadUtils {
     public GenericDeleteReader(
         EncryptingFileIO io,
         String dataFilePath,
-        Schema tableSchema,
+        Function<Integer, Types.NestedField> fieldLookup,
         Schema requiredSchema,
         List<DeleteFile> deleteFiles,
         DeleteReader.PreloadedDeletes preloadedDeletes) {
-      super(dataFilePath, deleteFiles, tableSchema, requiredSchema, true, preloadedDeletes);
+      super(dataFilePath, deleteFiles, fieldLookup, requiredSchema, true, preloadedDeletes);
       this.io = io;
       this.asStructLike = new InternalRecordWrapper(requiredSchema().asStruct());
     }
