@@ -96,14 +96,15 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    */
   @Description(
       "This option controls the log levels for specifically named loggers. "
-          + "The expected format is {\"Name\":\"LogLevel\",...}. The SDK harness supports a logging "
-          + "hierarchy based off of names that are '.' separated. For example, by specifying the value "
-          + "{\"a.b.c.Foo\":\"DEBUG\"}, the logger for the class 'a.b.c.Foo' will be configured to "
-          + "output logs at the DEBUG level. Similarly, by specifying the value {\"a.b.c\":\"WARN\"}, "
-          + "all loggers underneath the 'a.b.c' package will be configured to output logs at the WARN "
-          + "level. System.out and System.err levels are configured via loggers of the corresponding "
-          + "name. Also, note that when multiple overrides are specified, the exact name followed by "
-          + "the closest parent takes precedence.")
+          + "The expected format is {\"Name\":\"LogLevel\",...}. The SDK harness supports a "
+          + "logging hierarchy based off of names that are '.' separated. For example, by "
+          + "specifying the value {\"a.b.c.Foo\":\"DEBUG\"}, the logger for the class 'a.b.c.Foo' "
+          + "will be configured to output logs at the DEBUG level. Similarly, by specifying the "
+          + "value {\"a.b.c\":\"WARN\"}, all loggers underneath the 'a.b.c' package will be "
+          + "configured to output logs at the WARN level. System.out and System.err levels are "
+          + "configured via loggers of the corresponding name. Also, note that when multiple "
+          + "overrides are specified, the exact name followed by the closest parent takes "
+          + "precedence.")
   SdkHarnessLogLevelOverrides getSdkHarnessLogLevelOverrides();
 
   void setSdkHarnessLogLevelOverrides(SdkHarnessLogLevelOverrides value);
@@ -119,7 +120,8 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   void setLogMdc(boolean value);
 
   @Description(
-      "This option controls if OpenTelemetry trace, spanId and sampled will be appended to log entries. This will allow to stitch traces to logs.")
+      "This option controls if OpenTelemetry trace, spanId and sampled will be appended to "
+          + "log entries. This will allow to stitch traces to logs.")
   @Default.Boolean(false)
   boolean getLogOpenTelemetryTraceAndSpanId();
 
@@ -173,9 +175,10 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * unspecified.
    */
   @Description(
-      "The size (in MB) for the process wide cache within the SDK harness. The cache is responsible for "
-          + "storing all values which are cached within a bundle and across bundles such as side inputs "
-          + "and user state. CAUTION: If set too large, SDK harness instances may run into OOM conditions more easily.")
+      "The size (in MB) for the process wide cache within the SDK harness. The cache is "
+          + "responsible for storing all values which are cached within a bundle and across "
+          + "bundles such as side inputs and user state. CAUTION: If set too large, SDK harness "
+          + "instances may run into OOM conditions more easily.")
   @Default.InstanceFactory(DefaultMaxCacheMemoryUsageMbFactory.class)
   @NonNegative
   int getMaxCacheMemoryUsageMb();
@@ -191,9 +194,10 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * #getMaxCacheMemoryUsageMb() maxCacheMemoryUsageMb}.
    */
   @Description(
-      "The size (in % [0 - 100]) for the process wide cache within the SDK harness. The cache is responsible for "
-          + "storing all values which are cached within a bundle and across bundles such as side inputs "
-          + "and user state. CAUTION: If set too large, SDK harness instances may run into OOM conditions more easily.")
+      "The size (in % [0 - 100]) for the process wide cache within the SDK harness. The "
+          + "cache is responsible for storing all values which are cached within a bundle and "
+          + "across bundles such as side inputs and user state. CAUTION: If set too large, SDK "
+          + "harness instances may run into OOM conditions more easily.")
   @Default.Float(20)
   @NonNegative
   float getMaxCacheMemoryUsagePercent();
@@ -212,8 +216,9 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * unspecified.
    */
   @Description(
-      "An instance of this class will be used to specify the maximum amount of memory to allocate to a "
-          + " process wide cache within an SDK harness instance. This parameter will only be used if an explicit value was not specified for --maxCacheMemoryUsageMb.")
+      "An instance of this class will be used to specify the maximum amount of memory to "
+          + "allocate to a process wide cache within an SDK harness instance. This parameter will "
+          + "only be used if an explicit value was not specified for --maxCacheMemoryUsageMb.")
   @Default.Class(DefaultMaxCacheMemoryUsageMb.class)
   Class<? extends MaxCacheMemoryUsageMb> getMaxCacheMemoryUsageMbClass();
 
@@ -428,7 +433,8 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
 
   @Hidden
   @Description(
-      "Timeout used for cache of bundle processors. Defaults to a minute for batch and an hour for streaming.")
+      "Timeout used for cache of bundle processors. Defaults to a minute for batch and an "
+          + "hour for streaming.")
   @Default.InstanceFactory(BundleProcessorCacheTimeoutFactory.class)
   Duration getBundleProcessorCacheTimeout();
 
@@ -448,9 +454,9 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * signaling the runner harness to restart the SDK worker.
    */
   @Description(
-      "The time limit (in minutes) for any PTransform to finish processing a single element."
-          + " If exceeded, the SDK worker process self-terminates and processing may be restarted by a runner."
-          + " There is no time limit if the value is set to 0.")
+      "The time limit (in minutes) for any PTransform to finish processing a single element. "
+          + "If exceeded, the SDK worker process self-terminates and processing may be restarted "
+          + "by a runner. There is no time limit if the value is set to 0.")
   @NonNegative
   int getElementProcessingTimeoutMinutes();
 
@@ -475,14 +481,15 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * <p>Property values may contain inline secret placeholders formatted as {@code
    * ${type:<secret_type>;<secret_param>:<value>}} (see {@link Secret#parseSecretOption(String)}),
    * which are resolved on the worker before setting system properties. For example: {@code
-   * otel.exporter.otlp.metrics.headers=api-key=${type:GcpSecret;version_name:projects/my-project/secrets/my-secret/versions/latest}}.
-   * Secret parameter values may contain {@code ':'} (such as ARNs or URLs), but cannot contain
-   * {@code ';'} or {@code '}'}.
+   * otel.exporter.otlp.metrics.headers=api-key=${type:GcpSecret;version_name:projects/
+   * my-project/secrets/my-secret/versions/latest}}. Secret parameter values may contain {@code ':'}
+   * (such as ARNs or URLs), but cannot contain {@code ';'} or {@code '}'}.
    */
   @Description(
       "The OpenTelemetry properties that will be appended to the set of system properties for SDK "
           + "harness instances. Property values may reference secrets using "
-          + "${type:<secret_type>;<secret_param>:<value>} (parameter values cannot contain ';' or '}').")
+          + "${type:<secret_type>;<secret_param>:<value>} (parameter values cannot contain "
+          + "';' or '}').")
   Map<String, String> getOpenTelemetryProperties();
 
   void setOpenTelemetryProperties(Map<String, String> value);
