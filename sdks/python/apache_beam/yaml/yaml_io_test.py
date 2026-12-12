@@ -1248,6 +1248,29 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           equal_to(['b', 'c', 'd', 'e', 'f', 'g', 'h', 5]),
           label='CheckErrors')
 
+  def test_read_json_with_error_handling_rejects_nested_values(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "meta": null}\n'
+        b'{"name": "b", "meta": {"k": 1}}\n'
+        b'{"name": "c", "meta": [1, 2]}\n'
+        b'{"name": {"first": "d"}, "meta": "x"}\n'
+        b'{"name": "e", "meta": "text"}\n')
+    p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', meta=None),
+              beam.Row(name='e', meta='text'),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors']
+          | beam.Map(lambda e: e.msg.startswith('Nested JSON values')),
+          equal_to([True, True, True]),
+          label='CheckErrors')
+
   def test_read_csv_without_error_handling_fails(self):
     path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
     with self.assertRaises(Exception):

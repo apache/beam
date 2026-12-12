@@ -267,9 +267,15 @@ def _check_json_types(record, dtypes):
   Values are checked rather than converted, so that a value such as 3.7
   in an integer column, or "false" in a boolean column, is an error
   instead of becoming 3 or True.
+  Nested values (JSON objects and arrays) are errors too, instead of
+  being turned into strings.
   """
   for column, dtype in dtypes.items():
     value = record.get(column)
+    if isinstance(value, (dict, list)):
+      raise ValueError(
+          f'Nested JSON values are not supported, got {value!r} '
+          f'for {column!r}.')
     if pd.api.types.is_bool_dtype(dtype):
       ok = isinstance(value, bool)
     elif pd.api.types.is_integer_dtype(dtype):
