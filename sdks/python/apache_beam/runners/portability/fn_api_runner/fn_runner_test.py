@@ -1401,6 +1401,26 @@ class FnApiRunnerTest(unittest.TestCase):
           res,
           equal_to([('k', [1]), ('k', [2]), ('k', [101]), ('k', [100, 102])]))
 
+  def test_custom_merging_window_type(self):
+    def inspect_group(kv, w=beam.DoFn.WindowParam, ts=beam.DoFn.TimestampParam):
+      key, values = kv
+      return key, sorted(values), w.color, w.end.micros, ts.micros
+
+    with self.create_pipeline() as p:
+      res = (
+          p
+          | beam.Create([1, 2, 100, 102])
+          | beam.Map(lambda t: window.TimestampedValue(('k', t), t))
+          | beam.WindowInto(MergeSameColorWindows())
+          | beam.GroupByKey()
+          | beam.Map(inspect_group))
+      assert_that(
+          res,
+          equal_to([
+              ('k', [1], 'red', 10_000_000, 9_999_000),
+              ('k', [2, 100, 102], 'black', 115_000_000, 114_999_000),
+          ]))
+
   @unittest.skip('BEAM-9119: test is flaky')
   def test_large_elements(self):
     with self.create_pipeline() as p:
@@ -2743,6 +2763,24 @@ class EvenOddWindows(window.NonMergingWindowFn):
             timestamp - timestamp % 10 + 10,
             'red' if timestamp.micros // 1000000 % 2 else 'black')
     ]
+
+  def get_window_coder(self):
+    return ColoredFixedWindowCoder()
+
+
+class MergeSameColorWindows(window.WindowFn):
+  """A merging WindowFn whose windows need a custom window coder."""
+  def assign(self, context):
+    return EvenOddWindows().assign(context)
+
+  def merge(self, merge_context):
+    windows_by_color = collections.defaultdict(list)
+    for w in merge_context.windows:
+      windows_by_color[w.color].append(w)
+    for color, windows in windows_by_color.items():
+      if len(windows) > 1:
+        merge_context.merge(
+            windows, ColoredFixedWindow(max(w.end for w in windows) + 5, color))
 
   def get_window_coder(self):
     return ColoredFixedWindowCoder()

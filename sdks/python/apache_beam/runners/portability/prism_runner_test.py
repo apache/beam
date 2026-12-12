@@ -234,6 +234,12 @@ class PrismRunnerTest(portable_runner_test.PortableRunnerTest):
         "Coders, and Merging Custom Windows. " +
         "https://github.com/apache/beam/issues/31921")
 
+  def test_custom_merging_window_type(self):
+    raise unittest.SkipTest(
+        "Requires Prism to support Custom Window " +
+        "Coders, and Merging Custom Windows. " +
+        "https://github.com/apache/beam/issues/31921")
+
   def test_custom_window_type(self):
     raise unittest.SkipTest(
         "Requires Prism to support Custom Window Coders." +
