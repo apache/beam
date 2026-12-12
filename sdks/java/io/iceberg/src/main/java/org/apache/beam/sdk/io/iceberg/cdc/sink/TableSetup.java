@@ -441,8 +441,8 @@ final class TableSetup implements Serializable {
 
   /**
    * Column-by-column type and nullability check behind the name check, so the writer can convert
-   * every value: see {@link #takes}. A non-null input column on an optional table column is fine;
-   * the reverse is not.
+   * every value: see {@link #fitsTableType} and {@link #takes}. A non-null input column, list
+   * element, map value or struct field on an optional table one is fine; the reverse is not.
    */
   private static void requireMatchingColumnTypes(
       String destString, Schema canonical, Schema dataSchema, List<Types.NestedField> columns) {
@@ -450,7 +450,7 @@ final class TableSetup implements Serializable {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!tableType.withNullable(false).equals(inputType.withNullable(false))
+      if (!fitsTableType(inputType.withNullable(false), tableType.withNullable(false))
           && !takes(columns.get(i).type(), icebergType(inputType))) {
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
@@ -473,6 +473,56 @@ final class TableSetup implements Serializable {
                 + "with the table.");
       }
     }
+  }
+
+  /**
+   * Whether input values of {@code inputType} can be written as {@code tableType}: the same Beam
+   * types at every nesting level, and nullable only where the table is. Compares Beam types, so it
+   * holds for decimal, fixed and uuid, which {@link #icebergType} can't recreate from the input.
+   */
+  private static boolean fitsTableType(Schema.FieldType inputType, Schema.FieldType tableType) {
+    if (inputType.getNullable() && !tableType.getNullable()) {
+      return false;
+    }
+    if (inputType.getTypeName() != tableType.getTypeName()) {
+      return false;
+    }
+    switch (tableType.getTypeName()) {
+      case ARRAY:
+      case ITERABLE:
+        return fitsTableType(
+            checkStateNotNull(inputType.getCollectionElementType()),
+            checkStateNotNull(tableType.getCollectionElementType()));
+      case MAP:
+        return fitsTableType(
+                checkStateNotNull(inputType.getMapKeyType()),
+                checkStateNotNull(tableType.getMapKeyType()))
+            && fitsTableType(
+                checkStateNotNull(inputType.getMapValueType()),
+                checkStateNotNull(tableType.getMapValueType()));
+      case ROW:
+        return fieldsFitTable(
+            checkStateNotNull(inputType.getRowSchema()),
+            checkStateNotNull(tableType.getRowSchema()));
+      default:
+        return inputType.withNullable(false).equals(tableType.withNullable(false));
+    }
+  }
+
+  /** Struct fields are matched by position and name, like the top-level columns. */
+  private static boolean fieldsFitTable(Schema inputSchema, Schema tableSchema) {
+    if (inputSchema.getFieldCount() != tableSchema.getFieldCount()) {
+      return false;
+    }
+    for (int i = 0; i < tableSchema.getFieldCount(); i++) {
+      Schema.Field inputField = inputSchema.getField(i);
+      Schema.Field tableField = tableSchema.getField(i);
+      if (!inputField.getName().equals(tableField.getName())
+          || !fitsTableType(inputField.getType(), tableField.getType())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**

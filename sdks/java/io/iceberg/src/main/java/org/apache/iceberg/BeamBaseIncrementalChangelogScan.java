@@ -321,8 +321,14 @@ public class BeamBaseIncrementalChangelogScan
       return EMPTY;
     }
     Snapshot fromSnapshot = table().snapshot(fromSnapshotIdExclusive);
-    Preconditions.checkState(
-        fromSnapshot != null, "Cannot find starting snapshot: %s", fromSnapshotIdExclusive);
+    // the exclusive start may be the expired parent of the oldest snapshot the table keeps
+    if (fromSnapshot == null) {
+      LOG.warn(
+          "Snapshot {} has expired, so the deletes committed up to it cannot be read. The changes"
+              + " read from it may report a row as deleted again.",
+          fromSnapshotIdExclusive);
+      return EMPTY;
+    }
 
     List<ManifestFile> deleteManifests = fromSnapshot.deleteManifests(table().io());
     if (deleteManifests.isEmpty()) {

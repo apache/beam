@@ -74,6 +74,8 @@ labels:
     reviewers:
       - ahmedabu98
       - chamikaramj
+      - claudevdm
+      - jrmccluskey
     exclusionList: []
   - name: yaml
     priority: 1

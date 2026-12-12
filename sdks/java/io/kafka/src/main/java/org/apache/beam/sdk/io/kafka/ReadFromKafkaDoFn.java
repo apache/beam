@@ -487,9 +487,9 @@ abstract class ReadFromKafkaDoFn<K, V>
 
     // Stop processing current TopicPartition when it's time to stop.
     if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
-      // Attempt to claim the last element in the restriction, such that the restriction tracker
-      // doesn't throw an exception when checkDone is called
-      tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
+      // Attempt to claim the end of the restriction, such that the restriction tracker
+      // doesn't throw an exception when checkDone is called.
+      tracker.tryClaim(tracker.currentRestriction().getTo());
       return ProcessContinuation.stop();
     }
     // If there is a timestampPolicyFactory, create the TimestampPolicy for current
@@ -547,6 +547,7 @@ abstract class ReadFromKafkaDoFn<K, V>
           if (!topicPartitionExists(
               kafkaSourceDescriptor.getTopicPartition(),
               consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
+            tracker.tryClaim(tracker.currentRestriction().getTo());
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {
