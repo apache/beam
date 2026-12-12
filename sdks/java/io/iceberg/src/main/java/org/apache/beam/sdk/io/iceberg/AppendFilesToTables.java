@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,6 +42,7 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestWriter;
 import org.apache.iceberg.PartitionSpec;
@@ -49,13 +51,16 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptingFileIO;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 class AppendFilesToTables
     extends PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> {
   private static final Logger LOG = LoggerFactory.getLogger(AppendFilesToTables.class);
+  @VisibleForTesting static final String COMMIT_ID_KEY = "beam.append-files-commit-id";
   private final IcebergCatalogConfig catalogConfig;
   private final String manifestFilePrefix;
 
@@ -85,7 +90,8 @@ class AppendFilesToTables
         .setCoder(KvCoder.of(StringUtf8Coder.of(), SnapshotInfo.getCoder()));
   }
 
-  private static class AppendFilesToTablesDoFn
+  @VisibleForTesting
+  static class AppendFilesToTablesDoFn
       extends DoFn<KV<String, Iterable<FileWriteResult>>, KV<String, SnapshotInfo>> {
     private final Counter snapshotsCreated =
         Metrics.counter(AppendFilesToTables.class, "snapshotsCreated");
@@ -99,7 +105,8 @@ class AppendFilesToTables
 
     private transient @MonotonicNonNull Catalog catalog;
 
-    private AppendFilesToTablesDoFn(IcebergCatalogConfig catalogConfig, String manifestFilePrefix) {
+    @VisibleForTesting
+    AppendFilesToTablesDoFn(IcebergCatalogConfig catalogConfig, String manifestFilePrefix) {
       this.catalogConfig = catalogConfig;
       this.manifestFilePrefix = manifestFilePrefix;
     }
@@ -111,16 +118,6 @@ class AppendFilesToTables
       return catalog;
     }
 
-    private boolean containsMultiplePartitionSpecs(Iterable<FileWriteResult> fileWriteResults) {
-      int id = fileWriteResults.iterator().next().getSerializableDataFile().getPartitionSpecId();
-      for (FileWriteResult result : fileWriteResults) {
-        if (id != result.getSerializableDataFile().getPartitionSpecId()) {
-          return true;
-        }
-      }
-      return false;
-    }
-
     @ProcessElement
     public void processElement(
         @Element KV<String, Iterable<FileWriteResult>> element,
@@ -128,54 +125,81 @@ class AppendFilesToTables
         BoundedWindow window)
         throws IOException {
       String tableStringIdentifier = element.getKey();
-      Table table = getCatalog().loadTable(IcebergUtils.parseTableIdentifier(element.getKey()));
-      Iterable<FileWriteResult> fileWriteResults = element.getValue();
-      if (shouldSkip(table, fileWriteResults)) {
+
+      // Read the GBK iterable once; MergeAppend and appendManifestFiles already buffer all
+      // DataFiles in memory for the commit.
+      List<FileWriteResult> results = new ArrayList<>();
+      List<String> paths = new ArrayList<>();
+      @Nullable Integer firstSpecId = null;
+      boolean multiplePartitionSpecs = false;
+      for (FileWriteResult result : element.getValue()) {
+        results.add(result);
+        SerializableDataFile sdf = result.getSerializableDataFile();
+        paths.add(sdf.getPath());
+        int specId = sdf.getPartitionSpecId();
+        if (firstSpecId == null) {
+          firstSpecId = specId;
+        } else if (firstSpecId != specId) {
+          multiplePartitionSpecs = true;
+        }
+      }
+      if (results.isEmpty()) {
         return;
       }
 
-      // vast majority of the time, we will simply append data files.
-      // in the rare case we get a batch that contains multiple partition specs, we
-      // will group
-      // data into manifest files and append.
-      // note: either way, we must use a single commit operation for atomicity.
-      if (containsMultiplePartitionSpecs(fileWriteResults)) {
-        appendManifestFiles(table, fileWriteResults);
-      } else {
-        appendDataFiles(table, fileWriteResults);
+      String commitId = IdempotentCommits.commitIdForPaths(paths);
+      Table table =
+          getCatalog().loadTable(IcebergUtils.parseTableIdentifier(tableStringIdentifier));
+
+      // Most batches share one partition spec and can append files directly.
+      // Mixed-spec batches write one manifest per spec and commit them together atomically.
+      boolean committed =
+          multiplePartitionSpecs
+              ? appendManifestFiles(table, results, commitId)
+              : appendDataFiles(table, results, commitId);
+      if (!committed) {
+        LOG.info(
+            "Skipping duplicate commit for table '{}' (commit ID: {})",
+            tableStringIdentifier,
+            commitId);
+        return;
       }
 
-      Snapshot snapshot = table.currentSnapshot();
+      for (FileWriteResult result : results) {
+        SerializableDataFile sdf = result.getSerializableDataFile();
+        committedDataFileByteSize.update(sdf.getFileSizeInBytes());
+        committedDataFileRecordCount.update(sdf.getRecordCount());
+      }
+
+      Snapshot snapshot = IdempotentCommits.findCommittedSnapshot(table, COMMIT_ID_KEY, commitId);
       LOG.info("Created new snapshot for table '{}': {}", tableStringIdentifier, snapshot);
       snapshotsCreated.inc();
       out.outputWithTimestamp(
-          KV.of(element.getKey(), SnapshotInfo.fromSnapshot(snapshot)), window.maxTimestamp());
+          KV.of(tableStringIdentifier, SnapshotInfo.fromSnapshot(snapshot)), window.maxTimestamp());
     }
 
     // This works only when all files are using the same partition spec.
-    private void appendDataFiles(Table table, Iterable<FileWriteResult> fileWriteResults) {
+    @VisibleForTesting
+    boolean appendDataFiles(
+        Table table, Iterable<FileWriteResult> fileWriteResults, String commitId) {
       AppendFiles update = table.newAppend();
       for (FileWriteResult result : fileWriteResults) {
-        DataFile dataFile = result.getDataFile(table.specs());
-        update.appendFile(dataFile);
-        committedDataFileByteSize.update(dataFile.fileSizeInBytes());
-        committedDataFileRecordCount.update(dataFile.recordCount());
+        update.appendFile(result.getDataFile(table.specs()));
       }
-      update.commit();
+      return IdempotentCommits.commitIfAbsent(update, COMMIT_ID_KEY, commitId);
     }
 
-    // When a user updates their table partition spec during runtime, we can end up
-    // with
-    // a batch of files where some are written with the old spec and some are
-    // written with the new
-    // spec.
-    // A table commit is limited to a single partition spec.
-    // To handle this, we create a manifest file for each partition spec, and group
-    // data files
-    // accordingly.
-    // Afterward, we append all manifests using a single commit operation.
-    private void appendManifestFiles(Table table, Iterable<FileWriteResult> fileWriteResults)
+    // When a table's partition spec evolves mid-pipeline, a single batch can mix files from
+    // multiple specs. Write one manifest per spec and append them in a single commit.
+    @VisibleForTesting
+    boolean appendManifestFiles(
+        Table table, Iterable<FileWriteResult> fileWriteResults, String commitId)
         throws IOException {
+      // Skip writing temp manifests on a retry if the loaded table already has this commit ID.
+      if (IdempotentCommits.findSnapshotWithProperty(table, COMMIT_ID_KEY, commitId) != null) {
+        return false;
+      }
+
       String uuid = UUID.randomUUID().toString();
       Map<Integer, PartitionSpec> specs = table.specs();
 
@@ -186,20 +210,52 @@ class AppendFilesToTables
       }
 
       AppendFiles update = table.newAppend();
-      for (Map.Entry<Integer, List<DataFile>> entry : dataFilesBySpec.entrySet()) {
-        int specId = entry.getKey();
-        List<DataFile> files = entry.getValue();
-        PartitionSpec spec = Preconditions.checkStateNotNull(specs.get(specId));
-        ManifestWriter<DataFile> writer = createManifestWriter(table, uuid, spec);
-        for (DataFile file : files) {
-          writer.add(file);
-          committedDataFileByteSize.update(file.fileSizeInBytes());
-          committedDataFileRecordCount.update(file.recordCount());
+      List<String> writtenManifestPaths = new ArrayList<>();
+      try {
+        for (Map.Entry<Integer, List<DataFile>> entry : dataFilesBySpec.entrySet()) {
+          int specId = entry.getKey();
+          List<DataFile> files = entry.getValue();
+          PartitionSpec spec = Preconditions.checkStateNotNull(specs.get(specId));
+          ManifestFile manifestFile;
+          try (ManifestWriter<DataFile> writer = createManifestWriter(table, uuid, spec)) {
+            for (DataFile file : files) {
+              writer.add(file);
+            }
+            writer.close();
+            manifestFile = writer.toManifestFile();
+          }
+          writtenManifestPaths.add(manifestFile.path());
+          update.appendManifest(manifestFile);
         }
-        writer.close();
-        update.appendManifest(writer.toManifestFile());
+      } catch (IOException | RuntimeException e) {
+        deleteManifestFiles(table, writtenManifestPaths);
+        throw e;
       }
-      update.commit();
+
+      boolean committed;
+      try {
+        committed = IdempotentCommits.commitIfAbsent(update, COMMIT_ID_KEY, commitId);
+      } catch (RuntimeException e) {
+        if (e instanceof CleanableFailure) {
+          deleteManifestFiles(table, writtenManifestPaths);
+        }
+        throw e;
+      }
+      if (!committed) {
+        // Iceberg keeps caller-written appendManifests on an aborted commit, so clean them up.
+        deleteManifestFiles(table, writtenManifestPaths);
+      }
+      return committed;
+    }
+
+    private static void deleteManifestFiles(Table table, List<String> paths) {
+      for (String path : paths) {
+        try {
+          table.io().deleteFile(path);
+        } catch (RuntimeException e) {
+          LOG.warn("Failed to delete uncommitted manifest file '{}'", path, e);
+        }
+      }
     }
 
     @SuppressWarnings("argument")
@@ -215,43 +271,6 @@ class AppendFilesToTables
           EncryptingFileIO.combine(table.io(), table.encryption())
               .newEncryptingOutputFile(location);
       return ManifestFiles.write(1, spec, outputFile, null);
-    }
-
-    // If the process call fails immediately after a successful commit, it gets
-    // retried with
-    // the same data, possibly leading to data duplication.
-    // To mitigate, we skip the current batch of files if it matches the most
-    // recently committed
-    // batch.
-    //
-    // TODO(ahmedabu98): This does not cover concurrent writes from other pipelines,
-    // where the
-    // "last successful snapshot" might reflect commits from other sources. Ideally,
-    // we would make
-    // this stateful, but that is update incompatible.
-    // TODO(ahmedabu98): add load test pipelines with intentional periodic crashing
-    private boolean shouldSkip(Table table, Iterable<FileWriteResult> fileWriteResults) {
-      if (table.currentSnapshot() == null) {
-        return false;
-      }
-      if (!fileWriteResults.iterator().hasNext()) {
-        return true;
-      }
-
-      // Check if the current batch is identical to the most recently committed batch.
-      // Upstream GBK means we always get the same batch of files on retry,
-      // so a single overlapping file means the whole batch is identical.
-      Iterable<DataFile> addedDataFiles = table.currentSnapshot().addedDataFiles(table.io());
-      if (!addedDataFiles.iterator().hasNext()) {
-        return false;
-      }
-      String sampleCommittedDataFilePath = addedDataFiles.iterator().next().location().toString();
-      for (FileWriteResult result : fileWriteResults) {
-        if (result.getSerializableDataFile().getPath().equals(sampleCommittedDataFilePath)) {
-          return true;
-        }
-      }
-      return false;
     }
   }
 }

@@ -252,24 +252,83 @@ final class CommitToken implements Serializable {
     }
   }
 
-  /**
-   * Whether an idle destination should emit an empty token-refresh (heartbeat) commit: {@code true}
-   * iff the most recent table snapshot bearing this sink's committed-through token is older than
-   * {@code intervalMillis} relative to {@code nowMs}.
-   */
-  boolean shouldHeartbeat(Table table, long intervalMillis, long nowMs) {
-    @Nullable Snapshot current = table.currentSnapshot();
-    if (current == null) {
-      return false;
+  /** A parsed token snapshot found during a side-effect-free ancestry walk. */
+  private static final class TokenSnapshot {
+    final Snapshot snapshot;
+    final Recovered recovered;
+
+    private TokenSnapshot(Snapshot snapshot, Recovered recovered) {
+      this.snapshot = snapshot;
+      this.recovered = recovered;
     }
+  }
+
+  private @Nullable TokenSnapshot findLatestToken(Iterable<Snapshot> ancestors) {
     String tokenKey = COMMITTED_THROUGH_MS_PREFIX + sinkId;
-    for (Snapshot s : SnapshotUtil.ancestorsOf(current.snapshotId(), table::snapshot)) {
+    String maxSeqKey = MAX_COMMITTED_SEQ_PREFIX + sinkId;
+    for (Snapshot s : ancestors) {
       Map<String, String> summary = s.summary();
-      if (summary != null && summary.get(tokenKey) != null) {
-        return s.timestampMillis() < nowMs - intervalMillis;
+      if (summary == null) {
+        continue;
       }
+      String tokenValue = summary.get(tokenKey);
+      if (tokenValue == null) {
+        continue;
+      }
+      long committedThroughMs;
+      try {
+        committedThroughMs = Long.parseLong(tokenValue);
+      } catch (NumberFormatException ignored) {
+        // Match recoverFrom(): ignore an unparseable token and scan older ancestors.
+        continue;
+      }
+      long maxSeq = Long.MIN_VALUE;
+      String maxSeqValue = summary.get(maxSeqKey);
+      if (maxSeqValue != null) {
+        try {
+          maxSeq = Long.parseLong(maxSeqValue);
+        } catch (NumberFormatException ignored) {
+          // Match parseMaxSeq(): treat an unparseable max-seq as unknown.
+        }
+      }
+      return new TokenSnapshot(s, new Recovered(committedThroughMs, maxSeq));
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * Reads the newest valid token pair ({@code committedThroughMs} and {@code maxCommittedSeq}) from
+   * {@code ancestors} without logging or updating metrics. Safe to run inside commit validators.
+   */
+  Recovered latestToken(Iterable<Snapshot> ancestors) {
+    @Nullable TokenSnapshot latest = findLatestToken(ancestors);
+    return latest != null ? latest.recovered : Recovered.FRESH_START;
+  }
+
+  /**
+   * Returns {@code true} if the newest valid token snapshot in {@code table} still matches {@code
+   * expectedCommittedThroughMs} and is older than {@code intervalMillis} relative to {@code nowMs}.
+   */
+  boolean shouldHeartbeat(
+      Table table, long expectedCommittedThroughMs, long intervalMillis, long nowMs) {
+    return shouldHeartbeat(
+        SnapshotUtil.currentAncestors(table), expectedCommittedThroughMs, intervalMillis, nowMs);
+  }
+
+  /**
+   * Returns {@code true} if a heartbeat for {@code expectedCommittedThroughMs} is still valid and
+   * due against {@code ancestors}. Requires an exact match on {@code expectedCommittedThroughMs} so
+   * a heartbeat can neither roll back a newer commit nor undo a table rollback.
+   */
+  boolean shouldHeartbeat(
+      Iterable<Snapshot> ancestors,
+      long expectedCommittedThroughMs,
+      long intervalMillis,
+      long nowMs) {
+    @Nullable TokenSnapshot latest = findLatestToken(ancestors);
+    return latest != null
+        && latest.recovered.committedThroughMs == expectedCommittedThroughMs
+        && latest.snapshot.timestampMillis() < nowMs - intervalMillis;
   }
 
   /**

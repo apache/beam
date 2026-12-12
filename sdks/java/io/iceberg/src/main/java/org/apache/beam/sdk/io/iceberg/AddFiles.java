@@ -24,14 +24,12 @@ import static org.apache.beam.sdk.metrics.Metrics.counter;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.sdk.values.PCollection.IsBounded.UNBOUNDED;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
-import com.google.common.hash.Hasher;
-import com.google.common.hash.Hashing;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1513,28 +1511,22 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
   }
 
   /**
-   * A stateful {@link DoFn} that commits batches of files to an Iceberg table.
+   * Commits batches of manifest files to an Iceberg table.
    *
-   * <p>Addresses two primary concerns:
-   *
-   * <ul>
-   *   <li><b>Concurrency:</b> Being stateful on a dummy {@code Void} key forces the runner to
-   *       process batches sequentially, preventing concurrent commit conflicts on the Iceberg
-   *       table.
-   *   <li><b>Idempotency:</b> Prevents duplicate commits during bundle failures by calculating a
-   *       deterministic hash for the file set. This ID is stored in the Iceberg {@code Snapshot}
-   *       summary, under the key {@code "beam.add-files-commit-id"}. Before committing, the DoFn
-   *       traverses backwards through recent snapshots to check if the current batch's ID is
-   *       already present.
-   * </ul>
-   *
-   * <p>Outputs the resulting Iceberg {@link Snapshot} information.
+   * <p>Stays stateful per table key so the runner processes batches for the same table one at a
+   * time. Each batch gets a deterministic SHA-256 ID stored under {@code
+   * "beam.add-files-commit-id"} and validated inside Iceberg's commit loop via {@link
+   * IdempotentCommits#commitIfAbsent}, so retries and overlapping worker assignments do not commit
+   * the same manifests twice.
    */
   static class CommitManifestFilesDoFn extends DoFn<KV<String, Iterable<byte[]>>, Row> {
     private final IcebergCatalogConfig catalogConfig;
     private transient @MonotonicNonNull Map<String, Table> tables = null;
-    private static final String COMMIT_ID_KEY = "beam.add-files-commit-id";
+    @VisibleForTesting static final String COMMIT_ID_KEY = "beam.add-files-commit-id";
 
+    // Kept so this DoFn stays stateful per table key (serializes batches and keeps streaming
+    // pipeline updates compatible). Not read or written on each element.
+    @SuppressWarnings("unused")
     @StateId("lastCommitTimestamp")
     private final StateSpec<ValueState<Long>> lastCommitTimestamp =
         StateSpecs.value(VarLongCoder.of());
@@ -1565,16 +1557,19 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
     }
 
     @ProcessElement
-    public void process(
-        @Element KV<String, Iterable<byte[]>> batch,
-        @AlwaysFetched @StateId("lastCommitTimestamp") ValueState<Long> lastCommitTimestamp,
-        OutputReceiver<Row> output)
+    public void process(@Element KV<String, Iterable<byte[]>> batch, OutputReceiver<Row> output)
         throws IOException {
       List<ManifestFile> manifests = new ArrayList<>();
+      List<String> manifestPaths = new ArrayList<>();
       for (byte[] bytes : batch.getValue()) {
-        manifests.add(ManifestFiles.decode(bytes));
+        ManifestFile manifest = ManifestFiles.decode(bytes);
+        manifests.add(manifest);
+        manifestPaths.add(manifest.path());
       }
-      String commitId = commitHash(manifests);
+      if (manifests.isEmpty()) {
+        return;
+      }
+      String commitId = IdempotentCommits.commitIdForPaths(manifestPaths);
       String identifier = batch.getKey();
       if (tables == null) {
         tables = new HashMap<>();
@@ -1587,65 +1582,30 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
       table.refresh();
       ensureNameMappingPresent(table);
 
-      if (shouldSkip(table, commitId, lastCommitTimestamp.read())) {
+      // Skip before FastAppend.appendManifest() copies each manifest file on a retry.
+      if (IdempotentCommits.findSnapshotWithProperty(table, COMMIT_ID_KEY, commitId) != null) {
+        LOG.info("Skipping duplicate commit for table '{}' (commit ID: {})", identifier, commitId);
         return;
       }
 
-      int numManifests = 0;
+      LOG.info("Committing {} files, with commit ID: {}", manifests.size(), commitId);
+      if (!commitManifests(table, manifests, commitId)) {
+        LOG.info("Skipping duplicate commit for table '{}' (commit ID: {})", identifier, commitId);
+        return;
+      }
+
+      Snapshot snapshot = IdempotentCommits.findCommittedSnapshot(table, COMMIT_ID_KEY, commitId);
+      output.output(SnapshotInfo.fromSnapshot(snapshot).toRow());
+      numManifestFilesAdded.inc(manifests.size());
+    }
+
+    @VisibleForTesting
+    static boolean commitManifests(Table table, List<ManifestFile> manifests, String commitId) {
       AppendFiles appendFiles = table.newFastAppend();
       for (ManifestFile file : manifests) {
         appendFiles.appendManifest(file);
-        numManifests++;
       }
-      appendFiles.set(COMMIT_ID_KEY, commitId);
-      LOG.info("Committing {} files, with commit ID: {}", numManifests, commitId);
-      appendFiles.commit();
-
-      Snapshot snapshot = table.currentSnapshot();
-      output.output(SnapshotInfo.fromSnapshot(snapshot).toRow());
-      lastCommitTimestamp.write(snapshot.timestampMillis());
-      numManifestFilesAdded.inc(numManifests);
-    }
-
-    private String commitHash(Iterable<ManifestFile> files) {
-      Hasher hasher = Hashing.sha256().newHasher();
-
-      // Extract, sort, and hash to ensure deterministic output
-      List<String> paths = new ArrayList<>();
-      for (ManifestFile file : files) {
-        paths.add(file.path());
-      }
-      Collections.sort(paths);
-
-      for (String path : paths) {
-        hasher.putString(path, StandardCharsets.UTF_8);
-      }
-      return hasher.hash().toString();
-    }
-
-    /**
-     * Performs a look-back through Iceberg table history to determine if this specific batch of
-     * files has already been successfully committed.
-     */
-    private boolean shouldSkip(Table table, String commitUID, @Nullable Long lastCommitTimestamp) {
-      if (lastCommitTimestamp == null) {
-        return false;
-      }
-
-      // check past snapshots to see if they contain the commit ID
-      @Nullable Snapshot current = table.currentSnapshot();
-      while (current != null && current.timestampMillis() > lastCommitTimestamp) {
-        Map<String, String> summary = current.summary();
-        if (summary != null && commitUID.equals(summary.get(COMMIT_ID_KEY))) {
-          return true; // commit already happened, we should skip
-        }
-        if (current.parentId() == null) {
-          break;
-        }
-        current = table.snapshot(current.parentId());
-      }
-
-      return false;
+      return IdempotentCommits.commitIfAbsent(appendFiles, COMMIT_ID_KEY, commitId);
     }
   }
 

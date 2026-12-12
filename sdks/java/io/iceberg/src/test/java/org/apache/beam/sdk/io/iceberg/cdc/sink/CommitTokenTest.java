@@ -34,6 +34,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.SnapshotUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Before;
 import org.junit.Rule;
@@ -149,12 +150,30 @@ public class CommitTokenTest {
 
   @Test
   public void heartbeatIsDueOnceTheTokenSnapshotIsOlderThanTheInterval() {
-    assertThat(token.shouldHeartbeat(table, 1_000L, 0L), equalTo(false));
+    assertThat(token.shouldHeartbeat(table, 1_000L, 1_000L, 0L), equalTo(false));
     commitToken(1_000L, 1L, null);
     long committedAt = checkStateNotNull(table.currentSnapshot()).timestampMillis();
 
-    assertThat(token.shouldHeartbeat(table, 1_000L, committedAt + 500L), equalTo(false));
-    assertThat(token.shouldHeartbeat(table, 1_000L, committedAt + 1_001L), equalTo(true));
+    assertThat(token.shouldHeartbeat(table, 1_000L, 1_000L, committedAt + 500L), equalTo(false));
+    assertThat(token.shouldHeartbeat(table, 1_000L, 1_000L, committedAt + 1_001L), equalTo(true));
+    // Must reject both when the table advanced past expected and when it rolled back below
+    // expected.
+    assertThat(token.shouldHeartbeat(table, 500L, 1_000L, committedAt + 1_001L), equalTo(false));
+    assertThat(token.shouldHeartbeat(table, 2_000L, 1_000L, committedAt + 1_001L), equalTo(false));
+  }
+
+  @Test
+  public void latestTokenIgnoresUnparseableAndOtherSinks() {
+    commitToken(1_000L, 7L, null);
+    table
+        .newAppend()
+        .set(CommitToken.COMMITTED_THROUGH_MS_PREFIX + SINK_ID, "corrupt")
+        .set(CommitToken.COMMITTED_THROUGH_MS_PREFIX + "other-sink", "9999")
+        .commit();
+
+    CommitToken.Recovered recovered = token.latestToken(SnapshotUtil.currentAncestors(table));
+    assertThat(recovered.committedThroughMs, equalTo(1_000L));
+    assertThat(recovered.maxCommittedSeq, equalTo(7L));
   }
 
   @Test
