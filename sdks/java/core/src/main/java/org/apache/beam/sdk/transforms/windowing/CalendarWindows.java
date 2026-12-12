@@ -116,7 +116,13 @@ public class CalendarWindows {
     public IntervalWindow assignWindow(Instant timestamp) {
       DateTime datetime = new DateTime(timestamp, timeZone);
 
-      int dayOffset = Days.daysBetween(startDate, datetime).getDays() / number * number;
+      int days = Days.daysBetween(startDate, datetime).getDays();
+      // daysBetween rounds toward zero. Round down instead, so that a timestamp before startDate is
+      // assigned to the window that contains it.
+      if (startDate.plusDays(days).isAfter(datetime)) {
+        days--;
+      }
+      int dayOffset = Math.floorDiv(days, number) * number;
 
       DateTime begin = startDate.plusDays(dayOffset);
       DateTime end = begin.plusDays(number);
@@ -222,13 +228,21 @@ public class CalendarWindows {
     public IntervalWindow assignWindow(Instant timestamp) {
       DateTime datetime = new DateTime(timestamp, timeZone);
 
-      int monthOffset =
-          Months.monthsBetween(startDate.withDayOfMonth(dayOfMonth), datetime).getMonths()
-              / number
-              * number;
+      DateTime offsetStart = startDate.withDayOfMonth(dayOfMonth);
 
-      DateTime begin = startDate.withDayOfMonth(dayOfMonth).plusMonths(monthOffset);
-      DateTime end = begin.plusMonths(number);
+      int months = Months.monthsBetween(offsetStart, datetime).getMonths();
+      // monthsBetween rounds toward zero. Round down instead, so that a timestamp before the start
+      // is assigned to the window that contains it.
+      if (offsetStart.plusMonths(months).isAfter(datetime)) {
+        months--;
+      }
+      int monthOffset = Math.floorDiv(months, number) * number;
+
+      DateTime begin = offsetStart.plusMonths(monthOffset);
+      // Compute end from offsetStart, not from begin: plusMonths moves a day that the month lacks
+      // (such as the 31st) to the last day of the month, and begin.plusMonths would keep that
+      // earlier day, ending this window before the next one begins.
+      DateTime end = offsetStart.plusMonths(monthOffset + number);
 
       return new IntervalWindow(begin.toInstant(), end.toInstant());
     }
@@ -341,10 +355,18 @@ public class CalendarWindows {
 
       DateTime offsetStart = startDate.withMonthOfYear(monthOfYear).withDayOfMonth(dayOfMonth);
 
-      int yearOffset = Years.yearsBetween(offsetStart, datetime).getYears() / number * number;
+      int years = Years.yearsBetween(offsetStart, datetime).getYears();
+      // yearsBetween rounds toward zero. Round down instead, so that a timestamp before the start
+      // is assigned to the window that contains it.
+      if (offsetStart.plusYears(years).isAfter(datetime)) {
+        years--;
+      }
+      int yearOffset = Math.floorDiv(years, number) * number;
 
       DateTime begin = offsetStart.plusYears(yearOffset);
-      DateTime end = begin.plusYears(number);
+      // Compute end from offsetStart, not from begin, for the same reason as in MonthsWindows: a
+      // window beginning on February 29 begins on February 28 in other years.
+      DateTime end = offsetStart.plusYears(yearOffset + number);
 
       return new IntervalWindow(begin.toInstant(), end.toInstant());
     }
