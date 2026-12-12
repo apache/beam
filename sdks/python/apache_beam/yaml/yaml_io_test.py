@@ -1248,6 +1248,29 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           equal_to(['b', 'c', 'd', 'e', 'f', 'g', 'h', 5]),
           label='CheckErrors')
 
+  def test_read_json_with_error_handling_skips_bad_lines_in_sample(self):
+    path = self.write_file(
+        'input.json',
+        b'not json\n'
+        b'["a", 1]\n'
+        b'{"name": "a", "count": 1}\n'
+        b'{"name": "b", "count": 2}\n')
+    # The sample should skip the bad lines and use the first good one.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
+      p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='b', count=2),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record.strip()),
+          equal_to(['not json', '["a", 1]']),
+          label='CheckErrors')
+
   def test_read_json_with_error_handling_rejects_nested_values(self):
     path = self.write_file(
         'input.json',

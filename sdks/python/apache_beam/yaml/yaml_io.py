@@ -209,7 +209,7 @@ def read_from_json(
   With ``error_handling``, each line is parsed on its own, and lines
   that fail to parse go to the error output instead of failing the pipeline.
   Each error row has the source file path and the raw line.
-  The column types come from the first 100 records of the first file.
+  The column types come from the first 100 valid records of the first file.
 
   Args:
     path (str): The file path to read from.  The path can contain glob
@@ -228,19 +228,21 @@ def read_from_json(
     return pd.read_json(
         io.StringIO(text), orient='records', lines=True, dtype=False)
 
+  def is_object(line):
+    try:
+      return isinstance(json.loads(line), dict)
+    except ValueError:
+      return False
+
   def sample(handle):
-    good_lines = []
-    for line in itertools.islice(_read_lines(handle), _SAMPLE_SIZE):
-      line = line.decode('utf-8', 'replace')
-      try:
-        if isinstance(json.loads(line), dict):
-          good_lines.append(line)
-      except ValueError:
-        pass
+    # Skip bad lines first, as the csv sample does, so that the sample
+    # has up to _SAMPLE_SIZE good records even if some lines are bad.
+    lines = (line.decode('utf-8', 'replace') for line in _read_lines(handle))
+    good_lines = list(itertools.islice(filter(is_object, lines), _SAMPLE_SIZE))
     if not good_lines:
       raise ValueError(
-          f'Found no JSON objects in the first {_SAMPLE_SIZE} lines '
-          'of the first file, so the column types are unknown.')
+          'Found no JSON objects in the first file, '
+          'so the column types are unknown.')
     return read_json(''.join(good_lines))
 
   def parse_record(line, proxy):
