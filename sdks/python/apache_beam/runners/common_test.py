@@ -158,6 +158,33 @@ class DoFnProcessTest(unittest.TestCase):
       expected_side = 3 if side_mode == 'default' else 2
       assert_that(result, equal_to([(5, Timestamp(123), expected_side)]))
 
+  @parameterized.expand([
+      ('default', 'default'),
+      ('positional', 'positional'),
+      ('keyword', 'keyword'),
+      ('side_input', 'side_input'),
+  ])
+  def test_dofn_process_default_arg_before_window_param(self, name, mode):
+    class DefaultBeforeWindow(DoFn):
+      def process(self, element, an_arg='x', w=DoFn.WindowParam):
+        yield an_arg, w.start
+
+    with TestPipeline() as p:
+      args, kwargs = [], {}
+      if mode == 'positional':
+        args = ['y']
+      elif mode == 'keyword':
+        kwargs = {'an_arg': 'y'}
+      elif mode == 'side_input':
+        args = [beam.pvalue.AsSingleton(p | 'SideInput' >> beam.Create(['y']))]
+      result = (
+          p
+          | 'Input' >> beam.Create([window.TimestampedValue(5, 12)])
+          | beam.WindowInto(window.FixedWindows(10))
+          | beam.ParDo(DefaultBeforeWindow(), *args, **kwargs))
+      expected = 'x' if mode == 'default' else 'y'
+      assert_that(result, equal_to([(expected, Timestamp(10))]))
+
   def test_dofn_process_keyparam(self):
     class DoFnProcessWithKeyparam(DoFn):
       def process(self, element, mykey=DoFn.KeyParam):
