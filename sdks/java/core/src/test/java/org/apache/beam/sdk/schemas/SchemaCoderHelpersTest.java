@@ -197,7 +197,7 @@ public class SchemaCoderHelpersTest {
     Coder<ReadableInstant> dtPassCoder =
         SchemaCoderHelpers.coderForFieldType(FieldType.logicalType(new DateTimePassThrough()));
     org.joda.time.DateTime jodaDt = new org.joda.time.DateTime(123_456L);
-    assertTrue(dtPassCoder.isRegisterByteSizeObserverCheap(jodaDt));
+    assertFalse(dtPassCoder.isRegisterByteSizeObserverCheap(jodaDt));
     byte[] encodedDt = CoderUtils.encodeToByteArray(dtPassCoder, jodaDt);
     assertEquals(jodaDt.toInstant(), CoderUtils.decodeFromByteArray(dtPassCoder, encodedDt));
     RecordingObserver dtObs = new RecordingObserver();
@@ -205,7 +205,8 @@ public class SchemaCoderHelpersTest {
     dtObs.advance();
     assertEquals(encodedDt.length, dtObs.total);
 
-    // Subclass overriding toBaseType/toInputType keeps LogicalTypeCoder; STRING is not alwaysCheap.
+    // Subclass overriding toBaseType/toInputType keeps LogicalTypeCoder and inherits false for
+    // isRegisterByteSizeObserverCheap.
     Coder<String> overrideCoder =
         SchemaCoderHelpers.coderForFieldType(
             FieldType.logicalType(new OverridingStringPassThrough()));
@@ -220,30 +221,35 @@ public class SchemaCoderHelpersTest {
 
   @Test
   public void testSchemaCoderAndRowCoderByteSizeObserverAndHashCode() throws Exception {
-    Schema cheapSchema = Schema.builder().addInt32Field("a").addInt64Field("b").build();
-    SchemaCoder<Row> cheapCoder = SchemaCoder.of(cheapSchema);
-    Row cheapRow = Row.withSchema(cheapSchema).addValues(1, 2L).build();
-    assertFalse(cheapCoder.isRegisterByteSizeObserverCheap(null));
-    assertTrue(cheapCoder.isRegisterByteSizeObserverCheap(cheapRow));
+    Schema numericSchema = Schema.builder().addInt32Field("a").addInt64Field("b").build();
+    SchemaCoder<Row> numericCoder = SchemaCoder.of(numericSchema);
+    Row numericRow = Row.withSchema(numericSchema).addValues(1, 2L).build();
+    assertFalse(numericCoder.isRegisterByteSizeObserverCheap(null));
+    assertFalse(numericCoder.isRegisterByteSizeObserverCheap(numericRow));
     RecordingObserver obs = new RecordingObserver();
-    cheapCoder.registerByteSizeObserver(cheapRow, obs);
+    numericCoder.registerByteSizeObserver(numericRow, obs);
     obs.advance();
-    assertEquals(CoderUtils.encodeToByteArray(cheapCoder, cheapRow).length, obs.total);
+    assertEquals(CoderUtils.encodeToByteArray(numericCoder, numericRow).length, obs.total);
 
-    Schema expensiveSchema = Schema.builder().addStringField("s").build();
-    RowCoder rowCoder = RowCoder.of(expensiveSchema);
-    assertEquals(31 + expensiveSchema.hashCode(), rowCoder.hashCode());
-    Row shortRow = Row.withSchema(expensiveSchema).addValues("hello").build();
-    assertTrue(rowCoder.isRegisterByteSizeObserverCheap(shortRow));
-    StringBuilder longStr = new StringBuilder();
-    for (int i = 0; i < 1100; i++) {
-      longStr.append('x');
-    }
-    Row expRow = Row.withSchema(expensiveSchema).addValues(longStr.toString()).build();
-    assertFalse(rowCoder.isRegisterByteSizeObserverCheap(expRow));
-    RecordingObserver expObs = new RecordingObserver();
-    rowCoder.registerByteSizeObserver(expRow, expObs);
-    expObs.advance();
-    assertEquals(CoderUtils.encodeToByteArray(rowCoder, expRow).length, expObs.total);
+    // SchemaCoder.isRegisterByteSizeObserverCheap returns false without invoking toRowFunction.
+    SchemaCoder<String> lazyToRowCoder =
+        SchemaCoder.of(
+            numericSchema,
+            org.apache.beam.sdk.values.TypeDescriptor.of(String.class),
+            s -> {
+              throw new AssertionError("toRowFunction must not be called by cheap check");
+            },
+            r -> "unused");
+    assertFalse(lazyToRowCoder.isRegisterByteSizeObserverCheap("value"));
+
+    Schema stringSchema = Schema.builder().addStringField("s").build();
+    RowCoder rowCoder = RowCoder.of(stringSchema);
+    assertEquals(31 + stringSchema.hashCode(), rowCoder.hashCode());
+    Row shortRow = Row.withSchema(stringSchema).addValues("hello").build();
+    assertFalse(rowCoder.isRegisterByteSizeObserverCheap(shortRow));
+    RecordingObserver shortObs = new RecordingObserver();
+    rowCoder.registerByteSizeObserver(shortRow, shortObs);
+    shortObs.advance();
+    assertEquals(CoderUtils.encodeToByteArray(rowCoder, shortRow).length, shortObs.total);
   }
 }
