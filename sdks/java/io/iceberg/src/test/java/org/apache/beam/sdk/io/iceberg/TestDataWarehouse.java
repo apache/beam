@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.io.iceberg.TestFixtures.createRecord;
 import static org.apache.iceberg.hadoop.HadoopOutputFile.fromPath;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
@@ -33,22 +34,31 @@ import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.orc.GenericOrcWriter;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.BaseDVFileWriter;
+import org.apache.iceberg.deletes.EqualityDeleteWriter;
+import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.orc.ORC;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Assert;
 import org.junit.rules.ExternalResource;
@@ -160,6 +170,83 @@ public class TestDataWarehouse extends ExternalResource {
         .withMetrics(appender.metrics())
         .withPartition(partition)
         .build();
+  }
+
+  /**
+   * Writes an unpartitioned Parquet data file in row groups of 10 rows. With {@code splitOffsets}
+   * false, the returned {@code DataFile} lists no row group offsets, as the files that {@code
+   * AddFiles} registers don't.
+   */
+  public DataFile writeRowGroups(
+      String filename, Schema schema, List<Record> records, boolean splitOffsets)
+      throws IOException {
+    Path path = new Path(location, filename);
+    FileAppender<Record> appender =
+        Parquet.write(fromPath(path, hadoopConf))
+            .createWriterFunc(GenericParquetWriter::create)
+            .schema(schema)
+            .set(TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, "1")
+            .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT, "10")
+            .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT, "10")
+            .overwrite()
+            .build();
+    try (FileAppender<Record> closing = appender) {
+      closing.addAll(records);
+    }
+    DataFiles.Builder file =
+        DataFiles.builder(PartitionSpec.unpartitioned())
+            .withInputFile(HadoopInputFile.fromPath(path, hadoopConf))
+            .withMetrics(appender.metrics());
+    return (splitOffsets ? file.withSplitOffsets(appender.splitOffsets()) : file).build();
+  }
+
+  /** Writes equality deletes on the primitive fields of {@code deleteSchema}. */
+  public DeleteFile writeEqualityDeletes(
+      Table table,
+      String filename,
+      Schema deleteSchema,
+      @Nullable StructLike partition,
+      List<Record> deletes)
+      throws IOException {
+    int[] fieldIds =
+        TypeUtil.indexById(deleteSchema.asStruct()).values().stream()
+            .filter(field -> field.type().isPrimitiveType())
+            .mapToInt(Types.NestedField::fieldId)
+            .sorted()
+            .toArray();
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(fieldIds)
+            .equalityDeleteRowSchema(deleteSchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table.io().newOutputFile(table.locationProvider().newDataLocation(filename))),
+                table.spec(),
+                partition);
+    try (EqualityDeleteWriter<Record> closing = writer) {
+      closing.write(deletes);
+    }
+    return writer.toDeleteFile();
+  }
+
+  /** Writes a v3 deletion vector that deletes {@code positions} of {@code dataFile}. */
+  public DeleteFile writeDeletionVector(Table table, DataFile dataFile, long... positions)
+      throws IOException {
+    BaseDVFileWriter writer =
+        new BaseDVFileWriter(
+            OutputFileFactory.builderFor(table, 1, 1).format(FileFormat.PUFFIN).build(),
+            path -> null);
+    try (BaseDVFileWriter closing = writer) {
+      for (long position : positions) {
+        closing.delete(
+            dataFile.location(),
+            position,
+            table.specs().get(dataFile.specId()),
+            dataFile.partition());
+      }
+    }
+    return Iterables.getOnlyElement(writer.result().deleteFiles());
   }
 
   public Table createTable(TableIdentifier tableId, Schema schema) {
