@@ -18,7 +18,6 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static java.util.stream.Collectors.toList;
-import static java.util.stream.Collectors.toSet;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.DATETIME_SPACE_FORMATTER;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.TIMESTAMP_FORMATTER;
 
@@ -57,13 +56,13 @@ import com.google.protobuf.Descriptors.FileDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import com.google.protobuf.UnsafeByteOperations;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -72,7 +71,9 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -374,7 +375,8 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.BYTES,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return ByteString.copyFrom(BaseEncoding.base64().decode((String) value));
+                      return UnsafeByteOperations.unsafeWrap(
+                          Base64.getDecoder().decode((String) value));
                     } else if (value instanceof byte[]) {
                       return ByteString.copyFrom((byte[]) value);
                     } else if (value instanceof ByteString) {
@@ -386,28 +388,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIMESTAMP,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      try {
-                        // '2011-12-03T10:15:30Z', '2011-12-03 10:15:30+05:00'
-                        // '2011-12-03 10:15:30 UTC', '2011-12-03T10:15:30 America/New_York'
-                        Instant timestamp = Instant.from(TIMESTAMP_FORMATTER.parse((String) value));
-                        return toEpochMicros(timestamp);
-                      } catch (DateTimeException e) {
-                        try {
-                          // for backwards compatibility, default time zone is UTC for values with
-                          // no time-zone
-                          // '2011-12-03T10:15:30'
-                          Instant timestamp =
-                              Instant.from(
-                                  TIMESTAMP_FORMATTER
-                                      .withZone(ZoneOffset.UTC)
-                                      .parse((String) value));
-                          return toEpochMicros(timestamp);
-                        } catch (DateTimeParseException err) {
-                          // "12345667"
-                          Instant timestamp = Instant.ofEpochMilli(Long.parseLong((String) value));
-                          return toEpochMicros(timestamp);
-                        }
-                      }
+                      return StorageApiDirectProtoSerializer.parseTimestampMicros((String) value);
                     } else if (value instanceof Instant) {
                       return toEpochMicros((Instant) value);
                     } else if (value instanceof org.joda.time.Instant) {
@@ -690,6 +671,8 @@ public class TableRowToStorageApiProto {
     private final List<SchemaInformation> subFields;
     private final Map<String, SchemaInformation> subFieldsByName;
     private final Iterable<SchemaInformation> parentSchemas;
+    private final String fullName;
+    private final ImmutableSet<String> requiredFieldLowerNames;
 
     private SchemaInformation(
         TableFieldSchema tableFieldSchema, Iterable<SchemaInformation> parentSchemas) {
@@ -697,13 +680,38 @@ public class TableRowToStorageApiProto {
       this.subFields = Lists.newArrayList();
       this.subFieldsByName = Maps.newHashMap();
       this.parentSchemas = parentSchemas;
+      if (!Iterables.isEmpty(parentSchemas)) {
+        String prefix =
+            StreamSupport.stream(parentSchemas.spliterator(), false)
+                .skip(1)
+                .map(SchemaInformation::getName)
+                .collect(Collectors.joining("."));
+        String selfName = tableFieldSchema.getName();
+        this.fullName = prefix.isEmpty() ? selfName : prefix + "." + selfName;
+      } else {
+        this.fullName = "";
+      }
+      ImmutableSet.Builder<String> requiredBuilder = ImmutableSet.builder();
       for (TableFieldSchema field : tableFieldSchema.getFieldsList()) {
         SchemaInformation schemaInformation =
             new SchemaInformation(
                 field, Iterables.concat(this.parentSchemas, ImmutableList.of(this)));
         subFields.add(schemaInformation);
-        subFieldsByName.put(field.getName().toLowerCase(), schemaInformation);
+        String lower = field.getName().toLowerCase();
+        subFieldsByName.put(lower, schemaInformation);
+        if (!schemaInformation.isNullable() && !schemaInformation.isRepeated()) {
+          requiredBuilder.add(lower);
+        }
       }
+      this.requiredFieldLowerNames = requiredBuilder.build();
+    }
+
+    List<SchemaInformation> getSubFields() {
+      return subFields;
+    }
+
+    ImmutableSet<String> getRequiredFieldLowerNames() {
+      return requiredFieldLowerNames;
     }
 
     // Returns a SchemaInformation that descends from this one. Does not modify the current
@@ -715,18 +723,7 @@ public class TableRowToStorageApiProto {
     }
 
     public String getFullName() {
-      if (!Iterables.isEmpty(parentSchemas)) {
-        String prefix =
-            StreamSupport.stream(parentSchemas.spliterator(), false)
-                .skip(1)
-                .map(SchemaInformation::getName)
-                .collect(Collectors.joining("."));
-        return prefix.isEmpty() ? getName() : prefix + "." + getName();
-      } else {
-        // We have a sentinal root node with the artificial name "root." Skip it as it's not
-        // actually part of the logical name.
-        return "";
-      }
+      return fullName;
     }
 
     public String getName() {
@@ -900,13 +897,8 @@ public class TableRowToStorageApiProto {
     }
 
     @Nullable Set<String> requiredFieldsRemaining = null;
-    if (!allowMissingRequiredFields) {
-      requiredFieldsRemaining =
-          schemaInformation.subFields.stream()
-              .filter(s -> !s.isNullable() && !s.isRepeated())
-              .map(SchemaInformation::getName)
-              .map(String::toLowerCase)
-              .collect(toSet());
+    if (!allowMissingRequiredFields && !schemaInformation.getRequiredFieldLowerNames().isEmpty()) {
+      requiredFieldsRemaining = new HashSet<>(schemaInformation.getRequiredFieldLowerNames());
     }
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
       String key = entry.getKey().toLowerCase();

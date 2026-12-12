@@ -20,12 +20,15 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.Serializable;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDynamicDestinations.MessageConverter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A cache for {@link MessageConverter} objects.
@@ -42,6 +45,9 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
     this.operationName = operationName;
   }
 
+  private static final AtomicLong CACHE_GENERATION = new AtomicLong();
+  private static final long FAST_CACHE_TTL_NANOS = TimeUnit.MINUTES.toNanos(5);
+
   // Cache MessageConverters since creating them can be expensive. Cache is keyed by transform name
   // and the destination.
   private static final Cache<KV<String, ?>, MessageConverter<?>> CACHED_MESSAGE_CONVERTERS =
@@ -55,7 +61,29 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
   private final Cache<DestinationT, MessageConverter<ElementT>> localMessageConverters =
       CacheBuilder.newBuilder().expireAfterAccess(java.time.Duration.ofMinutes(15)).build();
 
+  private static final class LastEntry<DestT, ElemT> {
+    final DestT destination;
+    final MessageConverter<ElemT> converter;
+    final long generation;
+    final long expireNanos;
+
+    LastEntry(
+        DestT destination, MessageConverter<ElemT> converter, long generation, long expireNanos) {
+      this.destination = destination;
+      this.converter = converter;
+      this.generation = generation;
+      this.expireNanos = expireNanos;
+    }
+  }
+
+  // 1-entry fast path for the overwhelmingly common single/static-destination case, bounded by a
+  // 5-minute TTL so Guava's 15-minute expireAfterAccess caches stay refreshed and clear() is
+  // respected cleanly.
+  private transient volatile @Nullable LastEntry<DestinationT, ElementT> lastEntry;
+  private transient volatile long localGeneration = 0L;
+
   static void clear() {
+    CACHE_GENERATION.incrementAndGet();
     CACHED_MESSAGE_CONVERTERS.invalidateAll();
   }
 
@@ -66,16 +94,32 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       DatasetService datasetService,
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
+    long gen = CACHE_GENERATION.get();
+    long now = System.nanoTime();
+    @Nullable LastEntry<DestinationT, ElementT> entry = lastEntry;
+    if (entry != null
+        && entry.generation == gen
+        && now - entry.expireNanos < 0L
+        && (entry.destination == destination || entry.destination.equals(destination))) {
+      return entry.converter;
+    }
+    if (localGeneration != gen) {
+      localMessageConverters.invalidateAll();
+      localGeneration = gen;
+    }
     // Lookup first in the local cache, and fall back to the static cache if necessary.
-    return localMessageConverters.get(
-        destination,
-        () ->
-            (MessageConverter<ElementT>)
-                CACHED_MESSAGE_CONVERTERS.get(
-                    KV.of(operationName, destination),
-                    () ->
-                        dynamicDestinations.getMessageConverter(
-                            destination, pipelineOptions, datasetService, writeStreamService)));
+    MessageConverter<ElementT> result =
+        localMessageConverters.get(
+            destination,
+            () ->
+                (MessageConverter<ElementT>)
+                    CACHED_MESSAGE_CONVERTERS.get(
+                        KV.of(operationName, destination),
+                        () ->
+                            dynamicDestinations.getMessageConverter(
+                                destination, pipelineOptions, datasetService, writeStreamService)));
+    lastEntry = new LastEntry<>(destination, result, gen, now + FAST_CACHE_TTL_NANOS);
+    return result;
   }
 
   public KV<String, ShardedKey<?>> getAppendClientKey(ShardedKey<DestinationT> shardedKey) {

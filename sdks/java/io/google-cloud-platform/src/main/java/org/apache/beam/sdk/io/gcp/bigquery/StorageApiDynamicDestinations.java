@@ -40,6 +40,17 @@ abstract class StorageApiDynamicDestinations<T, DestinationT>
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception;
 
+    default StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable org.joda.time.Instant timestamp)
+        throws Exception {
+      StorageApiWritePayload payload =
+          toMessage(element, rowMutationInformation, collectedExceptions);
+      return timestamp != null ? payload.withTimestamp(timestamp) : payload;
+    }
+
     TableRow toFailsafeTableRow(T element);
 
     void updateSchemaFromTable() throws IOException, InterruptedException;

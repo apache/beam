@@ -37,6 +37,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Object>
     extends StorageApiDynamicDestinations<T, DestinationT> {
   private final TableSchema tableSchema;
+  private final Schema beamSchema;
   private final SerializableFunction<T, Row> toRow;
   private final @Nullable
       SerializableBiFunction<TableRowToStorageApiProto.@Nullable SchemaInformation, T, TableRow>
@@ -53,6 +54,7 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
           formatRecordOnFailureFunction,
       boolean usesCdc) {
     super(inner);
+    this.beamSchema = schema;
     this.tableSchema = BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema);
     this.toRow = toRow;
     this.formatRecordOnFailureFunction = formatRecordOnFailureFunction;
@@ -72,16 +74,24 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
   class BeamRowConverter implements MessageConverter<T> {
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final StorageApiDirectProtoSerializer.CompiledBeamRowSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledBeamRowSerializer directCdcSerializer;
 
     BeamRowConverter() throws Exception {
       this.descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(tableSchema, true, false);
+      this.directSerializer =
+          StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(beamSchema, descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 Preconditions.checkStateNotNull(tableSchema), true, true);
+        this.directCdcSerializer =
+            StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(
+                beamSchema, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        this.directCdcSerializer = null;
       }
     }
 
@@ -104,21 +114,41 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        org.joda.time.@Nullable Instant timestamp)
+        throws Exception {
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
+      StorageApiDirectProtoSerializer.CompiledBeamRowSerializer serializerToUse = directSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        serializerToUse = Preconditions.checkStateNotNull(directCdcSerializer);
       }
-      Message msg =
-          BeamRowToStorageApiProto.messageFromBeamRow(
-              descriptorToUse, toRow.apply(element), changeType, changeSequenceNum);
+      Row row = toRow.apply(element);
+      byte[] payloadBytes;
+      if (serializerToUse.matchesSchema(row.getSchema())) {
+        payloadBytes = serializerToUse.serialize(row, changeType, changeSequenceNum);
+      } else {
+        Message msg =
+            BeamRowToStorageApiProto.messageFromBeamRow(
+                descriptorToUse, row, changeType, changeSequenceNum);
+        payloadBytes = msg.toByteArray();
+      }
       return StorageApiWritePayload.of(
-          msg.toByteArray(),
+          payloadBytes,
           null,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp);
     }
 
     @Override

@@ -181,10 +181,19 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
             pipelineOptions,
             getDatasetService(pipelineOptions),
             getWriteStreamService(pipelineOptions));
+    if (!hasSchemaUpdateOptions) {
+      // Single-element hot path: avoid allocating ImmutableList, TimestampedValue, and ArrayList.
+      processSingleElement(
+          messageConverter,
+          destination,
+          element.getValue(),
+          timestamp,
+          o,
+          TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      return;
+    }
     TableRowToStorageApiProto.ErrorCollector errorCollector =
-        hasSchemaUpdateOptions
-            ? UpgradeTableSchema.newErrorCollector()
-            : TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT;
+        UpgradeTableSchema.newErrorCollector();
     Iterable<TimestampedValue<KV<DestinationT, ElementT>>> unProcessed =
         handleProcessElements(
             messageConverter,
@@ -207,6 +216,58 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
               o.get(retryElementsWaitingForSchemaTag)
                   .outputWithTimestamp(tv.getValue(), tv.getTimestamp()));
     }
+  }
+
+  private boolean processSingleElement(
+      StorageApiDynamicDestinations.MessageConverter<ElementT> messageConverter,
+      DestinationT destination,
+      ElementT element,
+      Instant timestamp,
+      MultiOutputReceiver o,
+      TableRowToStorageApiProto.ErrorCollector errorCollector)
+      throws Exception {
+    RowMutationInformation rowMutationInformation = null;
+    if (rowMutationFn != null) {
+      rowMutationInformation = Preconditions.checkStateNotNull(rowMutationFn).apply(element);
+    }
+    StorageApiWritePayload payload;
+    try {
+      payload =
+          messageConverter.toMessage(element, rowMutationInformation, errorCollector, timestamp);
+    } catch (TableRowToStorageApiProto.SchemaConversionException conversionException) {
+      TableRow failsafeTableRow;
+      try {
+        failsafeTableRow = messageConverter.toFailsafeTableRow(element);
+      } catch (Exception e) {
+        badRecordRouter.route(
+            o, KV.of(destination, element), elementCoder, e, "Unable to convert value to TableRow");
+        return true;
+      }
+      TableReference tableReference = null;
+      TableDestination tableDestination = dynamicDestinations.getTable(destination);
+      if (tableDestination != null) {
+        tableReference = tableDestination.getTableReference();
+      }
+      o.get(failedWritesTag)
+          .outputWithTimestamp(
+              new BigQueryStorageApiInsertError(
+                  failsafeTableRow, conversionException.toString(), tableReference),
+              timestamp);
+      return true;
+    } catch (Exception e) {
+      badRecordRouter.route(
+          o,
+          KV.of(destination, element),
+          elementCoder,
+          e,
+          "Unable to convert value to StorageWriteApiPayload");
+      return true;
+    }
+    if (errorCollector.isEmpty()) {
+      o.get(successfulWritesTag).outputWithTimestamp(KV.of(destination, payload), timestamp);
+      return true;
+    }
+    return false;
   }
 
   @FinishBundle
@@ -237,59 +298,13 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
     List<TimestampedValue<KV<DestinationT, ElementT>>> unprocessedElements = Lists.newArrayList();
 
     for (TimestampedValue<KV<DestinationT, ElementT>> value : values) {
-      DestinationT destination = value.getValue().getKey();
-      ElementT element = value.getValue().getValue();
-      Instant timestamp = value.getTimestamp();
-
-      RowMutationInformation rowMutationInformation = null;
-      if (rowMutationFn != null) {
-        rowMutationInformation = Preconditions.checkStateNotNull(rowMutationFn).apply(element);
-      }
-      StorageApiWritePayload payload;
-      try {
-        payload =
-            messageConverter
-                .toMessage(element, rowMutationInformation, errorCollector)
-                .withTimestamp(timestamp);
-      } catch (TableRowToStorageApiProto.SchemaConversionException conversionException) {
-        // If the user did not set schemaUpdateOptions or if we encounter an error we cannot address
-        // via schema update,
-        // the error is caught here.
-        TableRow failsafeTableRow;
-        try {
-          failsafeTableRow = messageConverter.toFailsafeTableRow(element);
-        } catch (Exception e) {
-          badRecordRouter.route(
-              o,
-              KV.of(destination, element),
-              elementCoder,
-              e,
-              "Unable to convert value to TableRow");
-          continue;
-        }
-        TableReference tableReference = null;
-        TableDestination tableDestination = dynamicDestinations.getTable(destination);
-        if (tableDestination != null) {
-          tableReference = tableDestination.getTableReference();
-        }
-        o.get(failedWritesTag)
-            .outputWithTimestamp(
-                new BigQueryStorageApiInsertError(
-                    failsafeTableRow, conversionException.toString(), tableReference),
-                timestamp);
-        continue;
-      } catch (Exception e) {
-        badRecordRouter.route(
-            o,
-            KV.of(destination, element),
-            elementCoder,
-            e,
-            "Unable to convert value to StorageWriteApiPayload");
-        continue;
-      }
-      if (errorCollector.isEmpty()) {
-        o.get(successfulWritesTag).outputWithTimestamp(KV.of(destination, payload), timestamp);
-      } else {
+      if (!processSingleElement(
+          messageConverter,
+          value.getValue().getKey(),
+          value.getValue().getValue(),
+          value.getTimestamp(),
+          o,
+          errorCollector)) {
         // This should only happen if the user sets schemaUpdateOptions.
         unprocessedElements.add(value);
       }
