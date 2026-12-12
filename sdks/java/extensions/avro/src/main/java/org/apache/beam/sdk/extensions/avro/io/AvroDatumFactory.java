@@ -129,10 +129,12 @@ public abstract class AvroDatumFactory<T>
   public static class SpecificDatumFactory<T> extends AvroDatumFactory<T> {
     public SpecificDatumFactory(Class<T> type) {
       super(type);
+      AvroClassSecurityCompat.trust(type);
     }
 
     @Override
     public DatumReader<T> apply(Schema writer, Schema reader) {
+      AvroClassSecurityCompat.trust(type);
       // create the datum writer using the Class<T> api.
       // avro will load the proper class loader and when using avro 1.9
       // the proper data with conversions (SpecificData.getForClass)
@@ -145,6 +147,7 @@ public abstract class AvroDatumFactory<T>
 
     @Override
     public DatumWriter<T> apply(Schema writer) {
+      AvroClassSecurityCompat.trust(type);
       // create the datum writer using the Class<T> api.
       // avro will load the proper class loader and when using avro 1.9
       // the proper data with conversions (SpecificData.getForClass)
@@ -165,10 +168,12 @@ public abstract class AvroDatumFactory<T>
   public static class ReflectDatumFactory<T> extends AvroDatumFactory<T> {
     public ReflectDatumFactory(Class<T> type) {
       super(type);
+      AvroClassSecurityCompat.trust(type);
     }
 
     @Override
     public DatumReader<T> apply(Schema writer, Schema reader) {
+      AvroClassSecurityCompat.trust(type);
       ReflectData data = newReflectData(type);
       AvroUtils.addLogicalTypeConversions(data);
       return new ReflectDatumReader<>(writer, reader, data);
@@ -176,6 +181,7 @@ public abstract class AvroDatumFactory<T>
 
     @Override
     public DatumWriter<T> apply(Schema writer) {
+      AvroClassSecurityCompat.trust(type);
       ReflectData data = newReflectData(type);
       AvroUtils.addLogicalTypeConversions(data);
       return new ReflectDatumWriter<>(writer, data);
