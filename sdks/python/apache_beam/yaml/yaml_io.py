@@ -409,8 +409,14 @@ class _ReadFilesWithErrors(beam.PTransform):
     self._sample = sample
     self._parse_file = parse_file
     self._filename_column = filename_column
-    self._error_output = yaml_utils.SafeLineLoader.strip_metadata(
-        error_handling)['output']
+    error_handling = yaml_utils.SafeLineLoader.strip_metadata(error_handling)
+    if 'output' not in error_handling:
+      raise ValueError('Missing output in error_handling.')
+    if error_handling['output'] == 'good':
+      raise ValueError(
+          "The error_handling output cannot be named 'good', "
+          "because that is the name of the main output.")
+    self._error_output = error_handling['output']
 
   def expand(self, root):
     match = beam_io.filesystems.FileSystems.match([self._path], limits=[1])[0]

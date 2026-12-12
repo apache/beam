@@ -1347,6 +1347,18 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           equal_to([True]),
           label='CheckErrors')
 
+  def test_read_with_error_handling_needs_output(self):
+    path = self.write_file('input.json', b'{"name": "a"}\n')
+    with self.assertRaisesRegex(ValueError, 'Missing output'):
+      _ = beam.Pipeline() | yaml_io.read_from_json(
+          path, error_handling={'outptu': 'errors'})
+
+  def test_read_with_error_handling_output_cannot_be_good(self):
+    path = self.write_file('input.csv', b'name\na\n')
+    with self.assertRaisesRegex(ValueError, "cannot be named 'good'"):
+      _ = beam.Pipeline() | yaml_io.read_from_csv(
+          path, error_handling={'output': 'good'})
+
   def test_read_csv_without_error_handling_fails(self):
     path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
     with self.assertRaises(Exception):
