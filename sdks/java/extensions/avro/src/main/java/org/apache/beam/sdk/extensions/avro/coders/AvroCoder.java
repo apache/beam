@@ -423,6 +423,7 @@ public class AvroCoder<T> extends CustomCoder<T> {
   }
 
   protected AvroCoder(AvroDatumFactory<T> datumFactory, Schema schema) {
+    org.apache.beam.sdk.extensions.avro.io.AvroClassSecurityCompat.trustSchema(schema);
     this.datumFactory = datumFactory;
     this.schemaSupplier = new SerializableSchemaSupplier(schema);
     this.typeDescriptor = TypeDescriptor.of(datumFactory.getType());

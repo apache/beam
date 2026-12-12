@@ -129,6 +129,7 @@ public abstract class AvroDatumFactory<T>
   public static class SpecificDatumFactory<T> extends AvroDatumFactory<T> {
     public SpecificDatumFactory(Class<T> type) {
       super(type);
+      AvroClassSecurityCompat.trust(type);
     }
 
     @Override
@@ -165,6 +166,7 @@ public abstract class AvroDatumFactory<T>
   public static class ReflectDatumFactory<T> extends AvroDatumFactory<T> {
     public ReflectDatumFactory(Class<T> type) {
       super(type);
+      AvroClassSecurityCompat.trust(type);
     }
 
     @Override

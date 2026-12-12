@@ -351,6 +351,7 @@ public class AvroIO {
    * <p>The schema must be specified using one of the {@code withSchema} functions.
    */
   public static <T> Read<T> read(Class<T> recordClass) {
+    AvroClassSecurityCompat.trust(recordClass);
     return new AutoValue_AvroIO_Read.Builder<T>()
         .setMatchConfiguration(MatchConfiguration.create(EmptyMatchTreatment.DISALLOW))
         .setRecordClass(recordClass)
@@ -365,6 +366,7 @@ public class AvroIO {
    * returned by {@link FileIO#readMatches}.
    */
   public static <T> ReadFiles<T> readFiles(Class<T> recordClass) {
+    AvroClassSecurityCompat.trust(recordClass);
     return new AutoValue_AvroIO_ReadFiles.Builder<T>()
         .setRecordClass(recordClass)
         .setSchema(ReflectData.get().getSchema(recordClass))
@@ -384,6 +386,7 @@ public class AvroIO {
    */
   @Deprecated
   public static <T> ReadAll<T> readAll(Class<T> recordClass) {
+    AvroClassSecurityCompat.trust(recordClass);
     return new AutoValue_AvroIO_ReadAll.Builder<T>()
         .setMatchConfiguration(MatchConfiguration.create(EmptyMatchTreatment.ALLOW_IF_WILDCARD))
         .setRecordClass(recordClass)
@@ -517,6 +520,7 @@ public class AvroIO {
    * pattern).
    */
   public static <T> Write<T> write(Class<T> recordClass) {
+    AvroClassSecurityCompat.trust(recordClass);
     return new Write<>(
         AvroIO.<T, T>defaultWriteBuilder()
             .setGenericRecords(false)
