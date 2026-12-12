@@ -26,9 +26,39 @@ task wordCount() {
   dependsOn(tasks.named("goPrepare"))
   description "Run the Go word count example"
   doLast {
-    project.exec {
-      executable "sh"
-      args '-c', "${project.ext.goCmd} build -o ./build/bin/wordcount github.com/apache/beam/sdks/v2/go/examples/wordcount"
+    // Retry transient Go module proxy transport errors (e.g. HTTP/2 stream
+    // INTERNAL_ERROR from proxy.golang.org on cold caches); already-fetched
+    // modules remain cached in GOMODCACHE across attempts.
+    def maxAttempts = 3
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      def stderrBuf = new java.io.ByteArrayOutputStream()
+      def result = project.exec {
+        executable "sh"
+        args '-c', "${project.ext.goCmd} build -o ./build/bin/wordcount github.com/apache/beam/sdks/v2/go/examples/wordcount"
+        ignoreExitValue = true
+        errorOutput = stderrBuf
+      }
+      def stderrText = stderrBuf.toString('UTF-8')
+      if (!stderrText.isEmpty()) {
+        System.err.print(stderrText)
+      }
+      if (result.exitValue == 0) {
+        return
+      }
+      def isTransientProxyError =
+          stderrText.contains("proxy.golang.org") &&
+          (stderrText.contains("stream error") ||
+              stderrText.contains("INTERNAL_ERROR") ||
+              stderrText.contains("TLS handshake timeout") ||
+              stderrText.contains("connection reset") ||
+              stderrText.contains("unexpected EOF"))
+      if (!isTransientProxyError || attempt == maxAttempts) {
+        result.rethrowFailure()
+      }
+      logger.warn(
+          "Transient proxy.golang.org error during :sdks:go:examples:wordCount " +
+          "(attempt {}/{}), retrying in {}s...", attempt, maxAttempts, attempt * 5)
+      Thread.sleep(attempt * 5000L)
     }
   }
 }
