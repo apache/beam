@@ -148,6 +148,15 @@ public final class CdcSinkTestUtils {
    */
   static RecordDeltaTaskWriter deltaWriter(
       Table table, Set<Integer> equalityFieldIds, boolean upsert, long targetFileSizeBytes) {
+    return deltaWriter(table, equalityFieldIds, upsert, targetFileSizeBytes, targetFileSizeBytes);
+  }
+
+  static RecordDeltaTaskWriter deltaWriter(
+      Table table,
+      Set<Integer> equalityFieldIds,
+      boolean upsert,
+      long targetDataFileSizeBytes,
+      long targetDeleteFileSizeBytes) {
     FileFormat dataFormat = RecordDeltaTaskWriter.dataFileFormat(table);
     FileFormat deleteFormat = RecordDeltaTaskWriter.deleteFileFormat(table, dataFormat);
     return RecordDeltaTaskWriter.create(
@@ -155,7 +164,8 @@ public final class CdcSinkTestUtils {
         table.spec(),
         equalityFieldIds,
         upsert,
-        targetFileSizeBytes,
+        targetDataFileSizeBytes,
+        targetDeleteFileSizeBytes,
         OutputFileFactory.builderFor(table, 1, 1).build(),
         dataFormat,
         deleteFormat);
