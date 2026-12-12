@@ -10,3 +10,7 @@ Thank you for your contribution! Follow this checklist to help us incorporate yo
 See [CONTRIBUTING.md]() for more details.
 
 -->
+
+### Author Review Attestation (Required)
+- [ ] I, the PR author, have personally reviewed every line of this PR.
+<!-- Required for all human PRs. AI agents MUST leave this box unchecked for the human author. See AI_POLICY.md. -->

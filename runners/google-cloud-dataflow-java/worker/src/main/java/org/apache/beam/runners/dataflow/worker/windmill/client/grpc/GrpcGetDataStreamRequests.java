@@ -17,8 +17,6 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList.toImmutableList;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -29,17 +27,10 @@ import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.GlobalDataRequest;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.KeyedGetDataRequest;
-import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStreamShutdownException;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /** Utility data classes for {@link GrpcGetDataStream}. */
 final class GrpcGetDataStreamRequests {
-  private static final Logger LOG = LoggerFactory.getLogger(GrpcGetDataStreamRequests.class);
-  private static final int STREAM_CANCELLED_ERROR_LOG_LIMIT = 3;
-
   private GrpcGetDataStreamRequests() {}
 
   private static String debugFormat(long value) {
@@ -191,7 +182,6 @@ final class GrpcGetDataStreamRequests {
     private final CountDownLatch sent = new CountDownLatch(1);
     private long byteSize = 0;
     private volatile boolean finalized = false;
-    private volatile boolean failed = false;
 
     /** Returns a read-only view of requests. */
     List<QueuedRequest> requestsView() {
@@ -261,7 +251,6 @@ final class GrpcGetDataStreamRequests {
 
     /** Let waiting for threads know that a failure occurred. */
     void notifyFailed() {
-      failed = true;
       for (QueuedRequest request : requests) {
         request.getResponseStream().cancel();
       }
@@ -269,36 +258,13 @@ final class GrpcGetDataStreamRequests {
     }
 
     /**
-     * Block until notified of a successful send via {@link #notifySent()} or a non-retryable
-     * failure via {@link #notifyFailed()}. On failure, throw an exception for waiters.
+     * Block until notified of a successful send via {@link #notifySent()} or a failure via {@link
+     * #notifyFailed()}.
      *
      * @implNote Thread safe.
      */
-    void waitForSendOrFailNotification()
-        throws InterruptedException, WindmillStreamShutdownException {
+    void waitForSendOrFailNotification() throws InterruptedException {
       sent.await();
-      if (failed) {
-        ImmutableList<String> cancelledRequests = createStreamCancelledErrorMessages();
-        if (!cancelledRequests.isEmpty()) {
-          LOG.error("Requests failed for the following batches: {}", cancelledRequests);
-          throw new WindmillStreamShutdownException(
-              "Requests failed for batch containing "
-                  + String.join(", ", cancelledRequests)
-                  + " ... requests. This is most likely due to the stream being explicitly closed"
-                  + " which happens when the work is marked as invalid on the streaming"
-                  + " backend when key ranges shuffle around. This is transient and corresponding"
-                  + " work will eventually be retried.");
-        }
-
-        throw new WindmillStreamShutdownException("Stream was shutdown while waiting for send.");
-      }
-    }
-
-    private ImmutableList<String> createStreamCancelledErrorMessages() {
-      return requests.stream()
-          .map(QueuedRequest::toString)
-          .limit(STREAM_CANCELLED_ERROR_LOG_LIMIT)
-          .collect(toImmutableList());
     }
   }
 }

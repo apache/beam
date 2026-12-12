@@ -25,11 +25,15 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: 'v*'
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
     paths: ['sdks/python/**', 'model/**']
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
@@ -74,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup environment
-        uses: ./.github/actions/setup-environment-action
+        uses: $/.github/actions/setup-environment-action
         with:
           python-version: default
       - name: Build source
@@ -92,6 +96,7 @@ jobs:
   python_unit_tests:
     name: 'Python Unit Tests'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +113,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup environment
-        uses: ./.github/actions/setup-environment-action
+        uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.params.py_ver }}
       - name: Install tox
@@ -135,6 +140,7 @@ jobs:
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +152,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install python
-        uses: ./.github/actions/setup-environment-action
+        uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python }}
       - name: Install requirements

@@ -17,9 +17,18 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Splitter;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Streams;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -44,6 +53,7 @@ import org.apache.beam.sdk.testing.UsesTestStream;
 import org.apache.beam.sdk.testing.UsesTestStreamWithProcessingTime;
 import org.apache.beam.sdk.testing.UsesTimersInParDo;
 import org.apache.beam.sdk.testing.ValidatesRunner;
+import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
@@ -54,12 +64,6 @@ import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Streams;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Rule;
@@ -861,5 +865,38 @@ public class GroupIntoBatchesTest implements Serializable {
               return null;
             });
     pipeline.run();
+  }
+
+  @Test
+  public void testMaxBatchSizeThrows() {
+    assertThrows(IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(Long.MAX_VALUE));
+    assertThrows(
+        IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(10).withSize(Long.MAX_VALUE));
+  }
+
+  @Test
+  public void testMaxBatchSizeBytesThrows() {
+    assertThrows(IllegalArgumentException.class, () -> GroupIntoBatches.ofByteSize(Long.MAX_VALUE));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> GroupIntoBatches.ofByteSize(10).withByteSize(Long.MAX_VALUE));
+  }
+
+  @Test
+  public void testDisplayData() {
+    GroupIntoBatches<String, Integer> transform =
+        GroupIntoBatches.<String, Integer>ofSize(10)
+            .withByteSize(20)
+            .withMaxBufferingDuration(Duration.standardSeconds(5));
+    DisplayData displayData = DisplayData.from(transform);
+    assertThat(displayData, hasDisplayItem("batchSize", 10));
+    assertThat(displayData, hasDisplayItem("batchSizeBytes", 20));
+    assertThat(displayData, hasDisplayItem("maxBufferingDuration", Duration.standardSeconds(5)));
+
+    DisplayData shardedDisplayData = DisplayData.from(transform.withShardedKey());
+    assertThat(shardedDisplayData, hasDisplayItem("batchSize", 10));
+    assertThat(shardedDisplayData, hasDisplayItem("batchSizeBytes", 20));
+    assertThat(
+        shardedDisplayData, hasDisplayItem("maxBufferingDuration", Duration.standardSeconds(5)));
   }
 }

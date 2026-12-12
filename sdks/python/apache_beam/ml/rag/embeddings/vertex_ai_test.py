@@ -21,8 +21,10 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 
 import pytest
+from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.ml.rag.types import Chunk
@@ -123,11 +125,36 @@ class VertexAIImageAdapterTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "Expected image content"):
       adapter.input_fn([item])
 
-  def test_image_adapter_str_input(self):
+  @parameterized.expand([
+      ('gs://bucket/img.jpg', ),
+      ('https://storage.googleapis.com/bucket/img.jpg', ),
+  ])
+  def test_image_adapter_str_input(self, uri):
     adapter = _create_image_adapter()
-    item = EmbeddableItem.from_image('gs://bucket/img.jpg', id='img1')
+    item = EmbeddableItem.from_image(uri, id='img1')
     images = adapter.input_fn([item])
     self.assertEqual(len(images), 1)
+
+  def test_local_path_rejected_by_default(self):
+    embedder = VertexAIImageEmbeddings(model_name='multimodalembedding@001')
+    item = EmbeddableItem.from_image('/tmp/img.png', id='img1')
+    with mock.patch(
+        'apache_beam.ml.rag.embeddings.vertex_ai.Image.load_from_file'
+    ) as mock_load:
+      with self.assertRaisesRegex(ValueError, 'allow_local_paths=True'):
+        embedder.type_adapter.input_fn([item])
+    mock_load.assert_not_called()
+
+  def test_local_path_allowed_with_option(self):
+    embedder = VertexAIImageEmbeddings(
+        model_name='multimodalembedding@001', allow_local_paths=True)
+    item = EmbeddableItem.from_image('/tmp/img.png', id='img1')
+    with mock.patch(
+        'apache_beam.ml.rag.embeddings.vertex_ai.Image.load_from_file'
+    ) as mock_load:
+      images = embedder.type_adapter.input_fn([item])
+    mock_load.assert_called_once_with('/tmp/img.png')
+    self.assertEqual(images, [mock_load.return_value])
 
   def test_image_adapter_bytes_input(self):
     adapter = _create_image_adapter()

@@ -19,8 +19,11 @@
 
 # pytype: skip-file
 
+import calendar
+import json
 import unittest
 from datetime import datetime
+from datetime import timedelta
 
 # pylint: disable=ungrouped-imports
 import hamcrest as hc
@@ -260,8 +263,222 @@ class DisplayDataTest(unittest.TestCase):
 
     hc.assert_that(dd.items, hc.has_items(*expected_items))
 
+  def test_display_data_item_repr(self):
+    def parse_repr(item):
+      text = repr(item)
+      self.assertTrue(text.startswith('DisplayDataItem('), text)
+      self.assertTrue(text.endswith(')'), text)
+      return json.loads(text[len('DisplayDataItem('):-1])
 
-# TODO: Test __repr__ function
+    self.assertEqual(
+        parse_repr(DisplayDataItem('abc', namespace='ns', key='k_str')), {
+            'key': 'k_str',
+            'namespace': 'ns',
+            'type': 'STRING',
+            'value': 'abc',
+        })
+    self.assertEqual(
+        parse_repr(DisplayDataItem(42, namespace='ns', key='k_int')), {
+            'key': 'k_int',
+            'namespace': 'ns',
+            'type': 'INTEGER',
+            'value': 42,
+        })
+    self.assertEqual(
+        parse_repr(DisplayDataItem(3.5, namespace='ns', key='k_float')), {
+            'key': 'k_float',
+            'namespace': 'ns',
+            'type': 'FLOAT',
+            'value': 3.5,
+        })
+    self.assertEqual(
+        parse_repr(DisplayDataItem(True, namespace='ns', key='k_bool')), {
+            'key': 'k_bool',
+            'namespace': 'ns',
+            'type': 'BOOLEAN',
+            'value': True,
+        })
+
+    cls_item = DisplayDataItem(
+        HasDisplayData,
+        url='https://beam.apache.org',
+        label='cls_label',
+        namespace='ns',
+        key='k_cls')
+    self.assertEqual(
+        parse_repr(cls_item),
+        {
+            'key': 'k_cls',
+            'namespace': 'ns',
+            'type': 'STRING',
+            'url': 'https://beam.apache.org',
+            'shortValue': 'HasDisplayData',
+            'label': 'cls_label',
+            'value': '{}.{}'.format(
+                HasDisplayData.__module__, HasDisplayData.__name__),
+        })
+
+    custom_short_item = DisplayDataItem(
+        HasDisplayData,
+        namespace='ns',
+        key='k_cls_short',
+        shortValue='CustomShort')
+    self.assertEqual(parse_repr(custom_short_item)['shortValue'], 'CustomShort')
+
+    dur_item = DisplayDataItem(
+        timedelta(seconds=2.5), namespace='ns', key='k_dur')
+    self.assertEqual(
+        parse_repr(dur_item),
+        {
+            'key': 'k_dur',
+            'namespace': 'ns',
+            'type': 'DURATION',
+            'value': 2500.0,
+        })
+
+    ts = datetime(2026, 1, 2, 3, 4, 5, 678000)
+    expected_ms = calendar.timegm(
+        ts.timetuple()) * 1000 + ts.microsecond // 1000
+    ts_item = DisplayDataItem(ts, namespace='ns', key='k_ts')
+    self.assertEqual(
+        parse_repr(ts_item),
+        {
+            'key': 'k_ts',
+            'namespace': 'ns',
+            'type': 'TIMESTAMP',
+            'value': expected_ms,
+        })
+
+    none_item = DisplayDataItem(None)
+    self.assertEqual(
+        parse_repr(none_item), {
+            'key': None,
+            'namespace': None,
+            'type': 'STRING',
+            'value': None,
+        })
+
+  def test_display_data_item_eq_and_hash(self):
+    item1 = DisplayDataItem(
+        'val', url='https://example.com', label='lbl', namespace='ns', key='k')
+    item2 = DisplayDataItem(
+        'val', url='https://example.com', label='lbl', namespace='ns', key='k')
+    item_with_flags = DisplayDataItem(
+        'val', url='https://example.com', label='lbl', namespace='ns',
+        key='k').drop_if_none().drop_if_default('other')
+
+    self.assertEqual(item1, item2)
+    self.assertEqual(hash(item1), hash(item2))
+    self.assertEqual(item1, item_with_flags)
+    self.assertEqual(hash(item1), hash(item_with_flags))
+
+    cls_implicit = DisplayDataItem(HasDisplayData, namespace='ns', key='cls')
+    cls_explicit = DisplayDataItem(
+        HasDisplayData, namespace='ns', key='cls', shortValue='HasDisplayData')
+    self.assertEqual(cls_implicit, cls_explicit)
+    self.assertEqual(hash(cls_implicit), hash(cls_explicit))
+
+    int_item = DisplayDataItem(1, namespace='ns', key='num')
+    bool_item = DisplayDataItem(True, namespace='ns', key='num')
+    str_item = DisplayDataItem('1', namespace='ns', key='num')
+    self.assertNotEqual(int_item, bool_item)
+    self.assertNotEqual(int_item, str_item)
+
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'other',
+            url='https://example.com',
+            label='lbl',
+            namespace='ns',
+            key='k'))
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'val',
+            url='https://other.com',
+            label='lbl',
+            namespace='ns',
+            key='k'))
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'val',
+            url='https://example.com',
+            label='other_lbl',
+            namespace='ns',
+            key='k'))
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'val',
+            url='https://example.com',
+            label='lbl',
+            namespace='other_ns',
+            key='k'))
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'val',
+            url='https://example.com',
+            label='lbl',
+            namespace='ns',
+            key='other_k'))
+    self.assertNotEqual(
+        item1,
+        DisplayDataItem(
+            'val',
+            url='https://example.com',
+            label='lbl',
+            namespace='ns',
+            key='k',
+            shortValue='sv'))
+
+    self.assertNotEqual(item1, 'not-a-display-item')
+    self.assertNotEqual(item1, item1._get_dict())
+    self.assertNotEqual(item1, None)
+
+    items_set = {item1, item2, int_item}
+    self.assertEqual(len(items_set), 2)
+    items_dict = {item1: 'mapped'}
+    self.assertEqual(items_dict[item2], 'mapped')
+
+  def test_display_data_item_is_valid_and_get_dict(self):
+    valid_item = DisplayDataItem('val', namespace='ns', key='k')
+    valid_item.is_valid()
+    self.assertEqual(
+        valid_item.get_dict(), {
+            'key': 'k',
+            'namespace': 'ns',
+            'type': 'STRING',
+            'value': 'val',
+        })
+
+    missing_key = DisplayDataItem('val', namespace='ns', key=None)
+    with self.assertRaisesRegex(ValueError, r'Key must not be None'):
+      missing_key.is_valid()
+    with self.assertRaisesRegex(ValueError, r'Key must not be None'):
+      missing_key.get_dict()
+
+    missing_ns = DisplayDataItem('val', namespace=None, key='k')
+    with self.assertRaisesRegex(ValueError, r'Namespace must not be None'):
+      missing_ns.is_valid()
+    with self.assertRaisesRegex(ValueError, r'Namespace must not be None'):
+      missing_ns.get_dict()
+
+    missing_val = DisplayDataItem(None, namespace='ns', key='k')
+    with self.assertRaisesRegex(ValueError, r'Value must not be None'):
+      missing_val.is_valid()
+    with self.assertRaisesRegex(ValueError, r'Value must not be None'):
+      missing_val.get_dict()
+
+    unsupported_val = DisplayDataItem(['unsupported'], namespace='ns', key='k')
+    with self.assertRaisesRegex(ValueError, r'unsupported type'):
+      unsupported_val.is_valid()
+    with self.assertRaisesRegex(ValueError, r'unsupported type'):
+      unsupported_val.get_dict()
+
+
 # TODO: Test PATH when added by swegner@
 if __name__ == '__main__':
   unittest.main()

@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.transforms.windowing;
 
+import com.google.common.base.Objects;
 import java.util.List;
 import org.apache.beam.sdk.transforms.windowing.Trigger.OnceTrigger;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
