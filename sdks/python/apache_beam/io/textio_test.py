@@ -52,6 +52,7 @@ from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.test_utils import TempDir
+from apache_beam.testing.util import BeamAssertException
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.transforms.core import Create
@@ -1656,9 +1657,21 @@ class TextSinkTest(unittest.TestCase):
   def test_write_pipeline_output_timestamps_in_global_window(self):
     # Output timestamped past the end of the global window is dropped, or fails
     # the job, when it is grouped downstream (#41245).
+    expected_ts = beam.window.GlobalWindow().max_timestamp()
+
     def output_timestamp(unused_path, ts=beam.DoFn.TimestampParam):
       # Emit the timestamp as a value, so assert_that can group it either way.
       return beam.window.TimestampedValue(ts, 0)
+
+    def check_unsharded_timestamps(actual):
+      # num_shards=0 lets the runner choose the shard count (>= 1).
+      if not actual:
+        raise BeamAssertException(
+            'Expected at least one output timestamp, got none.')
+      if any(ts != expected_ts for ts in actual):
+        raise BeamAssertException(
+            'Expected all timestamps to equal %r, got %r' %
+            (expected_ts, actual))
 
     for num_shards in (0, 3):
       with TestPipeline() as pipeline:
@@ -1670,8 +1683,8 @@ class TextSinkTest(unittest.TestCase):
             | beam.Map(output_timestamp))
         assert_that(
             timestamps,
-            equal_to([beam.window.GlobalWindow().max_timestamp()] *
-                     max(num_shards, 1)))
+            equal_to([expected_ts] *
+                     num_shards) if num_shards else check_unsharded_timestamps)
 
   def test_write_pipeline_auto_compression(self):
     with TestPipeline() as pipeline:
