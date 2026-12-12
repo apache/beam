@@ -59,43 +59,6 @@ and Beam SQL is invoked via the Managed API under the hood.
       <th>Write Configuration</th>
     </tr>
     <tr>
-      <td><strong>DELTA</strong></td>
-      <td>
-        <strong>table</strong> (<code style="color: green">str</code>)<br>
-        hadoop_config (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
-        timestamp (<code style="color: green">str</code>)<br>
-        version (<code style="color: #f54251">int64</code>)<br>
-      </td>
-      <td>
-        Unavailable
-      </td>
-    </tr>
-    <tr>
-      <td><strong>ICEBERG_CDC</strong></td>
-      <td>
-        <strong>table</strong> (<code style="color: green">str</code>)<br>
-        catalog_name (<code style="color: green">str</code>)<br>
-        catalog_properties (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
-        config_properties (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
-        drop (<code>list[<span style="color: green;">str</span>]</code>)<br>
-        filter (<code style="color: green">str</code>)<br>
-        from_snapshot (<code style="color: #f54251">int64</code>)<br>
-        from_timestamp (<code style="color: #f54251">int64</code>)<br>
-        include_metadata_columns (<code>list[<span style="color: green;">str</span>]</code>)<br>
-        keep (<code>list[<span style="color: green;">str</span>]</code>)<br>
-        poll_interval_seconds (<code style="color: #f54251">int32</code>)<br>
-        starting_strategy (<code style="color: green">str</code>)<br>
-        streaming (<code style="color: orange">boolean</code>)<br>
-        to_snapshot (<code style="color: #f54251">int64</code>)<br>
-        to_timestamp (<code style="color: #f54251">int64</code>)<br>
-        watermark_column (<code style="color: green">str</code>)<br>
-        watermark_column_time_unit (<code style="color: green">str</code>)<br>
-      </td>
-      <td>
-        Unavailable
-      </td>
-    </tr>
-    <tr>
       <td><strong>KAFKA</strong></td>
       <td>
         <strong>bootstrap_servers</strong> (<code style="color: green">str</code>)<br>
@@ -173,6 +136,18 @@ and Beam SQL is invoked via the Managed API under the hood.
       </td>
     </tr>
     <tr>
+      <td><strong>DELTA</strong></td>
+      <td>
+        <strong>table</strong> (<code style="color: green">str</code>)<br>
+        hadoop_config (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
+        timestamp (<code style="color: green">str</code>)<br>
+        version (<code style="color: #f54251">int64</code>)<br>
+      </td>
+      <td>
+        Unavailable
+      </td>
+    </tr>
+    <tr>
       <td><strong>DELTA_CDC</strong></td>
       <td>
         <strong>table</strong> (<code style="color: green">str</code>)<br>
@@ -182,6 +157,31 @@ and Beam SQL is invoked via the Managed API under the hood.
         include_metadata_columns (<code>list[<span style="color: green;">str</span>]</code>)<br>
         start_timestamp (<code style="color: green">str</code>)<br>
         start_version (<code style="color: #f54251">int64</code>)<br>
+      </td>
+      <td>
+        Unavailable
+      </td>
+    </tr>
+    <tr>
+      <td><strong>ICEBERG_CDC</strong></td>
+      <td>
+        <strong>table</strong> (<code style="color: green">str</code>)<br>
+        catalog_name (<code style="color: green">str</code>)<br>
+        catalog_properties (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
+        config_properties (<code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>)<br>
+        drop (<code>list[<span style="color: green;">str</span>]</code>)<br>
+        filter (<code style="color: green">str</code>)<br>
+        from_snapshot (<code style="color: #f54251">int64</code>)<br>
+        from_timestamp (<code style="color: #f54251">int64</code>)<br>
+        include_metadata_columns (<code>list[<span style="color: green;">str</span>]</code>)<br>
+        keep (<code>list[<span style="color: green;">str</span>]</code>)<br>
+        poll_interval_seconds (<code style="color: #f54251">int32</code>)<br>
+        starting_strategy (<code style="color: green">str</code>)<br>
+        streaming (<code style="color: orange">boolean</code>)<br>
+        to_snapshot (<code style="color: #f54251">int64</code>)<br>
+        to_timestamp (<code style="color: #f54251">int64</code>)<br>
+        watermark_column (<code style="color: green">str</code>)<br>
+        watermark_column_time_unit (<code style="color: green">str</code>)<br>
       </td>
       <td>
         Unavailable
@@ -294,267 +294,6 @@ and Beam SQL is invoked via the Managed API under the hood.
 </div>
 
 ## Configuration Details
-
-### `DELTA` Read
-
-<div class="table-container-wrapper">
-  <table class="table table-bordered">
-    <tr>
-      <th>Configuration</th>
-      <th>Type</th>
-      <th>Description</th>
-    </tr>
-    <tr>
-      <td>
-        <strong>table</strong>
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Identifier of the Delta Lake table.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        hadoop_config
-      </td>
-      <td>
-        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        Properties passed to the Hadoop Configuration.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        timestamp
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Timestamp of the Delta Lake table to read (in UTC ISO 8601 format, e.g. 2026-05-20T15:43:26Z). Cannot be set if version is set.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        version
-      </td>
-      <td>
-        <code style="color: #f54251">int64</code>
-      </td>
-      <td>
-        Version of the Delta Lake table to read. Cannot be set if timestamp is set.
-      </td>
-    </tr>
-  </table>
-</div>
-
-### `ICEBERG_CDC` Read
-
-<div class="table-container-wrapper">
-  <table class="table table-bordered">
-    <tr>
-      <th>Configuration</th>
-      <th>Type</th>
-      <th>Description</th>
-    </tr>
-    <tr>
-      <td>
-        <strong>table</strong>
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Identifier of the Iceberg table.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        catalog_name
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Name of the catalog containing the table.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        catalog_properties
-      </td>
-      <td>
-        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        Properties used to set up the Iceberg catalog.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        config_properties
-      </td>
-      <td>
-        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        Properties passed to the Hadoop Configuration.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        drop
-      </td>
-      <td>
-        <code>list[<span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        A subset of column names to exclude from reading. If null or empty, all columns will be read.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        filter
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        SQL-like predicate to filter data at scan time. Example: "id > 5 AND status = 'ACTIVE'". Uses Apache Calcite syntax: https://calcite.apache.org/docs/reference.html
-      </td>
-    </tr>
-    <tr>
-      <td>
-        from_snapshot
-      </td>
-      <td>
-        <code style="color: #f54251">int64</code>
-      </td>
-      <td>
-        Starts reading from this snapshot ID (inclusive).
-      </td>
-    </tr>
-    <tr>
-      <td>
-        from_timestamp
-      </td>
-      <td>
-        <code style="color: #f54251">int64</code>
-      </td>
-      <td>
-        Starts reading from the first snapshot (inclusive) that was created after this timestamp (in milliseconds).
-      </td>
-    </tr>
-    <tr>
-      <td>
-        include_metadata_columns
-      </td>
-      <td>
-        <code>list[<span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        List of top-level metadata columns to include with CDC output rows. Supported columns:
-- `_change_type`
-- `_row_id`
-- `_last_updated_sequence_number`
-- `_commit_snapshot_id`
-- `_commit_snapshot_sequence_number`
-
-      </td>
-    </tr>
-    <tr>
-      <td>
-        keep
-      </td>
-      <td>
-        <code>list[<span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        A subset of column names to read exclusively. If null or empty, all columns will be read.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        poll_interval_seconds
-      </td>
-      <td>
-        <code style="color: #f54251">int32</code>
-      </td>
-      <td>
-        The interval at which to poll for new snapshots. Defaults to 60 seconds.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        starting_strategy
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        The source's starting strategy. Valid options are: "earliest" or "latest". Can be overriden by setting a starting snapshot or timestamp. Defaults to earliest for batch, and latest for streaming.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        streaming
-      </td>
-      <td>
-        <code style="color: orange">boolean</code>
-      </td>
-      <td>
-        Enables streaming reads, where source continuously polls for snapshots forever.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        to_snapshot
-      </td>
-      <td>
-        <code style="color: #f54251">int64</code>
-      </td>
-      <td>
-        Reads up to this snapshot ID (inclusive).
-      </td>
-    </tr>
-    <tr>
-      <td>
-        to_timestamp
-      </td>
-      <td>
-        <code style="color: #f54251">int64</code>
-      </td>
-      <td>
-        Reads up to the latest snapshot (inclusive) created before this timestamp (in milliseconds).
-      </td>
-    </tr>
-    <tr>
-      <td>
-        watermark_column
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Column used to derive the source's output watermark. Must be an existing, required, top-level column of type 'long' or 'timestamp'. If not set, the watermark advances according to snapshot commit timestamp.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        watermark_column_time_unit
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Time unit used to interpret watermark column of type LONG. One of NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, MINUTES, HOURS, DAYS. Defaults to MICROSECONDS.
-      </td>
-    </tr>
-  </table>
-</div>
 
 ### `KAFKA` Read
 
@@ -1312,6 +1051,62 @@ For more information on table properties, please visit https://iceberg.apache.or
   </table>
 </div>
 
+### `DELTA` Read
+
+<div class="table-container-wrapper">
+  <table class="table table-bordered">
+    <tr>
+      <th>Configuration</th>
+      <th>Type</th>
+      <th>Description</th>
+    </tr>
+    <tr>
+      <td>
+        <strong>table</strong>
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Identifier of the Delta Lake table.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        hadoop_config
+      </td>
+      <td>
+        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        Properties passed to the Hadoop Configuration.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        timestamp
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Timestamp of the Delta Lake table to read (in UTC ISO 8601 format, e.g. 2026-05-20T15:43:26Z). Cannot be set if version is set.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        version
+      </td>
+      <td>
+        <code style="color: #f54251">int64</code>
+      </td>
+      <td>
+        Version of the Delta Lake table to read. Cannot be set if timestamp is set.
+      </td>
+    </tr>
+  </table>
+</div>
+
 ### `DELTA_CDC` Read
 
 <div class="table-container-wrapper">
@@ -1401,7 +1196,7 @@ For more information on table properties, please visit https://iceberg.apache.or
   </table>
 </div>
 
-### `POSTGRES` Read
+### `ICEBERG_CDC` Read
 
 <div class="table-container-wrapper">
   <table class="table table-bordered">
@@ -1412,123 +1207,195 @@ For more information on table properties, please visit https://iceberg.apache.or
     </tr>
     <tr>
       <td>
-        <strong>jdbc_url</strong>
+        <strong>table</strong>
       </td>
       <td>
         <code style="color: green">str</code>
       </td>
       <td>
-        Connection URL for the JDBC source.
+        Identifier of the Iceberg table.
       </td>
     </tr>
     <tr>
       <td>
-        connection_properties
+        catalog_name
       </td>
       <td>
         <code style="color: green">str</code>
       </td>
       <td>
-        Used to set connection properties passed to the JDBC driver not already defined as standalone parameter (e.g. username and password can be set using parameters above accordingly). Format of the string must be "key1=value1;key2=value2;".
+        Name of the catalog containing the table.
       </td>
     </tr>
     <tr>
       <td>
-        fetch_size
+        catalog_properties
+      </td>
+      <td>
+        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        Properties used to set up the Iceberg catalog.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        config_properties
+      </td>
+      <td>
+        <code>map[<span style="color: green;">str</span>, <span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        Properties passed to the Hadoop Configuration.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        drop
+      </td>
+      <td>
+        <code>list[<span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        A subset of column names to exclude from reading. If null or empty, all columns will be read.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        filter
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        SQL-like predicate to filter data at scan time. Example: "id > 5 AND status = 'ACTIVE'". Uses Apache Calcite syntax: https://calcite.apache.org/docs/reference.html
+      </td>
+    </tr>
+    <tr>
+      <td>
+        from_snapshot
+      </td>
+      <td>
+        <code style="color: #f54251">int64</code>
+      </td>
+      <td>
+        Starts reading from this snapshot ID (inclusive).
+      </td>
+    </tr>
+    <tr>
+      <td>
+        from_timestamp
+      </td>
+      <td>
+        <code style="color: #f54251">int64</code>
+      </td>
+      <td>
+        Starts reading from the first snapshot (inclusive) that was created after this timestamp (in milliseconds).
+      </td>
+    </tr>
+    <tr>
+      <td>
+        include_metadata_columns
+      </td>
+      <td>
+        <code>list[<span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        List of top-level metadata columns to include with CDC output rows. Supported columns:
+- `_change_type`
+- `_row_id`
+- `_last_updated_sequence_number`
+- `_commit_snapshot_id`
+- `_commit_snapshot_sequence_number`
+
+      </td>
+    </tr>
+    <tr>
+      <td>
+        keep
+      </td>
+      <td>
+        <code>list[<span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        A subset of column names to read exclusively. If null or empty, all columns will be read.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        poll_interval_seconds
       </td>
       <td>
         <code style="color: #f54251">int32</code>
       </td>
       <td>
-        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors.
+        The interval at which to poll for new snapshots. Defaults to 60 seconds.
       </td>
     </tr>
     <tr>
       <td>
-        location
+        starting_strategy
       </td>
       <td>
         <code style="color: green">str</code>
       </td>
       <td>
-        Name of the table to read from.
+        The source's starting strategy. Valid options are: "earliest" or "latest". Can be overriden by setting a starting snapshot or timestamp. Defaults to earliest for batch, and latest for streaming.
       </td>
     </tr>
     <tr>
       <td>
-        num_partitions
-      </td>
-      <td>
-        <code style="color: #f54251">int32</code>
-      </td>
-      <td>
-        The number of partitions
-      </td>
-    </tr>
-    <tr>
-      <td>
-        output_parallelization
+        streaming
       </td>
       <td>
         <code style="color: orange">boolean</code>
       </td>
       <td>
-        Whether to reshuffle the resulting PCollection so results are distributed to all workers.
+        Enables streaming reads, where source continuously polls for snapshots forever.
       </td>
     </tr>
     <tr>
       <td>
-        partition_column
+        to_snapshot
+      </td>
+      <td>
+        <code style="color: #f54251">int64</code>
+      </td>
+      <td>
+        Reads up to this snapshot ID (inclusive).
+      </td>
+    </tr>
+    <tr>
+      <td>
+        to_timestamp
+      </td>
+      <td>
+        <code style="color: #f54251">int64</code>
+      </td>
+      <td>
+        Reads up to the latest snapshot (inclusive) created before this timestamp (in milliseconds).
+      </td>
+    </tr>
+    <tr>
+      <td>
+        watermark_column
       </td>
       <td>
         <code style="color: green">str</code>
       </td>
       <td>
-        Name of a column of numeric type that will be used for partitioning.
+        Column used to derive the source's output watermark. Must be an existing, required, top-level column of type 'long', 'timestamp', 'timestamptz', 'timestamp_ns' or 'timestamptz_ns'. If not set, the watermark advances according to snapshot commit timestamp.
       </td>
     </tr>
     <tr>
       <td>
-        password
+        watermark_column_time_unit
       </td>
       <td>
         <code style="color: green">str</code>
       </td>
       <td>
-        Password for the JDBC source. Can be specified as a plain password, or as a secret specification in JSON format if used with a secret manager.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        read_query
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        SQL query used to query the JDBC source.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        secret_manager
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Secret Manager to use for fetching secret values. Available options: 'GoogleCloudSecretManager', 'GoogleCloudHsmGeneratedSecretManager'. If not set, no secret manager is used and the password is treated as a plain password.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        username
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Username for the JDBC source.
+        Time unit used to interpret watermark column of type LONG. One of NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, MINUTES, HOURS, DAYS. Defaults to MICROSECONDS.
       </td>
     </tr>
   </table>
@@ -1640,6 +1507,139 @@ For more information on table properties, please visit https://iceberg.apache.or
       </td>
       <td>
         SQL query used to insert records into the JDBC sink.
+      </td>
+    </tr>
+  </table>
+</div>
+
+### `POSTGRES` Read
+
+<div class="table-container-wrapper">
+  <table class="table table-bordered">
+    <tr>
+      <th>Configuration</th>
+      <th>Type</th>
+      <th>Description</th>
+    </tr>
+    <tr>
+      <td>
+        <strong>jdbc_url</strong>
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Connection URL for the JDBC source.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        connection_properties
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Used to set connection properties passed to the JDBC driver not already defined as standalone parameter (e.g. username and password can be set using parameters above accordingly). Format of the string must be "key1=value1;key2=value2;".
+      </td>
+    </tr>
+    <tr>
+      <td>
+        fetch_size
+      </td>
+      <td>
+        <code style="color: #f54251">int32</code>
+      </td>
+      <td>
+        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors. MySQL loads the whole result into memory unless the fetch size is -2147483648 (Integer.MIN_VALUE), which streams rows one by one, or useCursorFetch=true is set in the JDBC URL or connection properties, which fetches rows in batches of the fetch size.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        location
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Name of the table to read from.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        num_partitions
+      </td>
+      <td>
+        <code style="color: #f54251">int32</code>
+      </td>
+      <td>
+        The number of partitions
+      </td>
+    </tr>
+    <tr>
+      <td>
+        output_parallelization
+      </td>
+      <td>
+        <code style="color: orange">boolean</code>
+      </td>
+      <td>
+        Whether to reshuffle the resulting PCollection so results are distributed to all workers.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        partition_column
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Name of a column of numeric type that will be used for partitioning.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        password
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Password for the JDBC source. Can be specified as a plain password, or as a secret specification in JSON format if used with a secret manager.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        read_query
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        SQL query used to query the JDBC source.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        secret_manager
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Secret Manager to use for fetching secret values. Available options: 'GoogleCloudSecretManager', 'GoogleCloudHsmGeneratedSecretManager'. If not set, no secret manager is used and the password is treated as a plain password.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        username
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Username for the JDBC source.
       </td>
     </tr>
   </table>
@@ -1806,7 +1806,7 @@ For more information on table properties, please visit https://iceberg.apache.or
         <code style="color: #f54251">int32</code>
       </td>
       <td>
-        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors.
+        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors. MySQL loads the whole result into memory unless the fetch size is -2147483648 (Integer.MIN_VALUE), which streams rows one by one, or useCursorFetch=true is set in the JDBC URL or connection properties, which fetches rows in batches of the fetch size.
       </td>
     </tr>
     <tr>
@@ -1961,7 +1961,7 @@ For more information on table properties, please visit https://iceberg.apache.or
         <code style="color: #f54251">int32</code>
       </td>
       <td>
-        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors.
+        This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors. MySQL loads the whole result into memory unless the fetch size is -2147483648 (Integer.MIN_VALUE), which streams rows one by one, or useCursorFetch=true is set in the JDBC URL or connection properties, which fetches rows in batches of the fetch size.
       </td>
     </tr>
     <tr>
@@ -2177,73 +2177,6 @@ For more information on table properties, please visit https://iceberg.apache.or
   </table>
 </div>
 
-### `BIGQUERY` Read
-
-<div class="table-container-wrapper">
-  <table class="table table-bordered">
-    <tr>
-      <th>Configuration</th>
-      <th>Type</th>
-      <th>Description</th>
-    </tr>
-    <tr>
-      <td>
-        kms_key
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Use this Cloud KMS key to encrypt your data
-      </td>
-    </tr>
-    <tr>
-      <td>
-        query
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        The SQL query to be executed to read from the BigQuery table.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        row_restriction
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        Read only rows that match this filter, which must be compatible with Google standard SQL. This is not supported when reading via query.
-      </td>
-    </tr>
-    <tr>
-      <td>
-        fields
-      </td>
-      <td>
-        <code>list[<span style="color: green;">str</span>]</code>
-      </td>
-      <td>
-        Read only the specified fields (columns) from a BigQuery table. Fields may not be returned in the order specified. If no value is specified, then all fields are returned. Example: "col1, col2, col3"
-      </td>
-    </tr>
-    <tr>
-      <td>
-        table
-      </td>
-      <td>
-        <code style="color: green">str</code>
-      </td>
-      <td>
-        The fully-qualified name of the BigQuery table to read from. Format: [${PROJECT}:]${DATASET}.${TABLE}
-      </td>
-    </tr>
-  </table>
-</div>
-
 ### `BIGQUERY` Write
 
 <div class="table-container-wrapper">
@@ -2321,3 +2254,71 @@ For more information on table properties, please visit https://iceberg.apache.or
     </tr>
   </table>
 </div>
+
+### `BIGQUERY` Read
+
+<div class="table-container-wrapper">
+  <table class="table table-bordered">
+    <tr>
+      <th>Configuration</th>
+      <th>Type</th>
+      <th>Description</th>
+    </tr>
+    <tr>
+      <td>
+        kms_key
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Use this Cloud KMS key to encrypt your data
+      </td>
+    </tr>
+    <tr>
+      <td>
+        query
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        The SQL query to be executed to read from the BigQuery table.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        row_restriction
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        Read only rows that match this filter, which must be compatible with Google standard SQL. This is not supported when reading via query.
+      </td>
+    </tr>
+    <tr>
+      <td>
+        fields
+      </td>
+      <td>
+        <code>list[<span style="color: green;">str</span>]</code>
+      </td>
+      <td>
+        Read only the specified fields (columns) from a BigQuery table. Fields may not be returned in the order specified. If no value is specified, then all fields are returned. Example: "col1, col2, col3"
+      </td>
+    </tr>
+    <tr>
+      <td>
+        table
+      </td>
+      <td>
+        <code style="color: green">str</code>
+      </td>
+      <td>
+        The fully-qualified name of the BigQuery table to read from. Format: [${PROJECT}:]${DATASET}.${TABLE}
+      </td>
+    </tr>
+  </table>
+</div>
+
