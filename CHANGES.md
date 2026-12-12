@@ -117,6 +117,7 @@
 ### API changes
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
+* (Java) JdbcIO schema inference now preserves declared precision and scale for JDBC `DECIMAL` columns using `FixedPrecisionNumeric`, matching `NUMERIC`. Previously these columns inferred plain `DECIMAL`; consumers that check `FieldType` directly or do not yet handle `FixedPrecisionNumeric` (such as `AvroUtils` and BigQuery Storage Write API) may be affected. Precision `<= 0` is now also treated as unspecified alongside `-1` and `Integer.MAX_VALUE`, so JDBC `NUMERIC` columns reported with precision `0` (such as unconstrained PostgreSQL `numeric` or Oracle `NUMBER` with `(0, -127)`) now infer plain `DECIMAL` instead of `FixedPrecisionNumeric(0, scale)` ([#41520](https://github.com/apache/beam/issues/41520)).
 
 ### Upgrade compatibility
 
