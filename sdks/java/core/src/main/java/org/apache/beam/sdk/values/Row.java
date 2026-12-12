@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
-import com.google.common.collect.Lists;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -42,11 +41,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.SchemaUtils;
-import org.apache.beam.sdk.values.RowUtils.CapturingRowCases;
-import org.apache.beam.sdk.values.RowUtils.FieldOverride;
 import org.apache.beam.sdk.values.RowUtils.FieldOverrides;
-import org.apache.beam.sdk.values.RowUtils.RowFieldMatcher;
-import org.apache.beam.sdk.values.RowUtils.RowPosition;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
@@ -729,11 +724,18 @@ public abstract class Row implements Serializable {
      * syntax.
      */
     public FieldValueBuilder withFieldValue(String fieldName, Object value) {
+      if (fieldOverrides.tryAddPathOverride(fieldName, value)) {
+        return this;
+      }
       return withFieldValue(FieldAccessDescriptor.withFieldNames(fieldName), value);
     }
 
     /** Set a field value using the field id. */
     public FieldValueBuilder withFieldValue(Integer fieldId, Object value) {
+      if (fieldId != null && fieldId >= 0 && fieldId < schema.getFieldCount()) {
+        fieldOverrides.addDirectOverride(fieldId, value);
+        return this;
+      }
       return withFieldValue(FieldAccessDescriptor.withFieldIds(fieldId), value);
     }
 
@@ -741,8 +743,11 @@ public abstract class Row implements Serializable {
     public FieldValueBuilder withFieldValue(
         FieldAccessDescriptor fieldAccessDescriptor, Object value) {
       FieldAccessDescriptor fieldAccess = fieldAccessDescriptor.resolve(getSchema());
-      checkArgument(fieldAccess.referencesSingleField(), "");
-      fieldOverrides.addOverride(fieldAccess, new FieldOverride(value));
+      checkArgument(
+          fieldAccess.referencesSingleField(),
+          "FieldAccessDescriptor must reference a single field, got: %s",
+          fieldAccessDescriptor);
+      fieldOverrides.addOverride(fieldAccess, value);
       return this;
     }
 
@@ -751,12 +756,9 @@ public abstract class Row implements Serializable {
      * syntax.
      */
     public FieldValueBuilder withFieldValues(Map<String, Object> values) {
-      values.entrySet().stream()
-          .forEach(
-              e ->
-                  fieldOverrides.addOverride(
-                      FieldAccessDescriptor.withFieldNames(e.getKey()).resolve(getSchema()),
-                      new FieldOverride(e.getValue())));
+      for (Map.Entry<String, Object> e : values.entrySet()) {
+        withFieldValue(e.getKey(), e.getValue());
+      }
       return this;
     }
 
@@ -765,31 +767,31 @@ public abstract class Row implements Serializable {
      * selection syntax.
      */
     public FieldValueBuilder withFieldAccessDescriptors(Map<FieldAccessDescriptor, Object> values) {
-      values.entrySet().stream()
-          .forEach(e -> fieldOverrides.addOverride(e.getKey(), new FieldOverride(e.getValue())));
+      for (Map.Entry<FieldAccessDescriptor, Object> e : values.entrySet()) {
+        withFieldValue(e.getKey(), e.getValue());
+      }
       return this;
     }
 
     public Row build() {
-      Row row =
-          (Row)
-              new RowFieldMatcher()
-                  .match(
-                      new CapturingRowCases(getSchema(), this.fieldOverrides),
-                      FieldType.row(getSchema()),
-                      new RowPosition(FieldAccessDescriptor.create()),
-                      sourceRow);
-      return row;
+      return this.fieldOverrides.apply(sourceRow);
     }
   }
 
   /** Builder for {@link Row}. */
   public static class Builder {
-    private List<Object> values = Lists.newArrayList();
+    private @Nullable List<@Nullable Object> values;
     private final Schema schema;
 
     Builder(Schema schema) {
       this.schema = schema;
+    }
+
+    private List<@Nullable Object> ensureValues() {
+      if (this.values == null) {
+        this.values = new ArrayList<>(schema.getFieldCount());
+      }
+      return this.values;
     }
 
     /** Return the schema for the row being built. */
@@ -802,20 +804,20 @@ public abstract class Row implements Serializable {
      * syntax.
      */
     public FieldValueBuilder withFieldValue(String fieldName, Object value) {
-      checkState(values.isEmpty());
+      checkState(values == null || values.isEmpty());
       return new FieldValueBuilder(schema, null).withFieldValue(fieldName, value);
     }
 
     /** Set a field value using the field id. */
     public FieldValueBuilder withFieldValue(Integer fieldId, Object value) {
-      checkState(values.isEmpty());
+      checkState(values == null || values.isEmpty());
       return new FieldValueBuilder(schema, null).withFieldValue(fieldId, value);
     }
 
     /** Set a field value using a FieldAccessDescriptor. */
     public FieldValueBuilder withFieldValue(
         FieldAccessDescriptor fieldAccessDescriptor, Object value) {
-      checkState(values.isEmpty());
+      checkState(values == null || values.isEmpty());
       return new FieldValueBuilder(schema, null).withFieldValue(fieldAccessDescriptor, value);
     }
 
@@ -824,7 +826,7 @@ public abstract class Row implements Serializable {
      * syntax.
      */
     public FieldValueBuilder withFieldValues(Map<String, Object> values) {
-      checkState(this.values.isEmpty());
+      checkState(this.values == null || this.values.isEmpty());
       return new FieldValueBuilder(schema, null).withFieldValues(values);
     }
 
@@ -835,21 +837,22 @@ public abstract class Row implements Serializable {
     // withFieldValues.
 
     public Builder addValue(@Nullable Object value) {
-      this.values.add(value);
+      ensureValues().add(value);
       return this;
     }
 
     public Builder addValues(List<@Nullable Object> values) {
-      this.values.addAll(values);
+      ensureValues().addAll(values);
       return this;
     }
 
     public Builder addValues(Object... values) {
-      return addValues(Arrays.asList(values));
+      Collections.addAll(ensureValues(), values);
+      return this;
     }
 
     public <T> Builder addArray(Collection<T> values) {
-      this.values.add(values);
+      ensureValues().add(values);
       return this;
     }
 
@@ -859,7 +862,7 @@ public abstract class Row implements Serializable {
     }
 
     public <T> Builder addIterable(Iterable<T> values) {
-      this.values.add(values);
+      ensureValues().add(values);
       return this;
     }
 
@@ -869,17 +872,17 @@ public abstract class Row implements Serializable {
     // the pipeline. Largely used internal to Beam.
     @Internal
     public Row attachValues(List<@Nullable Object> attachedValues) {
-      checkState(this.values.isEmpty());
+      checkState(this.values == null || this.values.isEmpty());
       return new RowWithStorage(schema, attachedValues);
     }
 
     public Row attachValues(@Nullable Object... values) {
-      checkState(this.values.isEmpty());
+      checkState(this.values == null || this.values.isEmpty());
       return new RowWithStorage(schema, values);
     }
 
     public int nextFieldId() {
-      return values.size();
+      return values == null ? 0 : values.size();
     }
 
     @Internal
@@ -894,34 +897,28 @@ public abstract class Row implements Serializable {
     public Row build() {
       checkNotNull(schema);
 
-      if (!values.isEmpty() && values.size() != schema.getFieldCount()) {
-        throw new IllegalArgumentException(
-            "Row expected "
-                + schema.getFieldCount()
-                + String.format(
-                    " fields (%s).",
-                    schema.getFields().stream()
-                        .map(Object::toString)
-                        .collect(Collectors.joining(", ")))
-                + " initialized with "
-                + values.size()
-                + " fields.");
+      if (values == null || values.isEmpty()) {
+        return new RowWithStorage(schema, Collections.emptyList());
       }
 
-      if (!values.isEmpty()) {
-        FieldOverrides fieldOverrides = new FieldOverrides(schema, this.values);
-        if (!fieldOverrides.isEmpty()) {
-          return (Row)
-              new RowFieldMatcher()
-                  .match(
-                      new CapturingRowCases(schema, fieldOverrides),
-                      FieldType.row(schema),
-                      new RowPosition(FieldAccessDescriptor.create()),
-                      null);
-        }
+      if (values.size() != schema.getFieldCount()) {
+        throw invalidFieldCountException(schema, values.size());
       }
-      return new RowWithStorage(schema, Collections.emptyList());
+
+      return RowUtils.captureRow(schema, values);
     }
+  }
+
+  private static IllegalArgumentException invalidFieldCountException(Schema schema, int actual) {
+    return new IllegalArgumentException(
+        "Row expected "
+            + schema.getFieldCount()
+            + String.format(
+                " fields (%s).",
+                schema.getFields().stream().map(Object::toString).collect(Collectors.joining(", ")))
+            + " initialized with "
+            + actual
+            + " fields.");
   }
 
   /** Creates a {@link Row} from the list of values and {@link #getSchema()}. */
@@ -933,7 +930,15 @@ public abstract class Row implements Serializable {
           left.addAll(right);
           return left;
         },
-        values -> Row.withSchema(schema).addValues(values).build());
+        values -> {
+          if (values.isEmpty()) {
+            return new RowWithStorage(schema, Collections.emptyList());
+          }
+          if (values.size() != schema.getFieldCount()) {
+            throw invalidFieldCountException(schema, values.size());
+          }
+          return RowUtils.captureRow(schema, values);
+        });
   }
 
   /**
@@ -985,57 +990,105 @@ public abstract class Row implements Serializable {
 
   /** Creates a new record filled with nulls. */
   public static Row nullRow(Schema schema) {
-    return Row.withSchema(schema)
-        .addValues(Collections.nCopies(schema.getFieldCount(), null))
-        .build();
+    int fieldCount = schema.getFieldCount();
+    if (fieldCount == 0) {
+      return new RowWithStorage(schema, Collections.emptyList());
+    }
+    for (int i = 0; i < fieldCount; i++) {
+      Schema.Field field = schema.getField(i);
+      if (!field.getType().getNullable()) {
+        throw new IllegalArgumentException(
+            String.format("%s is not nullable in field %s", field.getType(), field.getName()));
+      }
+    }
+    return new RowWithStorage(schema, new Object[fieldCount]);
   }
 
   /** Returns an equivalent {@link Row} with fields lexicographically sorted by their name. */
   public Row sorted() {
+    return sorted(getSchema().sorted());
+  }
+
+  private Row sorted(Schema sortedSchema) {
+    int fieldCount = sortedSchema.getFieldCount();
+    if (fieldCount == 0) {
+      return new RowWithStorage(sortedSchema, Collections.emptyList());
+    }
     Schema sourceSchema = getSchema();
-    Schema sortedSchema = sourceSchema.sorted();
-    int count = sortedSchema.getFieldCount();
-    @Nullable Object[] outValues = new Object[count];
-    for (int i = 0; i < count; i++) {
-      Schema.Field field = sortedSchema.getField(i);
-      Object val = getValue(sourceSchema.indexOf(field.getName()));
-      if (val != null && field.getType().getRowSchema() != null) {
-        val = ((Row) val).sorted();
+    @Nullable Object[] outValues = new Object[fieldCount];
+    for (int i = 0; i < fieldCount; i++) {
+      Schema.Field sortedField = sortedSchema.getField(i);
+      int sourceIdx = sourceSchema.indexOf(sortedField.getName());
+      Object value = getValue(sourceIdx);
+      Schema childSortedSchema = sortedField.getType().getRowSchema();
+      if (value != null && childSortedSchema != null) {
+        Row inner = (Row) value;
+        Schema expectedSourceChild = sourceSchema.getField(sourceIdx).getType().getRowSchema();
+        value =
+            (expectedSourceChild != null && expectedSourceChild.equals(inner.getSchema()))
+                ? inner.sorted(childSortedSchema)
+                : inner.sorted();
       }
-      outValues[i] = val;
+      outValues[i] = value;
     }
     return new RowWithStorage(sortedSchema, outValues);
   }
 
   /** Returns an equivalent {@link Row} with `snake_case` field names. */
   public Row toSnakeCase() {
+    return toSnakeCase(getSchema().toSnakeCase());
+  }
+
+  private Row toSnakeCase(Schema snakeCaseSchema) {
     Schema sourceSchema = getSchema();
-    Schema targetSchema = sourceSchema.toSnakeCase();
-    int count = sourceSchema.getFieldCount();
-    @Nullable Object[] outValues = new Object[count];
-    for (int i = 0; i < count; i++) {
-      Object val = getValue(i);
-      if (val != null && sourceSchema.getField(i).getType().getRowSchema() != null) {
-        val = ((Row) val).toSnakeCase();
-      }
-      outValues[i] = val;
+    int fieldCount = sourceSchema.getFieldCount();
+    if (fieldCount == 0) {
+      return new RowWithStorage(snakeCaseSchema, Collections.emptyList());
     }
-    return new RowWithStorage(targetSchema, outValues);
+    @Nullable Object[] outValues = new Object[fieldCount];
+    for (int i = 0; i < fieldCount; i++) {
+      Schema.Field sourceField = sourceSchema.getField(i);
+      Object value = getValue(i);
+      Schema expectedSourceChild = sourceField.getType().getRowSchema();
+      if (value != null && expectedSourceChild != null) {
+        Row inner = (Row) value;
+        Schema childTargetSchema = snakeCaseSchema.getField(i).getType().getRowSchema();
+        value =
+            (childTargetSchema != null && expectedSourceChild.equals(inner.getSchema()))
+                ? inner.toSnakeCase(childTargetSchema)
+                : inner.toSnakeCase();
+      }
+      outValues[i] = value;
+    }
+    return new RowWithStorage(snakeCaseSchema, outValues);
   }
 
   /** Returns an equivalent {@link Row} with `lowerCamelCase` field names. */
   public Row toCamelCase() {
+    return toCamelCase(getSchema().toCamelCase());
+  }
+
+  private Row toCamelCase(Schema camelCaseSchema) {
     Schema sourceSchema = getSchema();
-    Schema targetSchema = sourceSchema.toCamelCase();
-    int count = sourceSchema.getFieldCount();
-    @Nullable Object[] outValues = new Object[count];
-    for (int i = 0; i < count; i++) {
-      Object val = getValue(i);
-      if (val != null && sourceSchema.getField(i).getType().getRowSchema() != null) {
-        val = ((Row) val).toCamelCase();
-      }
-      outValues[i] = val;
+    int fieldCount = sourceSchema.getFieldCount();
+    if (fieldCount == 0) {
+      return new RowWithStorage(camelCaseSchema, Collections.emptyList());
     }
-    return new RowWithStorage(targetSchema, outValues);
+    @Nullable Object[] outValues = new Object[fieldCount];
+    for (int i = 0; i < fieldCount; i++) {
+      Schema.Field sourceField = sourceSchema.getField(i);
+      Object value = getValue(i);
+      Schema expectedSourceChild = sourceField.getType().getRowSchema();
+      if (value != null && expectedSourceChild != null) {
+        Row inner = (Row) value;
+        Schema childTargetSchema = camelCaseSchema.getField(i).getType().getRowSchema();
+        value =
+            (childTargetSchema != null && expectedSourceChild.equals(inner.getSchema()))
+                ? inner.toCamelCase(childTargetSchema)
+                : inner.toCamelCase();
+      }
+      outValues[i] = value;
+    }
+    return new RowWithStorage(camelCaseSchema, outValues);
   }
 }

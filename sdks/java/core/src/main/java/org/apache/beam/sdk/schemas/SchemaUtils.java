@@ -479,17 +479,20 @@ public class SchemaUtils {
 
   static String toPrettyRowString(Row row, String prefix) {
     Schema schema = row.getSchema();
-    int fieldCount = schema.getFieldCount();
-    String nextPrefix = prefix + INDENT;
-    StringBuilder sb = null;
+    int fieldCount = Math.min(row.getFieldCount(), schema.getFieldCount());
+    @Nullable String nextPrefix = null;
+    @Nullable StringBuilder sb = null;
     for (int i = 0; i < fieldCount; i++) {
-      Object fieldValue = row.getValue(i);
+      @Nullable Object fieldValue = row.getValue(i);
       if (fieldValue == null) {
         continue;
       }
       Schema.Field field = schema.getField(i);
       if (sb == null) {
-        sb = new StringBuilder("{\n");
+        nextPrefix = prefix + INDENT;
+        int remainingFields = fieldCount - i;
+        sb = new StringBuilder(Math.min(4096, Math.max(32, remainingFields * 24 + 4)));
+        sb.append("{\n");
       } else {
         sb.append(",\n");
       }
