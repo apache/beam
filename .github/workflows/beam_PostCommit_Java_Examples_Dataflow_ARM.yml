@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix: 
         job_name: [beam_PostCommit_Java_Examples_Dataflow_ARM]
-        java_version: ['8','11','17','21','25']
+        java_version: ['11','17','21','25']
     if: |
       github.event_name == 'push' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam') ||
@@ -73,8 +73,8 @@ jobs:
         uses: ./.github/actions/setup-environment-action
         with:
           java-version: |
-            ${{ matrix.java_version != '11' && matrix.java_version || '' }}
-            11
+            ${{ matrix.java_version != '21' && matrix.java_version || '' }}
+            21
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: GCloud Docker credential helper
