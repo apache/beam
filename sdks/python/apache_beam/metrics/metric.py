@@ -299,11 +299,46 @@ class MetricResults(object):
       return True
     return False
 
+  @staticmethod
+  def _merge_filter(
+      filter: Optional['MetricsFilter'],
+      names: Optional[Iterable[str]] = None,
+      namespaces: Optional[Iterable[Union[type, str]]] = None,
+      steps: Optional[Iterable[str]] = None) -> Optional['MetricsFilter']:
+    if names is None and namespaces is None and steps is None:
+      return filter
+
+    merged = MetricsFilter()
+    if filter is not None:
+      merged.with_names(filter.names)
+      merged.with_namespaces(filter.namespaces)
+      merged.with_steps(filter.steps)
+    if names is not None:
+      merged.with_names(names)
+    if namespaces is not None:
+      merged.with_namespaces(namespaces)
+    if steps is not None:
+      merged.with_steps(steps)
+    return merged
+
   def query(
       self,
-      filter: Optional['MetricsFilter'] = None
-  ) -> dict[str, list['MetricResult']]:
+      filter: Optional['MetricsFilter'] = None,
+      *,
+      names: Optional[Iterable[str]] = None,
+      namespaces: Optional[Iterable[Union[type, str]]] = None,
+      steps: Optional[Iterable[str]] = None) -> dict[str, list['MetricResult']]:
     """Queries the runner for existing user metrics that match the filter.
+
+    The filter may be given either as a :class:`MetricsFilter` or as keyword
+    arguments. For example::
+
+        result.metrics().query(names=['empty_lines'])
+        result.metrics().query(namespaces=['wordcount'], steps=['Split'])
+
+    Each keyword is added to the corresponding field of ``filter``, as if
+    chained with ``with_names``, ``with_namespaces`` or ``with_steps``, so the
+    match widens rather than narrows. An empty iterable adds nothing.
 
     It should return a dictionary, with lists of each kind of metric, and
     each list contains the corresponding kind of MetricResult. Like so:

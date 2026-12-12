@@ -438,7 +438,8 @@ class PortableMetrics(metric.MetricResults):
         for key in all_keys if metric.MetricResults.matches(filter, key)
     ]
 
-  def query(self, filter=None):
+  def query(self, filter=None, *, names=None, namespaces=None, steps=None):
+    filter = self._merge_filter(filter, names, namespaces, steps)
     counters, distributions, gauges, stringsets, bounded_tries = [
         self._combine(x, y, filter)
         for x, y in zip(self.committed, self.attempted)
