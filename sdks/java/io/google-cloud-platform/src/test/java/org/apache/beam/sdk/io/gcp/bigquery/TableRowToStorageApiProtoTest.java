@@ -23,6 +23,8 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -56,12 +58,16 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaConversionException;
@@ -2872,5 +2878,439 @@ public class TableRowToStorageApiProtoTest {
     byte[] hashDiff = TableRowToStorageApiProto.tableSchemaHash(schemaWithStructDiff);
 
     assertFalse(Arrays.equals(hash1, hashDiff));
+  }
+
+  @Test
+  public void testToLowerCaseIfNeeded() {
+    String lower = "already_lowercase_123";
+    assertFalse(TableRowToStorageApiProto.needsLowerCase(lower));
+    assertSame(lower, TableRowToStorageApiProto.toLowerCaseIfNeeded(lower));
+
+    assertTrue(TableRowToStorageApiProto.needsLowerCase("MixedCase"));
+    assertEquals("mixedcase", TableRowToStorageApiProto.toLowerCaseIfNeeded("MixedCase"));
+
+    assertTrue(TableRowToStorageApiProto.needsLowerCase("caf\u00C9"));
+    assertEquals("caf\u00e9", TableRowToStorageApiProto.toLowerCaseIfNeeded("caf\u00C9"));
+  }
+
+  @Test
+  public void testDecodeBase64Bytes() {
+    for (String encoded : new String[] {"", "YWJj", "YQ==", "YWI=", "YQ", "YWI", "AQID/w=="}) {
+      assertArrayEquals(
+          BaseEncoding.base64().decode(encoded),
+          TableRowToStorageApiProto.decodeBase64Bytes(encoded));
+    }
+  }
+
+  @Test
+  public void testEncodeNumericAndBigNumeric() {
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(new BigDecimal("123.45")),
+        TableRowToStorageApiProto.encodeNumeric("123.45"));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(new BigDecimal("123.45")),
+        TableRowToStorageApiProto.encodeNumeric(new BigDecimal("123.45")));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(BigDecimal.valueOf(12.5d)),
+        TableRowToStorageApiProto.encodeNumeric(12.5d));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(BigDecimal.valueOf((double) 12.5f)),
+        TableRowToStorageApiProto.encodeNumeric(12.5f));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(BigDecimal.valueOf(7L)),
+        TableRowToStorageApiProto.encodeNumeric((short) 7));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(BigDecimal.valueOf(42L)),
+        TableRowToStorageApiProto.encodeNumeric(42));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToNumericByteString(BigDecimal.valueOf(99L)),
+        TableRowToStorageApiProto.encodeNumeric(99L));
+    assertNull(TableRowToStorageApiProto.encodeNumeric(Boolean.TRUE));
+
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(new BigDecimal("123.456789")),
+        TableRowToStorageApiProto.encodeBigNumeric("123.456789"));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(new BigDecimal("123.456789")),
+        TableRowToStorageApiProto.encodeBigNumeric(new BigDecimal("123.456789")));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(BigDecimal.valueOf(12.5d)),
+        TableRowToStorageApiProto.encodeBigNumeric(12.5d));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(
+            BigDecimal.valueOf((double) 12.5f)),
+        TableRowToStorageApiProto.encodeBigNumeric(12.5f));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(BigDecimal.valueOf(7L)),
+        TableRowToStorageApiProto.encodeBigNumeric((short) 7));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(BigDecimal.valueOf(42L)),
+        TableRowToStorageApiProto.encodeBigNumeric(42));
+    assertEquals(
+        BigDecimalByteStringEncoder.encodeToBigNumericByteString(BigDecimal.valueOf(99L)),
+        TableRowToStorageApiProto.encodeBigNumeric(99L));
+    assertNull(TableRowToStorageApiProto.encodeBigNumeric(Boolean.TRUE));
+  }
+
+  @Test
+  public void testRequiredFieldsBitmaskAt64AndOverflowOver64() throws Exception {
+    verifyRequiredFieldsHandling(64);
+    verifyRequiredFieldsHandling(70);
+  }
+
+  private void verifyRequiredFieldsHandling(int numFields) throws Exception {
+    List<TableFieldSchema> fields = new ArrayList<>(numFields);
+    TableRow fullRow = new TableRow();
+    HashMap<String, Object> fullHashMap = new HashMap<>();
+    for (int i = 0; i < numFields; i++) {
+      String name = "req_" + i;
+      fields.add(new TableFieldSchema().setName(name).setType("STRING").setMode("REQUIRED"));
+      fullRow.set(name, "val_" + i);
+      fullHashMap.put(name, "val_" + i);
+    }
+    TableSchema schema = new TableSchema().setFields(fields);
+    SchemaInformation schemaInformation = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    assertEquals(numFields, schemaInformation.requiredSubFields.size());
+    if (numFields == 64) {
+      assertEquals(-1L, schemaInformation.allRequiredMask);
+    } else if (numFields > 64) {
+      assertEquals(0L, schemaInformation.allRequiredMask);
+    }
+
+    DynamicMessage rowMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInformation,
+            descriptor,
+            fullRow,
+            false,
+            false,
+            null,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    DynamicMessage mapMsg =
+        TableRowToStorageApiProto.messageFromMap(
+            schemaInformation,
+            descriptor,
+            fullHashMap,
+            false,
+            false,
+            null,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(rowMsg, mapMsg);
+
+    // Drop the first and last required fields and verify SchemaMissingRequiredFieldException.
+    TableRow incompleteRow = fullRow.clone();
+    incompleteRow.remove("req_0");
+    incompleteRow.remove("req_" + (numFields - 1));
+    Set<String> expectedMissing = new HashSet<>(Arrays.asList("req_0", "req_" + (numFields - 1)));
+    try {
+      TableRowToStorageApiProto.messageFromTableRow(
+          schemaInformation,
+          descriptor,
+          incompleteRow,
+          false,
+          false,
+          null,
+          null,
+          -1,
+          TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      fail("Expected SchemaMissingRequiredFieldException");
+    } catch (TableRowToStorageApiProto.SchemaMissingRequiredFieldException e) {
+      assertEquals(expectedMissing, e.getMissingFields());
+    }
+  }
+
+  @Test
+  public void testLazyUnknownFieldsNoUnknownsAvoidsAllocation() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("foo").setType("STRING"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(new TableFieldSchema().setName("a").setType("INT64"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setMode("REPEATED")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("k").setType("STRING")))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    TableRow row =
+        new TableRow()
+            .set("foo", "bar")
+            .set("nested", new TableRow().set("a", 42L))
+            .set("repeated_nested", ImmutableList.of(new TableRow().set("k", "v1")));
+    TableRow eagerUnknown = new TableRow();
+    DynamicMessage eagerMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            row,
+            true,
+            true,
+            eagerUnknown,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    TableRowToStorageApiProto.LazyUnknownFields lazyUnknown =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            row,
+            true,
+            true,
+            lazyUnknown,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+
+    assertEquals(eagerMsg, lazyMsg);
+    assertTrue(eagerUnknown.isEmpty());
+    assertNull(lazyUnknown.row);
+
+    // Also verify positional cell representation with no unknowns avoids allocating lazyUnknown.row
+    TableRow positionalRow =
+        new TableRow()
+            .setF(
+                ImmutableList.of(
+                    new TableCell().setV("bar"),
+                    new TableCell().setV(new TableRow().set("a", 42L)),
+                    new TableCell().setV(ImmutableList.of(new TableRow().set("k", "v1")))));
+    TableRowToStorageApiProto.LazyUnknownFields lazyPositional =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyPositionalMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            positionalRow,
+            true,
+            true,
+            lazyPositional,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerMsg, lazyPositionalMsg);
+    assertNull(lazyPositional.row);
+  }
+
+  @Test
+  public void testLazyUnknownFieldsMatchesEagerAcrossFlatNestedAndRepeatedStructs()
+      throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("Foo").setType("STRING"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(new TableFieldSchema().setName("a").setType("INT64"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setMode("REPEATED")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("k").setType("STRING")))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    Map<String, Object> nestedMap = new HashMap<>();
+    nestedMap.put("a", 10L);
+    nestedMap.put("ExtraNested", "nestedVal");
+
+    List<Object> repeatedItems =
+        Arrays.asList(
+            new TableRow().set("k", "first"),
+            null,
+            new TableRow().set("k", "second").set("extra_rep", "repVal"),
+            new TableRow().set("k", "third"));
+
+    for (boolean useNonRandomAccess : new boolean[] {false, true}) {
+      List<Object> listArg =
+          useNonRandomAccess ? nonRandomAccessList(repeatedItems) : new ArrayList<>(repeatedItems);
+      TableRow row =
+          new TableRow()
+              .set("FOO", "bar")
+              .set("UnknownTop", "topVal")
+              .set("nested", nestedMap)
+              .set("repeated_nested", listArg);
+
+      TableRow eagerUnknown = new TableRow();
+      DynamicMessage eagerMsg =
+          TableRowToStorageApiProto.messageFromTableRow(
+              schemaInfo,
+              descriptor,
+              row,
+              true,
+              true,
+              eagerUnknown,
+              null,
+              -1,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+
+      TableRowToStorageApiProto.LazyUnknownFields lazyUnknown =
+          new TableRowToStorageApiProto.LazyUnknownFields();
+      DynamicMessage lazyMsg =
+          TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+              schemaInfo,
+              descriptor,
+              row,
+              true,
+              true,
+              lazyUnknown,
+              null,
+              null,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+
+      assertEquals(eagerMsg, lazyMsg);
+      assertNotNull(lazyUnknown.row);
+      assertEquals(eagerUnknown, lazyUnknown.row);
+    }
+  }
+
+  @Test
+  public void testLazyUnknownFieldsPositionalCells() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("foo").setType("STRING"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("a").setType("INT64")))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, true);
+
+    // Use a non-RandomAccess List to exercise normalization as well as trailing unknown cells
+    // and nested unknown fields inside a positional cell.
+    List<TableCell> cells =
+        nonRandomAccessList(
+            Arrays.asList(
+                new TableCell().setV("hello"),
+                new TableCell().setV(new TableRow().set("a", 7L).set("nested_unk", "u")),
+                new TableCell().setV("extra1"),
+                new TableCell().setV("extra2")));
+    // Non-CDC descriptor where descriptor.getFields().size() == 2 so cells 2 and 3 are
+    // trailing unknowns.
+    Descriptor nonCdcDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+    TableRow positionalRow = new TableRow().setF(cells);
+
+    TableRow eagerUnknown = new TableRow();
+    DynamicMessage eagerMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            nonCdcDescriptor,
+            positionalRow,
+            true,
+            true,
+            eagerUnknown,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+
+    TableRowToStorageApiProto.LazyUnknownFields lazyUnknown =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            nonCdcDescriptor,
+            positionalRow,
+            true,
+            true,
+            lazyUnknown,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+
+    assertEquals(eagerMsg, lazyMsg);
+    assertNotNull(lazyUnknown.row);
+    assertEquals(eagerUnknown, lazyUnknown.row);
+
+    // Also test positional cells represented as plain HashMaps (non-TableCell).
+    HashMap<String, Object> cell0 = new HashMap<>();
+    cell0.put("v", "hello");
+    HashMap<String, Object> cell1 = new HashMap<>();
+    cell1.put("v", new TableRow().set("a", 7L));
+    HashMap<String, Object> cell2 = new HashMap<>();
+    cell2.put("v", "trailing_map_extra");
+    TableRow mapCellsRow = new TableRow();
+    mapCellsRow.put("f", Arrays.asList(cell0, cell1, cell2));
+    TableRowToStorageApiProto.LazyUnknownFields mapCellsLazyUnknown =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage mapCellsMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            nonCdcDescriptor,
+            mapCellsRow,
+            true,
+            true,
+            mapCellsLazyUnknown,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerMsg, mapCellsMsg);
+    assertNotNull(mapCellsLazyUnknown.row);
+    assertEquals("trailing_map_extra", mapCellsLazyUnknown.row.getF().get(2).getV());
+
+    // Verify CDC fields on positional rows use resolveCdcField properly.
+    TableRow cdcRow =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L))));
+    DynamicMessage cdcMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            cdcRow,
+            true,
+            true,
+            null,
+            "UPSERT",
+            "seq1",
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(
+        "UPSERT", cdcMsg.getField(descriptor.findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN)));
+    assertEquals(
+        "seq1", cdcMsg.getField(descriptor.findFieldByName(StorageApiCDC.CHANGE_SQN_COLUMN)));
+  }
+
+  private static <T> List<T> nonRandomAccessList(List<T> delegate) {
+    return new AbstractSequentialList<T>() {
+      @Override
+      public ListIterator<T> listIterator(int index) {
+        return delegate.listIterator(index);
+      }
+
+      @Override
+      public int size() {
+        return delegate.size();
+      }
+    };
   }
 }
