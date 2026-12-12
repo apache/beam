@@ -65,9 +65,15 @@ public class UuidLogicalType implements Schema.LogicalType<UUID, Row> {
   @Override
   @SuppressWarnings("ReferenceEquality")
   public UUID toInputType(Row base) {
+    Schema baseSchema = base.getSchema();
+    boolean positional =
+        baseSchema == UUID_SCHEMA
+            || (baseSchema.getFieldCount() == 2
+                && MOST_SIGNIFICANT_BITS_FIELD_NAME.equals(baseSchema.getField(0).getName())
+                && LEAST_SIGNIFICANT_BITS_FIELD_NAME.equals(baseSchema.getField(1).getName()));
     Long leastSignificantBitsValue;
     Long mostSignificantBitsValue;
-    if (base.getSchema() == UUID_SCHEMA) {
+    if (positional) {
       leastSignificantBitsValue = base.getInt64(1);
       mostSignificantBitsValue = base.getInt64(0);
     } else {

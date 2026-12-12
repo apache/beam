@@ -20,7 +20,9 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +34,7 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -55,12 +58,22 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
   private final Schema oneOfSchema;
   private final EnumerationType enumerationType;
   private final byte[] schemaProtoRepresentation;
-  private transient volatile @Nullable LookupCache lookupCache;
+
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient @Nullable LookupCache lookupCache;
 
   private static final class LookupCache {
+    static final byte KIND_DIRECT = 0;
+    static final byte KIND_BYTES = 1;
+    static final byte KIND_DATETIME = 2;
+    static final byte KIND_LOGICAL = 3;
+    static final byte KIND_FALLBACK = 4;
+
     final FieldType baseType;
     final EnumerationType.Value[] fieldIndexToCase;
     final FieldType[] fieldIndexToType;
+    final byte[] fieldIndexKind;
+    final Class<?>[] fieldIndexToExpectedClass;
     final int @Nullable [] denseCaseToFieldIndex;
     final int @Nullable [] sparseCaseIds;
     final int @Nullable [] sparseFieldIndices;
@@ -70,14 +83,17 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
       this.baseType = FieldType.row(oneOfSchema);
       this.fieldIndexToCase = new EnumerationType.Value[fieldCount];
       this.fieldIndexToType = new FieldType[fieldCount];
+      this.fieldIndexKind = new byte[fieldCount];
+      this.fieldIndexToExpectedClass = new Class<?>[fieldCount];
       int min = Integer.MAX_VALUE;
       int max = Integer.MIN_VALUE;
       for (int i = 0; i < fieldCount; i++) {
         Field field = oneOfSchema.getField(i);
-        EnumerationType.Value caseVal = enumerationType.valueOf(field.getName());
-        fieldIndexToCase[i] = caseVal;
-        fieldIndexToType[i] = field.getType();
-        int iv = caseVal.getValue();
+        int iv = checkStateNotNull(enumerationType.getEnumValue(field.getName()));
+        fieldIndexToCase[i] = new EnumerationType.Value(iv);
+        FieldType type = field.getType();
+        fieldIndexToType[i] = type;
+        initFieldCoercion(i, type);
         if (iv < min) {
           min = iv;
         }
@@ -117,6 +133,67 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
       }
     }
 
+    private void initFieldCoercion(int index, FieldType type) {
+      switch (type.getTypeName()) {
+        case STRING:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = String.class;
+          break;
+        case INT64:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Long.class;
+          break;
+        case INT32:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Integer.class;
+          break;
+        case DOUBLE:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Double.class;
+          break;
+        case FLOAT:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Float.class;
+          break;
+        case BOOLEAN:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Boolean.class;
+          break;
+        case BYTE:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Byte.class;
+          break;
+        case INT16:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Short.class;
+          break;
+        case DECIMAL:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = BigDecimal.class;
+          break;
+        case ROW:
+          fieldIndexKind[index] = KIND_DIRECT;
+          fieldIndexToExpectedClass[index] = Row.class;
+          break;
+        case BYTES:
+          fieldIndexKind[index] = KIND_BYTES;
+          fieldIndexToExpectedClass[index] = byte[].class;
+          break;
+        case DATETIME:
+          fieldIndexKind[index] = KIND_DATETIME;
+          fieldIndexToExpectedClass[index] = Instant.class;
+          break;
+        case LOGICAL_TYPE:
+          fieldIndexKind[index] = KIND_LOGICAL;
+          fieldIndexToExpectedClass[index] = Void.class;
+          break;
+        default:
+          fieldIndexKind[index] = KIND_FALLBACK;
+          fieldIndexToExpectedClass[index] = Void.class;
+          break;
+      }
+    }
+
     int getFieldIndex(int caseValue) {
       if (denseCaseToFieldIndex != null) {
         if (caseValue >= 0 && caseValue < denseCaseToFieldIndex.length) {
@@ -131,7 +208,11 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
           return checkStateNotNull(sparseFieldIndices)[pos];
         }
       }
-      throw new IllegalArgumentException(String.format("Unknown enumeration value %s", caseValue));
+      throw unknownCaseValue(caseValue);
+    }
+
+    private static IllegalArgumentException unknownCaseValue(int caseValue) {
+      return new IllegalArgumentException(String.format("Unknown enumeration value %s", caseValue));
     }
   }
 
@@ -162,7 +243,6 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
     oneOfSchema = Schema.builder().addFields(nullableFields).build();
     schemaProtoRepresentation =
         SchemaTranslation.schemaToProto(oneOfSchema, false, false).toByteArray();
-    lookupCache = new LookupCache(oneOfSchema, enumerationType);
   }
 
   /** Create an {@link OneOfType} logical type. */
@@ -238,84 +318,88 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
     LookupCache cache = getLookupCache();
     int setFieldIndex = cache.getFieldIndex(input.getCaseType().getValue());
     Object val = input.getValue();
-    FieldType fieldType = cache.fieldIndexToType[setFieldIndex];
-    @Nullable Object[] values = new @Nullable Object[cache.fieldIndexToType.length];
-    if (val != null) {
-      if (fieldType.getTypeName() == Schema.TypeName.LOGICAL_TYPE) {
-        @SuppressWarnings("unchecked")
-        LogicalType<Object, Object> logicalType =
-            (LogicalType<Object, Object>) checkStateNotNull(fieldType.getLogicalType());
-        values[setFieldIndex] = logicalType.toInputType(logicalType.toBaseType(val));
-        return Row.attachValues(oneOfSchema, values);
+    int fieldCount = cache.fieldIndexToType.length;
+    if (val == null) {
+      return Row.attachValues(oneOfSchema, new @Nullable Object[fieldCount]);
+    }
+    if (cache.fieldIndexToExpectedClass[setFieldIndex].isInstance(val)) {
+      return attachSingleValue(fieldCount, setFieldIndex, val);
+    }
+    byte kind = cache.fieldIndexKind[setFieldIndex];
+    if (kind == LookupCache.KIND_LOGICAL) {
+      @SuppressWarnings("unchecked")
+      LogicalType<Object, Object> logicalType =
+          (LogicalType<Object, Object>)
+              checkStateNotNull(cache.fieldIndexToType[setFieldIndex].getLogicalType());
+      return attachSingleValue(
+          fieldCount, setFieldIndex, logicalType.toInputType(logicalType.toBaseType(val)));
+    } else if (kind == LookupCache.KIND_BYTES) {
+      if (val instanceof ByteBuffer) {
+        return attachSingleValue(fieldCount, setFieldIndex, ((ByteBuffer) val).array());
       }
-      @Nullable Object coerced = tryFastCoerce(fieldType, val);
-      if (coerced != null) {
-        values[setFieldIndex] = coerced;
-        return Row.attachValues(oneOfSchema, values);
+    } else if (kind == LookupCache.KIND_DATETIME) {
+      if (val instanceof AbstractInstant) {
+        return attachSingleValue(fieldCount, setFieldIndex, ((AbstractInstant) val).toInstant());
       }
     }
-    values[setFieldIndex] = val;
-    return Row.withSchema(oneOfSchema).addValues(Arrays.asList(values)).build();
+    return buildViaBuilder(fieldCount, setFieldIndex, val);
   }
 
-  private static @Nullable Object tryFastCoerce(FieldType fieldType, @NonNull Object val) {
-    switch (fieldType.getTypeName()) {
-      case STRING:
-        return val instanceof String ? val : null;
-      case INT64:
-        return val instanceof Long ? val : null;
-      case INT32:
-        return val instanceof Integer ? val : null;
-      case DOUBLE:
-        return val instanceof Double ? val : null;
-      case FLOAT:
-        return val instanceof Float ? val : null;
-      case BOOLEAN:
-        return val instanceof Boolean ? val : null;
-      case BYTE:
-        return val instanceof Byte ? val : null;
-      case INT16:
-        return val instanceof Short ? val : null;
-      case DECIMAL:
-        return val instanceof BigDecimal ? val : null;
-      case BYTES:
-        return val instanceof byte[] ? val : null;
-      case DATETIME:
-        if (val instanceof Instant) {
-          return val;
-        }
-        if (val instanceof AbstractInstant) {
-          return ((AbstractInstant) val).toInstant();
-        }
-        return null;
-      case ROW:
-        return val instanceof Row ? val : null;
-      default:
-        return null;
+  private Row attachSingleValue(int fieldCount, int setFieldIndex, @Nullable Object value) {
+    @Nullable Object[] values = new @Nullable Object[fieldCount];
+    values[setFieldIndex] = value;
+    return Row.attachValues(oneOfSchema, values);
+  }
+
+  private Row buildViaBuilder(int fieldCount, int setFieldIndex, Object val) {
+    Row.Builder builder = Row.withSchema(oneOfSchema);
+    for (int i = 0; i < fieldCount; ++i) {
+      builder.addValue(i == setFieldIndex ? val : null);
     }
+    return builder.build();
   }
 
   @Override
   public Value toInputType(Row base) {
     LookupCache cache = getLookupCache();
-    EnumerationType.Value caseType = null;
+    int foundIdx = -1;
     Object oneOfValue = null;
-    int fieldCount = base.getFieldCount();
-    for (int i = 0; i < fieldCount; ++i) {
-      Object value = base.getValue(i);
-      if (value != null) {
-        if (caseType != null) {
-          throw new IllegalArgumentException(
-              String.format("More than one field set in union %s", this));
+    if (base instanceof RowWithStorage) {
+      @Nullable Object[] rawValues = ((RowWithStorage) base).getRawArray();
+      for (int i = 0, fieldCount = rawValues.length; i < fieldCount; ++i) {
+        Object value = rawValues[i];
+        if (value != null) {
+          if (foundIdx >= 0) {
+            throw multipleFieldsSet();
+          }
+          foundIdx = i;
+          oneOfValue = value;
         }
-        caseType = cache.fieldIndexToCase[i];
-        oneOfValue = value;
+      }
+    } else {
+      for (int i = 0, fieldCount = base.getFieldCount(); i < fieldCount; ++i) {
+        Object value = base.getValue(i);
+        if (value != null) {
+          if (foundIdx >= 0) {
+            throw multipleFieldsSet();
+          }
+          foundIdx = i;
+          oneOfValue = value;
+        }
       }
     }
-    if (caseType == null) {
-      throw new IllegalArgumentException(String.format("No value set in union %s", this));
+    if (foundIdx < 0) {
+      throw noValueSet();
     }
-    return createValue(caseType, checkStateNotNull(oneOfValue));
+    return createValue(cache.fieldIndexToCase[foundIdx], checkStateNotNull(oneOfValue));
+  }
+
+  private IllegalArgumentException multipleFieldsSet() {
+    return new IllegalArgumentException(String.format("More than one field set in union %s", this));
+  }
+
+  private IllegalArgumentException noValueSet() {
+    return new IllegalArgumentException(String.format("No value set in union %s", this));
   }
 
   @Override

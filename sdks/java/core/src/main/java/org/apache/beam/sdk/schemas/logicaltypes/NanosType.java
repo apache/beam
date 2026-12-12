@@ -17,21 +17,32 @@
  */
 package org.apache.beam.sdk.schemas.logicaltypes;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Base class for types representing timestamps or durations as nanoseconds. */
 abstract class NanosType<T> implements Schema.LogicalType<T, Row> {
+  // Preserves Java serialization compatibility with instances serialized before this class had a
+  // static initializer.
+  private static final long serialVersionUID = 5761878861761977356L;
+
+  private static final Schema SCHEMA =
+      Schema.builder().addInt64Field("seconds").addInt32Field("nanos").build();
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(SCHEMA);
+
   private final String identifier;
-  // TODO(https://github.com/apache/beam/issues/20540): This should be a constant
+  // Kept as an instance field for Java serialization compatibility with pre-existing streams.
   protected final Schema schema;
-  private transient volatile Schema.@Nullable FieldType cachedBaseType;
+
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient Schema.@Nullable FieldType cachedBaseType;
 
   NanosType(String identifier) {
     this.identifier = identifier;
-    this.schema = Schema.builder().addInt64Field("seconds").addInt32Field("nanos").build();
-    this.cachedBaseType = Schema.FieldType.row(this.schema);
+    this.schema = SCHEMA;
+    this.cachedBaseType = BASE_TYPE;
   }
 
   @Override

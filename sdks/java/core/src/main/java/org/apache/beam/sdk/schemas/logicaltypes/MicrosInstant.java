@@ -44,15 +44,19 @@ public class MicrosInstant implements Schema.LogicalType<Instant, Row> {
           .getValueDescriptor()
           .getOptions()
           .getExtension(RunnerApi.beamUrn);
-  // TODO(https://github.com/apache/beam/issues/20540): This should be a constant
+  private static final Schema SCHEMA =
+      Schema.builder().addInt64Field("seconds").addInt32Field("micros").build();
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(SCHEMA);
+
+  // Kept as an instance field for Java serialization compatibility with pre-existing streams.
   private final Schema schema;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient volatile Schema.@Nullable FieldType cachedBaseType;
+  private transient Schema.@Nullable FieldType cachedBaseType;
 
   public MicrosInstant() {
-    this.schema = Schema.builder().addInt64Field("seconds").addInt32Field("micros").build();
-    this.cachedBaseType = Schema.FieldType.row(this.schema);
+    this.schema = SCHEMA;
+    this.cachedBaseType = BASE_TYPE;
   }
 
   @Override

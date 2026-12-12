@@ -85,7 +85,7 @@ public class Timestamp implements Schema.LogicalType<Instant, Row> {
   private final Schema timestampSchema;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient volatile Schema.@Nullable FieldType cachedBaseType;
+  private transient Schema.@Nullable FieldType cachedBaseType;
 
   private static final Timestamp[] INSTANCES = new Timestamp[MAX_PRECISION + 1];
 
@@ -97,12 +97,16 @@ public class Timestamp implements Schema.LogicalType<Instant, Row> {
 
   public static Timestamp of(int precision) {
     if (precision < MIN_PRECISION || precision > MAX_PRECISION) {
-      throw new IllegalArgumentException(
-          String.format(
-              "Timestamp precision must be between %s and %s (inclusive), but was %s.",
-              MIN_PRECISION, MAX_PRECISION, precision));
+      throw invalidPrecision(precision);
     }
     return INSTANCES[precision];
+  }
+
+  private static IllegalArgumentException invalidPrecision(int precision) {
+    return new IllegalArgumentException(
+        String.format(
+            "Timestamp precision must be between %s and %s (inclusive), but was %s.",
+            MIN_PRECISION, MAX_PRECISION, precision));
   }
 
   public static final Timestamp MILLIS = INSTANCES[3];
@@ -159,20 +163,27 @@ public class Timestamp implements Schema.LogicalType<Instant, Row> {
     if (scalingFactor == 1) {
       subseconds = nano;
     } else {
-      if (nano % scalingFactor != 0) {
-        throw new IllegalStateException(
-            String.format(
-                "Timestamp logical type was configured with precision %s, but encountered "
-                    + "a Java Instant with %s nanoseconds (not evenly divisible by scaling factor %s).",
-                precision, nano, scalingFactor));
-      }
       subseconds = nano / scalingFactor;
+      if (subseconds * scalingFactor != nano) {
+        throw invalidSubsecondsPrecision(nano);
+      }
     }
 
+    Object boxedSubseconds;
     if (precision < 5) {
-      return Row.attachValues(timestampSchema, input.getEpochSecond(), (short) subseconds);
+      boxedSubseconds = (short) subseconds;
+    } else {
+      boxedSubseconds = subseconds;
     }
-    return Row.attachValues(timestampSchema, input.getEpochSecond(), subseconds);
+    return Row.attachValues(timestampSchema, input.getEpochSecond(), boxedSubseconds);
+  }
+
+  private IllegalStateException invalidSubsecondsPrecision(int nano) {
+    return new IllegalStateException(
+        String.format(
+            "Timestamp logical type was configured with precision %s, but encountered "
+                + "a Java Instant with %s nanoseconds (not evenly divisible by scaling factor %s).",
+            precision, nano, scalingFactor));
   }
 
   @Override
@@ -181,40 +192,50 @@ public class Timestamp implements Schema.LogicalType<Instant, Row> {
     if (precision < 5) {
       Short s = base.getInt16(1);
       if (s == null) {
-        throw new IllegalArgumentException(
-            "While trying to convert to Instant: Row missing subseconds field");
+        throw missingField("subseconds");
       }
       subseconds = s;
     } else {
       Integer i = base.getInt32(1);
       if (i == null) {
-        throw new IllegalArgumentException(
-            "While trying to convert to Instant: Row missing subseconds field");
+        throw missingField("subseconds");
       }
       subseconds = i;
     }
 
     if (subseconds < 0) {
-      throw new IllegalArgumentException(
-          String.format(
-              "While trying to convert to Instant: subseconds field must be non-negative, "
-                  + "but was %s. This likely indicates data corruption.",
-              subseconds));
+      throw negativeSubseconds(subseconds);
     }
 
     int maxSubseconds = MAX_SUBSECONDS[precision];
     if (subseconds > maxSubseconds) {
-      throw new IllegalArgumentException(
-          String.format(
-              "While trying to convert to Instant: subseconds field must be <= %s for precision %s, "
-                  + "but was %s. This likely indicates data corruption or precision mismatch.",
-              maxSubseconds, precision, subseconds));
+      throw subsecondsOutOfRange(maxSubseconds, subseconds);
     }
     Long seconds = base.getInt64(0);
     if (seconds == null) {
-      throw new IllegalArgumentException(
-          "While trying to convert to Instant: Row missing seconds field");
+      throw missingField("seconds");
     }
     return Instant.ofEpochSecond(seconds, subseconds * scalingFactor);
+  }
+
+  private static IllegalArgumentException missingField(String fieldName) {
+    return new IllegalArgumentException(
+        "While trying to convert to Instant: Row missing " + fieldName + " field");
+  }
+
+  private static IllegalArgumentException negativeSubseconds(long subseconds) {
+    return new IllegalArgumentException(
+        String.format(
+            "While trying to convert to Instant: subseconds field must be non-negative, "
+                + "but was %s. This likely indicates data corruption.",
+            subseconds));
+  }
+
+  private IllegalArgumentException subsecondsOutOfRange(int maxSubseconds, long subseconds) {
+    return new IllegalArgumentException(
+        String.format(
+            "While trying to convert to Instant: subseconds field must be <= %s for precision %s, "
+                + "but was %s. This likely indicates data corruption or precision mismatch.",
+            maxSubseconds, precision, subseconds));
   }
 }
