@@ -1323,6 +1323,30 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
           equal_to([True, True, True]),
           label='CheckErrors')
 
+  def test_split_csv_records_passes_undecodable_lines_in_order(self):
+    bad1 = yaml_io._UndecodableLine(b'\xff,1\n', ValueError())
+    bad2 = yaml_io._UndecodableLine(b'\xfe\n', ValueError())
+    lines = ['name,count\n', bad1, 'a,1\n', '"b\n', bad2, '"c\nd",2\n']
+    # Bad lines come out where they were read, instead of being kept
+    # until the end, and they end an open record.
+    self.assertEqual(
+        list(yaml_io._split_csv_records(lines)),
+        ['name,count\n', bad1, 'a,1\n', '"b\n', bad2, '"c\nd",2\n'])
+
+  def test_read_json_with_error_handling_bad_utf8(self):
+    path = self.write_file(
+        'input.json', b'{"name": "a"}\n{"name": "\xff"}\n{"name": "b"}\n')
+    p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a'), beam.Row(name='b')]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.msg.startswith("'utf-8'")),
+          equal_to([True]),
+          label='CheckErrors')
+
   def test_read_csv_without_error_handling_fails(self):
     path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
     with self.assertRaises(Exception):

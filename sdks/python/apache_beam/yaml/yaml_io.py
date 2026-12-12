@@ -189,6 +189,9 @@ def read_from_csv(
     dtypes.pop(filename_column, None)
     header = None
     for record in _split_csv_records(lines, sep, comment):
+      if isinstance(record, _UndecodableLine):
+        yield record.record, record.parse
+        continue
       if not record.strip():
         continue
       if header is None:
@@ -257,7 +260,9 @@ def read_from_json(
 
   def parse_file(lines, proxy):
     for line in lines:
-      if line.strip():
+      if isinstance(line, _UndecodableLine):
+        yield line.record, line.parse
+      elif line.strip():
         yield line, functools.partial(parse_record, line, proxy)
 
   return _ReadFilesWithErrors(path, sample, parse_file, None, error_handling)
@@ -294,6 +299,16 @@ def _check_json_types(record, dtypes):
           f'Expected a {dtype} value for {column!r}, got {value!r}.')
 
 
+class _UndecodableLine(object):
+  """A line that is not valid UTF-8. Calling parse() raises the error."""
+  def __init__(self, line, exn):
+    self.record = line.decode('utf-8', 'replace')
+    self._exn = exn
+
+  def parse(self):
+    raise self._exn
+
+
 def _read_lines(handle):
   """Yields the lines of a binary file handle.
 
@@ -322,9 +337,15 @@ def _split_csv_records(lines, sep=',', comment=None):
   The same happens when a record that spans several lines has a different
   number of fields than the first record (the header). So an unclosed
   quote does not take the good records up to the next quote with it.
+
+  An _UndecodableLine is passed through as it is, and ends any record
+  that is still open.
   """
   def feed(source, pending, at_end):
     for line in source:
+      if isinstance(line, _UndecodableLine):
+        undecodable.append(line)
+        break
       if not pending and comment and line.startswith(comment):
         continue
       pending.append(line)
@@ -336,6 +357,7 @@ def _split_csv_records(lines, sep=',', comment=None):
   while True:
     pending = []
     at_end = []
+    undecodable = []
     try:
       for row in csv.reader(feed(lines, pending, at_end), delimiter=sep):
         if at_end and pending:
@@ -349,11 +371,14 @@ def _split_csv_records(lines, sep=',', comment=None):
         yield ''.join(pending)
         pending.clear()
       else:
-        return
+        if not undecodable:
+          return
+        yield undecodable.pop()
+        continue
     except csv.Error:
       pass
     yield pending[0]
-    lines = itertools.chain(pending[1:], lines)
+    lines = itertools.chain(pending[1:], undecodable, lines)
 
 
 # The type of the error rows from _ReadFilesWithErrors.
@@ -418,7 +443,6 @@ class _ReadFilesWithErrors(beam.PTransform):
 
   def _read_file(self, readable_file, proxy):
     path = readable_file.metadata.path
-    decode_errors = []
 
     def error(record, exn):
       return beam.pvalue.TaggedOutput(
@@ -431,13 +455,14 @@ class _ReadFilesWithErrors(beam.PTransform):
                                              exn.__traceback__))))
 
     def decoded_lines():
-      # Lines that are not valid UTF-8 are skipped and reported as errors.
+      # Lines that are not valid UTF-8 are passed on as _UndecodableLine,
+      # so that they go to the error output as they are read.
       with readable_file.open() as handle:
         for line in _read_lines(handle):
           try:
             yield line.decode('utf-8')
           except UnicodeDecodeError as exn:
-            decode_errors.append(error(line.decode('utf-8', 'replace'), exn))
+            yield _UndecodableLine(line, exn)
 
     for record, parse in self._parse_file(decoded_lines(), proxy):
       try:
@@ -449,7 +474,6 @@ class _ReadFilesWithErrors(beam.PTransform):
         yield error(record, exn)
         continue
       yield df
-    yield from decode_errors
 
 
 def read_from_bigquery(
