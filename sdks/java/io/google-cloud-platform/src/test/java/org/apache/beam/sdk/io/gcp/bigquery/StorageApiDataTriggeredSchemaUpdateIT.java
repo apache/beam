@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.MoreObjects.firstNonNull;
 import static org.apache.beam.sdk.io.gcp.testing.BigtableUtils.TEMP_DATASET_PREFIX;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.firstNonNull;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -28,6 +28,9 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -53,9 +56,6 @@ import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.joda.time.Duration;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -321,9 +321,7 @@ public class StorageApiDataTriggeredSchemaUpdateIT {
         BQ_CLIENT.getTableResource(
             PROJECT,
             BIG_QUERY_DATASET_ID,
-            Iterables.getLast(
-                org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter.on('.')
-                    .split(tableSpec)));
+            Iterables.getLast(com.google.common.base.Splitter.on('.').split(tableSpec)));
     assertEquals(
         TableRowToStorageApiProto.schemaToProtoTableSchema(evolvedSchema),
         TableRowToStorageApiProto.schemaToProtoTableSchema(table.getSchema()));

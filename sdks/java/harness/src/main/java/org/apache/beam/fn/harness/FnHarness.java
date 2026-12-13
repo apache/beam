@@ -17,10 +17,14 @@
  */
 package org.apache.beam.fn.harness;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.MoreExecutors;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,7 +47,7 @@ import org.apache.beam.fn.harness.logging.LoggingClient;
 import org.apache.beam.fn.harness.logging.LoggingClientFactory;
 import org.apache.beam.fn.harness.state.BeamFnStateGrpcClientCache;
 import org.apache.beam.fn.harness.status.BeamFnStatusClient;
-import org.apache.beam.fn.harness.stream.HarnessStreamObserverFactories;
+import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.InstructionRequest;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleDescriptor;
@@ -61,7 +65,6 @@ import org.apache.beam.sdk.function.ThrowingFunction;
 import org.apache.beam.sdk.io.FileSystems;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.ExecutorOptions;
-import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
 import org.apache.beam.sdk.util.UnboundedScheduledExecutorService;
@@ -69,10 +72,6 @@ import org.apache.beam.sdk.util.construction.CoderTranslation;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.TextFormat;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannel;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -230,15 +229,6 @@ public class FnHarness {
       Endpoints.ApiServiceDescriptor controlApiServiceDescriptor,
       Endpoints.@Nullable ApiServiceDescriptor statusApiServiceDescriptor)
       throws Exception {
-    ManagedChannelFactory channelFactory;
-    if (ExperimentalOptions.hasExperiment(options, "beam_fn_api_epoll")) {
-      channelFactory = ManagedChannelFactory.createEpoll();
-    } else {
-      channelFactory = ManagedChannelFactory.createDefault();
-    }
-    OutboundObserverFactory outboundObserverFactory =
-        HarnessStreamObserverFactories.fromOptions(options);
-
     main(
         id,
         options,
@@ -246,14 +236,17 @@ public class FnHarness {
         loggingApiServiceDescriptor,
         controlApiServiceDescriptor,
         statusApiServiceDescriptor,
-        channelFactory,
-        outboundObserverFactory,
+        HarnessStreamFactories.create(options),
         Caches.fromOptions(options));
   }
 
   /**
    * Run a FnHarness with the given id and options that attaches to the specified logging and
    * control API service descriptors using the given channel factory and outbound observer factory.
+   *
+   * <p>When a single {@link OutboundObserverFactory} is provided directly, per-stream outbound
+   * buffer size options for data, state, and control are not applied so that stub readiness
+   * thresholds stay consistent with the provided factory.
    *
    * @param id Harness ID
    * @param options The options for this pipeline
@@ -265,7 +258,11 @@ public class FnHarness {
    * @param outboundObserverFactory
    * @param processWideCache
    * @throws Exception
+   * @deprecated Use {@link #main(String, PipelineOptions, Set, Endpoints.ApiServiceDescriptor,
+   *     Endpoints.ApiServiceDescriptor, Endpoints.ApiServiceDescriptor, HarnessStreamFactories,
+   *     Cache)} instead.
    */
+  @Deprecated
   public static void main(
       String id,
       PipelineOptions options,
@@ -277,8 +274,43 @@ public class FnHarness {
       OutboundObserverFactory outboundObserverFactory,
       Cache<Object, Object> processWideCache)
       throws Exception {
-    channelFactory =
-        channelFactory.withInterceptors(ImmutableList.of(AddHarnessIdInterceptor.create(id)));
+    main(
+        id,
+        options,
+        runnerCapabilites,
+        loggingApiServiceDescriptor,
+        controlApiServiceDescriptor,
+        statusApiServiceDescriptor,
+        HarnessStreamFactories.uniform(channelFactory, outboundObserverFactory),
+        processWideCache);
+  }
+
+  /**
+   * Run a FnHarness with the given id and options that attaches to the specified logging and
+   * control API service descriptors using the given per-stream factories.
+   *
+   * @param id Harness ID
+   * @param options The options for this pipeline
+   * @param runnerCapabilites
+   * @param loggingApiServiceDescriptor
+   * @param controlApiServiceDescriptor
+   * @param statusApiServiceDescriptor
+   * @param streamFactories
+   * @param processWideCache
+   * @throws Exception
+   */
+  public static void main(
+      String id,
+      PipelineOptions options,
+      Set<String> runnerCapabilites,
+      Endpoints.ApiServiceDescriptor loggingApiServiceDescriptor,
+      Endpoints.ApiServiceDescriptor controlApiServiceDescriptor,
+      Endpoints.@Nullable ApiServiceDescriptor statusApiServiceDescriptor,
+      HarnessStreamFactories streamFactories,
+      Cache<Object, Object> processWideCache)
+      throws Exception {
+    streamFactories =
+        streamFactories.withInterceptors(ImmutableList.of(AddHarnessIdInterceptor.create(id)));
 
     IdGenerator idGenerator = IdGenerators.decrementingLongs();
     ShortIdMap metricsShortIds = new ShortIdMap();
@@ -300,7 +332,9 @@ public class FnHarness {
     // intercepts logging and sends it to the logging service.
     try (LoggingClient logging =
         LoggingClientFactory.createAndStart(
-            options, loggingApiServiceDescriptor, channelFactory::forDescriptor)) {
+            options,
+            loggingApiServiceDescriptor,
+            streamFactories.getBaseChannelFactory()::forDescriptor)) {
       LOG.info("Fn Harness started");
       // Register standard file systems.
       FileSystems.setDefaultPipelineOptions(options);
@@ -311,16 +345,25 @@ public class FnHarness {
               ThrowingFunction<InstructionRequest, BeamFnApi.InstructionResponse.Builder>>
           handlers = new EnumMap<>(BeamFnApi.InstructionRequest.RequestCase.class);
 
-      ManagedChannel channel = channelFactory.forDescriptor(controlApiServiceDescriptor);
+      ManagedChannel channel =
+          streamFactories
+              .getControl()
+              .getChannelFactory()
+              .forDescriptor(controlApiServiceDescriptor);
       BeamFnControlGrpc.BeamFnControlStub controlStub = BeamFnControlGrpc.newStub(channel);
       BeamFnControlGrpc.BeamFnControlBlockingStub blockingControlStub =
           BeamFnControlGrpc.newBlockingStub(channel);
 
       BeamFnDataGrpcClient beamFnDataMultiplexer =
-          new BeamFnDataGrpcClient(channelFactory::forDescriptor, outboundObserverFactory);
+          new BeamFnDataGrpcClient(
+              streamFactories.getData().getChannelFactory()::forDescriptor,
+              streamFactories.getData().getOutboundObserverFactory());
 
       BeamFnStateGrpcClientCache beamFnStateGrpcClientCache =
-          new BeamFnStateGrpcClientCache(idGenerator, channelFactory, outboundObserverFactory);
+          new BeamFnStateGrpcClientCache(
+              idGenerator,
+              streamFactories.getState().getChannelFactory(),
+              streamFactories.getState().getOutboundObserverFactory());
 
       FinalizeBundleHandler finalizeBundleHandler = new FinalizeBundleHandler(executorService);
 
@@ -365,7 +408,7 @@ public class FnHarness {
         beamFnStatusClient =
             new BeamFnStatusClient(
                 statusApiServiceDescriptor,
-                channelFactory::forDescriptor,
+                streamFactories.getBaseChannelFactory()::forDescriptor,
                 processBundleHandler.getBundleProcessorCache(),
                 options,
                 processWideCache);
@@ -423,7 +466,7 @@ public class FnHarness {
       BeamFnControlClient control =
           new BeamFnControlClient(
               controlStub.withExecutor(MoreExecutors.directExecutor()).withWaitForReady(),
-              outboundObserverFactory,
+              streamFactories.getControl().getOutboundObserverFactory(),
               executorService,
               handlers);
       if (options.as(SdkHarnessOptions.class).getEnableLogViaFnApi()) {

@@ -22,8 +22,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import pytest
+from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.ml.rag.embeddings.huggingface import HuggingfaceImageEmbeddings
@@ -139,7 +141,7 @@ class HuggingfaceImageAdapterTest(unittest.TestCase):
     self.assertEqual(len(images), 1)
 
   def test_image_adapter_path_input(self):
-    adapter = _create_hf_image_adapter()
+    adapter = _create_hf_image_adapter(allow_local_paths=True)
     png_bytes = _create_png_bytes()
     tmpdir = tempfile.mkdtemp()
     try:
@@ -220,7 +222,8 @@ class HuggingfaceImageEmbeddingsTest(unittest.TestCase):
     ]
 
     artifact_location = tempfile.mkdtemp(prefix='hf_image_path_')
-    embedder = HuggingfaceImageEmbeddings(model_name="clip-ViT-B-32")
+    embedder = HuggingfaceImageEmbeddings(
+        model_name="clip-ViT-B-32", allow_local_paths=True)
     try:
       with TestPipeline() as p:
         embeddings = (
@@ -234,6 +237,33 @@ class HuggingfaceImageEmbeddingsTest(unittest.TestCase):
             equal_to(expected, equals_fn=chunk_approximately_equals))
     finally:
       shutil.rmtree(artifact_location)
+
+
+@unittest.skipIf(not PIL_AVAILABLE, "PIL not available")
+class HuggingfaceImagePathTest(unittest.TestCase):
+  @parameterized.expand([
+      ('/tmp/img.png', ),
+      ('file:///tmp/img.png', ),
+  ])
+  def test_local_path_rejected_by_default(self, path):
+    embedder = HuggingfaceImageEmbeddings(model_name='clip-ViT-B-32')
+    item = EmbeddableItem.from_image(path, id='img1')
+    with mock.patch(
+        'apache_beam.ml.rag.embeddings.huggingface.FileSystems.open',
+        return_value=io.BytesIO(_create_png_bytes())) as mock_open:
+      with self.assertRaisesRegex(ValueError, 'allow_local_paths=True'):
+        embedder.type_adapter.input_fn([item])
+    mock_open.assert_not_called()
+
+  def test_remote_uri_accepted_by_default(self):
+    embedder = HuggingfaceImageEmbeddings(model_name='clip-ViT-B-32')
+    item = EmbeddableItem.from_image('gs://bucket/img.png', id='img1')
+    with mock.patch(
+        'apache_beam.ml.rag.embeddings.huggingface.FileSystems.open',
+        return_value=io.BytesIO(_create_png_bytes())) as mock_open:
+      images = embedder.type_adapter.input_fn([item])
+    mock_open.assert_called_once_with('gs://bucket/img.png', 'rb')
+    self.assertEqual(len(images), 1)
 
 
 class HuggingfaceEmbeddingsJobSubmissionTest(unittest.TestCase):

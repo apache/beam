@@ -17,9 +17,9 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Queue bounded by a {@link WeightedSemaphore}. */

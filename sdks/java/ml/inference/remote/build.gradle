@@ -34,7 +34,7 @@ dependencies {
   compileOnly "com.google.auto.value:auto-value-annotations:1.11.0"
   annotationProcessor "com.google.auto.value:auto-value:1.11.0"
   implementation library.java.checker_qual;
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation library.java.slf4j_api
   implementation library.java.joda_time
 

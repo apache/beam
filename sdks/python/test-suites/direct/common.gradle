@@ -41,6 +41,7 @@ tasks.register("postCommitIT") {
   // Run IT tests with TestDirectRunner in batch in Python 3.
   doLast {
     def batchTests = [
+        "apache_beam/cli/sql_it_test.py",
         "apache_beam/examples/wordcount_it_test.py::WordCountIT::test_wordcount_it",
         "apache_beam/io/gcp/pubsub_integration_test.py::PubSubIntegrationTest",
         "apache_beam/io/gcp/big_query_query_to_table_it_test.py::BigQueryQueryToTableIT",
@@ -142,6 +143,7 @@ tasks.register("directRunnerIT") {
   // Run IT tests with TestDirectRunner in batch.
   doLast {
     def tests = [
+        "apache_beam/cli/sql_it_test.py",
         "apache_beam/examples/wordcount_it_test.py::WordCountIT::test_wordcount_it",
         "apache_beam/io/gcp/pubsub_integration_test.py::PubSubIntegrationTest",
         "apache_beam/io/gcp/big_query_query_to_table_it_test.py::BigQueryQueryToTableIT",
