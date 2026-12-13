@@ -344,7 +344,7 @@ public class DebeziumIO {
      * #withFormatFunction(SourceRecordMapper)} fails with an {@link IllegalArgumentException} when
      * the transform is expanded. Default false.
      *
-     * @param schemaChangeEvents Whether to emit the schema change payload.
+     * @param schemaChangeEvents Whether to include the schema change payload.
      * @return PTransform {@link #read}
      */
     public Read<T> withSchemaChangeEvents(boolean schemaChangeEvents) {
