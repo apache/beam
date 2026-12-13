@@ -23,6 +23,7 @@ import io
 import os
 import re
 import shutil
+from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
 
 from apache_beam.io.filesystem import BeamIOError
@@ -224,34 +225,28 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
-    def _is_within(path, parent):
-      try:
-        return os.path.normcase(os.path.commonpath([path, parent])) == (
-            os.path.normcase(parent))
-      except ValueError:  # Different drives on Windows.
-        return False
-
     def _copy_path(source, destination):
       """Recursively copy the file tree from the source to the destination
       """
       try:
-        real_source = os.path.realpath(os.fsdecode(source))
         destination = os.fsdecode(destination)
-        real_destination = os.path.realpath(destination)
-        source_is_directory = os.path.isdir(real_source)
+        real_source = Path(os.path.realpath(os.fsdecode(source)))
+        real_destination = Path(os.path.realpath(destination))
+        source_is_directory = real_source.is_dir()
         destination_is_directory = os.path.isdir(destination)
         destination_exists = os.path.exists(destination)
         if destination_exists:
           if os.path.samefile(real_source, real_destination):
             raise shutil.SameFileError(
                 '%r and %r are the same file' % (source, destination))
-          if _is_within(real_source, real_destination):
+          if real_source.is_relative_to(real_destination):
             raise IOError(
                 'Destination %r contains source %r' % (destination, source))
         # An unlinked destination symlink becomes an output entry in its parent.
-        if source_is_directory and (_is_within(
-            real_destination, real_source) or _is_within(
-                os.path.realpath(os.path.dirname(destination)), real_source)):
+        if source_is_directory and (
+            real_destination.is_relative_to(real_source) or
+            Path(os.path.realpath(
+                os.path.dirname(destination))).is_relative_to(real_source)):
           raise IOError('Cannot copy %r into itself %r' % (source, destination))
         if destination_exists:
           if destination_is_directory:
