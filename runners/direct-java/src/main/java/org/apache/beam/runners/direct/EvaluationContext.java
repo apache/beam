@@ -402,9 +402,10 @@ class EvaluationContext {
    * Extracts all timers that have been fired and have not already been extracted. Do not extract
    * timers for given ignored transforms.
    *
+   * <p>This is a destructive operation. Timers will only appear in the result of this method once
+   * for each time they are set.
+   *
    * @param ignoredTransforms transforms that must be ignored and timers not extracted for them
-   *     <p>This is a destructive operation. Timers will only appear in the result of this method
-   *     once for each time they are set.
    */
   Collection<FiredTimers<AppliedPTransform<?, ?, ?>>> extractFiredTimers(
       Collection<AppliedPTransform<?, ?, ?>> ignoredTransforms) {

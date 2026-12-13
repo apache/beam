@@ -199,9 +199,9 @@ import org.apache.beam.sdk.values.PCollection;
  *
  * }</pre>
  *
- * Consider using the {@code HllCount.Init} transform in the {@code zetasketch} extension module if
- * you need to create sketches compatible with Google Cloud BigQuery. For more details about using
- * {@code HllCount} and the {@code zetasketch} extension module, see
+ * <p>Consider using the {@code HllCount.Init} transform in the {@code zetasketch} extension module
+ * if you need to create sketches compatible with Google Cloud BigQuery. For more details about
+ * using {@code HllCount} and the {@code zetasketch} extension module, see
  * https://s.apache.org/hll-in-beam#bookmark=id.v6chsij1ixo7
  */
 public final class ApproximateDistinct {
