@@ -17,6 +17,7 @@
  */
 package org.apache.beam.examples.multilanguage;
 
+import com.google.common.base.Splitter;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.beam.sdk.Pipeline;
@@ -37,7 +38,6 @@ import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
 
 /**
  * An example Java Multi-language pipeline that Performs image classification on handwritten digits

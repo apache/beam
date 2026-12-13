@@ -17,10 +17,14 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming.harness;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
+import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 
 import com.google.auto.value.AutoBuilder;
 import com.google.auto.value.AutoOneOf;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Supplier;
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,10 +45,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.work.WorkItemReceiver;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.StreamingWorkScheduler;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -102,7 +102,7 @@ public final class SingleSourceWorkerHarness implements StreamingWorkerHarness {
   public void start() {
     Preconditions.checkState(
         isRunning.compareAndSet(false, true),
-        "Multiple calls to {}.start() are not allowed.",
+        "Multiple calls to %s.start() are not allowed.",
         getClass());
     workCommitter.start();
     workProviderExecutor.execute(
@@ -130,7 +130,7 @@ public final class SingleSourceWorkerHarness implements StreamingWorkerHarness {
   public void shutdown() {
     Preconditions.checkState(
         isRunning.compareAndSet(true, false),
-        "Multiple calls to {}.shutdown() are not allowed.",
+        "Multiple calls to %s.shutdown() are not allowed.",
         getClass());
     // Interrupt the dispatch loop to start shutting it down.
     workProviderExecutor.shutdownNow();

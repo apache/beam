@@ -17,11 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.base.Function;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Function;
 
 /** Function to extract an {@link Iterable} from the continuation-supporting page read future. */
 @SuppressWarnings({
