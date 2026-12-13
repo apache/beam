@@ -172,6 +172,7 @@
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 * (Java) `HL7v2MessageCoder` now includes parsed message data in its encoded representation. The wire format is not compatible with previous versions; existing streaming pipelines using HL7v2IO or this coder may require a fresh deployment rather than an in-place update ([#20452](https://github.com/apache/beam/issues/20452)).
+* (Java) `Group.CombineFieldsByFields.withHotKeyFanout(...)` now honors `withPrecombining(...)` (which defaults to `true`), enabling `fewKeys` / combiner lifting on the fanout `PreCombineHot` and `PostCombine` steps instead of always disabling it. Existing streaming Dataflow pipelines using `Group` aggregations with `.withHotKeyFanout(...)` and without `.withPrecombining(false)` may fail an in-place `--update` due to state coder changes; set `.withPrecombining(false)` to preserve prior update compatibility ([#42090](https://github.com/apache/beam/pull/42090)).
 
 ## Deprecations
 

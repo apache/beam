@@ -1134,10 +1134,24 @@ public class Group {
       return toBuilder().setFewKeys(value).build();
     }
 
+    /**
+     * Spread combining of hot keys across {@code n} intermediate shards.
+     *
+     * <p>Honors {@link #withPrecombining(boolean)} (enabled by default). Existing streaming
+     * pipelines upgrading from versions where precombining was ignored under hot-key fanout can set
+     * {@code withPrecombining(false)} to preserve update compatibility.
+     */
     public CombineFieldsByFields<InputT> withHotKeyFanout(int n) {
       return toBuilder().setFanout(Fanout.of(n)).build();
     }
 
+    /**
+     * Spread combining of hot keys across intermediate shards determined by {@code f}.
+     *
+     * <p>Honors {@link #withPrecombining(boolean)} (enabled by default). Existing streaming
+     * pipelines upgrading from versions where precombining was ignored under hot-key fanout can set
+     * {@code withPrecombining(false)} to preserve update compatibility.
+     */
     public CombineFieldsByFields<InputT> withHotKeyFanout(SerializableFunction<Row, Integer> f) {
       return toBuilder().setFanout(Fanout.of(f)).build();
     }
@@ -1344,18 +1358,20 @@ public class Group {
     PTransform<PCollection<KV<Row, Row>>, PCollection<KV<Row, Row>>> getCombineTransform(
         Schema schema) {
       SchemaAggregateFn.Inner fn = getSchemaAggregateFn().withSchema(schema);
+      Combine.PerKey<Row, Row, Row> combine =
+          getFewKeys() ? Combine.fewKeys(fn) : Combine.perKey(fn);
       @Nullable Fanout fanout = getFanout();
       if (fanout != null) {
         switch (fanout.getKind()) {
           case NUMBER:
-            return Combine.<Row, Row, Row>perKey(fn).withHotKeyFanout(fanout.getNumber());
+            return combine.withHotKeyFanout(fanout.getNumber());
           case FUNCTION:
-            return Combine.<Row, Row, Row>perKey(fn).withHotKeyFanout(fanout.getFunction());
+            return combine.withHotKeyFanout(fanout.getFunction());
           default:
             throw new RuntimeException("Unexpected kind: " + fanout.getKind());
         }
       }
-      return getFewKeys() ? Combine.fewKeys(fn) : Combine.perKey(fn);
+      return combine;
     }
 
     @Override

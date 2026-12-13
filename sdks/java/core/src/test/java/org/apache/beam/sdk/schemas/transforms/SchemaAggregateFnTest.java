@@ -23,6 +23,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -39,8 +40,10 @@ import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
@@ -49,13 +52,19 @@ import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
+import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.Max;
 import org.apache.beam.sdk.transforms.Min;
+import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.Sample;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
@@ -976,5 +985,54 @@ public class SchemaAggregateFnTest {
     Iterable<Object[]> emptyNonList = Collections::emptyIterator;
     Row emptyOut = fn.extractOutput(fn.mergeAccumulators(emptyNonList));
     assertEquals(Long.valueOf(0L), emptyOut.getInt64("sumX"));
+  }
+
+  private static List<Boolean> collectExpandedGbkFewKeys(
+      Schema schema, Group.CombineFieldsByFields<Row> groupTransform) {
+    Pipeline p = Pipeline.create();
+    p.apply(Create.empty(SchemaCoder.of(schema))).setRowSchema(schema).apply(groupTransform);
+    List<Boolean> fewKeysFlags = new ArrayList<>();
+    p.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getTransform() instanceof GroupByKey) {
+              fewKeysFlags.add(((GroupByKey<?, ?>) node.getTransform()).fewKeys());
+            }
+          }
+        });
+    return fewKeysFlags;
+  }
+
+  @Test
+  public void testGroupGetCombineTransformPropagatesFewKeysWithAndWithoutFanout() {
+    Schema schema = Schema.builder().addStringField("k").addInt64Field("v").build();
+    Group.CombineFieldsByFields<Row> base =
+        Group.<Row>byFieldNames("k").aggregateField("v", Sum.ofLongs(), "total");
+
+    // Default precombining is true (fewKeys = true).
+    PTransform<PCollection<KV<Row, Row>>, PCollection<KV<Row, Row>>> defaultNoFanout =
+        base.getCombineTransform(schema);
+    assertTrue(defaultNoFanout instanceof Combine.PerKey);
+    assertEquals(Collections.singletonList(true), collectExpandedGbkFewKeys(schema, base));
+
+    // Explicitly disabling precombining propagates fewKeys = false without fanout.
+    Group.CombineFieldsByFields<Row> disabledNoFanout = base.withPrecombining(false);
+    assertTrue(disabledNoFanout.getCombineTransform(schema) instanceof Combine.PerKey);
+    assertEquals(
+        Collections.singletonList(false), collectExpandedGbkFewKeys(schema, disabledNoFanout));
+
+    // Hot-key fanout (constant) honors default precombining (fewKeys = true on both GBKs).
+    Group.CombineFieldsByFields<Row> constantFanout = base.withHotKeyFanout(4);
+    assertTrue(
+        constantFanout.getCombineTransform(schema) instanceof Combine.PerKeyWithHotKeyFanout);
+    assertEquals(Arrays.asList(true, true), collectExpandedGbkFewKeys(schema, constantFanout));
+
+    // Hot-key fanout (function) honors withPrecombining(false) (fewKeys = false on both GBKs).
+    Group.CombineFieldsByFields<Row> fnFanoutDisabled =
+        base.withPrecombining(false).withHotKeyFanout(r -> 4);
+    assertTrue(
+        fnFanoutDisabled.getCombineTransform(schema) instanceof Combine.PerKeyWithHotKeyFanout);
+    assertEquals(Arrays.asList(false, false), collectExpandedGbkFewKeys(schema, fnFanoutDisabled));
   }
 }
