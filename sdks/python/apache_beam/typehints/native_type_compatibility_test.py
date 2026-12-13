@@ -446,6 +446,28 @@ class NativeTypeCompatibilityTest(unittest.TestCase):
       converted_beam_type = convert_to_beam_type(typing_type)
       self.assertEqual(expected_beam_type, converted_beam_type, description)
 
+  def test_convert_empty_tuple(self):
+    # Tuple[()] is the type of the empty tuple, not an unsubscripted Tuple, so
+    # it must not be widened to Tuple[T, ...].
+    test_cases = [
+        ('typing empty tuple', typing.Tuple[()], typehints.Tuple[()]),
+        ('builtin empty tuple', tuple[()], typehints.Tuple[()]),
+        (
+            'nested empty tuple',
+            typing.Tuple[typing.Tuple[()], int],
+            typehints.Tuple[typehints.Tuple[()], int]),
+        (
+            'empty tuple in union',
+            typing.Union[typing.Tuple[()], typing.Tuple[str, ...]],
+            typehints.Union[typehints.Tuple[()], typehints.Tuple[str, ...]]),
+    ]
+    for description, typing_type, expected_beam_type in test_cases:
+      converted_beam_type = convert_to_beam_type(typing_type)
+      self.assertEqual(expected_beam_type, converted_beam_type, description)
+      self.assertNotEqual(
+          convert_to_beam_type(typing.Tuple), converted_beam_type, description)
+    self.assertEqual(convert_to_python_type(typehints.Tuple[()]), tuple[()])
+
   def test_convert_bare_types_fail(self):
     # These conversions should fail.
     test_cases = [
@@ -490,8 +512,9 @@ class NativeTypeCompatibilityTest(unittest.TestCase):
     test_cases = [
         ('list', typing.List[int],
          list[int]), ('dict', typing.Dict[str, int], dict[str, int]),
-        ('tuple', typing.Tuple[str, int], tuple[str, int]),
-        ('set', typing.Set[str], set[str]),
+        ('tuple', typing.Tuple[str, int],
+         tuple[str, int]), ('empty tuple', typing.Tuple[()], tuple[()]),
+        ('bare tuple', typing.Tuple, tuple), ('set', typing.Set[str], set[str]),
         ('frozenset', typing.FrozenSet[int], frozenset[int]),
         (
             'nested',
