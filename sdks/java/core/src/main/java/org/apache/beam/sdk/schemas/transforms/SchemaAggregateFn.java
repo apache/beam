@@ -159,10 +159,12 @@ class SchemaAggregateFn {
   @AutoValue.CopyAnnotations
   @SuppressWarnings("rawtypes")
   abstract static class Inner extends CombineFn<Row, Object[], Row> {
-    private static final byte OUT_DIRECT = 0;
-    private static final byte OUT_ARRAY = 1;
-    private static final byte OUT_DATETIME = 2;
-    private static final byte OUT_BYTES = 3;
+    private enum OutputCoercion {
+      DIRECT,
+      ARRAY,
+      DATETIME,
+      BYTES
+    }
 
     // Transient execution plan derived from fieldAggregations/inputSchema/outputSchema to eliminate
     // per-row/per-key allocation and double-hashing inside CombineFns.CoCombineResult.
@@ -175,7 +177,7 @@ class SchemaAggregateFn {
       // Non-negative if extract[i] can reuse a previously extracted value computed at slot < i.
       final int[] reuseSlot;
       final boolean hasReuse;
-      final byte[] outputCoercions;
+      final OutputCoercion[] outputCoercions;
       final boolean useFullRowBuilder;
       final boolean[] outputNullable;
       final boolean[] outputArrayElemNonNull;
@@ -188,7 +190,7 @@ class SchemaAggregateFn {
         this.extractors = new FieldExtractor[n];
         this.reuseSlot = new int[n];
         Arrays.fill(this.reuseSlot, -1);
-        this.outputCoercions = new byte[n];
+        this.outputCoercions = new OutputCoercion[n];
         this.outputNullable = new boolean[n];
         this.outputArrayElemNonNull = new boolean[n];
         this.outputSchema = outputSchema;
@@ -226,13 +228,13 @@ class SchemaAggregateFn {
             case STRING:
             case DECIMAL:
             case ROW:
-              outputCoercions[i] = OUT_DIRECT;
+              outputCoercions[i] = OutputCoercion.DIRECT;
               break;
             case DATETIME:
-              outputCoercions[i] = OUT_DATETIME;
+              outputCoercions[i] = OutputCoercion.DATETIME;
               break;
             case BYTES:
-              outputCoercions[i] = OUT_BYTES;
+              outputCoercions[i] = OutputCoercion.BYTES;
               break;
             case ARRAY:
               FieldType elemType = outType.getCollectionElementType();
@@ -247,7 +249,7 @@ class SchemaAggregateFn {
               } else {
                 outputArrayElemNonNull[i] = !elemType.getNullable();
               }
-              outputCoercions[i] = OUT_ARRAY;
+              outputCoercions[i] = OutputCoercion.ARRAY;
               break;
             case ITERABLE:
             case LOGICAL_TYPE:
@@ -255,7 +257,7 @@ class SchemaAggregateFn {
             default:
               // Delegate validation/coercion of logical types, iterables, and maps to Row.Builder.
               fullBuilder = true;
-              outputCoercions[i] = OUT_DIRECT;
+              outputCoercions[i] = OutputCoercion.DIRECT;
               break;
           }
         }
@@ -702,7 +704,7 @@ class SchemaAggregateFn {
         return output.build();
       }
       Object[] outValues = new Object[n];
-      byte[] coercions = p.outputCoercions;
+      OutputCoercion[] coercions = p.outputCoercions;
       boolean[] nullable = p.outputNullable;
       boolean[] arrayElemNonNull = p.outputArrayElemNonNull;
       for (int i = 0; i < n; i++) {
@@ -714,28 +716,30 @@ class SchemaAggregateFn {
           }
           continue;
         }
-        byte mode = coercions[i];
-        if (mode == OUT_ARRAY) {
-          List<?> list =
-              val instanceof List ? (List<?>) val : Lists.newArrayList((Iterable<?>) val);
-          if (arrayElemNonNull[i]) {
-            for (int j = 0, m = list.size(); j < m; j++) {
-              if (list.get(j) == null) {
-                throw new IllegalArgumentException(
-                    String.format(
-                        "Array field %s does not allow null elements",
-                        p.outputSchema.getField(i).getName()));
+        OutputCoercion mode = coercions[i];
+        if (mode != OutputCoercion.DIRECT) {
+          if (mode == OutputCoercion.ARRAY) {
+            List<?> list =
+                val instanceof List ? (List<?>) val : Lists.newArrayList((Iterable<?>) val);
+            if (arrayElemNonNull[i]) {
+              for (int j = 0, m = list.size(); j < m; j++) {
+                if (list.get(j) == null) {
+                  throw new IllegalArgumentException(
+                      String.format(
+                          "Array field %s does not allow null elements",
+                          p.outputSchema.getField(i).getName()));
+                }
               }
             }
+            val = list;
+          } else if (mode == OutputCoercion.DATETIME && !(val instanceof Instant)) {
+            val = ((ReadableInstant) val).toInstant();
+          } else if (mode == OutputCoercion.BYTES && val instanceof ByteBuffer) {
+            ByteBuffer bb = ((ByteBuffer) val).slice();
+            byte[] bytes = new byte[bb.remaining()];
+            bb.get(bytes);
+            val = bytes;
           }
-          val = list;
-        } else if (mode == OUT_DATETIME && !(val instanceof Instant)) {
-          val = ((ReadableInstant) val).toInstant();
-        } else if (mode == OUT_BYTES && val instanceof ByteBuffer) {
-          ByteBuffer bb = ((ByteBuffer) val).slice();
-          byte[] bytes = new byte[bb.remaining()];
-          bb.get(bytes);
-          val = bytes;
         }
         outValues[i] = val;
       }
