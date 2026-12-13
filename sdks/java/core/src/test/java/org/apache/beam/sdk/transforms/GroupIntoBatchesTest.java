@@ -867,6 +867,84 @@ public class GroupIntoBatchesTest implements Serializable {
     pipeline.run();
   }
 
+  /**
+   * Regression test verifying that arriving out-of-order elements with decreasing timestamps update
+   * the buffering timer's output timestamp without pushing out its firing deadline, and that
+   * subsequent batches after a flush receive a fresh buffering timer deadline.
+   */
+  @Test
+  @Category({
+    ValidatesRunner.class,
+    NeedsRunner.class,
+    UsesTimersInParDo.class,
+    UsesTestStream.class,
+    UsesTestStreamWithProcessingTime.class,
+    UsesStatefulParDo.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testBufferingTimerNotDelayedByOutOfOrderTimestamps() {
+    final Duration maxBufferingDuration = Duration.standardSeconds(5);
+    Instant baseTs = new Instant(0L);
+
+    TestStream<KV<String, String>> stream =
+        TestStream.create(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+            .advanceWatermarkTo(baseTs)
+            // Batch 1: processing time T=0s -> buffering timer deadline set to T=5s.
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e1"), baseTs.plus(Duration.standardSeconds(30))))
+            // T=2s: earlier timestamp updates output timestamp to +20s, deadline must stay T=5s.
+            .advanceProcessingTime(Duration.standardSeconds(2))
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e2"), baseTs.plus(Duration.standardSeconds(20))))
+            // T=4s: earlier timestamp updates output timestamp to +10s, deadline must stay T=5s.
+            .advanceProcessingTime(Duration.standardSeconds(2))
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e3"), baseTs.plus(Duration.standardSeconds(10))))
+            // T=6s: past T=5s, so Batch 1 [e1, e2, e3] must have flushed (not pushed to T=9s).
+            .advanceProcessingTime(Duration.standardSeconds(2))
+            // Batch 2: starts at T=6s -> fresh buffering timer deadline set to T=11s.
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e4"), baseTs.plus(Duration.standardSeconds(50))))
+            // T=8s: earlier timestamp updates output timestamp to +40s, deadline must stay T=11s.
+            .advanceProcessingTime(Duration.standardSeconds(2))
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e5"), baseTs.plus(Duration.standardSeconds(40))))
+            // T=12s: past T=11s (before T=13s), so Batch 2 [e4, e5] must have flushed.
+            .advanceProcessingTime(Duration.standardSeconds(4))
+            // Batch 3: starts at T=12s, flushed on window expiration.
+            .addElements(
+                TimestampedValue.of(KV.of("key", "e6"), baseTs.plus(Duration.standardSeconds(60))))
+            .advanceWatermarkToInfinity();
+
+    PCollection<KV<Instant, String>> batchesWithTimestamps =
+        pipeline
+            .apply(stream)
+            .apply(
+                GroupIntoBatches.<String, String>ofSize(10)
+                    .withMaxBufferingDuration(maxBufferingDuration))
+            .apply(
+                ParDo.of(
+                    new DoFn<KV<String, Iterable<String>>, KV<Instant, String>>() {
+                      @ProcessElement
+                      public void processElement(
+                          @Element KV<String, Iterable<String>> element,
+                          @Timestamp Instant timestamp,
+                          OutputReceiver<KV<Instant, String>> receiver) {
+                        List<String> values = Lists.newArrayList(element.getValue());
+                        values.sort(String::compareTo);
+                        receiver.output(KV.of(timestamp, String.join(",", values)));
+                      }
+                    }));
+
+    PAssert.that(batchesWithTimestamps)
+        .containsInAnyOrder(
+            KV.of(baseTs.plus(Duration.standardSeconds(10)), "e1,e2,e3"),
+            KV.of(baseTs.plus(Duration.standardSeconds(40)), "e4,e5"),
+            KV.of(baseTs.plus(Duration.standardSeconds(60)), "e6"));
+
+    pipeline.run().waitUntilFinish();
+  }
+
   @Test
   public void testMaxBatchSizeThrows() {
     assertThrows(IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(Long.MAX_VALUE));
