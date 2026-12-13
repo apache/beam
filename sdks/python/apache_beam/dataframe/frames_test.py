@@ -954,6 +954,37 @@ class DeferredFrameTest(_AbstractFrameTest):
         data,
         distributed=distributed)
 
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]), ]
+                         for method in ('var', 'std', 'cov')
+                         for ddof in (-2, -1) for distributed in (False, True)])
+  def test_variance_negative_ddof(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(method, ddof, distributed)
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_empty(self, method, ddof, distributed):
+    data = pd.Series([], dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
   @parameterized.expand([
       ('fractions', [Fraction(1, 3), Fraction(2, 3), Fraction(4, 3)]),
       ('large_ints', [10**30, 2 * 10**30, 3 * 10**30]),

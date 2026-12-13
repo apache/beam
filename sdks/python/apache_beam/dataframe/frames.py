@@ -1697,7 +1697,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           lo, hi = min(lo, datum.min), max(hi, datum.max)
       if n <= ddof or n < (min_periods or 0):
         return float('nan')
-      elif n > 0 and lo == hi and data['finite'].all():
+      elif lo == hi and data['finite'].all():
         # Combining partitions can leave rounding error in m for a finite
         # constant series, e.g. one of 0.1s, so return exactly 0.
         return 0.0
