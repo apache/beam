@@ -19,6 +19,8 @@ package org.apache.beam.sdk.util;
 
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.base.CaseFormat;
+import com.google.common.io.BaseEncoding;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Map;
@@ -27,8 +29,6 @@ import java.util.stream.IntStream;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.utils.YamlUtils;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
@@ -265,9 +265,7 @@ public class YamlUtilsTest {
     Map<String, Object> configWithBuilder = new java.util.HashMap<>();
     configWithBuilder.put("good_key", "valid_value");
     configWithBuilder.put(
-        "bad_key",
-        org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap
-            .builder()); // Not yet built!
+        "bad_key", com.google.common.collect.ImmutableMap.builder()); // Not yet built!
 
     // We expect an IllegalArgumentException with a helpful message
     thrown.expect(IllegalArgumentException.class);
@@ -281,7 +279,7 @@ public class YamlUtilsTest {
   @Test
   public void testYamlStringFromMapWithValidMap() {
     Map<String, Object> config =
-        org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap.of(
+        com.google.common.collect.ImmutableMap.of(
             "string_key", "value", "int_key", 123, "boolean_key", true);
 
     String yaml = YamlUtils.yamlStringFromMap(config);

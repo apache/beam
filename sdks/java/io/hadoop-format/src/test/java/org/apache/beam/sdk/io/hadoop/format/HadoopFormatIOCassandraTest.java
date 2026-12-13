@@ -23,14 +23,9 @@ import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SocketOptions;
 import com.datastax.driver.mapping.annotations.Column;
 import com.datastax.driver.mapping.annotations.Table;
-import java.io.File;
 import java.io.Serializable;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.time.Duration;
 import org.apache.beam.sdk.io.common.HashingFn;
-import org.apache.beam.sdk.io.common.NetworkTestHelper;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Combine;
@@ -39,44 +34,46 @@ import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.transforms.Values;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.cassandra.service.EmbeddedCassandraService;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.mapreduce.InputFormat;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.testcontainers.containers.CassandraContainer;
+import org.testcontainers.utility.DockerImageName;
 
-/** Tests to validate HadoopFormatIO for embedded Cassandra instance. */
+/** Tests to validate HadoopFormatIO for Cassandra container. */
 @RunWith(JUnit4.class)
 public class HadoopFormatIOCassandraTest implements Serializable {
   private static final long serialVersionUID = 1L;
+  private static final String CASSANDRA_IMAGE = "cassandra:3.11.10";
   private static final String CASSANDRA_KEYSPACE = "beamdb";
-  private static final String CASSANDRA_HOST = "127.0.0.1";
   private static final String CASSANDRA_TABLE = "scientists";
   private static final String CASSANDRA_NATIVE_PORT_PROPERTY = "cassandra.input.native.port";
-  private static final String CASSANDRA_THRIFT_PORT_PROPERTY = "cassandra.input.thrift.port";
   private static final String CASSANDRA_THRIFT_ADDRESS_PROPERTY = "cassandra.input.thrift.address";
   private static final String CASSANDRA_PARTITIONER_CLASS_PROPERTY =
       "cassandra.input.partitioner.class";
   private static final String CASSANDRA_PARTITIONER_CLASS_VALUE = "Murmur3Partitioner";
   private static final String CASSANDRA_KEYSPACE_PROPERTY = "cassandra.input.keyspace";
   private static final String CASSANDRA_COLUMNFAMILY_PROPERTY = "cassandra.input.columnfamily";
-  private static int cassandraPort;
+  private static String cassandraHost;
   private static int cassandraNativePort;
   private static transient Cluster cluster;
   private static transient Session session;
   private static final long TEST_DATA_ROW_COUNT = 10L;
-  private static final EmbeddedCassandraService cassandra = new EmbeddedCassandraService();
+
+  @ClassRule
+  public static CassandraContainer<?> cassandra =
+      new CassandraContainer<>(DockerImageName.parse(CASSANDRA_IMAGE))
+          .withStartupTimeout(Duration.ofMinutes(3));
 
   @Rule public final transient TestPipeline p = TestPipeline.create();
 
-  /**
-   * Test to read data from embedded Cassandra instance and verify whether data is read
-   * successfully.
-   */
+  /** Test to read data from Cassandra container and verify whether data is read successfully. */
   @Test
   public void testHIFReadForCassandra() {
     // Expected hashcode is evaluated during insertion time one time and hardcoded here.
@@ -107,8 +104,8 @@ public class HadoopFormatIOCassandraTest implements Serializable {
       };
 
   /**
-   * Test to read data from embedded Cassandra instance based on query and verify whether data is
-   * read successfully.
+   * Test to read data from Cassandra container based on query and verify whether data is read
+   * successfully.
    */
   @Test
   public void testHIFReadForCassandraQuery() {
@@ -138,15 +135,14 @@ public class HadoopFormatIOCassandraTest implements Serializable {
   }
 
   /**
-   * Returns configuration of CqlInutFormat. Mandatory parameters required apart from inputformat
-   * class name, key class, value class are thrift port, thrift address, partitioner class, keyspace
-   * and columnfamily name
+   * Returns configuration of CqlInputFormat. Mandatory parameters required apart from inputformat
+   * class name, key class, and value class are native port, initial address, partitioner class,
+   * keyspace, and columnfamily name.
    */
   private Configuration getConfiguration() {
     Configuration conf = new Configuration();
     conf.set(CASSANDRA_NATIVE_PORT_PROPERTY, String.valueOf(cassandraNativePort));
-    conf.set(CASSANDRA_THRIFT_PORT_PROPERTY, String.valueOf(cassandraPort));
-    conf.set(CASSANDRA_THRIFT_ADDRESS_PROPERTY, CASSANDRA_HOST);
+    conf.set(CASSANDRA_THRIFT_ADDRESS_PROPERTY, cassandraHost);
     conf.set(CASSANDRA_PARTITIONER_CLASS_PROPERTY, CASSANDRA_PARTITIONER_CLASS_VALUE);
     conf.set(CASSANDRA_KEYSPACE_PROPERTY, CASSANDRA_KEYSPACE);
     conf.set(CASSANDRA_COLUMNFAMILY_PROPERTY, CASSANDRA_TABLE);
@@ -181,12 +177,9 @@ public class HadoopFormatIOCassandraTest implements Serializable {
   }
 
   @BeforeClass
-  public static void beforeClass() throws Exception {
-    cassandraPort = NetworkTestHelper.getAvailableLocalPort();
-    cassandraNativePort = NetworkTestHelper.getAvailableLocalPort();
-    replacePortsInConfFile();
-    // Start the Embedded Cassandra Service
-    cassandra.start();
+  public static void beforeClass() {
+    cassandraHost = cassandra.getHost();
+    cassandraNativePort = cassandra.getMappedPort(CassandraContainer.CQL_PORT);
     final SocketOptions socketOptions = new SocketOptions();
     // Setting this to 0 disables read timeouts.
     socketOptions.setReadTimeoutMillis(0);
@@ -194,8 +187,7 @@ public class HadoopFormatIOCassandraTest implements Serializable {
     socketOptions.setConnectTimeoutMillis(60 * 1000);
     cluster =
         Cluster.builder()
-            .addContactPoint(CASSANDRA_HOST)
-            .withClusterName("beam")
+            .addContactPoint(cassandraHost)
             .withSocketOptions(socketOptions)
             .withPort(cassandraNativePort)
             .build();
@@ -203,19 +195,17 @@ public class HadoopFormatIOCassandraTest implements Serializable {
     createCassandraData();
   }
 
-  private static void replacePortsInConfFile() throws Exception {
-    URI uri = HadoopFormatIOCassandraTest.class.getResource("/cassandra.yaml").toURI();
-    Path cassandraYamlPath = new File(uri).toPath();
-    String content = new String(Files.readAllBytes(cassandraYamlPath), StandardCharsets.UTF_8);
-    content = content.replaceAll("9042", String.valueOf(cassandraNativePort));
-    content = content.replaceAll("9061", String.valueOf(cassandraPort));
-    Files.write(cassandraYamlPath, content.getBytes(StandardCharsets.UTF_8));
-  }
-
   @AfterClass
   public static void afterClass() {
-    session.close();
-    cluster.close();
+    try {
+      if (session != null) {
+        session.close();
+      }
+    } finally {
+      if (cluster != null) {
+        cluster.close();
+      }
+    }
   }
 
   /** POJO class for scientist data. */

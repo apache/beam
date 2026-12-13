@@ -17,12 +17,12 @@
  */
 package org.apache.beam.sdk.io.clickhouse;
 
+import com.google.common.base.Splitter;
+import com.google.common.base.Strings;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.List;
 import java.util.Properties;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /**
  * Utility class for parsing ClickHouse JDBC URLs and extracting connection parameters.

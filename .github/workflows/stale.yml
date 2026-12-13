@@ -27,6 +27,7 @@ jobs:
     permissions:
       issues: write
       pull-requests: write
+      actions: write
     steps:
     - uses: actions/stale@v11
       with:
@@ -44,3 +45,4 @@ jobs:
         exempt-pr-labels: "pinned,security"
         exempt-issue-labels: "pinned,security"
         operations-per-run: 100
+        ascending: true

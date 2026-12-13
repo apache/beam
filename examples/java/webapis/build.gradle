@@ -37,7 +37,7 @@ dependencies {
     implementation("com.google.api.grpc:proto-google-cloud-vertexai-v1")
     implementation library.java.google_http_client
 
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation library.java.commons_compress
     implementation library.java.slf4j_api
 

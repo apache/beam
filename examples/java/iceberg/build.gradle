@@ -58,7 +58,7 @@ dependencies {
   implementation library.java.joda_time
   implementation library.java.slf4j_api
   runtimeOnly project(path: ":runners:direct-java", configuration: "shadow")
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   runtimeOnly library.java.hadoop_client
   runtimeOnly library.java.bigdataoss_gcs_connector
 
