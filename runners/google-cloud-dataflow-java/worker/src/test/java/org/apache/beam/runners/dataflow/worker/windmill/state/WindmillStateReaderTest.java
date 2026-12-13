@@ -50,6 +50,7 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
+import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.hamcrest.Matchers;
@@ -1291,7 +1292,7 @@ public class WindmillStateReaderTest {
                         Windmill.TagValue.newBuilder()
                             .setTag(STATE_KEY_2)
                             .setStateFamily(STATE_FAMILY)
-                            .setValue(intValue(9))));
+                            .setValue(intValue(300))));
 
     Mockito.when(mockWindmill.getStateData(COMPUTATION, expectedRequest.build()))
         .thenReturn(response.build());
@@ -1304,7 +1305,12 @@ public class WindmillStateReaderTest {
         result,
         Matchers.containsInAnyOrder(
             new AbstractMap.SimpleEntry<>(STATE_KEY_1, 8),
-            new AbstractMap.SimpleEntry<>(STATE_KEY_2, 9)));
+            new AbstractMap.SimpleEntry<>(STATE_KEY_2, 300)));
+    for (Map.Entry<ByteString, Integer> entry : result) {
+      assertTrue(entry instanceof Weighted);
+      assertEquals(
+          entry.getKey().size() + intData(entry.getValue()).size(), ((Weighted) entry).getWeight());
+    }
 
     assertNoReader(future);
   }

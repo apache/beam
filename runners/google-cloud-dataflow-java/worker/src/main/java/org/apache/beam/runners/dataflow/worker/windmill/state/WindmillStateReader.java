@@ -61,6 +61,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.state.StateTag.Kind;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.Coder.Context;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.joda.time.Instant;
@@ -743,6 +744,21 @@ public class WindmillStateReader {
     return entryList;
   }
 
+  private static final class WeightedTagValue<V> extends AbstractMap.SimpleEntry<ByteString, V>
+      implements Weighted {
+    private final long weight;
+
+    private WeightedTagValue(ByteString tag, V value, int encodedValueSize) {
+      super(tag, value);
+      weight = (long) tag.size() + encodedValueSize;
+    }
+
+    @Override
+    public long getWeight() {
+      return weight;
+    }
+  }
+
   private <V> List<Map.Entry<ByteString, V>> tagPrefixPageTagValues(
       Windmill.TagValuePrefixResponse tagValuePrefixResponse, Coder<V> valueCoder) {
     if (tagValuePrefixResponse.getTagValuesCount() == 0) {
@@ -754,10 +770,11 @@ public class WindmillStateReader {
             new ArrayList<>(tagValuePrefixResponse.getTagValuesCount()));
     for (TagValue entry : tagValuePrefixResponse.getTagValuesList()) {
       try {
-        V value = valueCoder.decode(entry.getValue().getData().newInput(), Context.OUTER);
-        entryList.addWeighted(
-            new AbstractMap.SimpleEntry<>(entry.getTag(), value),
-            entry.getTag().size() + entry.getValue().getData().size());
+        ByteString data = entry.getValue().getData();
+        V value = valueCoder.decode(data.newInput(), Context.OUTER);
+        WeightedTagValue<V> weightedEntry =
+            new WeightedTagValue<>(entry.getTag(), value, data.size());
+        entryList.addWeighted(weightedEntry, weightedEntry.getWeight());
       } catch (IOException e) {
         throw new IllegalStateException("Unable to decode tag value " + e);
       }

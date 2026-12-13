@@ -39,6 +39,8 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +76,7 @@ import org.apache.beam.sdk.coders.BooleanCoder;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.Coder.Context;
+import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -3857,6 +3860,202 @@ public class WindmillStateInternalsTest {
     Mockito.verify(mockReader, times(2))
         .bagFuture(eq(key(NAMESPACE, "combining")), eq(STATE_FAMILY), Mockito.<Coder<int[]>>any());
     Mockito.verifyNoMoreInteractions(mockReader);
+  }
+
+  @Test
+  public void testCachedMapWeightUpdatesOnMutation() {
+    StateTag<MapState<String, byte[]>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), ByteArrayCoder.of());
+    MapState<String, byte[]> mapState = underTest.state(NAMESPACE, addr);
+    mapState.put("key", new byte[1_000]);
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    long firstWeight = cache.getWeight();
+    assertTrue(firstWeight > 1_000);
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    mapState.put("key", new byte[2_000]);
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    long overwrittenWeight = cache.getWeight();
+    assertEquals(firstWeight + 1_000, overwrittenWeight);
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    mapState.remove("key");
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    long negativeWeight = cache.getWeight();
+    assertEquals(overwrittenWeight - 2_000, negativeWeight);
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    mapState.put("key", new byte[10]);
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    assertEquals(negativeWeight + 10, cache.getWeight());
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    mapState.clear();
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    assertEquals(negativeWeight - 128 - "key".length(), cache.getWeight());
+    Mockito.verifyNoInteractions(mockReader);
+  }
+
+  @Test
+  public void testCachedMapEqualReplacementWeight() {
+    StateTag<MapState<String, MapValue>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), new MapValueCoder());
+    MapState<String, MapValue> mapState = underTest.state(NAMESPACE, addr);
+    MapValue original = new MapValue(1, new byte[1_000]);
+    mapState.put("key", original);
+    Windmill.WorkItemCommitRequest.Builder initial = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(initial);
+    long initialWeight = cache.getWeight();
+    assertEquals(1, initial.getValueUpdatesCount());
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    MapValue replacement = new MapValue(1, new byte[2_000]);
+    assertEquals(original, replacement);
+    mapState.put("key", replacement);
+    assertSame(replacement, mapState.get("key").read());
+    Windmill.WorkItemCommitRequest.Builder commit = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commit);
+    assertEquals(0, commit.getValueUpdatesCount());
+    assertEquals(initialWeight + 1_000, cache.getWeight());
+  }
+
+  private static final class MapValueCoder extends CustomCoder<MapValue> {
+    @Override
+    public void encode(MapValue value, OutputStream out) throws IOException {
+      VarIntCoder.of().encode(value.id, out);
+      ByteArrayCoder.of().encode(value.metadata, out);
+    }
+
+    @Override
+    public MapValue decode(InputStream in) throws IOException {
+      return new MapValue(VarIntCoder.of().decode(in), ByteArrayCoder.of().decode(in));
+    }
+
+    @Override
+    public boolean consistentWithEquals() {
+      return true;
+    }
+  }
+
+  private static final class MapValue {
+    private final int id;
+    private final byte[] metadata;
+
+    private MapValue(int id, byte[] metadata) {
+      this.id = id;
+      this.metadata = metadata;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object other) {
+      return other instanceof MapValue && id == ((MapValue) other).id;
+    }
+
+    @Override
+    public int hashCode() {
+      return id;
+    }
+  }
+
+  @Test
+  public void testCachedMapPointReadWeight() throws Exception {
+    StringUtf8Coder keyCoder = StringUtf8Coder.of();
+    ByteArrayCoder valueCoder = ByteArrayCoder.of();
+    StateTag<MapState<String, byte[]>> addr = StateTags.map("map", keyCoder, valueCoder);
+    byte[] first = new byte[1_000];
+    byte[] second = new byte[2_000];
+    when(mockReader.valueFuture(protoKeyFromUserKey("first", keyCoder), STATE_FAMILY, valueCoder))
+        .thenReturn(Futures.immediateFuture(first));
+    when(mockReader.valueFuture(protoKeyFromUserKey("second", keyCoder), STATE_FAMILY, valueCoder))
+        .thenReturn(Futures.immediateFuture(second));
+    when(mockReader.valueFuture(protoKeyFromUserKey("missing", keyCoder), STATE_FAMILY, valueCoder))
+        .thenReturn(Futures.immediateFuture(null));
+
+    MapState<String, byte[]> mapState = underTest.state(NAMESPACE, addr);
+    assertArrayEquals(first, mapState.get("first").read());
+    Windmill.WorkItemCommitRequest.Builder commit = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commit);
+    assertEquals(0, commit.getValueUpdatesCount());
+    long firstWeight = cache.getWeight();
+    assertTrue(firstWeight > first.length);
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    assertArrayEquals(first, mapState.get("first").read());
+    assertArrayEquals(second, mapState.computeIfAbsent("second", key -> new byte[0]).read());
+    assertNull(mapState.get("missing").read());
+    commit = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commit);
+    assertEquals(0, commit.getValueUpdatesCount());
+    long readWeight =
+        firstWeight + 2 * 128 + "second".length() + second.length + "missing".length();
+    assertEquals(readWeight, cache.getWeight());
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    assertNull(mapState.get("missing").read());
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    assertEquals(readWeight, cache.getWeight());
+    Mockito.verify(mockReader, times(1))
+        .valueFuture(protoKeyFromUserKey("first", keyCoder), STATE_FAMILY, valueCoder);
+    Mockito.verify(mockReader, times(1))
+        .valueFuture(protoKeyFromUserKey("missing", keyCoder), STATE_FAMILY, valueCoder);
+  }
+
+  @Test
+  public void testCachedMapPrefixReadWeight() throws Exception {
+    StringUtf8Coder keyCoder = StringUtf8Coder.of();
+    ByteArrayCoder valueCoder = ByteArrayCoder.of();
+    StateTag<MapState<String, byte[]>> addr = StateTags.map("map", keyCoder, valueCoder);
+    byte[] kept = new byte[1_000];
+    byte[] overwritten = new byte[2_000];
+    byte[] removed = new byte[4_000];
+    byte[] empty = new byte[0];
+    when(mockReader.valueFuture(protoKeyFromUserKey("empty", keyCoder), STATE_FAMILY, valueCoder))
+        .thenReturn(Futures.immediateFuture(null));
+    when(mockReader.valuePrefixFuture(key(NAMESPACE, "map"), STATE_FAMILY, valueCoder))
+        .thenReturn(
+            Futures.immediateFuture(
+                weightedList(
+                    new SimpleEntry<>(protoKeyFromUserKey("keep", keyCoder), kept),
+                    new SimpleEntry<>(protoKeyFromUserKey("replace", keyCoder), overwritten),
+                    new SimpleEntry<>(protoKeyFromUserKey("remove", keyCoder), removed),
+                    new SimpleEntry<>(protoKeyFromUserKey("empty", keyCoder), empty))));
+
+    MapState<String, byte[]> mapState = underTest.state(NAMESPACE, addr);
+    assertNull(mapState.get("empty").read());
+    byte[] replacement = new byte[10];
+    mapState.put("replace", replacement);
+    mapState.remove("remove");
+    assertThat(
+        mapState.entries().read(),
+        Matchers.containsInAnyOrder(
+            new SimpleEntry<>("keep", kept),
+            new SimpleEntry<>("replace", replacement),
+            new SimpleEntry<>("empty", empty)));
+    assertArrayEquals(empty, mapState.get("empty").read());
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    long weight = cache.getWeight();
+
+    resetUnderTest();
+    mapState = underTest.state(NAMESPACE, addr);
+    mapState.clear();
+    underTest.persist(Windmill.WorkItemCommitRequest.newBuilder());
+    assertEquals(
+        cache.getWeight()
+            + 4 * 128
+            + "keep".length()
+            + kept.length
+            + "replace".length()
+            + replacement.length
+            + "remove".length()
+            + "empty".length(),
+        weight);
   }
 
   @Test

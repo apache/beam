@@ -23,6 +23,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.io.ByteStreams;
+import com.google.common.io.CountingOutputStream;
 import com.google.common.util.concurrent.Futures;
 import java.io.Closeable;
 import java.io.IOException;
@@ -48,6 +50,9 @@ import org.checkerframework.checker.nullness.qual.UnknownKeyFor;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
+  // Approximate overhead for each retained key, including the cache bookkeeping.
+  private static final long CACHE_ENTRY_OVERHEAD_BYTES = 128;
+
   private final StateNamespace namespace;
   private final InternedByteString stateKeyPrefix;
   private final String stateFamily;
@@ -57,9 +62,14 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
   // that anything in the cache that is not committed is not evicted. negativeCache could be
   // evicted whenever we want.
   private final Map<K, V> cachedValues = Maps.newHashMap();
-  private final Set<K> negativeCache = Sets.newHashSet();
+  private final Map<K, Long> cachedValueWeights = Maps.newHashMap();
+  private final Map<K, Integer> negativeCache = Maps.newHashMap();
+  // Total encoded bytes for cached keys and values, excluding the shared tag prefix.
+  private long cachedWeight;
   private final Set<K> localAdditions = Sets.newHashSet();
   private final Set<K> localRemovals = Sets.newHashSet();
+  // Equal replacements can change the size of the retained value without requiring a wire update.
+  private final Set<K> localCacheOnlyUpdates = Sets.newHashSet();
   private boolean complete;
   private boolean cleared = false;
 
@@ -91,14 +101,48 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     return keyStream.toByteString();
   }
 
+  private int encodedKeySize(ByteString tag) {
+    return tag.size() - stateKeyPrefix.byteString().size();
+  }
+
+  private long encodedValueSize(V value) throws IOException {
+    CountingOutputStream stream = new CountingOutputStream(ByteStreams.nullOutputStream());
+    valueCoder.encode(value, stream, Coder.Context.OUTER);
+    return stream.getCount();
+  }
+
+  private void setCachedValueWeight(K key, long weight) {
+    Long oldWeight = cachedValueWeights.put(key, weight);
+    cachedWeight += weight - (oldWeight == null ? 0 : oldWeight);
+  }
+
+  private void cacheReadValue(K key, V value, long weight) {
+    removeMissingKey(key);
+    cachedValues.put(key, value);
+    setCachedValueWeight(key, weight);
+  }
+
+  private void cacheMissingKey(K key, int keySize) {
+    Integer oldSize = negativeCache.put(key, keySize);
+    cachedWeight += keySize - (oldSize == null ? 0 : oldSize);
+  }
+
+  private void removeMissingKey(K key) {
+    Integer missingKeySize = negativeCache.remove(key);
+    if (missingKeySize != null) {
+      cachedWeight -= missingKeySize;
+    }
+  }
+
+  private long cacheWeight() {
+    return stateKeyPrefix.byteString().size()
+        + cachedWeight
+        + CACHE_ENTRY_OVERHEAD_BYTES * ((long) cachedValueWeights.size() + negativeCache.size());
+  }
+
   @Override
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
-    if (!cleared && localAdditions.isEmpty() && localRemovals.isEmpty()) {
-      // No changes, so return directly.
-      return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
-    }
-
     Windmill.WorkItemCommitRequest.Builder commitBuilder =
         Windmill.WorkItemCommitRequest.newBuilder();
 
@@ -115,6 +159,7 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       ByteStringOutputStream valueStream = new ByteStringOutputStream();
       valueCoder.encode(cachedValues.get(key), valueStream, Coder.Context.OUTER);
       ByteString valueBytes = valueStream.toByteString();
+      setCachedValueWeight(key, (long) encodedKeySize(keyBytes) + valueBytes.size());
 
       commitBuilder
           .addValueUpdatesBuilder()
@@ -127,24 +172,21 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     localAdditions.clear();
 
     for (K key : localRemovals) {
-      ByteStringOutputStream keyStream = new ByteStringOutputStream();
-      stateKeyPrefix.byteString().writeTo(keyStream);
-      keyCoder.encode(key, keyStream, Coder.Context.OUTER);
-      ByteString keyBytes = keyStream.toByteString();
+      ByteString keyBytes = protoKeyFromUserKey(key);
       // Leaving data blank means that we delete the tag.
       commitBuilder.addValueUpdatesBuilder().setTag(keyBytes).setStateFamily(stateFamily);
+      cacheMissingKey(key, encodedKeySize(keyBytes));
     }
-    negativeCache.addAll(localRemovals);
     localRemovals.clear();
 
-    // TODO(reuvenlax): We should store in the cache parameter, as that would enable caching the
-    // map
-    // between work items, reducing fetches to Windmill. To do so, we need keep track of the
-    // encoded size
-    // of the map, and to do so efficiently (i.e. without iterating over the entire map on every
-    // persist)
-    // we need to track the sizes of each map entry.
-    cache.put(namespace, stateKeyPrefix, this, 1);
+    for (K key : localCacheOnlyUpdates) {
+      ByteString tag = protoKeyFromUserKey(key);
+      setCachedValueWeight(key, encodedKeySize(tag) + encodedValueSize(cachedValues.get(key)));
+    }
+    localCacheOnlyUpdates.clear();
+
+    // Reads can change the retained state even when there is nothing to commit to Windmill.
+    cache.put(namespace, stateKeyPrefix, this, cacheWeight());
     return commitBuilder.buildPartial();
   }
 
@@ -192,11 +234,15 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
   public void put(K key, V value) {
     V oldValue = cachedValues.put(key, value);
     if (valueCoder.consistentWithEquals() && value.equals(oldValue)) {
+      if (!localAdditions.contains(key)) {
+        localCacheOnlyUpdates.add(key);
+      }
       return;
     }
     localAdditions.add(key);
     localRemovals.remove(key);
-    negativeCache.remove(key);
+    localCacheOnlyUpdates.remove(key);
+    removeMissingKey(key);
   }
 
   private ReadableState<V> computeAndPut(K key, Function<? super K, ? extends V> mappingFunction) {
@@ -208,7 +254,7 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
   @Override
   public @UnknownKeyFor @NonNull @Initialized ReadableState<V> computeIfAbsent(
       K key, Function<? super K, ? extends V> mappingFunction) {
-    if (localRemovals.contains(key) || negativeCache.contains(key)) {
+    if (localRemovals.contains(key) || negativeCache.containsKey(key)) {
       return computeAndPut(key, mappingFunction);
     }
     @Nullable V cachedValue = cachedValues.get(key);
@@ -220,11 +266,12 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     }
 
     try (Closeable scope = scopedReadState()) {
-      V persistedValue = getFutureForKey(key).get();
+      ByteString tag = protoKeyFromUserKey(key);
+      V persistedValue = getFutureForTag(tag).get();
       if (persistedValue == null) {
         return computeAndPut(key, mappingFunction);
       }
-      cachedValues.put(key, persistedValue);
+      cacheReadValue(key, persistedValue, encodedKeySize(tag) + encodedValueSize(persistedValue));
       return ReadableStates.immediate(persistedValue);
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {
@@ -239,15 +286,23 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     if (localRemovals.add(key)) {
       cachedValues.remove(key);
       localAdditions.remove(key);
+      localCacheOnlyUpdates.remove(key);
+      Long oldWeight = cachedValueWeights.remove(key);
+      if (oldWeight != null) {
+        cachedWeight -= oldWeight;
+      }
     }
   }
 
   @Override
   public void clear() {
     cachedValues.clear();
+    cachedValueWeights.clear();
     localAdditions.clear();
     localRemovals.clear();
+    localCacheOnlyUpdates.clear();
     negativeCache.clear();
+    cachedWeight = 0;
     cleared = true;
     complete = true;
   }
@@ -256,18 +311,11 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     return complete
         || cachedValues.get(key) != null
         || localRemovals.contains(key)
-        || negativeCache.contains(key);
+        || negativeCache.containsKey(key);
   }
 
-  private Future<V> getFutureForKey(K key) {
-    try {
-      ByteStringOutputStream keyStream = new ByteStringOutputStream();
-      stateKeyPrefix.byteString().writeTo(keyStream);
-      keyCoder.encode(key, keyStream, Coder.Context.OUTER);
-      return reader.valueFuture(keyStream.toByteString(), stateFamily, valueCoder);
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
+  private Future<V> getFutureForTag(ByteString tag) {
+    return reader.valueFuture(tag, stateFamily, valueCoder);
   }
 
   private Future<Iterable<Map.Entry<ByteString, V>>> getFuture() {
@@ -327,6 +375,22 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       Future<Iterable<Map.Entry<ByteString, V>>> persistedData = getFuture();
       try (Closeable scope = scopedReadState()) {
         Iterable<Map.Entry<ByteString, V>> data = persistedData.get();
+        if (data instanceof Weighted) {
+          // This is a known amount of data. Cache entries that have no local override.
+          for (Map.Entry<ByteString, V> entry : data) {
+            K key = userKeyFromProtoKey(entry.getKey());
+            if (!localRemovals.contains(key) && cachedValues.get(key) == null) {
+              long weight =
+                  entry instanceof Weighted
+                      ? ((Weighted) entry).getWeight() - stateKeyPrefix.byteString().size()
+                      : encodedKeySize(entry.getKey()) + encodedValueSize(entry.getValue());
+              cacheReadValue(key, entry.getValue(), weight);
+            }
+          }
+          complete = true;
+          return ImmutableMap.copyOf(cachedValues).entrySet();
+        }
+
         Iterable<Map.Entry<K, V>> transformedData =
             Iterables.transform(
                 data,
@@ -339,33 +403,19 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
                   }
                 });
 
-        if (data instanceof Weighted) {
-          // This is a known amount of data. Cache it all.
-          transformedData.forEach(
-              e -> {
-                if (!localRemovals.contains(e.getKey())) {
-                  // The cached data overrides what is read from state, so call putIfAbsent.
-                  cachedValues.putIfAbsent(e.getKey(), e.getValue());
-                }
-              });
-          complete = true;
-          return ImmutableMap.copyOf(cachedValues).entrySet();
-        } else {
-          ImmutableMap<K, V> cachedCopy = ImmutableMap.copyOf(cachedValues);
-          ImmutableSet<K> removalCopy = ImmutableSet.copyOf(localRemovals);
-          // This means that the result might be too large to cache, so don't add it to the
-          // local cache. Instead merge the iterables, giving priority to any local additions
-          // (represented in cachedCopy and removalCopy) that may not have been committed
-          // yet.
-          return Iterables.unmodifiableIterable(
-              Iterables.concat(
-                  cachedCopy.entrySet(),
-                  Iterables.filter(
-                      transformedData,
-                      e ->
-                          !cachedCopy.containsKey(e.getKey())
-                              && !removalCopy.contains(e.getKey()))));
-        }
+        ImmutableMap<K, V> cachedCopy = ImmutableMap.copyOf(cachedValues);
+        ImmutableSet<K> removalCopy = ImmutableSet.copyOf(localRemovals);
+        // This means that the result might be too large to cache, so don't add it to the
+        // local cache. Instead merge the iterables, giving priority to any local additions
+        // (represented in cachedCopy and removalCopy) that may not have been committed
+        // yet.
+        return Iterables.unmodifiableIterable(
+            Iterables.concat(
+                cachedCopy.entrySet(),
+                Iterables.filter(
+                    transformedData,
+                    e ->
+                        !cachedCopy.containsKey(e.getKey()) && !removalCopy.contains(e.getKey()))));
 
       } catch (InterruptedException | ExecutionException | IOException e) {
         if (e instanceof InterruptedException) {
@@ -417,7 +467,7 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
 
     @Override
     public @Nullable V read() {
-      if (localRemovals.contains(key) || negativeCache.contains(key)) {
+      if (localRemovals.contains(key) || negativeCache.containsKey(key)) {
         return defaultValue;
       }
       @Nullable V cachedValue = cachedValues.get(key);
@@ -429,12 +479,13 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
       }
 
       try (Closeable scope = scopedReadState()) {
-        V persistedValue = getFutureForKey(key).get();
+        ByteString tag = protoKeyFromUserKey(key);
+        V persistedValue = getFutureForTag(tag).get();
         if (persistedValue == null) {
-          negativeCache.add(key);
+          cacheMissingKey(key, encodedKeySize(tag));
           return defaultValue;
         }
-        cachedValues.put(key, persistedValue);
+        cacheReadValue(key, persistedValue, encodedKeySize(tag) + encodedValueSize(persistedValue));
         return persistedValue;
       } catch (InterruptedException | ExecutionException | IOException e) {
         if (e instanceof InterruptedException) {
@@ -448,7 +499,11 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     @SuppressWarnings("FutureReturnValueIgnored")
     public @UnknownKeyFor @NonNull @Initialized ReadableState<V> readLater() {
       if (!isKeyCached(key)) {
-        WindmillMap.this.getFutureForKey(key);
+        try {
+          getFutureForTag(protoKeyFromUserKey(key));
+        } catch (IOException e) {
+          throw new RuntimeException(e);
+        }
       }
       return this;
     }
