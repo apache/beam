@@ -21,17 +21,22 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableMap;
+import java.io.ByteArrayInputStream;
+import java.io.ObjectInputStream;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType.Value;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Test;
 
 /** Unit tests for logical types. */
@@ -507,5 +512,59 @@ public class LogicalTypesTest {
 
     Row maxRow = Row.withSchema(schema).addValue(nearMax).build();
     assertEquals(nearMax, maxRow.getLogicalTypeValue(0, Instant.class));
+  }
+
+  @Test
+  public void testDateTimePrecision() {
+    LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
+    assertEquals(nanos, DateTime.NANOS.toInputType(DateTime.NANOS.toBaseType(nanos)));
+    // SqlTypes.DATETIME has no precision, so it keeps every digit.
+    assertEquals("", SqlTypes.DATETIME.getArgument());
+    assertEquals(nanos, SqlTypes.DATETIME.toInputType(SqlTypes.DATETIME.toBaseType(nanos)));
+    // A precision refuses finer digits, as Timestamp does.
+    assertEquals(6, (int) DateTime.MICROS.getArgument());
+    assertThrows(IllegalStateException.class, () -> DateTime.MICROS.toBaseType(nanos));
+    Row micros = DateTime.MICROS.toBaseType(nanos.withNano(123_456_000));
+    assertEquals(51_254_123_456_000L, (long) micros.getInt64(DateTime.TIME_FIELD_NAME));
+    // Finer digits arriving to decode mean corrupt data.
+    Row corrupt =
+        Row.withSchema(DateTime.DATETIME_SCHEMA).addValues(18487L, 51_254_123_456_001L).build();
+    assertThrows(IllegalArgumentException.class, () -> DateTime.MICROS.toInputType(corrupt));
+    assertThrows(IllegalArgumentException.class, () -> DateTime.of(10));
+    assertThrows(IllegalArgumentException.class, () -> DateTime.of(-1));
+    assertEquals("", DateTime.of("").getArgument());
+    assertThrows(IllegalArgumentException.class, () -> DateTime.of("6"));
+  }
+
+  @Test
+  public void testDateTimeReadsPreviouslySerializedForm() throws Exception {
+    // A DateTime that Beam 2.77 Java-serialized, before DateTime had a precision. Flink savepoints
+    // and serialized coders hold this form.
+    byte[] serialized =
+        Base64.getDecoder()
+            .decode(
+                "rO0ABXNyADFvcmcuYXBhY2hlLmJlYW0uc2RrLnNjaGVtYXMubG9naWNhbHR5cGVzLkRhdGVUaW1l"
+                    + "1eeu8KHzxyUCAAB4cA==");
+    DateTime dateTime;
+    try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(serialized))) {
+      dateTime = (DateTime) in.readObject();
+    }
+    assertEquals("", dateTime.getArgument());
+    LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
+    assertEquals(nanos, dateTime.toInputType(dateTime.toBaseType(nanos)));
+  }
+
+  @Test
+  public void testNullType() {
+    Schema schema =
+        Schema.builder().addNullableField("u", FieldType.logicalType(new NullType())).build();
+    assertEquals(FieldType.STRING, new NullType().getBaseType());
+    // the field only holds null
+    assertThrows(ClassCastException.class, () -> Row.withSchema(schema).addValue("abc").build());
+
+    // other SDKs send it without a Java payload
+    Schema decoded =
+        SchemaTranslation.schemaFromProto(SchemaTranslation.schemaToProto(schema, false));
+    assertEquals(NullType.class, decoded.getField("u").getType().getLogicalType().getClass());
   }
 }

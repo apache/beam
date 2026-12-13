@@ -17,12 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.base.Supplier;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.concurrent.Future;
 import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
 
 /**
  * Abstract base class for all Windmill state.

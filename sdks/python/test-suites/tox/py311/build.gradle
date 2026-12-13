@@ -169,6 +169,15 @@ toxTask "testPy311TensorflowHubEmbeddings-016", "py311-TFHubEmbeddings-016", "${
 test.dependsOn "testPy311TensorflowHubEmbeddings-016"
 postCommitPyDep.dependsOn "testPy311TensorflowHubEmbeddings-016"
 
+// Clean up each dependency task's tox workdir after it finishes so running
+// these tasks (via postCommitPyDep or any other suite) does not accumulate
+// virtualenvs and exhaust ephemeral storage.
+postCommitPyDep.dependsOn.each { dep ->
+  if (dep instanceof CharSequence) {
+    tasks.named(dep.toString()).configure { it.ext.cleanupToxEnv = true }
+  }
+}
+
 toxTask "whitespacelint", "whitespacelint", "${posargs}"
 
 task archiveFilesToLint(type: Zip) {

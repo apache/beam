@@ -31,7 +31,7 @@ dependencies {
   implementation library.java.mongo_bson
   implementation library.java.mongodb_driver_core
   implementation library.java.slf4j_api
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   provided library.java.everit_json_schema
   permitUnusedDeclared library.java.everit_json_schema
   testImplementation library.java.junit

@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.flink.translation.wrappers.streaming.stableinput;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterables;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,8 +37,6 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.runtime.state.KeyedStateBackend;
@@ -80,6 +80,7 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
         keyedStateBackend,
         null,
         null,
+        null,
         null);
   }
 
@@ -94,6 +95,7 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
       SerializablePipelineOptions pipelineOptions,
       @Nullable Supplier<Locker> locker,
       @Nullable Function<InputT, Object> keySelector,
+      @Nullable Supplier<?> timerKeySupplier,
       @Nullable Runnable finishBundleCallback)
       throws Exception {
 
@@ -108,6 +110,7 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
         keyedStateBackend,
         locker,
         keyedStateBackend != null ? keySelector : null,
+        keyedStateBackend != null ? timerKeySupplier : null,
         finishBundleCallback);
   }
 
@@ -152,6 +155,13 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
   /** Callable to notify about possibility to flush bundle. */
   private final @Nullable Runnable finishBundleCallback;
 
+  /**
+   * If non-null, provides the key of a replayed timer. The buffered state does not contain the key
+   * of a timer, so the supplier is called while the keyed state backend is set to the key the timer
+   * was buffered for.
+   */
+  private final @Nullable Supplier<?> timerKeySupplier;
+
   private BufferingDoFnRunner(
       DoFnRunner<InputT, OutputT> underlying,
       String stateName,
@@ -163,6 +173,7 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
       @Nullable KeyedStateBackend keyedStateBackend,
       @Nullable Supplier<Locker> locker,
       @Nullable Function<InputT, Object> keySelector,
+      @Nullable Supplier<?> timerKeySupplier,
       @Nullable Runnable finishBundleCallback)
       throws Exception {
 
@@ -197,6 +208,7 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
     this.keyedStateBackend = keyedStateBackend;
     this.locker = locker;
     this.keySelector = keySelector;
+    this.timerKeySupplier = timerKeySupplier;
     this.finishBundleCallback = finishBundleCallback;
 
     Preconditions.checkArgument(
@@ -311,6 +323,12 @@ public final class BufferingDoFnRunner<InputT, OutputT> implements DoFnRunner<In
         }
         while (iterator.hasNext()) {
           BufferedElement bufferedElement = iterator.next();
+          if (timerKeySupplier != null && bufferedElement instanceof BufferedElements.Timer) {
+            // The key of a timer is not stored in the buffer. The handler has set the keyed state
+            // backend to the key the timer was buffered for.
+            bufferedElement =
+                ((BufferedElements.Timer<?>) bufferedElement).withKey(timerKeySupplier.get());
+          }
           bufferedElement.processWith(underlying);
         }
         if (hasElements) {
