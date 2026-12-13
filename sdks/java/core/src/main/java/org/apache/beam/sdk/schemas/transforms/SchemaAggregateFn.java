@@ -20,20 +20,25 @@ package org.apache.beam.sdk.schemas.transforms;
 import com.google.auto.value.AutoValue;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
-import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor;
 import org.apache.beam.sdk.schemas.FieldTypeDescriptors;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
@@ -41,6 +46,7 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.SchemaCoder;
+import org.apache.beam.sdk.schemas.SchemaUtils;
 import org.apache.beam.sdk.schemas.utils.RowSelector;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
@@ -48,6 +54,7 @@ import org.apache.beam.sdk.transforms.CombineFns;
 import org.apache.beam.sdk.transforms.CombineFns.ComposedCombineFn;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.sdk.values.TupleTag;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -56,8 +63,7 @@ import org.joda.time.ReadableInstant;
 /** This is the builder used by {@link Group} to build up a composed {@link CombineFn}. */
 @SuppressWarnings({
   "nullness", // TODO(https://github.com/apache/beam/issues/20497)
-  "rawtypes",
-  "unchecked"
+  "rawtypes"
 })
 class SchemaAggregateFn {
   static Inner create() {
@@ -66,65 +72,8 @@ class SchemaAggregateFn {
         .build();
   }
 
-  /**
-   * Attempts to resolve {@code descriptor} to a direct field-index chain (with no intervening
-   * array/map qualifiers or nested row flattening). Returns {@code null} when a general {@link
-   * RowSelector} must be used.
-   */
-  private static int @Nullable [] tryResolveDirectPath(
-      Schema inputSchema, FieldAccessDescriptor descriptor) {
-    int[] buf = new int[4];
-    int depth = 0;
-    Schema curSchema = inputSchema;
-    FieldAccessDescriptor cur = descriptor;
-    while (true) {
-      if (cur.getAllFields()) {
-        return null;
-      }
-      List<FieldDescriptor> direct = cur.getFieldsAccessed();
-      Map<FieldDescriptor, FieldAccessDescriptor> nested = cur.getNestedFieldsAccessed();
-      if (direct.size() == 1 && nested.isEmpty()) {
-        FieldDescriptor fd = direct.get(0);
-        Integer id = fd.getFieldId();
-        if (id == null || !fd.getQualifiers().isEmpty()) {
-          return null;
-        }
-        FieldType leafType = curSchema.getField(id).getType();
-        // For nested ROW leaves, SelectHelpers flattening could unpack its child field.
-        if (leafType.getTypeName() == TypeName.ROW) {
-          return null;
-        }
-        if (depth == buf.length) {
-          buf = Arrays.copyOf(buf, depth * 2);
-        }
-        buf[depth++] = id;
-        return Arrays.copyOf(buf, depth);
-      }
-      if (direct.isEmpty() && nested.size() == 1) {
-        Map.Entry<FieldDescriptor, FieldAccessDescriptor> entry =
-            nested.entrySet().iterator().next();
-        FieldDescriptor fd = entry.getKey();
-        Integer id = fd.getFieldId();
-        if (id == null || !fd.getQualifiers().isEmpty()) {
-          return null;
-        }
-        FieldType nodeType = curSchema.getField(id).getType();
-        if (nodeType.getTypeName() != TypeName.ROW) {
-          return null;
-        }
-        if (depth == buf.length) {
-          buf = Arrays.copyOf(buf, depth * 2);
-        }
-        buf[depth++] = id;
-        curSchema = nodeType.getRowSchema();
-        cur = entry.getValue();
-      } else {
-        return null;
-      }
-    }
-  }
-
-  private static @Nullable LogicalType<Object, Object>[] buildLogicalUnwrapChain(
+  @SuppressWarnings("unchecked")
+  private static LogicalType<Object, Object> @Nullable [] buildLogicalUnwrapChain(
       FieldType fieldType) {
     if (!fieldType.getTypeName().isLogicalType()) {
       return null;
@@ -159,131 +108,296 @@ class SchemaAggregateFn {
   @AutoValue.CopyAnnotations
   @SuppressWarnings("rawtypes")
   abstract static class Inner extends CombineFn<Row, Object[], Row> {
+    private static final int NO_CACHE_SLOT = -1;
+    private static final int MERGE_CHUNK_SIZE = 64;
+
     private enum OutputCoercion {
       DIRECT,
       ARRAY,
       DATETIME,
-      BYTES
+      BYTES,
+      LOGICAL_TYPE
     }
 
-    // Transient execution plan derived from fieldAggregations/inputSchema/outputSchema to eliminate
-    // per-row/per-key allocation and double-hashing inside CombineFns.CoCombineResult.
-    private transient volatile @Nullable ExecutionPlan plan;
+    // Transient execution plan lazily derived from fieldAggregations/inputSchema/outputSchema.
+    // Bypasses per-row ByteBuddy RowSelector / ComposedCombineFn dispatch and per-key Row.Builder /
+    // CoCombineResult allocation. Safely published without volatile under JLS §17.5 because every
+    // field on ExecutionPlan and its FieldExtractors is final and arrays are fully populated before
+    // constructor exit.
+    @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+    private transient @Nullable ExecutionPlan plan;
+
+    /**
+     * Deduplication key for sharing non-trivial extracted values across multiple aggregations on
+     * the same input row. Includes {@code inputSubSchema} because {@link FieldAccessDescriptor}'s
+     * {@code nestedFieldsAccessed} map uses order-insensitive {@code Map.equals}, whereas extracted
+     * multi-field {@link Row}s depend on schema field order. Sharing references across combiners is
+     * safe because Beam {@link CombineFn#addInput} must not mutate inputs.
+     */
+    static final class ExtractionKey {
+      final FieldAccessDescriptor fieldsToAggregate;
+      final boolean aggregateBaseValues;
+      final @Nullable Schema inputSubSchema;
+
+      ExtractionKey(
+          FieldAccessDescriptor fieldsToAggregate,
+          boolean aggregateBaseValues,
+          @Nullable Schema inputSubSchema) {
+        this.fieldsToAggregate = fieldsToAggregate;
+        this.aggregateBaseValues = aggregateBaseValues;
+        this.inputSubSchema = inputSubSchema;
+      }
+
+      @Override
+      public boolean equals(@Nullable Object o) {
+        if (this == o) {
+          return true;
+        }
+        if (!(o instanceof ExtractionKey)) {
+          return false;
+        }
+        ExtractionKey other = (ExtractionKey) o;
+        return aggregateBaseValues == other.aggregateBaseValues
+            && Objects.equals(fieldsToAggregate, other.fieldsToAggregate)
+            && Objects.equals(inputSubSchema, other.inputSubSchema);
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(fieldsToAggregate, aggregateBaseValues, inputSubSchema);
+      }
+    }
 
     private static final class ExecutionPlan {
-      final int count;
       final CombineFn<Object, Object, Object>[] combineFns;
-      final FieldExtractor[] extractors;
-      // Non-negative if extract[i] can reuse a previously extracted value computed at slot < i.
-      final int[] reuseSlot;
-      final boolean hasReuse;
+      // Non-null when every aggregation directly reads a single top-level field (no flattening or
+      // logical unwrapping). Enables zero-allocation, zero-dispatch extraction from RowWithStorage.
+      final int @Nullable [] directFieldIndices;
+      final int maxDirectFieldIndex;
+      // Used when directFieldIndices == null; null entries indicate slots served from
+      // readCacheSlot.
+      final @Nullable FieldExtractor @Nullable [] extractors;
+      // For non-trivial extractors shared by multiple aggregations: writeCacheSlot[i] >= 0 writes
+      // the extracted value into cache[slot]; readCacheSlot[i] >= 0 reuses cache[slot] without
+      // re-extracting. Both are NO_CACHE_SLOT (-1) when uncached.
+      final int @Nullable [] writeCacheSlot;
+      final int @Nullable [] readCacheSlot;
+      final int reuseCacheCount;
+
+      // Fast-path output coercion metadata. Fast path handles top-level scalars, ROW, DATETIME,
+      // BYTES, LOGICAL_TYPE, and ARRAY of simple scalars (validating runtime types & nullability
+      // and defensively copying arrays). ITERABLE, MAP, and ARRAY of complex elements fall back to
+      // Row.Builder (useFullRowBuilder == true) so recursive validation/coercion remains in
+      // RowUtils.CapturingRowCases.
       final OutputCoercion[] outputCoercions;
+      final Class<?>[] expectedOutputClass;
+      final LogicalType<Object, Object>[] outputLogicalTypes;
       final boolean useFullRowBuilder;
       final boolean[] outputNullable;
-      final boolean[] outputArrayElemNonNull;
+      final boolean[] outputArrayElemNullable;
       final Schema outputSchema;
 
+      @SuppressWarnings("unchecked")
       ExecutionPlan(Schema inputSchema, Schema outputSchema, List<FieldAggregation> aggregations) {
         int n = aggregations.size();
-        this.count = n;
         this.combineFns = new CombineFn[n];
-        this.extractors = new FieldExtractor[n];
-        this.reuseSlot = new int[n];
-        Arrays.fill(this.reuseSlot, -1);
         this.outputCoercions = new OutputCoercion[n];
+        this.expectedOutputClass = new Class<?>[n];
+        this.outputLogicalTypes = new LogicalType[n];
         this.outputNullable = new boolean[n];
-        this.outputArrayElemNonNull = new boolean[n];
+        this.outputArrayElemNullable = new boolean[n];
         this.outputSchema = outputSchema;
 
-        boolean anyReuse = false;
-        boolean fullBuilder = false;
-        Map<Object, Integer> seenExtractors = new HashMap<>(n * 2);
+        int[] topLevelIndices = new int[n];
+        int maxTopIdx = -1;
+        boolean allDirectTopLevel = true;
+        int[][] resolvedPaths = new int[n][];
+        LogicalType<Object, Object>[][] unwrapChains = new LogicalType[n][];
 
+        boolean fullBuilder = false;
         for (int i = 0; i < n; i++) {
           FieldAggregation agg = aggregations.get(i);
           combineFns[i] = agg.fn;
-          extractors[i] = buildExtractor(inputSchema, agg);
 
-          Object extKey =
-              new java.util.AbstractMap.SimpleImmutableEntry<>(
-                  agg.fieldsToAggregate, agg.aggregateBaseValues);
-          Integer prev = seenExtractors.get(extKey);
-          if (prev != null) {
-            reuseSlot[i] = prev;
-            anyReuse = true;
+          if (agg.fieldsToAggregate.referencesSingleField()) {
+            LogicalType<Object, Object> @Nullable [] unwrapChain =
+                agg.aggregateBaseValues
+                    ? buildLogicalUnwrapChain(agg.flattenedInputSubSchema.getField(0).getType())
+                    : null;
+            unwrapChains[i] = unwrapChain;
+            if (!agg.needsFlattening
+                && agg.flattenedInputSubSchema.getField(0).getType().getTypeName()
+                    != TypeName.ROW) {
+              resolvedPaths[i] =
+                  SchemaUtils.tryResolveSingleFieldPath(inputSchema, agg.fieldsToAggregate);
+            }
+            if (resolvedPaths[i] != null && resolvedPaths[i].length == 1 && unwrapChain == null) {
+              int idx = resolvedPaths[i][0];
+              topLevelIndices[i] = idx;
+              if (idx > maxTopIdx) {
+                maxTopIdx = idx;
+              }
+            } else {
+              topLevelIndices[i] = -1;
+              allDirectTopLevel = false;
+            }
           } else {
-            seenExtractors.put(extKey, i);
+            topLevelIndices[i] = -1;
+            allDirectTopLevel = false;
           }
 
           FieldType outType = outputSchema.getField(i).getType();
-          outputNullable[i] = outType.getNullable();
-          switch (outType.getTypeName()) {
-            case BYTE:
-            case INT16:
-            case INT32:
-            case INT64:
-            case FLOAT:
-            case DOUBLE:
-            case BOOLEAN:
-            case STRING:
-            case DECIMAL:
-            case ROW:
-              outputCoercions[i] = OutputCoercion.DIRECT;
-              break;
-            case DATETIME:
-              outputCoercions[i] = OutputCoercion.DATETIME;
-              break;
-            case BYTES:
-              outputCoercions[i] = OutputCoercion.BYTES;
-              break;
-            case ARRAY:
-              FieldType elemType = outType.getCollectionElementType();
-              if (elemType == null
-                  || elemType.getTypeName() == TypeName.DATETIME
-                  || elemType.getTypeName() == TypeName.BYTES
-                  || elemType.getTypeName() == TypeName.ROW
-                  || elemType.getTypeName() == TypeName.LOGICAL_TYPE
-                  || elemType.getTypeName().isCollectionType()
-                  || elemType.getTypeName() == TypeName.MAP) {
-                fullBuilder = true;
-              } else {
-                outputArrayElemNonNull[i] = !elemType.getNullable();
-              }
-              outputCoercions[i] = OutputCoercion.ARRAY;
-              break;
-            case ITERABLE:
-            case LOGICAL_TYPE:
-            case MAP:
-            default:
-              // Delegate validation/coercion of logical types, iterables, and maps to Row.Builder.
-              fullBuilder = true;
-              outputCoercions[i] = OutputCoercion.DIRECT;
-              break;
+          if (classifyOutputField(i, outType)) {
+            fullBuilder = true;
           }
         }
-        this.hasReuse = anyReuse;
         this.useFullRowBuilder = fullBuilder;
-      }
 
-      private static FieldExtractor buildExtractor(Schema inputSchema, FieldAggregation agg) {
-        if (agg.fieldsToAggregate.referencesSingleField()) {
-          if (!agg.needsFlattening) {
-            int @Nullable [] directPath = tryResolveDirectPath(inputSchema, agg.fieldsToAggregate);
-            if (directPath != null) {
-              LogicalType<Object, Object> @Nullable [] unwrapChain = null;
-              if (agg.aggregateBaseValues) {
-                FieldType leafType = agg.flattenedInputSubSchema.getField(0).getType();
-                unwrapChain = buildLogicalUnwrapChain(leafType);
+        if (allDirectTopLevel) {
+          this.directFieldIndices = topLevelIndices;
+          this.maxDirectFieldIndex = maxTopIdx;
+          this.extractors = null;
+          this.writeCacheSlot = null;
+          this.readCacheSlot = null;
+          this.reuseCacheCount = 0;
+        } else {
+          this.directFieldIndices = null;
+          this.maxDirectFieldIndex = -1;
+          FieldExtractor[] exts = new FieldExtractor[n];
+          int[] writeSlots = new int[n];
+          int[] readSlots = new int[n];
+          Arrays.fill(writeSlots, NO_CACHE_SLOT);
+          Arrays.fill(readSlots, NO_CACHE_SLOT);
+          Map<ExtractionKey, Integer> seenExtractors = Maps.newHashMapWithExpectedSize(n);
+          int nextCacheSlot = 0;
+
+          for (int i = 0; i < n; i++) {
+            if (topLevelIndices[i] >= 0) {
+              // Top-level reads are cheaper than allocating a per-row cache array, so never cache.
+              exts[i] = new DirectTopLevelExtractor(topLevelIndices[i]);
+              continue;
+            }
+            FieldAggregation agg = aggregations.get(i);
+            ExtractionKey extKey =
+                new ExtractionKey(
+                    agg.fieldsToAggregate, agg.aggregateBaseValues, agg.inputSubSchema);
+            Integer prev = seenExtractors.get(extKey);
+            if (prev != null) {
+              int cacheSlot = writeSlots[prev];
+              if (cacheSlot == NO_CACHE_SLOT) {
+                cacheSlot = nextCacheSlot++;
+                writeSlots[prev] = cacheSlot;
               }
-              if (directPath.length == 1 && unwrapChain == null) {
-                return new DirectTopLevelExtractor(directPath[0]);
-              }
-              return new DirectPathExtractor(directPath, unwrapChain);
+              readSlots[i] = cacheSlot;
+            } else {
+              exts[i] =
+                  buildNonTrivialExtractor(inputSchema, agg, resolvedPaths[i], unwrapChains[i]);
+              seenExtractors.put(extKey, i);
             }
           }
-          return new SelectorSingleExtractor(inputSchema, agg);
+          this.extractors = exts;
+          this.writeCacheSlot = nextCacheSlot > 0 ? writeSlots : null;
+          this.readCacheSlot = nextCacheSlot > 0 ? readSlots : null;
+          this.reuseCacheCount = nextCacheSlot;
         }
-        return new SelectorMultiExtractor(inputSchema, agg);
+      }
+
+      /**
+       * Populates coercion/validation metadata for output slot {@code i}. Returns {@code true} if
+       * the field requires full {@link Row.Builder} validation/coercion.
+       */
+      @SuppressWarnings("unchecked")
+      private boolean classifyOutputField(int i, FieldType outType) {
+        outputNullable[i] = outType.getNullable();
+        TypeName typeName = outType.getTypeName();
+        Class<?> directClass = directClassForTypeName(typeName);
+        if (directClass != null) {
+          outputCoercions[i] = OutputCoercion.DIRECT;
+          expectedOutputClass[i] = directClass;
+          return false;
+        }
+        switch (typeName) {
+          case DATETIME:
+            outputCoercions[i] = OutputCoercion.DATETIME;
+            expectedOutputClass[i] = Void.class;
+            return false;
+          case BYTES:
+            outputCoercions[i] = OutputCoercion.BYTES;
+            expectedOutputClass[i] = byte[].class;
+            return false;
+          case LOGICAL_TYPE:
+            outputCoercions[i] = OutputCoercion.LOGICAL_TYPE;
+            expectedOutputClass[i] = Void.class;
+            outputLogicalTypes[i] = (LogicalType<Object, Object>) outType.getLogicalType();
+            return false;
+          case ARRAY:
+            FieldType elemType = outType.getCollectionElementType();
+            Class<?> elemClass = directArrayElementClass(elemType);
+            if (elemClass == null) {
+              outputCoercions[i] = OutputCoercion.ARRAY;
+              expectedOutputClass[i] = Void.class;
+              return true;
+            }
+            outputCoercions[i] = OutputCoercion.ARRAY;
+            expectedOutputClass[i] = elemClass;
+            outputArrayElemNullable[i] = elemType.getNullable();
+            return false;
+          case ITERABLE:
+          case MAP:
+          default:
+            outputCoercions[i] = OutputCoercion.DIRECT;
+            expectedOutputClass[i] = Void.class;
+            return true;
+        }
+      }
+
+      private static @Nullable Class<?> directClassForTypeName(TypeName typeName) {
+        switch (typeName) {
+          case BYTE:
+            return Byte.class;
+          case INT16:
+            return Short.class;
+          case INT32:
+            return Integer.class;
+          case INT64:
+            return Long.class;
+          case FLOAT:
+            return Float.class;
+          case DOUBLE:
+            return Double.class;
+          case BOOLEAN:
+            return Boolean.class;
+          case STRING:
+            return String.class;
+          case DECIMAL:
+            return BigDecimal.class;
+          case ROW:
+            return Row.class;
+          default:
+            return null;
+        }
+      }
+
+      /** Positive allowlist of simple scalar element types that need no recursive coercion. */
+      private static @Nullable Class<?> directArrayElementClass(@Nullable FieldType elemType) {
+        if (elemType == null || elemType.getTypeName() == TypeName.ROW) {
+          return null;
+        }
+        return directClassForTypeName(elemType.getTypeName());
+      }
+
+      private static FieldExtractor buildNonTrivialExtractor(
+          Schema inputSchema,
+          FieldAggregation agg,
+          int @Nullable [] directPath,
+          LogicalType<Object, Object> @Nullable [] unwrapChain) {
+        if (!agg.fieldsToAggregate.referencesSingleField()) {
+          return new SelectorMultiExtractor(inputSchema, agg);
+        }
+        if (directPath != null) {
+          return new DirectPathExtractor(directPath, unwrapChain);
+        }
+        return new SelectorSingleExtractor(inputSchema, agg, unwrapChain);
       }
     }
 
@@ -315,16 +429,7 @@ class SchemaAggregateFn {
 
       @Override
       public @Nullable Object extract(Row row) {
-        Row cur = row;
-        int last = path.length - 1;
-        for (int i = 0; i < last; i++) {
-          cur = cur.getRow(path[i]);
-          if (cur == null) {
-            return null;
-          }
-        }
-        Object val = cur.getValue(path[last]);
-        return applyUnwrapChain(val, unwrapChain);
+        return applyUnwrapChain(SchemaUtils.readFieldPath(row, path), unwrapChain);
       }
     }
 
@@ -333,7 +438,10 @@ class SchemaAggregateFn {
       private final @Nullable RowSelector flatteningSelector;
       private final LogicalType<Object, Object> @Nullable [] unwrapChain;
 
-      SelectorSingleExtractor(Schema inputSchema, FieldAggregation agg) {
+      SelectorSingleExtractor(
+          Schema inputSchema,
+          FieldAggregation agg,
+          LogicalType<Object, Object> @Nullable [] unwrapChain) {
         this.rowSelector =
             SelectHelpers.getRowSelectorOptimized(inputSchema, agg.fieldsToAggregate);
         this.flatteningSelector =
@@ -341,10 +449,7 @@ class SchemaAggregateFn {
                 ? SelectHelpers.getRowSelectorOptimized(
                     agg.inputSubSchema, agg.flattenedFieldAccessDescriptor)
                 : null;
-        this.unwrapChain =
-            agg.aggregateBaseValues
-                ? buildLogicalUnwrapChain(agg.flattenedInputSubSchema.getField(0).getType())
-                : null;
+        this.unwrapChain = unwrapChain;
       }
 
       @Override
@@ -488,6 +593,7 @@ class SchemaAggregateFn {
     abstract List<FieldAggregation> getFieldAggregations();
 
     /** Once the schema is known, this function is called by the {@link Group} transform. */
+    @SuppressWarnings("unchecked")
     Inner withSchema(Schema inputSchema) {
       List<FieldAggregation> fieldAggregations =
           getFieldAggregations().stream()
@@ -495,8 +601,9 @@ class SchemaAggregateFn {
               .collect(Collectors.toList());
 
       ComposedCombineFn composedCombineFn = null;
-      // ComposedCombineFn is retained solely to provide wire-compatible KeyedAccumulatorCoder;
-      // runtime extraction executes through ExecutionPlan.
+      // ComposedCombineFn is retained solely to provide wire-compatible
+      // CombineFns.ComposedAccumulatorCoder (which is private to CombineFns); runtime extraction
+      // executes through ExecutionPlan.
       SimpleFunction<Row, Object> coderPlaceholderFn = CoderPlaceholderExtractFn.INSTANCE;
       for (int i = 0; i < fieldAggregations.size(); ++i) {
         FieldAggregation fieldAggregation = fieldAggregations.get(i);
@@ -522,12 +629,11 @@ class SchemaAggregateFn {
                       fieldAggregation.combineTag);
         } else {
           composedCombineFn =
-              ((ComposedCombineFn) composedCombineFn)
-                  .with(
-                      coderPlaceholderFn,
-                      extractOutputCoder,
-                      fieldAggregation.fn,
-                      fieldAggregation.combineTag);
+              composedCombineFn.with(
+                  coderPlaceholderFn,
+                  extractOutputCoder,
+                  fieldAggregation.fn,
+                  fieldAggregation.combineTag);
         }
       }
 
@@ -591,9 +697,8 @@ class SchemaAggregateFn {
 
     @Override
     public Object[] createAccumulator() {
-      ExecutionPlan p = getPlan();
-      Object[] acc = new Object[p.count];
-      CombineFn<Object, Object, Object>[] fns = p.combineFns;
+      CombineFn<Object, Object, Object>[] fns = getPlan().combineFns;
+      Object[] acc = new Object[fns.length];
       for (int i = 0; i < fns.length; i++) {
         acc[i] = fns[i].createAccumulator();
       }
@@ -603,84 +708,244 @@ class SchemaAggregateFn {
     @Override
     public Object[] addInput(Object[] accumulator, Row input) {
       ExecutionPlan p = getPlan();
-      CombineFn<Object, Object, Object>[] fns = p.combineFns;
-      FieldExtractor[] exts = p.extractors;
-      int n = p.count;
-      if (!p.hasReuse) {
-        for (int i = 0; i < n; i++) {
-          accumulator[i] = fns[i].addInput(accumulator[i], exts[i].extract(input));
-        }
+      int[] directIndices = p.directFieldIndices;
+      if (directIndices != null) {
+        addInputDirect(accumulator, input, p.combineFns, directIndices, p.maxDirectFieldIndex);
       } else {
-        Object[] extracted = new Object[n];
-        int[] reuse = p.reuseSlot;
-        for (int i = 0; i < n; i++) {
-          int slot = reuse[i];
-          Object val;
-          if (slot >= 0) {
-            val = extracted[slot];
-          } else {
-            val = exts[i].extract(input);
-            extracted[i] = val;
-          }
-          accumulator[i] = fns[i].addInput(accumulator[i], val);
-        }
+        addInputGeneral(accumulator, input, p);
       }
       return accumulator;
+    }
+
+    private static void addInputGeneral(Object[] accumulator, Row input, ExecutionPlan p) {
+      CombineFn<Object, Object, Object>[] fns = p.combineFns;
+      FieldExtractor[] exts = p.extractors;
+      int n = fns.length;
+      int cacheCount = p.reuseCacheCount;
+      if (cacheCount == 0) {
+        for (int i = 0; i < n; i++) {
+          Object cur = accumulator[i];
+          Object next = fns[i].addInput(cur, exts[i].extract(input));
+          if (next != cur) {
+            accumulator[i] = next;
+          }
+        }
+      } else if (cacheCount == 1) {
+        Object cachedVal = null;
+        int[] writeSlots = p.writeCacheSlot;
+        int[] readSlots = p.readCacheSlot;
+        for (int i = 0; i < n; i++) {
+          Object val;
+          if (readSlots[i] != NO_CACHE_SLOT) {
+            val = cachedVal;
+          } else {
+            val = exts[i].extract(input);
+            if (writeSlots[i] != NO_CACHE_SLOT) {
+              cachedVal = val;
+            }
+          }
+          Object cur = accumulator[i];
+          Object next = fns[i].addInput(cur, val);
+          if (next != cur) {
+            accumulator[i] = next;
+          }
+        }
+      } else {
+        Object[] cache = new Object[cacheCount];
+        int[] writeSlots = p.writeCacheSlot;
+        int[] readSlots = p.readCacheSlot;
+        for (int i = 0; i < n; i++) {
+          Object val;
+          int readSlot = readSlots[i];
+          if (readSlot != NO_CACHE_SLOT) {
+            val = cache[readSlot];
+          } else {
+            val = exts[i].extract(input);
+            int writeSlot = writeSlots[i];
+            if (writeSlot != NO_CACHE_SLOT) {
+              cache[writeSlot] = val;
+            }
+          }
+          Object cur = accumulator[i];
+          Object next = fns[i].addInput(cur, val);
+          if (next != cur) {
+            accumulator[i] = next;
+          }
+        }
+      }
+    }
+
+    private static void addInputDirect(
+        Object[] accumulator,
+        Row input,
+        CombineFn<Object, Object, Object>[] fns,
+        int[] directIndices,
+        int maxDirectFieldIndex) {
+      int n = fns.length;
+      if (input instanceof RowWithStorage) {
+        @Nullable Object[] raw = ((RowWithStorage) input).getRawArray();
+        if (raw.length > maxDirectFieldIndex) {
+          for (int i = 0; i < n; i++) {
+            Object cur = accumulator[i];
+            Object next = fns[i].addInput(cur, raw[directIndices[i]]);
+            if (next != cur) {
+              accumulator[i] = next;
+            }
+          }
+          return;
+        }
+      }
+      for (int i = 0; i < n; i++) {
+        Object cur = accumulator[i];
+        Object next = fns[i].addInput(cur, input.getValue(directIndices[i]));
+        if (next != cur) {
+          accumulator[i] = next;
+        }
+      }
     }
 
     @Override
     public Object[] compact(Object[] accumulator) {
-      ExecutionPlan p = getPlan();
-      CombineFn<Object, Object, Object>[] fns = p.combineFns;
+      CombineFn<Object, Object, Object>[] fns = getPlan().combineFns;
       for (int i = 0; i < fns.length; i++) {
-        accumulator[i] = fns[i].compact(accumulator[i]);
+        Object cur = accumulator[i];
+        Object next = fns[i].compact(cur);
+        if (next != cur) {
+          accumulator[i] = next;
+        }
       }
       return accumulator;
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public Object[] mergeAccumulators(Iterable<Object[]> accumulators) {
-      ExecutionPlan p = getPlan();
-      CombineFn<Object, Object, Object>[] fns = p.combineFns;
+      CombineFn<Object, Object, Object>[] fns = getPlan().combineFns;
+      if (accumulators instanceof List && accumulators instanceof RandomAccess) {
+        List<Object[]> list = (List<Object[]>) accumulators;
+        if (list.isEmpty()) {
+          return createAccumulator();
+        }
+        // Reuses the first accumulator in place, matching CombineFns.ComposedCombineFn.
+        Object[] merged = list.get(0);
+        for (int i = 0; i < fns.length; i++) {
+          merged[i] = fns[i].mergeAccumulators(new RandomAccessSlotIterable(list, i));
+        }
+        return merged;
+      }
+
       Iterator<Object[]> iter = accumulators.iterator();
       if (!iter.hasNext()) {
         return createAccumulator();
       }
-      Object[] merged = new Object[fns.length];
-      for (int i = 0; i < fns.length; i++) {
-        merged[i] = fns[i].mergeAccumulators(new SlotIterable(accumulators, i));
-      }
+      // Single-pass bounded-chunk merge avoids re-iterating uncached state-backed iterables
+      // (e.g. StateBackedIterable) once per aggregation slot while keeping memory O(1).
+      Object[] merged = iter.next();
+      Object[][] chunk = new Object[MERGE_CHUNK_SIZE][];
+      do {
+        chunk[0] = merged;
+        int count = 1;
+        while (count < MERGE_CHUNK_SIZE && iter.hasNext()) {
+          chunk[count++] = iter.next();
+        }
+        mergeChunkInto(fns, chunk, count, merged);
+      } while (iter.hasNext());
       return merged;
     }
 
-    private static final class SlotIterable implements Iterable<Object> {
-      private final Iterable<Object[]> source;
-      private final int index;
+    private static void mergeChunkInto(
+        CombineFn<Object, Object, Object>[] fns, Object[][] chunk, int count, Object[] merged) {
+      for (int i = 0; i < fns.length; i++) {
+        merged[i] = fns[i].mergeAccumulators(new ArrayChunkSlotIterable(chunk, count, i));
+      }
+    }
 
-      SlotIterable(Iterable<Object[]> source, int index) {
+    private static final class RandomAccessSlotIterable implements Iterable<Object> {
+      private final List<Object[]> source;
+      private final int slotIndex;
+
+      RandomAccessSlotIterable(List<Object[]> source, int slotIndex) {
         this.source = source;
-        this.index = index;
+        this.slotIndex = slotIndex;
       }
 
       @Override
       public Iterator<Object> iterator() {
-        final Iterator<Object[]> it = source.iterator();
-        final int idx = index;
-        return new Iterator<Object>() {
-          @Override
-          public boolean hasNext() {
-            return it.hasNext();
-          }
+        return new RandomAccessSlotIterator(source, slotIndex);
+      }
 
-          @Override
-          public Object next() {
-            return it.next()[idx];
+      private static final class RandomAccessSlotIterator implements Iterator<Object> {
+        private final List<Object[]> source;
+        private final int slotIndex;
+        private final int size;
+        private int cursor;
+
+        RandomAccessSlotIterator(List<Object[]> source, int slotIndex) {
+          this.source = source;
+          this.slotIndex = slotIndex;
+          this.size = source.size();
+        }
+
+        @Override
+        public boolean hasNext() {
+          return cursor < size;
+        }
+
+        @Override
+        public Object next() {
+          if (cursor >= size) {
+            throw new NoSuchElementException();
           }
-        };
+          return source.get(cursor++)[slotIndex];
+        }
+      }
+    }
+
+    private static final class ArrayChunkSlotIterable implements Iterable<Object> {
+      private final Object[][] chunk;
+      private final int count;
+      private final int slotIndex;
+
+      ArrayChunkSlotIterable(Object[][] chunk, int count, int slotIndex) {
+        this.chunk = chunk;
+        this.count = count;
+        this.slotIndex = slotIndex;
+      }
+
+      @Override
+      public Iterator<Object> iterator() {
+        return new ArrayChunkSlotIterator(chunk, count, slotIndex);
+      }
+
+      private static final class ArrayChunkSlotIterator implements Iterator<Object> {
+        private final Object[][] chunk;
+        private final int count;
+        private final int slotIndex;
+        private int cursor;
+
+        ArrayChunkSlotIterator(Object[][] chunk, int count, int slotIndex) {
+          this.chunk = chunk;
+          this.count = count;
+          this.slotIndex = slotIndex;
+        }
+
+        @Override
+        public boolean hasNext() {
+          return cursor < count;
+        }
+
+        @Override
+        public Object next() {
+          if (cursor >= count) {
+            throw new NoSuchElementException();
+          }
+          return chunk[cursor++][slotIndex];
+        }
       }
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public Coder<Object[]> getAccumulatorCoder(CoderRegistry registry, Coder<Row> inputCoder)
         throws CannotProvideCoderException {
       return getComposedCombineFn().getAccumulatorCoder(registry, inputCoder);
@@ -695,7 +960,7 @@ class SchemaAggregateFn {
     public Row extractOutput(Object[] accumulator) {
       ExecutionPlan p = getPlan();
       CombineFn<Object, Object, Object>[] fns = p.combineFns;
-      int n = p.count;
+      int n = fns.length;
       if (p.useFullRowBuilder) {
         Row.Builder output = Row.withSchema(p.outputSchema);
         for (int i = 0; i < n; i++) {
@@ -705,45 +970,113 @@ class SchemaAggregateFn {
       }
       Object[] outValues = new Object[n];
       OutputCoercion[] coercions = p.outputCoercions;
+      Class<?>[] expectedClasses = p.expectedOutputClass;
       boolean[] nullable = p.outputNullable;
-      boolean[] arrayElemNonNull = p.outputArrayElemNonNull;
       for (int i = 0; i < n; i++) {
         Object val = fns[i].extractOutput(accumulator[i]);
         if (val == null) {
           if (!nullable[i]) {
-            throw new IllegalArgumentException(
-                String.format("Field %s is not nullable", p.outputSchema.getField(i).getName()));
+            throw nonNullableFieldError(p.outputSchema, i);
           }
           continue;
         }
         OutputCoercion mode = coercions[i];
-        if (mode != OutputCoercion.DIRECT) {
-          if (mode == OutputCoercion.ARRAY) {
-            List<?> list =
-                val instanceof List ? (List<?>) val : Lists.newArrayList((Iterable<?>) val);
-            if (arrayElemNonNull[i]) {
-              for (int j = 0, m = list.size(); j < m; j++) {
-                if (list.get(j) == null) {
-                  throw new IllegalArgumentException(
-                      String.format(
-                          "Array field %s does not allow null elements",
-                          p.outputSchema.getField(i).getName()));
-                }
-              }
-            }
-            val = list;
-          } else if (mode == OutputCoercion.DATETIME && !(val instanceof Instant)) {
-            val = ((ReadableInstant) val).toInstant();
-          } else if (mode == OutputCoercion.BYTES && val instanceof ByteBuffer) {
-            ByteBuffer bb = ((ByteBuffer) val).slice();
-            byte[] bytes = new byte[bb.remaining()];
-            bb.get(bytes);
-            val = bytes;
+        if (mode == OutputCoercion.DIRECT) {
+          outValues[i] = expectedClasses[i].cast(val);
+        } else {
+          Object coerced = coerceOutputValue(p, i, mode, val);
+          if (coerced == null && !nullable[i]) {
+            throw nonNullableFieldError(p.outputSchema, i);
           }
+          outValues[i] = coerced;
         }
-        outValues[i] = val;
       }
       return Row.attachValues(p.outputSchema, outValues);
+    }
+
+    private static @Nullable Object coerceOutputValue(
+        ExecutionPlan p, int index, OutputCoercion mode, Object val) {
+      switch (mode) {
+        case ARRAY:
+          return copyAndValidateArray(p, index, val);
+        case DATETIME:
+          return val instanceof Instant ? val : ((ReadableInstant) val).toInstant();
+        case BYTES:
+          return coerceBytes(val);
+        case LOGICAL_TYPE:
+          LogicalType<Object, Object> lt = p.outputLogicalTypes[index];
+          return lt.toInputType(lt.toBaseType(val));
+        default:
+          throw new IllegalStateException("Unexpected OutputCoercion: " + mode);
+      }
+    }
+
+    private static List<Object> copyAndValidateArray(ExecutionPlan p, int index, Object val) {
+      boolean elemNullable = p.outputArrayElemNullable[index];
+      Class<?> elemClass = p.expectedOutputClass[index];
+      // Always defensively copy into a fresh ArrayList so combiners that return their mutable
+      // accumulator list directly (e.g. Sample.anyCombineFn) cannot corrupt emitted Rows in
+      // accumulating streaming modes.
+      if (val instanceof List && val instanceof RandomAccess) {
+        List<?> src = (List<?>) val;
+        int m = src.size();
+        List<Object> copy = new ArrayList<>(m);
+        for (int j = 0; j < m; j++) {
+          copy.add(
+              validateArrayElement(src.get(j), elemNullable, elemClass, p.outputSchema, index));
+        }
+        return copy;
+      }
+      Iterable<?> iterable = (Iterable<?>) val;
+      List<Object> copy =
+          val instanceof Collection
+              ? new ArrayList<>(((Collection<?>) val).size())
+              : new ArrayList<>();
+      for (Object elem : iterable) {
+        copy.add(validateArrayElement(elem, elemNullable, elemClass, p.outputSchema, index));
+      }
+      return copy;
+    }
+
+    private static @Nullable Object validateArrayElement(
+        @Nullable Object elem,
+        boolean elemNullable,
+        Class<?> elemClass,
+        Schema outputSchema,
+        int index) {
+      if (elem == null) {
+        if (!elemNullable) {
+          throw new IllegalArgumentException(
+              String.format(
+                  "Array field %s does not allow null elements",
+                  outputSchema.getField(index).getName()));
+        }
+        return null;
+      }
+      return elemClass.cast(elem);
+    }
+
+    private static byte[] coerceBytes(Object val) {
+      if (val instanceof byte[]) {
+        return (byte[]) val;
+      }
+      if (val instanceof ByteBuffer) {
+        ByteBuffer bb = (ByteBuffer) val;
+        if (bb.hasArray()) {
+          int offset = bb.arrayOffset();
+          return Arrays.copyOfRange(bb.array(), offset + bb.position(), offset + bb.limit());
+        }
+        ByteBuffer slice = bb.slice();
+        byte[] bytes = new byte[slice.remaining()];
+        slice.get(bytes);
+        return bytes;
+      }
+      return (byte[]) val;
+    }
+
+    private static IllegalArgumentException nonNullableFieldError(Schema outputSchema, int index) {
+      return new IllegalArgumentException(
+          String.format("Field %s is not nullable", outputSchema.getField(index).getName()));
     }
   }
 }

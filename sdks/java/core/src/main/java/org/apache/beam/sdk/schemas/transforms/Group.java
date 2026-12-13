@@ -23,6 +23,7 @@ import java.io.Serializable;
 import java.util.List;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
+import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -43,6 +44,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -682,21 +684,92 @@ public class Group {
     }
 
     class ToKV extends PTransform<PCollection<InputT>, PCollection<KV<Row, Row>>> {
-      private RowSelector rowSelector;
-
       @Override
       public PCollection<KV<Row, Row>> expand(PCollection<InputT> input) {
         Schema schema = input.getSchema();
         FieldAccessDescriptor resolved = getFieldAccessDescriptor().resolve(schema);
-        rowSelector = new RowSelectorContainer(schema, resolved, true);
         Schema keySchema = getKeySchema(schema);
+        int @Nullable [] directKeyFieldIds = tryResolveTopLevelFieldIds(schema, resolved);
+        SerializableFunction<Row, Row> keyFn;
+        if (directKeyFieldIds != null) {
+          keyFn = new DirectKeyExtractor(keySchema, directKeyFieldIds);
+        } else {
+          RowSelector selector = new RowSelectorContainer(schema, resolved, true);
+          keyFn = selector::select;
+        }
 
         return input
             .apply("toRow", Convert.toRows())
-            .apply(
-                "selectKeys",
-                WithKeys.of((Row e) -> rowSelector.select(e)).withKeyType(TypeDescriptors.rows()))
+            .apply("selectKeys", WithKeys.of(keyFn).withKeyType(TypeDescriptors.rows()))
             .setCoder(KvCoder.of(SchemaCoder.of(keySchema), SchemaCoder.of(schema)));
+      }
+    }
+
+    private static int @Nullable [] tryResolveTopLevelFieldIds(
+        Schema inputSchema, FieldAccessDescriptor resolved) {
+      if (resolved.getAllFields() || !resolved.getNestedFieldsAccessed().isEmpty()) {
+        return null;
+      }
+      List<FieldDescriptor> fields = resolved.getFieldsAccessed();
+      int n = fields.size();
+      int[] ids = new int[n];
+      int schemaFieldCount = inputSchema.getFieldCount();
+      for (int i = 0; i < n; i++) {
+        FieldDescriptor fd = fields.get(i);
+        Integer id = fd.getFieldId();
+        if (!fd.getQualifiers().isEmpty() || id == null || id < 0 || id >= schemaFieldCount) {
+          return null;
+        }
+        ids[i] = id;
+      }
+      return ids;
+    }
+
+    /** Fast top-level key extractor avoiding ByteBuddy RowSelector and Row.Builder overhead. */
+    private static final class DirectKeyExtractor implements SerializableFunction<Row, Row> {
+      private final Schema keySchema;
+      private final int[] fieldIds;
+      private final int maxFieldId;
+
+      DirectKeyExtractor(Schema keySchema, int[] fieldIds) {
+        this.keySchema = keySchema;
+        this.fieldIds = fieldIds;
+        int max = -1;
+        for (int id : fieldIds) {
+          if (id > max) {
+            max = id;
+          }
+        }
+        this.maxFieldId = max;
+      }
+
+      @Override
+      public Row apply(Row input) {
+        int n = fieldIds.length;
+        if (input == null) {
+          return Row.attachValues(keySchema, new @Nullable Object[n]);
+        }
+        if (input instanceof RowWithStorage) {
+          @Nullable Object[] raw = ((RowWithStorage) input).getRawArray();
+          if (raw.length > maxFieldId) {
+            if (n == 1) {
+              return Row.attachValues(keySchema, new @Nullable Object[] {raw[fieldIds[0]]});
+            }
+            @Nullable Object[] values = new @Nullable Object[n];
+            for (int i = 0; i < n; i++) {
+              values[i] = raw[fieldIds[i]];
+            }
+            return Row.attachValues(keySchema, values);
+          }
+        }
+        if (n == 1) {
+          return Row.attachValues(keySchema, new @Nullable Object[] {input.getValue(fieldIds[0])});
+        }
+        @Nullable Object[] values = new @Nullable Object[n];
+        for (int i = 0; i < n; i++) {
+          values[i] = input.getValue(fieldIds[i]);
+        }
+        return Row.attachValues(keySchema, values);
       }
     }
 
@@ -1271,20 +1344,18 @@ public class Group {
     PTransform<PCollection<KV<Row, Row>>, PCollection<KV<Row, Row>>> getCombineTransform(
         Schema schema) {
       SchemaAggregateFn.Inner fn = getSchemaAggregateFn().withSchema(schema);
-      Combine.PerKey<Row, Row, Row> combine =
-          getFewKeys() ? Combine.fewKeys(fn) : Combine.perKey(fn);
       @Nullable Fanout fanout = getFanout();
       if (fanout != null) {
         switch (fanout.getKind()) {
           case NUMBER:
-            return combine.withHotKeyFanout(fanout.getNumber());
+            return Combine.<Row, Row, Row>perKey(fn).withHotKeyFanout(fanout.getNumber());
           case FUNCTION:
-            return combine.withHotKeyFanout(fanout.getFunction());
+            return Combine.<Row, Row, Row>perKey(fn).withHotKeyFanout(fanout.getFunction());
           default:
             throw new RuntimeException("Unexpected kind: " + fanout.getKind());
         }
       }
-      return combine;
+      return getFewKeys() ? Combine.fewKeys(fn) : Combine.perKey(fn);
     }
 
     @Override

@@ -19,21 +19,26 @@ package org.apache.beam.sdk.schemas.transforms;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
@@ -41,9 +46,13 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
+import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
+import org.apache.beam.sdk.schemas.utils.SelectHelpers;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
 import org.apache.beam.sdk.transforms.Max;
+import org.apache.beam.sdk.transforms.Min;
+import org.apache.beam.sdk.transforms.Sample;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.SerializableUtils;
@@ -55,7 +64,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Runner-less unit tests for {@link SchemaAggregateFn} and {@link Group} combine construction. */
+/** Runner-less unit tests for {@link SchemaAggregateFn}. */
 @RunWith(JUnit4.class)
 public class SchemaAggregateFnTest {
 
@@ -63,38 +72,35 @@ public class SchemaAggregateFnTest {
       extends CombineFn<@Nullable T, List<@Nullable T>, @Nullable T> {
     @Override
     public List<@Nullable T> createAccumulator() {
-      return new ArrayList<>(Collections.singletonList((T) null));
+      return new ArrayList<>();
     }
 
     @Override
     public List<@Nullable T> addInput(List<@Nullable T> acc, @Nullable T input) {
-      acc.set(0, input);
+      acc.add(input);
       return acc;
     }
 
     @Override
     public List<@Nullable T> mergeAccumulators(Iterable<List<@Nullable T>> accs) {
-      List<@Nullable T> merged = createAccumulator();
+      List<@Nullable T> merged = new ArrayList<>();
       for (List<@Nullable T> a : accs) {
-        if (a.get(0) != null) {
-          merged.set(0, a.get(0));
-        }
+        merged.addAll(a);
       }
       return merged;
     }
 
     @Override
     public @Nullable T extractOutput(List<@Nullable T> acc) {
-      return acc.get(0);
+      return acc.isEmpty() ? null : acc.get(acc.size() - 1);
     }
   }
 
-  private static final class ConstantOutputFn<OutT>
-      extends CombineFn<@Nullable Object, Integer, @Nullable OutT> {
-    private final @Nullable OutT output;
+  private static final class ConstantOutputFn<T> extends CombineFn<Object, Integer, T> {
+    private final T value;
 
-    ConstantOutputFn(@Nullable OutT output) {
-      this.output = output;
+    ConstantOutputFn(T value) {
+      this.value = value;
     }
 
     @Override
@@ -103,28 +109,29 @@ public class SchemaAggregateFnTest {
     }
 
     @Override
-    public Integer addInput(Integer acc, @Nullable Object input) {
+    public Integer addInput(Integer acc, Object input) {
       return acc + 1;
     }
 
     @Override
     public Integer mergeAccumulators(Iterable<Integer> accs) {
-      int total = 0;
+      int sum = 0;
       for (Integer a : accs) {
-        total += a;
+        sum += a;
       }
-      return total;
+      return sum;
     }
 
     @Override
-    public @Nullable OutT extractOutput(Integer acc) {
-      return output;
+    public T extractOutput(Integer acc) {
+      return value;
     }
   }
 
+  /** Logical type wrapping {@link Date} whose {@code toBaseType} can return null mid-chain. */
   private static final class NullableDateWrapperLogicalType
       implements LogicalType<String, LocalDate> {
-    private static final Date INNER = new Date();
+    private static final FieldType BASE_TYPE = FieldType.logicalType(new Date());
 
     @Override
     public String getIdentifier() {
@@ -132,18 +139,17 @@ public class SchemaAggregateFnTest {
     }
 
     @Override
-    public @Nullable FieldType getArgumentType() {
-      return null;
+    public FieldType getArgumentType() {
+      return FieldType.STRING;
     }
 
     @Override
     public FieldType getBaseType() {
-      return FieldType.logicalType(INNER);
+      return BASE_TYPE;
     }
 
     @Override
-    @SuppressWarnings("return")
-    public LocalDate toBaseType(String input) {
+    public @Nullable LocalDate toBaseType(String input) {
       return "NULL_BASE".equals(input) ? null : LocalDate.parse(input);
     }
 
@@ -216,12 +222,33 @@ public class SchemaAggregateFnTest {
     }
   }
 
-  @Test
-  @SuppressWarnings("unchecked")
-  public void testDirectTopLevelReuseLifecycleCoderAndImmutability() throws Exception {
-    Schema inputSchema = Schema.builder().addInt64Field("x").addInt64Field("y").build();
+  private static <T> List<T> nonRandomAccessList(List<T> delegate) {
+    return new AbstractSequentialList<T>() {
+      @Override
+      public ListIterator<T> listIterator(int index) {
+        return delegate.listIterator(index);
+      }
 
-    // Verify Inner.aggregateFields copies list and keeps base AutoValue immutable.
+      @Override
+      public int size() {
+        return delegate.size();
+      }
+    };
+  }
+
+  private static SchemaAggregateFn.Inner singleOutputFn(
+      Schema inSchema, Object outputValue, Field outputField) {
+    return SchemaAggregateFn.create()
+        .aggregateFields(
+            FieldAccessDescriptor.withFieldNames("k"),
+            false,
+            new ConstantOutputFn<>(outputValue),
+            outputField)
+        .withSchema(inSchema);
+  }
+
+  @Test
+  public void testAggregateFieldsKeepsAutoValueImmutable() {
     SchemaAggregateFn.Inner base =
         SchemaAggregateFn.create()
             .aggregateFields(
@@ -237,48 +264,196 @@ public class SchemaAggregateFnTest {
     assertEquals(1, base.getFieldAggregations().size());
     assertEquals(2, branchA.getFieldAggregations().size());
     assertEquals(3, branchB.getFieldAggregations().size());
+  }
 
-    // Without reuse (hasReuse == false).
-    SchemaAggregateFn.Inner noReuse = SerializableUtils.clone(branchA.withSchema(inputSchema));
-    Object[] accNoReuse = noReuse.createAccumulator();
-    noReuse.addInput(accNoReuse, Row.withSchema(inputSchema).addValues(10L, 2L).build());
-    noReuse.addInput(accNoReuse, Row.withSchema(inputSchema).addValues(5L, 8L).build());
-    Row outNoReuse = noReuse.extractOutput(noReuse.compact(accNoReuse));
-    assertEquals(Long.valueOf(15L), outNoReuse.getInt64("sumX"));
-    assertEquals(Long.valueOf(10L), outNoReuse.getInt64("sumY"));
+  @Test
+  public void testDirectTopLevelAggregationsAndCoderLifecycle() throws Exception {
+    Schema inputSchema = Schema.builder().addInt64Field("x").addInt64Field("y").build();
 
-    // With reuse (hasReuse == true: x extracted once for sumX and maxX).
-    SchemaAggregateFn.Inner withReuse = SerializableUtils.clone(branchB.withSchema(inputSchema));
-    Object[] acc1 = withReuse.createAccumulator();
-    withReuse.addInput(acc1, Row.withSchema(inputSchema).addValues(3L, 1L).build());
-    withReuse.addInput(acc1, Row.withSchema(inputSchema).addValues(9L, 4L).build());
-    Object[] acc2 = withReuse.createAccumulator();
-    withReuse.addInput(acc2, Row.withSchema(inputSchema).addValues(6L, 5L).build());
+    // All top-level fields (including duplicate "x" across sumX/maxX) use directFieldIndices.
+    SchemaAggregateFn.Inner fn =
+        SerializableUtils.clone(
+            SchemaAggregateFn.create()
+                .aggregateFields(
+                    FieldAccessDescriptor.withFieldNames("x"), false, Sum.ofLongs(), "sumX")
+                .aggregateFields(
+                    FieldAccessDescriptor.withFieldNames("x"), false, Max.ofLongs(), "maxX")
+                .aggregateFields(
+                    FieldAccessDescriptor.withFieldNames("y"), false, Sum.ofLongs(), "sumY")
+                .withSchema(inputSchema));
+
+    Object[] acc1 = fn.createAccumulator();
+    fn.addInput(acc1, Row.withSchema(inputSchema).addValues(3L, 1L).build());
+    fn.addInput(acc1, Row.withSchema(inputSchema).addValues(9L, 4L).build());
+    Object[] acc2 = fn.createAccumulator();
+    fn.addInput(acc2, Row.withSchema(inputSchema).addValues(6L, 5L).build());
 
     Coder<Object[]> accCoder =
-        withReuse.getAccumulatorCoder(
-            CoderRegistry.createDefault(), org.apache.beam.sdk.schemas.SchemaCoder.of(inputSchema));
+        fn.getAccumulatorCoder(CoderRegistry.createDefault(), SchemaCoder.of(inputSchema));
     Object[] decodedAcc1 = CoderUtils.clone(accCoder, acc1);
-    Object[] merged = withReuse.mergeAccumulators(Arrays.asList(decodedAcc1, acc2));
-    Row out = withReuse.extractOutput(withReuse.compact(merged));
+    Object[] merged = fn.mergeAccumulators(Arrays.asList(decodedAcc1, acc2));
+    assertSame(decodedAcc1, merged);
+    Row out = fn.extractOutput(fn.compact(merged));
     assertEquals(Long.valueOf(18L), out.getInt64("sumX"));
     assertEquals(Long.valueOf(9L), out.getInt64("maxX"));
     assertEquals(Long.valueOf(10L), out.getInt64("sumY"));
 
     // Empty merge returns fresh accumulator.
-    Object[] emptyMerged = withReuse.mergeAccumulators(Collections.emptyList());
-    assertEquals(Long.valueOf(0L), withReuse.extractOutput(emptyMerged).getInt64("sumX"));
+    Object[] emptyMerged = fn.mergeAccumulators(Collections.emptyList());
+    assertEquals(Long.valueOf(0L), fn.extractOutput(emptyMerged).getInt64("sumX"));
+  }
 
-    // CoderPlaceholderExtractFn fails fast if invoked directly.
-    Row sampleRow = Row.withSchema(inputSchema).addValues(1L, 1L).build();
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testCoderPlaceholderFailsFast() {
+    Schema inputSchema = Schema.builder().addInt64Field("x").build();
+    SchemaAggregateFn.Inner fn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("x"), false, Sum.ofLongs(), "sumX")
+            .withSchema(inputSchema);
+    Row sampleRow = Row.withSchema(inputSchema).addValues(1L).build();
     assertThrows(
         UnsupportedOperationException.class,
-        () -> withReuse.getComposedCombineFn().addInput(withReuse.createAccumulator(), sampleRow));
+        () -> fn.getComposedCombineFn().addInput(fn.createAccumulator(), sampleRow));
+  }
+
+  @Test
+  public void testMixedExtractorReuseSingleAndMultiCacheSlots() {
+    Schema nested = Schema.builder().addInt64Field("v").addInt64Field("w").build();
+    Schema root = Schema.builder().addInt64Field("top").addRowField("n", nested).build();
+
+    // 1 reused nested path (cacheCount == 1) + 1 uncached top-level field.
+    SchemaAggregateFn.Inner singleCache =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("top"), false, Sum.ofLongs(), "sumTop")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.v"), false, Sum.ofLongs(), "sumV")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.v"), false, Max.ofLongs(), "maxV")
+            .withSchema(root);
+
+    Object[] acc1 = singleCache.createAccumulator();
+    singleCache.addInput(
+        acc1,
+        Row.withSchema(root)
+            .addValues(1L, Row.withSchema(nested).addValues(10L, 2L).build())
+            .build());
+    singleCache.addInput(
+        acc1,
+        Row.withSchema(root)
+            .addValues(2L, Row.withSchema(nested).addValues(30L, 4L).build())
+            .build());
+    Row out1 = singleCache.extractOutput(acc1);
+    assertEquals(Long.valueOf(3L), out1.getInt64("sumTop"));
+    assertEquals(Long.valueOf(40L), out1.getInt64("sumV"));
+    assertEquals(Long.valueOf(30L), out1.getInt64("maxV"));
+
+    // 2 reused nested paths (cacheCount == 2).
+    SchemaAggregateFn.Inner multiCache =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.v"), false, Sum.ofLongs(), "sumV")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.v"), false, Min.ofLongs(), "minV")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.w"), false, Sum.ofLongs(), "sumW")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("n.w"), false, Max.ofLongs(), "maxW")
+            .withSchema(root);
+
+    Object[] acc2 = multiCache.createAccumulator();
+    multiCache.addInput(
+        acc2,
+        Row.withSchema(root)
+            .addValues(0L, Row.withSchema(nested).addValues(10L, 5L).build())
+            .build());
+    multiCache.addInput(
+        acc2,
+        Row.withSchema(root)
+            .addValues(0L, Row.withSchema(nested).addValues(2L, 9L).build())
+            .build());
+    Row out2 = multiCache.extractOutput(acc2);
+    assertEquals(Long.valueOf(12L), out2.getInt64("sumV"));
+    assertEquals(Long.valueOf(2L), out2.getInt64("minV"));
+    assertEquals(Long.valueOf(14L), out2.getInt64("sumW"));
+    assertEquals(Long.valueOf(9L), out2.getInt64("maxW"));
+  }
+
+  @Test
+  public void testExtractionKeyRespectsNestedFieldOrder() {
+    Schema subA = Schema.builder().addInt64Field("x").build();
+    Schema subB = Schema.builder().addInt64Field("y").build();
+    Schema root =
+        Schema.builder()
+            .addInt64Field("p")
+            .addInt64Field("q")
+            .addRowField("a", subA)
+            .addRowField("b", subB)
+            .build();
+
+    // FieldAccessDescriptor.equals ignores nestedFieldsAccessed insertion order, so ExtractionKey
+    // distinguishes them via inputSubSchema.
+    FieldAccessDescriptor abNested =
+        FieldAccessDescriptor.withFieldNames("a.x", "b.y").resolve(root);
+    FieldAccessDescriptor baNested =
+        FieldAccessDescriptor.withFieldNames("b.y", "a.x").resolve(root);
+    assertEquals(abNested, baNested);
+    Schema abSubSchema = SelectHelpers.getOutputSchema(root, abNested);
+    Schema baSubSchema = SelectHelpers.getOutputSchema(root, baNested);
+    assertNotEquals(
+        new SchemaAggregateFn.Inner.ExtractionKey(abNested, false, abSubSchema),
+        new SchemaAggregateFn.Inner.ExtractionKey(baNested, false, baSubSchema));
+
+    CombineFn<Row, Long, Long> firstFieldValue =
+        new CombineFn<Row, Long, Long>() {
+          @Override
+          public Long createAccumulator() {
+            return 0L;
+          }
+
+          @Override
+          public Long addInput(Long acc, Row input) {
+            return input.getInt64(0);
+          }
+
+          @Override
+          public Long mergeAccumulators(Iterable<Long> accs) {
+            return accs.iterator().next();
+          }
+
+          @Override
+          public Long extractOutput(Long acc) {
+            return acc;
+          }
+        };
+
+    SchemaAggregateFn.Inner fn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("p", "q"), false, firstFieldValue, "pqFirst")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("q", "p"), false, firstFieldValue, "qpFirst")
+            .withSchema(root);
+
+    Row row =
+        Row.withSchema(root)
+            .addValues(
+                11L,
+                22L,
+                Row.withSchema(subA).addValues(1L).build(),
+                Row.withSchema(subB).addValues(2L).build())
+            .build();
+    Object[] acc = fn.createAccumulator();
+    fn.addInput(acc, row);
+    Row out = fn.extractOutput(acc);
+    assertEquals(Long.valueOf(11L), out.getInt64("pqFirst"));
+    assertEquals(Long.valueOf(22L), out.getInt64("qpFirst"));
   }
 
   @Test
   public void testDirectPathDeepNestedNullAndLogicalUnwrapChain() {
-    // 6-level nesting resizes buf in tryResolveDirectPath on both nested node and leaf (5-level).
     Schema s5 = Schema.builder().addNullableField("v", FieldType.INT64).build();
     Schema s4 =
         Schema.builder()
@@ -354,7 +529,7 @@ public class SchemaAggregateFnTest {
   }
 
   @Test
-  public void testSelectorSingleAndMultiExtractors() {
+  public void testSelectorSingleMultiAndMapQualifierExtractors() {
     Schema itemSchema = Schema.builder().addInt64Field("v").build();
     Schema wrappedDateSchema = Schema.builder().addLogicalTypeField("d", new Date()).build();
     Schema inputSchema =
@@ -362,8 +537,40 @@ public class SchemaAggregateFnTest {
             .addInt64Field("a")
             .addInt64Field("b")
             .addArrayField("items", FieldType.row(itemSchema))
+            .addMapField("itemMap", FieldType.STRING, FieldType.row(itemSchema))
             .addRowField("wrapDate", wrappedDateSchema)
             .build();
+
+    CombineFn<Map<String, Long>, Long, Long> sumMapValues =
+        new CombineFn<Map<String, Long>, Long, Long>() {
+          @Override
+          public Long createAccumulator() {
+            return 0L;
+          }
+
+          @Override
+          public Long addInput(Long acc, Map<String, Long> input) {
+            long s = acc;
+            for (Long v : input.values()) {
+              s += v;
+            }
+            return s;
+          }
+
+          @Override
+          public Long mergeAccumulators(Iterable<Long> accs) {
+            long s = 0L;
+            for (Long a : accs) {
+              s += a;
+            }
+            return s;
+          }
+
+          @Override
+          public Long extractOutput(Long acc) {
+            return acc;
+          }
+        };
 
     SchemaAggregateFn.Inner fn =
         SchemaAggregateFn.create()
@@ -373,6 +580,12 @@ public class SchemaAggregateFnTest {
                 false,
                 new SumLongListFn(),
                 Field.of("itemsSum", FieldType.INT64))
+            // Map nested qualifier -> SelectorSingleExtractor without flattening.
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("itemMap.v"),
+                false,
+                sumMapValues,
+                Field.of("mapSum", FieldType.INT64))
             // Single-field nested ROW -> SelectorSingleExtractor with flattening + unwrapChain.
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("wrapDate"),
@@ -396,16 +609,18 @@ public class SchemaAggregateFnTest {
                 Arrays.asList(
                     Row.withSchema(itemSchema).addValues(10L).build(),
                     Row.withSchema(itemSchema).addValues(20L).build()),
+                Collections.singletonMap("k1", Row.withSchema(itemSchema).addValues(15L).build()),
                 Row.withSchema(wrappedDateSchema).addValues(d).build())
             .build();
     Object[] acc = fn.createAccumulator();
     fn.addInput(acc, row);
     Row out = fn.extractOutput(acc);
     assertEquals(Long.valueOf(30L), out.getInt64("itemsSum"));
+    assertEquals(Long.valueOf(15L), out.getInt64("mapSum"));
     assertEquals(Long.valueOf(d.toEpochDay()), out.getInt64("flatEpoch"));
     assertEquals(Long.valueOf(10L), out.getInt64("abSum"));
 
-    // FieldAccessDescriptor.withAllFields() on single-field schema hits cur.getAllFields().
+    // FieldAccessDescriptor.withAllFields() routes through SelectorMultiExtractor.
     Schema singleSchema = Schema.builder().addInt64Field("only").build();
     SchemaAggregateFn.Inner allFn =
         SchemaAggregateFn.create()
@@ -424,11 +639,16 @@ public class SchemaAggregateFnTest {
   public void testFastOutputCoercionsAndValidation() {
     Schema inSchema = Schema.builder().addInt32Field("k").build();
     Schema nestedSchema = Schema.builder().addStringField("s").build();
+    Row nestedRow = Row.withSchema(nestedSchema).addValues("n").build();
     Instant inst = Instant.ofEpochMilli(1000L);
     DateTime dt = new DateTime(2000L);
+    LocalDate dateVal = LocalDate.of(2026, 1, 2);
     byte[] rawBytes = "abc".getBytes(StandardCharsets.UTF_8);
-    ByteBuffer bb = ByteBuffer.wrap("xyz".getBytes(StandardCharsets.UTF_8));
+    ByteBuffer offsetHeapBuf = ByteBuffer.wrap("__xyz__".getBytes(StandardCharsets.UTF_8), 2, 3);
+    ByteBuffer readOnlyBuf =
+        ByteBuffer.wrap("ro!".getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer();
     Set<String> nonListIterable = new LinkedHashSet<>(Arrays.asList("p", "q"));
+    List<String> seqList = nonRandomAccessList(Arrays.asList("s1", "s2"));
 
     SchemaAggregateFn.Inner fn =
         SchemaAggregateFn.create()
@@ -480,8 +700,13 @@ public class SchemaAggregateFnTest {
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("k"),
                 false,
-                new ConstantOutputFn<>(Row.withSchema(nestedSchema).addValues("n").build()),
+                new ConstantOutputFn<>(nestedRow),
                 Field.of("fRow", FieldType.row(nestedSchema)))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(dateVal),
+                Field.of("fLogical", FieldType.logicalType(new Date())))
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("k"),
                 false,
@@ -500,13 +725,23 @@ public class SchemaAggregateFnTest {
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("k"),
                 false,
-                new ConstantOutputFn<>(bb),
-                Field.of("fBuf", FieldType.BYTES))
+                new ConstantOutputFn<>(offsetHeapBuf),
+                Field.of("fBufOffset", FieldType.BYTES))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(readOnlyBuf),
+                Field.of("fBufReadOnly", FieldType.BYTES))
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("k"),
                 false,
                 new ConstantOutputFn<>(Arrays.asList("a", "b")),
                 Field.of("fList", FieldType.array(FieldType.STRING)))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(seqList),
+                Field.of("fSeqList", FieldType.array(FieldType.STRING)))
             .aggregateFields(
                 FieldAccessDescriptor.withFieldNames("k"),
                 false,
@@ -525,115 +760,221 @@ public class SchemaAggregateFnTest {
             .withSchema(inSchema);
 
     Row out = fn.extractOutput(fn.createAccumulator());
+    assertEquals(Byte.valueOf((byte) 1), out.getByte("fByte"));
+    assertEquals(Short.valueOf((short) 2), out.getInt16("fInt16"));
+    assertEquals(Integer.valueOf(3), out.getInt32("fInt32"));
+    assertEquals(Long.valueOf(4L), out.getInt64("fInt64"));
+    assertEquals(Float.valueOf(1.5f), out.getFloat("fFloat"));
+    assertEquals(Double.valueOf(2.5d), out.getDouble("fDouble"));
+    assertEquals(Boolean.TRUE, out.getBoolean("fBool"));
+    assertEquals("hi", out.getString("fStr"));
+    assertEquals(BigDecimal.TEN, out.getDecimal("fDec"));
+    assertEquals(nestedRow, out.getRow("fRow"));
+    assertEquals(dateVal, out.getLogicalTypeValue("fLogical", LocalDate.class));
     assertEquals(inst, out.getDateTime("fInst").toInstant());
     assertEquals(dt.toInstant(), out.getDateTime("fDt").toInstant());
     assertArrayEquals(rawBytes, out.getBytes("fBytes"));
-    assertArrayEquals("xyz".getBytes(StandardCharsets.UTF_8), out.getBytes("fBuf"));
+    assertArrayEquals("xyz".getBytes(StandardCharsets.UTF_8), out.getBytes("fBufOffset"));
+    assertArrayEquals("ro!".getBytes(StandardCharsets.UTF_8), out.getBytes("fBufReadOnly"));
     assertEquals(Arrays.asList("a", "b"), new ArrayList<>(out.getArray("fList")));
+    assertEquals(Arrays.asList("s1", "s2"), new ArrayList<>(out.getArray("fSeqList")));
     assertEquals(Arrays.asList("p", "q"), new ArrayList<>(out.getArray("fSetAsArr")));
     assertEquals(Arrays.asList("a", null), new ArrayList<>(out.getArray("fNullableElemArr")));
     assertNull(out.getString("fNull"));
 
     // Non-nullable null output throws IllegalArgumentException.
     SchemaAggregateFn.Inner nonNullFail =
-        SchemaAggregateFn.create()
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<String>(null),
-                Field.of("req", FieldType.STRING))
-            .withSchema(inSchema);
+        singleOutputFn(inSchema, null, Field.of("req", FieldType.STRING));
     assertThrows(
         IllegalArgumentException.class,
         () -> nonNullFail.extractOutput(nonNullFail.createAccumulator()));
 
     // Non-nullable array element with null throws IllegalArgumentException.
     SchemaAggregateFn.Inner nullElemFail =
-        SchemaAggregateFn.create()
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Arrays.asList("ok", null)),
-                Field.of("arr", FieldType.array(FieldType.STRING)))
-            .withSchema(inSchema);
+        singleOutputFn(
+            inSchema,
+            Arrays.asList("ok", null),
+            Field.of("arr", FieldType.array(FieldType.STRING)));
     assertThrows(
         IllegalArgumentException.class,
         () -> nullElemFail.extractOutput(nullElemFail.createAccumulator()));
   }
 
   @Test
-  public void testFullRowBuilderFallbackOutputTypes() {
+  public void testFastOutputDefensivelyCopiesMutableAccumulatorList() {
+    Schema inSchema = Schema.builder().addStringField("v").build();
+    SchemaAggregateFn.Inner fn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("v"),
+                false,
+                Sample.anyCombineFn(10),
+                Field.of("samples", FieldType.array(FieldType.STRING)))
+            .withSchema(inSchema);
+
+    Object[] acc = fn.createAccumulator();
+    fn.addInput(acc, Row.withSchema(inSchema).addValues("a").build());
+    Row pane1 = fn.extractOutput(acc);
+    assertEquals(Collections.singletonList("a"), new ArrayList<>(pane1.getArray("samples")));
+
+    // Mutating the live accumulator afterwards (as in accumulating streaming panes) must not
+    // mutate previously emitted Rows.
+    fn.addInput(acc, Row.withSchema(inSchema).addValues("b").build());
+    assertEquals(Collections.singletonList("a"), new ArrayList<>(pane1.getArray("samples")));
+    Row pane2 = fn.extractOutput(acc);
+    assertEquals(Arrays.asList("a", "b"), new ArrayList<>(pane2.getArray("samples")));
+  }
+
+  @Test
+  public void testFastOutputRejectsWrongRuntimeTypes() {
+    Schema inSchema = Schema.builder().addInt32Field("k").build();
+
+    // Wrong DIRECT type: Long returned for INT32 output field.
+    SchemaAggregateFn.Inner wrongDirect =
+        singleOutputFn(inSchema, 10L, Field.of("badInt", FieldType.INT32));
+    assertThrows(
+        ClassCastException.class, () -> wrongDirect.extractOutput(wrongDirect.createAccumulator()));
+
+    // Wrong BYTES type: String returned for BYTES output field.
+    SchemaAggregateFn.Inner wrongBytes =
+        singleOutputFn(inSchema, "not-bytes", Field.of("badBytes", FieldType.BYTES));
+    assertThrows(
+        ClassCastException.class, () -> wrongBytes.extractOutput(wrongBytes.createAccumulator()));
+
+    // Wrong ARRAY element type: List<Long> returned for ARRAY<INT32> output field.
+    SchemaAggregateFn.Inner wrongArrayElem =
+        singleOutputFn(
+            inSchema,
+            Collections.singletonList(10L),
+            Field.of("badArr", FieldType.array(FieldType.INT32)));
+    assertThrows(
+        ClassCastException.class,
+        () -> wrongArrayElem.extractOutput(wrongArrayElem.createAccumulator()));
+  }
+
+  @Test
+  public void testFullRowBuilderFallbackOutputTypesIndependently() {
     Schema inSchema = Schema.builder().addInt32Field("k").build();
     Schema rowElem = Schema.builder().addStringField("s").build();
     LocalDate d = LocalDate.of(2026, 1, 2);
     Map<String, Integer> mapVal = Collections.singletonMap("a", 1);
 
-    SchemaAggregateFn.Inner fn =
-        SchemaAggregateFn.create()
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(mapVal),
+    // Each fallback type is verified independently so no earlier field masks a later one.
+    Row mapOut =
+        singleOutputFn(
+                inSchema,
+                mapVal,
                 Field.of("fMap", FieldType.map(FieldType.STRING, FieldType.INT32)))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(d),
-                Field.of("fLogical", FieldType.logicalType(new Date())))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList("x")),
+            .extractOutput(new Object[] {0});
+    assertEquals(mapVal, mapOut.getMap("fMap"));
+
+    Row iterOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList("x"),
                 Field.of("fIter", FieldType.iterable(FieldType.STRING)))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList(Instant.ofEpochMilli(10L))),
+            .extractOutput(new Object[] {0});
+    assertEquals("x", iterOut.getIterable("fIter").iterator().next());
+
+    // ARRAY<DATETIME> with uncoerced Joda DateTime proves Row.Builder coercion ran.
+    DateTime dt = new DateTime(10L);
+    Row arrDtOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(dt),
                 Field.of("fArrDt", FieldType.array(FieldType.DATETIME)))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList(new byte[] {1})),
+            .extractOutput(new Object[] {0});
+    assertEquals(
+        Collections.singletonList(dt.toInstant()), new ArrayList<>(arrDtOut.getArray("fArrDt")));
+
+    // ARRAY<BYTES> with uncoerced ByteBuffer proves Row.Builder coercion ran.
+    byte[] raw = new byte[] {1, 2};
+    Row arrBytesOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(ByteBuffer.wrap(raw)),
                 Field.of("fArrBytes", FieldType.array(FieldType.BYTES)))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(
-                    Collections.singletonList(Row.withSchema(rowElem).addValues("r").build())),
+            .extractOutput(new Object[] {0});
+    assertArrayEquals(raw, (byte[]) arrBytesOut.getArray("fArrBytes").iterator().next());
+
+    Row nested = Row.withSchema(rowElem).addValues("r").build();
+    Row arrRowOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(nested),
                 Field.of("fArrRow", FieldType.array(FieldType.row(rowElem))))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList(d)),
+            .extractOutput(new Object[] {0});
+    assertEquals(Collections.singletonList(nested), new ArrayList<>(arrRowOut.getArray("fArrRow")));
+
+    Row arrLogicalOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(d),
                 Field.of("fArrLogical", FieldType.array(FieldType.logicalType(new Date()))))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList(Collections.singletonList("z"))),
+            .extractOutput(new Object[] {0});
+    assertEquals(
+        Collections.singletonList(d), new ArrayList<>(arrLogicalOut.getArray("fArrLogical")));
+
+    Row arrArrOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(Collections.singletonList("z")),
                 Field.of("fArrArr", FieldType.array(FieldType.array(FieldType.STRING))))
-            .aggregateFields(
-                FieldAccessDescriptor.withFieldNames("k"),
-                false,
-                new ConstantOutputFn<>(Collections.singletonList(mapVal)),
+            .extractOutput(new Object[] {0});
+    assertEquals(
+        Collections.singletonList(Collections.singletonList("z")),
+        new ArrayList<>(arrArrOut.getArray("fArrArr")));
+
+    Row arrMapOut =
+        singleOutputFn(
+                inSchema,
+                Collections.singletonList(mapVal),
                 Field.of(
                     "fArrMap", FieldType.array(FieldType.map(FieldType.STRING, FieldType.INT32))))
-            .withSchema(inSchema);
-
-    Row out = fn.extractOutput(fn.createAccumulator());
-    assertEquals(mapVal, out.getMap("fMap"));
-    assertEquals(d, out.getLogicalTypeValue("fLogical", LocalDate.class));
-    assertEquals("x", out.getIterable("fIter").iterator().next());
+            .extractOutput(new Object[] {0});
+    assertEquals(Collections.singletonList(mapVal), new ArrayList<>(arrMapOut.getArray("fArrMap")));
   }
 
   @Test
-  public void testGroupGetCombineTransformFewKeysAndFanout() {
-    Schema schema = Schema.builder().addStringField("k").addInt64Field("v").build();
-    Group.CombineFieldsByFields<Row> base =
-        Group.<Row>byFieldNames("k").aggregateField("v", Sum.ofLongs(), "total");
+  public void testMergeAccumulatorsSinglePassChunkingAndEmpty() {
+    Schema inputSchema = Schema.builder().addInt64Field("x").addInt64Field("y").build();
+    SchemaAggregateFn.Inner fn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("x"), false, Sum.ofLongs(), "sumX")
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("y"), false, Max.ofLongs(), "maxY")
+            .withSchema(inputSchema);
 
-    assertNotNull(base.getCombineTransform(schema));
-    assertNotNull(base.withPrecombining(true).getCombineTransform(schema));
-    assertNotNull(base.withHotKeyFanout(4).getCombineTransform(schema));
-    assertNotNull(base.withPrecombining(true).withHotKeyFanout(r -> 4).getCombineTransform(schema));
+    // 150 accumulators (> MERGE_CHUNK_SIZE=64) in a non-RandomAccess Iterable counting passes.
+    List<Object[]> backing = new ArrayList<>(150);
+    long expectedSumX = 0;
+    for (int i = 1; i <= 150; i++) {
+      Object[] acc = fn.createAccumulator();
+      fn.addInput(acc, Row.withSchema(inputSchema).addValues((long) i, (long) (i * 2)).build());
+      backing.add(acc);
+      expectedSumX += i;
+    }
+
+    AtomicInteger iteratorCalls = new AtomicInteger();
+    Iterable<Object[]> singlePassIterable =
+        new Iterable<Object[]>() {
+          @Override
+          public Iterator<Object[]> iterator() {
+            iteratorCalls.incrementAndGet();
+            return backing.iterator();
+          }
+        };
+
+    Object[] merged = fn.mergeAccumulators(singlePassIterable);
+    assertEquals(1, iteratorCalls.get());
+    Row out = fn.extractOutput(merged);
+    assertEquals(Long.valueOf(expectedSumX), out.getInt64("sumX"));
+    assertEquals(Long.valueOf(300L), out.getInt64("maxY"));
+
+    // Empty non-RandomAccess iterable returns fresh accumulator.
+    Iterable<Object[]> emptyNonList = Collections::emptyIterator;
+    Row emptyOut = fn.extractOutput(fn.mergeAccumulators(emptyNonList));
+    assertEquals(Long.valueOf(0L), emptyOut.getInt64("sumX"));
   }
 }

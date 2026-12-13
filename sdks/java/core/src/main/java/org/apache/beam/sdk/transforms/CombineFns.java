@@ -24,7 +24,6 @@ import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -164,6 +163,8 @@ public class CombineFns {
    * <p>See {@link #compose()} for details.
    */
   public static class CoCombineResult implements Serializable {
+    // Preserves Java serialization / SerializableCoder compatibility across Beam versions.
+    private static final long serialVersionUID = -9079187514282743533L;
 
     private enum NullValue {
       INSTANCE
@@ -183,20 +184,22 @@ public class CombineFns {
       ImmutableMap.Builder<TupleTag<?>, Object> builder =
           ImmutableMap.builderWithExpectedSize(valuesMap.size());
       for (Entry<TupleTag<?>, Object> entry : valuesMap.entrySet()) {
-        if (entry.getValue() != null) {
-          builder.put(entry);
-        } else {
-          builder.put(entry.getKey(), NullValue.INSTANCE);
-        }
+        builder.put(entry.getKey(), sentinelForNull(entry.getValue()));
       }
       this.valuesMap = builder.build();
     }
 
-    private CoCombineResult(ImmutableMap<TupleTag<?>, Object> valuesMap) {
-      this.valuesMap = valuesMap;
+    private CoCombineResult(ImmutableMap<TupleTag<?>, Object> encodedValuesMap, Void unused) {
+      this.valuesMap = encodedValuesMap;
     }
 
-    static Object sentinelForNull(@Nullable Object value) {
+    /** Creates a {@link CoCombineResult} from an already sentinel-encoded {@link ImmutableMap}. */
+    private static CoCombineResult fromEncodedValues(
+        ImmutableMap<TupleTag<?>, Object> encodedValuesMap) {
+      return new CoCombineResult(encodedValuesMap, null);
+    }
+
+    private static Object sentinelForNull(@Nullable Object value) {
       return value != null ? value : NullValue.INSTANCE;
     }
 
@@ -419,7 +422,7 @@ public class CombineFns {
         Object value = combineFns.get(i).extractOutput(accumulator[i]);
         builder.put(outputTags.get(i), CoCombineResult.sentinelForNull(value));
       }
-      return new CoCombineResult(builder.build());
+      return CoCombineResult.fromEncodedValues(builder.build());
     }
 
     @Override
@@ -588,12 +591,13 @@ public class CombineFns {
 
     @Override
     public CoCombineResult extractOutput(Object[] accumulator, CombineWithContext.Context c) {
-      Map<TupleTag<?>, Object> valuesMap = Maps.newHashMap();
+      ImmutableMap.Builder<TupleTag<?>, Object> builder =
+          ImmutableMap.builderWithExpectedSize(combineFnCount);
       for (int i = 0; i < combineFnCount; ++i) {
-        valuesMap.put(
-            outputTags.get(i), combineFnWithContexts.get(i).extractOutput(accumulator[i], c));
+        Object value = combineFnWithContexts.get(i).extractOutput(accumulator[i], c);
+        builder.put(outputTags.get(i), CoCombineResult.sentinelForNull(value));
       }
-      return new CoCombineResult(valuesMap);
+      return CoCombineResult.fromEncodedValues(builder.build());
     }
 
     @Override
