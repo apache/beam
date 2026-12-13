@@ -1,7 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "no-matching-label": "shunping"
+    "no-matching-label": "shunping",
+    "python": "shunping"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
