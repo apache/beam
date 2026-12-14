@@ -84,6 +84,11 @@ public class KeyedWorkItemCoder<K, ElemT> extends StructuredCoder<KeyedWorkItem<
 
   @Override
   public List<? extends Coder<?>> getCoderArguments() {
+    return ImmutableList.of(keyCoder, elemCoder);
+  }
+
+  @Override
+  public List<? extends Coder<?>> getComponents() {
     return ImmutableList.of(keyCoder, elemCoder, windowCoder);
   }
 

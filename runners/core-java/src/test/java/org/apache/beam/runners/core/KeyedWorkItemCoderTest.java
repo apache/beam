@@ -17,14 +17,22 @@
  */
 package org.apache.beam.runners.core;
 
+import static org.junit.Assert.assertEquals;
+
 import com.google.common.collect.ImmutableList;
+import java.util.List;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
+import org.apache.beam.sdk.coders.DelegateCoder;
+import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.values.CausedByDrain;
+import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.joda.time.Instant;
@@ -70,5 +78,42 @@ public class KeyedWorkItemCoderTest {
     CoderProperties.coderSerializable(
         KeyedWorkItemCoder.of(
             GlobalWindow.Coder.INSTANCE, GlobalWindow.Coder.INSTANCE, GlobalWindow.Coder.INSTANCE));
+  }
+
+  @Test
+  public void testCoderArgumentsMatchTypeParameters() {
+    KeyedWorkItemCoder<String, Integer> coder =
+        KeyedWorkItemCoder.of(StringUtf8Coder.of(), VarIntCoder.of(), GlobalWindow.Coder.INSTANCE);
+
+    assertEquals(
+        ImmutableList.of(StringUtf8Coder.of(), VarIntCoder.of()), coder.getCoderArguments());
+    assertEquals(
+        ImmutableList.of(StringUtf8Coder.of(), VarIntCoder.of(), GlobalWindow.Coder.INSTANCE),
+        coder.getComponents());
+  }
+
+  @Test
+  public void testRegistryInfersOutputCoderFromKeyedWorkItemCoder() throws Exception {
+    Coder<Unregistered> elemCoder =
+        DelegateCoder.of(StringUtf8Coder.of(), value -> value.text, Unregistered::new);
+    KeyedWorkItemCoder<String, Unregistered> inputCoder =
+        KeyedWorkItemCoder.of(StringUtf8Coder.of(), elemCoder, GlobalWindow.Coder.INSTANCE);
+
+    Coder<List<Unregistered>> outputCoder =
+        CoderRegistry.createDefault()
+            .getCoder(
+                new TypeDescriptor<List<Unregistered>>() {},
+                new TypeDescriptor<KeyedWorkItem<String, Unregistered>>() {},
+                inputCoder);
+
+    assertEquals(ListCoder.of(elemCoder), outputCoder);
+  }
+
+  private static class Unregistered {
+    private final String text;
+
+    private Unregistered(String text) {
+      this.text = text;
+    }
   }
 }
