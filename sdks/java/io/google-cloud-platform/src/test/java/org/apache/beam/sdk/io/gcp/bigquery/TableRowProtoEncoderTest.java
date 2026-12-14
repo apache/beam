@@ -906,5 +906,137 @@ public class TableRowProtoEncoderTest {
                 new TableCell().setV("trailing")));
     TableRow cellRow = new TableRow().setF(cells);
     assertParity(schema, cellRow, false, false, true, true, true, null, null);
+
+    // Also verify positional repeated STRUCT unknowns preserve per-element List<TableRow> entries
+    // rather than merging across elements.
+    com.google.cloud.bigquery.storage.v1.TableSchema protoSchema =
+        TableRowToStorageApiProto.schemaToProtoTableSchema(schema);
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(protoSchema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoSchema, false, false);
+    CompiledMessageSchema compiled = CompiledMessageSchema.compile(schema, schemaInfo, descriptor);
+    LazyUnknownFields lazyUnknown = new LazyUnknownFields();
+    TableRowProtoEncoder.encode(
+        compiled, cellRow, true, true, lazyUnknown, null, null, ErrorCollector.DONT_COLLECT);
+    assertNotNull(lazyUnknown.row);
+    @SuppressWarnings("unchecked")
+    List<TableRow> repUnknowns = (List<TableRow>) lazyUnknown.row.getF().get(1).getV();
+    assertEquals(3, repUnknowns.size());
+    assertTrue(repUnknowns.get(0).isEmpty());
+    assertEquals(new TableRow().set("extra", "u"), repUnknowns.get(1));
+    assertTrue(repUnknowns.get(2).isEmpty());
+    assertEquals("trailing", lazyUnknown.row.getF().get(2).getV());
+  }
+
+  @Test
+  public void testUnknownFieldsEdgeCaseParity() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                Arrays.asList(
+                    new TableFieldSchema().setName("foo").setType("STRING").setMode("NULLABLE"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setMode("NULLABLE")
+                        .setFields(
+                            Collections.singletonList(
+                                new TableFieldSchema()
+                                    .setName("a")
+                                    .setType("INT64")
+                                    .setMode("NULLABLE"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setType("RECORD")
+                        .setMode("REPEATED")
+                        .setFields(
+                            Arrays.asList(
+                                new TableFieldSchema()
+                                    .setName("k")
+                                    .setType("STRING")
+                                    .setMode("NULLABLE"),
+                                new TableFieldSchema()
+                                    .setName("inner_rep")
+                                    .setType("RECORD")
+                                    .setMode("REPEATED")
+                                    .setFields(
+                                        Collections.singletonList(
+                                            new TableFieldSchema()
+                                                .setName("x")
+                                                .setType("INT64")
+                                                .setMode("NULLABLE")))))));
+
+    // 1. Unknown "F" / "f" -> null at top level, nested single STRUCT, and repeated STRUCT.
+    LinkedHashMap<String, Object> nestedNullF = new LinkedHashMap<>();
+    nestedNullF.put("a", 7L);
+    nestedNullF.put("f", null);
+    LinkedHashMap<String, Object> repNullF = new LinkedHashMap<>();
+    repNullF.put("k", "v1");
+    repNullF.put("f", null);
+    TableRow nullFRow =
+        new TableRow()
+            .set("foo", "hello")
+            .set("F", null)
+            .set("nested", nestedNullF)
+            .set("repeated_nested", Collections.singletonList(repNullF));
+    assertParity(schema, nullFRow, false, false, true, true, true, null, null);
+
+    // 2. Clean positional row with STRUCT and REPEATED STRUCT produces no unknown fields.
+    TableRow cleanPositionalRow =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L)),
+                    new TableCell()
+                        .setV(Collections.singletonList(new TableRow().set("k", "v1")))));
+    assertParity(schema, cleanPositionalRow, false, false, true, true, true, null, null);
+
+    // 3. Clean positional STRUCT + clean repeated STRUCT alongside a trailing unknown cell.
+    TableRow cleanStructsTrailingRow =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L)),
+                    new TableCell().setV(Collections.singletonList(new TableRow().set("k", "v1"))),
+                    new TableCell().setV("trailing_extra")));
+    assertParity(schema, cleanStructsTrailingRow, false, false, true, true, true, null, null);
+
+    // 4. Clean nested positional STRUCT inside a map row alongside another unknown key.
+    TableRow cleanNestedPosInMap =
+        new TableRow()
+            .set("foo", "hello")
+            .set("nested", new TableRow().setF(Collections.singletonList(new TableCell().setV(7L))))
+            .set("top_unk", "u");
+    assertParity(schema, cleanNestedPosInMap, false, false, true, true, true, null, null);
+
+    // 5. Positional repeated STRUCT with overlapping unknown keys, 2-level nested repeated STRUCT,
+    // and a positional item carrying trailing unknowns.
+    TableRow nestedPosItem =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("v4"),
+                    new TableCell()
+                        .setV(
+                            Arrays.asList(
+                                new TableRow().set("x", 1L),
+                                new TableRow().set("x", 2L).set("deep_u", "d"))),
+                    new TableCell().setV("pos_extra")));
+    TableRow positionalRepeatedRow =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L)),
+                    new TableCell()
+                        .setV(
+                            Arrays.asList(
+                                new TableRow().set("k", "v1"),
+                                new TableRow().set("k", "v2").set("u1", "first"),
+                                new TableRow().set("k", "v3").set("u1", "second").set("u2", "o"),
+                                nestedPosItem))));
+    assertParity(schema, positionalRepeatedRow, false, false, true, true, true, null, null);
   }
 }

@@ -124,6 +124,7 @@ final class TableRowProtoEncoder {
     } catch (DuplicateCompositeKeyException e) {
       if (lazyUnknownOut != null) {
         lazyUnknownOut.row = null;
+        lazyUnknownOut.repeatedRows = null;
       }
       @Nullable DynamicMessage fallback =
           TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
@@ -219,19 +220,26 @@ final class TableRowProtoEncoder {
           (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
       try {
         if (lazyUnknownOut != null && field.kind == CompiledMessageSchema.FieldKind.STRUCT) {
-          @Nullable TableRow saved = lazyUnknownOut.row;
+          @Nullable TableRow savedRow = lazyUnknownOut.row;
+          @Nullable List<TableRow> savedRepeated = lazyUnknownOut.repeatedRows;
           lazyUnknownOut.row = null;
-          encodeFieldValue(
-              field,
-              writer,
-              cellValue,
-              ignoreUnknownValues,
-              allowMissingRequiredFields,
-              lazyUnknownOut,
-              null,
-              collectedExceptions);
-          @Nullable TableRow nestedUnknown = lazyUnknownOut.row;
-          lazyUnknownOut.row = saved;
+          lazyUnknownOut.repeatedRows = null;
+          @Nullable Object nestedUnknown;
+          try {
+            encodeFieldValue(
+                field,
+                writer,
+                cellValue,
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                lazyUnknownOut,
+                null,
+                collectedExceptions);
+            nestedUnknown = field.repeated ? lazyUnknownOut.repeatedRows : lazyUnknownOut.row;
+          } finally {
+            lazyUnknownOut.row = savedRow;
+            lazyUnknownOut.repeatedRows = savedRepeated;
+          }
           if (nestedUnknown != null) {
             if (lazyUnknownCells == null) {
               lazyUnknownCells = TableRowToStorageApiProto.allocateEmptyUnknownCells(cellsSize);
@@ -513,57 +521,64 @@ final class TableRowProtoEncoder {
       if (size == 0) {
         return;
       }
-      if (lazyUnknownOut != null
-          && parentUnknownKey != null
-          && field.kind == CompiledMessageSchema.FieldKind.STRUCT) {
+      if (lazyUnknownOut != null && field.kind == CompiledMessageSchema.FieldKind.STRUCT) {
         @Nullable TableRow savedParent = lazyUnknownOut.row;
+        @Nullable List<TableRow> savedRepeated = lazyUnknownOut.repeatedRows;
         @Nullable List<TableRow> repeatedUnknowns = null;
         int nonNullIndex = 0;
-        if (listValue instanceof RandomAccess) {
-          for (int i = 0; i < size; i++) {
-            @Nullable Object item = listValue.get(i);
-            if (item != null) {
-              repeatedUnknowns =
-                  encodeRepeatedStructItem(
-                      field,
-                      writer,
-                      item,
-                      size,
-                      nonNullIndex++,
-                      repeatedUnknowns,
-                      ignoreUnknownValues,
-                      allowMissingRequiredFields,
-                      lazyUnknownOut,
-                      collectedExceptions);
+        try {
+          if (listValue instanceof RandomAccess) {
+            for (int i = 0; i < size; i++) {
+              @Nullable Object item = listValue.get(i);
+              if (item != null) {
+                repeatedUnknowns =
+                    encodeRepeatedStructItem(
+                        field,
+                        writer,
+                        item,
+                        size,
+                        nonNullIndex++,
+                        repeatedUnknowns,
+                        ignoreUnknownValues,
+                        allowMissingRequiredFields,
+                        lazyUnknownOut,
+                        collectedExceptions);
+              }
             }
+          } else {
+            for (@Nullable Object item : listValue) {
+              if (item != null) {
+                repeatedUnknowns =
+                    encodeRepeatedStructItem(
+                        field,
+                        writer,
+                        item,
+                        size,
+                        nonNullIndex++,
+                        repeatedUnknowns,
+                        ignoreUnknownValues,
+                        allowMissingRequiredFields,
+                        lazyUnknownOut,
+                        collectedExceptions);
+              }
+            }
+          }
+        } finally {
+          lazyUnknownOut.row = savedParent;
+          lazyUnknownOut.repeatedRows = savedRepeated;
+        }
+        if (parentUnknownKey != null) {
+          if (repeatedUnknowns != null) {
+            TableRow parentRow = lazyUnknownOut.row;
+            if (parentRow == null) {
+              parentRow = new TableRow();
+              lazyUnknownOut.row = parentRow;
+            }
+            TableRowToStorageApiProto.unknownFieldMap(parentRow, parentUnknownKey)
+                .put(parentUnknownKey, repeatedUnknowns);
           }
         } else {
-          for (@Nullable Object item : listValue) {
-            if (item != null) {
-              repeatedUnknowns =
-                  encodeRepeatedStructItem(
-                      field,
-                      writer,
-                      item,
-                      size,
-                      nonNullIndex++,
-                      repeatedUnknowns,
-                      ignoreUnknownValues,
-                      allowMissingRequiredFields,
-                      lazyUnknownOut,
-                      collectedExceptions);
-            }
-          }
-        }
-        lazyUnknownOut.row = savedParent;
-        if (repeatedUnknowns != null) {
-          TableRow parentRow = lazyUnknownOut.row;
-          if (parentRow == null) {
-            parentRow = new TableRow();
-            lazyUnknownOut.row = parentRow;
-          }
-          TableRowToStorageApiProto.unknownFieldMap(parentRow, parentUnknownKey)
-              .put(parentUnknownKey, repeatedUnknowns);
+          lazyUnknownOut.repeatedRows = repeatedUnknowns;
         }
       } else if (listValue instanceof RandomAccess) {
         for (int i = 0; i < size; i++) {
@@ -645,6 +660,7 @@ final class TableRowProtoEncoder {
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
     lazyUnknownOut.row = null;
+    lazyUnknownOut.repeatedRows = null;
     encodeSingularValue(
         field,
         writer,
