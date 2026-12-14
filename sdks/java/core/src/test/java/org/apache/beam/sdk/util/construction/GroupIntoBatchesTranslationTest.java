@@ -74,19 +74,8 @@ public class GroupIntoBatchesTranslationTest {
                 gib -> gib.withMaxBufferingDuration(Duration.millis(200)), //
                 gib -> gib.withMaxBufferingDuration(Duration.standardSeconds(10)));
 
-    Set<Function<GroupIntoBatches<String, Integer>, GroupIntoBatches<String, Integer>>>
-        preBatchingModifiers =
-            ImmutableSet.of( //
-                gib -> gib, //
-                gib -> gib.withPreBatching(), //
-                gib -> gib.withPreBatching(1024L));
-
     return Sets.cartesianProduct(
-            creators,
-            sizeModifiers,
-            byteSizeModifiers,
-            maxBufferingDurationModifiers,
-            preBatchingModifiers)
+            creators, sizeModifiers, byteSizeModifiers, maxBufferingDurationModifiers)
         .stream()
         .map(
             product -> {

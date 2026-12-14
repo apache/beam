@@ -2464,12 +2464,13 @@ public class DataflowRunnerTest implements Serializable {
   @Test
   public void testStreamingGroupIntoBatchesWithPreBatchingOverride() throws IOException {
     PipelineOptions options = buildPipelineOptions();
-    options.as(StreamingOptions.class).setStreaming(true);
+    DataflowPipelineOptions dataflowOptions = options.as(DataflowPipelineOptions.class);
+    dataflowOptions.setExperiments(
+        new ArrayList<>(ImmutableList.of("group_into_batches_pre_batching")));
+    dataflowOptions.setStreaming(true);
     Pipeline p = Pipeline.create(options);
     p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
-        .apply(
-            "GroupIntoBatchesPreBatched",
-            GroupIntoBatches.<String, String>ofSize(2).withPreBatching());
+        .apply("GroupIntoBatchesPreBatched", GroupIntoBatches.<String, String>ofSize(2));
     p.run();
 
     AtomicBoolean sawStreamingOverride = new AtomicBoolean(false);
@@ -2502,7 +2503,9 @@ public class DataflowRunnerTest implements Serializable {
     List<String> experiments =
         new ArrayList<>(
             ImmutableList.of(
-                GcpOptions.STREAMING_ENGINE_EXPERIMENT, GcpOptions.WINDMILL_SERVICE_EXPERIMENT));
+                GcpOptions.STREAMING_ENGINE_EXPERIMENT,
+                GcpOptions.WINDMILL_SERVICE_EXPERIMENT,
+                "group_into_batches_pre_batching"));
     DataflowPipelineOptions dataflowOptions = options.as(DataflowPipelineOptions.class);
     dataflowOptions.setExperiments(experiments);
     dataflowOptions.setStreaming(true);
@@ -2510,7 +2513,7 @@ public class DataflowRunnerTest implements Serializable {
     p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
         .apply(
             "GroupIntoBatchesShardedPreBatched",
-            GroupIntoBatches.<String, String>ofSize(2).withPreBatching().withShardedKey());
+            GroupIntoBatches.<String, String>ofSize(2).withShardedKey());
     p.run();
 
     AtomicBoolean sawShardedOverride = new AtomicBoolean(false);

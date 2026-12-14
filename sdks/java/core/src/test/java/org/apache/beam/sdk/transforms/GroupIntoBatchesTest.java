@@ -45,9 +45,12 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
+import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.runners.TransformHierarchy;
@@ -74,7 +77,9 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
+import org.apache.beam.sdk.transforms.windowing.SlidingWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.OutputBuilder;
@@ -921,36 +926,50 @@ public class GroupIntoBatchesTest implements Serializable {
     assertThat(displayData, not(hasDisplayItem("maxInBundleBufferBytes")));
   }
 
-  @Test
-  public void testDisplayDataWithPreBatching() {
-    GroupIntoBatches<String, Integer> transform =
-        GroupIntoBatches.<String, Integer>ofSize(10)
-            .withByteSize(20)
-            .withMaxBufferingDuration(Duration.standardSeconds(5))
-            .withPreBatching(4096L);
-    DisplayData displayData = DisplayData.from(transform);
-    assertThat(displayData, hasDisplayItem("batchSize", 10));
-    assertThat(displayData, hasDisplayItem("batchSizeBytes", 20));
-    assertThat(displayData, hasDisplayItem("maxBufferingDuration", Duration.standardSeconds(5)));
-    assertThat(displayData, hasDisplayItem("maxInBundleBufferBytes", 4096L));
+  private void enablePreBatching() {
+    ExperimentalOptions.addExperiment(
+        pipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+  }
 
-    DisplayData shardedDisplayData = DisplayData.from(transform.withShardedKey());
-    assertThat(shardedDisplayData, hasDisplayItem("maxInBundleBufferBytes", 4096L));
-
-    GroupIntoBatches<String, Integer> defaultCapTransform =
-        GroupIntoBatches.<String, Integer>ofSize(10).withPreBatching().withSize(15);
-    assertEquals(
-        GroupIntoBatches.DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES,
-        defaultCapTransform.getBatchingParams().getMaxInBundleBufferBytes());
-    assertTrue(defaultCapTransform.getBatchingParams().isPreBatchingEnabled());
+  private void enablePreBatching(long maxInBundleBufferBytes) {
+    ExperimentalOptions.addExperiment(
+        pipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT + "=" + maxInBundleBufferBytes);
   }
 
   @Test
-  public void testInvalidPreBatchBufferBytesThrows() {
-    assertThrows(
-        IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(10).withPreBatching(0L));
-    assertThrows(
-        IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(10).withPreBatching(-100L));
+  public void testResolvePreBatchingExperimentAndDisplayData() {
+    assertEquals(0L, GroupIntoBatches.resolveMaxInBundleBufferBytes(null));
+    assertEquals(
+        0L, GroupIntoBatches.resolveMaxInBundleBufferBytes(PipelineOptionsFactory.create()));
+
+    PipelineOptions defaultCapOptions = PipelineOptionsFactory.create();
+    ExperimentalOptions.addExperiment(
+        defaultCapOptions.as(ExperimentalOptions.class), GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+    assertEquals(
+        GroupIntoBatches.DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES,
+        GroupIntoBatches.resolveMaxInBundleBufferBytes(defaultCapOptions));
+
+    PipelineOptions customCapOptions = PipelineOptionsFactory.create();
+    ExperimentalOptions.addExperiment(
+        customCapOptions.as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT + "=4096");
+    assertEquals(4096L, GroupIntoBatches.resolveMaxInBundleBufferBytes(customCapOptions));
+
+    GroupIntoBatches.PreBatchDoFn<String, String> fn =
+        new GroupIntoBatches.PreBatchDoFn<>(4096L, StringUtf8Coder.of(), StringUtf8Coder.of());
+    assertThat(DisplayData.from(fn), hasDisplayItem("maxInBundleBufferBytes", 4096L));
+
+    for (String badValue : Arrays.asList("0", "-100", "notanumber")) {
+      PipelineOptions invalidOptions = PipelineOptionsFactory.create();
+      ExperimentalOptions.addExperiment(
+          invalidOptions.as(ExperimentalOptions.class),
+          GroupIntoBatches.PRE_BATCHING_EXPERIMENT + "=" + badValue);
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> GroupIntoBatches.resolveMaxInBundleBufferBytes(invalidOptions));
+    }
   }
 
   @Test
@@ -974,46 +993,117 @@ public class GroupIntoBatchesTest implements Serializable {
         defaultStepNames.stream().anyMatch(name -> name.contains("PreBatch")));
 
     Pipeline preBatchedPipeline = Pipeline.create();
-    preBatchedPipeline
-        .apply(Create.of(KV.of("k", "v")))
-        .apply("GIB", GroupIntoBatches.<String, String>ofSize(5).withPreBatching());
+    ExperimentalOptions.addExperiment(
+        preBatchedPipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+    preBatchedPipeline.apply(Create.of(KV.of("k", "v"))).apply("GIB", GroupIntoBatches.ofSize(5));
 
     List<String> preBatchedStepNames = new ArrayList<>();
+    List<Coder<?>> preBatchOutputCoders = new ArrayList<>();
     preBatchedPipeline.traverseTopologically(
         new Pipeline.PipelineVisitor.Defaults() {
           @Override
           public void visitPrimitiveTransform(TransformHierarchy.Node node) {
             if (node.getFullName().startsWith("GIB/")) {
               preBatchedStepNames.add(node.getFullName());
+              if (node.getFullName().startsWith("GIB/PreBatch/")) {
+                node.getOutputs().values().forEach(p -> preBatchOutputCoders.add(p.getCoder()));
+              }
             }
           }
         });
     assertEquals(2, preBatchedStepNames.size());
     assertTrue(preBatchedStepNames.stream().anyMatch(name -> name.contains("PreBatch")));
+    assertEquals(
+        Collections.singletonList(
+            KvCoder.of(StringUtf8Coder.of(), ListCoder.of(ByteArrayCoder.of()))),
+        preBatchOutputCoders);
   }
 
   @Test
-  public void testPreBatchDoFnMidBundleFlushWindowPaneAndMinTimestamp() {
-    // StringUtf8Coder encoded size includes a 1-byte varint length prefix:
+  public void testMultiWindowDisablesPreBatching() {
+    Pipeline overlappingPipeline = Pipeline.create();
+    ExperimentalOptions.addExperiment(
+        overlappingPipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+    overlappingPipeline
+        .apply(Create.of(KV.of("k", "v")))
+        .apply(
+            Window.into(
+                SlidingWindows.of(Duration.standardSeconds(10)).every(Duration.standardSeconds(5))))
+        .apply("GIB", GroupIntoBatches.ofSize(5));
+
+    List<String> overlappingSteps = new ArrayList<>();
+    overlappingPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("GIB/")) {
+              overlappingSteps.add(node.getFullName());
+            }
+          }
+        });
+    assertEquals(1, overlappingSteps.size());
+    assertFalse(
+        "Overlapping sliding windows must fall back to non-pre-batched GroupIntoBatches",
+        overlappingSteps.stream().anyMatch(name -> name.contains("PreBatch")));
+
+    Pipeline nonOverlappingPipeline = Pipeline.create();
+    ExperimentalOptions.addExperiment(
+        nonOverlappingPipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+    nonOverlappingPipeline
+        .apply(Create.of(KV.of("k", "v")))
+        .apply(
+            Window.into(
+                SlidingWindows.of(Duration.standardSeconds(5)).every(Duration.standardSeconds(5))))
+        .apply("GIB", GroupIntoBatches.ofSize(5));
+
+    List<String> nonOverlappingSteps = new ArrayList<>();
+    nonOverlappingPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("GIB/")) {
+              nonOverlappingSteps.add(node.getFullName());
+            }
+          }
+        });
+    assertEquals(2, nonOverlappingSteps.size());
+    assertTrue(nonOverlappingSteps.stream().anyMatch(name -> name.contains("PreBatch")));
+  }
+
+  private static List<String> decodeStrings(List<byte[]> encodedList) throws Exception {
+    List<String> decoded = new ArrayList<>(encodedList.size());
+    for (byte[] bytes : encodedList) {
+      decoded.add(
+          CoderUtils.decodeFromByteArray(StringUtf8Coder.of(), bytes, Coder.Context.NESTED));
+    }
+    return decoded;
+  }
+
+  @Test
+  public void testPreBatchDoFnMidBundleFlushWindowAndMinTimestamp() throws Exception {
+    // StringUtf8Coder nested encoded size includes a 1-byte varint length prefix:
     // "123456" -> 7B, "abc" -> 4B (total 11B < 12B), "789012" -> 7B (total 18B >= 12B),
-    // triggering a mid-bundle flush of the oldest key (k1) while preserving minTimestamp,
-    // window, and pane.
+    // triggering a mid-bundle FIFO flush of the oldest key (k1) while preserving minTimestamp and
+    // window.
     GroupIntoBatches.PreBatchDoFn<String, String> fn =
-        new GroupIntoBatches.PreBatchDoFn<>(12L, StringUtf8Coder.of(), StringUtf8Coder.of(), null);
+        new GroupIntoBatches.PreBatchDoFn<>(12L, StringUtf8Coder.of(), StringUtf8Coder.of());
     fn.setup();
     fn.startBundle();
 
-    List<WindowedValue<KV<String, List<String>>>> midBundleOutputs = new ArrayList<>();
-    DoFn.OutputReceiver<KV<String, List<String>>> out =
-        new DoFn.OutputReceiver<KV<String, List<String>>>() {
+    List<WindowedValue<KV<String, List<byte[]>>>> midBundleOutputs = new ArrayList<>();
+    DoFn.OutputReceiver<KV<String, List<byte[]>>> out =
+        new DoFn.OutputReceiver<KV<String, List<byte[]>>>() {
           @Override
-          public OutputBuilder<KV<String, List<String>>> builder(KV<String, List<String>> value) {
+          public OutputBuilder<KV<String, List<byte[]>>> builder(KV<String, List<byte[]>> value) {
             throw new UnsupportedOperationException();
           }
 
           @Override
           public void outputWindowedValue(
-              KV<String, List<String>> output,
+              KV<String, List<byte[]>> output,
               Instant timestamp,
               Collection<? extends BoundedWindow> windows,
               PaneInfo paneInfo) {
@@ -1023,34 +1113,32 @@ public class GroupIntoBatchesTest implements Serializable {
 
     BoundedWindow w1 = new IntervalWindow(new Instant(0), new Instant(10_000));
     BoundedWindow w2 = new IntervalWindow(new Instant(10_000), new Instant(20_000));
-    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
-    PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
 
-    // Out-of-order timestamps for k1 in (w1, earlyPane): 5s then 2s -> minTimestamp should be 2s.
-    fn.processElement(KV.of("k1", "123456"), new Instant(5_000), w1, earlyPane, out);
+    // Out-of-order timestamps for k1 in w1: 5s then 2s -> minTimestamp should be 2s.
+    fn.processElement(KV.of("k1", "123456"), new Instant(5_000), w1, out);
     assertEquals(0, midBundleOutputs.size());
-    // Distinct key k2 in w2 (3 bytes -> total 9 < 10)
-    fn.processElement(KV.of("k2", "abc"), new Instant(12_000), w2, onTimePane, out);
+    // Distinct key k2 in w2 (4B -> total 11B < 12B)
+    fn.processElement(KV.of("k2", "abc"), new Instant(12_000), w2, out);
     assertEquals(0, midBundleOutputs.size());
-    // Second element for k1 in (w1, earlyPane) (6 bytes -> total 15 >= 10) -> flushes oldest (k1)
-    fn.processElement(KV.of("k1", "789012"), new Instant(2_000), w1, earlyPane, out);
+    // Second element for k1 in w1 (7B -> total 18B >= 12B) -> flushes oldest (k1)
+    fn.processElement(KV.of("k1", "789012"), new Instant(2_000), w1, out);
     assertEquals(1, midBundleOutputs.size());
 
-    WindowedValue<KV<String, List<String>>> flushed = midBundleOutputs.get(0);
+    WindowedValue<KV<String, List<byte[]>>> flushed = midBundleOutputs.get(0);
     assertEquals("k1", flushed.getValue().getKey());
-    assertEquals(Arrays.asList("123456", "789012"), flushed.getValue().getValue());
+    assertEquals(Arrays.asList("123456", "789012"), decodeStrings(flushed.getValue().getValue()));
     assertEquals(new Instant(2_000), flushed.getTimestamp());
     assertEquals(Collections.singletonList(w1), new ArrayList<>(flushed.getWindows()));
-    assertEquals(earlyPane, flushed.getPaneInfo());
+    assertEquals(PaneInfo.NO_FIRING, flushed.getPaneInfo());
 
-    // Add same key k1 in DIFFERENT pane (onTimePane) -> must not merge with anything else.
-    fn.processElement(KV.of("k1", "xy"), new Instant(7_000), w1, onTimePane, out);
+    // Add same key k1 in w1 after flush -> buffered in a fresh list until finishBundle.
+    fn.processElement(KV.of("k1", "xy"), new Instant(7_000), w1, out);
     assertEquals(1, midBundleOutputs.size());
 
-    // FinishBundle flushes remaining buffered lists (k2 in w2, k1 in (w1, onTimePane)).
-    List<WindowedValue<KV<String, List<String>>>> finishOutputs = new ArrayList<>();
-    DoFn<KV<String, String>, KV<String, List<String>>> baseFn = fn;
-    DoFn<KV<String, String>, KV<String, List<String>>>.FinishBundleContext finishCtx =
+    // FinishBundle flushes remaining buffered lists (k2 in w2, k1 in w1).
+    List<WindowedValue<KV<String, List<byte[]>>>> finishOutputs = new ArrayList<>();
+    DoFn<KV<String, String>, KV<String, List<byte[]>>> baseFn = fn;
+    DoFn<KV<String, String>, KV<String, List<byte[]>>>.FinishBundleContext finishCtx =
         baseFn.new FinishBundleContext() {
           @Override
           public PipelineOptions getPipelineOptions() {
@@ -1059,7 +1147,7 @@ public class GroupIntoBatchesTest implements Serializable {
 
           @Override
           public void output(
-              KV<String, List<String>> output, Instant timestamp, BoundedWindow window) {
+              KV<String, List<byte[]>> output, Instant timestamp, BoundedWindow window) {
             finishOutputs.add(WindowedValues.of(output, timestamp, window, PaneInfo.NO_FIRING));
           }
 
@@ -1073,12 +1161,15 @@ public class GroupIntoBatchesTest implements Serializable {
 
     assertEquals(2, finishOutputs.size());
     assertEquals("k2", finishOutputs.get(0).getValue().getKey());
-    assertEquals(Collections.singletonList("abc"), finishOutputs.get(0).getValue().getValue());
+    assertEquals(
+        Collections.singletonList("abc"),
+        decodeStrings(finishOutputs.get(0).getValue().getValue()));
     assertEquals(new Instant(12_000), finishOutputs.get(0).getTimestamp());
     assertEquals(Collections.singletonList(w2), new ArrayList<>(finishOutputs.get(0).getWindows()));
 
     assertEquals("k1", finishOutputs.get(1).getValue().getKey());
-    assertEquals(Collections.singletonList("xy"), finishOutputs.get(1).getValue().getValue());
+    assertEquals(
+        Collections.singletonList("xy"), decodeStrings(finishOutputs.get(1).getValue().getValue()));
     assertEquals(new Instant(7_000), finishOutputs.get(1).getTimestamp());
     assertEquals(Collections.singletonList(w1), new ArrayList<>(finishOutputs.get(1).getWindows()));
 
@@ -1086,6 +1177,80 @@ public class GroupIntoBatchesTest implements Serializable {
     finishOutputs.clear();
     fn.finishBundle(finishCtx);
     assertEquals(0, finishOutputs.size());
+    fn.teardown();
+  }
+
+  @Test
+  public void testPreBatchDoFnPerKeyCapFlushesSingleKeyEarly() throws Exception {
+    // Total cap is 100B, per-key cap is 10B.
+    // k1 gets "abc" (4B) -> buffered; k2 gets "12345" (6B) -> buffered (total 10B < 100B);
+    // k2 gets "67890" (6B) -> k2 hits 12B >= 10B per-key cap -> flushes k2 only while k1 stays
+    // buffered until finishBundle.
+    GroupIntoBatches.PreBatchDoFn<String, String> fn =
+        new GroupIntoBatches.PreBatchDoFn<>(100L, 10L, StringUtf8Coder.of(), StringUtf8Coder.of());
+    assertThat(DisplayData.from(fn), hasDisplayItem("maxPerKeyBufferBytes", 10L));
+    fn.setup();
+    fn.startBundle();
+
+    List<WindowedValue<KV<String, List<byte[]>>>> midBundleOutputs = new ArrayList<>();
+    DoFn.OutputReceiver<KV<String, List<byte[]>>> out =
+        new DoFn.OutputReceiver<KV<String, List<byte[]>>>() {
+          @Override
+          public OutputBuilder<KV<String, List<byte[]>>> builder(KV<String, List<byte[]>> value) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public void outputWindowedValue(
+              KV<String, List<byte[]>> output,
+              Instant timestamp,
+              Collection<? extends BoundedWindow> windows,
+              PaneInfo paneInfo) {
+            midBundleOutputs.add(WindowedValues.of(output, timestamp, windows, paneInfo));
+          }
+        };
+
+    BoundedWindow w = new IntervalWindow(new Instant(0), new Instant(10_000));
+    fn.processElement(KV.of("k1", "abc"), new Instant(1_000), w, out);
+    fn.processElement(KV.of("k2", "12345"), new Instant(5_000), w, out);
+    assertEquals(0, midBundleOutputs.size());
+
+    fn.processElement(KV.of("k2", "67890"), new Instant(3_000), w, out);
+    assertEquals(1, midBundleOutputs.size());
+    assertEquals("k2", midBundleOutputs.get(0).getValue().getKey());
+    assertEquals(
+        Arrays.asList("12345", "67890"),
+        decodeStrings(midBundleOutputs.get(0).getValue().getValue()));
+    assertEquals(new Instant(3_000), midBundleOutputs.get(0).getTimestamp());
+
+    List<WindowedValue<KV<String, List<byte[]>>>> finishOutputs = new ArrayList<>();
+    DoFn<KV<String, String>, KV<String, List<byte[]>>> baseFn = fn;
+    DoFn<KV<String, String>, KV<String, List<byte[]>>>.FinishBundleContext finishCtx =
+        baseFn.new FinishBundleContext() {
+          @Override
+          public PipelineOptions getPipelineOptions() {
+            return PipelineOptionsFactory.create();
+          }
+
+          @Override
+          public void output(
+              KV<String, List<byte[]>> output, Instant timestamp, BoundedWindow window) {
+            finishOutputs.add(WindowedValues.of(output, timestamp, window, PaneInfo.NO_FIRING));
+          }
+
+          @Override
+          public <T> void output(
+              TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    fn.finishBundle(finishCtx);
+
+    assertEquals(1, finishOutputs.size());
+    assertEquals("k1", finishOutputs.get(0).getValue().getKey());
+    assertEquals(
+        Collections.singletonList("abc"),
+        decodeStrings(finishOutputs.get(0).getValue().getValue()));
     fn.teardown();
   }
 
@@ -1098,10 +1263,11 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testInGlobalWindowBatchSizeCountWithPreBatching() {
+    enablePreBatching();
     PCollection<KV<String, Iterable<String>>> collection =
         pipeline
             .apply("Input data", Create.of(data))
-            .apply(GroupIntoBatches.<String, String>ofSize(BATCH_SIZE).withPreBatching())
+            .apply(GroupIntoBatches.ofSize(BATCH_SIZE))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
     List<String> expected = data.stream().map(KV::getValue).sorted().collect(Collectors.toList());
     PAssert.that("Incorrect batch size or elements", collection)
@@ -1131,11 +1297,12 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testWithUnevenBatchesWithPreBatching() {
+    enablePreBatching();
     List<KV<String, String>> oddData = createTestData(ODD_NUM_ELEMENTS);
     PCollection<KV<String, Iterable<String>>> collection =
         pipeline
             .apply("Input data", Create.of(oddData))
-            .apply(GroupIntoBatches.<String, String>ofSize(BATCH_SIZE).withPreBatching())
+            .apply(GroupIntoBatches.ofSize(BATCH_SIZE))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
 
     PAssert.that("Incorrect batch size in one or more elements", collection)
@@ -1163,10 +1330,11 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testInGlobalWindowBatchSizeByteSizeWithPreBatching() {
+    enablePreBatching();
     PCollection<KV<String, Iterable<String>>> collection =
         pipeline
             .apply("Input data", Create.of(data))
-            .apply(GroupIntoBatches.<String, String>ofByteSize(BATCH_SIZE_BYTES).withPreBatching())
+            .apply(GroupIntoBatches.ofByteSize(BATCH_SIZE_BYTES))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
     PAssert.that("Incorrect batch byte size in one or more elements", collection)
         .satisfies(
@@ -1192,6 +1360,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testInGlobalWindowBatchSizeByteSizeFnWithPreBatching() {
+    enablePreBatching();
     SerializableFunction<String, Long> getElementByteSizeFn =
         s -> {
           try {
@@ -1218,9 +1387,7 @@ public class GroupIntoBatchesTest implements Serializable {
     PCollection<KV<String, Iterable<String>>> collection =
         pipeline
             .apply("Input data", stream)
-            .apply(
-                GroupIntoBatches.<String, String>ofByteSize(BATCH_SIZE_BYTES, getElementByteSizeFn)
-                    .withPreBatching())
+            .apply(GroupIntoBatches.ofByteSize(BATCH_SIZE_BYTES, getElementByteSizeFn))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
     PAssert.that("Incorrect batch size in one or more elements", collection)
         .satisfies(
@@ -1243,6 +1410,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testMultipleLimitsAtOnceWithPreBatching() {
+    enablePreBatching();
     List<KV<String, String>> dataToUse =
         Lists.newArrayList(
                 "a-1",
@@ -1279,9 +1447,7 @@ public class GroupIntoBatchesTest implements Serializable {
         pipeline
             .apply("Input data", stream)
             .apply(
-                GroupIntoBatches.<String, String>ofSize(BATCH_SIZE)
-                    .withByteSize(BATCH_SIZE_BYTES)
-                    .withPreBatching())
+                GroupIntoBatches.<String, String>ofSize(BATCH_SIZE).withByteSize(BATCH_SIZE_BYTES))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
     PAssert.that("Incorrect batch size in one or more elements", collection)
         .satisfies(
@@ -1316,15 +1482,13 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testWithShardedKeyInGlobalWindowWithPreBatching() {
+    enablePreBatching(256L);
     int numElements = 1000;
     int batchSize = 5;
     PCollection<KV<ShardedKey<String>, Iterable<String>>> collection =
         pipeline
             .apply("Input data", Create.of(createTestData(numElements)))
-            .apply(
-                GroupIntoBatches.<String, String>ofSize(batchSize)
-                    .withPreBatching(256L)
-                    .withShardedKey())
+            .apply(GroupIntoBatches.<String, String>ofSize(batchSize).withShardedKey())
             .setCoder(
                 KvCoder.of(
                     ShardedKey.Coder.of(StringUtf8Coder.of()),
@@ -1358,6 +1522,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testInStreamingModeWithPreBatching() {
+    enablePreBatching();
     int timestampInterval = 1;
     Instant startInstant = new Instant(0L);
     TestStream.Builder<KV<String, String>> streamBuilder =
@@ -1387,7 +1552,7 @@ public class GroupIntoBatchesTest implements Serializable {
                 Window.<KV<String, String>>into(
                         FixedWindows.of(Duration.standardSeconds(windowDuration)))
                     .withAllowedLateness(Duration.millis(ALLOWED_LATENESS)))
-            .apply(GroupIntoBatches.<String, String>ofSize(BATCH_SIZE).withPreBatching())
+            .apply(GroupIntoBatches.ofSize(BATCH_SIZE))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
 
     PCollection<KV<String, Long>> countOutput =
@@ -1425,6 +1590,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testBufferingTimerInFixedWindowWithPreBatching() {
+    enablePreBatching();
     final Duration windowDuration = Duration.standardSeconds(4);
     final Duration maxBufferingDuration = Duration.standardSeconds(5);
 
@@ -1455,8 +1621,7 @@ public class GroupIntoBatchesTest implements Serializable {
                     .withAllowedLateness(Duration.millis(ALLOWED_LATENESS)))
             .apply(
                 GroupIntoBatches.<String, String>ofSize(BATCH_SIZE)
-                    .withMaxBufferingDuration(maxBufferingDuration)
-                    .withPreBatching())
+                    .withMaxBufferingDuration(maxBufferingDuration))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
 
     PAssert.that("Incorrect output batches", outputCollection)
@@ -1483,6 +1648,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testBufferingTimerInGlobalWindowWithPreBatching() {
+    enablePreBatching();
     final Duration maxBufferingDuration = Duration.standardSeconds(5);
 
     Instant startInstant = new Instant(0L);
@@ -1519,8 +1685,7 @@ public class GroupIntoBatchesTest implements Serializable {
                     .discardingFiredPanes())
             .apply(
                 GroupIntoBatches.<String, String>ofSize(EVEN_NUM_ELEMENTS + 5)
-                    .withMaxBufferingDuration(maxBufferingDuration)
-                    .withPreBatching())
+                    .withMaxBufferingDuration(maxBufferingDuration))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(StringUtf8Coder.of())));
 
     PAssert.that("Incorrect output batches", outputCollection)
@@ -1546,6 +1711,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testOutOfOrderTimestampsInBatchWithPreBatching() {
+    enablePreBatching();
     Instant baseTs = new Instant(0L);
     TestStream<KV<String, String>> stream =
         TestStream.create(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
@@ -1560,7 +1726,7 @@ public class GroupIntoBatchesTest implements Serializable {
     PCollection<KV<String, Iterable<String>>> output =
         pipeline
             .apply(stream)
-            .apply(GroupIntoBatches.<String, String>ofSize(3).withPreBatching())
+            .apply(GroupIntoBatches.ofSize(3))
             .apply(Window.into(FixedWindows.of(Duration.standardSeconds(5))))
             .apply(
                 ParDo.of(
@@ -1594,6 +1760,7 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testPreBatchingWithByteArrayKeysAndSmallBufferCap() {
+    enablePreBatching(24L);
     // Verifies structural key equality (byte[] does not implement value-based equals/hashCode)
     // and mid-bundle buffer cap flushes across multiple keys with zero drops or duplicates.
     List<KV<byte[], String>> inputs = new ArrayList<>();
@@ -1605,7 +1772,7 @@ public class GroupIntoBatchesTest implements Serializable {
         pipeline
             .apply(
                 Create.of(inputs).withCoder(KvCoder.of(ByteArrayCoder.of(), StringUtf8Coder.of())))
-            .apply(GroupIntoBatches.<byte[], String>ofSize(7).withPreBatching(24L));
+            .apply(GroupIntoBatches.ofSize(7));
 
     PAssert.that(output)
         .satisfies(
@@ -1640,14 +1807,13 @@ public class GroupIntoBatchesTest implements Serializable {
     UsesOnWindowExpiration.class
   })
   public void testPreBatchingWithEmptyValues() {
+    enablePreBatching(4L);
     List<KV<String, String>> inputs = new ArrayList<>();
     for (int i = 0; i < 25; i++) {
       inputs.add(KV.of("k", ""));
     }
     PCollection<KV<String, Iterable<String>>> output =
-        pipeline
-            .apply(Create.of(inputs))
-            .apply(GroupIntoBatches.<String, String>ofSize(5).withPreBatching(4L));
+        pipeline.apply(Create.of(inputs)).apply(GroupIntoBatches.ofSize(5));
 
     PAssert.that(output)
         .satisfies(

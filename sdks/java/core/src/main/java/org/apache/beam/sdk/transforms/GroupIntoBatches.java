@@ -34,12 +34,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.options.ExperimentalOptions;
+import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.StateSpec;
@@ -52,6 +56,7 @@ import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.KV;
@@ -119,8 +124,54 @@ import org.slf4j.LoggerFactory;
 public class GroupIntoBatches<K, InputT>
     extends PTransform<PCollection<KV<K, InputT>>, PCollection<KV<K, Iterable<InputT>>>> {
 
+  /**
+   * Pipeline experiment flag enabling stateless in-bundle pre-batching before the stateful batching
+   * step. Pass {@code --experiments=group_into_batches_pre_batching} for the default 8 MiB
+   * per-bundle cap, or {@code --experiments=group_into_batches_pre_batching=<bytes>} for a custom
+   * byte cap.
+   */
+  @VisibleForTesting
+  static final String PRE_BATCHING_EXPERIMENT = "group_into_batches_pre_batching";
+
   /** Default per-bundle memory cap (8 MiB) when in-bundle pre-batching is enabled. */
-  public static final long DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES = 8L * 1024L * 1024L;
+  @VisibleForTesting static final long DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES = 8L * 1024L * 1024L;
+
+  /**
+   * Default per-key buffered list cap (1 MiB) so each emitted {@code List<byte[]>} fits within a
+   * single ~2 MiB Windmill commit/GetWork chunk.
+   */
+  @VisibleForTesting static final long DEFAULT_MAX_PER_KEY_BUFFER_BYTES = 1L * 1024L * 1024L;
+
+  /**
+   * Resolves the per-bundle pre-batch buffer cap in bytes from pipeline experiments, returning
+   * {@code 0} when pre-batching is disabled.
+   */
+  @VisibleForTesting
+  static long resolveMaxInBundleBufferBytes(@Nullable PipelineOptions options) {
+    if (options == null) {
+      return 0L;
+    }
+    String value = ExperimentalOptions.getExperimentValue(options, PRE_BATCHING_EXPERIMENT);
+    if (value != null) {
+      long parsed;
+      try {
+        parsed = Long.parseLong(value);
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException(
+            "Invalid value for experiment " + PRE_BATCHING_EXPERIMENT + ": " + value, e);
+      }
+      checkArgument(
+          parsed > 0,
+          "%s buffer size in bytes must be positive, got: %s",
+          PRE_BATCHING_EXPERIMENT,
+          parsed);
+      return parsed;
+    }
+    if (ExperimentalOptions.hasExperiment(options, PRE_BATCHING_EXPERIMENT)) {
+      return DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES;
+    }
+    return 0L;
+  }
 
   /**
    * Wrapper class for batching parameters supplied by users. Shared by both {@link
@@ -130,7 +181,7 @@ public class GroupIntoBatches<K, InputT>
   public abstract static class BatchingParams<InputT> implements Serializable {
     public static <InputT> BatchingParams<InputT> createDefault() {
       return new AutoValue_GroupIntoBatches_BatchingParams(
-          Long.MAX_VALUE, Long.MAX_VALUE, null, Duration.ZERO, 0L);
+          Long.MAX_VALUE, Long.MAX_VALUE, null, Duration.ZERO);
     }
 
     public static <InputT> BatchingParams<InputT> create(
@@ -138,17 +189,8 @@ public class GroupIntoBatches<K, InputT>
         long batchSizeBytes,
         SerializableFunction<InputT, Long> elementByteSize,
         Duration maxBufferingDuration) {
-      return create(batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration, 0L);
-    }
-
-    public static <InputT> BatchingParams<InputT> create(
-        long batchSize,
-        long batchSizeBytes,
-        SerializableFunction<InputT, Long> elementByteSize,
-        Duration maxBufferingDuration,
-        long maxInBundleBufferBytes) {
       return new AutoValue_GroupIntoBatches_BatchingParams(
-          batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration, maxInBundleBufferBytes);
+          batchSize, batchSizeBytes, elementByteSize, maxBufferingDuration);
     }
 
     public abstract long getBatchSize();
@@ -159,16 +201,6 @@ public class GroupIntoBatches<K, InputT>
     public abstract SerializableFunction<InputT, Long> getElementByteSize();
 
     public abstract Duration getMaxBufferingDuration();
-
-    /**
-     * Maximum per-bundle buffer size in bytes for in-bundle pre-batching. A non-positive value
-     * ({@code <= 0}) indicates pre-batching is disabled.
-     */
-    public abstract long getMaxInBundleBufferBytes();
-
-    public boolean isPreBatchingEnabled() {
-      return getMaxInBundleBufferBytes() > 0;
-    }
 
     public SerializableFunction<InputT, Long> getWeigher(Coder<InputT> valueCoder) {
       SerializableFunction<InputT, Long> weigher = getElementByteSize();
@@ -255,9 +287,6 @@ public class GroupIntoBatches<K, InputT>
     if (params.getMaxBufferingDuration().isLongerThan(Duration.ZERO)) {
       builder.add(DisplayData.item("maxBufferingDuration", params.getMaxBufferingDuration()));
     }
-    if (params.isPreBatchingEnabled()) {
-      builder.add(DisplayData.item("maxInBundleBufferBytes", params.getMaxInBundleBufferBytes()));
-    }
   }
 
   /** See {@link #ofSize(long)}. */
@@ -268,8 +297,7 @@ public class GroupIntoBatches<K, InputT>
             batchSize,
             params.getBatchSizeBytes(),
             params.getElementByteSize(),
-            params.getMaxBufferingDuration(),
-            params.getMaxInBundleBufferBytes()));
+            params.getMaxBufferingDuration()));
   }
 
   /** See {@link #ofByteSize(long)}. */
@@ -281,8 +309,7 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             batchSizeBytes,
             params.getElementByteSize(),
-            params.getMaxBufferingDuration(),
-            params.getMaxInBundleBufferBytes()));
+            params.getMaxBufferingDuration()));
   }
 
   /** See {@link #ofByteSize(long, SerializableFunction)}. */
@@ -295,8 +322,7 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             batchSizeBytes,
             getElementByteSize,
-            params.getMaxBufferingDuration(),
-            params.getMaxInBundleBufferBytes()));
+            params.getMaxBufferingDuration()));
   }
 
   /**
@@ -313,44 +339,7 @@ public class GroupIntoBatches<K, InputT>
             params.getBatchSize(),
             params.getBatchSizeBytes(),
             params.getElementByteSize(),
-            duration,
-            params.getMaxInBundleBufferBytes()));
-  }
-
-  /**
-   * Enables in-bundle pre-batching with the default per-bundle memory cap ({@link
-   * #DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES}).
-   *
-   * <p>When enabled, incoming elements are grouped in worker memory per {@code (window, pane, key)}
-   * within each bundle before shuffling into the stateful batching {@link DoFn}, reducing shuffle
-   * message counts and per-element state mutations.
-   *
-   * <p>Note: enabling or disabling pre-batching changes the persisted {@code BagState} coder and is
-   * not update-compatible with existing streaming jobs that were started with a different setting.
-   */
-  public GroupIntoBatches<K, InputT> withPreBatching() {
-    return withPreBatching(DEFAULT_MAX_IN_BUNDLE_BUFFER_BYTES);
-  }
-
-  /**
-   * Enables in-bundle pre-batching with a custom per-bundle memory cap in bytes.
-   *
-   * <p>When buffered elements in a bundle reach {@code maxInBundleBufferBytes}, the largest key's
-   * buffered list is flushed immediately mid-bundle; all remaining lists are flushed in {@code
-   * FinishBundle}.
-   *
-   * <p>Note: enabling or disabling pre-batching changes the persisted {@code BagState} coder and is
-   * not update-compatible with existing streaming jobs that were started with a different setting.
-   */
-  public GroupIntoBatches<K, InputT> withPreBatching(long maxInBundleBufferBytes) {
-    checkArgument(maxInBundleBufferBytes > 0, "maxInBundleBufferBytes must be positive");
-    return new GroupIntoBatches<>(
-        BatchingParams.create(
-            params.getBatchSize(),
-            params.getBatchSizeBytes(),
-            params.getElementByteSize(),
-            params.getMaxBufferingDuration(),
-            maxInBundleBufferBytes));
+            duration));
   }
 
   /**
@@ -413,9 +402,6 @@ public class GroupIntoBatches<K, InputT>
       if (params.getMaxBufferingDuration().isLongerThan(Duration.ZERO)) {
         builder.add(DisplayData.item("maxBufferingDuration", params.getMaxBufferingDuration()));
       }
-      if (params.isPreBatchingEnabled()) {
-        builder.add(DisplayData.item("maxInBundleBufferBytes", params.getMaxInBundleBufferBytes()));
-      }
     }
   }
 
@@ -443,21 +429,21 @@ public class GroupIntoBatches<K, InputT>
     final Coder<InputT> valueCoder = (Coder<InputT>) inputCoder.getCoderArguments().get(1);
 
     SerializableFunction<InputT, Long> weigher = params.getWeigher(valueCoder);
-    if (params.isPreBatchingEnabled()) {
+    long maxInBundleBufferBytes = resolveMaxInBundleBufferBytes(input.getPipeline().getOptions());
+    if (maxInBundleBufferBytes > 0
+        && input.getWindowingStrategy().getWindowFn().assignsToOneWindow()) {
       return input
           .apply(
               "PreBatch",
-              ParDo.of(
-                  new PreBatchDoFn<>(
-                      params.getMaxInBundleBufferBytes(), keyCoder, valueCoder, weigher)))
-          .setCoder(KvCoder.of(keyCoder, ListCoder.of(valueCoder)))
+              ParDo.of(new PreBatchDoFn<>(maxInBundleBufferBytes, keyCoder, valueCoder)))
+          .setCoder(KvCoder.of(keyCoder, ListCoder.of(ByteArrayCoder.of())))
           .apply(
               "GroupIntoBatches",
               ParDo.of(
                   new PreBatchedGroupIntoBatchesDoFn<>(
                       params.getBatchSize(),
                       params.getBatchSizeBytes(),
-                      weigher,
+                      params.getElementByteSize(),
                       params.getMaxBufferingDuration(),
                       allowedLateness,
                       valueCoder)))
@@ -475,11 +461,13 @@ public class GroupIntoBatches<K, InputT>
   }
 
   /**
-   * Stateless in-bundle pre-batching {@link DoFn} that groups elements by {@code (window, pane,
-   * key)} into {@code List<InputT>} within each bundle, bounded by {@code maxInBundleBufferBytes}.
+   * Stateless in-bundle pre-batching {@link DoFn} that encodes elements using {@code valueCoder}
+   * and groups them by {@code (window, key)} into {@code List<byte[]>} within each bundle, bounded
+   * by {@code maxPerKeyBufferBytes} per key and {@code maxInBundleBufferBytes} total (O(1) FIFO
+   * eviction).
    */
   @VisibleForTesting
-  static class PreBatchDoFn<K, InputT> extends DoFn<KV<K, InputT>, KV<K, List<InputT>>> {
+  static class PreBatchDoFn<K, InputT> extends DoFn<KV<K, InputT>, KV<K, List<byte[]>>> {
     private static final Counter INPUT_ELEMENTS =
         Metrics.counter(PreBatchDoFn.class, "preBatchInputElements");
     private static final Counter OUTPUT_LISTS =
@@ -488,22 +476,31 @@ public class GroupIntoBatches<K, InputT>
         Metrics.counter(PreBatchDoFn.class, "preBatchMidBundleFlushes");
 
     private final long maxInBundleBufferBytes;
+    private final long maxPerKeyBufferBytes;
     private final Coder<K> keyCoder;
     private final Coder<InputT> valueCoder;
-    @Nullable private final SerializableFunction<InputT, Long> weigher;
 
-    private transient @Nullable Map<WindowedKey, BufferedList<K, InputT>> buffers;
+    private transient @Nullable Map<WindowedKey, BufferedList<K>> buffers;
     private transient long bufferedBytes;
 
+    PreBatchDoFn(long maxInBundleBufferBytes, Coder<K> keyCoder, Coder<InputT> valueCoder) {
+      this(
+          maxInBundleBufferBytes,
+          Math.min(maxInBundleBufferBytes, DEFAULT_MAX_PER_KEY_BUFFER_BYTES),
+          keyCoder,
+          valueCoder);
+    }
+
+    @VisibleForTesting
     PreBatchDoFn(
         long maxInBundleBufferBytes,
+        long maxPerKeyBufferBytes,
         Coder<K> keyCoder,
-        Coder<InputT> valueCoder,
-        @Nullable SerializableFunction<InputT, Long> weigher) {
+        Coder<InputT> valueCoder) {
       this.maxInBundleBufferBytes = maxInBundleBufferBytes;
+      this.maxPerKeyBufferBytes = maxPerKeyBufferBytes;
       this.keyCoder = keyCoder;
       this.valueCoder = valueCoder;
-      this.weigher = weigher;
     }
 
     @Setup
@@ -526,19 +523,23 @@ public class GroupIntoBatches<K, InputT>
         @Element KV<K, InputT> element,
         @Timestamp Instant timestamp,
         BoundedWindow window,
-        PaneInfo pane,
-        OutputReceiver<KV<K, List<InputT>>> out) {
+        OutputReceiver<KV<K, List<byte[]>>> out) {
       INPUT_ELEMENTS.inc();
-      Map<WindowedKey, BufferedList<K, InputT>> map = Objects.requireNonNull(buffers);
+      Map<WindowedKey, BufferedList<K>> map = Objects.requireNonNull(buffers);
       K key = element.getKey();
       Object structuralKey = key == null ? null : keyCoder.structuralValue(key);
-      WindowedKey windowedKey = new WindowedKey(window, pane, structuralKey);
-      BufferedList<K, InputT> buf =
-          map.computeIfAbsent(windowedKey, k -> new BufferedList<>(key, timestamp, window, pane));
-      InputT value = element.getValue();
-      long size = estimateElementBytes(value);
-      buf.add(value, size, timestamp);
+      WindowedKey windowedKey = new WindowedKey(window, structuralKey);
+      BufferedList<K> buf =
+          map.computeIfAbsent(windowedKey, k -> new BufferedList<>(key, timestamp, window));
+      byte[] encoded = encodeValue(element.getValue());
+      long size = Math.max(1L, (long) encoded.length);
+      buf.add(encoded, size, timestamp);
       bufferedBytes += size;
+
+      if (buf.bytes >= maxPerKeyBufferBytes) {
+        map.remove(windowedKey);
+        emitBufferedList(buf, out);
+      }
 
       while (bufferedBytes >= maxInBundleBufferBytes && !map.isEmpty()) {
         flushOldestKey(map, out);
@@ -550,7 +551,7 @@ public class GroupIntoBatches<K, InputT>
       if (buffers == null || buffers.isEmpty()) {
         return;
       }
-      for (BufferedList<K, InputT> buf : buffers.values()) {
+      for (BufferedList<K> buf : buffers.values()) {
         OUTPUT_LISTS.inc();
         c.output(KV.of(buf.key, buf.items), buf.minTimestamp, buf.window);
       }
@@ -575,34 +576,29 @@ public class GroupIntoBatches<K, InputT>
     public void populateDisplayData(DisplayData.Builder builder) {
       super.populateDisplayData(builder);
       builder.add(DisplayData.item("maxInBundleBufferBytes", maxInBundleBufferBytes));
+      builder.add(DisplayData.item("maxPerKeyBufferBytes", maxPerKeyBufferBytes));
     }
 
-    private long estimateElementBytes(InputT value) {
-      long size;
-      if (weigher != null) {
-        size = weigher.apply(value);
-      } else {
-        try {
-          ByteSizeObserver observer = new ByteSizeObserver();
-          valueCoder.registerByteSizeObserver(value, observer);
-          observer.advance();
-          size = observer.getElementByteSize();
-        } catch (Exception e) {
-          throw new RuntimeException(e);
-        }
+    private byte[] encodeValue(InputT value) {
+      try {
+        return CoderUtils.encodeToByteArray(valueCoder, value, Coder.Context.NESTED);
+      } catch (CoderException e) {
+        throw new RuntimeException(e);
       }
-      return Math.max(1L, size);
     }
 
     private void flushOldestKey(
-        Map<WindowedKey, BufferedList<K, InputT>> map, OutputReceiver<KV<K, List<InputT>>> out) {
-      Iterator<Map.Entry<WindowedKey, BufferedList<K, InputT>>> it = map.entrySet().iterator();
+        Map<WindowedKey, BufferedList<K>> map, OutputReceiver<KV<K, List<byte[]>>> out) {
+      Iterator<Map.Entry<WindowedKey, BufferedList<K>>> it = map.entrySet().iterator();
       if (!it.hasNext()) {
         return;
       }
-      Map.Entry<WindowedKey, BufferedList<K, InputT>> oldest = it.next();
+      Map.Entry<WindowedKey, BufferedList<K>> oldest = it.next();
       it.remove();
-      BufferedList<K, InputT> buf = oldest.getValue();
+      emitBufferedList(oldest.getValue(), out);
+    }
+
+    private void emitBufferedList(BufferedList<K> buf, OutputReceiver<KV<K, List<byte[]>>> out) {
       bufferedBytes -= buf.bytes;
       MID_BUNDLE_FLUSHES.inc();
       OUTPUT_LISTS.inc();
@@ -610,25 +606,23 @@ public class GroupIntoBatches<K, InputT>
           KV.of(buf.key, buf.items),
           buf.minTimestamp,
           Collections.singletonList(buf.window),
-          buf.pane);
+          PaneInfo.NO_FIRING);
     }
 
-    private static final class BufferedList<K, InputT> {
+    private static final class BufferedList<K> {
       final K key;
-      final List<InputT> items = new ArrayList<>();
+      final List<byte[]> items = new ArrayList<>();
       final BoundedWindow window;
-      final PaneInfo pane;
       Instant minTimestamp;
       long bytes;
 
-      BufferedList(K key, Instant initialTs, BoundedWindow window, PaneInfo pane) {
+      BufferedList(K key, Instant initialTs, BoundedWindow window) {
         this.key = key;
         this.minTimestamp = initialTs;
         this.window = window;
-        this.pane = pane;
       }
 
-      void add(InputT item, long itemBytes, Instant ts) {
+      void add(byte[] item, long itemBytes, Instant ts) {
         items.add(item);
         bytes += itemBytes;
         if (ts.isBefore(minTimestamp)) {
@@ -639,12 +633,10 @@ public class GroupIntoBatches<K, InputT>
 
     private static final class WindowedKey {
       final BoundedWindow window;
-      final PaneInfo pane;
       @Nullable final Object structuralKey;
 
-      WindowedKey(BoundedWindow window, PaneInfo pane, @Nullable Object structuralKey) {
+      WindowedKey(BoundedWindow window, @Nullable Object structuralKey) {
         this.window = window;
-        this.pane = pane;
         this.structuralKey = structuralKey;
       }
 
@@ -658,33 +650,34 @@ public class GroupIntoBatches<K, InputT>
         }
         WindowedKey other = (WindowedKey) o;
         return Objects.equals(window, other.window)
-            && Objects.equals(pane, other.pane)
             && Objects.equals(structuralKey, other.structuralKey);
       }
 
       @Override
       public int hashCode() {
-        return Objects.hash(window, pane, structuralKey);
+        return Objects.hash(window, structuralKey);
       }
     }
   }
 
   /**
-   * Stateful batching {@link DoFn} consuming pre-batched {@code KV<K, List<InputT>>} records,
-   * persisting {@code BagState<List<InputT>>} via {@link ListCoder}, triggering on logical element
-   * counts and byte sizes, and flattening {@code Iterable<List<InputT>>} back to {@code
-   * Iterable<InputT>} on output.
+   * Stateful batching {@link DoFn} consuming pre-batched {@code KV<K, List<byte[]>>} records,
+   * persisting {@code BagState<List<byte[]>>} via {@link ListCoder} of {@link ByteArrayCoder},
+   * triggering on logical element counts and byte sizes without deserializing values on arrival,
+   * and decoding and flattening {@code Iterable<List<byte[]>>} back to {@code Iterable<InputT>} on
+   * output.
    */
   @VisibleForTesting
   static class PreBatchedGroupIntoBatchesDoFn<K, InputT>
-      extends DoFn<KV<K, List<InputT>>, KV<K, Iterable<InputT>>> {
+      extends DoFn<KV<K, List<byte[]>>, KV<K, Iterable<InputT>>> {
 
     private static final Logger LOG = LoggerFactory.getLogger(PreBatchedGroupIntoBatchesDoFn.class);
     private final long batchSize;
     private final long batchSizeBytes;
-    @Nullable private final SerializableFunction<InputT, Long> weigher;
+    @Nullable private final SerializableFunction<InputT, Long> customWeigher;
     private final Duration maxBufferingDuration;
     private final Duration allowedLateness;
+    private final Coder<InputT> valueCoder;
 
     private static final String TIMER_HOLD_ID = "watermarkHold";
 
@@ -699,7 +692,7 @@ public class GroupIntoBatches<K, InputT>
     private static final String BATCH_ID = "batch";
 
     @StateId(BATCH_ID)
-    private final StateSpec<BagState<List<InputT>>> batchSpec;
+    private final StateSpec<BagState<List<byte[]>>> batchSpec;
 
     private static final String NUM_ELEMENTS_IN_BATCH_ID = "numElementsInBatch";
 
@@ -724,16 +717,17 @@ public class GroupIntoBatches<K, InputT>
     PreBatchedGroupIntoBatchesDoFn(
         long batchSize,
         long batchSizeBytes,
-        @Nullable SerializableFunction<InputT, Long> weigher,
+        @Nullable SerializableFunction<InputT, Long> customWeigher,
         Duration maxBufferingDuration,
         Duration allowedLateness,
         Coder<InputT> inputValueCoder) {
       this.batchSize = batchSize;
       this.batchSizeBytes = batchSizeBytes;
-      this.weigher = weigher;
+      this.customWeigher = customWeigher;
       this.maxBufferingDuration = maxBufferingDuration;
       this.allowedLateness = allowedLateness;
-      this.batchSpec = StateSpecs.bag(ListCoder.of(inputValueCoder));
+      this.valueCoder = inputValueCoder;
+      this.batchSpec = StateSpecs.bag(ListCoder.of(ByteArrayCoder.of()));
 
       Combine.BinaryCombineLongFn sumCombineFn =
           new Combine.BinaryCombineLongFn() {
@@ -776,21 +770,21 @@ public class GroupIntoBatches<K, InputT>
     public void processElement(
         @TimerId(END_OF_BUFFERING_ID) Timer bufferingTimer,
         @TimerId(TIMER_HOLD_ID) Timer holdTimer,
-        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(BATCH_ID) BagState<List<byte[]>> batch,
         @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
         @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
         @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
         @StateId(MIN_BUFFERED_TS) CombiningState<Long, long[], Long> minBufferedTs,
-        @Element KV<K, List<InputT>> element,
+        @Element KV<K, List<byte[]>> element,
         @Timestamp Instant elementTs,
         BoundedWindow window,
         OutputReceiver<KV<K, Iterable<InputT>>> receiver) {
-      List<InputT> incomingList = element.getValue();
+      List<byte[]> incomingList = element.getValue();
       if (incomingList.isEmpty()) {
         return;
       }
 
-      final boolean shouldCareAboutWeight = weigher != null && batchSizeBytes != Long.MAX_VALUE;
+      final boolean shouldCareAboutWeight = batchSizeBytes != Long.MAX_VALUE;
       final boolean shouldCareAboutMaxBufferingDuration =
           maxBufferingDuration.isLongerThan(Duration.ZERO);
 
@@ -814,7 +808,11 @@ public class GroupIntoBatches<K, InputT>
       if (shouldCareAboutWeight) {
         elementWeights = new long[incomingList.size()];
         for (int i = 0; i < incomingList.size(); i++) {
-          long w = weigher.apply(incomingList.get(i));
+          byte[] encoded = incomingList.get(i);
+          long w =
+              customWeigher != null
+                  ? customWeigher.apply(decodeValue(encoded))
+                  : (long) encoded.length;
           elementWeights[i] = w;
           incomingBytes += w;
         }
@@ -855,7 +853,7 @@ public class GroupIntoBatches<K, InputT>
         // Fire early if adding this element would exceed batchSizeBytes.
         if (shouldCareAboutWeight && currentCount > 0 && currentBytes + weight > batchSizeBytes) {
           LOG.debug("*** EARLY FIRE OF BATCH *** for window {}", window);
-          List<InputT> chunk = sliceList(incomingList, chunkStart, i);
+          List<byte[]> chunk = sliceList(incomingList, chunkStart, i);
           emitAndMaybeClear(
               receiver,
               key,
@@ -882,7 +880,7 @@ public class GroupIntoBatches<K, InputT>
         if (currentCount >= batchSize
             || (shouldCareAboutWeight && currentBytes >= batchSizeBytes)) {
           LOG.debug("*** END OF BATCH *** for window {}", window);
-          List<InputT> chunk = sliceList(incomingList, chunkStart, i + 1);
+          List<byte[]> chunk = sliceList(incomingList, chunkStart, i + 1);
           emitAndMaybeClear(
               receiver,
               key,
@@ -904,9 +902,9 @@ public class GroupIntoBatches<K, InputT>
         }
       }
 
-      // Buffer any remaining elements in BagState as a single List<InputT>.
+      // Buffer any remaining elements in BagState as a single List<byte[]>.
       if (chunkStart < incomingList.size()) {
-        List<InputT> remainder = sliceList(incomingList, chunkStart, incomingList.size());
+        List<byte[]> remainder = sliceList(incomingList, chunkStart, incomingList.size());
         batch.add(remainder);
         storedBatchSize.add((long) remainder.size());
         if (shouldCareAboutWeight) {
@@ -934,7 +932,7 @@ public class GroupIntoBatches<K, InputT>
         OutputReceiver<KV<K, Iterable<InputT>>> receiver,
         @Timestamp Instant timestamp,
         @Key K key,
-        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(BATCH_ID) BagState<List<byte[]>> batch,
         @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
         @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
         @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
@@ -954,7 +952,7 @@ public class GroupIntoBatches<K, InputT>
     public void onWindowExpiration(
         OutputReceiver<KV<K, Iterable<InputT>>> receiver,
         @Key K key,
-        @StateId(BATCH_ID) BagState<List<InputT>> batch,
+        @StateId(BATCH_ID) BagState<List<byte[]>> batch,
         @StateId(NUM_ELEMENTS_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSize,
         @StateId(NUM_BYTES_IN_BATCH_ID) CombiningState<Long, long[], Long> storedBatchSizeBytes,
         @StateId(TIMER_TIMESTAMP) ValueState<Long> timerTs,
@@ -1008,14 +1006,22 @@ public class GroupIntoBatches<K, InputT>
       return new ArrayList<>(list.subList(fromIndex, toIndex));
     }
 
+    private InputT decodeValue(byte[] encoded) {
+      try {
+        return CoderUtils.decodeFromByteArray(valueCoder, encoded, Coder.Context.NESTED);
+      } catch (CoderException e) {
+        throw new RuntimeException(e);
+      }
+    }
+
     private void emitAndMaybeClear(
         OutputReceiver<KV<K, Iterable<InputT>>> receiver,
         K key,
         boolean hasStateInBag,
         long oldOutputTs,
         Instant elementTs,
-        List<InputT> chunk,
-        BagState<List<InputT>> batch,
+        List<byte[]> chunk,
+        BagState<List<byte[]>> batch,
         CombiningState<Long, long[], Long> storedBatchSize,
         CombiningState<Long, long[], Long> storedBatchSizeBytes,
         ValueState<Long> timerTs,
@@ -1023,43 +1029,47 @@ public class GroupIntoBatches<K, InputT>
         Timer bufferingTimer,
         Timer holdTimer) {
       if (hasStateInBag) {
-        Iterable<List<InputT>> bufferedLists = batch.read();
-        Iterable<InputT> flattened =
-            chunk.isEmpty()
-                ? Iterables.concat(bufferedLists)
-                : Iterables.concat(Iterables.concat(bufferedLists), chunk);
-        long outputTs =
-            chunk.isEmpty() ? oldOutputTs : Math.min(oldOutputTs, elementTs.getMillis());
-        if (!Iterables.isEmpty(flattened)) {
-          receiver.outputWithTimestamp(KV.of(key, flattened), Instant.ofEpochMilli(outputTs));
+        Iterable<List<byte[]>> bufferedLists = batch.read();
+        Iterable<byte[]> flattenedBytes = Iterables.concat(bufferedLists);
+        if (!chunk.isEmpty()) {
+          flattenedBytes = Iterables.concat(flattenedBytes, chunk);
+        }
+        if (!Iterables.isEmpty(flattenedBytes)) {
+          long outputTs =
+              chunk.isEmpty() ? oldOutputTs : Math.min(oldOutputTs, elementTs.getMillis());
+          receiver.outputWithTimestamp(
+              KV.of(key, Iterables.transform(flattenedBytes, this::decodeValue)),
+              Instant.ofEpochMilli(outputTs));
         }
         clearState(batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
         bufferingTimer.clear();
         holdTimer.clear();
       } else if (!chunk.isEmpty()) {
-        receiver.outputWithTimestamp(KV.of(key, chunk), elementTs);
+        receiver.outputWithTimestamp(
+            KV.of(key, Iterables.transform(chunk, this::decodeValue)), elementTs);
       }
     }
 
     private void flushBatch(
         OutputReceiver<KV<K, Iterable<InputT>>> receiver,
         K key,
-        BagState<List<InputT>> batch,
+        BagState<List<byte[]>> batch,
         CombiningState<Long, long[], Long> storedBatchSize,
         CombiningState<Long, long[], Long> storedBatchSizeBytes,
         ValueState<Long> timerTs,
         CombiningState<Long, long[], Long> minBufferedTs) {
-      Iterable<List<InputT>> bufferedLists = batch.read();
-      Iterable<InputT> values = Iterables.concat(bufferedLists);
-      if (!Iterables.isEmpty(values)) {
+      Iterable<List<byte[]>> bufferedLists = batch.read();
+      Iterable<byte[]> flattenedBytes = Iterables.concat(bufferedLists);
+      if (!Iterables.isEmpty(flattenedBytes)) {
         receiver.outputWithTimestamp(
-            KV.of(key, values), Instant.ofEpochMilli(minBufferedTs.read()));
+            KV.of(key, Iterables.transform(flattenedBytes, this::decodeValue)),
+            Instant.ofEpochMilli(minBufferedTs.read()));
       }
       clearState(batch, storedBatchSize, storedBatchSizeBytes, timerTs, minBufferedTs);
     }
 
     private void clearState(
-        BagState<List<InputT>> batch,
+        BagState<List<byte[]>> batch,
         CombiningState<Long, long[], Long> storedBatchSize,
         CombiningState<Long, long[], Long> storedBatchSizeBytes,
         ValueState<Long> timerTs,
