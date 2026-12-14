@@ -19,6 +19,7 @@
 
 # pytype: skip-file
 
+import contextlib
 import io
 import json
 import logging
@@ -185,6 +186,7 @@ class SdkWorkerMainTest(unittest.TestCase):
 
     Stages session as the main session file unless it is None. Returns the
     session file path and the module's records for a missing session file.
+    Process-wide settings that create_harness configures stay unchanged.
     """
     import sys
     import tempfile
@@ -194,7 +196,14 @@ class SdkWorkerMainTest(unittest.TestCase):
       options['beam:option:save_main_session:v1'] = save_main_session
     root_logger = logging.getLogger()
     self.addCleanup(root_logger.setLevel, root_logger.level)
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with contextlib.ExitStack() as stack:
+      for target, setter in (
+          (RuntimeValueProvider, 'set_runtime_options'),
+          (sdk_worker_main.filesystems.FileSystems, 'set_options'),
+          (sdk_worker_main.MetricsFlag, 'set_default_pipeline_options'),
+          (sdk_worker_main.pickler, 'set_library')):
+        stack.enter_context(unittest.mock.patch.object(target, setter))
+      temp_dir = stack.enter_context(tempfile.TemporaryDirectory())
       staged_dir = os.path.join(temp_dir, sdk_worker_main._STAGED_DIRECTORY)
       session_file = os.path.join(staged_dir, names.PICKLED_MAIN_SESSION_FILE)
       if session is not None:
