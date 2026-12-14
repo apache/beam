@@ -169,6 +169,8 @@ class FlinkStreamingTransformTranslators {
         PTransformTranslation.COMBINE_PER_KEY_TRANSFORM_URN, new CombinePerKeyTranslator());
 
     TRANSLATORS.put(PTransformTranslation.TEST_STREAM_TRANSFORM_URN, new TestStreamTranslator());
+
+    RegisteredStreamingTransformTranslators.registerAll(TRANSLATORS);
   }
 
   private static final String FORCED_SLOT_GROUP = "beam";
