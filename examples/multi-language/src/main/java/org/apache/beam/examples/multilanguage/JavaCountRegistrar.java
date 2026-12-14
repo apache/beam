@@ -18,10 +18,10 @@
 package org.apache.beam.examples.multilanguage;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.beam.sdk.expansion.ExternalTransformRegistrar;
 import org.apache.beam.sdk.transforms.ExternalTransformBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 @AutoService(ExternalTransformRegistrar.class)
 public class JavaCountRegistrar implements ExternalTransformRegistrar {

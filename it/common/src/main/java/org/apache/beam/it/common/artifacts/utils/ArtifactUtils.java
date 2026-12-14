@@ -17,17 +17,17 @@
  */
 package org.apache.beam.it.common.artifacts.utils;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Arrays.stream;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auth.Credentials;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
+import com.google.common.base.Strings;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** Utilities for working with test artifacts. */
 public final class ArtifactUtils {

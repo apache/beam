@@ -18,6 +18,7 @@ package dataflowlib
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -328,6 +329,12 @@ func currentStateMessage(currentState, jobID string) (bool, string, error) {
 // is taken from GOOGLE_CLOUD_UNIVERSE_DOMAIN or, if unset, from the default
 // credentials.
 func NewClient(ctx context.Context, endpoint string) (*df.Service, error) {
+	return newClient(ctx, endpoint, os.LookupEnv)
+}
+
+// newClient is NewClient with the environment to read the AI coding agent
+// from. extra options are for tests.
+func newClient(ctx context.Context, endpoint string, lookup lookupEnv, extra ...option.ClientOption) (*df.Service, error) {
 	opts := []option.ClientOption{option.WithScopes(df.CloudPlatformScope)}
 	if endpoint != "" {
 		log.Infof(ctx, "Dataflow endpoint override: %s", endpoint)
@@ -338,7 +345,16 @@ func NewClient(ctx context.Context, endpoint string) (*df.Service, error) {
 	if ud := gcpx.GetUniverseDomain(ctx); ud != "" {
 		opts = append(opts, option.WithUniverseDomain(ud))
 	}
-	return df.NewService(ctx, opts...)
+	opts = append(opts, extra...)
+	svc, err := df.NewService(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// The client appends this to the User-Agent header of every request.
+	if agent := detectAIAgent(lookup); agent != "" {
+		svc.UserAgent = userAgentPrefix + agent
+	}
+	return svc, nil
 }
 
 // GetRunningJobByName gets a Dataflow job running by its name and returns an

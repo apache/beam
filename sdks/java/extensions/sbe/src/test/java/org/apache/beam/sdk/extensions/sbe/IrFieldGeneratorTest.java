@@ -21,13 +21,13 @@ import static org.apache.beam.sdk.extensions.sbe.TestSchemas.getIr;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import java.util.UUID;
 import org.apache.beam.sdk.extensions.sbe.SbeSchema.IrOptions;
 import org.apache.beam.sdk.extensions.sbe.TestSchemas.OnlyPrimitives;
 import org.apache.beam.sdk.extensions.sbe.TestSchemas.OnlyPrimitivesMultiMessage;
 import org.apache.beam.sdk.extensions.sbe.TestSchemas.OnlyPrimitivesMultiMessage.Primitives1;
 import org.apache.beam.sdk.extensions.sbe.TestSchemas.OnlyPrimitivesMultiMessage.Primitives2;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;

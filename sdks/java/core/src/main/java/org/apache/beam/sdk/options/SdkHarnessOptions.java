@@ -22,6 +22,8 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import java.time.Duration;
@@ -38,8 +40,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.util.InstanceBuilder;
 import org.apache.beam.sdk.util.Secret;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.index.qual.NonNegative;
 
 /** Options that are used to control configuration of the SDK harness. */
@@ -558,4 +558,54 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   String getPipelineProtoHash();
 
   void setPipelineProtoHash(String hash);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness data stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). Experimental named data streams currently each
+   * have a separate buffer of this size. When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness data stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Experimental named data streams "
+          + "currently each have a separate buffer of this size. Set to 0 to use the legacy "
+          + "periodic message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getDataOutboundBufferSizeBytes();
+
+  void setDataOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness state stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness state stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getStateOutboundBufferSizeBytes();
+
+  void setStateOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness control stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness control stream. Defaults to 20 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(20L * 1024 * 1024)
+  @NonNegative
+  long getControlOutboundBufferSizeBytes();
+
+  void setControlOutboundBufferSizeBytes(@NonNegative long value);
 }
