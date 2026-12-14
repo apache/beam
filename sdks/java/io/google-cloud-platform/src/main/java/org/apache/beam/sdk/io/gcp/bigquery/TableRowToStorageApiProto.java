@@ -313,22 +313,6 @@ public class TableRowToStorageApiProto {
   private static final long PICOSECOND_PRECISION = 12L;
   static final org.joda.time.LocalDate JODA_EPOCH_DATE = new org.joda.time.LocalDate(1970, 1, 1);
 
-  static long parseTimestampMicrosString(String value) {
-    return FastTemporalParsers.parseTimestampMicros(value);
-  }
-
-  static int parseDateEpochDayString(String value) {
-    return FastTemporalParsers.parseDateEpochDay(value);
-  }
-
-  static long parseDatetimeMicrosString(String value) {
-    return FastTemporalParsers.parseDatetimeMicros(value);
-  }
-
-  static long parseTimeMicrosString(String value) {
-    return FastTemporalParsers.parseTimeMicros(value);
-  }
-
   // Map of functions to convert json values into the value expected in the Vortex proto object.
   static final Map<TableFieldSchema.Type, ThrowingBiFunction<String, Object, @Nullable Object>>
       TYPE_MAP_PROTO_CONVERTERS =
@@ -400,7 +384,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIMESTAMP,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return parseTimestampMicrosString((String) value);
+                      return FastTemporalParsers.parseTimestampMicros((String) value);
                     } else if (value instanceof Instant) {
                       return toEpochMicros((Instant) value);
                     } else if (value instanceof org.joda.time.Instant) {
@@ -421,7 +405,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.DATE,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return parseDateEpochDayString((String) value);
+                      return FastTemporalParsers.parseDateEpochDay((String) value);
                     } else if (value instanceof LocalDate) {
                       return ((Long) ((LocalDate) value).toEpochDay()).intValue();
                     } else if (value instanceof org.joda.time.LocalDate) {
@@ -476,7 +460,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.DATETIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return parseDatetimeMicrosString((String) value);
+                      return FastTemporalParsers.parseDatetimeMicros((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalDateTime) {
@@ -491,7 +475,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return parseTimeMicrosString((String) value);
+                      return FastTemporalParsers.parseTimeMicros((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalTime) {
