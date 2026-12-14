@@ -19,7 +19,7 @@ name: PostCommit CodeQL
 
 on:
   schedule:
-    - cron: '25 4/12 * * *'
+    - cron: '25 10 * * *'
   pull_request:
     paths: ['release/trigger_all_tests.json', '.github/trigger_files/beam_PostCommit_CodeQL.json']
   workflow_dispatch:
