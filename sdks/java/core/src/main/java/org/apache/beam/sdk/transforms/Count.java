@@ -166,31 +166,7 @@ public class Count {
 
     @Override
     public Coder<long[]> getAccumulatorCoder(CoderRegistry registry, Coder<T> inputCoder) {
-      return new AtomicCoder<long[]>() {
-        @Override
-        public void encode(long[] value, OutputStream outStream) throws IOException {
-          VarInt.encode(value[0], outStream);
-        }
-
-        @Override
-        public long[] decode(InputStream inStream) throws IOException, CoderException {
-          try {
-            return new long[] {VarInt.decodeLong(inStream)};
-          } catch (EOFException | UTFDataFormatException exn) {
-            throw new CoderException(exn);
-          }
-        }
-
-        @Override
-        public boolean isRegisterByteSizeObserverCheap(long[] value) {
-          return true;
-        }
-
-        @Override
-        protected long getEncodedElementByteSize(long[] value) {
-          return VarInt.getLength(value[0]);
-        }
-      };
+      return CountAccumulatorCoder.INSTANCE;
     }
 
     @Override
@@ -207,6 +183,35 @@ public class Count {
     public String getIncompatibleGlobalWindowErrorMessage() {
       return "If the input collection uses a windowing strategy other than GlobalWindows, "
           + "use Combine.globally(Count.<T>combineFn()).withoutDefaults() instead.";
+    }
+  }
+
+  /** The {@link Coder} for the {@code long[]} accumulator of {@link CountFn}. */
+  private static class CountAccumulatorCoder extends AtomicCoder<long[]> {
+    private static final CountAccumulatorCoder INSTANCE = new CountAccumulatorCoder();
+
+    @Override
+    public void encode(long[] value, OutputStream outStream) throws IOException {
+      VarInt.encode(value[0], outStream);
+    }
+
+    @Override
+    public long[] decode(InputStream inStream) throws IOException, CoderException {
+      try {
+        return new long[] {VarInt.decodeLong(inStream)};
+      } catch (EOFException | UTFDataFormatException exn) {
+        throw new CoderException(exn);
+      }
+    }
+
+    @Override
+    public boolean isRegisterByteSizeObserverCheap(long[] value) {
+      return true;
+    }
+
+    @Override
+    protected long getEncodedElementByteSize(long[] value) {
+      return VarInt.getLength(value[0]);
     }
   }
 }

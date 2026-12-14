@@ -18,16 +18,23 @@
 package org.apache.beam.sdk.transforms;
 
 import static org.apache.beam.sdk.TestUtils.NO_LINES;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.List;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.joda.time.Duration;
@@ -119,5 +126,25 @@ public class CountTest {
     exceptionRule.expect(IllegalStateException.class);
     exceptionRule.expectMessage(expected);
     windowed.apply(Count.globally());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testCountFnAccumulatorCoderDoesNotCaptureCountFn() throws Exception {
+    Coder<long[]> coder =
+        (Coder<long[]>)
+            Count.<String>combineFn()
+                .getAccumulatorCoder(CoderRegistry.createDefault(), StringUtf8Coder.of());
+
+    assertFalse(coder.getClass().isAnonymousClass());
+    for (Field field : coder.getClass().getDeclaredFields()) {
+      assertFalse(field.getName(), field.isSynthetic());
+    }
+
+    CoderProperties.coderSerializable(coder);
+    long[] decoded =
+        CoderUtils.decodeFromByteArray(
+            coder, CoderUtils.encodeToByteArray(coder, new long[] {42L}));
+    assertArrayEquals(new long[] {42L}, decoded);
   }
 }
