@@ -20,6 +20,7 @@
 # pytype: skip-file
 
 import io
+import json
 import logging
 import os
 import unittest
@@ -30,6 +31,7 @@ from hamcrest import has_entry
 
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.options.value_provider import RuntimeValueProvider
+from apache_beam.runners.internal import names
 from apache_beam.runners.worker import sdk_worker_main
 from apache_beam.runners.worker import worker_status
 from apache_beam.utils.plugin import BeamPlugin
@@ -177,6 +179,62 @@ class SdkWorkerMainTest(unittest.TestCase):
       finally:
         if staged_dir in sys.path:
           sys.path.remove(staged_dir)
+
+  def _run_harness_for_main_session(self, save_main_session, session=None):
+    """Runs a dry-run harness in a temporary worker directory.
+
+    Stages session as the main session file unless it is None. Returns the
+    session file path and the module's records for a missing session file.
+    """
+    import sys
+    import tempfile
+
+    options = {}
+    if save_main_session is not None:
+      options['beam:option:save_main_session:v1'] = save_main_session
+    root_logger = logging.getLogger()
+    self.addCleanup(root_logger.setLevel, root_logger.level)
+    with tempfile.TemporaryDirectory() as temp_dir:
+      staged_dir = os.path.join(temp_dir, sdk_worker_main._STAGED_DIRECTORY)
+      session_file = os.path.join(staged_dir, names.PICKLED_MAIN_SESSION_FILE)
+      if session is not None:
+        os.mkdir(staged_dir)
+        with open(session_file, 'wb') as f:
+          f.write(session)
+      try:
+        with self.assertLogs(sdk_worker_main.__name__, level='INFO') as logs:
+          sdk_worker_main.create_harness({
+              'CONTROL_API_SERVICE_DESCRIPTOR': '',
+              'PIPELINE_OPTIONS': json.dumps(options),
+              'SEMI_PERSISTENT_DIRECTORY': temp_dir,
+          },
+                                         dry_run=True)
+      finally:
+        if staged_dir in sys.path:
+          sys.path.remove(staged_dir)
+    records = [
+        record for record in logs.records
+        if record.msg.startswith('No session file found')
+    ]
+    return session_file, records
+
+  def test_missing_main_session_file_logs_info_when_saving_disabled(self):
+    _, records = self._run_harness_for_main_session(False)
+    self.assertEqual([record.levelname for record in records], ['INFO'])
+
+  def test_missing_main_session_file_warns_unless_saving_disabled(self):
+    for save_main_session in (True, None):
+      with self.subTest(save_main_session=save_main_session):
+        _, records = self._run_harness_for_main_session(save_main_session)
+        self.assertEqual([record.levelname for record in records], ['WARNING'])
+
+  def test_existing_main_session_file_loads_when_saving_disabled(self):
+    with unittest.mock.patch.object(sdk_worker_main.pickler,
+                                    'load_session') as load_session:
+      session_file, records = self._run_harness_for_main_session(
+          False, session=b'session')
+    load_session.assert_called_once_with(session_file)
+    self.assertEqual(records, [])
 
   @staticmethod
   def _overrides_case_to_option_dict(case):

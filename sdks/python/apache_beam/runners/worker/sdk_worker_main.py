@@ -148,7 +148,10 @@ def create_harness(environment, dry_run=False):
   _worker_id = environment.get('WORKER_ID', None)
 
   try:
-    _load_main_session(semi_persistent_directory)
+    _load_main_session(
+        semi_persistent_directory,
+        save_main_session=sdk_pipeline_options.view_as(
+            SetupOptions).save_main_session)
   except LoadMainSessionException:
     exception_details = traceback.format_exc()
     _LOGGER.error(
@@ -390,8 +393,12 @@ class LoadMainSessionException(Exception):
   pass
 
 
-def _load_main_session(semi_persistent_directory):
-  """Loads a pickled main session from the path specified."""
+def _load_main_session(semi_persistent_directory, save_main_session=None):
+  """Loads a pickled main session from the path specified.
+
+  A missing session file is expected when save_main_session is False, so it is
+  logged at INFO. It stays a warning when saving is enabled or unknown (None).
+  """
   if pickler.is_currently_dill():
     warn_msg = ' Functions defined in __main__ (interactive session) may fail.'
     err_msg = ' Functions defined in __main__ (interactive session) will ' \
@@ -418,7 +425,9 @@ def _load_main_session(semi_persistent_directory):
       else:
         pickler.load_session(session_file)
     else:
-      _LOGGER.warning('No session file found: %s.%s', warn_msg, session_file)
+      log_level = logging.INFO if save_main_session is False else logging.WARNING
+      _LOGGER.log(
+          log_level, 'No session file found: %s.%s', warn_msg, session_file)
   else:
     _LOGGER.warning('No semi_persistent_directory found: %s', warn_msg)
 
