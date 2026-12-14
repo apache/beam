@@ -17,7 +17,8 @@
  */
 package org.apache.beam.sdk.schemas.utils;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.ObjectWriter;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.nio.charset.StandardCharsets;
@@ -91,12 +92,17 @@ import org.json.JSONObject;
  */
 public class JsonUtils {
 
-  /** Returns a {@link SimpleFunction} mapping JSON byte[] arrays to Beam {@link Row}s. */
+  /**
+   * Returns a {@link SimpleFunction} mapping UTF-8 JSON byte[] arrays to Beam {@link Row}s.
+   *
+   * <p>Input bytes are parsed directly as strict RFC 8259 UTF-8; malformed UTF-8 sequences fail
+   * with {@link org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException}.
+   */
   public static SimpleFunction<byte[], Row> getJsonBytesToRowFunction(Schema beamSchema) {
     return new JsonToRowFn<byte[]>(beamSchema) {
       @Override
       public Row apply(byte[] input) {
-        return RowJsonUtils.jsonToRow(objectMapper, input);
+        return RowJsonUtils.jsonToRow(objectReader, input);
       }
     };
   }
@@ -106,7 +112,7 @@ public class JsonUtils {
     return new JsonToRowFn<String>(beamSchema) {
       @Override
       public Row apply(String jsonString) {
-        return RowJsonUtils.jsonToRow(objectMapper, jsonString);
+        return RowJsonUtils.jsonToRow(objectReader, jsonString);
       }
     };
   }
@@ -116,7 +122,7 @@ public class JsonUtils {
     return new RowToJsonFn<byte[]>(beamSchema) {
       @Override
       public byte[] apply(Row input) {
-        return RowJsonUtils.rowToJsonAsBytes(objectMapper, input);
+        return RowJsonUtils.rowToJsonAsBytes(objectWriter, input);
       }
     };
   }
@@ -126,7 +132,7 @@ public class JsonUtils {
     return new RowToJsonFn<String>(beamSchema) {
       @Override
       public String apply(Row input) {
-        return RowJsonUtils.rowToJson(objectMapper, input);
+        return RowJsonUtils.rowToJson(objectWriter, input);
       }
     };
   }
@@ -320,39 +326,41 @@ public class JsonUtils {
 
   private abstract static class JsonToRowFn<T> extends SimpleFunction<T, Row> {
     final Schema beamSchema;
-    transient volatile ObjectMapper objectMapper;
+    transient volatile ObjectReader objectReader;
 
     private JsonToRowFn(Schema beamSchema) {
       this.beamSchema = beamSchema;
-      objectMapper = newObjectMapper(beamSchema);
+      objectReader = newObjectReader(beamSchema);
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
       in.defaultReadObject();
-      objectMapper = newObjectMapper(beamSchema);
+      objectReader = newObjectReader(beamSchema);
     }
 
-    private static ObjectMapper newObjectMapper(Schema schema) {
-      return RowJsonUtils.newObjectMapperWith(RowJson.RowJsonDeserializer.forSchema(schema));
+    private static ObjectReader newObjectReader(Schema schema) {
+      return RowJsonUtils.newObjectMapperWith(RowJson.RowJsonDeserializer.forSchema(schema))
+          .readerFor(Row.class);
     }
   }
 
   private abstract static class RowToJsonFn<T> extends SimpleFunction<Row, T> {
     final Schema beamSchema;
-    transient volatile ObjectMapper objectMapper;
+    transient volatile ObjectWriter objectWriter;
 
     private RowToJsonFn(Schema beamSchema) {
       this.beamSchema = beamSchema;
-      objectMapper = newObjectMapper(beamSchema);
+      objectWriter = newObjectWriter(beamSchema);
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
       in.defaultReadObject();
-      objectMapper = newObjectMapper(beamSchema);
+      objectWriter = newObjectWriter(beamSchema);
     }
 
-    private static ObjectMapper newObjectMapper(Schema schema) {
-      return RowJsonUtils.newObjectMapperWith(RowJson.RowJsonSerializer.forSchema(schema));
+    private static ObjectWriter newObjectWriter(Schema schema) {
+      return RowJsonUtils.newObjectMapperWith(RowJson.RowJsonSerializer.forSchema(schema))
+          .writerFor(Row.class);
     }
   }
 
