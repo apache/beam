@@ -22,6 +22,8 @@ import static java.util.Collections.singletonList;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -70,6 +72,7 @@ import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.MultimapState;
 import org.apache.beam.sdk.state.OrderedListState;
+import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
@@ -942,6 +945,7 @@ public class FnApiStateAccessorTest {
 
           @Override
           public String extractOutput(String accumulator, CombineWithContext.Context c) {
+            assertTrue(c.getPipelineOptions() != null);
             return c.sideInput(sideInput.view) + "|" + accumulator;
           }
         };
@@ -1735,6 +1739,285 @@ public class FnApiStateAccessorTest {
 
     supplier.reset();
     assertEquals(0, supplier.getL2CacheSize());
+  }
+
+  @Test
+  public void testAllUserStateOperationsOnCachedStateWrappers() {
+    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+    AtomicReference<String> currentKey = new AtomicReference<>("k1");
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-all-ops"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            currentKey,
+            currentWindow);
+
+    // ValueState
+    ValueState<String> valueState =
+        accessor.bindValue("val", StateSpecs.value(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertSame(valueState, valueState.readLater());
+    assertNull(valueState.read());
+    valueState.write("v1");
+    assertEquals("v1", valueState.read());
+    valueState.clear();
+    assertNull(valueState.read());
+
+    // BagState
+    BagState<String> bagState =
+        accessor.bindBag("bag", StateSpecs.bag(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertTrue(readWithPrefetch(bagState.isEmpty()));
+    bagState.add("b1");
+    bagState.add("b2");
+    assertFalse(bagState.isEmpty().read());
+    assertSame(bagState, bagState.readLater());
+    assertThat(bagState.read(), containsInAnyOrder("b1", "b2"));
+    bagState.clear();
+    assertTrue(bagState.isEmpty().read());
+
+    // SetState
+    SetState<String> setState =
+        accessor.bindSet("set", StateSpecs.set(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertTrue(readWithPrefetch(setState.isEmpty()));
+    assertFalse(readWithPrefetch(setState.contains("x")));
+    assertTrue(setState.addIfAbsent("x").read());
+    assertFalse(setState.addIfAbsent("x").read());
+    setState.add("y");
+    assertTrue(setState.contains("x").read());
+    assertFalse(setState.isEmpty().read());
+    assertSame(setState, setState.readLater());
+    assertThat(setState.read(), containsInAnyOrder("x", "y"));
+    setState.remove("x");
+    assertFalse(setState.contains("x").read());
+    setState.clear();
+    assertTrue(setState.isEmpty().read());
+
+    // MapState
+    MapState<String, String> mapState =
+        accessor.bindMap(
+            "map",
+            StateSpecs.map(StringUtf8Coder.of(), StringUtf8Coder.of()),
+            StringUtf8Coder.of(),
+            StringUtf8Coder.of());
+    assertTrue(readWithPrefetch(mapState.isEmpty()));
+    assertNull(mapState.computeIfAbsent("k1", k -> "v1").read());
+    assertEquals("v1", mapState.computeIfAbsent("k1", k -> "v2").read());
+    mapState.put("k2", "v2");
+    assertEquals("v1", readWithPrefetch(mapState.get("k1")));
+    assertThat(readWithPrefetch(mapState.keys()), containsInAnyOrder("k1", "k2"));
+    assertThat(readWithPrefetch(mapState.values()), containsInAnyOrder("v1", "v2"));
+    assertEquals(2, Iterables.size(readWithPrefetch(mapState.entries())));
+    assertFalse(mapState.isEmpty().read());
+    mapState.remove("k1");
+    assertNull(mapState.get("k1").read());
+    mapState.clear();
+    assertTrue(mapState.isEmpty().read());
+
+    // MultimapState
+    MultimapState<String, String> multimapState =
+        accessor.bindMultimap(
+            "mmap",
+            StateSpecs.multimap(StringUtf8Coder.of(), StringUtf8Coder.of()),
+            StringUtf8Coder.of(),
+            StringUtf8Coder.of());
+    assertTrue(readWithPrefetch(multimapState.isEmpty()));
+    assertFalse(readWithPrefetch(multimapState.containsKey("m1")));
+    multimapState.put("m1", "a");
+    multimapState.put("m1", "b");
+    assertTrue(multimapState.containsKey("m1").read());
+    assertThat(readWithPrefetch(multimapState.get("m1")), containsInAnyOrder("a", "b"));
+    assertThat(readWithPrefetch(multimapState.keys()), containsInAnyOrder("m1"));
+    assertEquals(2, Iterables.size(readWithPrefetch(multimapState.entries())));
+    assertFalse(multimapState.isEmpty().read());
+    multimapState.remove("m1");
+    assertFalse(multimapState.containsKey("m1").read());
+    multimapState.clear();
+    assertTrue(multimapState.isEmpty().read());
+
+    // OrderedListState
+    OrderedListState<String> orderedListState =
+        accessor.bindOrderedList(
+            "olist", StateSpecs.orderedList(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertTrue(readWithPrefetch(orderedListState.isEmpty()));
+    TimestampedValue<String> tv1 = TimestampedValue.of("e1", Instant.ofEpochMilli(10));
+    TimestampedValue<String> tv2 = TimestampedValue.of("e2", Instant.ofEpochMilli(20));
+    orderedListState.add(tv1);
+    orderedListState.add(tv2);
+    assertFalse(orderedListState.isEmpty().read());
+    assertSame(orderedListState, orderedListState.readLater());
+    assertEquals(
+        asList(tv1, tv2),
+        asList(Iterables.toArray(orderedListState.read(), TimestampedValue.class)));
+    assertSame(
+        orderedListState,
+        orderedListState.readRangeLater(Instant.ofEpochMilli(0), Instant.ofEpochMilli(25)));
+    assertEquals(
+        singletonList(tv1),
+        asList(
+            Iterables.toArray(
+                orderedListState.readRange(Instant.ofEpochMilli(0), Instant.ofEpochMilli(15)),
+                TimestampedValue.class)));
+    orderedListState.clearRange(Instant.ofEpochMilli(0), Instant.ofEpochMilli(15));
+    assertEquals(
+        singletonList(tv2),
+        asList(Iterables.toArray(orderedListState.read(), TimestampedValue.class)));
+    orderedListState.clear();
+    assertTrue(orderedListState.isEmpty().read());
+
+    // CombiningState
+    CombiningState<String, String, String> combiningState =
+        accessor.bindCombining(
+            "comb",
+            StateSpecs.combining(StringUtf8Coder.of(), new ConcatCombineFn()),
+            StringUtf8Coder.of(),
+            new ConcatCombineFn());
+    assertTrue(readWithPrefetch(combiningState.isEmpty()));
+    assertEquals("", combiningState.read());
+    combiningState.addAccum("a");
+    combiningState.addAccum("b");
+    assertEquals("ab", combiningState.getAccum());
+    assertEquals("xy", combiningState.mergeAccumulators(asList("x", "y")));
+    assertSame(combiningState, combiningState.readLater());
+    assertEquals("ab", combiningState.read());
+    assertFalse(combiningState.isEmpty().read());
+    combiningState.clear();
+    assertTrue(combiningState.isEmpty().read());
+
+    accessor.finalizeState();
+  }
+
+  private static <T> T readWithPrefetch(ReadableState<T> state) {
+    assertSame(state, state.readLater());
+    return state.read();
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testMultimapSideInputAndNonUserStateCacheTokenFiltering() throws Exception {
+    Pipeline pipeline = Pipeline.create();
+    PCollection<KV<String, String>> sidePc =
+        pipeline.apply(
+            Create.of(KV.of("unused", "unused"))
+                .withCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of())));
+    PCollectionView<Map<String, Iterable<String>>> multimapView =
+        PCollectionViews.multimapView(
+            sidePc,
+            TypeDescriptors::strings,
+            TypeDescriptors::strings,
+            sidePc.getWindowingStrategy());
+    SideInputSpec<GlobalWindow> multimapSpec =
+        SideInputSpec.create(
+            Materializations.MULTIMAP_MATERIALIZATION_URN,
+            KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()),
+            GlobalWindow.Coder.INSTANCE,
+            multimapView.getViewFn(),
+            (WindowMappingFn<GlobalWindow>) multimapView.getWindowMappingFn());
+
+    StateKey multimapKeysKey =
+        StateKey.newBuilder()
+            .setMultimapKeysSideInput(
+                StateKey.MultimapKeysSideInput.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setSideInputId(multimapView.getTagInternal().getId())
+                    .setWindow(encodeValue(GlobalWindow.Coder.INSTANCE, GlobalWindow.INSTANCE)))
+            .build();
+    FakeBeamFnStateClient fakeClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(), ImmutableMap.of(multimapKeysKey, singletonList("mk")));
+
+    CacheToken sideInputToken =
+        CacheToken.newBuilder()
+            .setSideInput(
+                CacheToken.SideInput.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setSideInputId(multimapView.getTagInternal().getId()))
+            .setToken(ByteString.copyFromUtf8("si-token"))
+            .build();
+    CacheToken userStateToken =
+        CacheToken.newBuilder()
+            .setUserState(CacheToken.UserState.getDefaultInstance())
+            .setToken(ByteString.copyFromUtf8("us-token"))
+            .build();
+
+    AtomicReference<String> currentKey = new AtomicReference<>("k1");
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-mm-si"),
+            new AtomicReference<>(asList(sideInputToken, userStateToken)),
+            Caches.noop(),
+            Caches.eternal(),
+            ImmutableMap.of(multimapView.getTagInternal(), multimapSpec),
+            currentKey,
+            currentWindow);
+
+    Map<String, Iterable<String>> sideInputMap = accessor.get(multimapView, GlobalWindow.INSTANCE);
+    assertThat(sideInputMap.keySet(), containsInAnyOrder("mk"));
+
+    // User-state bind skips the leading SideInput CacheToken and selects userStateToken
+    ValueState<String> userState =
+        accessor.bindValue("v", StateSpecs.value(StringUtf8Coder.of()), StringUtf8Coder.of());
+    userState.write("val");
+    assertEquals("val", userState.read());
+    accessor.finalizeState();
+  }
+
+  @Test
+  public void testBundleUserStateKeyEqualsHashCodeAndReset() {
+    ByteString winA = ByteString.copyFromUtf8("Aa");
+    ByteString winB = ByteString.copyFromUtf8("BB");
+    ByteString keyA = ByteString.copyFromUtf8("Aa");
+    ByteString keyB = ByteString.copyFromUtf8("BB");
+
+    FnApiStateAccessor.MutableBundleUserStateLookupKey lookup =
+        new FnApiStateAccessor.MutableBundleUserStateLookupKey();
+    lookup.set(StateKey.TypeCase.BAG_USER_STATE, "Aa", winA, keyA);
+    FnApiStateAccessor.ImmutableBundleUserStateKey immutable =
+        new FnApiStateAccessor.ImmutableBundleUserStateKey(lookup);
+
+    assertTrue(lookup.equals(lookup));
+    assertFalse(lookup.equals("not-a-key"));
+    assertFalse(lookup.equals(null));
+    assertEquals(immutable, lookup);
+    assertEquals(immutable.hashCode(), lookup.hashCode());
+
+    // Hash mismatch branch
+    FnApiStateAccessor.MutableBundleUserStateLookupKey diffHash =
+        new FnApiStateAccessor.MutableBundleUserStateLookupKey();
+    diffHash.set(StateKey.TypeCase.BAG_USER_STATE, "different", winA, keyA);
+    assertNotEquals(immutable, diffHash);
+
+    // Different stateType branch
+    diffHash.set(StateKey.TypeCase.ORDERED_LIST_USER_STATE, "Aa", winA, keyA);
+    assertNotEquals(immutable, diffHash);
+
+    // Hash-colliding mismatches on stateId, window, and key ("Aa" and "BB" share hashCode)
+    FnApiStateAccessor.MutableBundleUserStateLookupKey sameHash =
+        new FnApiStateAccessor.MutableBundleUserStateLookupKey();
+    sameHash.set(StateKey.TypeCase.BAG_USER_STATE, "BB", winA, keyA);
+    assertEquals(immutable.hashCode(), sameHash.hashCode());
+    assertNotEquals(immutable, sameHash);
+
+    sameHash.set(StateKey.TypeCase.BAG_USER_STATE, "Aa", winB, keyA);
+    assertEquals(immutable.hashCode(), sameHash.hashCode());
+    assertNotEquals(immutable, sameHash);
+
+    sameHash.set(StateKey.TypeCase.BAG_USER_STATE, "Aa", winA, keyB);
+    assertEquals(immutable.hashCode(), sameHash.hashCode());
+    assertNotEquals(immutable, sameHash);
+
+    lookup.reset();
+    assertEquals(0, lookup.hashCode());
+    assertNotEquals(immutable, lookup);
   }
 
   private StateKey multimapKeysStateKey() throws IOException {

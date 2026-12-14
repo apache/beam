@@ -20,6 +20,7 @@ package org.apache.beam.fn.harness.state;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -1201,7 +1202,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   // Bundle-local user state key hierarchy; decoupled from processWideCache keys so ptransformId
   // is not hashed/compared per element and Map<ImmutableBundleUserStateKey, Object> rejects mutable
   // lookup keys at compile time.
-  private abstract static class BundleUserStateKey {
+  @VisibleForTesting
+  abstract static class BundleUserStateKey {
     StateKey.@Nullable TypeCase stateType;
     @Nullable String stateId;
     @Nullable ByteString window;
@@ -1239,7 +1241,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private static final class ImmutableBundleUserStateKey extends BundleUserStateKey {
+  @VisibleForTesting
+  static final class ImmutableBundleUserStateKey extends BundleUserStateKey {
     ImmutableBundleUserStateKey(MutableBundleUserStateLookupKey lookupKey) {
       this.stateType = lookupKey.stateType;
       this.stateId = lookupKey.stateId;
@@ -1249,7 +1252,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private static final class MutableBundleUserStateLookupKey extends BundleUserStateKey {
+  @VisibleForTesting
+  static final class MutableBundleUserStateLookupKey extends BundleUserStateKey {
     void set(StateKey.TypeCase stateType, String stateId, ByteString window, ByteString key) {
       this.stateType = stateType;
       this.stateId = stateId;
