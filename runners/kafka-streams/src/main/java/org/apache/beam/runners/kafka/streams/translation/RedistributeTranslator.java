@@ -17,8 +17,8 @@
  */
 package org.apache.beam.runners.kafka.streams.translation;
 
+import com.google.common.collect.Iterables;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 
 /**
  * Runner-native translator for {@code beam:transform:redistribute_arbitrarily:v1}.

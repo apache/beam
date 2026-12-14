@@ -17,15 +17,15 @@
  */
 package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.InMemoryCatalog;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 public class IcebergCatalog extends InMemoryCatalog {
   // TODO(ahmedabu98): extend this to the IO implementation so
@@ -68,7 +68,7 @@ public class IcebergCatalog extends InMemoryCatalog {
 
   @Override
   public void useDatabase(String database) {
-    checkArgument(databaseExists(database), "Database '%s' does not exist.");
+    checkArgument(databaseExists(database), "Database '%s' does not exist.", database);
     currentDatabase = database;
   }
 

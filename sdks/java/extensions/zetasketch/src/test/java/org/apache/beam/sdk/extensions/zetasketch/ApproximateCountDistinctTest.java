@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.extensions.zetasketch;
 
+import com.google.common.collect.ImmutableList;
 import com.google.zetasketch.HyperLogLogPlusPlus;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -29,7 +30,6 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;

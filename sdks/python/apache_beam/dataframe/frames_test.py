@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -933,6 +934,69 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(lambda s: s.skew(), s, distributed=False)
     self._run_test(lambda s: s.kurtosis(), s, distributed=False)
 
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]),
+                             ('all_na', [np.nan] * 3), ]
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_nonfinite_and_controls(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]), ]
+                         for method in ('var', 'std', 'cov')
+                         for ddof in (-2, -1) for distributed in (False, True)])
+  def test_variance_negative_ddof(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(method, ddof, distributed)
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_empty(self, method, ddof, distributed):
+    data = pd.Series([], dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([
+      ('fractions', [Fraction(1, 3), Fraction(2, 3), Fraction(4, 3)]),
+      ('large_ints', [10**30, 2 * 10**30, 3 * 10**30]),
+  ])
+  def test_variance_numeric_object(self, name, values):
+    s = pd.Series(values, dtype=object)
+    for distributed in (False, True):
+      self._run_test(lambda s: s.var(), s, distributed=distributed)
+      self._run_test(lambda s: s.std(), s, distributed=distributed)
+      self._run_test(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+
   def test_dataframe_cov_corr(self):
     df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
     df.loc[df.index[:5], 'a'] = np.nan
@@ -1510,6 +1574,47 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(lambda s: s.idxmax(skipna=False), s, check_proxy=False)
     self._run_test(lambda s2: s2.idxmax(), s2)
     self._run_test(lambda s2: s2.idxmax(skipna=False), s2)
+
+  def test_idxmin_idxmax_all_na_partition(self):
+    # Each test partition holds a single row here, so the NaT rows make
+    # partitions with only missing values.
+    s = pd.Series(
+        pd.to_datetime([None, '2024-01-05', None, '2024-01-02']),
+        index=['A', 'B', 'C', 'D'])
+    df = pd.DataFrame({'t': s, 'x': [1.0, 4.0, 3.0, 2.0]})
+    df2 = pd.DataFrame({
+        't': pd.to_datetime(['2024-01-03', '2024-01-05', '2024-01-01', None]),
+        'x': [1.0, None, 3.0, 2.0]
+    },
+                       index=['A', 'B', 'C', 'D'])
+
+    self._run_test(lambda s: s.idxmin(), s)
+    self._run_test(lambda s: s.idxmax(), s)
+    self._run_test(lambda s: s.idxmin(skipna=False), s, check_proxy=False)
+    self._run_test(lambda s: s.idxmax(skipna=False), s, check_proxy=False)
+    self._run_test(lambda df: df.idxmin(), df)
+    self._run_test(lambda df: df.idxmax(), df)
+    self._run_test(lambda df2: df2.idxmin(numeric_only=True), df2)
+    self._run_test(lambda df2: df2.idxmax(numeric_only=True), df2)
+
+  def test_idxmin_idxmax_all_na_partition_is_reduced(self):
+    # An all-NA column in a partition should not stop the other columns from
+    # being reduced before the final step.
+    df = pd.DataFrame({
+        't': pd.Series(pd.NaT, index=range(100), dtype='datetime64[ns]'),
+        'x': np.arange(100.0),
+    })
+    deferred_df, = _get_deferred_args(df)
+
+    def partial_rows(result):
+      return len(expressions.Session({}).evaluate(result._expr.args()[0]))
+
+    self.assertEqual(partial_rows(deferred_df.idxmin()), 1)
+    self.assertEqual(partial_rows(deferred_df.idxmax(skipna=False)), 1)
+    self.assertEqual(partial_rows(deferred_df.idxmin(numeric_only=True)), 1)
+    self.assertEqual(partial_rows(deferred_df[['t']].idxmax()), 1)
+    self.assertEqual(partial_rows(deferred_df.t.idxmin()), 1)
+    self.assertEqual(partial_rows(deferred_df.t.idxmax(skipna=False)), 1)
 
   def test_pipe(self):
     def df_times(df, column, times):
@@ -2186,15 +2291,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda s: s.agg(agg_method),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda s: s.agg(agg_method), s, nonparallel=nonparallel)
 
   # corr, cov on Series require an other argument
   # Series.size is a property
@@ -2205,15 +2302,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda s: getattr(s, agg_method)(),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda s: getattr(s, agg_method)(), s, nonparallel=nonparallel)
 
   @parameterized.expand(frames.ALL_AGGREGATIONS)
   def test_dataframe_agg(self, agg_method):
@@ -2221,15 +2311,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda df: df.agg(agg_method),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda df: df.agg(agg_method), df, nonparallel=nonparallel)
 
   # DataFrame.size is a property
   @parameterized.expand(sorted(set(frames.ALL_AGGREGATIONS) - set(['size'])))
@@ -2238,15 +2320,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda df: getattr(df, agg_method)(),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda df: getattr(df, agg_method)(), df, nonparallel=nonparallel)
 
   def test_series_agg_modes(self):
     s = pd.Series(list(range(16)))
@@ -2278,6 +2353,29 @@ class AggregationTest(_AbstractFrameTest):
 
     df = pd.DataFrame({'A': [1.0, None, 3.0, 4.0], 'B': [2, 3, 5, 7]})
     self._run_test(lambda df: df.agg(['count', 'mean']), df)
+
+  def test_min_max_all_na_partition(self):
+    # Each test partition holds a single row here, so the NA rows make
+    # partitions with only missing values.
+    df = pd.DataFrame({
+        'td': pd.to_timedelta([None, 5, None, 2], unit='s'),
+        'tz': pd.to_datetime([None, '2024-01-05', None,
+                              '2024-01-02']).tz_localize('UTC'),
+        'int': pd.array([None, 5, None, 2], dtype='Int64'),
+        'str': pd.array([None, 'b', None, 'a'], dtype='string'),
+    })
+    for column in df.columns:
+      with self.subTest(column=column):
+        s = df[column]
+        self._run_test(lambda s: s.min(), s)
+        self._run_test(lambda s: s.max(), s)
+        self._run_test(lambda s: s.agg(['min', 'max']), s)
+        # Both results are NA here, and pandas infers the dtype of the
+        # result from those NA values, which the proxy can't know.
+        self._run_test(
+            lambda s: s.agg(['min', 'max'], skipna=False), s, check_proxy=False)
+    self._run_test(lambda df: df.min(numeric_only=False), df)
+    self._run_test(lambda df: df.max(skipna=False, numeric_only=False), df)
 
   @unittest.skipIf(PD_VERSION >= (2, 0), "level argument removed in Pandas 2")
   def test_series_agg_level(self):
@@ -2527,6 +2625,21 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.std(ddof=3), df)
     self._run_test(lambda df: df.std(ddof=4), df)
 
+  def test_moments_with_na_and_skipna_false(self):
+    # Each test partition holds 4 of these rows, so every NaN shares a
+    # partition with other values.
+    s = pd.Series([np.nan if i % 7 == 0 else float(i**2) for i in range(40)])
+    self._run_test(lambda s: s.var(skipna=False), s)
+    self._run_test(lambda s: s.std(skipna=False), s)
+    self._run_test(lambda s: s.skew(skipna=False), s)
+    self._run_test(lambda s: s.kurt(skipna=False), s)
+    self._run_test(lambda s: s.agg(['var', 'std'], skipna=False), s)
+    self._run_test(lambda s: s.dropna().var(skipna=False), s)
+
+    df = pd.DataFrame({'a': s, 'b': np.arange(40.0)})
+    self._run_test(lambda df: df.var(skipna=False), df)
+    self._run_test(lambda df: df.std(skipna=False), df)
+
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)
     self._run_test(lambda df: df.var(numeric_only=True), GROUPBY_DF)
@@ -2638,6 +2751,37 @@ class BeamSpecificTest(unittest.TestCase):
     self.assertTrue(result.isna().all().all())
     result = self._evaluate(lambda df: df.a.cov(df.b, ddof=2), df)
     self.assertTrue(np.isnan(result))
+
+  @parameterized.expand([(dtype, distributed)
+                         for dtype in (np.float64, np.longdouble)
+                         for distributed in (False, True)])
+  def test_variance_large_finite_constant(self, dtype, distributed):
+    # Intermediate sums or moments can overflow for a finite constant. The
+    # exact-zero correction must still apply, including for extended precision.
+    s = pd.Series([np.finfo(dtype).max / 4] * 3, dtype=dtype)
+    self.assertEqual(
+        self._evaluate(lambda s: s.var(), s, distributed=distributed), 0.0)
+    self.assertEqual(
+        self._evaluate(lambda s: s.std(), s, distributed=distributed), 0.0)
+    result = self._evaluate(
+        lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+    self.assertEqual(result.loc['x', 'x'], 0.0)
+
+  @parameterized.expand([(dtype, value) for dtype in ('Float32', 'Float64')
+                         for value in (np.inf, -np.inf)])
+  def test_variance_nullable_infinity(self, dtype, value):
+    s = pd.Series([value] * 3, dtype=dtype)
+    for distributed in (False, True):
+      for method in ('var', 'std'):
+        for skipna in (False, True):
+          result = self._evaluate(
+              lambda s: getattr(s, method)(skipna=skipna),
+              s,
+              distributed=distributed)
+          self.assertTrue(pd.isna(result))
+      result = self._evaluate(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+      self.assertTrue(pd.isna(result.loc['x', 'x']))
 
   def test_drop_duplicates_keep_any(self):
     df = pd.DataFrame({

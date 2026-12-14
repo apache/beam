@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.jet.processors;
 
+import com.google.common.collect.Lists;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.jet.core.Edge;
 import com.hazelcast.jet.core.Inbox;
@@ -64,7 +65,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)

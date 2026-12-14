@@ -17,9 +17,11 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -65,8 +67,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -520,7 +520,9 @@ public abstract class TableMetadataDriver
       if (newSpec != null) {
         ReadableState<SerializableTableSpec> existingState = cacheState.get(tableId);
         SerializableTableSpec existingSpec = existingState != null ? existingState.read() : null;
-        if (existingSpec == null || isNewer(newSpec, existingSpec)) {
+        // Keep the cached spec only if it's newer. A poll of an unchanged table still brings the
+        // storage credentials the catalog just vended, and the cached ones may be about to expire.
+        if (existingSpec == null || !isNewer(existingSpec, newSpec)) {
           cacheState.put(tableId, newSpec);
         }
         lastSeenState.put(tableId, now);

@@ -18,16 +18,22 @@
 package org.apache.beam.runners.dataflow.worker;
 
 import com.google.auto.value.AutoValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
+import java.util.concurrent.TimeUnit;
 
 @AutoValue
 public abstract class ActiveMessageMetadata {
 
   public abstract String userStepName();
 
-  public abstract Stopwatch stopwatch();
+  /** Start time from {@link System#nanoTime()} when processing of the active element began. */
+  public abstract long startTimeNanos();
 
-  static ActiveMessageMetadata create(String userStepName, Stopwatch stopWatch) {
-    return new AutoValue_ActiveMessageMetadata(userStepName, stopWatch);
+  /** Elapsed processing time in milliseconds since {@link #startTimeNanos()}. */
+  public long elapsedMillis() {
+    return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNanos());
+  }
+
+  static ActiveMessageMetadata create(String userStepName, long startTimeNanos) {
+    return new AutoValue_ActiveMessageMetadata(userStepName, startTimeNanos);
   }
 }
