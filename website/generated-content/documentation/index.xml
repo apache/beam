@@ -2882,8 +2882,9 @@ machine.&lt;/p>
 batch or streaming.&lt;/li>
 &lt;li>The &lt;strong>Iceberg CDC sink&lt;/strong> applies those changes to another table by primary key, via merge-on-read.&lt;/li>
 &lt;/ul>
-&lt;p>For the why and how behind them, read the &lt;a href="/blog/iceberg-cdc-source/">source&lt;/a> and
-&lt;a href="/blog/iceberg-cdc-sink/">sink&lt;/a> blog posts.&lt;/p>
+&lt;p>For the why and how behind them, read
+&lt;a href="/blog/iceberg-cdc-sql/">Stream changes between Iceberg tables with Apache Beam&lt;/a>, then the
+&lt;a href="/blog/iceberg-cdc-source/">source&lt;/a> and &lt;a href="/blog/iceberg-cdc-sink/">sink&lt;/a> posts.&lt;/p>
 &lt;nav class="language-switcher">
 &lt;strong>Adapt for:&lt;/strong>
 &lt;ul>
@@ -3976,6 +3977,7 @@ sink&amp;rsquo;s &lt;code>dead_letter&lt;/code> output instead of the table. Wat
 &lt;/table>
 &lt;h2 id="learn-more">Learn more&lt;/h2>
 &lt;ul>
+&lt;li>&lt;a href="/blog/iceberg-cdc-sql/">Stream changes between Iceberg tables with Apache Beam&lt;/a>&lt;/li>
 &lt;li>&lt;a href="/blog/iceberg-cdc-source/">Read an Iceberg table&amp;rsquo;s change stream with Apache Beam&lt;/a>&lt;/li>
 &lt;li>&lt;a href="/blog/iceberg-cdc-sink/">Apply row-level changes to Iceberg with Apache Beam&lt;/a>&lt;/li>
 &lt;li>&lt;a href="https://s.apache.org/beam-iceberg-incremental-cdc-source">Iceberg CDC source design doc&lt;/a>&lt;/li>
