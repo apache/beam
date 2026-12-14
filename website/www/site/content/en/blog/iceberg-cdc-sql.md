@@ -1,6 +1,6 @@
 ---
 title: "Stream changes between Iceberg tables with Apache Beam"
-date: 2026-12-08 00:00:00 -0800
+date: 2026-12-14 00:00:00 -0800
 categories:
   - blog
 authors:
