@@ -118,6 +118,7 @@ jobs:
     permissions:
       checks: read
       contents: read
+      issues: write
       pull-requests: write
 
     steps:
