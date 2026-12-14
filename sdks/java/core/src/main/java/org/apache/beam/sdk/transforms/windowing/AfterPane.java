@@ -27,9 +27,6 @@ import org.joda.time.Instant;
  * A {@link Trigger} that fires at some point after a specified number of input elements have
  * arrived.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class AfterPane extends OnceTrigger {
 
   private final int countElems;
