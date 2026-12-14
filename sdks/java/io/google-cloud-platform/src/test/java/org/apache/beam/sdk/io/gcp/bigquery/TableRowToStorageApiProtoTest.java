@@ -25,6 +25,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -64,10 +65,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaConversionException;
@@ -3298,6 +3301,463 @@ public class TableRowToStorageApiProtoTest {
         "UPSERT", cdcMsg.getField(descriptor.findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN)));
     assertEquals(
         "seq1", cdcMsg.getField(descriptor.findFieldByName(StorageApiCDC.CHANGE_SQN_COLUMN)));
+  }
+
+  @Test
+  public void testLazyUnknownFieldsNullModelFieldKey() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("foo").setType("STRING"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(new TableFieldSchema().setName("a").setType("INT64"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setMode("REPEATED")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("k").setType("STRING")))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    HashMap<String, Object> nestedMapWithNullF = new HashMap<>();
+    nestedMapWithNullF.put("a", 7L);
+    nestedMapWithNullF.put("f", null);
+
+    HashMap<String, Object> repItemWithNullF = new HashMap<>();
+    repItemWithNullF.put("k", "v1");
+    repItemWithNullF.put("f", null);
+
+    // 1. Top-level TableRow with "F" -> null (lowercased to model field "f" -> null) plus nested
+    // single and repeated STRUCT maps carrying unknown "f" -> null.
+    TableRow topRow =
+        new TableRow()
+            .set("foo", "hello")
+            .set("F", null)
+            .set("nested", nestedMapWithNullF)
+            .set("repeated_nested", ImmutableList.of(repItemWithNullF));
+    TableRow eagerUnknown = new TableRow();
+    DynamicMessage eagerMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            topRow,
+            true,
+            true,
+            eagerUnknown,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    TableRowToStorageApiProto.LazyUnknownFields lazyUnknown =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            topRow,
+            true,
+            true,
+            lazyUnknown,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerMsg, lazyMsg);
+    assertTrue(eagerUnknown.isEmpty());
+    assertNull(lazyUnknown.row);
+
+    // 2. Unknown "F" -> null alongside a real unknown key in both orders preserves the real key.
+    for (boolean nullFFirst : new boolean[] {true, false}) {
+      LinkedHashMap<String, Object> nestedWithBoth = new LinkedHashMap<>();
+      nestedWithBoth.put("a", 7L);
+      if (nullFFirst) {
+        nestedWithBoth.put("f", null);
+        nestedWithBoth.put("real_unk", "kept");
+      } else {
+        nestedWithBoth.put("real_unk", "kept");
+        nestedWithBoth.put("f", null);
+      }
+      TableRow rowWithBoth = new TableRow().set("foo", "hello").set("nested", nestedWithBoth);
+      if (nullFFirst) {
+        rowWithBoth.set("F", null).set("top_unk", "top_val");
+      } else {
+        rowWithBoth.set("top_unk", "top_val").set("F", null);
+      }
+      TableRow eagerBoth = new TableRow();
+      DynamicMessage eagerBothMsg =
+          TableRowToStorageApiProto.messageFromTableRow(
+              schemaInfo,
+              descriptor,
+              rowWithBoth,
+              true,
+              true,
+              eagerBoth,
+              null,
+              -1,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      TableRowToStorageApiProto.LazyUnknownFields lazyBoth =
+          new TableRowToStorageApiProto.LazyUnknownFields();
+      DynamicMessage lazyBothMsg =
+          TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+              schemaInfo,
+              descriptor,
+              rowWithBoth,
+              true,
+              true,
+              lazyBoth,
+              null,
+              null,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      assertEquals(eagerBothMsg, lazyBothMsg);
+      assertNotNull(lazyBoth.row);
+      assertEquals(eagerBoth, lazyBoth.row);
+      assertEquals("top_val", lazyBoth.row.get("top_unk"));
+      assertEquals(new TableRow().set("real_unk", "kept"), lazyBoth.row.get("nested"));
+    }
+
+    // 3. Direct recordUnknownField with "f" -> null leaves lazyUnknownOut.row null.
+    TableRowToStorageApiProto.LazyUnknownFields directLazy =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    TableRowToStorageApiProto.recordUnknownField(null, directLazy, "f", null);
+    assertNull(directLazy.row);
+  }
+
+  @Test
+  public void testPositionalCleanAndRepeatedStructUnknownParity() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("foo").setType("STRING"),
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(new TableFieldSchema().setName("a").setType("INT64"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setMode("REPEATED")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("k").setType("STRING"),
+                                new TableFieldSchema()
+                                    .setName("inner_rep")
+                                    .setMode("REPEATED")
+                                    .setType("RECORD")
+                                    .setFields(
+                                        ImmutableList.of(
+                                            new TableFieldSchema()
+                                                .setName("x")
+                                                .setType("INT64")))))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    // 0. Clean positional row with clean STRUCT + clean REPEATED STRUCT and NO unknowns at all.
+    TableRow allCleanPositional =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L)),
+                    new TableCell().setV(Arrays.asList(new TableRow().set("k", "v1")))));
+    TableRow eagerAllClean = new TableRow();
+    DynamicMessage eagerAllCleanMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            allCleanPositional,
+            true,
+            true,
+            eagerAllClean,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    TableRowToStorageApiProto.LazyUnknownFields lazyAllClean =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyAllCleanMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            allCleanPositional,
+            true,
+            true,
+            lazyAllClean,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerAllCleanMsg, lazyAllCleanMsg);
+    assertTrue(eagerAllClean.isEmpty());
+    assertNull(lazyAllClean.row);
+
+    // 0b. Clean positional nested STRUCT inside a map row alongside another unknown key.
+    TableRow mapWithCleanPositionalNested =
+        new TableRow()
+            .set("foo", "hello")
+            .set("nested", new TableRow().setF(Arrays.asList(new TableCell().setV(7L))))
+            .set("top_unk", "u");
+    TableRow eagerMapCleanPos = new TableRow();
+    DynamicMessage eagerMapCleanPosMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            mapWithCleanPositionalNested,
+            true,
+            true,
+            eagerMapCleanPos,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    TableRowToStorageApiProto.LazyUnknownFields lazyMapCleanPos =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyMapCleanPosMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            mapWithCleanPositionalNested,
+            true,
+            true,
+            lazyMapCleanPos,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerMapCleanPosMsg, lazyMapCleanPosMsg);
+    assertNotNull(lazyMapCleanPos.row);
+    assertEquals(eagerMapCleanPos, lazyMapCleanPos.row);
+    assertEquals(new TableRow().set("top_unk", "u"), lazyMapCleanPos.row);
+
+    // 1. Clean STRUCT + clean REPEATED STRUCT alongside a trailing unknown cell.
+    TableRow cleanStructWithTrailing =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("hello"),
+                    new TableCell().setV(new TableRow().set("a", 7L)),
+                    new TableCell()
+                        .setV(
+                            Arrays.asList(
+                                new TableRow().set("k", "v1"), new TableRow().set("k", "v2"))),
+                    new TableCell().setV("trailing_extra")));
+    TableRow eagerClean = new TableRow();
+    DynamicMessage eagerCleanMsg =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            cleanStructWithTrailing,
+            true,
+            true,
+            eagerClean,
+            null,
+            -1,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    TableRowToStorageApiProto.LazyUnknownFields lazyClean =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    DynamicMessage lazyCleanMsg =
+        TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+            schemaInfo,
+            descriptor,
+            cleanStructWithTrailing,
+            true,
+            true,
+            lazyClean,
+            null,
+            null,
+            TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+    assertEquals(eagerCleanMsg, lazyCleanMsg);
+    assertNotNull(lazyClean.row);
+    assertEquals(eagerClean, lazyClean.row);
+    assertNull(lazyClean.row.getF().get(1).getV());
+    assertNull(lazyClean.row.getF().get(2).getV());
+    assertEquals("trailing_extra", lazyClean.row.getF().get(3).getV());
+
+    // 2. Repeated STRUCT cell with unknowns across multiple elements (including overlapping keys,
+    // null list entries, a 2-level nested repeated STRUCT, and a positional item), tested for both
+    // RandomAccess and non-RandomAccess lists.
+    TableRow positionalRepItemWithNestedRep =
+        new TableRow()
+            .setF(
+                Arrays.asList(
+                    new TableCell().setV("v4"),
+                    new TableCell()
+                        .setV(
+                            Arrays.asList(
+                                new TableRow().set("x", 1L),
+                                new TableRow().set("x", 2L).set("deep_u", "d"))),
+                    new TableCell().setV("pos_extra")));
+    List<TableRow> baseRepeatedItems =
+        Arrays.asList(
+            new TableRow().set("k", "v1"),
+            null,
+            new TableRow().set("k", "v2").set("u1", "first"),
+            new TableRow().set("k", "v3").set("u1", "second").set("u2", "other"),
+            new TableRow().set("k", "v_clean"),
+            positionalRepItemWithNestedRep);
+    for (boolean useNonRandomAccess : new boolean[] {false, true}) {
+      List<TableRow> repList =
+          useNonRandomAccess ? nonRandomAccessList(baseRepeatedItems) : baseRepeatedItems;
+      TableRow repeatedWithUnknowns =
+          new TableRow()
+              .setF(
+                  Arrays.asList(
+                      new TableCell().setV("hello"),
+                      new TableCell().setV(new TableRow().set("a", 7L)),
+                      new TableCell().setV(repList)));
+      TableRow eagerRep = new TableRow();
+      DynamicMessage eagerRepMsg =
+          TableRowToStorageApiProto.messageFromTableRow(
+              schemaInfo,
+              descriptor,
+              repeatedWithUnknowns,
+              true,
+              true,
+              eagerRep,
+              null,
+              -1,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      TableRowToStorageApiProto.LazyUnknownFields lazyRep =
+          new TableRowToStorageApiProto.LazyUnknownFields();
+      DynamicMessage lazyRepMsg =
+          TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+              schemaInfo,
+              descriptor,
+              repeatedWithUnknowns,
+              true,
+              true,
+              lazyRep,
+              null,
+              null,
+              TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
+      assertEquals(eagerRepMsg, lazyRepMsg);
+      assertNotNull(lazyRep.row);
+      assertEquals(eagerRep, lazyRep.row);
+      assertNull(lazyRep.row.getF().get(1).getV());
+      List<TableRow> repUnknownList = (List<TableRow>) lazyRep.row.getF().get(2).getV();
+      // Null item is skipped, leaving 5 non-null entries with distinct per-element unknowns.
+      assertEquals(5, repUnknownList.size());
+      assertTrue(repUnknownList.get(0).isEmpty());
+      assertEquals(new TableRow().set("u1", "first"), repUnknownList.get(1));
+      assertEquals(new TableRow().set("u1", "second").set("u2", "other"), repUnknownList.get(2));
+      assertTrue(repUnknownList.get(3).isEmpty());
+      assertEquals("pos_extra", repUnknownList.get(4).getF().get(2).getV());
+      List<TableRow> deepUnknownList = (List<TableRow>) repUnknownList.get(4).getF().get(1).getV();
+      assertEquals(2, deepUnknownList.size());
+      assertTrue(deepUnknownList.get(0).isEmpty());
+      assertEquals(new TableRow().set("deep_u", "d"), deepUnknownList.get(1));
+    }
+  }
+
+  @Test
+  public void testNonMapStructValueDoesNotMutateUnknownFields() throws Exception {
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema()
+                        .setName("nested")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(new TableFieldSchema().setName("a").setType("INT64"))),
+                    new TableFieldSchema()
+                        .setName("repeated_nested")
+                        .setMode("REPEATED")
+                        .setType("RECORD")
+                        .setFields(
+                            ImmutableList.of(
+                                new TableFieldSchema().setName("a").setType("INT64")))));
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(schema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+
+    // 1. Singular STRUCT with non-map value leaves unknownFields empty.
+    TableRow badRow = new TableRow().set("nested", "not_a_struct");
+    TableRow eagerUnknown = new TableRow();
+    assertThrows(
+        TableRowToStorageApiProto.SchemaDoesntMatchException.class,
+        () ->
+            TableRowToStorageApiProto.messageFromTableRow(
+                schemaInfo,
+                descriptor,
+                badRow,
+                true,
+                true,
+                eagerUnknown,
+                null,
+                -1,
+                TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT));
+    assertTrue(eagerUnknown.isEmpty());
+
+    // 2. Repeated STRUCT with non-map element does not append a placeholder for the invalid item.
+    TableRow badRepeatedRow =
+        new TableRow()
+            .set(
+                "repeated_nested",
+                Arrays.asList(new TableRow().set("a", 1L).set("u", "v"), "not_a_struct"));
+    TableRow eagerRepUnknown = new TableRow();
+    assertThrows(
+        TableRowToStorageApiProto.SchemaDoesntMatchException.class,
+        () ->
+            TableRowToStorageApiProto.messageFromTableRow(
+                schemaInfo,
+                descriptor,
+                badRepeatedRow,
+                true,
+                true,
+                eagerRepUnknown,
+                null,
+                -1,
+                TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT));
+    List<TableRow> repUnknownList = (List<TableRow>) eagerRepUnknown.get("repeated_nested");
+    assertEquals(1, repUnknownList.size());
+    assertEquals(new TableRow().set("u", "v"), repUnknownList.get(0));
+
+    // 3. Direct singularFieldToProtoValue never invokes getUnknownNestedFields for non-map values.
+    AtomicBoolean supplierCalled = new AtomicBoolean(false);
+    assertThrows(
+        TableRowToStorageApiProto.SchemaDoesntMatchException.class,
+        () ->
+            TableRowToStorageApiProto.singularFieldToProtoValue(
+                schemaInfo.getSchemaForField("nested"),
+                descriptor.findFieldByName("nested"),
+                "not_a_struct",
+                true,
+                true,
+                () -> {
+                  supplierCalled.set(true);
+                  return new TableRow();
+                },
+                TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT));
+    assertFalse(supplierCalled.get());
+
+    // 4. Verify SchemaInformation.createDescendent computes full names without parentSchemas.
+    SchemaInformation rootChild =
+        schemaInfo.createDescendent(
+            com.google.cloud.bigquery.storage.v1.TableFieldSchema.newBuilder()
+                .setName("extra_root")
+                .setType(com.google.cloud.bigquery.storage.v1.TableFieldSchema.Type.STRING)
+                .build());
+    assertEquals("extra_root", rootChild.getFullName());
+    SchemaInformation nestedChild =
+        schemaInfo
+            .getSchemaForField("nested")
+            .createDescendent(
+                com.google.cloud.bigquery.storage.v1.TableFieldSchema.newBuilder()
+                    .setName("extra_nested")
+                    .setType(com.google.cloud.bigquery.storage.v1.TableFieldSchema.Type.STRUCT)
+                    .build());
+    assertEquals("nested.extra_nested", nestedChild.getFullName());
+    SchemaInformation grandChild =
+        nestedChild.createDescendent(
+            com.google.cloud.bigquery.storage.v1.TableFieldSchema.newBuilder()
+                .setName("leaf")
+                .setType(com.google.cloud.bigquery.storage.v1.TableFieldSchema.Type.INT64)
+                .build());
+    assertEquals("nested.extra_nested.leaf", grandChild.getFullName());
   }
 
   private static <T> List<T> nonRandomAccessList(List<T> delegate) {

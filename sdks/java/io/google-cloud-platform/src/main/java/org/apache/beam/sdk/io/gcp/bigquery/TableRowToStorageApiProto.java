@@ -668,7 +668,6 @@ public class TableRowToStorageApiProto {
     private final TableFieldSchema tableFieldSchema;
     private final List<SchemaInformation> subFields;
     private final Map<String, SchemaInformation> subFieldsByName;
-    private final Iterable<SchemaInformation> parentSchemas;
     final String fullName;
     final String lowerName;
     final String protoFieldName;
@@ -680,12 +679,10 @@ public class TableRowToStorageApiProto {
 
     private SchemaInformation(
         TableFieldSchema tableFieldSchema,
-        Iterable<SchemaInformation> parentSchemas,
         @Nullable String parentFullName,
         int fieldIndex,
         int requiredBitIndex) {
       this.tableFieldSchema = tableFieldSchema;
-      this.parentSchemas = parentSchemas;
       this.fieldIndex = fieldIndex;
       this.requiredBitIndex = requiredBitIndex;
       String name = tableFieldSchema.getName();
@@ -710,8 +707,6 @@ public class TableRowToStorageApiProto {
       this.subFieldsByName = Maps.newHashMapWithExpectedSize(count);
       List<SchemaInformation> reqFields = null;
       int reqIdx = 0;
-      Iterable<SchemaInformation> childParents =
-          Iterables.concat(this.parentSchemas, ImmutableList.of(this));
       for (int i = 0; i < count; i++) {
         TableFieldSchema field = fieldsList.get(i);
         boolean isReq =
@@ -719,7 +714,7 @@ public class TableRowToStorageApiProto {
                 && field.getMode() != TableFieldSchema.Mode.REPEATED;
         int fieldReqIdx = isReq ? reqIdx++ : -1;
         SchemaInformation schemaInformation =
-            new SchemaInformation(field, childParents, this.fullName, i, fieldReqIdx);
+            new SchemaInformation(field, this.fullName, i, fieldReqIdx);
         subFields.add(schemaInformation);
         subFieldsByName.put(schemaInformation.lowerName, schemaInformation);
         if (!field.getName().equals(schemaInformation.lowerName)) {
@@ -741,12 +736,7 @@ public class TableRowToStorageApiProto {
     // SchemaInformation -
     // the new SchemaInformation is traversable upwards only.
     public SchemaInformation createDescendent(TableFieldSchema tableFieldSchema) {
-      return new SchemaInformation(
-          tableFieldSchema,
-          Iterables.concat(this.parentSchemas, ImmutableList.of(this)),
-          this.fullName,
-          -1,
-          -1);
+      return new SchemaInformation(tableFieldSchema, this.fullName, -1, -1);
     }
 
     public String getFullName() {
@@ -810,7 +800,7 @@ public class TableRowToStorageApiProto {
               .addAllFields(tableSchema.getFieldsList())
               .setName("root")
               .build();
-      return new SchemaInformation(root, Collections.emptyList(), null, -1, -1);
+      return new SchemaInformation(root, null, -1, -1);
     }
 
     static SchemaInformation fromTableSchema(
@@ -918,6 +908,7 @@ public class TableRowToStorageApiProto {
 
   static final class LazyUnknownFields {
     @Nullable TableRow row;
+    @Nullable List<TableRow> repeatedRows;
   }
 
   static @Nullable FieldDescriptor resolveFieldDescriptor(
@@ -988,9 +979,9 @@ public class TableRowToStorageApiProto {
       TableRow row = lazyUnknownOut.row;
       if (row == null) {
         row = new TableRow();
-        lazyUnknownOut.row = row;
       }
       setUnknownField(row, key, value);
+      lazyUnknownOut.row = isUnknownMapEmpty(row) ? null : row;
     }
   }
 
@@ -1501,10 +1492,12 @@ public class TableRowToStorageApiProto {
         }
       }
 
-      if (unknownFields != null) {
-        unknownFields.setF(allocateEmptyUnknownCells(cells.size()));
-      }
-      @Nullable List<TableCell> lazyUnknownCells = null;
+      boolean collectUnknowns = (unknownFields != null || lazyUnknownOut != null);
+      @Nullable List<TableCell> unknownCells = null;
+      @Nullable LazyUnknownFields cellLazyUnknown =
+          collectUnknowns
+              ? (lazyUnknownOut != null ? lazyUnknownOut : new LazyUnknownFields())
+              : null;
 
       for (int i = 0; i < cellsToProcess; ++i) {
         AbstractMap<String, Object> cell = cells.get(i);
@@ -1515,7 +1508,7 @@ public class TableRowToStorageApiProto {
         try {
           boolean isStruct = fieldSchemaInformation.getType() == TableFieldSchema.Type.STRUCT;
           @Nullable Object value;
-          if (!isStruct || (unknownFields == null && lazyUnknownOut == null)) {
+          if (!isStruct || cellLazyUnknown == null) {
             value =
                 messageValueFromFieldValueInternal(
                     fieldSchemaInformation,
@@ -1524,56 +1517,38 @@ public class TableRowToStorageApiProto {
                     ignoreUnknownValues,
                     allowMissingRequiredFields,
                     null,
-                    null,
-                    null,
-                    collectedExceptions);
-          } else if (unknownFields != null) {
-            final int finalIndex = i;
-            Supplier<@Nullable TableRow> getNestedUnknown =
-                () -> {
-                  // TODO(reuvenlax): We should probably assume a List instead of a TableRow if the
-                  // field is repeated.
-                  @Nullable TableRow nested =
-                      (TableRow) unknownFields.getF().get(finalIndex).getV();
-                  if (nested == null) {
-                    nested = new TableRow();
-                    unknownFields.getF().set(finalIndex, new TableCell().setV(nested));
-                  }
-                  return nested;
-                };
-            value =
-                messageValueFromFieldValueInternal(
-                    fieldSchemaInformation,
-                    fieldDescriptor,
-                    cellValue,
-                    ignoreUnknownValues,
-                    allowMissingRequiredFields,
-                    getNestedUnknown,
                     null,
                     null,
                     collectedExceptions);
           } else {
-            LazyUnknownFields nonNullLazy = Preconditions.checkStateNotNull(lazyUnknownOut);
-            @Nullable TableRow saved = nonNullLazy.row;
-            nonNullLazy.row = null;
-            value =
-                messageValueFromFieldValueInternal(
-                    fieldSchemaInformation,
-                    fieldDescriptor,
-                    cellValue,
-                    ignoreUnknownValues,
-                    allowMissingRequiredFields,
-                    null,
-                    nonNullLazy,
-                    null,
-                    collectedExceptions);
-            @Nullable TableRow nestedUnknown = nonNullLazy.row;
-            nonNullLazy.row = saved;
+            @Nullable TableRow savedRow = cellLazyUnknown.row;
+            @Nullable List<TableRow> savedRepeated = cellLazyUnknown.repeatedRows;
+            cellLazyUnknown.row = null;
+            cellLazyUnknown.repeatedRows = null;
+            @Nullable Object nestedUnknown;
+            try {
+              value =
+                  messageValueFromFieldValueInternal(
+                      fieldSchemaInformation,
+                      fieldDescriptor,
+                      cellValue,
+                      ignoreUnknownValues,
+                      allowMissingRequiredFields,
+                      null,
+                      cellLazyUnknown,
+                      null,
+                      collectedExceptions);
+              nestedUnknown =
+                  fieldDescriptor.isRepeated() ? cellLazyUnknown.repeatedRows : cellLazyUnknown.row;
+            } finally {
+              cellLazyUnknown.row = savedRow;
+              cellLazyUnknown.repeatedRows = savedRepeated;
+            }
             if (nestedUnknown != null) {
-              if (lazyUnknownCells == null) {
-                lazyUnknownCells = allocateEmptyUnknownCells(cells.size());
+              if (unknownCells == null) {
+                unknownCells = allocateEmptyUnknownCells(cells.size());
               }
-              lazyUnknownCells.set(i, new TableCell().setV(nestedUnknown));
+              unknownCells.set(i, new TableCell().setV(nestedUnknown));
             }
           }
           if (value != null) {
@@ -1597,32 +1572,27 @@ public class TableRowToStorageApiProto {
       }
 
       // If there are unknown fields, copy them into the output.
-      if (unknownFields != null) {
-        for (int i = cellsToProcess; i < cells.size(); ++i) {
-          AbstractMap<String, Object> cell = cells.get(i);
-          @Nullable Object cellValue =
-              (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
-          // TableCell accepts a null value, but the API client is not annotated.
-          @SuppressWarnings("nullness")
-          TableCell unknownCell = new TableCell().setV(cellValue);
-          unknownFields.getF().set(i, unknownCell);
-        }
-      } else if (lazyUnknownOut != null) {
+      if (collectUnknowns) {
         if (cellsToProcess < cells.size()) {
-          if (lazyUnknownCells == null) {
-            lazyUnknownCells = allocateEmptyUnknownCells(cells.size());
+          if (unknownCells == null) {
+            unknownCells = allocateEmptyUnknownCells(cells.size());
           }
           for (int i = cellsToProcess; i < cells.size(); ++i) {
             AbstractMap<String, Object> cell = cells.get(i);
             @Nullable Object cellValue =
                 (cell instanceof TableCell) ? ((TableCell) cell).getV() : cell.get("v");
+            // TableCell accepts a null value, but the API client is not annotated.
             @SuppressWarnings("nullness")
             TableCell unknownCell = new TableCell().setV(cellValue);
-            lazyUnknownCells.set(i, unknownCell);
+            unknownCells.set(i, unknownCell);
           }
         }
-        if (lazyUnknownCells != null) {
-          lazyUnknownOut.row = new TableRow().setF(lazyUnknownCells);
+        if (unknownCells != null) {
+          if (unknownFields != null) {
+            unknownFields.setF(unknownCells);
+          } else if (lazyUnknownOut != null) {
+            lazyUnknownOut.row = new TableRow().setF(unknownCells);
+          }
         }
       }
 
@@ -2026,81 +1996,90 @@ public class TableRowToStorageApiProto {
       List<@Nullable Object> listValue =
           Preconditions.checkArgumentNotNull((List<@Nullable Object>) bqValue);
       List<@Nullable Object> protoList = Lists.newArrayListWithCapacity(listValue.size());
-      if (lazyUnknownOut != null
-          && parentUnknownKey != null
-          && schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
+      if (lazyUnknownOut != null && schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
         @Nullable TableRow savedParent = lazyUnknownOut.row;
+        @Nullable List<TableRow> savedRepeated = lazyUnknownOut.repeatedRows;
         @Nullable List<TableRow> repeatedUnknowns = null;
         int nonNullIndex = 0;
         int size = listValue.size();
-        if (listValue instanceof RandomAccess) {
-          for (int idx = 0; idx < size; idx++) {
-            @Nullable Object o = listValue.get(idx);
-            if (o != null) { // repeated field cannot contain null.
-              lazyUnknownOut.row = null;
-              protoList.add(
-                  singularFieldToProtoValueInternal(
-                      schemaInformation,
-                      fieldDescriptor,
-                      o,
-                      ignoreUnknownValues,
-                      allowMissingRequiredFields,
-                      null,
-                      lazyUnknownOut,
-                      collectedExceptions));
-              @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-              if (itemUnknown != null) {
-                if (repeatedUnknowns == null) {
-                  repeatedUnknowns = new ArrayList<>(size);
-                  for (int k = 0; k < nonNullIndex; k++) {
-                    repeatedUnknowns.add(new TableRow());
+        try {
+          if (listValue instanceof RandomAccess) {
+            for (int idx = 0; idx < size; idx++) {
+              @Nullable Object o = listValue.get(idx);
+              if (o != null) { // repeated field cannot contain null.
+                lazyUnknownOut.row = null;
+                lazyUnknownOut.repeatedRows = null;
+                protoList.add(
+                    singularFieldToProtoValueInternal(
+                        schemaInformation,
+                        fieldDescriptor,
+                        o,
+                        ignoreUnknownValues,
+                        allowMissingRequiredFields,
+                        null,
+                        lazyUnknownOut,
+                        collectedExceptions));
+                @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+                if (itemUnknown != null) {
+                  if (repeatedUnknowns == null) {
+                    repeatedUnknowns = new ArrayList<>(size);
+                    for (int k = 0; k < nonNullIndex; k++) {
+                      repeatedUnknowns.add(new TableRow());
+                    }
                   }
+                  repeatedUnknowns.add(itemUnknown);
+                } else if (repeatedUnknowns != null) {
+                  repeatedUnknowns.add(new TableRow());
                 }
-                repeatedUnknowns.add(itemUnknown);
-              } else if (repeatedUnknowns != null) {
-                repeatedUnknowns.add(new TableRow());
+                nonNullIndex++;
               }
-              nonNullIndex++;
             }
+          } else {
+            for (@Nullable Object o : listValue) {
+              if (o != null) { // repeated field cannot contain null.
+                lazyUnknownOut.row = null;
+                lazyUnknownOut.repeatedRows = null;
+                protoList.add(
+                    singularFieldToProtoValueInternal(
+                        schemaInformation,
+                        fieldDescriptor,
+                        o,
+                        ignoreUnknownValues,
+                        allowMissingRequiredFields,
+                        null,
+                        lazyUnknownOut,
+                        collectedExceptions));
+                @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+                if (itemUnknown != null) {
+                  if (repeatedUnknowns == null) {
+                    repeatedUnknowns = new ArrayList<>(size);
+                    for (int k = 0; k < nonNullIndex; k++) {
+                      repeatedUnknowns.add(new TableRow());
+                    }
+                  }
+                  repeatedUnknowns.add(itemUnknown);
+                } else if (repeatedUnknowns != null) {
+                  repeatedUnknowns.add(new TableRow());
+                }
+                nonNullIndex++;
+              }
+            }
+          }
+        } finally {
+          lazyUnknownOut.row = savedParent;
+          lazyUnknownOut.repeatedRows = savedRepeated;
+        }
+        if (parentUnknownKey != null) {
+          if (repeatedUnknowns != null) {
+            TableRow parentRow = lazyUnknownOut.row;
+            if (parentRow == null) {
+              parentRow = new TableRow();
+              lazyUnknownOut.row = parentRow;
+            }
+            unknownFieldMap(parentRow, parentUnknownKey).put(parentUnknownKey, repeatedUnknowns);
           }
         } else {
-          for (@Nullable Object o : listValue) {
-            if (o != null) { // repeated field cannot contain null.
-              lazyUnknownOut.row = null;
-              protoList.add(
-                  singularFieldToProtoValueInternal(
-                      schemaInformation,
-                      fieldDescriptor,
-                      o,
-                      ignoreUnknownValues,
-                      allowMissingRequiredFields,
-                      null,
-                      lazyUnknownOut,
-                      collectedExceptions));
-              @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-              if (itemUnknown != null) {
-                if (repeatedUnknowns == null) {
-                  repeatedUnknowns = new ArrayList<>(size);
-                  for (int k = 0; k < nonNullIndex; k++) {
-                    repeatedUnknowns.add(new TableRow());
-                  }
-                }
-                repeatedUnknowns.add(itemUnknown);
-              } else if (repeatedUnknowns != null) {
-                repeatedUnknowns.add(new TableRow());
-              }
-              nonNullIndex++;
-            }
-          }
-        }
-        lazyUnknownOut.row = savedParent;
-        if (repeatedUnknowns != null) {
-          TableRow parentRow = lazyUnknownOut.row;
-          if (parentRow == null) {
-            parentRow = new TableRow();
-            lazyUnknownOut.row = parentRow;
-          }
-          unknownFieldMap(parentRow, parentUnknownKey).put(parentUnknownKey, repeatedUnknowns);
+          lazyUnknownOut.repeatedRows = repeatedUnknowns;
         }
       } else if (listValue instanceof RandomAccess) {
         for (int idx = 0, size = listValue.size(); idx < size; idx++) {
@@ -2210,10 +2189,10 @@ public class TableRowToStorageApiProto {
     if (fieldType == TableFieldSchema.Type.STRUCT) {
       Descriptor nestedDescriptor =
           fieldDescriptor == null ? null : fieldDescriptor.getMessageType();
-      @Nullable TableRow nestedUnknown =
-          getUnknownNestedFields == null ? null : getUnknownNestedFields.get();
       if (value instanceof TableRow) {
         TableRow tableRow = (TableRow) value;
+        @Nullable TableRow nestedUnknown =
+            getUnknownNestedFields == null ? null : getUnknownNestedFields.get();
         converted =
             messageFromTableRowInternal(
                 schemaInformation,
@@ -2229,6 +2208,8 @@ public class TableRowToStorageApiProto {
       } else if (value instanceof AbstractMap) {
         // This will handle nested rows.
         AbstractMap<String, Object> map = ((AbstractMap<String, Object>) value);
+        @Nullable TableRow nestedUnknown =
+            getUnknownNestedFields == null ? null : getUnknownNestedFields.get();
         converted =
             messageFromMapInternal(
                 schemaInformation,
