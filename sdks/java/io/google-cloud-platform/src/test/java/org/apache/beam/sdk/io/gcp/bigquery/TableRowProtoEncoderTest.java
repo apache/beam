@@ -394,6 +394,62 @@ public class TableRowProtoEncoderTest {
     row.setUnknownKeys(backing);
 
     assertParity(schema, row, true, false, false, false, false, null, null);
+
+    // Scalar-only case-colliding keys stay on the direct ProtoWireBuffer path without fallback.
+    LinkedHashMap<String, Object> scalarOnlyBacking = new LinkedHashMap<>();
+    scalarOnlyBacking.put("scalar", "first");
+    scalarOnlyBacking.put("SCALAR", "second");
+    TableRow scalarOnlyRow = new TableRow();
+    scalarOnlyRow.setUnknownKeys(scalarOnlyBacking);
+
+    assertParity(schema, scalarOnlyRow, true, false, false, false, false, null, null);
+
+    // Duplicate composite key after a collected error rolls back ErrorCollector before fallback so
+    // exceptions are not duplicated (while preserving any pre-existing entries in the collector).
+    LinkedHashMap<String, Object> errorBeforeDupBacking = new LinkedHashMap<>();
+    errorBeforeDupBacking.put("unknown_col", "extra");
+    errorBeforeDupBacking.put("nested", new TableRow().set("a", "1"));
+    errorBeforeDupBacking.put("NESTED", new TableRow().set("b", "2"));
+    TableRow errorBeforeDupRow = new TableRow();
+    errorBeforeDupRow.setUnknownKeys(errorBeforeDupBacking);
+
+    com.google.cloud.bigquery.storage.v1.TableSchema protoSchema =
+        TableRowToStorageApiProto.schemaToProtoTableSchema(schema);
+    SchemaInformation schemaInfo = SchemaInformation.fromTableSchema(protoSchema);
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoSchema, true, false);
+    CompiledMessageSchema compiled = CompiledMessageSchema.compile(schema, schemaInfo, descriptor);
+
+    ErrorCollector expectedCollector = UpgradeTableSchema.newErrorCollector();
+    expectedCollector.collect(
+        new SchemaTooNarrowException("pre_existing", "pre-existing error", false, false));
+    DynamicMessage expectedFallback =
+        TableRowToStorageApiProto.messageFromTableRow(
+            schemaInfo,
+            descriptor,
+            errorBeforeDupRow,
+            false,
+            false,
+            null,
+            null,
+            null,
+            expectedCollector);
+    assertNull(expectedFallback);
+
+    ErrorCollector actualCollector = UpgradeTableSchema.newErrorCollector();
+    actualCollector.collect(
+        new SchemaTooNarrowException("pre_existing", "pre-existing error", false, false));
+    byte[] actualFallback =
+        TableRowProtoEncoder.encode(
+            compiled, errorBeforeDupRow, false, false, null, null, null, actualCollector);
+    assertNull(actualFallback);
+    assertEquals(expectedCollector.getExceptions().size(), actualCollector.getExceptions().size());
+    assertEquals(2, actualCollector.getExceptions().size());
+    for (int i = 0; i < expectedCollector.getExceptions().size(); i++) {
+      assertEquals(
+          expectedCollector.getExceptions().get(i).getMessage(),
+          actualCollector.getExceptions().get(i).getMessage());
+    }
   }
 
   @Test

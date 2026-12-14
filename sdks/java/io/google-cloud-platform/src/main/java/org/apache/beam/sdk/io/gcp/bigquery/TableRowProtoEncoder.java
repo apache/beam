@@ -106,6 +106,7 @@ final class TableRowProtoEncoder {
       @Nullable String changeSequenceNum,
       ErrorCollector collectedExceptions)
       throws SchemaConversionException {
+    int initialExceptionCount = collectedExceptions.getExceptions().size();
     try {
       encodeTableRow(
           schema,
@@ -125,6 +126,10 @@ final class TableRowProtoEncoder {
       if (lazyUnknownOut != null) {
         lazyUnknownOut.row = null;
         lazyUnknownOut.repeatedRows = null;
+      }
+      List<SchemaConversionException> exceptions = collectedExceptions.getExceptions();
+      if (exceptions.size() > initialExceptionCount) {
+        exceptions.subList(initialExceptionCount, exceptions.size()).clear();
       }
       @Nullable DynamicMessage fallback =
           TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
