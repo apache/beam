@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs;
 
+import com.google.common.net.HostAndPort;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.UserWorkerGrpcFlowControlSettings;
@@ -31,7 +32,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.netty.GrpcSslContexts;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.netty.NegotiationType;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.netty.NettyChannelBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.handler.ssl.SslContext;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 
 /** Utility class used to create different RPC Channels. */
 public final class WindmillChannels {

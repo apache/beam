@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.singlestore.schematransform;
 
 import com.google.auto.service.AutoService;
+import com.google.common.base.Preconditions;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.io.singlestore.SingleStoreIO;
@@ -28,7 +29,6 @@ import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 
 /**
  * An implementation of {@link TypedSchemaTransformProvider} for SingleStoreDB read jobs configured

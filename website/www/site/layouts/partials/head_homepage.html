@@ -16,6 +16,7 @@
 
 <title>{{ if .Title }}{{ .Title }}{{ else }}{{ .Site.Title }}{{ end }}</title>
 <meta name="description" content="{{ .Description | default $.Site.Params.description }}">
+{{ partial "opengraph.html" . }}
 
 {{ $roboto := resources.Get "css/roboto/roboto.css" | minify | fingerprint }}
 <link href="{{ $roboto.RelPermalink }}" rel="stylesheet">
@@ -67,6 +68,8 @@
 {{ $swiper := resources.Get "css/swiper@8/swiper-bundle.min.css" | fingerprint }}
 <link href="{{ $swiper.RelPermalink }}" rel="stylesheet">
 <script async src="https://platform.twitter.com/widgets.js" charset="utf-8"></script>
+
+{{ partial "matomo.html" . }}
 
 <!-- Hotjar Tracking Code for https://beam.apache.org/ -->
 <script>

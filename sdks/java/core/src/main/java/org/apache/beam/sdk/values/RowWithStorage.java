@@ -17,36 +17,56 @@
  */
 package org.apache.beam.sdk.values;
 
+import java.util.Arrays;
 import java.util.List;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Concrete subclass of {@link Row} that explicitly stores all fields of the row. */
 public class RowWithStorage extends Row {
-  private final List<@Nullable Object> values;
+  private static final @Nullable Object[] EMPTY_VALUES = new Object[0];
+
+  private final @Nullable Object[] values;
+  // Lazily created List view for getValues(); transient so Java serialization only writes values.
+  private transient volatile @Nullable List<@Nullable Object> valuesList;
 
   RowWithStorage(Schema schema, List<@Nullable Object> values) {
+    this(schema, values.isEmpty() ? EMPTY_VALUES : values.toArray());
+  }
+
+  RowWithStorage(Schema schema, @Nullable Object[] values) {
     super(schema);
     this.values = values;
   }
 
   @Override
-  @SuppressWarnings("TypeParameterUnusedInFormals")
+  @SuppressWarnings({"TypeParameterUnusedInFormals", "unchecked"})
   public <T extends @Nullable Object> T getValue(int fieldIdx) {
-    if (values.size() > fieldIdx) {
-      return (T) values.get(fieldIdx);
-    } else {
-      throw new IllegalArgumentException("No field at index " + fieldIdx);
+    if (fieldIdx >= 0 && fieldIdx < values.length) {
+      return (T) values[fieldIdx];
     }
+    throw new IllegalArgumentException("No field at index " + fieldIdx);
   }
 
-  @Override
-  public List<@Nullable Object> getValues() {
+  /** Returns the backing array directly. Callers MUST NOT mutate the returned array. */
+  @Internal
+  public @Nullable Object[] getRawArray() {
     return values;
   }
 
   @Override
+  public List<@Nullable Object> getValues() {
+    List<@Nullable Object> list = valuesList;
+    if (list == null) {
+      list = Arrays.asList(values);
+      valuesList = list;
+    }
+    return list;
+  }
+
+  @Override
   public int getFieldCount() {
-    return values.size();
+    return values.length;
   }
 }

@@ -17,11 +17,15 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_TIME;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -29,6 +33,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -51,12 +56,12 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTyp
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.DateString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.TimeString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.TimestampString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -172,6 +177,12 @@ public class FilterUtils {
             kind,
             expression.toString());
 
+    Expression converted = convertOperation(operation, call, schema);
+    return leaveOutNullsAsSqlDoes(operation, call, schema, converted);
+  }
+
+  private static Expression convertOperation(Operation operation, SqlBasicCall call, Schema schema)
+      throws SqlParseException {
     switch (operation) {
       case IS_NULL:
         return Expressions.isNull(getOnlyChildName(call));
@@ -227,6 +238,50 @@ public class FilterUtils {
         throw new IllegalArgumentException(
             String.format("Unsupported operation '%s' in filter expression: %s", operation, call));
     }
+  }
+
+  /**
+   * Iceberg evaluates these to true on a null value: nulls compare lower than any value, and notEq
+   * and notIn negate eq and in. Under SQL they are unknown on null and leave the row out.
+   */
+  private static final Set<Operation> TRUE_ON_NULL =
+      ImmutableSet.of(Operation.LT, Operation.LT_EQ, Operation.NOT_EQ, Operation.NOT_IN);
+
+  /** Comparisons whose column can stand on either side. */
+  private static final Set<Operation> COMPARISONS =
+      ImmutableSet.of(
+          Operation.LT, Operation.LT_EQ, Operation.GT, Operation.GT_EQ, Operation.NOT_EQ);
+
+  /**
+   * Decided by the operation as read with the column first, not by the converted form, so that a
+   * comparison converted to a constant is guarded too.
+   */
+  private static Expression leaveOutNullsAsSqlDoes(
+      Operation operation, SqlBasicCall call, Schema schema, Expression converted) {
+    SqlIdentifier column;
+    Operation onColumn;
+    if (operation == Operation.NOT_IN) {
+      column = call.operand(0);
+      onColumn = operation;
+    } else if (!COMPARISONS.contains(operation)) {
+      return converted;
+    } else if (call.operand(0) instanceof SqlIdentifier) {
+      column = call.operand(0);
+      onColumn = operation;
+    } else {
+      column = call.operand(1);
+      onColumn = operation.flipLR();
+    }
+    if (!TRUE_ON_NULL.contains(onColumn)) {
+      return converted;
+    }
+    // Mapping SQL's unknown to false is right only because the filter grammar has no NOT.
+    return Expressions.and(Expressions.notNull(columnNameOf(column, schema)), converted);
+  }
+
+  private static String columnNameOf(SqlIdentifier column, Schema schema) {
+    Types.NestedField field = schema.caseInsensitiveFindField(getFieldName(column));
+    return schema.findColumnName(field.fieldId());
   }
 
   private static String getOnlyChildName(SqlBasicCall call) {
@@ -299,7 +354,12 @@ public class FilterUtils {
     List<Object> values =
         list.stream()
             .map(o -> convertLiteral((SqlLiteral) o, name, type))
+            // no row equals a value finer than its column
+            .filter(v -> !isFinerThanMicros(type, v))
             .collect(Collectors.toList());
+    if (values.isEmpty()) {
+      return op == Operation.IN ? Expressions.alwaysFalse() : Expressions.alwaysTrue();
+    }
     return op == Operation.IN ? Expressions.in(name, values) : Expressions.notIn(name, values);
   }
 
@@ -321,16 +381,51 @@ public class FilterUtils {
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) right, name, type);
-      return convertLR.apply(name, value);
+      return roundToMicros(convertLR.apply(name, value), type, value);
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
       String caseInsensitiveName = getFieldName((SqlIdentifier) right);
       Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) left, name, type);
-      return convertRL.apply(name, value);
+      return roundToMicros(convertRL.apply(name, value), type, value);
     } else {
       throw new IllegalArgumentException("Unsupported operands for expression: " + call);
+    }
+  }
+
+  /** Whether {@code value} is a nanos literal for a micros column, which can't hold it. */
+  private static boolean isFinerThanMicros(TypeID type, Object value) {
+    return type == TypeID.TIMESTAMP && value instanceof Literal;
+  }
+
+  /**
+   * Rounds a finer value to the neighboring microsecond that keeps the same rows, since the column
+   * holds nothing between the two. No row equals the value, and every non-null row differs from it;
+   * the null guard in {@link #leaveOutNullsAsSqlDoes} then leaves out the null rows, as for any
+   * {@code <>}.
+   */
+  private static Expression roundToMicros(Expression comparison, TypeID type, Object value) {
+    if (!isFinerThanMicros(type, value)) {
+      return comparison;
+    }
+    String name = ((UnboundPredicate<?>) comparison).ref().name();
+    long below = Math.floorDiv((Long) checkStateNotNull(((Literal<?>) value).value()), 1000L);
+    switch (comparison.op()) {
+      case LT:
+        return Expressions.lessThan(name, below + 1);
+      case LT_EQ:
+        return Expressions.lessThanOrEqual(name, below);
+      case GT:
+        return Expressions.greaterThan(name, below);
+      case GT_EQ:
+        return Expressions.greaterThanOrEqual(name, below + 1);
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalStateException("Unexpected comparison: " + comparison);
     }
   }
 
@@ -374,6 +469,7 @@ public class FilterUtils {
         }
         return DateTimeUtil.microsFromTime(time);
       case TIMESTAMP:
+      case TIMESTAMP_NANO:
         LocalDateTime datetime;
         if (SqlTypeName.STRING_TYPES.contains(typeName) || SqlTypeName.UNKNOWN.equals(typeName)) {
           String value = literal.getValueAs(String.class);
@@ -386,6 +482,14 @@ public class FilterUtils {
           datetime = getLocalDateTime(timestampString.toString());
         } else {
           throw new IllegalArgumentException("Unexpected timestamp type: " + literal.getTypeName());
+        }
+        if (type == TypeID.TIMESTAMP_NANO) {
+          // a Long literal on a nanos column would read as micros
+          return Expressions.nanos(DateTimeUtil.nanosFromTimestamp(datetime));
+        }
+        if (!datetime.truncatedTo(ChronoUnit.MICROS).equals(datetime)) {
+          // finer than the column, so callers round it by operator (see isFinerThanMicros)
+          return Expressions.nanos(DateTimeUtil.nanosFromTimestamp(datetime));
         }
         return DateTimeUtil.microsFromTimestamp(datetime);
       default:
