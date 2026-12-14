@@ -137,6 +137,8 @@
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
 * (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
+* (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
+* (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

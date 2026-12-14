@@ -95,7 +95,7 @@ public class DeleteReaderTest {
       super(
           "/test/data.parquet",
           deletes,
-          TABLE_SCHEMA,
+          TABLE_SCHEMA::findField,
           TABLE_SCHEMA,
           true,
           PreloadedDeletes.empty());
@@ -106,7 +106,13 @@ public class DeleteReaderTest {
         List<DeleteFile> deletes,
         DeleteLoader stub,
         DeleteReader.PreloadedDeletes preloadedDeletes) {
-      super("/test/data.parquet", deletes, TABLE_SCHEMA, TABLE_SCHEMA, true, preloadedDeletes);
+      super(
+          "/test/data.parquet",
+          deletes,
+          TABLE_SCHEMA::findField,
+          TABLE_SCHEMA,
+          true,
+          preloadedDeletes);
       this.stub = stub;
     }
 
@@ -118,7 +124,7 @@ public class DeleteReaderTest {
       super(
           "/test/data.parquet",
           deletes,
-          TABLE_SCHEMA,
+          TABLE_SCHEMA::findField,
           requestedSchema,
           needRowPosCol,
           PreloadedDeletes.empty());
