@@ -586,7 +586,6 @@ if __name__ == '__main__':
               # Dataflow, which allows installing python packages from private
               # Python repositories in GAR.
               'keyrings.google-artifactregistry-auth',
-              'orjson>=3.9.7,<4',
               'regex>=2020.6.8',
           ],
           # GCP packages used only by tests/ITs (not native Python IO).

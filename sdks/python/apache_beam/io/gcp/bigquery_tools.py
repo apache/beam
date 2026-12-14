@@ -88,13 +88,6 @@ try:
 except ImportError:
   bq_storage = None
 
-try:
-  from orjson import dumps as fast_json_dumps
-  from orjson import loads as fast_json_loads
-except ImportError:
-  fast_json_dumps = json.dumps
-  fast_json_loads = json.loads
-
 # pylint: enable=wrong-import-order, wrong-import-position
 
 # pylint: disable=wrong-import-order, wrong-import-position, ungrouped-imports
@@ -1571,7 +1564,10 @@ class BigQueryWrapper(object):
         for i, _ in enumerate(rows)
     ]
     rows = [
-        fast_json_loads(fast_json_dumps(r, default=default_encoder))
+        json.loads(
+            json.dumps(r, default=default_encoder),
+            # NaN and Infinity are sent as null.
+            parse_constant=lambda _: None)
         for r in rows
     ]
 

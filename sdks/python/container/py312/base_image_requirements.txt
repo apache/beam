@@ -133,7 +133,6 @@ opentelemetry-resourcedetector-gcp==1.14.0
 opentelemetry-sdk==1.46.1
 opentelemetry-semantic-conventions==0.67b1
 oracledb==26.2.0
-orjson==3.13.0
 packaging==26.4
 pandas==2.3.3
 parameterized==0.9.0
