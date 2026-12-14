@@ -84,16 +84,10 @@ public abstract class StorageApiWritePayload {
       failsafeTableRowPayload =
           CoderUtils.encodeToByteArray(TableRowJsonCoder.of(), failsafeTableRow);
     }
-    return new AutoValue_StorageApiWritePayload.Builder()
-        .setPayload(payload)
-        .setUnknownFieldsPayload(unknownFieldsPayload)
-        .setFailsafeTableRowPayload(failsafeTableRowPayload)
-        .setTimestamp(timestamp)
-        .setSchemaHash(schemaHash)
-        .build();
+    return ofEncoded(payload, timestamp, unknownFieldsPayload, failsafeTableRowPayload, schemaHash);
   }
 
-  static StorageApiWritePayload of(
+  static StorageApiWritePayload ofEncoded(
       byte[] payload,
       @Nullable Instant timestamp,
       @Nullable byte[] unknownFieldsPayload,
