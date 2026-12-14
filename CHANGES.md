@@ -137,6 +137,7 @@
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
 * (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
+* (Prism) Fixed splittable DoFn output arriving downstream as late data. A split-off or checkpointed residual's output watermark estimate could move the stage's output watermark past output that other unfinished work was still producing, and a residual with no estimate could inherit another residual's ([#41528](https://github.com/apache/beam/issues/41528)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

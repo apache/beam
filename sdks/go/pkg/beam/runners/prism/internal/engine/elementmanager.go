@@ -58,6 +58,40 @@ type element struct {
 
 	elmBytes []byte // When nil, indicates this is a timer.
 	keyBytes []byte
+
+	// outputLead is set on SDF residuals: how many milliseconds past its event
+	// time the SDK estimates the residual's earliest output to be. The zero
+	// value means no estimate, so the element bounds output at its event time.
+	outputLead int64
+}
+
+// liftedCount returns how many elements carry an output estimate.
+func liftedCount(es []element) int {
+	n := 0
+	for i := range es {
+		if es[i].outputLead != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// addLifted adjusts the stage's count of unfinished lifted residuals.
+func (ss *stageState) addLifted(n int) {
+	if n == 0 {
+		return
+	}
+	ss.mu.Lock()
+	ss.liftedResiduals += n
+	ss.mu.Unlock()
+}
+
+// outputBound returns the earliest timestamp this element can still output.
+func (e *element) outputBound() mtime.Time {
+	if e.outputLead == 0 {
+		return e.timestamp
+	}
+	return mtime.Min(mtime.MaxTimestamp, mtime.Time(int64(e.timestamp)+e.outputLead))
 }
 
 func (e *element) IsTimer() bool {
@@ -798,13 +832,29 @@ type Residual struct {
 	Element []byte
 	Delay   time.Duration // The relative time delay.
 	Bounded bool          // Whether this element is finite or not.
+	// OutputWatermarks is the SDK's lower bound, per output, on the timestamps
+	// this residual will output. With no entries the bound is MinTimestamp, as
+	// the BundleApplication contract says.
+	OutputWatermarks map[string]mtime.Time
+}
+
+// outputEstimate returns the earliest timestamp this residual will output to
+// any output.
+func (r Residual) outputEstimate() mtime.Time {
+	if len(r.OutputWatermarks) == 0 {
+		return mtime.MinTimestamp
+	}
+	estimate := mtime.MaxTimestamp
+	for _, t := range r.OutputWatermarks {
+		estimate = mtime.Min(estimate, t)
+	}
+	return estimate
 }
 
 // Residuals is used to specify process continuations within a bundle.
 type Residuals struct {
 	Data                 []Residual
-	TransformID, InputID string                // Prism only allows one SDF at the root of a bundledescriptor so there should only be one each.
-	MinOutputWatermarks  map[string]mtime.Time // Output watermarks (technically per Residual, but aggregated here until it makes a difference.)
+	TransformID, InputID string // Prism only allows one SDF at the root of a bundledescriptor so there should only be one each.
 }
 
 // reElementResiduals extracts the windowed value header from residual bytes, and explodes them
@@ -852,15 +902,20 @@ func reElementResiduals(residuals []Residual, inputInfo PColInfo, rb RunBundle) 
 			keyBytes = inputInfo.KeyDec(buf)
 		}
 
+		var lead int64
+		if estimate := residual.outputEstimate(); estimate > et {
+			lead = int64(estimate) - int64(et)
+		}
 		for _, w := range ws {
 			unprocessedElements = append(unprocessedElements,
 				element{
-					window:    w,
-					timestamp: et,
-					pane:      pn,
-					elmBytes:  elmBytes,
-					keyBytes:  keyBytes,
-					sequence:  len(unprocessedElements),
+					window:     w,
+					timestamp:  et,
+					pane:       pn,
+					elmBytes:   elmBytes,
+					keyBytes:   keyBytes,
+					sequence:   len(unprocessedElements),
+					outputLead: lead,
 				})
 		}
 	}
@@ -983,12 +1038,14 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 	// processing time arrives; the rest return to pending immediately.
 	immediate, delayed := partitionResiduals(emNow, residuals.Data)
 	unprocessedElements := reElementResiduals(immediate, inputInfo, rb)
+	stage.addLifted(liftedCount(unprocessedElements))
 	if len(unprocessedElements) > 0 {
 		count := stage.AddPending(em, unprocessedElements)
 		em.addPending(count)
 	}
 	for fireAt, rs := range delayed {
 		elems := reElementResiduals(rs, inputInfo, rb)
+		stage.addLifted(liftedCount(elems))
 		if len(elems) == 0 {
 			continue
 		}
@@ -1014,6 +1071,7 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 		}
 		completed := stage.inprogress[rb.BundleID]
 		em.addPending(-len(completed.es))
+		stage.liftedResiduals -= liftedCount(completed.es)
 		delete(stage.inprogress, rb.BundleID)
 		for k := range stage.inprogressKeysByBundle[rb.BundleID] {
 			delete(stage.inprogressKeys, k)
@@ -1045,16 +1103,6 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 				}
 				delete(stage.expiryWindowsByBundles, rb.BundleID)
 			}
-		}
-
-		// If there are estimated output watermarks, set the estimated
-		// output watermark for the stage.
-		if len(residuals.MinOutputWatermarks) > 0 {
-			estimate := mtime.MaxTimestamp
-			for _, t := range residuals.MinOutputWatermarks {
-				estimate = mtime.Min(estimate, t)
-			}
-			stage.estimatedOutput = estimate
 		}
 
 		// Handle persisting.
@@ -1160,6 +1208,7 @@ func (em *ElementManager) FailBundle(rb RunBundle) {
 		defer stage.mu.Unlock()
 		completed := stage.inprogress[rb.BundleID]
 		em.addPending(-len(completed.es))
+		stage.liftedResiduals -= liftedCount(completed.es)
 		delete(stage.inprogress, rb.BundleID)
 	}()
 	em.markChangedAndClearBundle(rb.StageID, rb.BundleID, nil)
@@ -1175,6 +1224,7 @@ func (em *ElementManager) ReturnResiduals(rb RunBundle, firstRsIndex int, inputI
 		em.sawResidual.Store(true)
 	}
 	unprocessedElements := reElementResiduals(residuals.Data, inputInfo, rb)
+	stage.addLifted(liftedCount(unprocessedElements))
 	if len(unprocessedElements) > 0 {
 		slog.Debug("ReturnResiduals: unprocessed elements", "bundle", rb, "count", len(unprocessedElements))
 		count := stage.AddPending(em, unprocessedElements)
@@ -1281,8 +1331,8 @@ type stageState struct {
 	upstreamWatermarks sync.Map   // watermark set from inputPCollection's parent.
 	input              mtime.Time // input watermark for the parallel input.
 	output             mtime.Time // Output watermark for the whole stage
-	estimatedOutput    mtime.Time // Estimated watermark output from DoFns
 	previousInput      mtime.Time // input watermark before the latest watermark refresh
+	liftedResiduals    int        // unfinished residual elements with an outputLead; gates the output bound scan
 
 	// Consumers handed data by a bundle, pending delivery to the scheduler.
 	consumersWithNewData set[string]
@@ -1405,9 +1455,8 @@ func makeStageState(ID string, inputIDs, outputIDs []string, sides []LinkID) *st
 		watermarkHolds: newHoldTracker(),
 		kind:           &ordinaryStageKind{},
 
-		input:           mtime.MinTimestamp,
-		output:          mtime.MinTimestamp,
-		estimatedOutput: mtime.MinTimestamp,
+		input:  mtime.MinTimestamp,
+		output: mtime.MinTimestamp,
 
 		processingTimeTimers: newTimerHandler(),
 	}
@@ -2458,6 +2507,56 @@ func (ss *stageState) minPendingTimestampLocked() mtime.Time {
 	return minPending
 }
 
+// minOutputBoundLocked returns the earliest timestamp this stage can still
+// output: the minimum of the upstream watermark and the outputBound of every
+// unfinished element, whether pending, in progress or parked.
+//
+// An element's outputBound is never before its event time, so the scan prunes
+// on event time: it skips in-progress bundles whose minTimestamp is already at
+// or past the bound, and walks the pending heaps from the top, stopping below
+// any element without an estimate (its subtree can't go lower). The cost is
+// proportional to the residuals near the front, not the whole backlog.
+// Must be called under the ss.mu Lock.
+func (ss *stageState) minOutputBoundLocked(upstream mtime.Time) mtime.Time {
+	bound := minOutputBoundInHeap(ss.pending, upstream)
+	for _, dnt := range ss.pendingByKeys {
+		bound = minOutputBoundInHeap(dnt.elements, bound)
+	}
+	for _, es := range ss.inprogress {
+		if es.minTimestamp >= bound {
+			continue
+		}
+		for i := range es.es {
+			bound = mtime.Min(bound, es.es[i].outputBound())
+		}
+	}
+	for _, elems := range ss.delayedResiduals {
+		for i := range elems {
+			bound = mtime.Min(bound, elems[i].outputBound())
+		}
+	}
+	return bound
+}
+
+// minOutputBoundInHeap lowers bound to the minimum outputBound in h, a min-heap
+// on event time, visiting only the nodes that could lower it.
+func minOutputBoundInHeap(h elementHeap, bound mtime.Time) mtime.Time {
+	var visit func(i int)
+	visit = func(i int) {
+		if i >= len(h) || h[i].timestamp >= bound {
+			return // This subtree's event times, and so its bounds, are >= bound.
+		}
+		bound = mtime.Min(bound, h[i].outputBound())
+		if h[i].outputLead == 0 {
+			return // Its bound is its event time, the subtree's minimum.
+		}
+		visit(2*i + 1)
+		visit(2*i + 2)
+	}
+	visit(0)
+	return bound
+}
+
 func (ss *stageState) String() string {
 	pcol, up := ss.UpstreamWatermark()
 	return fmt.Sprintf("[%v] IN: %v OUT: %v UP: %q %v, kind: %v", ss.ID, ss.input, ss.output, pcol, up, ss.kind)
@@ -2476,10 +2575,11 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 	minWatermarkHold := ss.watermarkHolds.Min()
 
 	// PCollection watermarks are based on their parents's output watermark.
-	_, newIn := ss.UpstreamWatermark()
+	_, upstream := ss.UpstreamWatermark()
 
 	// Set the input watermark based on the minimum pending elements,
 	// and the current input pcollection watermark.
+	newIn := upstream
 	if minPending < newIn {
 		newIn = minPending
 	}
@@ -2493,9 +2593,14 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 	// The output starts with the new input as the basis.
 	newOut := ss.input
 
-	// If we're given an estimate, and it's further ahead, we use that instead.
-	if ss.estimatedOutput > ss.output {
-		newOut = ss.estimatedOutput
+	// SDF residuals pin the input watermark at their event time, which can be
+	// far behind what they will output. Their output estimates may move the
+	// output past that, but not past any other unfinished work. Without such
+	// residuals in this stage the bound never exceeds the input, so skip it.
+	if ss.liftedResiduals > 0 {
+		if bound := ss.minOutputBoundLocked(upstream); bound > newOut {
+			newOut = bound
+		}
 	}
 
 	// We adjust based on the minimum state hold.
