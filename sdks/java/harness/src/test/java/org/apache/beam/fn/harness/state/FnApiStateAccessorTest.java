@@ -1226,14 +1226,19 @@ public class FnApiStateAccessorTest {
       BeamFnStateClient client,
       AtomicReference<String> instructionId,
       AtomicReference<String> currentKey) {
+    CacheToken userStateToken =
+        CacheToken.newBuilder()
+            .setUserState(CacheToken.UserState.getDefaultInstance())
+            .setToken(ByteString.copyFromUtf8("user-state-token"))
+            .build();
     return createAccessor(
         StringUtf8Coder.of(),
         GlobalWindow.Coder.INSTANCE,
         client,
         instructionId,
-        new AtomicReference<>(Collections.emptyList()),
+        new AtomicReference<>(singletonList(userStateToken)),
         Caches.noop(),
-        Caches.noop(),
+        Caches.eternal(),
         Collections.emptyMap(),
         currentKey,
         new AtomicReference<>(GlobalWindow.INSTANCE));
@@ -1320,7 +1325,23 @@ public class FnApiStateAccessorTest {
     accessor.finalizeState();
 
     instructionId.set("bundle-2");
+    CombiningState<Long, long[], Long> aborted =
+        accessor.bindCombining("sum", spec, accumCoder, sumFn);
+    assertEquals(Long.valueOf(12L), aborted.read());
+    // Mutating getAccum() or adding before reset() must not corrupt processWideCache in place.
+    aborted.getAccum()[0] += 999L;
+    aborted.add(5L);
+    assertEquals(Long.valueOf(17L), aborted.read());
+    accessor.reset();
+
+    instructionId.set("bundle-2b");
     assertEquals(Long.valueOf(12L), accessor.bindCombining("sum", spec, accumCoder, sumFn).read());
+    accessor.finalizeState();
+
+    // Read-only merge of multiple cached accumulators must not mutate processWideCache in place.
+    instructionId.set("bundle-3a");
+    assertEquals(
+        Long.valueOf(30L), accessor.bindCombining("multi", spec, accumCoder, sumFn).read());
     accessor.finalizeState();
 
     // Multiple remote accumulators merge on read; clear() + add() replaces prior state.
