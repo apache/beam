@@ -23,8 +23,14 @@ import uuid
 
 import pytest
 
+import apache_beam as beam
 from apache_beam.io.filesystems import FileSystems
+from apache_beam.ml.inference.base import RunInference
+from apache_beam.ml.inference.huggingface_inference import HuggingFacePipelineModelHandler
+from apache_beam.ml.inference.huggingface_inference import PipelineTask
 from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.util import assert_that
+from apache_beam.testing.util import equal_to
 
 try:
   from apache_beam.examples.inference import huggingface_language_modeling
@@ -35,6 +41,16 @@ except ImportError:
       "transformers dependencies are not installed. "
       "Check if transformers, torch, and tensorflow "
       "is installed.")
+
+_EXPECTED_MASKED_LM_OUTPUTS = {
+    'The capital of France is Paris .': 'paris',
+    'It is raining cats and dogs .': 'dogs',
+    'Today is Monday and tomorrow is Tuesday .': 'tuesday',
+    'There are 5 coconuts on this palm tree .': 'tree',
+    'The strongest person in the world is not famous .': 'me',
+    'The secret ingredient to his wonderful life was gratitude .': 'love',
+    'The biggest animal in the world is the whale .': 'elephant',
+}
 
 
 @pytest.mark.uses_transformers
@@ -48,7 +64,7 @@ class HuggingFaceInference(unittest.TestCase):
     output_file_dir = 'gs://apache-beam-ml/testing/predictions'
     output_file = '/'.join([output_file_dir, str(uuid.uuid4()), 'result.txt'])
 
-    model_name = 'stevhliu/my_awesome_eli5_mlm_model'
+    model_name = 'FacebookAI/roberta-base'
 
     extra_opts = {
         'input': file_of_sentences,
@@ -62,18 +78,13 @@ class HuggingFaceInference(unittest.TestCase):
     self.assertEqual(FileSystems().exists(output_file), True)
     predictions = pytorch_inference_it_test.process_outputs(
         filepath=output_file)
-    actuals_file = 'gs://apache-beam-ml/testing/expected_outputs/test_hf_run_inference_for_masked_lm_actuals.txt'  # pylint: disable=line-too-long
-    actuals = pytorch_inference_it_test.process_outputs(filepath=actuals_file)
 
     predictions_dict = {}
     for prediction in predictions:
       text, predicted_text = prediction.split(';')
       predictions_dict[text] = predicted_text.strip().lower()
 
-    for actual in actuals:
-      text, actual_predicted_text = actual.split(';')
-      predicted_predicted_text = predictions_dict[text]
-      self.assertEqual(actual_predicted_text, predicted_predicted_text)
+    self.assertEqual(_EXPECTED_MASKED_LM_OUTPUTS, predictions_dict)
 
   def test_hf_language_modeling_large_model(self):
     test_pipeline = TestPipeline(is_integration_test=True)
@@ -82,7 +93,7 @@ class HuggingFaceInference(unittest.TestCase):
     output_file_dir = 'gs://apache-beam-ml/testing/predictions'
     output_file = '/'.join([output_file_dir, str(uuid.uuid4()), 'result.txt'])
 
-    model_name = 'stevhliu/my_awesome_eli5_mlm_model'
+    model_name = 'FacebookAI/roberta-base'
 
     extra_opts = {
         'input': file_of_sentences,
@@ -97,18 +108,13 @@ class HuggingFaceInference(unittest.TestCase):
     self.assertEqual(FileSystems().exists(output_file), True)
     predictions = pytorch_inference_it_test.process_outputs(
         filepath=output_file)
-    actuals_file = 'gs://apache-beam-ml/testing/expected_outputs/test_hf_run_inference_for_masked_lm_actuals.txt'  # pylint: disable=line-too-long
-    actuals = pytorch_inference_it_test.process_outputs(filepath=actuals_file)
 
     predictions_dict = {}
     for prediction in predictions:
       text, predicted_text = prediction.split(';')
       predictions_dict[text] = predicted_text.strip().lower()
 
-    for actual in actuals:
-      text, actual_predicted_text = actual.split(';')
-      predicted_predicted_text = predictions_dict[text]
-      self.assertEqual(actual_predicted_text, predicted_predicted_text)
+    self.assertEqual(_EXPECTED_MASKED_LM_OUTPUTS, predictions_dict)
 
   def test_hf_pipeline(self):
     test_pipeline = TestPipeline(is_integration_test=True)
@@ -141,6 +147,34 @@ class HuggingFaceInference(unittest.TestCase):
       text, actual_predicted_text = actual.split(';')
       predicted_predicted_text = predictions_dict[text]
       self.assertEqual(actual_predicted_text, predicted_predicted_text)
+
+  def test_hf_fill_mask_pipeline(self):
+    test_pipeline = TestPipeline(is_integration_test=True)
+    model_handler = HuggingFacePipelineModelHandler(
+        task=PipelineTask.FillMask,
+        model='FacebookAI/roberta-base',
+    )
+    with test_pipeline as pipeline:
+      predictions = (
+          pipeline
+          | 'CreateMaskedSentences' >> beam.Create([
+              'The capital of France is <mask> .',
+              'It is raining cats and <mask> .',
+          ])
+          | 'RunFillMask' >> RunInference(
+              model_handler, inference_args={'top_k': 1})
+          | 'ExtractTopToken' >> beam.Map(
+              lambda r: (
+                  r.example, (
+                      r.inference[0]['token_str']
+                      if isinstance(r.inference, list) else r.inference[
+                          'token_str']).strip().lower())))
+      assert_that(
+          predictions,
+          equal_to([
+              ('The capital of France is <mask> .', 'paris'),
+              ('It is raining cats and <mask> .', 'dogs'),
+          ]))
 
 
 if __name__ == '__main__':

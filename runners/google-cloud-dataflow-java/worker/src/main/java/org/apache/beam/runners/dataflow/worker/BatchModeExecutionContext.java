@@ -19,6 +19,11 @@ package org.apache.beam.runners.dataflow.worker;
 
 import com.google.api.services.dataflow.model.CounterUpdate;
 import com.google.api.services.dataflow.model.SideInputInfo;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.Iterables;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.core.InMemoryStateInternals;
@@ -46,11 +51,6 @@ import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.WeightedValue;
 import org.apache.beam.sdk.values.PCollectionView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -128,7 +128,7 @@ public class BatchModeExecutionContext
                 NameContext.forStage(stageName),
                 "other",
                 null,
-                ScopedProfiler.INSTANCE.emptyScope()),
+                ScopedProfiler.fromOptions(options).emptyScope()),
             counterFactory,
             options,
             "test-work-item-id"),
@@ -241,7 +241,7 @@ public class BatchModeExecutionContext
                 NameContext.forStage(stageName),
                 "other",
                 null,
-                ScopedProfiler.INSTANCE.emptyScope()),
+                ScopedProfiler.fromOptions(options).emptyScope()),
             counterFactory,
             options,
             workItemId),

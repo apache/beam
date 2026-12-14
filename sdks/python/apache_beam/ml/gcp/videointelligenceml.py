@@ -15,7 +15,14 @@
 # limitations under the License.
 #
 
-"""A connector for sending API requests to the GCP Video Intelligence API."""
+"""A connector for sending API requests to the GCP Video Intelligence API.
+
+.. deprecated:: 2.79.0
+  The Google Cloud Video Intelligence API is deprecated and no longer generally
+  available to projects without prior access. Consider migrating to Gemini /
+  Vertex AI multimodal models (for example via Beam RunInference). See
+  https://github.com/apache/beam/issues/40084 for details.
+"""
 
 from typing import Optional
 from typing import Union
@@ -27,6 +34,7 @@ from apache_beam.metrics import Metrics
 from apache_beam.transforms import DoFn
 from apache_beam.transforms import ParDo
 from apache_beam.transforms import PTransform
+from apache_beam.utils.annotations import deprecated
 
 try:
   from google.cloud import videointelligence
@@ -37,6 +45,13 @@ except ImportError:
 
 __all__ = ['AnnotateVideo', 'AnnotateVideoWithContext']
 
+_VIDEO_INTELLIGENCE_DEPRECATION_MESSAGE = (
+    'The Google Cloud Video Intelligence API is deprecated and no longer '
+    'generally available to projects without prior access. Consider migrating '
+    'to Gemini / Vertex AI multimodal models (for example via Beam '
+    'RunInference). See https://github.com/apache/beam/issues/40084 for '
+    'details.')
+
 
 @ttl_cache(maxsize=128, ttl=3600)
 def get_videointelligence_client():
@@ -45,6 +60,8 @@ def get_videointelligence_client():
   return _client
 
 
+@deprecated(
+    since='2.79.0', extra_message=_VIDEO_INTELLIGENCE_DEPRECATION_MESSAGE)
 class AnnotateVideo(PTransform):
   """A ``PTransform`` for annotating video using the GCP Video Intelligence API
   ref: https://cloud.google.com/video-intelligence/docs
@@ -158,6 +175,8 @@ class _VideoAnnotateFn(DoFn):
     yield response.result(timeout=self.timeout)
 
 
+@deprecated(
+    since='2.79.0', extra_message=_VIDEO_INTELLIGENCE_DEPRECATION_MESSAGE)
 class AnnotateVideoWithContext(AnnotateVideo):
   """A ``PTransform`` for annotating video using the GCP Video Intelligence API
   ref: https://cloud.google.com/video-intelligence/docs
