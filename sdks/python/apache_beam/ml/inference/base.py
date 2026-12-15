@@ -2378,15 +2378,21 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
     start_time = _to_microseconds(self._clock.time_ns())
     try:
       model = self._model.next_model()
-      if isinstance(model, str):
-        # ModelManager with MultiProcessShared returns the model tag
-        unique_tag = model
-        model = multi_process_shared.MultiProcessShared(
-            lambda: None, tag=model, always_proxy=True,
-            spawn_process=True).acquire()
+      unique_tag = None
       try:
-        result_generator = (OOMProtectedFn(self._model_handler.run_inference))(
-            batch, model, inference_args)
+        if isinstance(model, str):
+          # ModelManager with MultiProcessShared returns the model tag
+          unique_tag = model
+          model = multi_process_shared.MultiProcessShared(
+              lambda: None, tag=model, always_proxy=True,
+              spawn_process=True).acquire()
+
+        def _run_and_collect():
+          result = self._model_handler.run_inference(
+              batch, model, inference_args)
+          return result if isinstance(result, list) else list(result)
+
+        predictions = (OOMProtectedFn(_run_and_collect))()
       finally:
         # Always release the model so that it can be reloaded.
         if self.use_model_manager:
@@ -2404,7 +2410,6 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
             'https://beam.apache.org/documentation/ml/large-language-modeling/#pickling-errors'  # pylint: disable=line-too-long
         ) from e
       raise e
-    predictions = list(result_generator)
 
     end_time = _to_microseconds(self._clock.time_ns())
     inference_latency = end_time - start_time
