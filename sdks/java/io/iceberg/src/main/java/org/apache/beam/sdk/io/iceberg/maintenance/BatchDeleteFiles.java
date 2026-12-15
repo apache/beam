@@ -37,6 +37,7 @@ import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.schemas.NoSuchSchemaException;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -57,13 +58,13 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Deletes files in batches and emits, for each batch, a {@link FileCategoryCounts} tallying the
- * files that were deleted.
+ * files that were deleted, keyed by the batch's table identifier.
  *
  * <p>This is an internal building block of the table maintenance operations, and is not intended to
  * be applied directly by users. Its input is the set of files that an operation has determined are
  * no longer reachable from any table state that must be preserved. Each table's files are deleted
- * with that table's {@link FileIO}. Callers combine the per-batch counts, for example with {@link
- * FileCategoryCounts#sum()}, into the operation's result.
+ * with that table's {@link FileIO}. Callers combine the per-batch counts, for example per table
+ * with {@link FileCategoryCounts#sum()}, into the operation's result.
  *
  * <p>Files are grouped into batches of at most {@link #withBatchSize(int) batchSize} files per
  * table. Batches are keyed by a sharded table key, so the batches of one large table are spread
@@ -93,7 +94,7 @@ import org.slf4j.LoggerFactory;
  */
 @Internal
 public class BatchDeleteFiles
-    extends PTransform<PCollection<FileInfo>, PCollection<FileCategoryCounts>> {
+    extends PTransform<PCollection<FileInfo>, PCollection<KV<String, FileCategoryCounts>>> {
 
   static final int DEFAULT_BATCH_SIZE = 10_000;
 
@@ -146,8 +147,15 @@ public class BatchDeleteFiles
   }
 
   @Override
-  public PCollection<FileCategoryCounts> expand(PCollection<FileInfo> input) {
+  public PCollection<KV<String, FileCategoryCounts>> expand(PCollection<FileInfo> input) {
     Coder<FileInfo> fileInfoCoder = input.getCoder();
+    Coder<FileCategoryCounts> countsCoder;
+    try {
+      countsCoder =
+          input.getPipeline().getSchemaRegistry().getSchemaCoder(FileCategoryCounts.class);
+    } catch (NoSuchSchemaException e) {
+      throw new IllegalStateException("Maintenance types must have schemas", e);
+    }
     return input
         .apply(
             "KeyByTable",
@@ -157,11 +165,12 @@ public class BatchDeleteFiles
         .apply("Batch", GroupIntoBatches.<String, FileInfo>ofSize(batchSize).withShardedKey())
         .setCoder(
             KvCoder.of(ShardedKey.Coder.of(StringUtf8Coder.of()), IterableCoder.of(fileInfoCoder)))
-        .apply("Delete", ParDo.of(new DeleteFilesDoFn(catalogConfig, deleteEnabled)));
+        .apply("Delete", ParDo.of(new DeleteFilesDoFn(catalogConfig, deleteEnabled)))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), countsCoder));
   }
 
   static class DeleteFilesDoFn
-      extends DoFn<KV<ShardedKey<String>, Iterable<FileInfo>>, FileCategoryCounts> {
+      extends DoFn<KV<ShardedKey<String>, Iterable<FileInfo>>, KV<String, FileCategoryCounts>> {
     private final IcebergCatalogConfig catalogConfig;
     private final boolean deleteEnabled;
     private final Counter deletedFiles = Metrics.counter(BatchDeleteFiles.class, DELETED_FILES);
@@ -176,7 +185,8 @@ public class BatchDeleteFiles
     @ProcessElement
     public void processElement(
         @Element KV<ShardedKey<String>, Iterable<FileInfo>> batch,
-        OutputReceiver<FileCategoryCounts> output) {
+        OutputReceiver<KV<String, FileCategoryCounts>> output) {
+      String tableIdentifier = batch.getKey().getKey();
       List<FileInfo> files = new ArrayList<>();
       List<String> paths = new ArrayList<>();
       for (FileInfo file : batch.getValue()) {
@@ -191,16 +201,16 @@ public class BatchDeleteFiles
       }
 
       if (!deleteEnabled) {
-        output.output(tally(files, Collections.emptySet()));
+        output.output(KV.of(tableIdentifier, tally(files, Collections.emptySet())));
         return;
       }
 
-      FileIO io = TableCache.getAndRefreshIfStale(catalogConfig, batch.getKey().getKey()).io();
+      FileIO io = TableCache.getAndRefreshIfStale(catalogConfig, tableIdentifier).io();
       Set<String> failed = deletePaths(io, paths);
       FileCategoryCounts counts = tally(files, failed);
       deletedFiles.inc(counts.total());
       failedFileDeletions.inc(files.size() - counts.total());
-      output.output(counts);
+      output.output(KV.of(tableIdentifier, counts));
     }
 
     /** Counts {@code files} by category, excluding files whose path is in {@code failed}. */
