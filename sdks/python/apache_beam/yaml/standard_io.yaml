@@ -649,6 +649,10 @@
         instance: 'instance_id'
         table: 'table_id'
         flatten: "flatten"
+        row_filter: 'row_filter'
+        app_profile_id: 'app_profile_id'
+        key_ranges: 'key_ranges'
+        max_buffer_element_count: 'max_buffer_element_count'
       'WriteToBigTable':
         project: 'project_id'
         instance: 'instance_id'

@@ -24,18 +24,26 @@ import com.google.auto.value.AutoValue;
 import com.google.bigtable.v2.Cell;
 import com.google.bigtable.v2.Column;
 import com.google.bigtable.v2.Family;
+import com.google.bigtable.v2.RowFilter;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.TextFormat;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransformConfiguration;
+import org.apache.beam.sdk.io.range.ByteKey;
+import org.apache.beam.sdk.io.range.ByteKeyRange;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldDescription;
+import org.apache.beam.sdk.schemas.annotations.SchemaFieldName;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
@@ -94,7 +102,8 @@ public class BigtableReadSchemaTransformProvider
   public String description() {
     return "Reads data from a Google Cloud Bigtable table.\n"
         + "The transform requires the project ID, instance ID, and table ID parameters.\n"
-        + "Optionally, the output can be flattened or nested rows.\n"
+        + "Optionally, the output can be flattened or nested rows, and reads can be configured\n"
+        + "with row_filter, app_profile_id, key_ranges, and max_buffer_element_count.\n"
         + "Example usage:\n"
         + "  - type: ReadFromBigTable\n"
         + "    config:\n"
@@ -112,13 +121,92 @@ public class BigtableReadSchemaTransformProvider
   @DefaultSchema(AutoValueSchema.class)
   @AutoValue
   public abstract static class BigtableReadSchemaTransformConfiguration implements Serializable {
-    /** Instantiates a {@link BigtableReadSchemaTransformConfiguration.Builder} instance. */
+
+    /**
+     * Represents a half-open key range {@code [start_key, end_key)} for Bigtable reads.
+     *
+     * <p>Explicit {@link SchemaFieldName} annotations are required because {@link
+     * Schema#toSnakeCase()} and {@link Row#toCamelCase()} do not recurse into {@code ARRAY<ROW>}
+     * elements.
+     */
+    @DefaultSchema(AutoValueSchema.class)
+    @AutoValue
+    public abstract static class KeyRange implements Serializable {
+      @SchemaFieldName("start_key")
+      @SchemaFieldDescription(
+          "Inclusive start key (UTF-8 string) of the range. If omitted or empty, starts from the"
+              + " beginning of the table.")
+      public abstract @Nullable String getStartKey();
+
+      @SchemaFieldName("end_key")
+      @SchemaFieldDescription(
+          "Exclusive end key (UTF-8 string) of the range. If omitted or empty, reads through the"
+              + " end of the table.")
+      public abstract @Nullable String getEndKey();
+
+      public static Builder builder() {
+        return new AutoValue_BigtableReadSchemaTransformProvider_BigtableReadSchemaTransformConfiguration_KeyRange
+            .Builder();
+      }
+
+      /** Builder for {@link KeyRange}. */
+      @AutoValue.Builder
+      public abstract static class Builder {
+        public abstract Builder setStartKey(@Nullable String startKey);
+
+        public abstract Builder setEndKey(@Nullable String endKey);
+
+        public abstract KeyRange build();
+      }
+    }
+
+    /** Validates the configuration parameters. */
     public void validate() {
       String emptyStringMessage =
           "Invalid Bigtable Read configuration: %s should not be a non-empty String";
       checkArgument(!this.getTableId().isEmpty(), String.format(emptyStringMessage, "table"));
       checkArgument(!this.getInstanceId().isEmpty(), String.format(emptyStringMessage, "instance"));
       checkArgument(!this.getProjectId().isEmpty(), String.format(emptyStringMessage, "project"));
+
+      String rowFilter = this.getRowFilter();
+      if (rowFilter != null) {
+        checkArgument(
+            !rowFilter.trim().isEmpty(),
+            "Invalid Bigtable Read configuration: row_filter must not be empty when specified");
+        parseRowFilter(rowFilter);
+      }
+
+      String appProfileId = this.getAppProfileId();
+      if (appProfileId != null) {
+        checkArgument(
+            !appProfileId.trim().isEmpty(),
+            "Invalid Bigtable Read configuration: app_profile_id must not be empty when specified");
+      }
+
+      List<KeyRange> keyRanges = this.getKeyRanges();
+      if (keyRanges != null) {
+        checkArgument(
+            !keyRanges.isEmpty(),
+            "Invalid Bigtable Read configuration: key_ranges must not be empty when specified");
+        List<ByteKeyRange> byteKeyRanges = toByteKeyRanges(keyRanges);
+        List<ByteKeyRange> sortedRanges = new ArrayList<>(byteKeyRanges);
+        sortedRanges.sort(Comparator.comparing(ByteKeyRange::getStartKey));
+        for (int i = 0; i < sortedRanges.size() - 1; i++) {
+          checkArgument(
+              !sortedRanges.get(i).overlaps(sortedRanges.get(i + 1)),
+              "Invalid Bigtable Read configuration: key_ranges must not overlap, but %s overlaps %s",
+              sortedRanges.get(i),
+              sortedRanges.get(i + 1));
+        }
+      }
+
+      Integer maxBufferElementCount = this.getMaxBufferElementCount();
+      if (maxBufferElementCount != null) {
+        checkArgument(
+            maxBufferElementCount > 0,
+            "Invalid Bigtable Read configuration: max_buffer_element_count must be positive, got %s",
+            maxBufferElementCount);
+      }
     }
 
     public static Builder builder() {
@@ -140,6 +228,25 @@ public class BigtableReadSchemaTransformProvider
         "If set to false, output rows are nested; if true or omitted, output rows are flattened.")
     public abstract @Nullable Boolean getFlatten();
 
+    @SchemaFieldDescription(
+        "Text-format com.google.bigtable.v2.RowFilter proto used to filter rows read from Bigtable"
+            + " (e.g. \"cells_per_column_limit_filter: 1\").")
+    public abstract @Nullable String getRowFilter();
+
+    @SchemaFieldDescription("Bigtable app profile ID to use for the read.")
+    public abstract @Nullable String getAppProfileId();
+
+    @SchemaFieldDescription(
+        "List of non-overlapping half-open key ranges [start_key, end_key) to read from Bigtable."
+            + " Keys are UTF-8 encoded strings; omitting or leaving start_key or end_key empty"
+            + " makes that bound open-ended.")
+    public abstract @Nullable List<KeyRange> getKeyRanges();
+
+    @SchemaFieldDescription(
+        "Maximum number of elements to buffer per read segment. Must be a positive integer. When"
+            + " set, breaks read requests into smaller segments.")
+    public abstract @Nullable Integer getMaxBufferElementCount();
+
     /** Builder for the {@link BigtableReadSchemaTransformConfiguration}. */
     @AutoValue.Builder
     public abstract static class Builder {
@@ -151,9 +258,64 @@ public class BigtableReadSchemaTransformProvider
 
       public abstract Builder setFlatten(@Nullable Boolean flatten);
 
+      public abstract Builder setRowFilter(@Nullable String rowFilter);
+
+      public abstract Builder setAppProfileId(@Nullable String appProfileId);
+
+      public abstract Builder setKeyRanges(@Nullable List<KeyRange> keyRanges);
+
+      public abstract Builder setMaxBufferElementCount(@Nullable Integer maxBufferElementCount);
+
       /** Builds a {@link BigtableReadSchemaTransformConfiguration} instance. */
       public abstract BigtableReadSchemaTransformConfiguration build();
     }
+  }
+
+  private static RowFilter parseRowFilter(String rowFilterTextProto) {
+    RowFilter parsed;
+    try {
+      parsed = TextFormat.parse(rowFilterTextProto, RowFilter.class);
+    } catch (TextFormat.ParseException e) {
+      throw new IllegalArgumentException(
+          "Invalid Bigtable Read configuration: failed to parse row_filter as RowFilter text proto:"
+              + " "
+              + e.getMessage(),
+          e);
+    }
+    checkArgument(
+        parsed.getFilterCase() != RowFilter.FilterCase.FILTER_NOT_SET,
+        "Invalid Bigtable Read configuration: row_filter did not specify any filter");
+    return parsed;
+  }
+
+  private static List<ByteKeyRange> toByteKeyRanges(
+      List<BigtableReadSchemaTransformConfiguration.KeyRange> keyRanges) {
+    List<ByteKeyRange> result = new ArrayList<>(keyRanges.size());
+    for (BigtableReadSchemaTransformConfiguration.KeyRange range : keyRanges) {
+      checkArgument(
+          range != null,
+          "Invalid Bigtable Read configuration: key_ranges cannot contain null elements");
+      String startKey = range.getStartKey();
+      String endKey = range.getEndKey();
+      ByteKey startByteKey =
+          (startKey == null || startKey.isEmpty())
+              ? ByteKey.EMPTY
+              : ByteKey.copyFrom(startKey.getBytes(StandardCharsets.UTF_8));
+      ByteKey endByteKey =
+          (endKey == null || endKey.isEmpty())
+              ? ByteKey.EMPTY
+              : ByteKey.copyFrom(endKey.getBytes(StandardCharsets.UTF_8));
+      if (!endByteKey.isEmpty()) {
+        checkArgument(
+            startByteKey.compareTo(endByteKey) < 0,
+            "Invalid Bigtable Read configuration: start_key (%s) must be strictly less than"
+                + " end_key (%s) when end_key is specified",
+            startKey,
+            endKey);
+      }
+      result.add(ByteKeyRange.of(startByteKey, endByteKey));
+    }
+    return result;
   }
 
   /**
@@ -161,12 +323,45 @@ public class BigtableReadSchemaTransformProvider
    * BigtableReadSchemaTransformConfiguration} and instantiated by {@link
    * BigtableReadSchemaTransformProvider}.
    */
-  private static class BigtableReadSchemaTransform extends SchemaTransform {
+  @VisibleForTesting
+  static class BigtableReadSchemaTransform extends SchemaTransform {
     private final BigtableReadSchemaTransformConfiguration configuration;
 
     BigtableReadSchemaTransform(BigtableReadSchemaTransformConfiguration configuration) {
       configuration.validate();
       this.configuration = configuration;
+    }
+
+    @VisibleForTesting
+    BigtableIO.Read buildBigtableRead() {
+      BigtableIO.Read read =
+          BigtableIO.read()
+              .withTableId(configuration.getTableId())
+              .withInstanceId(configuration.getInstanceId())
+              .withProjectId(configuration.getProjectId());
+
+      String rowFilter = configuration.getRowFilter();
+      if (rowFilter != null) {
+        read = read.withRowFilter(parseRowFilter(rowFilter));
+      }
+
+      String appProfileId = configuration.getAppProfileId();
+      if (appProfileId != null) {
+        read = read.withAppProfileId(appProfileId);
+      }
+
+      List<BigtableReadSchemaTransformConfiguration.KeyRange> keyRanges =
+          configuration.getKeyRanges();
+      if (keyRanges != null) {
+        read = read.withKeyRanges(toByteKeyRanges(keyRanges));
+      }
+
+      Integer maxBufferElementCount = configuration.getMaxBufferElementCount();
+      if (maxBufferElementCount != null) {
+        read = read.withMaxBufferElementCount(maxBufferElementCount);
+      }
+
+      return read;
     }
 
     @Override
@@ -177,13 +372,7 @@ public class BigtableReadSchemaTransformProvider
               "Input to %s is expected to be empty, but is not.", getClass().getSimpleName()));
 
       PCollection<com.google.bigtable.v2.Row> bigtableRows =
-          input
-              .getPipeline()
-              .apply(
-                  BigtableIO.read()
-                      .withTableId(configuration.getTableId())
-                      .withInstanceId(configuration.getInstanceId())
-                      .withProjectId(configuration.getProjectId()));
+          input.getPipeline().apply(buildBigtableRead());
 
       Schema outputSchema =
           Boolean.FALSE.equals(configuration.getFlatten()) ? ROW_SCHEMA : FLATTENED_ROW_SCHEMA;
