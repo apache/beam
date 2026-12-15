@@ -1510,6 +1510,8 @@ public class PAssert {
    *
    * <p>This is generally useful for assertion functions that are serializable but whose underlying
    * data may not have a coder.
+   *
+   * @deprecated PAssert no longer creates this transform. It will be removed in a future release.
    */
   @Deprecated
   public static class OneSideInputAssert<ActualT> extends PTransform<PBegin, PDone>
