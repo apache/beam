@@ -15,8 +15,11 @@
 # limitations under the License.
 #
 
+import dataclasses
 import logging
 import unittest
+from typing import Any
+from unittest.mock import MagicMock
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import StandardOptions
@@ -379,9 +382,6 @@ class SqlJoinQueryTest(unittest.TestCase):
       yaml_join._validate_equalities([], dict(f=f_pcoll, q=q_pcoll))
 
   def test_validate_equalities_dataclass(self):
-    import dataclasses
-    from unittest.mock import MagicMock
-
     @dataclasses.dataclass
     class LeftRecord:
       id: int
@@ -434,9 +434,6 @@ class SqlJoinQueryTest(unittest.TestCase):
         }])
 
   def test_validate_equalities_untyped(self):
-    from unittest.mock import MagicMock
-    from typing import Any
-
     left_pcoll = MagicMock()
     left_pcoll.element_type = Any
     right_pcoll = MagicMock()
@@ -453,30 +450,14 @@ class SqlJoinQueryTest(unittest.TestCase):
                                                 pcolls)
     self.assertEqual(equalities, [{'left': 'colA', 'right': 'colB'}])
 
-    # Concrete non-schema element_type should also skip static field validation
-    self.assertEqual(
-        yaml_join._validate_equalities([{
-            'left': 'colA', 'right': 'colB'
-        }], {
-            'left': int_pcoll, 'right': right_pcoll
-        }), [{
-            'left': 'colA', 'right': 'colB'
-        }])
-
-    # _SqlJoinTransform should still emit valid SELECT * SQL for untyped inputs
-    captured_queries = []
-
-    def mock_sql(query):
-      captured_queries.append(query)
-      return pcolls
-
-    _ = _SqlJoinTransform(
-        mock_sql, equalities=[{
-            'left': 'colA', 'right': 'colB'
-        }], type='inner').expand(pcolls)
-    self.assertEqual(
-        captured_queries,
-        ['SELECT * FROM left INNER JOIN right ON left.colA = right.colB'])
+    # Concrete non-schema element_type should raise ValueError
+    with self.assertRaisesRegex(
+        ValueError, 'Input "left" has element type int, which has no schema'):
+      yaml_join._validate_equalities([{
+          'left': 'colA', 'right': 'colB'
+      }], {
+          'left': int_pcoll, 'right': right_pcoll
+      })
 
 
 if __name__ == '__main__':
