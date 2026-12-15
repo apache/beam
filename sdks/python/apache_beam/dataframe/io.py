@@ -626,11 +626,23 @@ class _ReadFromPandasDoFn(beam.DoFn, beam.RestrictionProvider):
     self.splitter = splitter
     self.filename_column = filename_column
 
+  def _is_compressed(self, readable_file):
+    return (
+        io.filesystem.CompressionTypes.detect_compression_type(
+            readable_file.metadata.path)
+        != io.filesystem.CompressionTypes.UNCOMPRESSED)
+
   def initial_restriction(self, readable_file):
+    if self.incremental and self._is_compressed(readable_file):
+      # The size on disk says nothing about positions in the decompressed
+      # data, so the whole file is a single unit of work.
+      return beam.io.restriction_trackers.OffsetRange(0, 1)
     return beam.io.restriction_trackers.OffsetRange(
         0, readable_file.metadata.size_in_bytes)
 
   def restriction_size(self, readable_file, restriction):
+    if self.incremental and self._is_compressed(readable_file):
+      return restriction.size() * readable_file.metadata.size_in_bytes
     return restriction.size()
 
   def create_tracker(self, restriction):
@@ -652,23 +664,9 @@ class _ReadFromPandasDoFn(beam.DoFn, beam.RestrictionProvider):
           f'Cannot safely index records from {len(path_indices)} files '
           f'of size {readable_file.metadata.size_in_bytes} '
           f'as their product is greater than 2^63.')
-    # The restriction is measured in bytes of the file as stored, but a
-    # compressed file is read through a decompressing handle whose positions
-    # are in uncompressed bytes, so it cannot be restricted by byte range. The
-    # restriction that starts at the beginning reads the whole file and any
-    # other restriction is empty.
-    compressed = (
-        self.incremental and
-        io.filesystem.CompressionTypes.detect_compression_type(
-            readable_file.metadata.path)
-        != io.filesystem.CompressionTypes.UNCOMPRESSED)
-    if compressed and tracker.current_restriction().start > 0:
-      tracker.try_claim(tracker.current_restriction().stop)
+    compressed = self.incremental and self._is_compressed(readable_file)
+    if compressed and not tracker.try_claim(0):
       return
-    if compressed and tracker.current_restriction().stop > 0:
-      # Claim the start before reading, so that a split cannot also give the
-      # file to the residual restriction.
-      tracker.try_claim(0)
     start_index = (
         tracker.current_restriction().start +
         path_indices[readable_file.metadata.path] * indices_per_file)
@@ -697,7 +695,7 @@ class _ReadFromPandasDoFn(beam.DoFn, beam.RestrictionProvider):
         if self.filename_column:
           df[self.filename_column] = readable_file.metadata.path
         yield _shift_range_index(start_index, df)
-      if not self.incremental or compressed:
+      if not self.incremental:
         # Satisfy the SDF contract by claiming the whole range.
         # Do this after emitting the frames to avoid advancing progress to 100%
         # prior to that.
