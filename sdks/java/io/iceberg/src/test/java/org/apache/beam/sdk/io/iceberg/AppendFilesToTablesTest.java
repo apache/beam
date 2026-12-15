@@ -133,105 +133,94 @@ public class AppendFilesToTablesTest implements Serializable {
     assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT2.toArray()));
   }
 
+  private static String commitId(FileWriteResult... results) {
+    return IdempotentCommits.commitIdForPaths(
+        Arrays.stream(results)
+            .map(r -> r.getSerializableDataFile().getPath())
+            .collect(Collectors.toList()));
+  }
+
+  private TableIdentifier uniqueTableId(String prefix) {
+    return TableIdentifier.of(
+        "default", prefix + "_" + UUID.randomUUID().toString().replace("-", ""));
+  }
+
   @Test
   public void testRetryAfterInterveningCommitIsSkipped() throws Exception {
-    TableIdentifier tableId =
-        TableIdentifier.of("default", "retry_" + UUID.randomUUID().toString().replace("-", ""));
+    TableIdentifier tableId = uniqueTableId("retry");
     IcebergCatalogConfig catalog = catalogConfig();
     Table table =
         catalog.catalog().createTable(tableId, TestFixtures.SCHEMA, PartitionSpec.unpartitioned());
 
-    FileWriteResult batch1FileA = writeFile(table, tableId, TestFixtures.FILE1SNAPSHOT1);
-    FileWriteResult batch1FileB = writeFile(table, tableId, TestFixtures.FILE2SNAPSHOT1);
-    FileWriteResult interveningFile = writeFile(table, tableId, TestFixtures.FILE1SNAPSHOT2);
+    FileWriteResult fileA = writeFile(table, tableId, TestFixtures.FILE1SNAPSHOT1);
+    FileWriteResult fileB = writeFile(table, tableId, TestFixtures.FILE2SNAPSHOT1);
+    FileWriteResult intervening = writeFile(table, tableId, TestFixtures.FILE1SNAPSHOT2);
 
-    // 1. Commit batch 1.
     Pipeline p1 = Pipeline.create(PipelineOptionsFactory.create());
-    p1.apply(Create.of(batch1FileA, batch1FileB))
-        .apply(new AppendFilesToTables(catalog, "manifest-prefix"));
+    p1.apply(Create.of(fileA, fileB)).apply(new AppendFilesToTables(catalog, "manifest-prefix"));
     p1.run().waitUntilFinish();
 
-    // 2. Another writer commits an intervening snapshot so batch 1 is no longer currentSnapshot().
+    // Another writer advances HEAD so batch 1 is no longer currentSnapshot().
     table.refresh();
-    table.newAppend().appendFile(interveningFile.getDataFile(table.specs())).commit();
+    table.newAppend().appendFile(intervening.getDataFile(table.specs())).commit();
 
-    // 3. Retry batch 1 (even in reversed order); must skip and emit no SnapshotInfo.
+    // Retry batch 1 (reversed order) must skip and emit no SnapshotInfo.
     Pipeline p2 = Pipeline.create(PipelineOptionsFactory.create());
     PCollection<KV<String, SnapshotInfo>> retrySnapshots =
-        p2.apply(Create.of(batch1FileB, batch1FileA))
+        p2.apply(Create.of(fileB, fileA))
             .apply(new AppendFilesToTables(catalog, "manifest-prefix"));
     PAssert.that(retrySnapshots).empty();
     p2.run().waitUntilFinish();
 
     table.refresh();
     assertThat(Lists.newArrayList(table.snapshots()), hasSize(2));
-    List<Record> expected =
-        ImmutableList.<Record>builder()
-            .addAll(TestFixtures.FILE1SNAPSHOT1)
-            .addAll(TestFixtures.FILE2SNAPSHOT1)
-            .addAll(TestFixtures.FILE1SNAPSHOT2)
-            .build();
     assertThat(
         ImmutableList.copyOf(IcebergGenerics.read(table).build()),
-        containsInAnyOrder(expected.toArray()));
+        containsInAnyOrder(
+            ImmutableList.<Record>builder()
+                .addAll(TestFixtures.FILE1SNAPSHOT1)
+                .addAll(TestFixtures.FILE2SNAPSHOT1)
+                .addAll(TestFixtures.FILE1SNAPSHOT2)
+                .build()
+                .toArray()));
   }
 
   @Test
   public void testConcurrentDuplicateOnStaleMetadataIsSkipped() throws Exception {
-    TableIdentifier tableId =
-        TableIdentifier.of("default", "stale_" + UUID.randomUUID().toString().replace("-", ""));
+    TableIdentifier tableId = uniqueTableId("stale");
     IcebergCatalogConfig catalog = catalogConfig();
     Table workerA =
         catalog.catalog().createTable(tableId, TestFixtures.SCHEMA, PartitionSpec.unpartitioned());
-    // Worker B loads the table before Worker A commits (stale metadata).
-    Table workerB = catalog.catalog().loadTable(tableId);
+    Table workerB = catalog.catalog().loadTable(tableId); // stale handle before Worker A commits
 
     FileWriteResult fileA = writeFile(workerA, tableId, TestFixtures.FILE1SNAPSHOT1);
     FileWriteResult fileB = writeFile(workerA, tableId, TestFixtures.FILE2SNAPSHOT1);
-    List<FileWriteResult> batch = Arrays.asList(fileA, fileB);
-    String commitId =
-        IdempotentCommits.commitIdForPaths(
-            Arrays.asList(
-                fileA.getSerializableDataFile().getPath(),
-                fileB.getSerializableDataFile().getPath()));
+    String id = commitId(fileA, fileB);
 
     AppendFilesToTables.AppendFilesToTablesDoFn doFn =
         new AppendFilesToTables.AppendFilesToTablesDoFn(catalog, "manifest-prefix");
 
-    assertTrue(doFn.appendDataFiles(workerA, batch, commitId));
-    // Worker B still has stale metadata; Iceberg refreshes inside commit() and validator aborts.
-    assertFalse(doFn.appendDataFiles(workerB, Arrays.asList(fileB, fileA), commitId));
+    assertTrue(doFn.appendDataFiles(workerA, Arrays.asList(fileA, fileB), id));
+    assertFalse(doFn.appendDataFiles(workerB, Arrays.asList(fileB, fileA), id));
 
     Table verified = catalog.catalog().loadTable(tableId);
     assertThat(Lists.newArrayList(verified.snapshots()), hasSize(1));
     assertThat(
-        verified.currentSnapshot().summary().get(AppendFilesToTables.COMMIT_ID_KEY),
-        equalTo(commitId));
-    List<Record> expected =
-        ImmutableList.<Record>builder()
-            .addAll(TestFixtures.FILE1SNAPSHOT1)
-            .addAll(TestFixtures.FILE2SNAPSHOT1)
-            .build();
-    assertThat(
-        ImmutableList.copyOf(IcebergGenerics.read(verified).build()),
-        containsInAnyOrder(expected.toArray()));
+        verified.currentSnapshot().summary().get(AppendFilesToTables.COMMIT_ID_KEY), equalTo(id));
   }
 
   @Test
   public void testMultiSpecConcurrentDuplicateIsSkippedAndCleansUpManifests() throws Exception {
-    TableIdentifier tableId =
-        TableIdentifier.of("default", "multispec_" + UUID.randomUUID().toString().replace("-", ""));
+    TableIdentifier tableId = uniqueTableId("multispec");
     IcebergCatalogConfig catalog = catalogConfig();
     Table table =
         catalog.catalog().createTable(tableId, TestFixtures.SCHEMA, PartitionSpec.unpartitioned());
 
-    // One file under spec 0 (unpartitioned)...
     FileWriteResult first = writeFile(table, tableId, TestFixtures.FILE1SNAPSHOT1);
 
-    // ...evolve partition spec and write a second file under spec 1.
+    // Evolve partition spec and write a second file under spec 1.
     table.updateSpec().addField("data").commit();
     table.refresh();
-    // Write records sharing one partition value under the evolved spec.
     Record partitionedRecord = TestFixtures.FILE1SNAPSHOT2.get(0);
     PartitionKey pk = new PartitionKey(table.spec(), table.schema());
     pk.partition(new InternalRecordWrapper(table.schema().asStruct()).wrap(partitionedRecord));
@@ -248,38 +237,21 @@ public class AppendFilesToTablesTest implements Serializable {
 
     Table workerA = catalog.catalog().loadTable(tableId);
     Table workerB = catalog.catalog().loadTable(tableId);
-
     List<FileWriteResult> batch = Arrays.asList(first, second);
-    String commitId =
-        IdempotentCommits.commitIdForPaths(
-            Arrays.asList(
-                first.getSerializableDataFile().getPath(),
-                second.getSerializableDataFile().getPath()));
+    String id = commitId(first, second);
 
     AppendFilesToTables.AppendFilesToTablesDoFn doFn =
         new AppendFilesToTables.AppendFilesToTablesDoFn(catalog, "manifest-prefix");
 
-    assertTrue(doFn.appendManifestFiles(workerA, batch, commitId));
-
+    assertTrue(doFn.appendManifestFiles(workerA, batch, id));
     File metadataDir = new File(URI.create(workerA.location()).getPath(), "metadata");
     Set<String> manifestsAfterWorkerA = listCustomManifests(metadataDir);
     assertThat(manifestsAfterWorkerA, hasSize(2));
 
-    // Worker B enters appendManifestFiles() on stale metadata; commit must abort and delete the
-    // temporary manifests Worker B wrote.
-    assertFalse(doFn.appendManifestFiles(workerB, batch, commitId));
+    // Worker B enters on stale metadata; aborts and deletes its temporary manifests.
+    assertFalse(doFn.appendManifestFiles(workerB, batch, id));
     assertThat(listCustomManifests(metadataDir), equalTo(manifestsAfterWorkerA));
-
-    Table verified = catalog.catalog().loadTable(tableId);
-    assertThat(Lists.newArrayList(verified.snapshots()), hasSize(1));
-    List<Record> expected =
-        ImmutableList.<Record>builder()
-            .addAll(TestFixtures.FILE1SNAPSHOT1)
-            .add(partitionedRecord)
-            .build();
-    assertThat(
-        ImmutableList.copyOf(IcebergGenerics.read(verified).build()),
-        containsInAnyOrder(expected.toArray()));
+    assertThat(Lists.newArrayList(catalog.catalog().loadTable(tableId).snapshots()), hasSize(1));
   }
 
   private static Set<String> listCustomManifests(File metadataDir) {

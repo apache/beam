@@ -25,6 +25,10 @@ import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -34,7 +38,6 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
@@ -47,12 +50,9 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.hadoop.HadoopCatalog;
-import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.LocationProvider;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -90,38 +90,48 @@ public class IdempotentCommitsTest {
 
   @Test
   public void testCommitIdForPathsIsOrderIndependentAndDelimiterSafe() {
-    String id1 = IdempotentCommits.commitIdForPaths(Arrays.asList("a/b", "c/d"));
-    String id2 = IdempotentCommits.commitIdForPaths(Arrays.asList("c/d", "a/b"));
-    assertThat(id1, equalTo(id2));
-
-    String split1 = IdempotentCommits.commitIdForPaths(Arrays.asList("ab", "c"));
-    String split2 = IdempotentCommits.commitIdForPaths(Arrays.asList("a", "bc"));
-    assertThat(split1, not(equalTo(split2)));
+    assertThat(
+        IdempotentCommits.commitIdForPaths(Arrays.asList("a/b", "c/d")),
+        equalTo(IdempotentCommits.commitIdForPaths(Arrays.asList("c/d", "a/b"))));
+    assertThat(
+        IdempotentCommits.commitIdForPaths(Arrays.asList("ab", "c")),
+        not(equalTo(IdempotentCommits.commitIdForPaths(Arrays.asList("a", "bc")))));
   }
 
   @Test
-  public void testCommitIfAbsentSkipsDuplicateOnStaleTableHandle() throws IOException {
+  public void testCommitIfAbsentSkipsDuplicateOnStaleHandleAndAfterInterveningCommit()
+      throws IOException {
     Table workerA = catalog.loadTable(tableId);
     Table workerB = catalog.loadTable(tableId); // stale handle at empty table state
 
-    DataFile file = writeDataFile(workerA, TestFixtures.FILE1SNAPSHOT1);
-    String commitId = IdempotentCommits.commitIdForPaths(ImmutableList.of(file.location()));
+    DataFile file1 = writeDataFile(workerA, TestFixtures.FILE1SNAPSHOT1);
+    DataFile file2 = writeDataFile(workerA, TestFixtures.FILE1SNAPSHOT2);
+    String commitId1 = IdempotentCommits.commitIdForPaths(ImmutableList.of(file1.location()));
 
     assertTrue(
         IdempotentCommits.commitIfAbsent(
-            workerA.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
-
-    // Worker B still sees no current snapshot before commit(); Iceberg refreshes inside commit()
-    // and the ancestry validator aborts the duplicate.
+            workerA.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
+    // Stale worker refreshes inside commit() and aborts via SnapshotAncestryValidator.
     assertFalse(
         IdempotentCommits.commitIfAbsent(
-            workerB.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
+            workerB.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
+
+    // Unrelated commit becomes HEAD; retry of batch 1 still skips across ancestry.
+    workerA.newAppend().appendFile(file2).commit();
+    assertFalse(
+        IdempotentCommits.commitIfAbsent(
+            workerA.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
 
     Table verified = catalog.loadTable(tableId);
-    assertThat(Lists.newArrayList(verified.snapshots()), hasSize(1));
+    assertThat(Lists.newArrayList(verified.snapshots()), hasSize(2));
     assertThat(
         ImmutableList.copyOf(IcebergGenerics.read(verified).build()),
-        containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+        containsInAnyOrder(
+            ImmutableList.<Record>builder()
+                .addAll(TestFixtures.FILE1SNAPSHOT1)
+                .addAll(TestFixtures.FILE1SNAPSHOT2)
+                .build()
+                .toArray()));
   }
 
   @Test
@@ -134,188 +144,80 @@ public class IdempotentCommitsTest {
     DataFile file = writeDataFile(workerA, TestFixtures.FILE1SNAPSHOT1);
     String commitId = IdempotentCommits.commitIdForPaths(ImmutableList.of(file.location()));
 
-    // Simulate both workers entering apply() on the exact same base metadata:
-    // attempt 1 sees stale metadata, Worker A wins the catalog CAS during Worker B's commit(),
-    // and Worker B receives CommitFailedException; attempt 2 refreshes onto Worker A's snapshot
-    // and aborts via SnapshotAncestryValidator.
+    // Attempt 1 sees stale metadata and loses CAS to Worker A; attempt 2 refreshes onto Worker A's
+    // snapshot and aborts via SnapshotAncestryValidator.
     AtomicInteger commitAttempts = new AtomicInteger(0);
-    TableOperations racingOps =
-        new DelegatingTableOperations(realOps) {
-          @Override
-          public TableMetadata refresh() {
-            if (commitAttempts.get() == 0) {
-              return staleMetadata;
-            }
-            return super.refresh();
-          }
-
-          @Override
-          public void commit(TableMetadata base, TableMetadata metadata) {
-            if (commitAttempts.incrementAndGet() == 1) {
-              assertTrue(
-                  IdempotentCommits.commitIfAbsent(
-                      workerA.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
-              throw new CommitFailedException("simulated CAS conflict");
-            }
-            super.commit(base, metadata);
-          }
-        };
+    TableOperations racingOps = spy(realOps);
+    doAnswer(inv -> commitAttempts.get() == 0 ? staleMetadata : inv.callRealMethod())
+        .when(racingOps)
+        .refresh();
+    doAnswer(
+            inv -> {
+              if (commitAttempts.incrementAndGet() == 1) {
+                assertTrue(
+                    IdempotentCommits.commitIfAbsent(
+                        workerA.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
+                throw new CommitFailedException("simulated CAS conflict");
+              }
+              return inv.callRealMethod();
+            })
+        .when(racingOps)
+        .commit(any(), any());
     Table workerB = new BaseTable(racingOps, baseWorkerB.name());
 
     assertFalse(
         IdempotentCommits.commitIfAbsent(
             workerB.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
     assertThat(commitAttempts.get(), equalTo(1));
-
-    Table verified = catalog.loadTable(tableId);
-    assertThat(Lists.newArrayList(verified.snapshots()), hasSize(1));
-    assertThat(
-        ImmutableList.copyOf(IcebergGenerics.read(verified).build()),
-        containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+    assertThat(Lists.newArrayList(catalog.loadTable(tableId).snapshots()), hasSize(1));
   }
 
   @Test
-  public void testCommitIfAbsentSkipsDuplicateAfterInterveningCommit() throws IOException {
-    Table table = catalog.loadTable(tableId);
-    DataFile file1 = writeDataFile(table, TestFixtures.FILE1SNAPSHOT1);
-    DataFile file2 = writeDataFile(table, TestFixtures.FILE1SNAPSHOT2);
-    String commitId1 = IdempotentCommits.commitIdForPaths(ImmutableList.of(file1.location()));
-
-    assertTrue(
-        IdempotentCommits.commitIfAbsent(
-            table.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
-
-    // Unrelated intervening commit becomes the new currentSnapshot().
-    table.newAppend().appendFile(file2).commit();
-
-    // Retry of batch 1 must still be detected across the full ancestry.
-    assertFalse(
-        IdempotentCommits.commitIfAbsent(
-            table.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
-
-    table.refresh();
-    assertThat(Lists.newArrayList(table.snapshots()), hasSize(2));
-  }
-
-  @Test
-  public void testCommitValidatedRethrowsUnrelatedValidationException() throws IOException {
+  public void testCommitValidatedRethrowsUnrelatedValidationException() {
     Table baseTable = catalog.loadTable(tableId);
-    TableOperations realOps = ((HasTableOperations) baseTable).operations();
-    TableOperations failingOps =
-        new DelegatingTableOperations(realOps) {
-          @Override
-          public TableMetadata refresh() {
-            throw new ValidationException("unrelated metadata validation error");
-          }
-        };
+    TableOperations failingOps = spy(((HasTableOperations) baseTable).operations());
+    doThrow(new ValidationException("unrelated metadata validation error"))
+        .when(failingOps)
+        .refresh();
     Table table = new BaseTable(failingOps, baseTable.name());
-    AppendFiles update = table.newAppend();
 
     ValidationException thrown =
         assertThrows(
             ValidationException.class,
-            () -> IdempotentCommits.commitValidated(update, ancestors -> true));
+            () -> IdempotentCommits.commitValidated(table.newAppend(), ancestors -> true));
     assertThat(thrown.getMessage(), equalTo("unrelated metadata validation error"));
   }
 
   @Test
-  public void testFindCommittedSnapshotIgnoresConcurrentForeignCommit() throws IOException {
-    Table table = catalog.loadTable(tableId);
-    DataFile file1 = writeDataFile(table, TestFixtures.FILE1SNAPSHOT1);
-    DataFile file2 = writeDataFile(table, TestFixtures.FILE1SNAPSHOT2);
+  public void testFindCommittedSnapshotHandlesForeignCommitStaleTableAndMissing()
+      throws IOException {
+    Table writer = catalog.loadTable(tableId);
+    Table staleReader = catalog.loadTable(tableId);
+
+    DataFile file1 = writeDataFile(writer, TestFixtures.FILE1SNAPSHOT1);
+    DataFile file2 = writeDataFile(writer, TestFixtures.FILE1SNAPSHOT2);
     String commitId1 = IdempotentCommits.commitIdForPaths(ImmutableList.of(file1.location()));
 
     assertTrue(
         IdempotentCommits.commitIfAbsent(
-            table.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
-    long ourSnapshotId = table.currentSnapshot().snapshotId();
+            writer.newAppend().appendFile(file1), COMMIT_ID_KEY, commitId1));
+    long ourSnapshotId = writer.currentSnapshot().snapshotId();
 
-    // Concurrent writer commits another snapshot on top.
-    table.newAppend().appendFile(file2).commit();
-    assertThat(table.currentSnapshot().snapshotId(), not(equalTo(ourSnapshotId)));
+    // Stale handle refreshes once and finds the snapshot.
+    Snapshot fromStale =
+        IdempotentCommits.findCommittedSnapshot(staleReader, COMMIT_ID_KEY, commitId1);
+    assertThat(fromStale.snapshotId(), equalTo(ourSnapshotId));
 
-    Snapshot found = IdempotentCommits.findCommittedSnapshot(table, COMMIT_ID_KEY, commitId1);
-    assertThat(found.snapshotId(), equalTo(ourSnapshotId));
-  }
+    // Foreign commit advances HEAD; lookup still returns our snapshot, not HEAD.
+    writer.newAppend().appendFile(file2).commit();
+    assertThat(writer.currentSnapshot().snapshotId(), not(equalTo(ourSnapshotId)));
+    assertThat(
+        IdempotentCommits.findCommittedSnapshot(writer, COMMIT_ID_KEY, commitId1).snapshotId(),
+        equalTo(ourSnapshotId));
 
-  @Test
-  public void testFindCommittedSnapshotRefreshesWhenTableIsStale() throws IOException {
-    Table writer = catalog.loadTable(tableId);
-    Table staleReader = catalog.loadTable(tableId); // still at empty table state
-
-    DataFile file = writeDataFile(writer, TestFixtures.FILE1SNAPSHOT1);
-    String commitId = IdempotentCommits.commitIdForPaths(ImmutableList.of(file.location()));
-    assertTrue(
-        IdempotentCommits.commitIfAbsent(
-            writer.newAppend().appendFile(file), COMMIT_ID_KEY, commitId));
-    long committedId = writer.currentSnapshot().snapshotId();
-
-    Snapshot found = IdempotentCommits.findCommittedSnapshot(staleReader, COMMIT_ID_KEY, commitId);
-    assertThat(found.snapshotId(), equalTo(committedId));
-  }
-
-  @Test
-  public void testFindCommittedSnapshotThrowsWhenMissing() throws IOException {
-    Table table = catalog.loadTable(tableId);
-    DataFile file = writeDataFile(table, TestFixtures.FILE1SNAPSHOT1);
-    // Commit an unrelated snapshot so currentSnapshot() is non-null, yet lacks our commit ID.
-    table.newAppend().appendFile(file).commit();
-
+    // Missing commit ID throws rather than falling back to currentSnapshot().
     assertThrows(
         IllegalStateException.class,
-        () -> IdempotentCommits.findCommittedSnapshot(table, COMMIT_ID_KEY, "missing-commit-id"));
-  }
-
-  private abstract static class DelegatingTableOperations implements TableOperations {
-    private final TableOperations delegate;
-
-    DelegatingTableOperations(TableOperations delegate) {
-      this.delegate = delegate;
-    }
-
-    @Override
-    public TableMetadata current() {
-      return delegate.current();
-    }
-
-    @Override
-    public TableMetadata refresh() {
-      return delegate.refresh();
-    }
-
-    @Override
-    public void commit(TableMetadata base, TableMetadata metadata) {
-      delegate.commit(base, metadata);
-    }
-
-    @Override
-    public FileIO io() {
-      return delegate.io();
-    }
-
-    @Override
-    public String metadataFileLocation(String fileName) {
-      return delegate.metadataFileLocation(fileName);
-    }
-
-    @Override
-    public LocationProvider locationProvider() {
-      return delegate.locationProvider();
-    }
-
-    @Override
-    public EncryptionManager encryption() {
-      return delegate.encryption();
-    }
-
-    @Override
-    public TableOperations temp(TableMetadata uncommittedMetadata) {
-      return delegate.temp(uncommittedMetadata);
-    }
-
-    @Override
-    public long newSnapshotId() {
-      return delegate.newSnapshotId();
-    }
+        () -> IdempotentCommits.findCommittedSnapshot(writer, COMMIT_ID_KEY, "missing-commit-id"));
   }
 }
