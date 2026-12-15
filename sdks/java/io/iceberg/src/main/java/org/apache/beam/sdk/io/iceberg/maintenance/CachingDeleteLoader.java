@@ -17,14 +17,13 @@
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
+import com.google.auto.value.AutoValue;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Throwables;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
-import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ExecutionError;
 import com.google.common.util.concurrent.UncheckedExecutionException;
-import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -35,21 +34,34 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A {@link BaseDeleteLoader} that caches what it reads from delete files. Every chunk on a worker
- * JVM shares one cache, as in Spark's executor cache.
+ * JVM shares one cache.
  */
 class CachingDeleteLoader extends BaseDeleteLoader {
   // Keyed by table, run id and location. Core keys an entry by location alone. The rows read from
   // an equality delete file also depend on the projection they were read with. That can change
   // from one run to the next, so the run id goes in the key.
-  private static final Cache<List<String>, Sized> CACHE =
+  private static final Cache<Key, Sized> CACHE =
       CacheBuilder.newBuilder()
           // Guava splits the weight cap among its segments and evicts an entry bigger than its
           // segment's share as soon as it goes in. One segment keeps the whole cap for every entry.
           .concurrencyLevel(1)
           .maximumWeight(RewriteOptions.CACHE_MAX_TOTAL_SIZE_BYTES)
-          .<List<String>, Sized>weigher((key, value) -> (int) value.size)
+          .<Key, Sized>weigher((key, value) -> (int) value.size)
           .expireAfterAccess(RewriteOptions.CACHE_EXPIRE_AFTER_ACCESS)
           .build();
+
+  @AutoValue
+  abstract static class Key {
+    abstract String getTable();
+
+    abstract String getRunId();
+
+    abstract String getLocation();
+
+    static Key of(String table, String runId, String location) {
+      return new AutoValue_CachingDeleteLoader_Key(table, runId, location);
+    }
+  }
 
   private static class Sized {
     final @Nullable Object value;
@@ -80,9 +92,7 @@ class CachingDeleteLoader extends BaseDeleteLoader {
   protected <V> V getOrLoad(String key, Supplier<V> valueSupplier, long valueSize) {
     try {
       return (V)
-          CACHE.get(
-                  ImmutableList.of(table, runId, key),
-                  () -> new Sized(valueSupplier.get(), valueSize))
+          CACHE.get(Key.of(table, runId, key), () -> new Sized(valueSupplier.get(), valueSize))
               .value;
     } catch (ExecutionException | UncheckedExecutionException | ExecutionError e) {
       // Throw the load's own failure, as an uncached load would

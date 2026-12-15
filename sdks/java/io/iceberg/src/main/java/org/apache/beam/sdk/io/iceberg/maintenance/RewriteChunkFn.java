@@ -27,7 +27,6 @@ import java.util.UUID;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.io.iceberg.SideInputTable;
-import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Distribution;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -53,18 +52,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Rewrites one planned chunk. It reads each task's range with its deletes applied and writes the
- * rows in the output spec. Then it sends one result for the chunk.
+ * Rewrites one {@link PlannedChunk}. It reads each task's range with its deletes applied and writes
+ * the rows in the output spec. Then it sends one {@link RewriteResult} for the chunk.
  */
 class RewriteChunkFn extends DoFn<PlannedChunk, KV<KV<String, String>, RewriteResult>> {
   static final String SPEC_SIDE_INPUT = "spec";
 
   private static final Logger LOG = LoggerFactory.getLogger(RewriteChunkFn.class);
 
-  private final Distribution chunkMillis =
-      Metrics.distribution(PlanRewriteFn.METRICS_NAMESPACE, "chunkMillis");
-  private final Counter chunkInputBytes =
-      Metrics.counter(PlanRewriteFn.METRICS_NAMESPACE, "chunkInputBytes");
+  private final Distribution chunkRewriteMillis =
+      Metrics.distribution(PlanRewriteFn.METRICS_NAMESPACE, "chunkRewriteMillis");
+  private final Distribution chunkInputBytes =
+      Metrics.distribution(PlanRewriteFn.METRICS_NAMESPACE, "chunkInputBytes");
   private final IcebergCatalogConfig catalogConfig;
   private final boolean cacheDeleteFiles;
 
@@ -80,7 +79,10 @@ class RewriteChunkFn extends DoFn<PlannedChunk, KV<KV<String, String>, RewriteRe
       @Element PlannedChunk chunk,
       @SideInput(SPEC_SIDE_INPUT) SerializableTableSpec spec,
       OutputReceiver<KV<KV<String, String>, RewriteResult>> out) {
-    out.output(KV.of(KV.of(chunk.getTable(), chunk.getRunId()), rewrite(chunk, spec)));
+    RewriteResult result = rewrite(chunk, spec);
+    KV<String, String> tableAndRunId = KV.of(chunk.getTable(), chunk.getRunId());
+
+    out.output(KV.of(tableAndRunId, result));
   }
 
   /** Rewrites {@code chunk}. If it fails, it tries to delete the files it wrote. */
@@ -161,8 +163,8 @@ class RewriteChunkFn extends DoFn<PlannedChunk, KV<KV<String, String>, RewriteRe
           e);
     }
 
-    chunkMillis.update(System.currentTimeMillis() - startMillis);
-    chunkInputBytes.inc(chunk.getTasks().stream().mapToLong(FileScanTask::length).sum());
+    chunkRewriteMillis.update(System.currentTimeMillis() - startMillis);
+    chunkInputBytes.update(chunk.getTasks().stream().mapToLong(FileScanTask::length).sum());
     LOG.debug(
         "{}Rewrote chunk {} of group {}.", prefix, chunk.getChunkIndex(), chunk.getGroupIndex());
     return result;
