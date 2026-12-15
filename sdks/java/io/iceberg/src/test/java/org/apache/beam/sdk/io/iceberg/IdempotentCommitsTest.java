@@ -254,6 +254,18 @@ public class IdempotentCommitsTest {
     assertThat(found.snapshotId(), equalTo(committedId));
   }
 
+  @Test
+  public void testFindCommittedSnapshotThrowsWhenMissing() throws IOException {
+    Table table = catalog.loadTable(tableId);
+    DataFile file = writeDataFile(table, TestFixtures.FILE1SNAPSHOT1);
+    // Commit an unrelated snapshot so currentSnapshot() is non-null, yet lacks our commit ID.
+    table.newAppend().appendFile(file).commit();
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> IdempotentCommits.findCommittedSnapshot(table, COMMIT_ID_KEY, "missing-commit-id"));
+  }
+
   private abstract static class DelegatingTableOperations implements TableOperations {
     private final TableOperations delegate;
 

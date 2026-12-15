@@ -28,15 +28,12 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.sdk.util.Preconditions;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Helpers for making Iceberg snapshot commits idempotent across retries and overlapping workers.
@@ -46,8 +43,6 @@ import org.slf4j.LoggerFactory;
  */
 @Internal
 public final class IdempotentCommits {
-  private static final Logger LOG = LoggerFactory.getLogger(IdempotentCommits.class);
-
   private IdempotentCommits() {}
 
   /**
@@ -126,7 +121,7 @@ public final class IdempotentCommits {
   /**
    * Looks up the snapshot this commit just created by its summary property {@code key=value}, so a
    * concurrent writer advancing {@code currentSnapshot()} does not get returned instead. Refreshes
-   * once if needed, then falls back to {@code table.currentSnapshot()}.
+   * once if needed, then throws {@link IllegalStateException} if no matching snapshot is found.
    */
   public static Snapshot findCommittedSnapshot(Table table, String key, String value) {
     @Nullable Snapshot snapshot = findSnapshotWithProperty(table, key, value);
@@ -138,17 +133,9 @@ public final class IdempotentCommits {
     if (snapshot != null) {
       return snapshot;
     }
-    LOG.warn(
-        "Could not find just-committed snapshot ({}={}) in table '{}' ancestry after refresh; "
-            + "falling back to currentSnapshot().",
-        key,
-        value,
-        table.name());
-    return Preconditions.checkStateNotNull(
-        table.currentSnapshot(),
-        "Table '%s' has no current snapshot after commit (%s=%s)",
-        table.name(),
-        key,
-        value);
+    throw new IllegalStateException(
+        String.format(
+            "Could not find just-committed snapshot (%s=%s) in table '%s' ancestry after refresh.",
+            key, value, table.name()));
   }
 }
