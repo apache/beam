@@ -27,6 +27,7 @@ import static org.apache.beam.sdk.schemas.utils.TestPOJOs.POJO_WITH_BOXED_FIELDS
 import static org.apache.beam.sdk.schemas.utils.TestPOJOs.PRIMITIVE_ARRAY_POJO_SCHEMA;
 import static org.apache.beam.sdk.schemas.utils.TestPOJOs.PRIMITIVE_MAP_POJO_SCHEMA;
 import static org.apache.beam.sdk.schemas.utils.TestPOJOs.SIMPLE_POJO_SCHEMA;
+import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -53,7 +54,6 @@ import java.util.UUID;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.description.type.TypeDescription;
 import net.bytebuddy.dynamic.DynamicType;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodCall;
 import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.JavaFieldSchema.JavaFieldTypeSupplier;
@@ -278,7 +278,7 @@ public class POJOUtilsTest {
     }
     return builder
         .make()
-        .load(POJOUtilsTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+        .load(POJOUtilsTest.class.getClassLoader(), getClassLoadingStrategy(POJOUtilsTest.class))
         .getLoaded();
   }
 
@@ -436,7 +436,8 @@ public class POJOUtilsTest {
     Class<?> wideClass =
         builder
             .make()
-            .load(POJOUtilsTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+            .load(
+                POJOUtilsTest.class.getClassLoader(), getClassLoadingStrategy(POJOUtilsTest.class))
             .getLoaded();
 
     TypeDescriptor<Object> td = TypeDescriptor.of((Class<Object>) wideClass);
