@@ -97,24 +97,6 @@ class SchemaCoderHelpers {
         && !RowCoderGenerator.hasEncodingPositionOverride(rowSchema.getUUID());
   }
 
-  private static boolean isBaseTypeAlwaysCheap(FieldType baseType) {
-    switch (baseType.getTypeName()) {
-      case BYTE:
-      case INT16:
-      case INT32:
-      case INT64:
-      case FLOAT:
-      case DOUBLE:
-      case BOOLEAN:
-      case DATETIME:
-      case BYTES:
-      case DECIMAL:
-        return true;
-      default:
-        return false;
-    }
-  }
-
   private static boolean isIdentityPassThrough(LogicalType<?, ?> logicalType) {
     if (!(logicalType instanceof PassThroughLogicalType)) {
       return false;
@@ -417,14 +399,12 @@ class SchemaCoderHelpers {
     private final LogicalType<InputT, BaseT> logicalType;
     private final Coder<BaseT> baseTypeCoder;
     private final boolean isDateTime;
-    private final boolean baseTypeAlwaysCheap;
 
     LogicalTypeCoder(LogicalType<InputT, BaseT> logicalType, Coder baseTypeCoder) {
       this.logicalType = logicalType;
       this.baseTypeCoder = baseTypeCoder;
       FieldType baseType = logicalType.getBaseType();
       this.isDateTime = baseType.getTypeName() == TypeName.DATETIME;
-      this.baseTypeAlwaysCheap = isBaseTypeAlwaysCheap(baseType);
     }
 
     @Override
@@ -466,18 +446,6 @@ class SchemaCoderHelpers {
       } else {
         return baseTypeCoder.structuralValue(logicalType.toBaseType(value));
       }
-    }
-
-    @Override
-    public boolean isRegisterByteSizeObserverCheap(InputT value) {
-      if (baseTypeAlwaysCheap) {
-        return true;
-      }
-      BaseT base = logicalType.toBaseType(value);
-      if (isDateTime) {
-        base = (BaseT) ((ReadableInstant) base).toInstant();
-      }
-      return baseTypeCoder.isRegisterByteSizeObserverCheap(base);
     }
 
     @Override

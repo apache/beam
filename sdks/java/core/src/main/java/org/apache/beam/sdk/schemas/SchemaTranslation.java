@@ -56,6 +56,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PythonCallable;
 import org.apache.beam.sdk.schemas.logicaltypes.SchemaLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -119,6 +120,7 @@ public class SchemaTranslation {
           .put(Date.IDENTIFIER, Date.class)
           .put(Timestamp.IDENTIFIER, Timestamp.class)
           .put(DateTime.IDENTIFIER, DateTime.class)
+          .put(NullType.IDENTIFIER, NullType.class)
           .build();
 
   public static SchemaApi.Schema schemaToProto(Schema schema, boolean serializeLogicalType) {

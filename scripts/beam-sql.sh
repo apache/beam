@@ -23,7 +23,8 @@ set -e # Exit immediately if a command exits with a non-zero status.
 
 # --- Configuration ---
 # Keep versions, cache filenames, and POM dependency/shading rules in sync with
-# `sdks/python/apache_beam/cli/sql.py` (`beam sql`).
+# `sdks/python/apache_beam/cli/sql.py` (`beam sql`). The cache filenames are also used by
+# `examples/notebooks/get-started/iceberg-cdc-quickstart.ipynb`.
 DEFAULT_BEAM_VERSION="2.80.0"
 MAIN_CLASS="org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine"
 # Directory to store cached classpaths and executable JAR files

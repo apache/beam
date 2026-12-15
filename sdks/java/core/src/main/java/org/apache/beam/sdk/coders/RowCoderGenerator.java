@@ -1332,9 +1332,6 @@ public abstract class RowCoderGenerator {
     private transient @Nullable RowFieldCodec fieldCodec;
     private final transient boolean chunkedFieldCodec;
     private final boolean needsDecodeScratch;
-    // Encoding positions that may fail isRegisterByteSizeObserverCheap (STRING, containers, ROW,
-    // OTHER); null when every field is unconditionally O(1) cheap to size.
-    private final @Nullable int[] cheapCheckPositions;
 
     GeneratedRowCoder(
         Schema schema,
@@ -1361,27 +1358,6 @@ public abstract class RowCoderGenerator {
       this.fieldCodec = fieldCodec;
       this.chunkedFieldCodec = fieldCodec != null && this.fieldCount > MAX_UNROLLED_FIELDS;
       this.needsDecodeScratch = needsScratchForDecode(fieldKinds);
-      this.cheapCheckPositions = computeCheapCheckPositions(fieldKinds);
-    }
-
-    private static @Nullable int[] computeCheapCheckPositions(FieldKind[] fieldKinds) {
-      int n = 0;
-      for (FieldKind kind : fieldKinds) {
-        if (!kind.alwaysCheap) {
-          n++;
-        }
-      }
-      if (n == 0) {
-        return null;
-      }
-      int[] positions = new int[n];
-      int out = 0;
-      for (int pos = 0; pos < fieldKinds.length; pos++) {
-        if (!fieldKinds[pos].alwaysCheap) {
-          positions[out++] = pos;
-        }
-      }
-      return positions;
     }
 
     private Object readResolve() {
@@ -1758,33 +1734,9 @@ public abstract class RowCoderGenerator {
       }
     }
 
-    @Override
-    public boolean isRegisterByteSizeObserverCheap(Row value) {
-      if (value == null) {
-        return false;
-      }
-      @Nullable int[] checkPositions = cheapCheckPositions;
-      if (checkPositions == null) {
-        return true;
-      }
-      FieldKind[] kinds = fieldKinds;
-      Coder[] localCoders = coders;
-      int[] map = encodingPosToIndex;
-      for (int pos : checkPositions) {
-        Object fv = value.getValue(identityPositions ? pos : map[pos]);
-        if (fv == null) {
-          continue;
-        }
-        if (kinds[pos] == FieldKind.STRING) {
-          if (((String) fv).length() > 1024) {
-            return false;
-          }
-        } else if (!localCoders[pos].isRegisterByteSizeObserverCheap(fv)) {
-          return false;
-        }
-      }
-      return true;
-    }
+    // Intentionally inherits Coder.isRegisterByteSizeObserverCheap -> false so callers like
+    // StateBackedIterable sample rows rather than running O(fields) / O(chars) sizing on every
+    // element (matching AvroCoder, ProtoCoder, and StringUtf8Coder).
 
     @Override
     @SuppressWarnings("unchecked")
