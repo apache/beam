@@ -1,7 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "no-matching-label": "damccorm"
+    "no-matching-label": "damccorm",
+    "python": "damccorm"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
