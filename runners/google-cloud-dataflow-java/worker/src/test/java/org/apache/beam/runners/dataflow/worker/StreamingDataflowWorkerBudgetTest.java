@@ -47,12 +47,14 @@ import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.WindmillServerStub;
+import org.apache.beam.runners.dataflow.worker.windmill.client.commits.CompleteCommit;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.GetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillChannels;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactoryFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributor;
+import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetRefresher;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetSpender;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -760,6 +762,46 @@ public class StreamingDataflowWorkerBudgetTest {
     }
     awaitElementsOutstanding(executor, 0);
     assertThat(worker.activeAndQueuedGetWorkBudget()).isEqualTo(GetWorkBudget.noBudget());
+  }
+
+  @Test
+  public void testBudgetRefresh_requestedWhenExecutorDrains_notWhenCommitCompletes()
+      throws Exception {
+    StreamingDataflowWorker worker = createTestWorker(2, 100_000L);
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    ComputationState computationState =
+        worker.getComputationStateCache().get("computation_1").get();
+    GetWorkBudgetRefresher refresher = worker.getWorkBudgetRefresher();
+    assertThat(refresher).isNotNull();
+    refresher.start();
+    try {
+      // The work finishes processing, but its commit has not completed yet.
+      Work work = createWork("drain_key", 1, 1);
+      assertThat(computationState.tryActivateWork(ExecutableWork.create(work, (w, handle) -> {})))
+          .isTrue();
+
+      // Releasing the executor slot requests a refresh without waiting for the commit.
+      long deadline = System.currentTimeMillis() + 5000;
+      while (refresher.refreshRequests() == 0 && System.currentTimeMillis() < deadline) {
+        Thread.sleep(5);
+      }
+      assertThat(refresher.refreshRequests()).isEqualTo(1);
+      assertThat(executor.elementsOutstanding()).isEqualTo(0);
+      assertThat(computationState.getActiveWorkBudget().items()).isEqualTo(1);
+
+      // Completing the commit frees no executor capacity, so it requests no refresh.
+      worker.onCompleteCommit(
+          CompleteCommit.create(
+              "computation_1",
+              work.getShardedKey(),
+              work.id(),
+              Windmill.CommitStatus.OK,
+              /* retryableFailure= */ false));
+      assertThat(computationState.getActiveWorkBudget().items()).isEqualTo(0);
+      assertThat(refresher.refreshRequests()).isEqualTo(1);
+    } finally {
+      refresher.stop();
+    }
   }
 
   @Test

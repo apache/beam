@@ -273,8 +273,12 @@ public final class StreamingDataflowWorker {
             ? GetWorkBudgetRefresher.create(this::refreshGetWorkBudget)
             : null;
     this.getWorkBudgetRefresher = budgetRefresher;
-    @SuppressWarnings("methodref.receiver.bound")
-    StreamingWorkScheduler scheduler =
+    if (budgetRefresher != null) {
+      @SuppressWarnings("methodref.receiver.bound")
+      Runnable requestBudgetRefresh = this::maybeRequestGetWorkBudgetRefresh;
+      workUnitExecutor.setOnCountersDecremented(requestBudgetRefresh);
+    }
+    this.streamingWorkScheduler =
         StreamingWorkScheduler.create(
             options,
             multiKeyBundleOptions,
@@ -291,9 +295,7 @@ public final class StreamingDataflowWorker {
             sampler,
             ID_GENERATOR,
             this.configFetcher.getGlobalConfigHandle(),
-            stageInfoMap,
-            this::maybeRequestGetWorkBudgetRefresh);
-    this.streamingWorkScheduler = scheduler;
+            stageInfoMap);
     this.getDataMetricTracker = new ThrottlingGetDataMetricTracker(memoryMonitor);
     StreamingWorkerHarnessFactoryOutput harnessFactoryOutput;
     // Different implementations on whether the harness is streaming engine
@@ -1437,7 +1439,6 @@ public final class StreamingDataflowWorker {
               } else {
                 state.completeWorkAndScheduleNextWorkForKey(
                     completeCommit.shardedKey(), completeCommit.workId());
-                maybeRequestGetWorkBudgetRefresh();
               }
             });
   }

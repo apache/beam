@@ -66,6 +66,7 @@ public class BoundedQueueExecutor {
   private final double hardItemLimitFactor;
   private final AtomicLong rejectedReservations = new AtomicLong();
   private final AtomicLong nextRejectedReservationLogNanos = new AtomicLong(System.nanoTime());
+  private volatile Runnable onCountersDecremented = () -> {};
 
   // Used to guard writes to elementsOutstanding and bytesOutstanding.
   private final Monitor monitor;
@@ -223,6 +224,14 @@ public class BoundedQueueExecutor {
   }
 
   /**
+   * Runs {@code onCountersDecremented} each time outstanding elements and bytes drop, after the
+   * executor's locks are released. Set it before scheduling work.
+   */
+  public void setOnCountersDecremented(Runnable onCountersDecremented) {
+    this.onCountersDecremented = checkArgumentNotNull(onCountersDecremented);
+  }
+
+  /**
    * Releases a reservation for work that will not be executed (e.g. stale, duplicate or purged),
    * and marks the work as no longer reserved.
    *
@@ -244,6 +253,7 @@ public class BoundedQueueExecutor {
     } finally {
       monitor.leave();
     }
+    onCountersDecremented.run();
   }
 
   /**
@@ -757,6 +767,7 @@ public class BoundedQueueExecutor {
       bytesOutstanding.addAndGet(-bytesToDecrement);
       monitor.leave();
     }
+    onCountersDecremented.run();
   }
 
   private long bytesAvailable() {

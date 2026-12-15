@@ -20,7 +20,6 @@ package org.apache.beam.runners.dataflow.worker.windmill.work.processing;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.api.services.dataflow.model.MapTask;
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
 import java.util.List;
@@ -93,7 +92,6 @@ public class StreamingWorkScheduler {
   private final BoundedQueueExecutor workExecutor;
   private final MultiKeyBundleOptions multiKeyBundleOptions;
   private volatile boolean useWorkReservation;
-  private final Runnable onWorkFailed;
 
   private StreamingWorkScheduler(
       Supplier<Instant> clock,
@@ -105,8 +103,7 @@ public class StreamingWorkScheduler {
       ConcurrentMap<String, StageInfo> stageInfoMap,
       DataflowExecutionStateSampler sampler,
       MultiKeyBundleOptions multiKeyBundleOptions,
-      boolean useWorkReservation,
-      Runnable onWorkFailed) {
+      boolean useWorkReservation) {
     this.clock = clock;
     this.workExecutor = workExecutor;
     this.computationWorkExecutorFactory = computationWorkExecutorFactory;
@@ -117,7 +114,6 @@ public class StreamingWorkScheduler {
     this.sampler = sampler;
     this.multiKeyBundleOptions = multiKeyBundleOptions;
     this.useWorkReservation = useWorkReservation;
-    this.onWorkFailed = onWorkFailed;
   }
 
   public static StreamingWorkScheduler create(
@@ -136,8 +132,7 @@ public class StreamingWorkScheduler {
       DataflowExecutionStateSampler sampler,
       IdGenerator idGenerator,
       StreamingGlobalConfigHandle globalConfigHandle,
-      ConcurrentMap<String, StageInfo> stageInfoMap,
-      Runnable onWorkFailed) {
+      ConcurrentMap<String, StageInfo> stageInfoMap) {
     SideInputStateFetcherFactory sideInputStateFetcherFactory =
         SideInputStateFetcherFactory.fromOptions(options);
 
@@ -171,8 +166,7 @@ public class StreamingWorkScheduler {
         stageInfoMap,
         sampler,
         multiKeyBundleOptions,
-        useWorkReservation,
-        onWorkFailed);
+        useWorkReservation);
   }
 
   private static long computeShuffleBytesRead(Windmill.WorkItem workItem) {
@@ -511,13 +505,10 @@ public class StreamingWorkScheduler {
     }
   }
 
-  @VisibleForTesting
-  FailedWorkHandler getFailedWorkHandler(ComputationState computationState) {
-    return failedWork -> {
-      computationState.completeWorkAndScheduleNextWorkForKey(
-          failedWork.getShardedKey(), failedWork.id());
-      onWorkFailed.run();
-    };
+  private static FailedWorkHandler getFailedWorkHandler(ComputationState computationState) {
+    return failedWork ->
+        computationState.completeWorkAndScheduleNextWorkForKey(
+            failedWork.getShardedKey(), failedWork.id());
   }
 
   private void recordProcessingTime(

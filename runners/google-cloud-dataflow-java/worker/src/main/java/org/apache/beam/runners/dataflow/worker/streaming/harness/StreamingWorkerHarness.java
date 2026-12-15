@@ -26,5 +26,6 @@ public interface StreamingWorkerHarness {
 
   void shutdown();
 
-  default void refreshBudget() {}
+  /** Redistributes the GetWork budget across this harness's streams, if it budgets them. */
+  void refreshBudget();
 }

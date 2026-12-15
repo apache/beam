@@ -30,10 +30,17 @@ import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -1192,5 +1199,83 @@ public class BoundedQueueExecutorTest {
     testExecutor.setMaximumPoolSize(1, 3);
     assertEquals(4, testExecutor.hardMaxElementsOutstanding());
     testExecutor.shutdown();
+  }
+
+  @Test
+  public void testOnCountersDecremented_runsAfterCountersDrop() throws Exception {
+    List<Integer> elementsSeen = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch called = new CountDownLatch(2);
+    executor.setOnCountersDecremented(
+        () -> {
+          elementsSeen.add(executor.elementsOutstanding());
+          called.countDown();
+        });
+
+    // A cancelled reservation.
+    ExecutableWork cancelled = workWithBytes(10);
+    assertTrue(executor.tryReserve(cancelled));
+    executor.cancelReserve(cancelled);
+
+    // Reserved work that runs and closes its handle.
+    ExecutableWork executed = createWorkWithBytes(10, ignored -> {});
+    assertTrue(executor.tryReserve(executed));
+    executor.executeReserved(executed);
+
+    assertTrue(called.await(10, TimeUnit.SECONDS));
+    assertEquals(ImmutableList.of(0, 0), ImmutableList.copyOf(elementsSeen));
+    assertEquals(0, executor.bytesOutstanding());
+  }
+
+  @Test
+  public void testOnCountersDecremented_runsOutsideExecutorLocks() throws Exception {
+    ExecutorService otherThread = Executors.newSingleThreadExecutor();
+    AtomicBoolean checkLocks = new AtomicBoolean();
+    AtomicInteger lockFreeCallbacks = new AtomicInteger();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    executor.setOnCountersDecremented(
+        () -> {
+          if (!checkLocks.getAndSet(false)) {
+            return;
+          }
+          try {
+            // Both calls block until the timeout if this runs while the monitor or the decrement
+            // drain lock is held.
+            ExecutableWork other = workWithBytes(10);
+            boolean reserved =
+                otherThread.submit(() -> executor.tryReserve(other)).get(10, TimeUnit.SECONDS);
+            otherThread
+                .submit(() -> executor.createBudgetHandle(other.work(), 10).close())
+                .get(10, TimeUnit.SECONDS);
+            if (reserved) {
+              lockFreeCallbacks.incrementAndGet();
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            failure.compareAndSet(null, e);
+          } catch (ExecutionException | TimeoutException e) {
+            failure.compareAndSet(null, e);
+          }
+        });
+
+    try {
+      ExecutableWork work = workWithBytes(10);
+      assertTrue(executor.tryReserve(work));
+      checkLocks.set(true);
+      executor.createBudgetHandle(work.work(), 10).close();
+
+      assertTrue(executor.tryReserve(work));
+      checkLocks.set(true);
+      executor.cancelReserve(work);
+    } finally {
+      otherThread.shutdownNow();
+    }
+
+    Throwable t = failure.get();
+    if (t != null) {
+      throw new AssertionError("Callback ran while holding an executor lock", t);
+    }
+    assertEquals(2, lockFreeCallbacks.get());
+    assertEquals(0, executor.elementsOutstanding());
+    assertEquals(0, executor.bytesOutstanding());
   }
 }
