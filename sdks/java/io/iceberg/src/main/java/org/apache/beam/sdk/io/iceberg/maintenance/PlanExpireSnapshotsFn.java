@@ -115,8 +115,8 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
   /** Describes a table whose expiration was committed, but whose deletions were not planned. */
   static final String FAILED_AFTER_COMMIT =
       "The snapshot expiration was committed, but planning the file deletions failed and no files"
-          + " were deleted. If snapshots were expired, run an orphan file cleanup to remove the files"
-          + " that only the expired snapshots referenced.";
+          + " were deleted. If snapshots were expired, run an orphan file cleanup to remove the"
+          + " files that only the expired snapshots referenced.";
 
   private static final Logger LOG = LoggerFactory.getLogger(PlanExpireSnapshotsFn.class);
 
@@ -346,8 +346,10 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
 
   /**
    * Logs the failure of table {@code tableIdentifier} with {@code description}, which the default
-   * router does not report, and passes it to {@code router}. An interrupted thread is not a table
-   * failure, so the exception is rethrown instead, and the bundle fails.
+   * router does not report, and passes it to {@code router}. An interruption is not a table
+   * failure: if the thread was interrupted, or {@code e} was caused by an {@link
+   * InterruptedException} or {@link java.io.InterruptedIOException}, the exception is rethrown with
+   * the thread's interrupt status restored, and the bundle fails.
    */
   static void route(
       BadRecordRouter router,
@@ -356,9 +358,7 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
       RuntimeException e,
       String description)
       throws Exception {
-    if (Thread.currentThread().isInterrupted()) {
-      throw e;
-    }
+    BatchDeleteFiles.rethrowIfInterrupted(e);
     LOG.warn("Failed to expire snapshots of table {}. {}", tableIdentifier, description, e);
     router.route(output, tableIdentifier, StringUtf8Coder.of(), e, description);
   }

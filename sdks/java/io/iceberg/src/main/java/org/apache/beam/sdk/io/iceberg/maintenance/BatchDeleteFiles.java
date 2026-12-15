@@ -306,9 +306,10 @@ public class BatchDeleteFiles
   /**
    * Rethrows {@code e} if the current thread was interrupted or {@code e} was caused by an
    * interruption, restoring the thread's interrupt status. Iceberg's {@link FileIO} implementations
-   * report interruptions as unchecked exceptions, which must not be mistaken for failed deletions.
+   * and catalogs report interruptions as unchecked exceptions, which must not be mistaken for
+   * failed deletions or other per-file or per-table failures.
    */
-  private static void rethrowIfInterrupted(RuntimeException e) {
+  static void rethrowIfInterrupted(RuntimeException e) {
     boolean interrupted = Thread.currentThread().isInterrupted();
     Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
     for (@Nullable Throwable cause = e;

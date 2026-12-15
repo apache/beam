@@ -17,17 +17,25 @@
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
+import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
@@ -35,15 +43,25 @@ import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.io.iceberg.TestFixtures;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricResult;
+import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecord;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.OutputBuilder;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
+import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.iceberg.CatalogUtil;
@@ -53,12 +71,18 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.GenericStatisticsFile;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ImmutableGenericPartitionStatisticsFile;
+import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.joda.time.Instant;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
@@ -478,5 +502,291 @@ public class PlanExpireSnapshotsFnTest {
   @Test
   public void testRejectsRetainLastBelowOne() {
     assertThrows(IllegalArgumentException.class, () -> options().setRetainLast(0).build());
+  }
+
+  /** Summarizes each bad record as "table | description". */
+  private static String badRecordSummary(BadRecord badRecord) {
+    byte[] encoded = checkStateNotNull(badRecord.getRecord().getEncodedRecord());
+    try {
+      return CoderUtils.decodeFromByteArray(StringUtf8Coder.of(), encoded)
+          + " | "
+          + badRecord.getFailure().getDescription();
+    } catch (CoderException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private static long counter(PipelineResult result, String name) {
+    long total = 0;
+    for (MetricResult<Long> counter :
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(MetricNameFilter.named(PlanExpireSnapshotsFn.class, name))
+                    .build())
+            .getCounters()) {
+      total += counter.getAttempted();
+    }
+    return total;
+  }
+
+  @Test
+  public void testRoutesFailedTablesAndPlansHealthyTables() throws Exception {
+    appendSnapshots(createTable("healthy"), 3);
+    appendSnapshots(createTable("also_healthy"), 2);
+    appendSnapshots(createTable("single_snapshot"), 1);
+    List<Snapshot> gcDisabled =
+        appendSnapshots(
+            createTable(
+                "gc_disabled",
+                ImmutableMap.of(
+                    TableProperties.FORMAT_VERSION, "2", TableProperties.GC_ENABLED, "false")),
+            2);
+    List<Snapshot> commitFails =
+        appendSnapshots(
+            createTable(
+                FailingCatalog.COMMIT_FAILS,
+                ImmutableMap.of(
+                    TableProperties.FORMAT_VERSION, "2", TableProperties.COMMIT_NUM_RETRIES, "0")),
+            2);
+    List<Snapshot> commitUnknown = appendSnapshots(createTable(FailingCatalog.COMMIT_UNKNOWN), 2);
+    List<Snapshot> refreshFails = appendSnapshots(createTable(FailingCatalog.REFRESH_FAILS), 2);
+
+    PCollectionTuple planned =
+        pipeline
+            .apply(
+                Create.of(
+                    "default.healthy",
+                    "default.also_healthy",
+                    "default.single_snapshot",
+                    "default.gc_disabled",
+                    "default." + FailingCatalog.COMMIT_FAILS,
+                    "default." + FailingCatalog.COMMIT_UNKNOWN,
+                    "default." + FailingCatalog.REFRESH_FAILS))
+            .apply(
+                ParDo.of(
+                        new PlanExpireSnapshotsFn(
+                            FailingCatalog.config(warehouse.location),
+                            options()
+                                .setExpireOlderThanMillis(Long.MAX_VALUE)
+                                .setRetainLast(1)
+                                .build(),
+                            BadRecordRouter.RECORDING_ROUTER))
+                    .withOutputTags(
+                        PlanExpireSnapshotsFn.SNAPSHOTS,
+                        TupleTagList.of(PlanExpireSnapshotsFn.EXPIRED_COUNTS)
+                            .and(BadRecordRouter.BAD_RECORD_TAG)));
+    planned
+        .get(PlanExpireSnapshotsFn.SNAPSHOTS)
+        .setCoder(SchemaRegistry.createDefault().getSchemaCoder(SnapshotDescriptor.class));
+    planned
+        .get(PlanExpireSnapshotsFn.EXPIRED_COUNTS)
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarLongCoder.of()));
+    planned.get(BadRecordRouter.BAD_RECORD_TAG).setCoder(BadRecord.getCoder(pipeline));
+
+    // Each failed table is routed with the description of the stage that failed, and emits
+    // nothing else; the healthy tables are planned.
+    PAssert.that(
+            planned
+                .get(BadRecordRouter.BAD_RECORD_TAG)
+                .apply(
+                    "SummarizeBadRecords",
+                    MapElements.into(TypeDescriptors.strings())
+                        .via(PlanExpireSnapshotsFnTest::badRecordSummary)))
+        .containsInAnyOrder(
+            "default.gc_disabled | " + PlanExpireSnapshotsFn.FAILED_BEFORE_COMMIT,
+            "default.commit_fails | " + PlanExpireSnapshotsFn.COMMIT_FAILED,
+            "default.commit_unknown | " + PlanExpireSnapshotsFn.COMMIT_OUTCOME_UNKNOWN,
+            "default.refresh_fails | " + PlanExpireSnapshotsFn.FAILED_AFTER_COMMIT);
+    PAssert.that(planned.get(PlanExpireSnapshotsFn.EXPIRED_COUNTS))
+        .containsInAnyOrder(
+            KV.of("default.healthy", 2L),
+            KV.of("default.also_healthy", 1L),
+            KV.of("default.single_snapshot", 0L));
+    PAssert.that(
+            planned
+                .get(PlanExpireSnapshotsFn.SNAPSHOTS)
+                .apply(
+                    "Tables",
+                    MapElements.into(TypeDescriptors.strings())
+                        .via(SnapshotDescriptor::getTableIdentifier)))
+        .satisfies(
+            tables -> {
+              assertEquals(
+                  ImmutableSet.of("default.healthy", "default.also_healthy"),
+                  ImmutableSet.copyOf(tables));
+              return null;
+            });
+    PipelineResult result = pipeline.run();
+    result.waitUntilFinish();
+
+    // Only tables that were planned are counted.
+    assertEquals(3, counter(result, PlanExpireSnapshotsFn.TABLES_PROCESSED));
+    assertEquals(3, counter(result, PlanExpireSnapshotsFn.SNAPSHOTS_EXPIRED));
+    // The tables that failed before or during the commit are unchanged; the others committed.
+    assertEquals(ids(gcDisabled), ids(reload("gc_disabled").snapshots()));
+    assertEquals(ids(commitFails), ids(reload(FailingCatalog.COMMIT_FAILS).snapshots()));
+    assertEquals(
+        ImmutableList.of(commitUnknown.get(1).snapshotId()),
+        ids(reload(FailingCatalog.COMMIT_UNKNOWN).snapshots()));
+    assertEquals(
+        ImmutableList.of(refreshFails.get(1).snapshotId()),
+        ids(reload(FailingCatalog.REFRESH_FAILS).snapshots()));
+  }
+
+  @Test
+  public void testCommitFailureFailsWithoutRouter() throws Exception {
+    List<Snapshot> snapshots =
+        appendSnapshots(
+            createTable(
+                FailingCatalog.COMMIT_FAILS,
+                ImmutableMap.of(
+                    TableProperties.FORMAT_VERSION, "2", TableProperties.COMMIT_NUM_RETRIES, "0")),
+            2);
+
+    pipeline
+        .apply(Create.of("default." + FailingCatalog.COMMIT_FAILS))
+        .apply(
+            ParDo.of(
+                    new PlanExpireSnapshotsFn(
+                        FailingCatalog.config(warehouse.location),
+                        options().setExpireOlderThanMillis(Long.MAX_VALUE).build()))
+                .withOutputTags(
+                    PlanExpireSnapshotsFn.SNAPSHOTS,
+                    TupleTagList.of(PlanExpireSnapshotsFn.EXPIRED_COUNTS)))
+        .get(PlanExpireSnapshotsFn.SNAPSHOTS)
+        .setCoder(SchemaRegistry.createDefault().getSchemaCoder(SnapshotDescriptor.class));
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+
+    assertTrue(e.getCause() instanceof CommitFailedException);
+    assertEquals(ids(snapshots), ids(reload(FailingCatalog.COMMIT_FAILS).snapshots()));
+  }
+
+  @Test
+  public void testNotCommitted() {
+    // Known not to have changed the table.
+    assertTrue(PlanExpireSnapshotsFn.notCommitted(new CommitFailedException("failed")));
+    assertTrue(PlanExpireSnapshotsFn.notCommitted(new ValidationException("invalid")));
+    assertTrue(PlanExpireSnapshotsFn.notCommitted(new NoSuchTableException("missing")));
+    assertTrue(PlanExpireSnapshotsFn.notCommitted(new IllegalArgumentException("referenced")));
+    // May have committed.
+    assertFalse(
+        PlanExpireSnapshotsFn.notCommitted(
+            new CommitStateUnknownException(new RuntimeException("unknown"))));
+    assertFalse(PlanExpireSnapshotsFn.notCommitted(new RuntimeException("other")));
+    assertFalse(PlanExpireSnapshotsFn.notCommitted(new UncheckedIOException(new IOException())));
+  }
+
+  @Test
+  public void testOperationsRejectsTableWithoutMetadata() {
+    Table table = createTable("metadata_table");
+    // Metadata tables do not expose table operations.
+    Table snapshots =
+        MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.SNAPSHOTS);
+
+    UnsupportedOperationException e =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> PlanExpireSnapshotsFn.operations(snapshots, "default.metadata_table"));
+    assertTrue(e.getMessage().contains("default.metadata_table"));
+    assertTrue(e.getMessage().contains("does not expose table metadata"));
+  }
+
+  /** Records the bad records routed to it, and fails on any other output. */
+  private static class RecordingReceiver implements DoFn.MultiOutputReceiver {
+    final List<BadRecord> badRecords = new ArrayList<>();
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> DoFn.OutputReceiver<T> get(TupleTag<T> tag) {
+      assertEquals(BadRecordRouter.BAD_RECORD_TAG, tag);
+      return (DoFn.OutputReceiver<T>)
+          new DoFn.OutputReceiver<BadRecord>() {
+            @Override
+            public OutputBuilder<BadRecord> builder(BadRecord record) {
+              throw new AssertionError("Unexpected output builder");
+            }
+
+            @Override
+            public void output(BadRecord record) {
+              badRecords.add(record);
+            }
+
+            @Override
+            public void outputWithTimestamp(BadRecord record, Instant timestamp) {
+              badRecords.add(record);
+            }
+          };
+    }
+
+    @Override
+    public <T> DoFn.OutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+      throw new AssertionError("Unexpected row output to " + tag);
+    }
+  }
+
+  @Test
+  public void testRouteRecordsTableFailures() throws Exception {
+    RecordingReceiver receiver = new RecordingReceiver();
+
+    PlanExpireSnapshotsFn.route(
+        BadRecordRouter.RECORDING_ROUTER,
+        receiver,
+        "default.table",
+        new IllegalStateException("failed"),
+        PlanExpireSnapshotsFn.COMMIT_FAILED);
+
+    assertEquals(1, receiver.badRecords.size());
+    assertEquals(
+        PlanExpireSnapshotsFn.COMMIT_FAILED,
+        receiver.badRecords.get(0).getFailure().getDescription());
+  }
+
+  @Test
+  public void testRouteRethrowsInterruptions() {
+    RecordingReceiver receiver = new RecordingReceiver();
+    List<RuntimeException> interruptions =
+        ImmutableList.of(
+            new RuntimeException(new InterruptedException()),
+            new UncheckedIOException(new InterruptedIOException()),
+            new RuntimeException("wrapped", new RuntimeException(new InterruptedException())));
+
+    try {
+      for (RuntimeException interruption : interruptions) {
+        RuntimeException e =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    PlanExpireSnapshotsFn.route(
+                        BadRecordRouter.RECORDING_ROUTER,
+                        receiver,
+                        "default.table",
+                        interruption,
+                        PlanExpireSnapshotsFn.COMMIT_FAILED));
+        assertSame(interruption, e);
+        // The interrupt status is restored, even though the exception cleared it.
+        assertTrue(Thread.interrupted());
+      }
+      // An interrupted thread rethrows any failure.
+      Thread.currentThread().interrupt();
+      RuntimeException failure = new IllegalStateException("failed");
+      assertSame(
+          failure,
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  PlanExpireSnapshotsFn.route(
+                      BadRecordRouter.RECORDING_ROUTER,
+                      receiver,
+                      "default.table",
+                      failure,
+                      PlanExpireSnapshotsFn.COMMIT_FAILED)));
+      assertTrue(Thread.interrupted());
+    } finally {
+      Thread.interrupted();
+    }
+    assertTrue(receiver.badRecords.isEmpty());
   }
 }
