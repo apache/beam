@@ -1464,6 +1464,67 @@ Here is a sequence diagram that shows the lifecycle of the DoFn during
 <!-- The source for the sequence diagram can be found in the SVG resource. -->
 ![This is a sequence diagram that shows the lifecycle of the DoFn](/images/dofn-sequence-diagram.svg)
 
+<span class="language-java">
+
+The runner chooses bundle boundaries and may reuse a `DoFn` instance across
+bundles. For a non-splittable `DoFn`, declare the following methods as `public`
+instance methods that return `void`. Only `@ProcessElement` is required.
+
+* `@Setup` runs once per instance before it processes any bundles. Use it to
+  initialize reusable resources, such as a network connection.
+* `@StartBundle` runs before each bundle. Use it to reset a buffer or start a
+  new batch.
+* `@ProcessElement` runs for each input element in the bundle. Use `@Element`
+  to receive the element and `OutputReceiver` to emit results.
+* `@FinishBundle` runs at the end of each bundle, before the runner commits
+  the output. Flush buffered writes here. If you emit elements through
+  `FinishBundleContext.output`, supply a timestamp and window for each one.
+* `@Teardown` takes no arguments. The runner makes a best effort to call it
+  before discarding the instance. Use it to close resources opened in `@Setup`.
+
+`@StartBundle` and `@FinishBundle` can take a `StartBundleContext` and a
+`FinishBundleContext`, respectively. Both can also take `PipelineOptions`
+and [`BundleFinalizer`](#bundle-finalization).
+
+This example uses an application-specific `BatchClient` with
+[idempotent](#user-code-idempotence) writes so that bundle retries don't
+duplicate records.
+
+</span>
+
+{{< highlight java >}}
+static class WriteRecordsFn extends DoFn<String, Void> {
+  private transient BatchClient client;
+
+  @Setup
+  public void setup() {
+    client = new BatchClient();
+  }
+
+  @StartBundle
+  public void startBundle() {
+    client.beginBatch();
+  }
+
+  @ProcessElement
+  public void processElement(@Element String record) {
+    client.add(record);
+  }
+
+  @FinishBundle
+  public void finishBundle() {
+    client.flush();
+  }
+
+  @Teardown
+  public void teardown() {
+    if (client != null) {
+      client.close();
+    }
+  }
+}
+{{< /highlight >}}
+
 #### 4.2.2. GroupByKey {#groupbykey}
 
 `GroupByKey` is a Beam transform for processing collections of key/value pairs.
