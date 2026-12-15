@@ -130,9 +130,8 @@ public class SideInputTable implements Table {
   public SideInputTable(SerializableTableSpec spec, IcebergCatalogConfig catalogConfig) {
     this(
         spec,
-        checkNotNull(catalogConfig, "catalogConfig must not be null").getCatalogProperties() != null
-            ? catalogConfig.getCatalogProperties()
-            : Collections.emptyMap(),
+        checkNotNull(catalogConfig, "catalogConfig must not be null")
+            .getResolvedCatalogProperties(),
         catalogConfig.getHadoopConfiguration());
   }
 

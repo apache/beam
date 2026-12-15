@@ -21,6 +21,7 @@ import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
@@ -63,6 +64,7 @@ import org.apache.iceberg.encryption.EncryptedKey;
 import org.apache.iceberg.hadoop.HadoopConfigurable;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
@@ -327,6 +329,41 @@ public class SerializableTableSpecTest {
     assertEquals(
         newCredentials, ((SupportsStorageCredentials) refreshed.getFileIO()).credentials());
     assertNotSame(decoded.getFileIO(), refreshed.getFileIO());
+  }
+
+  @Test
+  public void testFromTableKeepsSecretPlaceholdersInFileIoJson() throws Exception {
+    String placeholder = "${type:UpperCaseTestSecret;secret:spec-token}";
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("hadoop")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    CatalogUtil.ICEBERG_CATALOG_TYPE,
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    CatalogProperties.WAREHOUSE_LOCATION,
+                    warehouseLocation,
+                    "custom.token",
+                    placeholder))
+            .build();
+    TableIdentifier tableId = TableIdentifier.of("default", "secret_spec");
+    Table table = catalogConfig.catalog().createTable(tableId, TestFixtures.SCHEMA);
+    assertEquals("SPEC-TOKEN", table.io().properties().get("custom.token"));
+
+    SerializableTableSpec spec =
+        SerializableTableSpec.fromTable(tableId.toString(), table, catalogConfig);
+    assertEquals(
+        placeholder, FileIOParser.fromJson(spec.getFileIoJson()).properties().get("custom.token"));
+    assertFalse(spec.getFileIoJson(), spec.getFileIoJson().contains("SPEC-TOKEN"));
+    assertFalse(spec.toString(), spec.toString().contains("SPEC-TOKEN"));
+
+    // The FileIO of a decoded spec, e.g. from a side input, gets the resolved value.
+    SerializableTableSpec decoded = CoderUtils.clone(SerializableTableSpec.getCoder(), spec);
+    assertEquals(spec.getFileIoJson(), decoded.getFileIoJson());
+    assertEquals("SPEC-TOKEN", decoded.getFileIO().properties().get("custom.token"));
+
+    // Without the catalog config, the FileIO JSON has the resolved value.
+    assertTrue(SerializableTableSpec.fromTable(table).getFileIoJson().contains("SPEC-TOKEN"));
   }
 
   @Test

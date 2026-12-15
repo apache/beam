@@ -147,11 +147,15 @@ public class IcebergCdcReadSchemaTransformProvider
     @Nullable
     abstract String getCatalogName();
 
-    @SchemaFieldDescription("Properties used to set up the Iceberg catalog.")
+    @SchemaFieldDescription(
+        "Properties used to set up the Iceberg catalog."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     @Nullable
     abstract Map<String, String> getCatalogProperties();
 
-    @SchemaFieldDescription("Properties passed to the Hadoop Configuration.")
+    @SchemaFieldDescription(
+        "Properties passed to the Hadoop Configuration."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     @Nullable
     abstract Map<String, String> getConfigProperties();
 

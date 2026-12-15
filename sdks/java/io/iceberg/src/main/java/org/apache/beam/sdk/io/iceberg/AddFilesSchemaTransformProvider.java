@@ -92,10 +92,14 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
             + " headed for. Batch pipelines only; not with dry_run or location_prefix.")
     public abstract @Nullable String getPathPattern();
 
-    @SchemaFieldDescription("Properties used to set up the Iceberg catalog.")
+    @SchemaFieldDescription(
+        "Properties used to set up the Iceberg catalog."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     public abstract @Nullable Map<String, String> getCatalogProperties();
 
-    @SchemaFieldDescription("Properties passed to the Hadoop configuration the catalog uses.")
+    @SchemaFieldDescription(
+        "Properties passed to the Hadoop configuration the catalog uses."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     public abstract @Nullable Map<String, String> getConfigProperties();
 
     @SchemaFieldDescription(
