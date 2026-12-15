@@ -31,6 +31,7 @@ import static software.amazon.awssdk.core.protocol.MarshallingType.SDK_BYTES;
 import static software.amazon.awssdk.core.protocol.MarshallingType.SHORT;
 import static software.amazon.awssdk.core.protocol.MarshallingType.STRING;
 
+import com.google.common.collect.ImmutableList;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -40,7 +41,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import org.apache.beam.repackaged.core.org.apache.commons.lang3.builder.EqualsBuilder;
 import org.apache.beam.repackaged.core.org.apache.commons.lang3.builder.HashCodeBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.commons.lang3.builder.ReflectionToStringBuilder;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.core.SdkField;

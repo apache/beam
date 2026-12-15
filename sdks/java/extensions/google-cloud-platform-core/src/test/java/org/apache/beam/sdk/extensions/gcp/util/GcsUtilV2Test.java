@@ -56,6 +56,8 @@ import com.google.cloud.storage.StorageBatch;
 import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -91,8 +93,6 @@ import org.apache.beam.sdk.io.fs.MoveOptions.StandardMoveOptions;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.After;
 import org.junit.Test;
@@ -1099,9 +1099,16 @@ public class GcsUtilV2Test {
     StorageBatchResult<Blob> found = batchResult(mockBlob("testbucket", "found", 10L), null);
     StorageBatchResult<Blob> missing = batchResult(null, null);
     StorageBatchResult<Blob> forbidden = batchResult(null, new StorageException(403, "Forbidden"));
+    StorageBatchResult<Blob> transientError =
+        batchResult(null, new StorageException(503, "Service Unavailable"));
+    Blob recovered = mockBlob("testbucket", "transient", 20L);
     when(batch.get(Mockito.eq("testbucket"), Mockito.eq("found"), any())).thenReturn(found);
     when(batch.get(Mockito.eq("testbucket"), Mockito.eq("missing"), any())).thenReturn(missing);
     when(batch.get(Mockito.eq("testbucket"), Mockito.eq("forbidden"), any())).thenReturn(forbidden);
+    when(batch.get(Mockito.eq("testbucket"), Mockito.eq("transient"), any()))
+        .thenReturn(transientError);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("transient"), any()))
+        .thenReturn(recovered);
     GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
 
     List<StorageObjectOrIOException> results =
@@ -1109,15 +1116,72 @@ public class GcsUtilV2Test {
             ImmutableList.of(
                 GcsPath.fromComponents("testbucket", "found"),
                 GcsPath.fromComponents("testbucket", "missing"),
-                GcsPath.fromComponents("testbucket", "forbidden")));
+                GcsPath.fromComponents("testbucket", "forbidden"),
+                GcsPath.fromComponents("testbucket", "transient")));
 
-    assertEquals(3, results.size());
+    assertEquals(4, results.size());
     assertEquals("found", results.get(0).storageObject().getName());
     assertEquals(BigInteger.valueOf(10), results.get(0).storageObject().getSize());
     assertTrue(results.get(1).ioException() instanceof FileNotFoundException);
     assertTrue(results.get(2).ioException() instanceof AccessDeniedException);
+    assertEquals("transient", results.get(3).storageObject().getName());
+    assertEquals(BigInteger.valueOf(20), results.get(3).storageObject().getSize());
     verify(storage).batch();
     verify(batch).submit();
+    verify(storage).get(Mockito.eq("testbucket"), Mockito.eq("transient"), any());
+  }
+
+  @Test
+  public void testV2GetObjectsSinglePathBypassesBatch() throws IOException {
+    Storage storage = Mockito.mock(Storage.class);
+    Blob singleBlob = mockBlob("testbucket", "single", 42L);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("single"), any())).thenReturn(singleBlob);
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
+
+    List<StorageObjectOrIOException> results =
+        gcsUtil.getObjects(ImmutableList.of(GcsPath.fromComponents("testbucket", "single")));
+
+    assertEquals(1, results.size());
+    assertEquals("single", results.get(0).storageObject().getName());
+    assertEquals(BigInteger.valueOf(42), results.get(0).storageObject().getSize());
+    verify(storage, never()).batch();
+    verify(storage).get(Mockito.eq("testbucket"), Mockito.eq("single"), any());
+  }
+
+  @Test
+  public void testV2GetObjectsRetriesBatchSubmitRetryableErrorAndTranslatesNonRetryable()
+      throws IOException {
+    Storage storage = Mockito.mock(Storage.class);
+    StorageBatch retryableBatch = Mockito.mock(StorageBatch.class);
+    when(storage.batch()).thenReturn(retryableBatch);
+    Mockito.doThrow(new StorageException(503, "Service Unavailable")).when(retryableBatch).submit();
+    Blob firstBlob = mockBlob("testbucket", "first", 10L);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("first"), any())).thenReturn(firstBlob);
+    when(storage.get(Mockito.eq("testbucket"), Mockito.eq("missing"), any())).thenReturn(null);
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
+
+    List<StorageObjectOrIOException> results =
+        gcsUtil.getObjects(
+            ImmutableList.of(
+                GcsPath.fromComponents("testbucket", "first"),
+                GcsPath.fromComponents("testbucket", "missing")));
+
+    assertEquals(2, results.size());
+    assertEquals("first", results.get(0).storageObject().getName());
+    assertTrue(results.get(1).ioException() instanceof FileNotFoundException);
+
+    Storage nonRetryableStorage = Mockito.mock(Storage.class);
+    StorageBatch nonRetryableBatch = Mockito.mock(StorageBatch.class);
+    when(nonRetryableStorage.batch()).thenReturn(nonRetryableBatch);
+    Mockito.doThrow(new StorageException(403, "Forbidden")).when(nonRetryableBatch).submit();
+    assertThrows(
+        AccessDeniedException.class,
+        () ->
+            gcsUtilWithV2Storage(nonRetryableStorage)
+                .getObjects(
+                    ImmutableList.of(
+                        GcsPath.fromComponents("testbucket", "a"),
+                        GcsPath.fromComponents("testbucket", "b"))));
   }
 
   /** A java-storage client whose batched deletes in "testbucket" report {@code results}. */
@@ -1174,6 +1238,19 @@ public class GcsUtilV2Test {
         () ->
             withForbidden.remove(
                 ImmutableList.of(deleted.toString(), missing.toString(), forbidden.toString())));
+
+    GcsPath transientError = GcsPath.fromComponents("testbucket", "transient");
+    Storage retryStorage =
+        storageDeleting(
+            ImmutableMap.of(
+                "deleted",
+                batchResult(true, null),
+                "transient",
+                batchResult(null, new StorageException(503, "Service Unavailable"))));
+    when(retryStorage.delete(BlobId.of("testbucket", "transient"))).thenReturn(true);
+    gcsUtilWithV2Storage(retryStorage)
+        .remove(ImmutableList.of(deleted.toString(), transientError.toString()));
+    verify(retryStorage).delete(BlobId.of("testbucket", "transient"));
   }
 
   /**

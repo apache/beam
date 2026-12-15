@@ -27,6 +27,7 @@ import com.google.api.services.dataflow.model.JobMessage;
 import com.google.auth.Credentials;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.bigquery.InsertAllRequest.RowToInsert;
+import com.google.common.base.MoreObjects;
 import com.google.monitoring.v3.TimeInterval;
 import com.google.protobuf.util.Timestamps;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import org.apache.beam.it.common.PipelineLauncher;
 import org.apache.beam.it.common.PipelineLauncher.LaunchInfo;
@@ -46,7 +48,6 @@ import org.apache.beam.it.common.PipelineOperator;
 import org.apache.beam.it.common.TestProperties;
 import org.apache.beam.it.common.bigquery.BigQueryResourceManager;
 import org.apache.beam.it.common.monitoring.MonitoringClient;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionTimeoutException;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -178,8 +179,10 @@ public abstract class LoadTestBase {
         metricRows.add(row);
       }
       rowContent.put("metrics", metricRows);
+      // Each row needs its own insertId. BigQuery drops rows that reuse an insertId within
+      // about a minute, which silently discarded metrics exported close together.
       bigQueryResourceManager.write(
-          TestProperties.exportTable(), RowToInsert.of("rowId", rowContent));
+          TestProperties.exportTable(), RowToInsert.of(UUID.randomUUID().toString(), rowContent));
     } catch (IllegalStateException | IllegalArgumentException e) {
       LOG.error(
           "Unable to export results to datastore."

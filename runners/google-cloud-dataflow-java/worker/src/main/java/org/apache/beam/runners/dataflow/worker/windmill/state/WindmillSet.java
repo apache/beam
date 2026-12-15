@@ -17,12 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.base.Supplier;
 import java.io.Closeable;
 import java.io.IOException;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.state.SetState;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.UnknownKeyFor;

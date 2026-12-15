@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Instant;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
@@ -43,21 +44,30 @@ public class MicrosInstant implements Schema.LogicalType<Instant, Row> {
           .getValueDescriptor()
           .getOptions()
           .getExtension(RunnerApi.beamUrn);
-  // TODO(https://github.com/apache/beam/issues/20540): This should be a constant
+  private static final Schema SCHEMA =
+      Schema.builder().addInt64Field("seconds").addInt32Field("micros").build();
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(SCHEMA);
+
+  // Kept as an instance field for Java serialization compatibility with pre-existing streams.
   private final Schema schema;
 
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient Schema.@Nullable FieldType cachedBaseType;
+
   public MicrosInstant() {
-    this.schema = Schema.builder().addInt64Field("seconds").addInt32Field("micros").build();
+    this.schema = SCHEMA;
+    this.cachedBaseType = BASE_TYPE;
   }
 
   @Override
   public Row toBaseType(Instant input) {
-    if (input.getNano() % 1000 != 0) {
+    int nano = input.getNano();
+    if (nano % 1000 != 0) {
       throw new AssertionError(
           "micros_instant logical type encountered a Java "
               + "Instant with greater than microsecond precision.");
     }
-    return Row.withSchema(schema).addValues(input.getEpochSecond(), input.getNano() / 1000).build();
+    return Row.attachValues(schema, input.getEpochSecond(), nano / 1000);
   }
 
   @Override
@@ -67,7 +77,7 @@ public class MicrosInstant implements Schema.LogicalType<Instant, Row> {
             row.getInt64(0), "While trying to convert to Instant: Row missing seconds field"),
         checkArgumentNotNull(
                 row.getInt32(1), "While trying to convert to Instant: Row missing micros field")
-            * 1000);
+            * 1000L);
   }
 
   @Override
@@ -82,6 +92,11 @@ public class MicrosInstant implements Schema.LogicalType<Instant, Row> {
 
   @Override
   public Schema.FieldType getBaseType() {
-    return Schema.FieldType.row(schema);
+    Schema.FieldType baseType = cachedBaseType;
+    if (baseType == null) {
+      baseType = Schema.FieldType.row(schema);
+      cachedBaseType = baseType;
+    }
+    return baseType;
   }
 }

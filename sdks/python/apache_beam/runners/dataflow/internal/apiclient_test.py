@@ -20,12 +20,14 @@
 # pytype: skip-file
 
 import hashlib
+import http.server
 import io
 import itertools
 import json
 import logging
 import os
 import sys
+import threading
 import time
 import unittest
 
@@ -50,11 +52,13 @@ from apache_beam.utils import retry
 # pylint: disable=wrong-import-order, wrong-import-position, ungrouped-imports
 try:
   import google.auth
+  from google.api_core import exceptions as api_core_exceptions
   from google.cloud import dataflow
 
   from apache_beam.runners.dataflow.internal import apiclient
 except ImportError:
   apiclient = None  # type: ignore
+  api_core_exceptions = None  # type: ignore
   dataflow = None  # type: ignore
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -1395,6 +1399,50 @@ class UtilTest(unittest.TestCase):
           self.assertFalse(template_obj.get('steps'))
           self.assertTrue(template_obj['stepsLocation'])
 
+  def _client_header_of_a_request(self):
+    """Sends one Dataflow request to a local server and returns the header
+    that names the client (x-goog-api-client)."""
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        received.append(self.headers.get('x-goog-api-client'))
+        body = b'{}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def log_message(self, *args):
+        pass
+
+    server = http.server.HTTPServer(('localhost', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+      pipeline_options = PipelineOptions([
+          '--dataflow_endpoint=http://localhost:%d' % server.server_port,
+          '--no_auth',
+          '--project=project',
+          '--region=region',
+          '--temp_location=gs://any-location/temp'
+      ])
+      apiclient.DataflowApplicationClient(pipeline_options).get_job('job')
+    finally:
+      server.shutdown()
+      server.server_close()
+    return received[0]
+
+  @mock.patch.dict(os.environ, {'CLAUDECODE': '1'}, clear=True)
+  def test_client_header_names_ai_agent(self):
+    self.assertTrue(
+        self._client_header_of_a_request().startswith(
+            'agent-name/claude_code gl-python/'))
+
+  @mock.patch.dict(os.environ, {}, clear=True)
+  def test_client_header_without_ai_agent(self):
+    self.assertNotIn('agent-name/', self._client_header_of_a_request())
+
   @mock.patch.dict(
       os.environ, {'GOOGLE_CLOUD_UNIVERSE_DOMAIN': 'custom-universe.com'})
   def test_dataflow_endpoint_clean(self):
@@ -1651,7 +1699,7 @@ class UtilTest(unittest.TestCase):
                             role_urn=common_urns.artifact_roles.STAGING_TO.urn,
                             role_payload=beam_runner_api_pb2.
                             ArtifactStagingToRolePayload(
-                                staged_name='baz1').SerializeToString()),
+                                staged_name='baz2').SerializeToString()),
                         beam_runner_api_pb2.ArtifactInformation(
                             type_urn=common_urns.artifact_types.URL.urn,
                             type_payload=beam_runner_api_pb2.ArtifactUrlPayload(
@@ -1660,10 +1708,110 @@ class UtilTest(unittest.TestCase):
                             role_urn=common_urns.artifact_roles.STAGING_TO.urn,
                             role_payload=beam_runner_api_pb2.
                             ArtifactStagingToRolePayload(
-                                staged_name='renamed1').SerializeToString())
+                                staged_name='renamed2').SerializeToString())
                     ])
             }))
     self.assertEqual(pipeline, pipeline_expected)
+
+  def _stage_resources_for(self, environments):
+    pipeline_options = PipelineOptions([
+        '--temp_location',
+        'gs://test-location/temp',
+        '--staging_location',
+        'gs://test-location/staging',
+        '--no_auth'
+    ])
+
+    def artifact(path, staged_name, sha256):
+      return beam_runner_api_pb2.ArtifactInformation(
+          type_urn=common_urns.artifact_types.FILE.urn,
+          type_payload=beam_runner_api_pb2.ArtifactFilePayload(
+              path=path, sha256=sha256).SerializeToString(),
+          role_urn=common_urns.artifact_roles.STAGING_TO.urn,
+          role_payload=beam_runner_api_pb2.ArtifactStagingToRolePayload(
+              staged_name=staged_name).SerializeToString())
+
+    pipeline = beam_runner_api_pb2.Pipeline(
+        components=beam_runner_api_pb2.Components(
+            environments={
+                env_id: beam_runner_api_pb2.Environment(
+                    dependencies=[artifact(*dep) for dep in deps])
+                for env_id, deps in environments.items()
+            }))
+    client = apiclient.DataflowApplicationClient(pipeline_options)
+    with mock.patch.object(apiclient._LegacyDataflowStager,
+                           'stage_job_resources') as mock_stager:
+      client._stage_resources(pipeline, pipeline_options)
+    staged = mock_stager.call_args[0][0]
+    deps = {
+        env_id: [(
+            beam_runner_api_pb2.ArtifactUrlPayload.FromString(
+                d.type_payload).url,
+            beam_runner_api_pb2.ArtifactUrlPayload.FromString(
+                d.type_payload).sha256,
+            beam_runner_api_pb2.ArtifactStagingToRolePayload.FromString(
+                d.role_payload).staged_name) for d in env.dependencies]
+        for env_id, env in pipeline.components.environments.items()
+    }
+    return staged, deps
+
+  def test_stage_resources_same_name_different_content(self):
+    # Two environments each stage their own requirements.txt (e.g. the main
+    # pipeline and a Beam YAML pythonPackage provider).  The second must not
+    # overwrite the first, and both keep staged_name=requirements.txt so the
+    # SDK container still finds the file.
+    staged, deps = self._stage_resources_for({
+        'env1': [('/tmp/a/requirements.txt', 'requirements.txt', 'aaaa')],
+        'env2': [('/tmp/b/requirements.txt', 'requirements.txt', 'bbbb'),
+                 ('/tmp/b/pkg.tar.gz', 'pkg.tar.gz', 'cccc')],
+    })
+    self.assertEqual(
+        staged,
+        [('/tmp/a/requirements.txt', 'requirements.txt', 'aaaa'),
+         ('/tmp/b/requirements.txt', 'requirements-bbbb.txt', 'bbbb'),
+         ('/tmp/b/pkg.tar.gz', 'pkg.tar.gz', 'cccc')])
+    self.assertEqual(
+        deps['env1'],
+        [(
+            'gs://test-location/staging/requirements.txt',
+            'aaaa',
+            'requirements.txt')])
+    self.assertEqual(
+        deps['env2'],
+        [(
+            'gs://test-location/staging/requirements-bbbb.txt',
+            'bbbb',
+            'requirements.txt'),
+         ('gs://test-location/staging/pkg.tar.gz', 'cccc', 'pkg.tar.gz')])
+
+  def test_stage_resources_same_content_keeps_staged_name(self):
+    # Identical bytes are uploaded once, but each environment keeps the
+    # worker-local name it asked for: role_payload is never rewritten.
+    staged, deps = self._stage_resources_for({
+        'env1': [('/tmp/a/requirements.txt', 'requirements.txt', 'same')],
+        'env2': [('/tmp/b/requirements.txt', 'requirements.txt', 'same'),
+                 ('/tmp/b/other.txt', 'other.txt', 'same')],
+        'env3': [('/tmp/c/requirements.txt', 'requirements.txt', 'diff')],
+        'env4': [('/tmp/d/requirements.txt', 'requirements.txt', 'diff')],
+    })
+    self.assertEqual(
+        staged,
+        [('/tmp/a/requirements.txt', 'requirements.txt', 'same'),
+         ('/tmp/c/requirements.txt', 'requirements-diff.txt', 'diff')])
+    self.assertEqual(
+        deps['env2'],
+        [(
+            'gs://test-location/staging/requirements.txt',
+            'same',
+            'requirements.txt'),
+         ('gs://test-location/staging/requirements.txt', 'same', 'other.txt')])
+    # env4 reuses env3's renamed object but still asks for requirements.txt.
+    self.assertEqual(
+        deps['env4'],
+        [(
+            'gs://test-location/staging/requirements-diff.txt',
+            'diff',
+            'requirements.txt')])
 
   def test_set_dataflow_service_option(self):
     pipeline_options = PipelineOptions([
@@ -1931,7 +2079,7 @@ class UtilTest(unittest.TestCase):
                             role_urn=common_urns.artifact_roles.STAGING_TO.urn,
                             role_payload=beam_runner_api_pb2.
                             ArtifactStagingToRolePayload(
-                                staged_name='baz1').SerializeToString()),
+                                staged_name='baz2').SerializeToString()),
                         beam_runner_api_pb2.ArtifactInformation(
                             type_urn=common_urns.artifact_types.URL.urn,
                             type_payload=beam_runner_api_pb2.ArtifactUrlPayload(
@@ -1940,7 +2088,7 @@ class UtilTest(unittest.TestCase):
                             role_urn=common_urns.artifact_roles.STAGING_TO.urn,
                             role_payload=beam_runner_api_pb2.
                             ArtifactStagingToRolePayload(
-                                staged_name='renamed1').SerializeToString())
+                                staged_name='renamed2').SerializeToString())
                     ])
             }))
     self.assertEqual(pipeline, pipeline_expected)
@@ -2031,6 +2179,98 @@ class UtilTest(unittest.TestCase):
           mock_stage_file.assert_not_called()
           mock_sleep.assert_not_called()
           mock_file_open.assert_not_called()
+
+  def test_modify_job_state_retries_failed_precondition_by_job_state(self):
+    pipeline_options = PipelineOptions([
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        '--temp_location',
+        'gs://test-location/temp',
+    ])
+    pipeline_options.view_as(GoogleCloudOptions).no_auth = True
+    client = apiclient.DataflowApplicationClient(pipeline_options)
+
+    # Cancel retries FailedPrecondition while job is still non-terminal,
+    # regardless of error wording.
+    for retryable_state in (
+        dataflow.JobState.JOB_STATE_PENDING,
+        dataflow.JobState.JOB_STATE_RUNNING,
+        dataflow.JobState.JOB_STATE_UNKNOWN,
+    ):
+      with mock.patch.object(
+          client._jobs_client,
+          'update_job',
+          side_effect=[
+              api_core_exceptions.FailedPrecondition('transient error'),
+              mock.MagicMock(),
+          ]) as mock_update, mock.patch.object(
+              client,
+              'get_job',
+              return_value=dataflow.Job(current_state=retryable_state)
+          ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+        self.assertTrue(
+            client.modify_job_state('job-123', 'JOB_STATE_CANCELLED'))
+        self.assertEqual(mock_update.call_count, 2)
+        self.assertEqual(mock_get_job.call_count, 1)
+        self.assertEqual(mock_sleep.call_count, 1)
+
+    # Cancel does not retry FailedPrecondition once the job is already
+    # terminal, cancelling, or cleaning up resources.
+    for non_retryable_state in (
+        dataflow.JobState.JOB_STATE_DONE,
+        dataflow.JobState.JOB_STATE_FAILED,
+        dataflow.JobState.JOB_STATE_CANCELLED,
+        dataflow.JobState.JOB_STATE_CANCELLING,
+        dataflow.JobState.JOB_STATE_RESOURCE_CLEANING_UP,
+    ):
+      with mock.patch.object(
+          client._jobs_client,
+          'update_job',
+          side_effect=api_core_exceptions.FailedPrecondition(
+              'already terminal')) as mock_update, mock.patch.object(
+                  client,
+                  'get_job',
+                  return_value=dataflow.Job(current_state=non_retryable_state)
+              ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+        with self.assertRaises(api_core_exceptions.FailedPrecondition):
+          client.modify_job_state('job-123', 'JOB_STATE_CANCELLED')
+        self.assertEqual(mock_update.call_count, 1)
+        self.assertEqual(mock_get_job.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    # Non-cancel transitions (e.g. draining a batch job) fail immediately
+    # without polling get_job or retrying FailedPrecondition.
+    with mock.patch.object(
+        client._jobs_client,
+        'update_job',
+        side_effect=api_core_exceptions.FailedPrecondition(
+            'drain not supported')) as mock_update, mock.patch.object(
+                client, 'get_job') as mock_get_job, mock.patch.object(
+                    time, 'sleep') as mock_sleep:
+      with self.assertRaises(api_core_exceptions.FailedPrecondition):
+        client.modify_job_state('job-123', 'JOB_STATE_DRAINING')
+      self.assertEqual(mock_update.call_count, 1)
+      mock_get_job.assert_not_called()
+      mock_sleep.assert_not_called()
+
+    # If get_job fails while inspecting state, propagate the original
+    # FailedPrecondition without retrying.
+    with mock.patch.object(
+        client._jobs_client,
+        'update_job',
+        side_effect=api_core_exceptions.FailedPrecondition(
+            'cancel rejected')) as mock_update, mock.patch.object(
+                client,
+                'get_job',
+                side_effect=RuntimeError('get_job failed')
+            ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+      with self.assertRaises(api_core_exceptions.FailedPrecondition):
+        client.modify_job_state('job-123', 'JOB_STATE_CANCELLED')
+      self.assertEqual(mock_update.call_count, 1)
+      self.assertEqual(mock_get_job.call_count, 1)
+      mock_sleep.assert_not_called()
 
 
 if __name__ == '__main__':

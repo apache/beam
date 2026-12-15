@@ -17,8 +17,9 @@
  */
 package org.apache.beam.runners.fnexecution.environment;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableList;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -33,7 +34,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -101,7 +101,7 @@ class DockerCommand {
       }
     }
     // TODO: Validate args?
-    return runShortCommand(
+    List<String> runCommand =
         ImmutableList.<String>builder()
             .add(dockerExecutable)
             .add("run")
@@ -109,7 +109,13 @@ class DockerCommand {
             .addAll(dockerOpts)
             .add(imageTag)
             .addAll(args)
-            .build());
+            .build();
+    try {
+      return runShortCommand(runCommand);
+    } catch (TimeoutException e) {
+      LOG.warn("Timed out starting docker container for image {}, retrying once", imageTag, e);
+      return runShortCommand(runCommand);
+    }
   }
 
   /**

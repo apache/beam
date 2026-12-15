@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.gcp.healthcare;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.api.services.healthcare.v1.model.Message;
+import com.google.api.services.healthcare.v1.model.ParsedData;
 import com.google.api.services.healthcare.v1.model.SchematizedData;
 import java.io.IOException;
 import java.util.Map;
@@ -37,6 +38,7 @@ public class HL7v2Message {
   private final String data;
   private final String sendFacility;
   private String schematizedData;
+  private final @Nullable ParsedData parsedData;
   private final Map<String, String> labels;
 
   @Override
@@ -65,6 +67,7 @@ public class HL7v2Message {
         msg.getData(),
         msg.getSendFacility(),
         schematizedData != null ? schematizedData.getData() : null,
+        msg.getParsedData(),
         msg.getLabels());
   }
 
@@ -84,6 +87,9 @@ public class HL7v2Message {
     if (this.schematizedData != null) {
       out.setSchematizedData(new SchematizedData().setData(this.schematizedData));
     }
+    if (this.parsedData != null) {
+      out.setParsedData(this.parsedData);
+    }
     out.setLabels(this.labels);
     return out;
   }
@@ -97,6 +103,20 @@ public class HL7v2Message {
       String sendFacility,
       @Nullable String schematizedData,
       @Nullable Map<String, String> labels) {
+    this(
+        name, messageType, sendTime, createTime, data, sendFacility, schematizedData, null, labels);
+  }
+
+  public HL7v2Message(
+      String name,
+      String messageType,
+      String sendTime,
+      String createTime,
+      String data,
+      String sendFacility,
+      @Nullable String schematizedData,
+      @Nullable ParsedData parsedData,
+      @Nullable Map<String, String> labels) {
     this.name = name;
     this.messageType = messageType;
     this.sendTime = sendTime;
@@ -104,6 +124,7 @@ public class HL7v2Message {
     this.data = data;
     this.sendFacility = sendFacility;
     this.schematizedData = schematizedData;
+    this.parsedData = parsedData;
     this.labels = labels;
   }
 
@@ -175,6 +196,15 @@ public class HL7v2Message {
   }
 
   /**
+   * Gets parsed data.
+   *
+   * @return the parsed data, or null if the message has none
+   */
+  public @Nullable ParsedData getParsedData() {
+    return parsedData;
+  }
+
+  /**
    * Gets labels.
    *
    * @return the labels
@@ -199,12 +229,21 @@ public class HL7v2Message {
         && Objects.equals(data, other.getData())
         && Objects.equals(sendFacility, other.getSendFacility())
         && Objects.equals(schematizedData, other.getSchematizedData())
+        && Objects.equals(parsedData, other.getParsedData())
         && Objects.equals(labels, other.getLabels());
   }
 
   @Override
   public int hashCode() {
     return Objects.hash(
-        name, messageType, sendTime, createTime, data, sendFacility, schematizedData, labels);
+        name,
+        messageType,
+        sendTime,
+        createTime,
+        data,
+        sendFacility,
+        schematizedData,
+        parsedData,
+        labels);
   }
 }

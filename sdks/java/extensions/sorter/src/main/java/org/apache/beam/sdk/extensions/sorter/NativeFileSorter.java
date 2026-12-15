@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.extensions.sorter;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterators;
+import com.google.common.primitives.UnsignedBytes;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -37,9 +40,6 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedBytes;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -140,6 +140,8 @@ final class NativeFileSorter {
     } finally {
       inputStream.close();
     }
+    // Every record is in a sorted block now, so the unsorted copy can go.
+    Files.deleteIfExists(dataFile.toPath());
     return files;
   }
 
@@ -204,10 +206,18 @@ final class NativeFileSorter {
 
   private @Nullable KV<byte[], byte[]> readKeyValueOrFail(InputStream inputStream) {
     try {
-      return readKeyValue(inputStream);
-    } catch (EOFException e) {
-      return null;
+      @Nullable KV<byte[], byte[]> kv = readKeyValue(inputStream); // null at end of file
+      if (kv == null) {
+        // The block is used up: release its file handle now
+        inputStream.close();
+      }
+      return kv;
     } catch (IOException e) {
+      try {
+        inputStream.close();
+      } catch (IOException closeError) {
+        e.addSuppressed(closeError);
+      }
       throw new IllegalStateException(e);
     }
   }

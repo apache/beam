@@ -19,7 +19,6 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
-import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.DATETIME_SPACE_FORMATTER;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.TIMESTAMP_FORMATTER;
 
 import com.google.api.services.bigquery.model.TableCell;
@@ -29,6 +28,20 @@ import com.google.cloud.bigquery.storage.v1.BigDecimalByteStringEncoder;
 import com.google.cloud.bigquery.storage.v1.BigQuerySchemaUtil;
 import com.google.cloud.bigquery.storage.v1.TableFieldSchema;
 import com.google.cloud.bigquery.storage.v1.TableSchema;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Functions;
+import com.google.common.base.Predicates;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.HashFunction;
+import com.google.common.hash.Hashing;
+import com.google.common.io.BaseEncoding;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
@@ -49,13 +62,11 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
-import java.time.format.DateTimeParseException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -71,20 +82,6 @@ import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.TimestampPicos;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Functions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.HashCode;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.HashFunction;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Days;
 
@@ -314,6 +311,7 @@ public class TableRowToStorageApiProto {
       new DecimalFormat("0.0###############", DecimalFormatSymbols.getInstance(Locale.ROOT));
 
   private static final long PICOSECOND_PRECISION = 12L;
+  static final org.joda.time.LocalDate JODA_EPOCH_DATE = new org.joda.time.LocalDate(1970, 1, 1);
 
   // Map of functions to convert json values into the value expected in the Vortex proto object.
   static final Map<TableFieldSchema.Type, ThrowingBiFunction<String, Object, @Nullable Object>>
@@ -386,28 +384,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIMESTAMP,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      try {
-                        // '2011-12-03T10:15:30Z', '2011-12-03 10:15:30+05:00'
-                        // '2011-12-03 10:15:30 UTC', '2011-12-03T10:15:30 America/New_York'
-                        Instant timestamp = Instant.from(TIMESTAMP_FORMATTER.parse((String) value));
-                        return toEpochMicros(timestamp);
-                      } catch (DateTimeException e) {
-                        try {
-                          // for backwards compatibility, default time zone is UTC for values with
-                          // no time-zone
-                          // '2011-12-03T10:15:30'
-                          Instant timestamp =
-                              Instant.from(
-                                  TIMESTAMP_FORMATTER
-                                      .withZone(ZoneOffset.UTC)
-                                      .parse((String) value));
-                          return toEpochMicros(timestamp);
-                        } catch (DateTimeParseException err) {
-                          // "12345667"
-                          Instant timestamp = Instant.ofEpochMilli(Long.parseLong((String) value));
-                          return toEpochMicros(timestamp);
-                        }
-                      }
+                      return FastTemporalParsers.parseTimestampMicros((String) value);
                     } else if (value instanceof Instant) {
                       return toEpochMicros((Instant) value);
                     } else if (value instanceof org.joda.time.Instant) {
@@ -428,13 +405,11 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.DATE,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return ((Long) LocalDate.parse((String) value).toEpochDay()).intValue();
+                      return FastTemporalParsers.parseDateEpochDay((String) value);
                     } else if (value instanceof LocalDate) {
                       return ((Long) ((LocalDate) value).toEpochDay()).intValue();
                     } else if (value instanceof org.joda.time.LocalDate) {
-                      return Days.daysBetween(
-                              org.joda.time.Instant.EPOCH.toDateTime().toLocalDate(),
-                              (org.joda.time.LocalDate) value)
+                      return Days.daysBetween(JODA_EPOCH_DATE, (org.joda.time.LocalDate) value)
                           .getDays();
                     } else if (value instanceof Integer || value instanceof Long) {
                       return ((Number) value).intValue();
@@ -485,15 +460,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.DATETIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      try {
-                        // '2011-12-03T10:15:30'
-                        return CivilTimeEncoder.encodePacked64DatetimeMicros(
-                            LocalDateTime.parse((String) value));
-                      } catch (DateTimeParseException e2) {
-                        // '2011-12-03 10:15:30'
-                        return CivilTimeEncoder.encodePacked64DatetimeMicros(
-                            LocalDateTime.parse((String) value, DATETIME_SPACE_FORMATTER));
-                      }
+                      return FastTemporalParsers.parseDatetimeMicros((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalDateTime) {
@@ -508,8 +475,7 @@ public class TableRowToStorageApiProto {
                   TableFieldSchema.Type.TIME,
                   (fullName, value) -> {
                     if (value instanceof String) {
-                      return CivilTimeEncoder.encodePacked64TimeMicros(
-                          LocalTime.parse((String) value));
+                      return FastTemporalParsers.parseTimeMicros((String) value);
                     } else if (value instanceof Number) {
                       return ((Number) value).longValue();
                     } else if (value instanceof LocalTime) {
@@ -537,7 +503,7 @@ public class TableRowToStorageApiProto {
     return tableSchemaHash("", tableSchema.getFieldsList()).asBytes();
   }
 
-  public static HashCode tableSchemaHash(String prefix, List<TableFieldSchema> fields) {
+  private static HashCode tableSchemaHash(String prefix, List<TableFieldSchema> fields) {
     List<HashCode> hashCodes = Lists.newArrayList();
     for (TableFieldSchema tableFieldSchema : fields) {
       String name =
@@ -1762,7 +1728,7 @@ public class TableRowToStorageApiProto {
     return converted;
   }
 
-  private static long toEpochMicros(Instant timestamp) {
+  static long toEpochMicros(Instant timestamp) {
     // i.e 1970-01-01T00:01:01.000040Z: 61 * 1000_000L + 40000/1000 = 61000040
     return timestamp.getEpochSecond() * 1000_000L + timestamp.getNano() / 1000;
   }

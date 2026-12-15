@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.jdbc;
 
 import static org.apache.beam.sdk.io.common.IOITHelper.readIOTestPipelineOptions;
 
+import com.google.common.collect.ImmutableMap;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
@@ -35,7 +36,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;

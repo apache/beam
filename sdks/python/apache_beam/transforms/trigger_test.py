@@ -417,6 +417,23 @@ class TriggerTest(unittest.TestCase):
         1,
         3)
 
+  def test_after_each_advances_after_parallel_trigger_fires(self):
+    for parallel in (AfterAny, AfterAll):
+      with self.subTest(parallel=parallel.__name__):
+        self.run_trigger_simple(
+            FixedWindows(10),
+            AfterEach(
+                parallel(trigger.Always(), trigger.Always()), AfterCount(2)),
+            AccumulationMode.DISCARDING, [(1, 'a'), (2, 'b'), (3, 'c')],
+            {IntervalWindow(0, 10): [set('a'), set('bc')]})
+
+  def test_or_finally_can_fire_before_finishing(self):
+    self.run_trigger_simple(
+        FixedWindows(10),
+        trigger.OrFinally(trigger.Always(), AfterCount(2)),
+        AccumulationMode.DISCARDING, [(1, 'a'), (2, 'b'), (3, 'c')],
+        {IntervalWindow(0, 10): [set('a'), set('b')]})
+
   def test_sessions_after_each(self):
     self.run_trigger_simple(
         Sessions(10),  # pyformat break
@@ -507,17 +524,15 @@ class MayLoseDataTest(unittest.TestCase):
         0,
         DataLossReason.MAY_FINISH)
 
-  def test_after_any_all_safe(self):
+  def test_after_any_finishes_with_non_finishing_children(self):
     self._test(
         AfterAny(Repeatedly(AfterCount(42)), DefaultTrigger()),
         0,
-        DataLossReason.NO_POTENTIAL_LOSS)
+        DataLossReason.MAY_FINISH)
 
-  def test_after_all_some_may_finish(self):
+  def test_after_all_finishes_with_non_finishing_child(self):
     self._test(
-        AfterAll(AfterCount(1), DefaultTrigger()),
-        0,
-        DataLossReason.NO_POTENTIAL_LOSS)
+        AfterAll(AfterCount(1), DefaultTrigger()), 0, DataLossReason.MAY_FINISH)
 
   def test_afer_all_all_may_finish(self):
     self._test(
@@ -547,11 +562,26 @@ class RunnerApiTest(unittest.TestCase):
                        AfterWatermark(early=AfterCount(1000),
                                       late=AfterCount(1)),
                        Repeatedly(AfterCount(100)),
-                       trigger.OrFinally(AfterCount(3), AfterCount(10))):
+                       trigger.OrFinally(AfterCount(3), AfterCount(10)),
+                       AfterProcessingTime(10),
+                       AfterWatermark(early=AfterProcessingTime(0.5))):
       context = pipeline_context.PipelineContext()
       self.assertEqual(
           trigger_fn,
           TriggerFn.from_runner_api(trigger_fn.to_runner_api(context), context))
+
+  def test_after_processing_time_encoding(self):
+    context = pipeline_context.PipelineContext()
+    for delay, delay_millis in ((10, 10000), (0.5, 500), (1.5, 1500)):
+      trigger_fn = AfterProcessingTime(delay)
+      proto = trigger_fn.to_runner_api(context)
+      self.assertEqual(
+          proto.after_processing_time.timestamp_transforms[0].delay.
+          delay_millis,
+          delay_millis)
+      decoded = TriggerFn.from_runner_api(proto, context)
+      self.assertEqual(decoded, trigger_fn)
+      self.assertEqual(repr(decoded), 'AfterProcessingTime(delay=%s)' % delay)
 
 
 class ContinuationTriggerTest(unittest.TestCase):

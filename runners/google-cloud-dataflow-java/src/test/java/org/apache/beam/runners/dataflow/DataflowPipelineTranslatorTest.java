@@ -17,10 +17,10 @@
  */
 package org.apache.beam.runners.dataflow;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.runners.dataflow.util.Structs.getBoolean;
 import static org.apache.beam.runners.dataflow.util.Structs.getString;
 import static org.apache.beam.sdk.util.StringUtils.jsonStringToByteArray;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
@@ -48,6 +48,10 @@ import com.google.api.services.dataflow.model.Job;
 import com.google.api.services.dataflow.model.Step;
 import com.google.api.services.dataflow.model.WorkerPool;
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
@@ -69,6 +73,7 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.Environment;
 import org.apache.beam.runners.dataflow.DataflowPipelineTranslator.JobSpecification;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineWorkerPoolOptions;
+import org.apache.beam.runners.dataflow.options.DataflowStreamingPipelineOptions;
 import org.apache.beam.runners.dataflow.util.CloudObject;
 import org.apache.beam.runners.dataflow.util.CloudObjects;
 import org.apache.beam.runners.dataflow.util.PropertyNames;
@@ -126,6 +131,8 @@ import org.apache.beam.sdk.transforms.windowing.DefaultTrigger;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Never;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
+import org.apache.beam.sdk.transforms.windowing.Sessions;
+import org.apache.beam.sdk.transforms.windowing.SlidingWindows;
 import org.apache.beam.sdk.transforms.windowing.Trigger;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.transforms.windowing.WindowFn;
@@ -145,10 +152,6 @@ import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
 import org.junit.Assert;
@@ -370,6 +373,177 @@ public class DataflowPipelineTranslatorTest implements Serializable {
       }
     }
     assertFalse(foundDisable);
+  }
+
+  @Test
+  public void testPerKeyCombinerLiftingDisabledByDefaultInStreaming() throws Exception {
+    DataflowPipelineOptions options = buildPipelineOptions();
+    options.setStreaming(true);
+    Pipeline p = Pipeline.create(options);
+
+    p.apply(
+            "create",
+            Create.of(KV.of("a", 1), KV.of("b", 2))
+                .withCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of())))
+        .setIsBoundedInternal(IsBounded.UNBOUNDED)
+        .apply(
+            "window",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(1)))
+                .triggering(DefaultTrigger.of())
+                .discardingFiredPanes())
+        .apply("sum", Combine.perKey(Sum.ofIntegers()));
+
+    DataflowRunner runner = DataflowRunner.fromOptions(options);
+    runner.replaceV1Transforms(p);
+    SdkComponents sdkComponents = createSdkComponents(options);
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p, sdkComponents, true);
+    DataflowPipelineTranslator translator = DataflowPipelineTranslator.fromOptions(options);
+
+    JobSpecification jobSpecification =
+        translator.translate(p, pipelineProto, sdkComponents, runner, Collections.emptyList());
+
+    int gbkCount = 0;
+    for (Step step : jobSpecification.getJob().getSteps()) {
+      if ("GroupByKey".equals(step.getKind())) {
+        gbkCount++;
+        assertTrue(
+            getBoolean(step.getProperties(), PropertyNames.DISALLOW_COMBINER_LIFTING, false));
+      }
+    }
+    assertEquals(1, gbkCount);
+  }
+
+  @Test
+  public void testPerKeyCombinerLiftingEnabledWithMultiKeyBundleExperiment() throws Exception {
+    DataflowPipelineOptions options = buildPipelineOptions();
+    options.setStreaming(true);
+    options.setExperiments(
+        Collections.singletonList(
+            DataflowStreamingPipelineOptions.UNSTABLE_ENABLE_MULTI_KEY_BUNDLE));
+    Pipeline p = Pipeline.create(options);
+
+    PCollection<KV<String, Integer>> input =
+        p.apply(
+                "create",
+                Create.of(KV.of("a", 1), KV.of("b", 2))
+                    .withCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of())))
+            .setIsBoundedInternal(IsBounded.UNBOUNDED);
+
+    input
+        .apply(
+            "window1",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(1)))
+                .triggering(DefaultTrigger.of())
+                .discardingFiredPanes())
+        .apply("sum1", Combine.perKey(Sum.ofIntegers()));
+
+    input
+        .apply(
+            "window2",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(1)))
+                .triggering(AfterWatermark.pastEndOfWindow())
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply("sum2", Combine.perKey(Sum.ofIntegers()));
+
+    input
+        .apply(
+            "window3",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(1)))
+                .triggering(
+                    AfterWatermark.pastEndOfWindow()
+                        .withEarlyFirings(
+                            AfterProcessingTime.pastFirstElementInPane().plusDelayOf(Duration.ZERO))
+                        .withLateFirings(AfterSynchronizedProcessingTime.ofFirstElement()))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply("sum3", Combine.perKey(Sum.ofIntegers()));
+
+    DataflowRunner runner = DataflowRunner.fromOptions(options);
+    runner.replaceV1Transforms(p);
+    SdkComponents sdkComponents = createSdkComponents(options);
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p, sdkComponents, true);
+    DataflowPipelineTranslator translator = DataflowPipelineTranslator.fromOptions(options);
+
+    JobSpecification jobSpecification =
+        translator.translate(p, pipelineProto, sdkComponents, runner, Collections.emptyList());
+
+    int gbkCount = 0;
+    for (Step step : jobSpecification.getJob().getSteps()) {
+      if ("GroupByKey".equals(step.getKind())) {
+        gbkCount++;
+        assertFalse(
+            getBoolean(step.getProperties(), PropertyNames.DISALLOW_COMBINER_LIFTING, true));
+      }
+    }
+    assertEquals(3, gbkCount);
+  }
+
+  @Test
+  public void testPerKeyCombinerLiftingDisabledWithMultiKeyBundleForIncompatibleWindowing()
+      throws Exception {
+    DataflowPipelineOptions options = buildPipelineOptions();
+    options.setStreaming(true);
+    options.setExperiments(
+        Collections.singletonList(
+            DataflowStreamingPipelineOptions.UNSTABLE_ENABLE_MULTI_KEY_BUNDLE));
+    Pipeline p = Pipeline.create(options);
+
+    PCollection<KV<String, Integer>> input =
+        p.apply(
+                "create",
+                Create.of(KV.of("a", 1), KV.of("b", 2))
+                    .withCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of())))
+            .setIsBoundedInternal(IsBounded.UNBOUNDED);
+
+    // Count trigger is incompatible with combiner lifting.
+    input
+        .apply(
+            "countTriggerWindow",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(1)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply("sumCountTrigger", Combine.perKey(Sum.ofIntegers()));
+
+    // Merging windows are incompatible with combiner lifting.
+    input
+        .apply(
+            "sessionsWindow",
+            Window.<KV<String, Integer>>into(Sessions.withGapDuration(Duration.standardMinutes(1)))
+                .triggering(DefaultTrigger.of())
+                .discardingFiredPanes())
+        .apply("sumSessions", Combine.perKey(Sum.ofIntegers()));
+
+    // WindowFns that assign elements to multiple windows are incompatible with combiner lifting.
+    input
+        .apply(
+            "slidingWindow",
+            Window.<KV<String, Integer>>into(
+                    SlidingWindows.of(Duration.standardMinutes(2))
+                        .every(Duration.standardMinutes(1)))
+                .triggering(DefaultTrigger.of())
+                .discardingFiredPanes())
+        .apply("sumSliding", Combine.perKey(Sum.ofIntegers()));
+
+    DataflowRunner runner = DataflowRunner.fromOptions(options);
+    runner.replaceV1Transforms(p);
+    SdkComponents sdkComponents = createSdkComponents(options);
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p, sdkComponents, true);
+    DataflowPipelineTranslator translator = DataflowPipelineTranslator.fromOptions(options);
+
+    JobSpecification jobSpecification =
+        translator.translate(p, pipelineProto, sdkComponents, runner, Collections.emptyList());
+
+    int gbkCount = 0;
+    for (Step step : jobSpecification.getJob().getSteps()) {
+      if ("GroupByKey".equals(step.getKind())) {
+        gbkCount++;
+        assertTrue(
+            getBoolean(step.getProperties(), PropertyNames.DISALLOW_COMBINER_LIFTING, false));
+      }
+    }
+    assertEquals(3, gbkCount);
   }
 
   // Test that the transform names for Storage Write API for streaming pipelines are what we expect

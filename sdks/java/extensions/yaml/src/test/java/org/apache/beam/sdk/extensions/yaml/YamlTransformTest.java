@@ -19,6 +19,7 @@ package org.apache.beam.sdk.extensions.yaml;
 
 import static org.junit.Assume.assumeTrue;
 
+import com.google.common.base.Strings;
 import java.io.Serializable;
 import org.apache.beam.runners.portability.PortableRunner;
 import org.apache.beam.sdk.options.PipelineOptions;
@@ -31,7 +32,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
