@@ -17,9 +17,17 @@
  */
 package org.apache.beam.fn.harness;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheStats;
+import com.google.common.cache.RemovalListener;
+import com.google.common.cache.RemovalNotification;
+import com.google.common.cache.Weigher;
+import com.google.common.collect.ImmutableList;
+import com.google.common.math.LongMath;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,14 +48,6 @@ import org.apache.beam.sdk.util.WeightedValue;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheStats;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalListener;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalNotification;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Weigher;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath;
 import org.github.jamm.MemoryMeter;
 import org.joda.time.DateTime;
 import org.joda.time.Instant;
@@ -257,6 +257,29 @@ public final class Caches {
     return weight;
   }
 
+  /**
+   * Returns an estimate of the structural memory overhead in bytes of a default-initialized {@link
+   * java.util.HashMap} (initial capacity 16, load factor 0.75) containing {@code size} entries,
+   * excluding the weights of the keys and values themselves (assuming 64-bit compressed OOPs,
+   * 8-byte alignment).
+   */
+  public static long hashMapOverhead(int size) {
+    checkArgument(size >= 0, "size must be non-negative, got %s", size);
+    // 48B HashMap shell (table stays null until the first entry is inserted).
+    if (size == 0) {
+      return 48L;
+    }
+    // HashMap doubles its power-of-two table capacity (starting at 16, capped at 2^30) whenever
+    // size exceeds 0.75 * capacity. Since 4 * size and 3 * capacity are both multiples of 4 for
+    // capacity >= 16, floor(4 * size / 3) <= capacity iff size <= 3 * capacity / 4.
+    long maxCapacity = 1L << 30;
+    long minCapacity = Math.max(16L, (size * 4L) / 3L);
+    long tableCapacity =
+        minCapacity >= maxCapacity ? maxCapacity : Long.highestOneBit(minCapacity * 2L - 1L);
+    // 48B HashMap shell + 16B Node[] header + 4B compressed OOP slot per bucket + 32B per Node.
+    return 64L + alignObjectSize(4L * tableCapacity) + 32L * size;
+  }
+
   private static long measureDeepWithFallback(Object o) {
     try {
       return MEMORY_METER.measureDeep(o);
@@ -341,10 +364,7 @@ public final class Caches {
       tracker.counts.computeIfPresent(key, (unused, count) -> count > 1 ? count - 1 : null);
     }
 
-    void clear(
-        org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-                CompositeKey, CacheEntry>
-            cache) {
+    void clear(com.google.common.cache.Cache<CompositeKey, CacheEntry> cache) {
       // Advance the epoch before reading counts.keySet() so ShrinkOnEviction.onRemoval can detect
       // concurrent clear() and refuse to resurrect a shrunk entry from an earlier epoch.
       clearEpoch.incrementAndGet();
@@ -395,9 +415,7 @@ public final class Caches {
   @VisibleForTesting
   static final class ShrinkOnEviction implements RemovalListener<CompositeKey, CacheEntry> {
 
-    private final org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-            CompositeKey, CacheEntry>
-        cache;
+    private final com.google.common.cache.Cache<CompositeKey, CacheEntry> cache;
     private final LongAdder weightInBytes;
 
     @SuppressWarnings("argument")
@@ -406,9 +424,7 @@ public final class Caches {
       this.weightInBytes = weightInBytes;
     }
 
-    public org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-            CompositeKey, CacheEntry>
-        getCache() {
+    public com.google.common.cache.Cache<CompositeKey, CacheEntry> getCache() {
       return cache;
     }
 
@@ -621,9 +637,7 @@ public final class Caches {
   }
 
   private static @Nullable CacheEntry putEntry(
-      org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-              CompositeKey, CacheEntry>
-          cache,
+      com.google.common.cache.Cache<CompositeKey, CacheEntry> cache,
       CompositeKey key,
       Object value,
       LongAdder weightInBytes,
@@ -678,18 +692,14 @@ public final class Caches {
    * specified prefixes.
    */
   private static class SubCache<K, V> implements Cache<K, V> {
-    private final org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-            CompositeKey, CacheEntry>
-        cache;
+    private final com.google.common.cache.Cache<CompositeKey, CacheEntry> cache;
     private final CompositeKeyPrefix keyPrefix;
     private final long maxWeightInBytes;
     private final LongAdder weightInBytes;
     private final @Nullable KeyTracker tracker;
 
     SubCache(
-        org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache<
-                CompositeKey, CacheEntry>
-            cache,
+        com.google.common.cache.Cache<CompositeKey, CacheEntry> cache,
         CompositeKeyPrefix keyPrefix,
         long maxWeightInBytes,
         LongAdder weightInBytes,

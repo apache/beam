@@ -52,7 +52,7 @@ dependencies {
     implementation project(path: ":model:pipeline", configuration: "shadow")
     implementation project(path: ":sdks:java:core", configuration: "shadow")
     implementation library.java.vendored_grpc_1_69_0
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     // Stage default drivers for JdbcIO schema transforms
     implementation 'mysql:mysql-connector-java:8.0.22'
     permitUnusedDeclared 'mysql:mysql-connector-java:8.0.22' // BEAM-11761

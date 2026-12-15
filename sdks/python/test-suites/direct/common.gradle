@@ -20,13 +20,19 @@ evaluationDependsOn(':sdks:python:test-suites:xlang')
 def pythonVersionSuffix = project.ext.pythonVersion.replace('.', '')
 def pythonContainerVersion = project.ext.pythonVersion
 def runScriptsDir = "${rootDir}/sdks/python/scripts"
-// Basic test options for ITs running on Jenkins.
-def basicTestOpts = [
+def commonTestOpts = [
     "--capture=no",  // print stdout instantly
-    "--numprocesses=8",  // run tests in parallel
     "--timeout=4500", // timeout of whole command execution
     "--color=yes", // console color
     "--log-cli-level=INFO" //log level info
+]
+// Basic test options for ITs running on Jenkins.
+def basicTestOpts = commonTestOpts + [
+    "--numprocesses=8"  // run tests in parallel
+]
+// Test options for container-heavy ITs to limit concurrent Docker containers.
+def testcontainersTestOpts = commonTestOpts + [
+    "--numprocesses=2"  // limit concurrent containers per suite
 ]
 
 tasks.register("postCommitIT") {
@@ -35,6 +41,7 @@ tasks.register("postCommitIT") {
   // Run IT tests with TestDirectRunner in batch in Python 3.
   doLast {
     def batchTests = [
+        "apache_beam/cli/sql_it_test.py",
         "apache_beam/examples/wordcount_it_test.py::WordCountIT::test_wordcount_it",
         "apache_beam/io/gcp/pubsub_integration_test.py::PubSubIntegrationTest",
         "apache_beam/io/gcp/big_query_query_to_table_it_test.py::BigQueryQueryToTableIT",
@@ -136,6 +143,7 @@ tasks.register("directRunnerIT") {
   // Run IT tests with TestDirectRunner in batch.
   doLast {
     def tests = [
+        "apache_beam/cli/sql_it_test.py",
         "apache_beam/examples/wordcount_it_test.py::WordCountIT::test_wordcount_it",
         "apache_beam/io/gcp/pubsub_integration_test.py::PubSubIntegrationTest",
         "apache_beam/io/gcp/big_query_query_to_table_it_test.py::BigQueryQueryToTableIT",
@@ -366,6 +374,9 @@ task transformersInferenceTest {
 task testcontainersTest {
   dependsOn 'installGcpTest'
   dependsOn ':sdks:python:sdist'
+  // Avoid overlapping testcontainer runs with portable Docker ITs, which
+  // exhausts the DinD sidecar /run tmpfs (containerd no space left on device).
+  mustRunAfter ":sdks:python:test-suites:portable:py${pythonVersionSuffix}:postCommitPy${pythonVersionSuffix}IT"
   def requirementsFile = "${rootDir}/sdks/python/apache_beam/transforms/enrichment_tests_requirements.txt"
   doFirst {
       exec {
@@ -374,7 +385,7 @@ task testcontainersTest {
       }
     }
   doLast {
-      def testOpts = basicTestOpts
+      def testOpts = testcontainersTestOpts
       def argMap = [
           "test_opts": testOpts,
           "suite": "testcontainersTest-direct-py${pythonVersionSuffix}",

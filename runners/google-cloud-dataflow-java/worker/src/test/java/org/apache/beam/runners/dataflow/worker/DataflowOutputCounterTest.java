@@ -23,7 +23,10 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 import java.util.Arrays;
+import java.util.Collections;
+import org.apache.beam.runners.core.ElementByteSizeObservable;
 import org.apache.beam.runners.core.KeyedWorkItem;
+import org.apache.beam.runners.dataflow.worker.counters.CounterFactory.CounterMean;
 import org.apache.beam.runners.dataflow.worker.counters.CounterName;
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
@@ -32,6 +35,7 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -145,5 +149,141 @@ public class DataflowOutputCounterTest {
         };
     assertThrows(ClassCastException.class, () -> counter.update(notAWindowedValue));
     assertThrows(NullPointerException.class, () -> counter.update(null));
+  }
+
+  @Test
+  public void testStreamingOutputCounterMeanByteCountWithKeyedWorkItem() throws Exception {
+    ElementByteSizeObservable<Object> observable =
+        new ElementByteSizeObservable<Object>() {
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Object value) {
+            return true;
+          }
+
+          @Override
+          public void registerByteSizeObserver(Object value, ElementByteSizeObserver observer) {
+            observer.update(300L);
+          }
+        };
+
+    DataflowOutputCounter streamingCounter =
+        DataflowOutputCounter.create(OUTPUT_NAME, observable, counterSet, nameContext, true);
+
+    KeyedWorkItem<String, String> kwi = mock(KeyedWorkItem.class);
+    WindowedValue<String> element1 = WindowedValues.valueInGlobalWindow("v1");
+    WindowedValue<String> element2 = WindowedValues.valueInGlobalWindow("v2");
+    WindowedValue<String> element3 = WindowedValues.valueInGlobalWindow("v3");
+    doReturn(Arrays.asList(element1, element2, element3)).when(kwi).elementWindowsIterable();
+
+    streamingCounter.update(new ValueInEmptyWindows<>(kwi));
+
+    long elementCount =
+        (Long)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getElementCounterName(OUTPUT_NAME)))
+                .getAggregate();
+    @SuppressWarnings("unchecked")
+    CounterMean<Long> meanByteCount =
+        (CounterMean<Long>)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getMeanByteCounterName(OUTPUT_NAME)))
+                .getAggregate();
+
+    assertEquals(3L, elementCount);
+    assertEquals(300L, meanByteCount.getAggregate().longValue());
+    assertEquals(3L, meanByteCount.getCount());
+  }
+
+  @Test
+  public void testStreamingOutputCounterTimerOnlyKeyedWorkItem() throws Exception {
+    ElementByteSizeObservable<Object> observable =
+        new ElementByteSizeObservable<Object>() {
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Object value) {
+            return true;
+          }
+
+          @Override
+          public void registerByteSizeObserver(Object value, ElementByteSizeObserver observer) {
+            observer.update(128L);
+          }
+        };
+
+    DataflowOutputCounter streamingCounter =
+        DataflowOutputCounter.create(OUTPUT_NAME, observable, counterSet, nameContext, true);
+
+    KeyedWorkItem<String, String> timerOnlyKwi = mock(KeyedWorkItem.class);
+    doReturn(Collections.emptyList()).when(timerOnlyKwi).elementWindowsIterable();
+
+    streamingCounter.update(new ValueInEmptyWindows<>(timerOnlyKwi));
+
+    long elementCount =
+        (Long)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getElementCounterName(OUTPUT_NAME)))
+                .getAggregate();
+    @SuppressWarnings("unchecked")
+    CounterMean<Long> meanByteCount =
+        (CounterMean<Long>)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getMeanByteCounterName(OUTPUT_NAME)))
+                .getAggregate();
+
+    assertEquals(0L, elementCount);
+    assertEquals(0L, meanByteCount.getAggregate().longValue());
+    assertEquals(0L, meanByteCount.getCount());
+  }
+
+  @Test
+  public void testStreamingOutputCounterMultiWindowKeyedWorkItem() throws Exception {
+    ElementByteSizeObservable<Object> observable =
+        new ElementByteSizeObservable<Object>() {
+          @Override
+          public boolean isRegisterByteSizeObserverCheap(Object value) {
+            return true;
+          }
+
+          @Override
+          public void registerByteSizeObserver(Object value, ElementByteSizeObserver observer) {
+            observer.update(300L);
+          }
+        };
+
+    DataflowOutputCounter streamingCounter =
+        DataflowOutputCounter.create(OUTPUT_NAME, observable, counterSet, nameContext, true);
+
+    KeyedWorkItem<String, String> kwi = mock(KeyedWorkItem.class);
+    IntervalWindow w1 = new IntervalWindow(new Instant(0), new Instant(10));
+    IntervalWindow w2 = new IntervalWindow(new Instant(5), new Instant(15));
+    IntervalWindow w3 = new IntervalWindow(new Instant(10), new Instant(20));
+    WindowedValue<String> element1 =
+        WindowedValues.of("v1", new Instant(5), Arrays.asList(w1, w2), PaneInfo.NO_FIRING);
+    WindowedValue<String> element2 =
+        WindowedValues.of("v2", new Instant(12), Arrays.asList(w1, w2, w3), PaneInfo.NO_FIRING);
+    doReturn(Arrays.asList(element1, element2)).when(kwi).elementWindowsIterable();
+
+    streamingCounter.update(new ValueInEmptyWindows<>(kwi));
+
+    long elementCount =
+        (Long)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getElementCounterName(OUTPUT_NAME)))
+                .getAggregate();
+    @SuppressWarnings("unchecked")
+    CounterMean<Long> meanByteCount =
+        (CounterMean<Long>)
+            counterSet
+                .getExistingCounter(
+                    CounterName.named(DataflowOutputCounter.getMeanByteCounterName(OUTPUT_NAME)))
+                .getAggregate();
+
+    assertEquals(5L, elementCount);
+    assertEquals(300L, meanByteCount.getAggregate().longValue());
+    assertEquals(2L, meanByteCount.getCount());
   }
 }

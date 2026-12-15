@@ -26,6 +26,8 @@ const {
   nextActionReviewers,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
+  getPrActionFromPayload,
+  getRequestedReviewerFromPayload,
 } = require("./shared/githubUtils");
 const { processPull } = require("./processNewPrs");
 const { PersistentState } = require("./shared/persistentState");
@@ -177,11 +179,14 @@ async function processPrUpdate() {
   console.log(context);
   const payload = context.payload;
 
-  if (!payload.issue?.pull_request && !payload.pull_request) {
+  const pullNumber = getPullNumberFromPayload(payload);
+  if (
+    !pullNumber ||
+    (context.eventName === "issue_comment" && !payload.issue?.pull_request)
+  ) {
     console.log("Issue, not pull request - returning");
     return;
   }
-  const pullNumber = getPullNumberFromPayload(payload);
 
   const stateClient = new PersistentState();
 
@@ -202,7 +207,9 @@ async function processPrUpdate() {
       await processPrComment(payload, pull, stateClient, reviewerConfig);
       break;
     }
-    case "pull_request_target": {
+    case "pull_request_target":
+    case "workflow_run":
+    case "workflow_dispatch": {
       if (
         (await stateClient.getPrState(pullNumber)).stopReviewerNotifications
       ) {
@@ -216,15 +223,14 @@ async function processPrUpdate() {
           pull_number: pullNumber,
         })
       ).data;
-      if (payload.action === "synchronize") {
+      const action = getPrActionFromPayload(payload);
+      if (action === "synchronize") {
         console.log("Processing synchronize action");
         await setNextActionReviewers(payload, pull, stateClient);
-      } else if (payload.action === "review_requested") {
+      } else if (action === "review_requested") {
         console.log("Processing review_requested action");
-        if (
-          payload.requested_reviewer?.login &&
-          payload.requested_reviewer?.type !== "Bot"
-        ) {
+        const requestedReviewer = getRequestedReviewerFromPayload(payload);
+        if (requestedReviewer?.login && requestedReviewer?.type !== "Bot") {
           let prState = await stateClient.getPrState(pull.number);
           const reviewersForLabels = reviewerConfig.getReviewersForLabels(
             pull.labels,
@@ -232,16 +238,15 @@ async function processPrUpdate() {
           );
           const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
           if (!prState.reviewersAssignedForLabels[label]) {
-            prState.reviewersAssignedForLabels[label] =
-              payload.requested_reviewer.login;
+            prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
             await stateClient.writePrState(pull.number, prState);
           }
         }
         await setNextActionReviewers(payload, pull, stateClient);
-      } else if (payload.action === "converted_to_draft") {
+      } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
         await setNextActionAuthor(payload, pull, stateClient);
-      } else if (payload.action === "ready_for_review") {
+      } else if (action === "ready_for_review") {
         console.log("Processing ready_for_review action");
         // If reviewers are already assigned, shift attention back to them.
         // Otherwise, try to assign initial reviewers immediately (e.g. when a draft

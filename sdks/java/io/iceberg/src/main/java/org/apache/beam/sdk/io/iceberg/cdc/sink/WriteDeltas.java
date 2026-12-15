@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
 import static org.apache.beam.sdk.io.iceberg.IcebergUtils.beamRowToIcebergRecord;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,17 +36,14 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.SerializableTable;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.WriteResult;
-import org.apache.iceberg.util.PropertyUtil;
 
 /**
  * Stage 3 of the CDC sink: consumes each complete sorted {@code (destination, shard, window)} group
@@ -124,11 +122,8 @@ final class WriteDeltas
 
       FileFormat dataFormat = RecordDeltaTaskWriter.dataFileFormat(table);
       FileFormat deleteFormat = RecordDeltaTaskWriter.deleteFileFormat(table, dataFormat);
-      long targetFileSize =
-          PropertyUtil.propertyAsLong(
-              table.properties(),
-              TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
-              TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
+      long targetDataFileSize = RecordDeltaTaskWriter.targetDataFileSize(table);
+      long targetDeleteFileSize = RecordDeltaTaskWriter.targetDeleteFileSize(table);
 
       OutputFileFactory fileFactory =
           OutputFileFactory.builderFor(table, shardId, /* taskId= */ 0)
@@ -143,7 +138,8 @@ final class WriteDeltas
               spec,
               dest.equalityFieldIds(),
               config.getUpsert(),
-              targetFileSize,
+              targetDataFileSize,
+              targetDeleteFileSize,
               fileFactory,
               dataFormat,
               deleteFormat);

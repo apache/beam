@@ -113,3 +113,6 @@ branch_repo = "apache/beam/blob/master"
 # Site ID on the ASF-hosted Matomo instance (https://privacy.apache.org/matomo/),
 # used for cookieless page analytics. Leave empty to disable page analytics.
 matomoSiteId = "19"
+# Link preview image for social sites. A page can set its own with `images`
+# in front matter.
+images = ["images/beam_social_card.png"]
