@@ -39,8 +39,6 @@ those generated rows in the table.
 
 import logging
 import struct
-from collections.abc import Mapping
-from collections.abc import Sequence
 
 from google.protobuf import text_format
 
@@ -401,11 +399,10 @@ class ReadFromBigtable(PTransform):
     self._table_id = table_id
     self._instance_id = instance_id
     self._project_id = project_id
-    self._row_filter = self._normalize_row_filter(row_filter)
-    self._app_profile_id = self._validate_app_profile_id(app_profile_id)
-    self._key_ranges = self._normalize_key_ranges(key_ranges)
-    self._max_buffer_element_count = self._validate_max_buffer_element_count(
-        max_buffer_element_count)
+    self._row_filter = self._convert_row_filter(row_filter)
+    self._app_profile_id = app_profile_id
+    self._key_ranges = key_ranges
+    self._max_buffer_element_count = max_buffer_element_count
     self._expansion_service = (
         expansion_service or BeamJarExpansionService(
             'sdks:java:io:google-cloud-platform:expansion-service:build'))
@@ -413,13 +410,7 @@ class ReadFromBigtable(PTransform):
         self._expansion_service, self.URN)
 
   @staticmethod
-  def _normalize_row_filter(row_filter):
-    if row_filter is None:
-      return None
-    if isinstance(row_filter, str):
-      if not row_filter.strip():
-        raise ValueError('row_filter must not be empty when specified.')
-      return row_filter
+  def _convert_row_filter(row_filter):
     if RowFilter is not None and isinstance(row_filter, RowFilter):
       # Prefer _to_pb() when available because google-cloud-bigtable >= 2.44.0
       # deprecates public to_pb().
@@ -427,92 +418,8 @@ class ReadFromBigtable(PTransform):
           row_filter._to_pb()
           if hasattr(row_filter, '_to_pb') else row_filter.to_pb())
       raw_pb = pb._pb if hasattr(pb, '_pb') else pb
-      text = text_format.MessageToString(raw_pb).strip()
-      if not text:
-        raise ValueError('row_filter did not specify any filter.')
-      return text
-    raise TypeError(
-        'row_filter must be a text-format RowFilter string or a '
-        f'google.cloud.bigtable.row_filters.RowFilter, got '
-        f'{type(row_filter).__name__}.')
-
-  @staticmethod
-  def _validate_app_profile_id(app_profile_id):
-    if app_profile_id is None:
-      return None
-    if not isinstance(app_profile_id, str):
-      raise TypeError(
-          'app_profile_id must be a str, got '
-          f'{type(app_profile_id).__name__}.')
-    if not app_profile_id.strip():
-      raise ValueError('app_profile_id must not be empty when specified.')
-    return app_profile_id
-
-  @staticmethod
-  def _normalize_key_ranges(key_ranges):
-    if key_ranges is None:
-      return None
-    if isinstance(
-        key_ranges,
-        (str, bytes, bytearray)) or not isinstance(key_ranges, Sequence):
-      raise TypeError(
-          'key_ranges must be a sequence of dicts with optional start_key and '
-          f'end_key strings, got {type(key_ranges).__name__}.')
-    if len(key_ranges) == 0:
-      raise ValueError('key_ranges must not be empty when specified.')
-    allowed_keys = {'start_key', 'end_key'}
-    normalized = []
-    byte_ranges = []
-    for i, key_range in enumerate(key_ranges):
-      if not isinstance(key_range, Mapping):
-        raise TypeError(
-            f'key_ranges[{i}] must be a dict, got '
-            f'{type(key_range).__name__}.')
-      unknown_keys = set(key_range.keys()) - allowed_keys
-      if unknown_keys:
-        raise ValueError(
-            f'key_ranges[{i}] contains unknown keys: {sorted(unknown_keys)}. '
-            f'Allowed keys: {sorted(allowed_keys)}.')
-      entry = {}
-      for bound in ('start_key', 'end_key'):
-        if bound in key_range:
-          val = key_range[bound]
-          if val is not None and not isinstance(val, str):
-            raise TypeError(
-                f'key_ranges[{i}][{bound!r}] must be a str or None, got '
-                f'{type(val).__name__}.')
-          entry[bound] = val
-      start_bytes = (entry.get('start_key') or '').encode('utf-8')
-      end_bytes = (entry.get('end_key') or '').encode('utf-8')
-      if end_bytes and start_bytes >= end_bytes:
-        raise ValueError(
-            f'key_ranges[{i}]: start_key ({entry.get("start_key")!r}) must be '
-            f'strictly less than end_key ({entry.get("end_key")!r}) when '
-            'end_key is specified.')
-      byte_ranges.append((start_bytes, end_bytes))
-      normalized.append(entry)
-    byte_ranges.sort(key=lambda r: r[0])
-    for (s1, e1), (s2, e2) in zip(byte_ranges, byte_ranges[1:]):
-      if not e1 or s2 < e1:
-        raise ValueError(
-            f'key_ranges must not overlap, but [{s1!r}, {e1!r}) overlaps '
-            f'[{s2!r}, {e2!r}).')
-    return normalized
-
-  @staticmethod
-  def _validate_max_buffer_element_count(max_buffer_element_count):
-    if max_buffer_element_count is None:
-      return None
-    if isinstance(max_buffer_element_count,
-                  bool) or not isinstance(max_buffer_element_count, int):
-      raise TypeError(
-          'max_buffer_element_count must be an int, got '
-          f'{type(max_buffer_element_count).__name__}.')
-    if max_buffer_element_count <= 0 or max_buffer_element_count > 2**31 - 1:
-      raise ValueError(
-          'max_buffer_element_count must be a positive 32-bit integer, got '
-          f'{max_buffer_element_count}.')
-    return max_buffer_element_count
+      return text_format.MessageToString(raw_pb).strip()
+    return row_filter
 
   def expand(self, input):
     kwargs = {

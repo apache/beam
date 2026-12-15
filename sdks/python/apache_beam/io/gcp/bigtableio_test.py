@@ -173,7 +173,7 @@ class TestReadFromBigtable(unittest.TestCase):
           expansion_service='localhost:12345',
           row_filter='cells_per_column_limit_filter: 1',
           app_profile_id='my-app-profile',
-          key_ranges=(
+          key_ranges=[
               {
                   'start_key': 'a', 'end_key': 'm'
               },
@@ -183,7 +183,7 @@ class TestReadFromBigtable(unittest.TestCase):
               {
                   'start_key': None, 'end_key': '0'
               },
-          ),
+          ],
           max_buffer_element_count=100)
 
     captured = self._expand_and_capture_kwargs(transform)
@@ -231,83 +231,6 @@ class TestReadFromBigtable(unittest.TestCase):
     self.assertIsInstance(filter_text, str)
     self.assertIn('family_name_regex_filter: "cf1"', filter_text)
     self.assertIn('cells_per_column_limit_filter: 2', filter_text)
-
-  def test_invalid_row_filter_rejected_before_discovery(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config') as mock_discover:
-      for bad_value in ['', '   ']:
-        with self.assertRaises(ValueError):
-          bigtableio.ReadFromBigtable(
-              'p', 'i', 't', expansion_service='addr', row_filter=bad_value)
-      for bad_type in [123, ['filter'], {'cells_per_column_limit_filter': 1}]:
-        with self.assertRaises(TypeError):
-          bigtableio.ReadFromBigtable(
-              'p', 'i', 't', expansion_service='addr', row_filter=bad_type)
-      mock_discover.assert_not_called()
-
-  def test_invalid_app_profile_id_rejected_before_discovery(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config') as mock_discover:
-      for bad_value in ['', '   ']:
-        with self.assertRaises(ValueError):
-          bigtableio.ReadFromBigtable(
-              'p', 'i', 't', expansion_service='addr', app_profile_id=bad_value)
-      with self.assertRaises(TypeError):
-        bigtableio.ReadFromBigtable(
-            'p', 'i', 't', expansion_service='addr', app_profile_id=123)
-      mock_discover.assert_not_called()
-
-  def test_invalid_key_ranges_rejected_before_discovery(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config') as mock_discover:
-      for bad_value in [
-          [],
-          [{'start': 'a'}],
-          [{'start_key': 'a', 'extra': 1}],
-          [{'start_key': 'z', 'end_key': 'a'}],
-          [{'start_key': 'a', 'end_key': 'a'}],
-          [{'start_key': 'a', 'end_key': 'd'}, {'start_key': 'c',
-                                                'end_key': 'f'}],
-          [{'start_key': 'c', 'end_key': 'f'}, {'start_key': 'a',
-                                                'end_key': 'd'}],
-          [{'start_key': 'a'}, {'start_key': 'b', 'end_key': 'c'}],
-          [{'start_key': 'a', 'end_key': 'b'}, {'start_key': 'a',
-                                                'end_key': 'b'}],
-      ]:
-        with self.assertRaises(ValueError):
-          bigtableio.ReadFromBigtable(
-              'p', 'i', 't', expansion_service='addr', key_ranges=bad_value)
-      for bad_type in ['abc',
-                       b'abc',
-                       bytearray(b'abc'),
-                       bytearray(b''),
-                       123, [None], ['a'], [{'start_key': 123}],
-                       [{'end_key': b'z'}]]:
-        with self.assertRaises(TypeError):
-          bigtableio.ReadFromBigtable(
-              'p', 'i', 't', expansion_service='addr', key_ranges=bad_type)
-      mock_discover.assert_not_called()
-
-  def test_invalid_max_buffer_element_count_rejected_before_discovery(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config') as mock_discover:
-      for bad_value in [0, -1, -100, 2**31]:
-        with self.assertRaises(ValueError):
-          bigtableio.ReadFromBigtable(
-              'p',
-              'i',
-              't',
-              expansion_service='addr',
-              max_buffer_element_count=bad_value)
-      for bad_type in [True, False, '10', 1.5]:
-        with self.assertRaises(TypeError):
-          bigtableio.ReadFromBigtable(
-              'p',
-              'i',
-              't',
-              expansion_service='addr',
-              max_buffer_element_count=bad_type)
-      mock_discover.assert_not_called()
 
 
 @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')
