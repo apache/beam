@@ -64,7 +64,7 @@ public class Geography implements Schema.LogicalType<byte[], byte[]> {
   private Geography(String crs, EdgeAlgorithm algorithm) {
     checkArgument(!Strings.isNullOrEmpty(crs), "A geography's CRS can't be null or empty.");
     this.crs = crs;
-    this.algorithm = algorithm;
+    this.algorithm = checkArgumentNotNull(algorithm, "A geography's edge algorithm can't be null.");
     this.argument =
         Row.withSchema(ARGUMENT_SCHEMA)
             .addValues(crs, algorithm.name().toLowerCase(Locale.ROOT))

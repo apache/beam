@@ -599,6 +599,7 @@ public class LogicalTypesTest {
         FieldType.logicalType(Geometry.of()), FieldType.logicalType(Geometry.of("ogc:crs84")));
     assertThrows(IllegalArgumentException.class, () -> Geometry.of(""));
     assertThrows(IllegalArgumentException.class, () -> Geography.of(""));
+    assertThrows(IllegalArgumentException.class, () -> Geography.of("OGC:CRS84", null));
     assertEquals("a,b", Geography.of("a,b").getCrs());
 
     // a geography's edge algorithm is part of its type, and spherical by default
