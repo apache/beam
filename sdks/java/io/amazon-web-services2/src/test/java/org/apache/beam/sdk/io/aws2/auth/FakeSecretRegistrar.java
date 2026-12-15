@@ -18,12 +18,12 @@
 package org.apache.beam.sdk.io.aws2.auth;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.util.Secret;
 import org.apache.beam.sdk.util.SecretRegistrar;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 /**
  * Test {@link SecretRegistrar} registering {@code FakeAwsTestSecretManager}. A spec {@code
