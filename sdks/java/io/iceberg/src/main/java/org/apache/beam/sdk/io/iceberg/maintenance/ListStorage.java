@@ -186,7 +186,7 @@ class ListStorage extends PTransform<PCollection<ListingDescriptor>, PCollection
     }
 
     Table table(ListingDescriptor descriptor) {
-      return TableCache.get(catalogConfig, descriptor.getTableIdentifier());
+      return TableCache.getAndRefreshIfStale(catalogConfig, descriptor.getTableIdentifier());
     }
 
     Configuration hadoopConf() {
