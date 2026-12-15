@@ -145,6 +145,9 @@ import org.joda.time.Duration;
  *     <td> SqlTypes.TIME </td> <td> TIME </td>
  *   </tr>
  *   <tr>
+ *     <td> NullType </td> <td> UNKNOWN </td>
+ *   </tr>
+ *   <tr>
  *     <td> ITERABLE </td> <td> LIST </td>
  *   </tr>
  *   <tr>
@@ -158,7 +161,8 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime} and {@code Timestamp} are Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp} and {@code NullType} are
+ * Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *
@@ -189,6 +193,10 @@ import org.joda.time.Duration;
  * DateTime.NANOS} for {@code timestamp_ns} and {@code Timestamp.NANOS} for {@code timestamptz_ns}.
  * With {@code --updateCompatibilityVersion} below 2.76.0, {@code timestamptz} reads as {@code
  * DATETIME}.
+ *
+ * <p>Optional list elements and map values read as nullable Beam types. With {@code
+ * --updateCompatibilityVersion} below 2.80.0 they read as non-nullable types, and a null element or
+ * value fails the read.
  *
  * <h2>Writing to Tables</h2>
  *

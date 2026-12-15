@@ -516,6 +516,29 @@ public class PackageUtilTest {
   }
 
   @Test
+  public void testPackageUploadRetriesTransientAlreadyStagedIOException() throws Exception {
+    File tmpFile = makeFileWithContents("file.txt", "This is a test!");
+    when(mockGcsUtil.getObjects(anyList()))
+        .thenThrow(new IOException("Read timed out"))
+        .thenReturn(
+            ImmutableList.of(
+                StorageObjectOrIOException.create(
+                    createStorageObject(STAGING_PATH, tmpFile.length()))));
+
+    try (PackageUtil directPackageUtil =
+        PackageUtil.withExecutorService(MoreExecutors.newDirectExecutorService())) {
+      directPackageUtil.stageClasspathElements(
+          ImmutableList.of(makeStagedFile(tmpFile.getAbsolutePath())),
+          STAGING_PATH,
+          fastNanoClockAndSleeper::sleep,
+          createOptions);
+    } finally {
+      verify(mockGcsUtil, times(2)).getObjects(anyList());
+      verifyNoMoreInteractions(mockGcsUtil);
+    }
+  }
+
+  @Test
   public void testPackageUploadIsNotSkippedWhenSizesAreDifferent() throws Exception {
     Pipe pipe = Pipe.open();
     File tmpDirectory = tmpFolder.newFolder("folder");

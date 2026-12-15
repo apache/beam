@@ -17,19 +17,19 @@
  */
 package org.apache.beam.sdk.schemas.logicaltypes;
 
-import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.collect.BiMap;
 import com.google.common.collect.ImmutableBiMap;
+import com.google.common.collect.ImmutableMap;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType.Value;
@@ -37,17 +37,97 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** This {@link LogicalType} represent an enumeration over a fixed set of values. */
 public class EnumerationType implements LogicalType<Value, Integer> {
+  // Preserves Java serialization compatibility with instances serialized before this class had a
+  // static initializer.
+  private static final long serialVersionUID = -3257607844867503300L;
+
   public static final String IDENTIFIER = "Enum";
+  private static final int MAX_DENSE_ENUM_VALUE = 256;
+  private static final FieldType ARGUMENT_TYPE = FieldType.map(FieldType.STRING, FieldType.INT32);
+
   final BiMap<String, Integer> enumValues;
   final List<String> values;
 
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient @Nullable LookupCache lookupCache;
+
+  private static final class LookupCache {
+    final @Nullable ImmutableMap<String, Value> nameToValue;
+    final @Nullable Value @Nullable [] denseValues;
+    final @Nullable String @Nullable [] denseNames;
+    final int @Nullable [] sparseIds;
+    final Value @Nullable [] sparseValues;
+
+    LookupCache(BiMap<String, Integer> enumValues, List<String> sortedNames) {
+      int min = Integer.MAX_VALUE;
+      int max = Integer.MIN_VALUE;
+      for (Integer v : enumValues.values()) {
+        int iv = v;
+        if (iv < min) {
+          min = iv;
+        }
+        if (iv > max) {
+          max = iv;
+        }
+      }
+      boolean useDense =
+          !enumValues.isEmpty()
+              && min >= 0
+              && max <= MAX_DENSE_ENUM_VALUE
+              && max <= Math.max(enumValues.size() * 2, 64);
+      if (useDense) {
+        @Nullable Value[] dVals = new @Nullable Value[max + 1];
+        @Nullable String[] dNames = new @Nullable String[max + 1];
+        for (Entry<String, Integer> entry : enumValues.entrySet()) {
+          int id = entry.getValue();
+          dVals[id] = new Value(id);
+          dNames[id] = entry.getKey();
+        }
+        this.nameToValue = null;
+        this.denseValues = dVals;
+        this.denseNames = dNames;
+        this.sparseIds = null;
+        this.sparseValues = null;
+      } else {
+        int size = sortedNames.size();
+        int[] sIds = new int[size];
+        Value[] sVals = new Value[size];
+        ImmutableMap.Builder<String, Value> byName = ImmutableMap.builderWithExpectedSize(size);
+        for (int i = 0; i < size; i++) {
+          String name = sortedNames.get(i);
+          int id = checkStateNotNull(enumValues.get(name));
+          Value cached = new Value(id);
+          byName.put(name, cached);
+          sIds[i] = id;
+          sVals[i] = cached;
+        }
+        this.nameToValue = byName.build();
+        this.denseValues = null;
+        this.denseNames = null;
+        this.sparseIds = sIds;
+        this.sparseValues = sVals;
+      }
+    }
+  }
+
+  private LookupCache getLookupCache() {
+    LookupCache cache = lookupCache;
+    if (cache == null) {
+      cache = new LookupCache(enumValues, values);
+      lookupCache = cache;
+    }
+    return cache;
+  }
+
   private EnumerationType(Map<String, Integer> enumValues) {
     this.enumValues = ImmutableBiMap.copyOf(enumValues);
-    values =
-        enumValues.entrySet().stream()
-            .sorted(Comparator.comparingInt(e -> e.getValue()))
-            .map(Entry::getKey)
-            .collect(Collectors.toList());
+    List<Entry<String, Integer>> sorted = new ArrayList<>(this.enumValues.entrySet());
+    sorted.sort(Comparator.comparingInt(Entry::getValue));
+    List<String> sortedNames = new ArrayList<>(sorted.size());
+    for (int i = 0, n = sorted.size(); i < n; i++) {
+      sortedNames.add(sorted.get(i).getKey());
+    }
+    this.values = sortedNames;
   }
 
   /** Create an enumeration type over a set of String->Integer values. */
@@ -60,10 +140,12 @@ public class EnumerationType implements LogicalType<Value, Integer> {
    * automatically chosen.
    */
   public static EnumerationType create(List<String> enumValues) {
-    return new EnumerationType(
-        IntStream.range(0, enumValues.size())
-            .boxed()
-            .collect(Collectors.toMap(i -> enumValues.get(i), i -> i)));
+    ImmutableBiMap.Builder<String, Integer> builder =
+        ImmutableBiMap.builderWithExpectedSize(enumValues.size());
+    for (int i = 0, n = enumValues.size(); i < n; i++) {
+      builder.put(enumValues.get(i), i);
+    }
+    return new EnumerationType(builder.build());
   }
 
   /**
@@ -76,13 +158,46 @@ public class EnumerationType implements LogicalType<Value, Integer> {
 
   /** Return an {@link Value} corresponding to one of the enumeration strings. */
   public Value valueOf(String stringValue) {
-    return new Value(
-        checkArgumentNotNull(
-            enumValues.get(stringValue), "Unknown enumeration value {}", stringValue));
+    LookupCache cache = getLookupCache();
+    @Nullable Value @Nullable [] dense = cache.denseValues;
+    if (dense != null) {
+      Integer id = enumValues.get(stringValue);
+      if (id != null) {
+        Value cached = dense[id];
+        if (cached != null) {
+          return cached;
+        }
+      }
+      throw unknownEnumValue(stringValue);
+    }
+    Value value = checkStateNotNull(cache.nameToValue).get(stringValue);
+    if (value == null) {
+      throw unknownEnumValue(stringValue);
+    }
+    return value;
+  }
+
+  private static IllegalArgumentException unknownEnumValue(@Nullable Object value) {
+    return new IllegalArgumentException(String.format("Unknown enumeration value %s", value));
   }
 
   /** Return an {@link Value} corresponding to one of the enumeration integer values. */
   public Value valueOf(int value) {
+    LookupCache cache = getLookupCache();
+    @Nullable Value @Nullable [] dense = cache.denseValues;
+    if (dense != null) {
+      if (value >= 0 && value < dense.length) {
+        Value cached = dense[value];
+        if (cached != null) {
+          return cached;
+        }
+      }
+    } else {
+      int idx = Arrays.binarySearch(checkStateNotNull(cache.sparseIds), value);
+      if (idx >= 0) {
+        return checkStateNotNull(cache.sparseValues)[idx];
+      }
+    }
     return new Value(value);
   }
 
@@ -93,7 +208,7 @@ public class EnumerationType implements LogicalType<Value, Integer> {
 
   @Override
   public FieldType getArgumentType() {
-    return FieldType.map(FieldType.STRING, FieldType.INT32);
+    return ARGUMENT_TYPE;
   }
 
   @Override
@@ -121,7 +236,13 @@ public class EnumerationType implements LogicalType<Value, Integer> {
   }
 
   public @Nullable String getEnumName(int number) {
-    return enumValues.inverse().get(number);
+    LookupCache cache = getLookupCache();
+    @Nullable String @Nullable [] dense = cache.denseNames;
+    if (dense != null) {
+      return (number >= 0 && number < dense.length) ? dense[number] : null;
+    }
+    int idx = Arrays.binarySearch(checkStateNotNull(cache.sparseIds), number);
+    return idx >= 0 ? values.get(idx) : null;
   }
 
   public @Nullable Integer getEnumValue(String enumName) {
@@ -133,10 +254,11 @@ public class EnumerationType implements LogicalType<Value, Integer> {
   }
 
   public String toString(EnumerationType.Value value) {
-    return checkArgumentNotNull(
-        enumValues.inverse().get(value.getValue()),
-        "Unknown enumeration value {}",
-        value.getValue());
+    String name = getEnumName(value.getValue());
+    if (name == null) {
+      throw unknownEnumValue(value.getValue());
+    }
+    return name;
   }
 
   @Override
@@ -173,7 +295,7 @@ public class EnumerationType implements LogicalType<Value, Integer> {
 
     @Override
     public int hashCode() {
-      return Objects.hash(value);
+      return 31 + value;
     }
 
     @Override
