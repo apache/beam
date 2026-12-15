@@ -488,7 +488,10 @@ public class IcebergIOReadTest {
     testPipeline.run();
   }
 
-  /** A projected read applies deletes on the row position, 'id' and nested 'metadata.source'. */
+  /**
+   * A projected read applies deletes on the row position, nested 'metadata.source' and 'id', which
+   * is dropped after the deletes are written.
+   */
   @Test
   public void testScanWithMergeOnReadDeletes() throws Exception {
     assumeFalse(useIncrementalScan);
@@ -561,6 +564,7 @@ public class IcebergIOReadTest {
         .addDeletes(equalityDeletes.toDeleteFile())
         .addDeletes(nestedDeletes.toDeleteFile())
         .commit();
+    table.updateSchema().deleteColumn("id").commit();
 
     IcebergIO.ReadRows read =
         IcebergIO.readRows(catalogConfig())

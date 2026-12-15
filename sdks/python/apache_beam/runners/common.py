@@ -909,6 +909,7 @@ class PerWindowInvoker(DoFnInvoker):
           self.restriction = None
           self.watermark_estimator_state = None
           self.current_window_index = None
+          self.stop_window_index = None
           self.threadsafe_restriction_tracker = None
           self.threadsafe_watermark_estimator = None
       return residuals
@@ -963,7 +964,7 @@ class PerWindowInvoker(DoFnInvoker):
     watermark_estimator = self.invoke_create_watermark_estimator(
         self.watermark_estimator_state)
     with self.splitting_lock:
-      if window_index:
+      if window_index is not None:
         self.current_window_index = window_index
         if window_index == 0:
           self.stop_window_index = len(windowed_value.windows)
@@ -1216,7 +1217,7 @@ class PerWindowInvoker(DoFnInvoker):
     """
     def compute_whole_window_split(to_index, from_index):
       restriction_size = restriction_provider.restriction_size(
-          windowed_value, restriction)
+          windowed_value.value, restriction)
       if restriction_size < 0:
         raise ValueError(
             'Expected size >= 0 but received %s.' % restriction_size)
@@ -1404,7 +1405,7 @@ class PerWindowInvoker(DoFnInvoker):
       return None
 
     progress = threadsafe_restriction_tracker.current_progress()
-    if not current_window_index or not progress:
+    if current_window_index is None or not progress:
       return progress
 
     # stop_window_index should always be set if current_window_index is set,
