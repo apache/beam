@@ -595,7 +595,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
         .build();
   }
 
-  private static String prefix(String table, String runId) {
+  static String prefix(String table, String runId) {
     return table + " run " + runId + ": ";
   }
 
