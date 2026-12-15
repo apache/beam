@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.apache.beam.sdk.io.iceberg.TestFixtures.SCHEMA;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
@@ -560,6 +561,7 @@ public class PlanRewriteFnTest {
     assertEquals(files, paths.size());
 
     RewriteResult count = planned.count;
+    assertEquals(count.getTable(), checkStateNotNull(planned.spec).getTableIdentifierString());
     assertEquals(-1, count.getGroupIndex());
     assertEquals(planned.chunks.size(), count.getChunkCount());
     assertEquals(files, count.getPlannedFileCount());

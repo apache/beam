@@ -290,7 +290,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
           LongMath.divide(estimate, heap, RoundingMode.CEILING));
     }
     return new Planned(
-        SerializableTableSpec.fromTable(copy),
+        SerializableTableSpec.fromTable(table, copy),
         chunks,
         count(table, runId, chunks.size(), plannedFileCount, startingSnapshotId));
   }
