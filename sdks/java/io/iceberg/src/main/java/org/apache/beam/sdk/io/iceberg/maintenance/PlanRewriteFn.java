@@ -350,7 +350,6 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     }
     Schema writeSchema =
         formatVersion >= 3 ? MetadataColumns.schemaWithRowLineage(planSchema) : planSchema;
-    Set<Integer> writeFieldIds = TypeUtil.getProjectedIds(writeSchema);
     Function<Integer, Types.NestedField> fieldLookup = ReadUtils.fieldLookup(table);
     Set<String> dataFiles = new HashSet<>();
     Set<String> equalityDeletes = new HashSet<>();
@@ -372,7 +371,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
             continue;
           }
           for (int id : delete.equalityFieldIds()) {
-            if (writeFieldIds.contains(id)) {
+            if (writeSchema.asStruct().field(id) != null) {
               continue;
             }
             try {
@@ -384,7 +383,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
                       + delete.location()
                       + " deletes on field id "
                       + id
-                      + ", which no schema of the table holds as a top-level column. "
+                      + ", which no schema of the table holds as a top-level column. Iceberg"
+                      + " can apply equality deletes on a nested field to the wrong rows, and a"
+                      + " rewrite would make that permanent. "
                       + FILTER_HINT,
                   e);
             }
