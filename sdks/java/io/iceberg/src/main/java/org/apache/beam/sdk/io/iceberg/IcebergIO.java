@@ -30,6 +30,7 @@ import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.Read;
 import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
 import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
+import org.apache.beam.sdk.io.iceberg.maintenance.ExpireSnapshots;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -435,6 +436,27 @@ public class IcebergIO {
    */
   public static WriteCdcRows writeCdcRows(IcebergCatalogConfig catalog) {
     return WriteCdcRows.of(catalog);
+  }
+
+  /**
+   * Returns an {@link ExpireSnapshots} transform, which expires old snapshots from the tables named
+   * by a bounded {@code PCollection<String>} of table identifiers and deletes the files that only
+   * the expired snapshots referenced, as Iceberg's Spark {@code ExpireSnapshots} action does.
+   *
+   * <pre>{@code
+   * PCollection<KV<String, ExpireSnapshotsResult>> results =
+   *     pipeline
+   *         .apply(Create.of("db.events"))
+   *         .apply(
+   *             IcebergIO.expireSnapshots(catalogConfig)
+   *                 .expireOlderThan(Instant.parse("2026-12-01T00:00:00Z"))
+   *                 .retainLast(10));
+   * }</pre>
+   *
+   * <p>See {@link ExpireSnapshots} for the options and failure semantics.
+   */
+  public static ExpireSnapshots expireSnapshots(IcebergCatalogConfig catalogConfig) {
+    return ExpireSnapshots.of(catalogConfig);
   }
 
   @AutoValue
