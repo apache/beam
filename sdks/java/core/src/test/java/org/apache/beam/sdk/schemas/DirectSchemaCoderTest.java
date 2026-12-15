@@ -61,6 +61,7 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.coders.RowCoderGenerator;
 import org.apache.beam.sdk.coders.RowWireCodec;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
@@ -1295,7 +1296,7 @@ public class DirectSchemaCoderTest {
     }
     assertEquals(allNullDirect.length, observeSize(coder64, allNull));
 
-    // 2. 65-field POJO: exceeds MAX_DIRECT_FIELDS (64), must fall back cleanly to RowCoder.
+    // 2. 65-field POJO: uses the chunked DirectSchemaCoder path (>64..512 fields).
     Class<?> pojo65Class =
         generateNullableStringPojoClass(
             DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo65Test", 65);
@@ -1305,7 +1306,7 @@ public class DirectSchemaCoderTest {
     SchemaCoder coder65 =
         SchemaCoder.of(
             schema65, td65, provider.toRowFunction(td65), provider.fromRowFunction(td65));
-    assertFalse("Expected fallback to RowCoder for 65-field POJO", coder65.hasDirectCoder());
+    assertTrue("Expected chunked DirectSchemaCoder for 65-field POJO", coder65.hasDirectCoder());
 
     Object instance65 = pojo65Class.getDeclaredConstructor().newInstance();
     Field f64 = pojo65Class.getField("f64");
@@ -1407,5 +1408,2164 @@ public class DirectSchemaCoderTest {
             provider.new ToRowWithValueGetters<>(enumSchema, enumTd),
             provider.fromRowFunction(enumTd));
     assertNull("Package-private enum type in different ClassLoader must fall back", directEnum);
+  }
+
+  /**
+   * 140-field POJO exercising both chunked DirectSchemaCoder (>64) and chunked POJOUtils (>128).
+   */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class Wide140Pojo {
+    public int i00, i01, i02, i03, i04, i05, i06, i07, i08, i09;
+    public int i10, i11, i12, i13, i14, i15, i16, i17, i18, i19;
+    public int i20, i21, i22, i23, i24, i25, i26, i27, i28, i29;
+    public int i30, i31, i32, i33, i34;
+    public long l00, l01, l02, l03, l04, l05, l06, l07, l08, l09;
+    public long l10, l11, l12, l13, l14, l15, l16, l17, l18, l19;
+    public long l20, l21, l22, l23, l24, l25, l26, l27, l28, l29;
+    public long l30, l31, l32, l33, l34;
+    public double d00, d01, d02, d03, d04, d05, d06, d07, d08, d09;
+    public double d10, d11, d12, d13, d14, d15, d16, d17, d18, d19;
+    public double d20, d21, d22, d23, d24, d25, d26, d27, d28, d29;
+    public double d30, d31, d32, d33, d34;
+    public @Nullable String s00, s01, s02, s03, s04, s05, s06, s07, s08, s09;
+    public @Nullable String s10, s11, s12, s13, s14, s15, s16, s17, s18, s19;
+    public @Nullable String s20, s21, s22, s23, s24, s25, s26, s27, s28, s29;
+    public @Nullable String s30, s31, s32, s33, s34;
+
+    public Wide140Pojo() {
+      // Non-null default to verify chunked decode explicitly overwrites defaulted fields with null.
+      this.s01 = "default-non-null";
+      this.s34 = "default-tail";
+    }
+
+    static Wide140Pojo sample(boolean sparseNulls) {
+      Wide140Pojo p = new Wide140Pojo();
+      p.i00 = 1;
+      p.i17 = 17;
+      p.i34 = 34;
+      p.l00 = 100L;
+      p.l17 = 1700L;
+      p.l34 = 3400L;
+      p.d00 = 0.5;
+      p.d17 = 17.5;
+      p.d34 = 34.5;
+      p.s00 = "first";
+      p.s01 = sparseNulls ? null : "second";
+      p.s17 = "mid-café";
+      p.s20 = sparseNulls ? null : "twenty";
+      p.s33 = "thirty-three";
+      p.s34 = sparseNulls ? null : "last";
+      return p;
+    }
+  }
+
+  @Test
+  public void testChunkedDirectSchemaCoderAndChunkedPojoCreator140Fields() throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<Wide140Pojo> coder = registry.getSchemaCoder(Wide140Pojo.class);
+    assertEquals(140, coder.getSchema().getFieldCount());
+    assertTrue("Expected chunked DirectSchemaCoder for Wide140Pojo", coder.hasDirectCoder());
+
+    RowCoder rowCoder = RowCoder.of(coder.getSchema());
+    for (boolean sparseNulls : new boolean[] {false, true}) {
+      Wide140Pojo sample = Wide140Pojo.sample(sparseNulls);
+      byte[] directBytes = encode(coder, sample);
+      Row asRow = coder.getToRowFunction().apply(sample);
+      byte[] rowBytes = encode(rowCoder, asRow);
+      assertArrayEquals(rowBytes, directBytes);
+
+      assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
+      assertEquals(directBytes.length, observeSize(coder, sample));
+
+      Wide140Pojo decodedDirect = coder.decode(new ByteArrayInputStream(directBytes));
+      assertEquals(asRow, coder.getToRowFunction().apply(decodedDirect));
+
+      // Also exercise chunked POJOUtils.SetFieldCreateInstruction (>128 fields) via
+      // fromRowFunction.
+      Row decodedRow = rowCoder.decode(new ByteArrayInputStream(rowBytes));
+      Wide140Pojo fromRow = coder.getFromRowFunction().apply(decodedRow);
+      assertEquals(asRow, coder.getToRowFunction().apply(fromRow));
+    }
+  }
+
+  /**
+   * 68-field JavaBean exercising chunked DirectSchemaCoder (>64 fields, 3 chunks) with nullable
+   * getters, non-null constructor defaults, fluent setters, and single-evaluation getter tracking.
+   */
+  @DefaultSchema(JavaBeanSchema.class)
+  public static class Wide68Bean {
+    private final int[] iv = new int[34];
+    private final @Nullable String[] sv = new String[34];
+    final transient int[] strGetterCounts = new int[34];
+
+    public Wide68Bean() {
+      sv[1] = "default-s01";
+      sv[33] = "default-s33";
+    }
+
+    private @Nullable String readStr(int idx) {
+      strGetterCounts[idx]++;
+      return sv[idx];
+    }
+
+    void resetGetterCounts() {
+      Arrays.fill(strGetterCounts, 0);
+    }
+
+    static Wide68Bean sample(boolean sparseNulls) {
+      Wide68Bean b = new Wide68Bean();
+      for (int i = 0; i < 34; i++) {
+        b.iv[i] = 100 + i;
+        b.sv[i] = (sparseNulls && (i == 1 || i == 17 || i == 33)) ? null : ("str-" + i);
+      }
+      return b;
+    }
+
+    public int getI00() {
+      return iv[0];
+    }
+
+    public void setI00(int v) {
+      iv[0] = v;
+    }
+
+    public int getI01() {
+      return iv[1];
+    }
+
+    public void setI01(int v) {
+      iv[1] = v;
+    }
+
+    public int getI02() {
+      return iv[2];
+    }
+
+    public void setI02(int v) {
+      iv[2] = v;
+    }
+
+    public int getI03() {
+      return iv[3];
+    }
+
+    public void setI03(int v) {
+      iv[3] = v;
+    }
+
+    public int getI04() {
+      return iv[4];
+    }
+
+    public void setI04(int v) {
+      iv[4] = v;
+    }
+
+    public int getI05() {
+      return iv[5];
+    }
+
+    public void setI05(int v) {
+      iv[5] = v;
+    }
+
+    public int getI06() {
+      return iv[6];
+    }
+
+    public void setI06(int v) {
+      iv[6] = v;
+    }
+
+    public int getI07() {
+      return iv[7];
+    }
+
+    public void setI07(int v) {
+      iv[7] = v;
+    }
+
+    public int getI08() {
+      return iv[8];
+    }
+
+    public void setI08(int v) {
+      iv[8] = v;
+    }
+
+    public int getI09() {
+      return iv[9];
+    }
+
+    public void setI09(int v) {
+      iv[9] = v;
+    }
+
+    public int getI10() {
+      return iv[10];
+    }
+
+    public void setI10(int v) {
+      iv[10] = v;
+    }
+
+    public int getI11() {
+      return iv[11];
+    }
+
+    public void setI11(int v) {
+      iv[11] = v;
+    }
+
+    public int getI12() {
+      return iv[12];
+    }
+
+    public void setI12(int v) {
+      iv[12] = v;
+    }
+
+    public int getI13() {
+      return iv[13];
+    }
+
+    public void setI13(int v) {
+      iv[13] = v;
+    }
+
+    public int getI14() {
+      return iv[14];
+    }
+
+    public void setI14(int v) {
+      iv[14] = v;
+    }
+
+    public int getI15() {
+      return iv[15];
+    }
+
+    public void setI15(int v) {
+      iv[15] = v;
+    }
+
+    public int getI16() {
+      return iv[16];
+    }
+
+    public void setI16(int v) {
+      iv[16] = v;
+    }
+
+    public int getI17() {
+      return iv[17];
+    }
+
+    public void setI17(int v) {
+      iv[17] = v;
+    }
+
+    public int getI18() {
+      return iv[18];
+    }
+
+    public void setI18(int v) {
+      iv[18] = v;
+    }
+
+    public int getI19() {
+      return iv[19];
+    }
+
+    public void setI19(int v) {
+      iv[19] = v;
+    }
+
+    public int getI20() {
+      return iv[20];
+    }
+
+    public void setI20(int v) {
+      iv[20] = v;
+    }
+
+    public int getI21() {
+      return iv[21];
+    }
+
+    public void setI21(int v) {
+      iv[21] = v;
+    }
+
+    public int getI22() {
+      return iv[22];
+    }
+
+    public void setI22(int v) {
+      iv[22] = v;
+    }
+
+    public int getI23() {
+      return iv[23];
+    }
+
+    public void setI23(int v) {
+      iv[23] = v;
+    }
+
+    public int getI24() {
+      return iv[24];
+    }
+
+    public void setI24(int v) {
+      iv[24] = v;
+    }
+
+    public int getI25() {
+      return iv[25];
+    }
+
+    public void setI25(int v) {
+      iv[25] = v;
+    }
+
+    public int getI26() {
+      return iv[26];
+    }
+
+    public void setI26(int v) {
+      iv[26] = v;
+    }
+
+    public int getI27() {
+      return iv[27];
+    }
+
+    public void setI27(int v) {
+      iv[27] = v;
+    }
+
+    public int getI28() {
+      return iv[28];
+    }
+
+    public void setI28(int v) {
+      iv[28] = v;
+    }
+
+    public int getI29() {
+      return iv[29];
+    }
+
+    public void setI29(int v) {
+      iv[29] = v;
+    }
+
+    public int getI30() {
+      return iv[30];
+    }
+
+    public void setI30(int v) {
+      iv[30] = v;
+    }
+
+    public int getI31() {
+      return iv[31];
+    }
+
+    public void setI31(int v) {
+      iv[31] = v;
+    }
+
+    public int getI32() {
+      return iv[32];
+    }
+
+    public void setI32(int v) {
+      iv[32] = v;
+    }
+
+    public int getI33() {
+      return iv[33];
+    }
+
+    public void setI33(int v) {
+      iv[33] = v;
+    }
+
+    @SuppressWarnings("nullness")
+    public String getS00() {
+      return readStr(0);
+    }
+
+    public void setS00(String v) {
+      sv[0] = v;
+    }
+
+    void clearRequiredS00ForTest() {
+      sv[0] = null;
+    }
+
+    public @Nullable String getS01() {
+      return readStr(1);
+    }
+
+    public Wide68Bean setS01(@Nullable String v) {
+      sv[1] = v;
+      return this;
+    }
+
+    public @Nullable String getS02() {
+      return readStr(2);
+    }
+
+    public void setS02(@Nullable String v) {
+      sv[2] = v;
+    }
+
+    public @Nullable String getS03() {
+      return readStr(3);
+    }
+
+    public void setS03(@Nullable String v) {
+      sv[3] = v;
+    }
+
+    public @Nullable String getS04() {
+      return readStr(4);
+    }
+
+    public void setS04(@Nullable String v) {
+      sv[4] = v;
+    }
+
+    public @Nullable String getS05() {
+      return readStr(5);
+    }
+
+    public void setS05(@Nullable String v) {
+      sv[5] = v;
+    }
+
+    public @Nullable String getS06() {
+      return readStr(6);
+    }
+
+    public void setS06(@Nullable String v) {
+      sv[6] = v;
+    }
+
+    public @Nullable String getS07() {
+      return readStr(7);
+    }
+
+    public void setS07(@Nullable String v) {
+      sv[7] = v;
+    }
+
+    public @Nullable String getS08() {
+      return readStr(8);
+    }
+
+    public void setS08(@Nullable String v) {
+      sv[8] = v;
+    }
+
+    public @Nullable String getS09() {
+      return readStr(9);
+    }
+
+    public void setS09(@Nullable String v) {
+      sv[9] = v;
+    }
+
+    public @Nullable String getS10() {
+      return readStr(10);
+    }
+
+    public void setS10(@Nullable String v) {
+      sv[10] = v;
+    }
+
+    public @Nullable String getS11() {
+      return readStr(11);
+    }
+
+    public void setS11(@Nullable String v) {
+      sv[11] = v;
+    }
+
+    public @Nullable String getS12() {
+      return readStr(12);
+    }
+
+    public void setS12(@Nullable String v) {
+      sv[12] = v;
+    }
+
+    public @Nullable String getS13() {
+      return readStr(13);
+    }
+
+    public void setS13(@Nullable String v) {
+      sv[13] = v;
+    }
+
+    public @Nullable String getS14() {
+      return readStr(14);
+    }
+
+    public void setS14(@Nullable String v) {
+      sv[14] = v;
+    }
+
+    public @Nullable String getS15() {
+      return readStr(15);
+    }
+
+    public void setS15(@Nullable String v) {
+      sv[15] = v;
+    }
+
+    public @Nullable String getS16() {
+      return readStr(16);
+    }
+
+    public void setS16(@Nullable String v) {
+      sv[16] = v;
+    }
+
+    public @Nullable String getS17() {
+      return readStr(17);
+    }
+
+    public void setS17(@Nullable String v) {
+      sv[17] = v;
+    }
+
+    public @Nullable String getS18() {
+      return readStr(18);
+    }
+
+    public void setS18(@Nullable String v) {
+      sv[18] = v;
+    }
+
+    public @Nullable String getS19() {
+      return readStr(19);
+    }
+
+    public void setS19(@Nullable String v) {
+      sv[19] = v;
+    }
+
+    public @Nullable String getS20() {
+      return readStr(20);
+    }
+
+    public void setS20(@Nullable String v) {
+      sv[20] = v;
+    }
+
+    public @Nullable String getS21() {
+      return readStr(21);
+    }
+
+    public void setS21(@Nullable String v) {
+      sv[21] = v;
+    }
+
+    public @Nullable String getS22() {
+      return readStr(22);
+    }
+
+    public void setS22(@Nullable String v) {
+      sv[22] = v;
+    }
+
+    public @Nullable String getS23() {
+      return readStr(23);
+    }
+
+    public void setS23(@Nullable String v) {
+      sv[23] = v;
+    }
+
+    public @Nullable String getS24() {
+      return readStr(24);
+    }
+
+    public void setS24(@Nullable String v) {
+      sv[24] = v;
+    }
+
+    public @Nullable String getS25() {
+      return readStr(25);
+    }
+
+    public void setS25(@Nullable String v) {
+      sv[25] = v;
+    }
+
+    public @Nullable String getS26() {
+      return readStr(26);
+    }
+
+    public void setS26(@Nullable String v) {
+      sv[26] = v;
+    }
+
+    public @Nullable String getS27() {
+      return readStr(27);
+    }
+
+    public void setS27(@Nullable String v) {
+      sv[27] = v;
+    }
+
+    public @Nullable String getS28() {
+      return readStr(28);
+    }
+
+    public void setS28(@Nullable String v) {
+      sv[28] = v;
+    }
+
+    public @Nullable String getS29() {
+      return readStr(29);
+    }
+
+    public void setS29(@Nullable String v) {
+      sv[29] = v;
+    }
+
+    public @Nullable String getS30() {
+      return readStr(30);
+    }
+
+    public void setS30(@Nullable String v) {
+      sv[30] = v;
+    }
+
+    public @Nullable String getS31() {
+      return readStr(31);
+    }
+
+    public void setS31(@Nullable String v) {
+      sv[31] = v;
+    }
+
+    public @Nullable String getS32() {
+      return readStr(32);
+    }
+
+    public void setS32(@Nullable String v) {
+      sv[32] = v;
+    }
+
+    public @Nullable String getS33() {
+      return readStr(33);
+    }
+
+    public Wide68Bean setS33(@Nullable String v) {
+      sv[33] = v;
+      return this;
+    }
+  }
+
+  @Test
+  public void testChunkedDirectSchemaCoderWideJavaBeanEvaluateOnce() throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<Wide68Bean> coder = registry.getSchemaCoder(Wide68Bean.class);
+    assertEquals(68, coder.getSchema().getFieldCount());
+    assertTrue("Expected chunked DirectSchemaCoder for Wide68Bean", coder.hasDirectCoder());
+
+    RowCoder rowCoder = RowCoder.of(coder.getSchema());
+    for (boolean sparseNulls : new boolean[] {false, true}) {
+      Wide68Bean sample = Wide68Bean.sample(sparseNulls);
+      sample.resetGetterCounts();
+      byte[] directBytes = encode(coder, sample);
+      for (int i = 0; i < 34; i++) {
+        assertEquals(
+            "Nullable getter s" + i + " must be evaluated exactly once during chunked encode",
+            1,
+            sample.strGetterCounts[i]);
+      }
+
+      Row asRow = coder.getToRowFunction().apply(sample);
+      byte[] rowBytes = encode(rowCoder, asRow);
+      assertArrayEquals(rowBytes, directBytes);
+
+      assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
+      assertEquals(directBytes.length, observeSize(coder, sample));
+
+      Wide68Bean decoded = coder.decode(new ByteArrayInputStream(directBytes));
+      assertEquals(asRow, coder.getToRowFunction().apply(decoded));
+      if (sparseNulls) {
+        assertNull(decoded.getS01());
+        assertNull(decoded.getS17());
+        assertNull(decoded.getS33());
+      }
+    }
+
+    // Exercise chunk bit-31 null (s29 is field index 63 = chunk 1 bit 31 in alphabetical bean
+    // order)
+    // and Java serialization round-trip of chunked JavaBean SchemaCoder.
+    SchemaCoder<Wide68Bean> cloned = SerializableUtils.clone(coder);
+    assertTrue(cloned.hasDirectCoder());
+    Wide68Bean bit31Null = Wide68Bean.sample(false);
+    bit31Null.setS29(null);
+    bit31Null.resetGetterCounts();
+    byte[] bit31Bytes = encode(cloned, bit31Null);
+    for (int i = 0; i < 34; i++) {
+      assertEquals(1, bit31Null.strGetterCounts[i]);
+    }
+    Wide68Bean decodedBit31 = cloned.decode(new ByteArrayInputStream(bit31Bytes));
+    assertNull(decodedBit31.getS29());
+    assertEquals(
+        cloned.getToRowFunction().apply(bit31Null), cloned.getToRowFunction().apply(decodedBit31));
+
+    // Null in non-nullable reference field s00 must throw RuntimeException in nullScanBeanC* and
+    // ByteSizeChunkImpl (emitThrowNullNonNullable).
+    Wide68Bean missingReq = Wide68Bean.sample(false);
+    missingReq.clearRequiredS00ForTest();
+    RuntimeException encNullEx =
+        assertThrows(RuntimeException.class, () -> encode(coder, missingReq));
+    assertTrue(
+        encNullEx.getMessage() != null
+            && encNullEx.getMessage().contains("Null value set on non-nullable field"));
+    RuntimeException sizeNullEx =
+        assertThrows(RuntimeException.class, () -> observeSize(coder, missingReq));
+    assertTrue(
+        sizeNullEx.getMessage() != null
+            && sizeNullEx.getMessage().contains("Null value set on non-nullable field"));
+  }
+
+  /** 68-field strictly non-nullable JavaBean exercising !nullableHeader && !isPojo chunked code. */
+  @DefaultSchema(JavaBeanSchema.class)
+  public static class Wide68NonNullBean {
+    private int i00, i01, i02, i03, i04, i05, i06, i07, i08, i09;
+    private int i10, i11, i12, i13, i14, i15, i16, i17, i18, i19;
+    private int i20, i21, i22, i23, i24, i25, i26, i27, i28, i29;
+    private int i30, i31, i32, i33;
+    private String s00 = "", s01 = "", s02 = "", s03 = "", s04 = "", s05 = "", s06 = "", s07 = "";
+    private String s08 = "", s09 = "", s10 = "", s11 = "", s12 = "", s13 = "", s14 = "", s15 = "";
+    private String s16 = "", s17 = "", s18 = "", s19 = "", s20 = "", s21 = "", s22 = "", s23 = "";
+    private String s24 = "", s25 = "", s26 = "", s27 = "", s28 = "", s29 = "", s30 = "", s31 = "";
+    private String s32 = "", s33 = "";
+
+    public Wide68NonNullBean() {}
+
+    static Wide68NonNullBean sample() {
+      Wide68NonNullBean b = new Wide68NonNullBean();
+      b.i00 = 1;
+      b.i33 = 34;
+      b.s00 = "first";
+      b.s33 = "last";
+      return b;
+    }
+
+    public int getI00() {
+      return i00;
+    }
+
+    public void setI00(int v) {
+      i00 = v;
+    }
+
+    public int getI01() {
+      return i01;
+    }
+
+    public void setI01(int v) {
+      i01 = v;
+    }
+
+    public int getI02() {
+      return i02;
+    }
+
+    public void setI02(int v) {
+      i02 = v;
+    }
+
+    public int getI03() {
+      return i03;
+    }
+
+    public void setI03(int v) {
+      i03 = v;
+    }
+
+    public int getI04() {
+      return i04;
+    }
+
+    public void setI04(int v) {
+      i04 = v;
+    }
+
+    public int getI05() {
+      return i05;
+    }
+
+    public void setI05(int v) {
+      i05 = v;
+    }
+
+    public int getI06() {
+      return i06;
+    }
+
+    public void setI06(int v) {
+      i06 = v;
+    }
+
+    public int getI07() {
+      return i07;
+    }
+
+    public void setI07(int v) {
+      i07 = v;
+    }
+
+    public int getI08() {
+      return i08;
+    }
+
+    public void setI08(int v) {
+      i08 = v;
+    }
+
+    public int getI09() {
+      return i09;
+    }
+
+    public void setI09(int v) {
+      i09 = v;
+    }
+
+    public int getI10() {
+      return i10;
+    }
+
+    public void setI10(int v) {
+      i10 = v;
+    }
+
+    public int getI11() {
+      return i11;
+    }
+
+    public void setI11(int v) {
+      i11 = v;
+    }
+
+    public int getI12() {
+      return i12;
+    }
+
+    public void setI12(int v) {
+      i12 = v;
+    }
+
+    public int getI13() {
+      return i13;
+    }
+
+    public void setI13(int v) {
+      i13 = v;
+    }
+
+    public int getI14() {
+      return i14;
+    }
+
+    public void setI14(int v) {
+      i14 = v;
+    }
+
+    public int getI15() {
+      return i15;
+    }
+
+    public void setI15(int v) {
+      i15 = v;
+    }
+
+    public int getI16() {
+      return i16;
+    }
+
+    public void setI16(int v) {
+      i16 = v;
+    }
+
+    public int getI17() {
+      return i17;
+    }
+
+    public void setI17(int v) {
+      i17 = v;
+    }
+
+    public int getI18() {
+      return i18;
+    }
+
+    public void setI18(int v) {
+      i18 = v;
+    }
+
+    public int getI19() {
+      return i19;
+    }
+
+    public void setI19(int v) {
+      i19 = v;
+    }
+
+    public int getI20() {
+      return i20;
+    }
+
+    public void setI20(int v) {
+      i20 = v;
+    }
+
+    public int getI21() {
+      return i21;
+    }
+
+    public void setI21(int v) {
+      i21 = v;
+    }
+
+    public int getI22() {
+      return i22;
+    }
+
+    public void setI22(int v) {
+      i22 = v;
+    }
+
+    public int getI23() {
+      return i23;
+    }
+
+    public void setI23(int v) {
+      i23 = v;
+    }
+
+    public int getI24() {
+      return i24;
+    }
+
+    public void setI24(int v) {
+      i24 = v;
+    }
+
+    public int getI25() {
+      return i25;
+    }
+
+    public void setI25(int v) {
+      i25 = v;
+    }
+
+    public int getI26() {
+      return i26;
+    }
+
+    public void setI26(int v) {
+      i26 = v;
+    }
+
+    public int getI27() {
+      return i27;
+    }
+
+    public void setI27(int v) {
+      i27 = v;
+    }
+
+    public int getI28() {
+      return i28;
+    }
+
+    public void setI28(int v) {
+      i28 = v;
+    }
+
+    public int getI29() {
+      return i29;
+    }
+
+    public void setI29(int v) {
+      i29 = v;
+    }
+
+    public int getI30() {
+      return i30;
+    }
+
+    public void setI30(int v) {
+      i30 = v;
+    }
+
+    public int getI31() {
+      return i31;
+    }
+
+    public void setI31(int v) {
+      i31 = v;
+    }
+
+    public int getI32() {
+      return i32;
+    }
+
+    public void setI32(int v) {
+      i32 = v;
+    }
+
+    public int getI33() {
+      return i33;
+    }
+
+    public void setI33(int v) {
+      i33 = v;
+    }
+
+    public String getS00() {
+      return s00;
+    }
+
+    public void setS00(String v) {
+      s00 = v;
+    }
+
+    public String getS01() {
+      return s01;
+    }
+
+    public void setS01(String v) {
+      s01 = v;
+    }
+
+    public String getS02() {
+      return s02;
+    }
+
+    public void setS02(String v) {
+      s02 = v;
+    }
+
+    public String getS03() {
+      return s03;
+    }
+
+    public void setS03(String v) {
+      s03 = v;
+    }
+
+    public String getS04() {
+      return s04;
+    }
+
+    public void setS04(String v) {
+      s04 = v;
+    }
+
+    public String getS05() {
+      return s05;
+    }
+
+    public void setS05(String v) {
+      s05 = v;
+    }
+
+    public String getS06() {
+      return s06;
+    }
+
+    public void setS06(String v) {
+      s06 = v;
+    }
+
+    public String getS07() {
+      return s07;
+    }
+
+    public void setS07(String v) {
+      s07 = v;
+    }
+
+    public String getS08() {
+      return s08;
+    }
+
+    public void setS08(String v) {
+      s08 = v;
+    }
+
+    public String getS09() {
+      return s09;
+    }
+
+    public void setS09(String v) {
+      s09 = v;
+    }
+
+    public String getS10() {
+      return s10;
+    }
+
+    public void setS10(String v) {
+      s10 = v;
+    }
+
+    public String getS11() {
+      return s11;
+    }
+
+    public void setS11(String v) {
+      s11 = v;
+    }
+
+    public String getS12() {
+      return s12;
+    }
+
+    public void setS12(String v) {
+      s12 = v;
+    }
+
+    public String getS13() {
+      return s13;
+    }
+
+    public void setS13(String v) {
+      s13 = v;
+    }
+
+    public String getS14() {
+      return s14;
+    }
+
+    public void setS14(String v) {
+      s14 = v;
+    }
+
+    public String getS15() {
+      return s15;
+    }
+
+    public void setS15(String v) {
+      s15 = v;
+    }
+
+    public String getS16() {
+      return s16;
+    }
+
+    public void setS16(String v) {
+      s16 = v;
+    }
+
+    public String getS17() {
+      return s17;
+    }
+
+    public void setS17(String v) {
+      s17 = v;
+    }
+
+    public String getS18() {
+      return s18;
+    }
+
+    public void setS18(String v) {
+      s18 = v;
+    }
+
+    public String getS19() {
+      return s19;
+    }
+
+    public void setS19(String v) {
+      s19 = v;
+    }
+
+    public String getS20() {
+      return s20;
+    }
+
+    public void setS20(String v) {
+      s20 = v;
+    }
+
+    public String getS21() {
+      return s21;
+    }
+
+    public void setS21(String v) {
+      s21 = v;
+    }
+
+    public String getS22() {
+      return s22;
+    }
+
+    public void setS22(String v) {
+      s22 = v;
+    }
+
+    public String getS23() {
+      return s23;
+    }
+
+    public void setS23(String v) {
+      s23 = v;
+    }
+
+    public String getS24() {
+      return s24;
+    }
+
+    public void setS24(String v) {
+      s24 = v;
+    }
+
+    public String getS25() {
+      return s25;
+    }
+
+    public void setS25(String v) {
+      s25 = v;
+    }
+
+    public String getS26() {
+      return s26;
+    }
+
+    public void setS26(String v) {
+      s26 = v;
+    }
+
+    public String getS27() {
+      return s27;
+    }
+
+    public void setS27(String v) {
+      s27 = v;
+    }
+
+    public String getS28() {
+      return s28;
+    }
+
+    public void setS28(String v) {
+      s28 = v;
+    }
+
+    public String getS29() {
+      return s29;
+    }
+
+    public void setS29(String v) {
+      s29 = v;
+    }
+
+    public String getS30() {
+      return s30;
+    }
+
+    public void setS30(String v) {
+      s30 = v;
+    }
+
+    public String getS31() {
+      return s31;
+    }
+
+    public void setS31(String v) {
+      s31 = v;
+    }
+
+    public String getS32() {
+      return s32;
+    }
+
+    public void setS32(String v) {
+      s32 = v;
+    }
+
+    public String getS33() {
+      return s33;
+    }
+
+    public void setS33(String v) {
+      s33 = v;
+    }
+  }
+
+  /**
+   * 68-field strictly non-nullable POJO exercising !nullableHeader, staticEncoding, and IsCheap.
+   */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class Wide68NonNullPojo {
+    public byte fByte = 3;
+    public short fShort = -12;
+    public int fInt = 1000;
+    public long fLong = 1_000_000_000L;
+    public float fFloat = 2.5f;
+    public double fDouble = 3.25;
+    public boolean fBool = true;
+    public String fStr = "hello";
+    public byte[] fBytes = new byte[] {1, 2, 3};
+    public BigDecimal fDec = new BigDecimal("12.34");
+    public LocalDate fDate = LocalDate.of(2026, 1, 2);
+    public Status fStatus = Status.ACTIVE;
+    public java.util.Collection<String> fTags = Arrays.asList("t1", "t2");
+    public java.util.Collection<NestedItem> fItems =
+        Collections.singletonList(new NestedItem("item", 2, 4.5));
+    public NestedItem fNested = new NestedItem("nested", 7, 8.5);
+    public int p00, p01, p02, p03, p04, p05, p06, p07, p08, p09;
+    public int p10, p11, p12, p13, p14, p15, p16, p17, p18, p19;
+    public int p20, p21, p22, p23, p24, p25, p26, p27, p28, p29;
+    public int p30, p31, p32, p33, p34, p35, p36, p37, p38, p39;
+    public int p40, p41, p42, p43, p44, p45, p46, p47, p48, p49;
+    public int p50, p51, p52;
+
+    public Wide68NonNullPojo() {}
+  }
+
+  /** 68-field all-primitive POJO exercising !needsScratch decode and O(1) !anyNeedsIsCheap. */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class Wide68PrimitivesPojo {
+    public int i00, i01, i02, i03, i04, i05, i06, i07, i08, i09;
+    public int i10, i11, i12, i13, i14, i15, i16, i17, i18, i19;
+    public int i20, i21, i22, i23, i24, i25, i26, i27, i28, i29;
+    public int i30, i31, i32, i33;
+    public long l00, l01, l02, l03, l04, l05, l06, l07, l08, l09;
+    public long l10, l11, l12, l13, l14, l15, l16, l17, l18, l19;
+    public long l20, l21, l22, l23, l24, l25, l26, l27, l28, l29;
+    public long l30, l31, l32, l33;
+
+    public Wide68PrimitivesPojo() {}
+  }
+
+  /**
+   * 68-field nullable POJO with Map/String/Nested to test IsCheapChunkImpl Map & SUB_ROW branches.
+   */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class Wide68MapNullablePojo {
+    public @Nullable Map<String, Long> fMap;
+    public @Nullable String fStr;
+    public @Nullable NestedItem fNested;
+    public @Nullable Integer fBoxInt;
+    public int p00, p01, p02, p03, p04, p05, p06, p07, p08, p09;
+    public int p10, p11, p12, p13, p14, p15, p16, p17, p18, p19;
+    public int p20, p21, p22, p23, p24, p25, p26, p27, p28, p29;
+    public int p30, p31, p32, p33, p34, p35, p36, p37, p38, p39;
+    public int p40, p41, p42, p43, p44, p45, p46, p47, p48, p49;
+    public int p50, p51, p52, p53, p54, p55, p56, p57, p58, p59;
+    public int p60, p61, p62, p63;
+
+    public Wide68MapNullablePojo() {}
+  }
+
+  /** 520-field POJO exceeding MAX_CHUNKED_DIRECT_FIELDS (512) to verify clean fallback. */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class Wide520Pojo {
+    public int f000,
+        f001,
+        f002,
+        f003,
+        f004,
+        f005,
+        f006,
+        f007,
+        f008,
+        f009,
+        f010,
+        f011,
+        f012,
+        f013,
+        f014,
+        f015,
+        f016,
+        f017,
+        f018,
+        f019;
+    public int f020,
+        f021,
+        f022,
+        f023,
+        f024,
+        f025,
+        f026,
+        f027,
+        f028,
+        f029,
+        f030,
+        f031,
+        f032,
+        f033,
+        f034,
+        f035,
+        f036,
+        f037,
+        f038,
+        f039;
+    public int f040,
+        f041,
+        f042,
+        f043,
+        f044,
+        f045,
+        f046,
+        f047,
+        f048,
+        f049,
+        f050,
+        f051,
+        f052,
+        f053,
+        f054,
+        f055,
+        f056,
+        f057,
+        f058,
+        f059;
+    public int f060,
+        f061,
+        f062,
+        f063,
+        f064,
+        f065,
+        f066,
+        f067,
+        f068,
+        f069,
+        f070,
+        f071,
+        f072,
+        f073,
+        f074,
+        f075,
+        f076,
+        f077,
+        f078,
+        f079;
+    public int f080,
+        f081,
+        f082,
+        f083,
+        f084,
+        f085,
+        f086,
+        f087,
+        f088,
+        f089,
+        f090,
+        f091,
+        f092,
+        f093,
+        f094,
+        f095,
+        f096,
+        f097,
+        f098,
+        f099;
+    public int f100,
+        f101,
+        f102,
+        f103,
+        f104,
+        f105,
+        f106,
+        f107,
+        f108,
+        f109,
+        f110,
+        f111,
+        f112,
+        f113,
+        f114,
+        f115,
+        f116,
+        f117,
+        f118,
+        f119;
+    public int f120,
+        f121,
+        f122,
+        f123,
+        f124,
+        f125,
+        f126,
+        f127,
+        f128,
+        f129,
+        f130,
+        f131,
+        f132,
+        f133,
+        f134,
+        f135,
+        f136,
+        f137,
+        f138,
+        f139;
+    public int f140,
+        f141,
+        f142,
+        f143,
+        f144,
+        f145,
+        f146,
+        f147,
+        f148,
+        f149,
+        f150,
+        f151,
+        f152,
+        f153,
+        f154,
+        f155,
+        f156,
+        f157,
+        f158,
+        f159;
+    public int f160,
+        f161,
+        f162,
+        f163,
+        f164,
+        f165,
+        f166,
+        f167,
+        f168,
+        f169,
+        f170,
+        f171,
+        f172,
+        f173,
+        f174,
+        f175,
+        f176,
+        f177,
+        f178,
+        f179;
+    public int f180,
+        f181,
+        f182,
+        f183,
+        f184,
+        f185,
+        f186,
+        f187,
+        f188,
+        f189,
+        f190,
+        f191,
+        f192,
+        f193,
+        f194,
+        f195,
+        f196,
+        f197,
+        f198,
+        f199;
+    public int f200,
+        f201,
+        f202,
+        f203,
+        f204,
+        f205,
+        f206,
+        f207,
+        f208,
+        f209,
+        f210,
+        f211,
+        f212,
+        f213,
+        f214,
+        f215,
+        f216,
+        f217,
+        f218,
+        f219;
+    public int f220,
+        f221,
+        f222,
+        f223,
+        f224,
+        f225,
+        f226,
+        f227,
+        f228,
+        f229,
+        f230,
+        f231,
+        f232,
+        f233,
+        f234,
+        f235,
+        f236,
+        f237,
+        f238,
+        f239;
+    public int f240,
+        f241,
+        f242,
+        f243,
+        f244,
+        f245,
+        f246,
+        f247,
+        f248,
+        f249,
+        f250,
+        f251,
+        f252,
+        f253,
+        f254,
+        f255,
+        f256,
+        f257,
+        f258,
+        f259;
+    public int f260,
+        f261,
+        f262,
+        f263,
+        f264,
+        f265,
+        f266,
+        f267,
+        f268,
+        f269,
+        f270,
+        f271,
+        f272,
+        f273,
+        f274,
+        f275,
+        f276,
+        f277,
+        f278,
+        f279;
+    public int f280,
+        f281,
+        f282,
+        f283,
+        f284,
+        f285,
+        f286,
+        f287,
+        f288,
+        f289,
+        f290,
+        f291,
+        f292,
+        f293,
+        f294,
+        f295,
+        f296,
+        f297,
+        f298,
+        f299;
+    public int f300,
+        f301,
+        f302,
+        f303,
+        f304,
+        f305,
+        f306,
+        f307,
+        f308,
+        f309,
+        f310,
+        f311,
+        f312,
+        f313,
+        f314,
+        f315,
+        f316,
+        f317,
+        f318,
+        f319;
+    public int f320,
+        f321,
+        f322,
+        f323,
+        f324,
+        f325,
+        f326,
+        f327,
+        f328,
+        f329,
+        f330,
+        f331,
+        f332,
+        f333,
+        f334,
+        f335,
+        f336,
+        f337,
+        f338,
+        f339;
+    public int f340,
+        f341,
+        f342,
+        f343,
+        f344,
+        f345,
+        f346,
+        f347,
+        f348,
+        f349,
+        f350,
+        f351,
+        f352,
+        f353,
+        f354,
+        f355,
+        f356,
+        f357,
+        f358,
+        f359;
+    public int f360,
+        f361,
+        f362,
+        f363,
+        f364,
+        f365,
+        f366,
+        f367,
+        f368,
+        f369,
+        f370,
+        f371,
+        f372,
+        f373,
+        f374,
+        f375,
+        f376,
+        f377,
+        f378,
+        f379;
+    public int f380,
+        f381,
+        f382,
+        f383,
+        f384,
+        f385,
+        f386,
+        f387,
+        f388,
+        f389,
+        f390,
+        f391,
+        f392,
+        f393,
+        f394,
+        f395,
+        f396,
+        f397,
+        f398,
+        f399;
+    public int f400,
+        f401,
+        f402,
+        f403,
+        f404,
+        f405,
+        f406,
+        f407,
+        f408,
+        f409,
+        f410,
+        f411,
+        f412,
+        f413,
+        f414,
+        f415,
+        f416,
+        f417,
+        f418,
+        f419;
+    public int f420,
+        f421,
+        f422,
+        f423,
+        f424,
+        f425,
+        f426,
+        f427,
+        f428,
+        f429,
+        f430,
+        f431,
+        f432,
+        f433,
+        f434,
+        f435,
+        f436,
+        f437,
+        f438,
+        f439;
+    public int f440,
+        f441,
+        f442,
+        f443,
+        f444,
+        f445,
+        f446,
+        f447,
+        f448,
+        f449,
+        f450,
+        f451,
+        f452,
+        f453,
+        f454,
+        f455,
+        f456,
+        f457,
+        f458,
+        f459;
+    public int f460,
+        f461,
+        f462,
+        f463,
+        f464,
+        f465,
+        f466,
+        f467,
+        f468,
+        f469,
+        f470,
+        f471,
+        f472,
+        f473,
+        f474,
+        f475,
+        f476,
+        f477,
+        f478,
+        f479;
+    public int f480,
+        f481,
+        f482,
+        f483,
+        f484,
+        f485,
+        f486,
+        f487,
+        f488,
+        f489,
+        f490,
+        f491,
+        f492,
+        f493,
+        f494,
+        f495,
+        f496,
+        f497,
+        f498,
+        f499;
+    public int f500,
+        f501,
+        f502,
+        f503,
+        f504,
+        f505,
+        f506,
+        f507,
+        f508,
+        f509,
+        f510,
+        f511,
+        f512,
+        f513,
+        f514,
+        f515,
+        f516,
+        f517,
+        f518,
+        f519;
+
+    public Wide520Pojo() {}
+  }
+
+  @Test
+  public void testChunkedDirectSchemaCoderNonNullableStaticRichEvolutionAndErrors()
+      throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<Wide68NonNullPojo> coder = registry.getSchemaCoder(Wide68NonNullPojo.class);
+    assertEquals(68, coder.getSchema().getFieldCount());
+    assertFalse(coder.getSchema().hasNullableFields());
+    assertTrue(coder.hasDirectCoder());
+
+    Wide68NonNullPojo sample = new Wide68NonNullPojo();
+    sample.p52 = 999;
+    RowCoder rowCoder = RowCoder.of(coder.getSchema());
+    byte[] directBytes = encode(coder, sample);
+    Row asRow = coder.getToRowFunction().apply(sample);
+    assertArrayEquals(encode(rowCoder, asRow), directBytes);
+    assertEquals(directBytes.length, observeSize(coder, sample));
+    assertEquals(
+        asRow, coder.getToRowFunction().apply(coder.decode(new ByteArrayInputStream(directBytes))));
+
+    // DirectSchemaCoder returns false for isRegisterByteSizeObserverCheap (preserving sampling),
+    // while registerByteSizeObserver still uses lazy observation for CountingObservableCollection.
+    assertFalse(coder.isRegisterByteSizeObserverCheap(null));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
+    sample.fTags = new CountingObservableCollection<>(Arrays.asList("a", "b"));
+    sample.fItems = new CountingObservableCollection<>(Collections.singletonList(sample.fNested));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(sample));
+    ElementByteSizeObserver lazyObs =
+        new ElementByteSizeObserver() {
+          @Override
+          protected void reportElementSize(long elementByteSize) {}
+        };
+    coder.registerByteSizeObserver(sample, lazyObs);
+    assertTrue(lazyObs.getIsLazy());
+
+    // Null in non-nullable reference field throws RuntimeException in encode and byteSize.
+    sample.fStr = null;
+    assertThrows(RuntimeException.class, () -> encode(coder, sample));
+    assertThrows(RuntimeException.class, () -> observeSize(coder, sample));
+    sample.fStr = "restored";
+
+    // Null top-level value throws CoderException in encode and registerByteSizeObserver.
+    assertThrows(CoderException.class, () -> encode(coder, null));
+    assertThrows(CoderException.class, () -> observeSize(coder, null));
+
+    // Negative nullByteLen throws CoderException.
+    ByteArrayOutputStream negNullStream = new ByteArrayOutputStream();
+    VarInt.encode(68, negNullStream);
+    VarInt.encode(-1, negNullStream);
+    assertThrows(
+        CoderException.class,
+        () -> coder.decode(new ByteArrayInputStream(negNullStream.toByteArray())));
+
+    // Non-nullable wide POJO decoding a stream with nullByteLen > 0 hits decodeEvolvedAfterNullLen.
+    Wide68NonNullPojo freshSample = new Wide68NonNullPojo();
+    freshSample.p52 = 999;
+    byte[] freshBytes = encode(coder, freshSample);
+    ByteArrayOutputStream withEmptyNonZeroBitmap = new ByteArrayOutputStream();
+    VarInt.encode(68, withEmptyNonZeroBitmap);
+    VarInt.encode(1, withEmptyNonZeroBitmap);
+    withEmptyNonZeroBitmap.write(0); // 1-byte all-zero bitmap
+    byte[] rawNoHeader = Arrays.copyOfRange(freshBytes, 2, freshBytes.length);
+    withEmptyNonZeroBitmap.write(rawNoHeader);
+    Wide68NonNullPojo evolvedNullBitmap =
+        coder.decode(new ByteArrayInputStream(withEmptyNonZeroBitmap.toByteArray()));
+    assertEquals(
+        coder.getToRowFunction().apply(freshSample),
+        coder.getToRowFunction().apply(evolvedNullBitmap));
+
+    // Wide staticEncoding DirectSchemaCoder + encoding position override.
+    JavaFieldSchema provider = new JavaFieldSchema();
+    Schema staticSchema =
+        Schema.builder()
+            .addFields(coder.getSchema().getFields())
+            .setOptions(
+                Schema.Options.builder()
+                    .setOption("beam:option:row:static_encoding", FieldType.BOOLEAN, true)
+                    .build())
+            .build();
+    SchemaCoder<Wide68NonNullPojo> staticCoder =
+        SchemaCoder.of(
+            staticSchema,
+            TypeDescriptor.of(Wide68NonNullPojo.class),
+            provider
+            .new ToRowWithValueGetters<>(staticSchema, TypeDescriptor.of(Wide68NonNullPojo.class)),
+            provider.fromRowFunction(TypeDescriptor.of(Wide68NonNullPojo.class)));
+    assertTrue(staticCoder.hasDirectCoder());
+    byte[] staticDirect = encode(staticCoder, freshSample);
+    byte[] staticRow =
+        encode(RowCoder.of(staticSchema), staticCoder.getToRowFunction().apply(freshSample));
+    assertArrayEquals(staticRow, staticDirect);
+    assertEquals(staticDirect.length, observeSize(staticCoder, freshSample));
+    assertEquals(
+        staticCoder.getToRowFunction().apply(freshSample),
+        staticCoder
+            .getToRowFunction()
+            .apply(staticCoder.decode(new ByteArrayInputStream(staticDirect))));
+
+    Schema reorderedSchema = Schema.builder().addFields(coder.getSchema().getFields()).build();
+    Map<String, Integer> revPos = new HashMap<>();
+    for (int i = 0; i < 68; i++) {
+      revPos.put(reorderedSchema.getField(i).getName(), 67 - i);
+    }
+    RowCoderGenerator.overrideEncodingPositions(
+        Objects.requireNonNull(reorderedSchema.getUUID()), revPos);
+    SchemaCoder<Wide68NonNullPojo> reorderedCoder =
+        SchemaCoder.of(
+            reorderedSchema,
+            TypeDescriptor.of(Wide68NonNullPojo.class),
+            provider
+            .new ToRowWithValueGetters<>(
+                reorderedSchema, TypeDescriptor.of(Wide68NonNullPojo.class)),
+            provider.fromRowFunction(TypeDescriptor.of(Wide68NonNullPojo.class)));
+    assertTrue(reorderedCoder.hasDirectCoder());
+    byte[] reordDirect = encode(reorderedCoder, freshSample);
+    assertArrayEquals(
+        encode(RowCoder.of(reorderedSchema), reorderedCoder.getToRowFunction().apply(freshSample)),
+        reordDirect);
+    assertEquals(
+        reorderedCoder.getToRowFunction().apply(freshSample),
+        reorderedCoder
+            .getToRowFunction()
+            .apply(reorderedCoder.decode(new ByteArrayInputStream(reordDirect))));
+
+    // All-primitive wide POJO (!needsScratch decode).
+    SchemaCoder<Wide68PrimitivesPojo> primCoder =
+        registry.getSchemaCoder(Wide68PrimitivesPojo.class);
+    assertTrue(primCoder.hasDirectCoder());
+    Wide68PrimitivesPojo prim = new Wide68PrimitivesPojo();
+    prim.i00 = 11;
+    prim.i33 = -22;
+    prim.l00 = 1_000_000_000L;
+    prim.l33 = -99L;
+    assertFalse(primCoder.isRegisterByteSizeObserverCheap(prim));
+    assertFalse(primCoder.isRegisterByteSizeObserverCheap(null));
+    byte[] primBytes = encode(primCoder, prim);
+    assertEquals(primBytes.length, observeSize(primCoder, prim));
+    assertEquals(
+        primCoder.getToRowFunction().apply(prim),
+        primCoder.getToRowFunction().apply(primCoder.decode(new ByteArrayInputStream(primBytes))));
+
+    // Nullable Map + SUB_ROW & evolution/primitive-null/truncated-stream errors.
+    SchemaCoder<Wide68MapNullablePojo> mapCoder =
+        registry.getSchemaCoder(Wide68MapNullablePojo.class);
+    assertTrue(mapCoder.hasDirectCoder());
+    Wide68MapNullablePojo mp = new Wide68MapNullablePojo();
+    assertFalse(mapCoder.isRegisterByteSizeObserverCheap(mp));
+    mp.fMap = ImmutableMap.of("k", 7L);
+    assertFalse(mapCoder.isRegisterByteSizeObserverCheap(mp));
+    byte[] mpBytes = encode(mapCoder, mp);
+    assertEquals(mpBytes.length, observeSize(mapCoder, mp));
+    assertEquals(
+        mapCoder.getToRowFunction().apply(mp),
+        mapCoder.getToRowFunction().apply(mapCoder.decode(new ByteArrayInputStream(mpBytes))));
+
+    // Schema evolution on chunked DirectSchemaCoder: stream with 69 fields (extra trailing int).
+    Schema s69 =
+        Schema.builder()
+            .addFields(mapCoder.getSchema().getFields())
+            .addInt32Field("extra_69")
+            .build();
+    Object[] vals69 = new Object[69];
+    Row mpRow = mapCoder.getToRowFunction().apply(mp);
+    for (int i = 0; i < 68; i++) {
+      vals69[i] = mpRow.getValue(i);
+    }
+    vals69[68] = 777;
+    byte[] bytes69 = encode(RowCoder.of(s69), Row.attachValues(s69, vals69));
+    Wide68MapNullablePojo decFrom69 = mapCoder.decode(new ByteArrayInputStream(bytes69));
+    assertEquals(mpRow, mapCoder.getToRowFunction().apply(decFrom69));
+
+    // Wide non-nullable JavaBean (!nullableHeader && !isPojo) normal + staticEncoding.
+    SchemaCoder<Wide68NonNullBean> nnBeanCoder = registry.getSchemaCoder(Wide68NonNullBean.class);
+    assertEquals(68, nnBeanCoder.getSchema().getFieldCount());
+    assertFalse(nnBeanCoder.getSchema().hasNullableFields());
+    assertTrue(nnBeanCoder.hasDirectCoder());
+    Wide68NonNullBean nnBean = Wide68NonNullBean.sample();
+    byte[] nnBeanBytes = encode(nnBeanCoder, nnBean);
+    Row nnBeanRow = nnBeanCoder.getToRowFunction().apply(nnBean);
+    assertArrayEquals(encode(RowCoder.of(nnBeanCoder.getSchema()), nnBeanRow), nnBeanBytes);
+    assertEquals(nnBeanBytes.length, observeSize(nnBeanCoder, nnBean));
+    assertEquals(
+        nnBeanRow,
+        nnBeanCoder
+            .getToRowFunction()
+            .apply(nnBeanCoder.decode(new ByteArrayInputStream(nnBeanBytes))));
+
+    JavaBeanSchema beanProvider = new JavaBeanSchema();
+    Schema staticBeanSchema =
+        Schema.builder()
+            .addFields(nnBeanCoder.getSchema().getFields())
+            .setOptions(
+                Schema.Options.builder()
+                    .setOption("beam:option:row:static_encoding", FieldType.BOOLEAN, true)
+                    .build())
+            .build();
+    SchemaCoder<Wide68NonNullBean> staticBeanCoder =
+        SchemaCoder.of(
+            staticBeanSchema,
+            TypeDescriptor.of(Wide68NonNullBean.class),
+            beanProvider
+            .new ToRowWithValueGetters<>(
+                staticBeanSchema, TypeDescriptor.of(Wide68NonNullBean.class)),
+            beanProvider.fromRowFunction(TypeDescriptor.of(Wide68NonNullBean.class)));
+    assertTrue(staticBeanCoder.hasDirectCoder());
+    byte[] staticBeanBytes = encode(staticBeanCoder, nnBean);
+    assertArrayEquals(
+        encode(RowCoder.of(staticBeanSchema), staticBeanCoder.getToRowFunction().apply(nnBean)),
+        staticBeanBytes);
+    assertEquals(
+        staticBeanCoder.getToRowFunction().apply(nnBean),
+        staticBeanCoder
+            .getToRowFunction()
+            .apply(staticBeanCoder.decode(new ByteArrayInputStream(staticBeanBytes))));
+
+    // Bit-31 null, streamFieldCount < count evolution (139 -> 140), primitive null -> NPE,
+    // truncated stream -> CoderException, and clone on Wide140Pojo.
+    SchemaCoder<Wide140Pojo> wide140Coder =
+        SerializableUtils.clone(registry.getSchemaCoder(Wide140Pojo.class));
+    assertTrue(wide140Coder.hasDirectCoder());
+    Wide140Pojo bit31Pojo = Wide140Pojo.sample(false);
+    bit31Pojo.s22 = null; // pos 127 = chunk 3 bit 31
+    byte[] b140 = encode(wide140Coder, bit31Pojo);
+    Wide140Pojo d140 = wide140Coder.decode(new ByteArrayInputStream(b140));
+    assertNull(d140.s22);
+    assertEquals(
+        wide140Coder.getToRowFunction().apply(bit31Pojo),
+        wide140Coder.getToRowFunction().apply(d140));
+    // Growing evolution (139-field stream decoded by 140-field chunked DirectSchemaCoder).
+    Schema s139 =
+        Schema.builder().addFields(wide140Coder.getSchema().getFields().subList(0, 139)).build();
+    Row row140 = wide140Coder.getToRowFunction().apply(bit31Pojo);
+    Object[] vals139 = new Object[139];
+    for (int i = 0; i < 139; i++) {
+      vals139[i] = row140.getValue(i);
+    }
+    byte[] bytes139 = encode(RowCoder.of(s139), Row.attachValues(s139, vals139));
+    Wide140Pojo decFrom139 = wide140Coder.decode(new ByteArrayInputStream(bytes139));
+    assertNull(decFrom139.s34);
+    assertEquals(bit31Pojo.i00, decFrom139.i00);
+    assertEquals(bit31Pojo.s33, decFrom139.s33);
+    // Truncated stream exercises catch0/catch1 scratch release.
+    assertThrows(
+        CoderException.class,
+        () -> wide140Coder.decode(new ByteArrayInputStream(Arrays.copyOf(b140, 20))));
+    // Null bit set on primitive field 0 (i00) throws NullPointerException (nullPrimitive).
+    ByteArrayOutputStream primNullStream = new ByteArrayOutputStream();
+    VarInt.encode(140, primNullStream);
+    VarInt.encode(1, primNullStream);
+    primNullStream.write(0x01); // field 0 (primitive int i00) marked null
+    assertThrows(
+        NullPointerException.class,
+        () -> wide140Coder.decode(new ByteArrayInputStream(primNullStream.toByteArray())));
+
+    // >512-field POJO falls back cleanly (!hasDirectCoder) and still round-trips.
+    SchemaCoder<Wide520Pojo> wide520Coder = registry.getSchemaCoder(Wide520Pojo.class);
+    assertEquals(520, wide520Coder.getSchema().getFieldCount());
+    assertFalse(wide520Coder.hasDirectCoder());
+    Wide520Pojo p520 = new Wide520Pojo();
+    p520.f000 = 123;
+    p520.f519 = 456;
+    byte[] b520 = encode(wide520Coder, p520);
+    Wide520Pojo d520 = wide520Coder.decode(new ByteArrayInputStream(b520));
+    assertEquals(123, d520.f000);
+    assertEquals(456, d520.f519);
   }
 }
