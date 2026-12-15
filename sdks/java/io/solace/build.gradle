@@ -53,6 +53,7 @@ dependencies {
     implementation library.java.jackson_databind
 
     testImplementation library.java.junit
+    testImplementation library.java.mockito_core
     testImplementation library.java.opentelemetry_sdk
     testImplementation library.java.opentelemetry_sdk_testing
     testImplementation project(path: ":sdks:java:io:common")

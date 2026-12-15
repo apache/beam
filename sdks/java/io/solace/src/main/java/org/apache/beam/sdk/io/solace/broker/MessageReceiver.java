@@ -52,4 +52,16 @@ public interface MessageReceiver {
   default boolean isEOF() {
     return false;
   }
+
+  /**
+   * Returns {@literal true} if the underlying connection to the broker has been terminally closed
+   * (for example, because the broker connection's background reconnect logic has exhausted its
+   * retries) and can no longer be used to receive messages. When this returns {@literal true},
+   * callers should discard this {@link MessageReceiver} and obtain a new one rather than attempting
+   * to restart it. Real clients should override this to reflect the true state of the underlying
+   * connection; test clients may leave the default.
+   */
+  default boolean isClosed() {
+    return false;
+  }
 }
