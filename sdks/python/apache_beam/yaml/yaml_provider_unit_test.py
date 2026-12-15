@@ -115,12 +115,12 @@ class StandardProvidersTest(unittest.TestCase):
       captured['args'] = args
       return beam.Create([])
 
-    with mock.patch.object(
-        renaming_provider._underlying_provider,
-        'create_transform',
-        side_effect=fake_create_transform):
+    with mock.patch.object(renaming_provider._underlying_provider,
+                           'create_transform',
+                           side_effect=fake_create_transform):
       renaming_provider.create_transform(
-          'ReadFromBigTable', {
+          'ReadFromBigTable',
+          {
               'project': 'my-project',
               'instance': 'my-instance',
               'table': 'my-table',
@@ -133,12 +133,12 @@ class StandardProvidersTest(unittest.TestCase):
                   'start_key': 'n'
               }],
               'max_buffer_element_count': 100,
-          },
-          lambda spec, inputs: None)
+          }, lambda spec, inputs: None)
 
     self.assertEqual(captured['typ'], 'ReadFromBigTable')
     self.assertEqual(
-        captured['args'], {
+        captured['args'],
+        {
             'project_id': 'my-project',
             'instance_id': 'my-instance',
             'table_id': 'my-table',
@@ -235,20 +235,20 @@ class StandardProvidersTest(unittest.TestCase):
       captured['args'] = args
       return beam.Create([])
 
-    with mock.patch.object(
-        renaming_provider._underlying_provider,
-        'create_transform',
-        side_effect=fake_create_transform):
+    with mock.patch.object(renaming_provider._underlying_provider,
+                           'create_transform',
+                           side_effect=fake_create_transform):
       renaming_provider.create_transform(
-          'ReadFromBigTable', {
+          'ReadFromBigTable',
+          {
               'project': 'my-project',
               'instance': 'my-instance',
               'table': 'my-table',
-          },
-          lambda spec, inputs: None)
+          }, lambda spec, inputs: None)
 
     self.assertEqual(
-        captured['args'], {
+        captured['args'],
+        {
             'project_id': 'my-project',
             'instance_id': 'my-instance',
             'table_id': 'my-table',

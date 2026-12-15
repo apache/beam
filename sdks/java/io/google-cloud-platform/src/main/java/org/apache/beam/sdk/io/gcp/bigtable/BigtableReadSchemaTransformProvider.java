@@ -230,7 +230,14 @@ public class BigtableReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "Text-format com.google.bigtable.v2.RowFilter proto used to filter rows read from Bigtable"
-            + " (e.g. \"cells_per_column_limit_filter: 1\").")
+            + " (e.g. \"cells_per_column_limit_filter: 1\" or \"chain { filters {"
+            + " family_name_regex_filter: \\\"cf1\\\" } filters { cells_per_column_limit_filter: 1"
+            + " } }\"). See the RowFilter proto reference"
+            + " (https://cloud.google.com/bigtable/docs/reference/data/rpc/google.bigtable.v2#google.bigtable.v2.RowFilter),"
+            + " the Bigtable filters guide (https://cloud.google.com/bigtable/docs/using-filters),"
+            + " and the Protocol Buffers text format spec"
+            + " (https://protobuf.dev/reference/protobuf/textformat-spec/) for all supported"
+            + " filters and syntax.")
     public abstract @Nullable String getRowFilter();
 
     @SchemaFieldDescription("Bigtable app profile ID to use for the read.")
