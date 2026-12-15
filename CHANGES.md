@@ -120,6 +120,8 @@
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
 
+* (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#X](https://github.com/apache/beam/pull/X)).
+
 ### Upgrade compatibility
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
