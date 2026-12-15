@@ -377,9 +377,6 @@ public class ReachabilityTest {
     DataFile partitioned = append(table, "partitioned.parquet");
     table.updateSpec().removeField("data").commit();
     table.newDelete().deleteFile(partitioned).commit();
-    // The delete leaves a manifest of the original spec holding only the deleted entry, which later
-    // appends carry forward. Rewriting manifests keeps only live entries, so the retained snapshot
-    // does not use the original spec and the expiration below removes it.
     append(table, "unpartitioned.parquet");
     Snapshot head = table.currentSnapshot();
 
@@ -400,7 +397,9 @@ public class ReachabilityTest {
       }
     }
 
-    // Commit the expiration, removing the specs that the retained snapshot does not use.
+    // Commit the expiration, removing the specs that the retained snapshot does not use. Expiring
+    // by age rather than by ID matters: Iceberg keeps every snapshot that its branch retention
+    // policy (5 days by default) would keep when deciding which specs are still in use.
     table
         .expireSnapshots()
         .expireOlderThan(System.currentTimeMillis() + 1)
