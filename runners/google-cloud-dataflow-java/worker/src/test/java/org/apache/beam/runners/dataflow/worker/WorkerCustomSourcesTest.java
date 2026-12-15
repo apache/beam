@@ -18,6 +18,8 @@
 package org.apache.beam.runners.dataflow.worker;
 
 import static com.google.api.client.util.Base64.decodeBase64;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.getStackTraceAsString;
 import static org.apache.beam.runners.dataflow.internal.CustomSources.serializeToCloudSource;
 import static org.apache.beam.runners.dataflow.util.Structs.getDictionary;
 import static org.apache.beam.runners.dataflow.util.Structs.getObject;
@@ -31,8 +33,6 @@ import static org.apache.beam.sdk.testing.SourceTestUtils.readFromSource;
 import static org.apache.beam.sdk.util.CoderUtils.encodeToByteArray;
 import static org.apache.beam.sdk.util.SerializableUtils.deserializeFromByteArray;
 import static org.apache.beam.sdk.values.WindowedValues.valueInGlobalWindow;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables.getStackTraceAsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -63,6 +63,10 @@ import com.google.api.services.dataflow.model.SourceSplitOptions;
 import com.google.api.services.dataflow.model.SourceSplitRequest;
 import com.google.api.services.dataflow.model.SourceSplitResponse;
 import com.google.api.services.dataflow.model.Step;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -89,6 +93,7 @@ import org.apache.beam.runners.dataflow.worker.WorkerCustomSources.SplittableOnl
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
+import org.apache.beam.runners.dataflow.worker.streaming.BoundedQueueExecutorWorkHandle;
 import org.apache.beam.runners.dataflow.worker.streaming.Watermarks;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.apache.beam.runners.dataflow.worker.streaming.config.FixedGlobalConfigHandle;
@@ -97,12 +102,14 @@ import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalC
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingCounters;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcherFactory;
 import org.apache.beam.runners.dataflow.worker.testing.TestCountingSource;
+import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.NativeReader;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.NativeReader.NativeReaderIterator;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.WorkExecutor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
+import org.apache.beam.runners.dataflow.worker.windmill.work.processing.ExecuteWorkResult;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.FailureTracker;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.Pipeline;
@@ -131,10 +138,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.ValueWithRecordId;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -218,10 +221,11 @@ public class WorkerCustomSourcesTest {
       context.start(
           work,
           mock(WorkExecutor.class),
-          /* workQueueExecutor= */ null,
-          /* budgetHandle= */ null,
+          /* workQueueExecutor= */ mock(BoundedQueueExecutor.class),
+          /* budgetHandle= */ mock(BoundedQueueExecutorWorkHandle.class),
           /* keyCoder= */ null,
-          /* keyTransitionListener= */ mock(KeyTransitionListener.class));
+          /* keyTransitionListener= */ mock(KeyTransitionListener.class),
+          /* onFailedWorkHandler= */ ignored -> {});
     } catch (CoderException e) {
       throw new RuntimeException(e);
     }
@@ -625,8 +629,8 @@ public class WorkerCustomSourcesTest {
             counterSet,
             COMPUTATION_ID,
             readerCache,
-            /*stateNameMap=*/ ImmutableMap.of(),
-            /*stateCache=*/ null,
+            /* stateNameMap= */ ImmutableMap.of(),
+            /* stateCache= */ null,
             StreamingStepMetricsContainer.createRegistry(),
             new DataflowExecutionStateTracker(
                 ExecutionStateSampler.newForTest(),
@@ -638,14 +642,13 @@ public class WorkerCustomSourcesTest {
             executionStateRegistry,
             globalConfigHandle,
             Long.MAX_VALUE,
-            /*throwExceptionOnLargeOutput=*/ false,
+            /* throwExceptionOnLargeOutput= */ false,
             new HotKeyLogger(),
-            /*hotKeyLoggingEnabled=*/ false,
-            /*stepName=*/ "stepName",
-            /*systemName=*/ "systemName",
+            /* hotKeyLoggingEnabled= */ false,
+            /* stepName= */ "stepName",
+            /* systemName= */ "systemName",
             StreamingCounters.create(),
             mock(FailureTracker.class),
-            "sourceBytesProcessCounterName",
             MultiKeyBundleOptions.fromOptions(options),
             SideInputStateFetcherFactory.fromOptions(options));
 
@@ -657,18 +660,19 @@ public class WorkerCustomSourcesTest {
     ByteString state = ByteString.EMPTY;
     for (int i = 0; i < 10 * maxElements;
     /* Incremented in inner loop */ ) {
+      Windmill.WorkItem workItem =
+          Windmill.WorkItem.newBuilder()
+              .setKey(ByteString.copyFromUtf8("0000000000000001")) // key is zero-padded index.
+              .setWorkToken(i) // Must be increasing across activations for cache to be used.
+              .setCacheToken(1)
+              .setSourceState(
+                  Windmill.SourceState.newBuilder().setState(state).build()) // Source state.
+              .build();
       // Initialize streaming context with state from previous iteration.
       startContext(
           context,
           createMockWork(
-              Windmill.WorkItem.newBuilder()
-                  .setKey(ByteString.copyFromUtf8("0000000000000001")) // key is zero-padded index.
-                  .setWorkToken(i) // Must be increasing across activations for cache to be used.
-                  .setCacheToken(1)
-                  .setSourceState(
-                      Windmill.SourceState.newBuilder().setState(state).build()) // Source state.
-                  .build(),
-              Watermarks.builder().setInputDataWatermark(new Instant(0)).build()));
+              workItem, Watermarks.builder().setInputDataWatermark(new Instant(0)).build()));
 
       @SuppressWarnings({"unchecked", "rawtypes"})
       NativeReader<WindowedValue<ValueWithRecordId<KV<Integer, Integer>>>> reader =
@@ -703,21 +707,21 @@ public class WorkerCustomSourcesTest {
           numReadOnThisIteration, lessThanOrEqualTo(debugOptions.getUnboundedReaderMaxElements()));
 
       // Extract and verify state modifications.
-      context.flushState();
-      state = context.getOutputBuilder().getSourceStateUpdates().getState();
+      context.finishKey();
+      WindmillComputationKey computationKey = context.getComputationKey();
+      ExecuteWorkResult result = context.flushStateAndReset();
+      assertEquals(1, result.workItemCommits().size());
+      Windmill.WorkItemCommitRequest commitRequest = result.workItemCommits().get(0);
+      state = commitRequest.getSourceStateUpdates().getState();
       // CountingSource's watermark is the last record + 1.  i is now one past the last record,
       // so the expected watermark is i millis.
-      assertEquals(
-          TimeUnit.MILLISECONDS.toMicros(i), context.getOutputBuilder().getSourceWatermark());
-      assertEquals(
-          1, context.getOutputBuilder().getSourceStateUpdates().getFinalizeIdsList().size());
+      assertEquals(TimeUnit.MILLISECONDS.toMicros(i), commitRequest.getSourceWatermark());
+      assertEquals(1, commitRequest.getSourceStateUpdates().getFinalizeIdsList().size());
 
       assertNotNull(
           readerCache.acquireReader(
-              context.getComputationKey(),
-              context.getWorkItem().getCacheToken(),
-              context.getWorkToken() + 1));
-      assertEquals(7L, context.getBacklogBytes());
+              computationKey, workItem.getCacheToken(), workItem.getWorkToken() + 1));
+      assertEquals(7L, commitRequest.getSourceBacklogBytes());
     }
   }
 
@@ -999,7 +1003,7 @@ public class WorkerCustomSourcesTest {
             counterSet,
             COMPUTATION_ID,
             new ReaderCache(Duration.standardMinutes(1), Runnable::run),
-            /*stateNameMap=*/ ImmutableMap.of(),
+            /* stateNameMap= */ ImmutableMap.of(),
             WindmillStateCache.builder()
                 .setSizeMb(options.getWorkerCacheMb())
                 .build()
@@ -1015,14 +1019,13 @@ public class WorkerCustomSourcesTest {
             executionStateRegistry,
             globalConfigHandle,
             Long.MAX_VALUE,
-            /*throwExceptionOnLargeOutput=*/ false,
+            /* throwExceptionOnLargeOutput= */ false,
             new HotKeyLogger(),
-            /*hotKeyLoggingEnabled=*/ false,
-            /*stepName=*/ "stepName",
-            /*systemName=*/ "systemName",
+            /* hotKeyLoggingEnabled= */ false,
+            /* stepName= */ "stepName",
+            /* systemName= */ "systemName",
             StreamingCounters.create(),
             mock(FailureTracker.class),
-            "sourceBytesProcessCounterName",
             MultiKeyBundleOptions.fromOptions(options),
             SideInputStateFetcherFactory.fromOptions(options));
 

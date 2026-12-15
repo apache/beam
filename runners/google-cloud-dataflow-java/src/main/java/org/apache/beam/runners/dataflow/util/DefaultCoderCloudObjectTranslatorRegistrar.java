@@ -18,6 +18,10 @@
 package org.apache.beam.runners.dataflow.util;
 
 import com.google.auto.service.AutoService;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.runners.dataflow.internal.IsmFormat.FooterCoder;
@@ -46,10 +50,6 @@ import org.apache.beam.sdk.io.gcp.bigquery.RowMutation;
 import org.apache.beam.sdk.io.gcp.bigquery.TableDestinationCoderV2;
 import org.apache.beam.sdk.io.gcp.bigquery.TableDestinationCoderV3;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowJsonCoder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 /**
  * The {@link CoderCloudObjectTranslatorRegistrar} containing the default collection of {@link
@@ -85,6 +85,7 @@ public class DefaultCoderCloudObjectTranslatorRegistrar
           CloudObjectTranslators.union(),
           CloudObjectTranslators.coGroupByKeyResult(),
           CloudObjectTranslators.javaSerialized());
+
   // TODO: ElementAndRestrictionCoder. This is in runners-core, but probably needs to be
   // in core-construction
   @VisibleForTesting
@@ -112,6 +113,7 @@ public class DefaultCoderCloudObjectTranslatorRegistrar
           TextualIntegerCoder.class,
           VarIntCoder.class,
           VoidCoder.class);
+
   // TODO: WriteBundlesToFiles.ResultCoder.class);
   // TODO: Atomic, GCPIO Coders:
   //   TableRowInfoCoder.class

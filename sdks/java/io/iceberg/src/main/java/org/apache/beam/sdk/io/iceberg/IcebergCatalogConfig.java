@@ -17,7 +17,15 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import java.io.Serializable;
 import java.util.Collection;
 import java.util.List;
@@ -27,11 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.util.ReleaseInfo;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.PartitionSpec;
@@ -46,6 +49,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
 import org.slf4j.Logger;
@@ -80,6 +84,21 @@ public abstract class IcebergCatalogConfig implements Serializable {
     return CATALOG_CACHE.computeIfAbsent(this, IcebergCatalogConfig::buildCatalog);
   }
 
+  /**
+   * Constructs and returns a new {@link Configuration} populated with properties from {@link
+   * #getConfigProperties()}.
+   */
+  public Configuration getHadoopConfiguration() {
+    Configuration config = new Configuration();
+    Map<String, String> confProps = getConfigProperties();
+    if (confProps != null) {
+      for (Map.Entry<String, String> prop : confProps.entrySet()) {
+        config.set(prop.getKey(), prop.getValue());
+      }
+    }
+    return config;
+  }
+
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
     String catalogName = catalogConfig.getCatalogName();
     if (catalogName == null) {
@@ -89,14 +108,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
     if (catalogProps == null) {
       catalogProps = Maps.newHashMap();
     }
-    Map<String, String> confProps = catalogConfig.getConfigProperties();
-    if (confProps == null) {
-      confProps = Maps.newHashMap();
-    }
-    Configuration config = new Configuration();
-    for (Map.Entry<String, String> prop : confProps.entrySet()) {
-      config.set(prop.getKey(), prop.getValue());
-    }
+    Configuration config = catalogConfig.getHadoopConfiguration();
     return CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config);
   }
 
@@ -155,8 +167,22 @@ public abstract class IcebergCatalogConfig implements Serializable {
       Schema tableSchema,
       @Nullable List<String> partitionFields,
       @Nullable Map<String, String> properties) {
+    createTable(tableIdentifier, tableSchema, partitionFields, properties, null);
+  }
+
+  /**
+   * Like {@link #createTable(String, Schema, List, Map)}, also setting the table's identifier
+   * (primary key) fields, which must be non-nullable columns.
+   */
+  public void createTable(
+      String tableIdentifier,
+      Schema tableSchema,
+      @Nullable List<String> partitionFields,
+      @Nullable Map<String, String> properties,
+      @Nullable List<String> identifierFields) {
     TableIdentifier icebergIdentifier = IcebergUtils.parseTableIdentifier(tableIdentifier);
-    org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(tableSchema);
+    org.apache.iceberg.Schema icebergSchema =
+        withIdentifierFields(IcebergUtils.beamSchemaToIcebergSchema(tableSchema), identifierFields);
     PartitionSpec icebergSpec = PartitionUtils.toPartitionSpec(partitionFields, tableSchema);
     try {
       LOG.info(
@@ -175,6 +201,19 @@ public abstract class IcebergCatalogConfig implements Serializable {
     } catch (AlreadyExistsException e) {
       throw new TableAlreadyExistsException(e);
     }
+  }
+
+  private static org.apache.iceberg.Schema withIdentifierFields(
+      org.apache.iceberg.Schema schema, @Nullable List<String> identifierFields) {
+    if (identifierFields == null || identifierFields.isEmpty()) {
+      return schema;
+    }
+    Set<Integer> identifierFieldIds =
+        identifierFields.stream()
+            .map(name -> checkArgumentNotNull(schema.findField(name), "Unknown column '%s'", name))
+            .map(Types.NestedField::fieldId)
+            .collect(Collectors.toSet());
+    return new org.apache.iceberg.Schema(schema.columns(), identifierFieldIds);
   }
 
   public @Nullable IcebergTableInfo loadTable(String tableIdentifier) {
@@ -207,6 +246,14 @@ public abstract class IcebergCatalogConfig implements Serializable {
 
     public Map<String, String> getProperties() {
       return table.properties();
+    }
+
+    /** The table's identifier (primary key) fields. */
+    public List<String> getIdentifierFields() {
+      org.apache.iceberg.Schema schema = table.schema();
+      return schema.identifierFieldIds().stream()
+          .map(id -> checkStateNotNull(schema.findColumnName(id)))
+          .collect(Collectors.toList());
     }
 
     public void updateTableProps(Map<String, String> setProps, List<String> resetProps) {
@@ -253,6 +300,10 @@ public abstract class IcebergCatalogConfig implements Serializable {
       columnsToDrop.forEach(update::deleteColumn);
 
       update.commit();
+    }
+
+    public void updateIdentifierFields(List<String> identifierFields) {
+      table.updateSchema().setIdentifierFields(identifierFields).commit();
     }
 
     public void updatePartitionSpec(

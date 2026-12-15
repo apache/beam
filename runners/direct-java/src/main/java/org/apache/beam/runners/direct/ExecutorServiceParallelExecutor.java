@@ -17,6 +17,14 @@
  */
 package org.apache.beam.runners.direct;
 
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.cache.RemovalListener;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Queues;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Closeable;
 import java.util.ArrayList;
@@ -25,6 +33,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -42,14 +51,6 @@ import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheLoader;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.LoadingCache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalListener;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Queues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -60,9 +61,6 @@ import org.slf4j.LoggerFactory;
  * An {@link PipelineExecutor} that uses an underlying {@link ExecutorService} and {@link
  * EvaluationContext} to execute a {@link Pipeline}.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 final class ExecutorServiceParallelExecutor
     implements PipelineExecutor,
         BundleProcessor<PCollection<?>, CommittedBundle<?>, AppliedPTransform<?, ?, ?>> {
@@ -84,6 +82,9 @@ final class ExecutorServiceParallelExecutor
   private final ExecutorService metricsExecutor;
 
   private AtomicReference<State> pipelineState = new AtomicReference<>(State.RUNNING);
+
+  /** Released once {@link #stop()} has torn the pipeline down. */
+  private final CountDownLatch stopped = new CountDownLatch(1);
 
   public static ExecutorServiceParallelExecutor create(
       int targetParallelism,
@@ -122,7 +123,7 @@ final class ExecutorServiceParallelExecutor
         CacheBuilder.newBuilder()
             .weakValues()
             .removalListener(shutdownExecutorServiceListener())
-            .build(serialTransformExecutorServiceCacheLoader());
+            .build(serialTransformExecutorServiceCacheLoader(executorService));
 
     this.visibleUpdates = new QueueMessageReceiver();
 
@@ -130,8 +131,8 @@ final class ExecutorServiceParallelExecutor
     executorFactory = new DirectTransformExecutor.Factory(context, registry, transformEnforcements);
   }
 
-  private CacheLoader<StepAndKey, TransformExecutorService>
-      serialTransformExecutorServiceCacheLoader() {
+  private static CacheLoader<StepAndKey, TransformExecutorService>
+      serialTransformExecutorServiceCacheLoader(ExecutorService executorService) {
     return new CacheLoader<StepAndKey, TransformExecutorService>() {
       @Override
       public TransformExecutorService load(StepAndKey stepAndKey) throws Exception {
@@ -140,7 +141,8 @@ final class ExecutorServiceParallelExecutor
     };
   }
 
-  private RemovalListener<StepAndKey, TransformExecutorService> shutdownExecutorServiceListener() {
+  private static RemovalListener<StepAndKey, TransformExecutorService>
+      shutdownExecutorServiceListener() {
     return notification -> {
       TransformExecutorService service = notification.getValue();
       if (service != null) {
@@ -168,10 +170,11 @@ final class ExecutorServiceParallelExecutor
         throw UserCodeException.wrap(e);
       } finally {
         //  Metrics emitted initial split are reported along with the first bundle
-        if (pending.peek() != null) {
+        CommittedBundle<?> firstPending = pending.peek();
+        if (firstPending != null) {
           evaluationContext
               .getMetrics()
-              .commitPhysical(pending.peek(), metricsContainer.getCumulative());
+              .commitPhysical(firstPending, metricsContainer.getCumulative());
         }
       }
       pendingRootBundles.put(root, pending);
@@ -224,7 +227,8 @@ final class ExecutorServiceParallelExecutor
       final CompletionCallback onComplete) {
     TransformExecutorService transformExecutor;
 
-    if (isKeyed(bundle.getPCollection())) {
+    @Nullable PCollection<T> pcollection = bundle.getPCollection();
+    if (pcollection != null && isKeyed(pcollection)) {
       final StepAndKey stepAndKey = StepAndKey.of(transform, bundle.getKey());
       // This executor will remain reachable until it has executed all scheduled transforms.
       // The TransformExecutors keep a strong reference to the Executor, the ExecutorService keeps
@@ -248,7 +252,7 @@ final class ExecutorServiceParallelExecutor
   }
 
   @Override
-  public State waitUntilFinish(Duration duration) throws Exception {
+  public @Nullable State waitUntilFinish(Duration duration) throws Exception {
     Instant completionTime;
     if (duration.equals(Duration.ZERO)) {
       completionTime = new Instant(Long.MAX_VALUE);
@@ -259,7 +263,7 @@ final class ExecutorServiceParallelExecutor
     while (Instant.now().isBefore(completionTime)) {
       // Get an update; don't block forever if another thread has handled it. The call to poll will
       // wait the entire timeout; this call primarily exists to relinquish any core.
-      VisibleExecutorUpdate update = visibleUpdates.tryNext(Duration.millis(25L));
+      @Nullable VisibleExecutorUpdate update = visibleUpdates.tryNext(Duration.millis(25L));
 
       if (update == null && pipelineState.get().isTerminal()) {
         // state and updates have seperate locks so it is possible for an update
@@ -269,13 +273,13 @@ final class ExecutorServiceParallelExecutor
         if (update == null) {
           // there are no updates to process and no updates will ever be published because the
           // executor is shutdown
-          return pipelineState.get();
+          return finalState(completionTime);
         }
       }
 
       if (update != null) {
         if (isTerminalStateUpdate(update)) {
-          return pipelineState.get();
+          return finalState(completionTime);
         }
 
         if (update.thrown.isPresent()) {
@@ -294,19 +298,44 @@ final class ExecutorServiceParallelExecutor
     return null;
   }
 
+  /**
+   * Returns the pipeline's terminal state. A cancelled pipeline gets that state before it is torn
+   * down, so this first waits for {@link #stop()} to finish, until {@code completionTime}. Returns
+   * null if the teardown doesn't finish by then.
+   */
+  private @Nullable State finalState(Instant completionTime) throws InterruptedException {
+    State state = pipelineState.get();
+    if (state == State.CANCELLED) {
+      long remainingMillis = Math.max(0, completionTime.getMillis() - Instant.now().getMillis());
+      if (!stopped.await(remainingMillis, TimeUnit.MILLISECONDS)) {
+        return null;
+      }
+    }
+    return state;
+  }
+
   @Override
   public State getPipelineState() {
     return pipelineState.get();
   }
 
   private boolean isTerminalStateUpdate(VisibleExecutorUpdate update) {
-    return update.getNewState() != null && update.getNewState().isTerminal();
+    State newState = update.getNewState();
+    return newState != null && newState.isTerminal();
   }
 
   @Override
   public void stop() {
-    shutdownIfNecessary(State.CANCELLED);
+    // Mark the pipeline cancelled before tearing it down. Work that is still running can fail once
+    // the pipeline is torn down, and waitUntilFinish must see the cancellation before any such
+    // failure. Failures that were reported before the cancel come first and are still thrown.
+    pipelineState.compareAndSet(State.RUNNING, State.CANCELLED);
     visibleUpdates.cancelled();
+    try {
+      shutdownIfNecessary(State.CANCELLED);
+    } finally {
+      stopped.countDown();
+    }
   }
 
   private void shutdownIfNecessary(State newState) {
@@ -348,7 +377,7 @@ final class ExecutorServiceParallelExecutor
     } catch (final Exception e) {
       errors.add(e);
     }
-    IllegalStateException exception = null;
+    @Nullable IllegalStateException exception = null;
     try {
       if (!errors.isEmpty()) {
         exception =
@@ -393,12 +422,12 @@ final class ExecutorServiceParallelExecutor
       return new VisibleExecutorUpdate(State.CANCELLED, null);
     }
 
-    private VisibleExecutorUpdate(State newState, @Nullable Throwable exception) {
+    private VisibleExecutorUpdate(@Nullable State newState, @Nullable Throwable exception) {
       this.thrown = Optional.ofNullable(exception);
       this.newState = newState;
     }
 
-    State getNewState() {
+    @Nullable State getNewState() {
       return newState;
     }
   }

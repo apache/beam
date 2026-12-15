@@ -17,9 +17,12 @@
  */
 package org.apache.beam.sdk.util.construction;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -78,9 +81,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -621,7 +621,7 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
           new OutputBuilderSupplier() {
             @Override
             public <OutputT> WindowedValues.Builder<OutputT> builder(OutputT value) {
-              return WindowedValues.builder(outputReceiver.builder(null)).withValue(value);
+              return WindowedValues.builder(outputReceiver.builder(null), value);
             }
           };
 
@@ -743,6 +743,7 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
   public static final PTransformOverride PRIMITIVE_BOUNDED_READ_OVERRIDE =
       PTransformOverride.of(
           PTransformMatchers.classEqualTo(Read.Bounded.class), new BoundedReadOverrideFactory<>());
+
   /**
    * A transform override for {@link Read.Unbounded} that converts it to a {@link
    * PrimitiveUnboundedRead}.

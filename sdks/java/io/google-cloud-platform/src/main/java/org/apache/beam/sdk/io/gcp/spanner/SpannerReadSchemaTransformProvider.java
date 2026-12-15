@@ -17,13 +17,14 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.spanner.Struct;
+import com.google.common.base.Strings;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
@@ -51,7 +52,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** A provider for reading from Cloud Spanner using a Schema Transform Provider. */
 @SuppressWarnings({
@@ -95,8 +95,8 @@ public class SpannerReadSchemaTransformProvider
         + "\n"
         + "    - type: ReadFromSpanner\n"
         + "      config:\n"
-        + "        instance_id: 'my-instance-id'\n"
-        + "        database_id: 'my-database'\n"
+        + "        instance: 'my-instance-id'\n"
+        + "        database: 'my-database'\n"
         + "        query: 'SELECT * FROM table'\n"
         + "\n"
         + "It is also possible to read a table by specifying a table name and a list of columns. For "
@@ -104,8 +104,8 @@ public class SpannerReadSchemaTransformProvider
         + "\n"
         + "    - type: ReadFromSpanner\n"
         + "      config:\n"
-        + "        instance_id: 'my-instance-id'\n"
-        + "        database_id: 'my-database'\n"
+        + "        instance: 'my-instance-id'\n"
+        + "        database: 'my-database'\n"
         + "        table: 'my-table'\n"
         + "        columns: ['col1', 'col2']\n"
         + "\n"
@@ -114,8 +114,8 @@ public class SpannerReadSchemaTransformProvider
         + "\n"
         + "    - type: ReadFromSpanner\n"
         + "      config:\n"
-        + "        instance_id: 'my-instance-id'\n"
-        + "        database_id: 'my-database'\n"
+        + "        instance: 'my-instance-id'\n"
+        + "        database: 'my-database'\n"
         + "        table: 'my-table'\n"
         + "        index: 'my-index'\n"
         + "        columns: ['col1', 'col2']\n"

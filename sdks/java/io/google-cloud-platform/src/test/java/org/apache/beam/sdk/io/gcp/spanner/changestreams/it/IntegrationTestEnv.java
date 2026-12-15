@@ -49,6 +49,7 @@ public class IntegrationTestEnv extends ExternalResource {
   private static final int MAX_DATABASE_NAME_LENGTH = 30;
   private static final String METADATA_TABLE_NAME_PREFIX = "TestMetadata";
   private static final String SINGERS_TABLE_NAME_PREFIX = "Singers";
+  private static final String UUID_SINGERS_TABLE_NAME_PREFIX = "UuidSingers";
   private static final String CHANGE_STREAM_NAME_PREFIX = "SingersStream";
   private static final String DATABASE_ROLE = "test_role";
   private List<String> changeStreams;
@@ -119,52 +120,50 @@ public class IntegrationTestEnv extends ExternalResource {
 
   @Override
   protected void after() {
-    for (String changeStream : changeStreams) {
-      try {
-        if (this.isPostgres) {
-          databaseAdminClient
-              .updateDatabaseDdl(
-                  instanceId,
-                  databaseId,
-                  Collections.singletonList("DROP CHANGE STREAM \"" + changeStream + "\""),
-                  null)
-              .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
-        } else {
-          databaseAdminClient
-              .updateDatabaseDdl(
-                  instanceId,
-                  databaseId,
-                  Collections.singletonList("DROP CHANGE STREAM " + changeStream),
-                  null)
-              .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+    if (isPlacementTable) {
+      for (String changeStream : changeStreams) {
+        try {
+          if (this.isPostgres) {
+            databaseAdminClient
+                .updateDatabaseDdl(
+                    instanceId,
+                    databaseId,
+                    Collections.singletonList("DROP CHANGE STREAM \"" + changeStream + "\""),
+                    null)
+                .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+          } else {
+            databaseAdminClient
+                .updateDatabaseDdl(
+                    instanceId,
+                    databaseId,
+                    Collections.singletonList("DROP CHANGE STREAM " + changeStream),
+                    null)
+                .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+          }
+        } catch (Exception e) {
+          LOG.error("Failed to drop change stream {}. Skipping...", changeStream, e);
         }
-      } catch (Exception e) {
-        LOG.error("Failed to drop change stream {}. Skipping...", changeStream, e);
       }
-    }
 
-    for (String table : tables) {
-      try {
-        if (this.isPostgres) {
-          databaseAdminClient
-              .updateDatabaseDdl(
-                  instanceId,
-                  databaseId,
-                  Collections.singletonList("DROP TABLE \"" + table + "\""),
-                  null)
-              .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
-        } else {
-          databaseAdminClient
-              .updateDatabaseDdl(
-                  instanceId, databaseId, Collections.singletonList("DROP TABLE " + table), null)
-              .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
-        }
-      } catch (Exception e) {
-        if (isPlacementTable) {
+      for (String table : tables) {
+        try {
+          if (this.isPostgres) {
+            databaseAdminClient
+                .updateDatabaseDdl(
+                    instanceId,
+                    databaseId,
+                    Collections.singletonList("DROP TABLE \"" + table + "\""),
+                    null)
+                .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+          } else {
+            databaseAdminClient
+                .updateDatabaseDdl(
+                    instanceId, databaseId, Collections.singletonList("DROP TABLE " + table), null)
+                .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+          }
+        } catch (Exception e) {
           // Drop placement table requires all rows deleted and garbage collected.
           LOG.info("Failed to drop table {}. Skipping...", table, e);
-        } else {
-          LOG.error("Failed to drop table {}. Skipping...", table, e);
         }
       }
     }
@@ -239,6 +238,36 @@ public class IntegrationTestEnv extends ExternalResource {
         + "   LastName   STRING(1024),"
         + "   SingerInfo BYTES(MAX)"
         + " ) PRIMARY KEY (SingerId)";
+  }
+
+  /**
+   * Creates a table that has a {@code UUID} primary key and a regular {@code UUID} column. Only
+   * defined for the GoogleSQL dialect.
+   */
+  String createUuidSingersTable()
+      throws InterruptedException, ExecutionException, TimeoutException {
+    if (this.isPostgres) {
+      throw new UnsupportedOperationException(
+          "The UUID singers table is only defined for the GoogleSQL dialect.");
+    }
+    final String tableName = generateTableName(UUID_SINGERS_TABLE_NAME_PREFIX);
+    LOG.info("Creating table {}", tableName);
+    databaseAdminClient
+        .updateDatabaseDdl(
+            instanceId,
+            databaseId,
+            Collections.singletonList(
+                "CREATE TABLE "
+                    + tableName
+                    + " ("
+                    + "   SingerId   UUID NOT NULL,"
+                    + "   ExternalId UUID,"
+                    + "   FirstName  STRING(1024)"
+                    + " ) PRIMARY KEY (SingerId)"),
+            null)
+        .get(TIMEOUT_MINUTES, TimeUnit.MINUTES);
+    tables.add(tableName);
+    return tableName;
   }
 
   String createChangeStreamFor(String tableName)

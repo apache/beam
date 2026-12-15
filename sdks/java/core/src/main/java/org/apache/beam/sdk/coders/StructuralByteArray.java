@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.coders;
 
+import com.google.common.io.BaseEncoding;
 import java.util.Arrays;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**

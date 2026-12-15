@@ -20,7 +20,13 @@ package org.apache.beam.sdk.io.iceberg;
 import static org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy.EARLIEST;
 import static org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy.LATEST;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,12 +34,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.stream.Collectors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.iceberg.CombinedScanTask;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Snapshot;
@@ -41,6 +43,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -135,6 +138,23 @@ public class ReadUtilsTest {
     assertEquals(ImmutableList.of("falafel"), dataOf(filtered));
   }
 
+  /** Finds a dropped column as its newest schema had it, but never a dropped nested field. */
+  @Test
+  public void testFieldLookupFindsDroppedTopLevelColumns() {
+    Table table =
+        warehouse.createTable(
+            TableIdentifier.of("default", testName.getMethodName()), TestFixtures.NESTED_SCHEMA);
+    table.updateSchema().addColumn("x", Types.IntegerType.get()).commit();
+    table.updateSchema().updateColumn("x", Types.LongType.get()).commit();
+    int x = table.schema().findField("x").fieldId();
+    int source = table.schema().findField("metadata.source").fieldId();
+    table.updateSchema().deleteColumn("x").deleteColumn("metadata").commit();
+
+    Function<Integer, Types.NestedField> lookup = ReadUtils.fieldLookup(table);
+    assertEquals(Types.LongType.get(), lookup.apply(x).type());
+    assertThrows(IllegalArgumentException.class, () -> lookup.apply(source));
+  }
+
   @Test
   public void testSnapshotsBetween() throws IOException {
     TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
@@ -223,8 +243,7 @@ public class ReadUtilsTest {
             // streaming
             TestCase.of(streamingScanConfig, latest.parentId(), "default streaming read"),
             TestCase.of(
-                streamingScanConfig
-                    .toBuilder()
+                streamingScanConfig.toBuilder()
                     .setFromSnapshotInclusive(third.snapshotId())
                     .build(),
                 third.parentId(),
@@ -244,8 +263,8 @@ public class ReadUtilsTest {
 
     List<String> errors = new ArrayList<>();
     for (TestCase testCase : scanConfigCases) {
-      @Nullable
-      Long snapshotId = ReadUtils.getFromSnapshotExclusive(simpleTable, testCase.scanConfig);
+      @Nullable Long snapshotId =
+          ReadUtils.getFromSnapshotExclusive(simpleTable, testCase.scanConfig);
       if (!Objects.equals(testCase.expectedSnapshotId, snapshotId)) {
         errors.add(
             String.format(

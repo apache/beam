@@ -17,7 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
@@ -90,6 +91,17 @@ import com.google.cloud.bigquery.storage.v1.WriteStream;
 import com.google.cloud.bigquery.storage.v1.WriteStreamView;
 import com.google.cloud.hadoop.util.ApiErrorExtractor;
 import com.google.cloud.hadoop.util.ChainingHttpRequestInitializer;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Int64Value;
 import com.google.rpc.RetryInfo;
@@ -98,6 +110,8 @@ import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.protobuf.ProtoUtils;
 import java.io.IOException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -138,17 +152,7 @@ import org.apache.beam.sdk.util.FluentBackoff;
 import org.apache.beam.sdk.util.ReleaseInfo;
 import org.apache.beam.sdk.values.FailsafeValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ListenableFuture;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ListeningExecutorService;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
+import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.slf4j.Logger;
@@ -158,10 +162,7 @@ import org.slf4j.LoggerFactory;
  * An implementation of {@link BigQueryServices} that actually communicates with the cloud BigQuery
  * service.
  */
-@SuppressWarnings({
-  "nullness", // TODO(https://github.com/apache/beam/issues/20506)
-  "keyfor"
-})
+@SuppressWarnings({"keyfor"})
 public class BigQueryServicesImpl implements BigQueryServices {
 
   private static final Logger LOG = LoggerFactory.getLogger(BigQueryServicesImpl.class);
@@ -191,6 +192,15 @@ public class BigQueryServicesImpl implements BigQueryServices {
   private static final String QUOTA_EXCEEDED = "quotaExceeded";
 
   private static final String NO_ROWS_PRESENT = "No rows present in the request.";
+
+  private static final String BIGQUERY_NOT_ENABLED = "has not enabled BigQuery";
+
+  private static final String BIGQUERY_NOT_ENABLED_GUIDANCE =
+      "Please verify that the project ID is correct and that the BigQuery API is enabled for the"
+          + " project at https://console.cloud.google.com/apis/library/bigquery.googleapis.com."
+          + " If the BigQuery API is already enabled, check the Google Cloud Status Dashboard"
+          + " (https://status.cloud.google.com/) for any ongoing authentication or service"
+          + " outages.";
 
   protected static final Map<String, String> API_METRIC_LABEL =
       ImmutableMap.of(
@@ -267,14 +277,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
     @Override
     public void startLoadJob(JobReference jobRef, JobConfigurationLoad loadConfig)
         throws InterruptedException, IOException {
-      Job job =
-          new Job()
-              .setJobReference(jobRef)
-              .setConfiguration(
-                  new JobConfiguration()
-                      .setLoad(loadConfig)
-                      .setLabels(this.bqIOMetadata.addAdditionalJobLabels(this.jobLabels)));
-      startJob(job, errorExtractor, client);
+      startLoadJob(jobRef, loadConfig, (String) null);
     }
 
     /**
@@ -288,6 +291,23 @@ public class BigQueryServicesImpl implements BigQueryServices {
     public void startLoadJob(
         JobReference jobRef, JobConfigurationLoad loadConfig, AbstractInputStreamContent stream)
         throws InterruptedException, IOException {
+      startLoadJob(jobRef, loadConfig, stream, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
+     *
+     * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
+     */
+    @Override
+    public void startLoadJob(
+        JobReference jobRef,
+        JobConfigurationLoad loadConfig,
+        AbstractInputStreamContent stream,
+        @Nullable String reservation)
+        throws InterruptedException, IOException {
       Job job =
           new Job()
               .setJobReference(jobRef)
@@ -295,7 +315,34 @@ public class BigQueryServicesImpl implements BigQueryServices {
                   new JobConfiguration()
                       .setLoad(loadConfig)
                       .setLabels(this.bqIOMetadata.addAdditionalJobLabels(this.jobLabels)));
+      if (reservation != null) {
+        job.getConfiguration().setReservation(reservation);
+      }
       startJobStream(job, stream, errorExtractor, client, Sleeper.DEFAULT, createDefaultBackoff());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
+     *
+     * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
+     */
+    @Override
+    public void startLoadJob(
+        JobReference jobRef, JobConfigurationLoad loadConfig, @Nullable String reservation)
+        throws InterruptedException, IOException {
+      Job job =
+          new Job()
+              .setJobReference(jobRef)
+              .setConfiguration(
+                  new JobConfiguration()
+                      .setLoad(loadConfig)
+                      .setLabels(this.bqIOMetadata.addAdditionalJobLabels(this.jobLabels)));
+      if (reservation != null) {
+        job.getConfiguration().setReservation(reservation);
+      }
+      startJob(job, errorExtractor, client);
     }
 
     /**
@@ -348,6 +395,20 @@ public class BigQueryServicesImpl implements BigQueryServices {
     @Override
     public void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
         throws IOException, InterruptedException {
+      startCopyJob(jobRef, copyConfig, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
+     *
+     * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
+     */
+    @Override
+    public void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
+        throws IOException, InterruptedException {
       Job job =
           new Job()
               .setJobReference(jobRef)
@@ -355,6 +416,9 @@ public class BigQueryServicesImpl implements BigQueryServices {
                   new JobConfiguration()
                       .setCopy(copyConfig)
                       .setLabels(this.bqIOMetadata.addAdditionalJobLabels(this.jobLabels)));
+      if (reservation != null) {
+        job.getConfiguration().setReservation(reservation);
+      }
       startJob(job, errorExtractor, client);
     }
 
@@ -455,12 +519,17 @@ public class BigQueryServicesImpl implements BigQueryServices {
                   .withInitialBackoff(INITIAL_JOB_STATUS_POLL_BACKOFF)
                   .withMaxBackoff(Duration.standardMinutes(1))
                   .backoff());
-      return pollJob(jobRef, Sleeper.DEFAULT, backoff);
+      // JobService#pollJob is documented to return null when maxAttempts is exhausted, but the
+      // interface method is not annotated @Nullable (annotating it would ripple through every
+      // caller). Suppress narrowly here rather than at the class level.
+      @SuppressWarnings("nullness")
+      @NonNull Job job = pollJob(jobRef, Sleeper.DEFAULT, backoff);
+      return job;
     }
 
     @VisibleForTesting
-    @Nullable
-    Job pollJob(JobReference jobRef, Sleeper sleeper, BackOff backoff) throws InterruptedException {
+    @Nullable Job pollJob(JobReference jobRef, Sleeper sleeper, BackOff backoff)
+        throws InterruptedException {
       do {
         try {
           Job job =
@@ -506,6 +575,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
     public JobStatistics dryRunQuery(
         String projectId, JobConfigurationQuery queryConfig, @Nullable String location)
         throws InterruptedException, IOException {
+      @SuppressWarnings("nullness") // setLocation is not annotated, but does accept nulls
       JobReference jobRef = new JobReference().setLocation(location).setProjectId(projectId);
       Job job =
           new Job()
@@ -540,7 +610,12 @@ public class BigQueryServicesImpl implements BigQueryServices {
      */
     @Override
     public Job getJob(JobReference jobRef) throws IOException, InterruptedException {
-      return getJob(jobRef, Sleeper.DEFAULT, createDefaultBackoff());
+      // JobService#getJob is documented to return null when the job is not found, but the
+      // interface method is not annotated @Nullable (annotating it would ripple through every
+      // caller). Suppress narrowly here rather than at the class level.
+      @SuppressWarnings("nullness")
+      @NonNull Job job = getJob(jobRef, Sleeper.DEFAULT, createDefaultBackoff());
+      return job;
     }
 
     @VisibleForTesting
@@ -672,8 +747,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
     }
 
     @VisibleForTesting
-    @Nullable
-    Table getTable(
+    @Nullable Table getTable(
         TableReference ref,
         List<String> selectedFields,
         TableMetadataView view,
@@ -747,8 +821,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
     }
 
     @VisibleForTesting
-    @Nullable
-    Table tryCreateTable(Table table, BackOff backoff, Sleeper sleeper) throws IOException {
+    @Nullable Table tryCreateTable(Table table, BackOff backoff, Sleeper sleeper)
+        throws IOException {
       boolean retry = false;
       while (true) {
         try {
@@ -805,20 +879,35 @@ public class BigQueryServicesImpl implements BigQueryServices {
      *
      * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
      *
+     * <p>A table that BigQuery reports as not found is treated as deleted successfully, since that
+     * is the state the caller asked for.
+     *
      * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
      */
     @Override
     public void deleteTable(TableReference tableRef) throws IOException, InterruptedException {
-      executeWithRetries(
-          client
-              .tables()
-              .delete(tableRef.getProjectId(), tableRef.getDatasetId(), tableRef.getTableId()),
-          String.format(
-              "Unable to delete table: %s, aborting after %d retries.",
-              tableRef.getTableId(), MAX_RPC_RETRIES),
-          Sleeper.DEFAULT,
-          createDefaultBackoff(),
-          ALWAYS_RETRY);
+      try {
+        executeWithRetries(
+            client
+                .tables()
+                .delete(tableRef.getProjectId(), tableRef.getDatasetId(), tableRef.getTableId()),
+            String.format(
+                "Unable to delete table: %s, aborting after %d retries.",
+                tableRef.getTableId(), MAX_RPC_RETRIES),
+            Sleeper.DEFAULT,
+            createDefaultBackoff(),
+            DONT_RETRY_NOT_FOUND);
+      } catch (IOException e) {
+        if (!errorExtractor.itemNotFound(e)) {
+          throw e;
+        }
+
+        // a delete can succeed at bigquery and still have its work item fail to commit afterwards.
+        // the runner then replays that work item, and the replayed delete gets a 404 because the
+        // first attempt already removed the table. failing here would make the work item retry
+        // forever, which in a streaming job stalls the drain indefinitely
+        LOG.info("Table {} is already deleted, treating as success.", tableRef.getTableId());
+      }
     }
 
     @Override
@@ -951,18 +1040,32 @@ public class BigQueryServicesImpl implements BigQueryServices {
      *
      * <p>Tries executing the RPC for at most {@code MAX_RPC_RETRIES} times until it succeeds.
      *
+     * <p>A dataset that BigQuery reports as not found is treated as deleted successfully, since
+     * that is the state the caller asked for.
+     *
      * @throws IOException if it exceeds {@code MAX_RPC_RETRIES} attempts.
      */
     @Override
     public void deleteDataset(String projectId, String datasetId)
         throws IOException, InterruptedException {
-      executeWithRetries(
-          client.datasets().delete(projectId, datasetId),
-          String.format(
-              "Unable to delete table: %s, aborting after %d retries.", datasetId, MAX_RPC_RETRIES),
-          Sleeper.DEFAULT,
-          createDefaultBackoff(),
-          ALWAYS_RETRY);
+      try {
+        executeWithRetries(
+            client.datasets().delete(projectId, datasetId),
+            String.format(
+                "Unable to delete table: %s, aborting after %d retries.",
+                datasetId, MAX_RPC_RETRIES),
+            Sleeper.DEFAULT,
+            createDefaultBackoff(),
+            DONT_RETRY_NOT_FOUND);
+      } catch (IOException e) {
+        if (!errorExtractor.itemNotFound(e)) {
+          throw e;
+        }
+
+        // see deleteTable: a replayed work item can find the dataset its own earlier attempt
+        // already removed, and treating that 404 as a failure would retry forever
+        LOG.info("Dataset {} is already deleted, treating as success.", datasetId);
+      }
     }
 
     static class InsertBatchofRowsCallable implements Callable<List<InsertErrors>> {
@@ -1034,6 +1137,27 @@ public class BigQueryServicesImpl implements BigQueryServices {
           } catch (IOException e) {
             GoogleJsonError.ErrorInfo errorInfo = getErrorInfo(e);
             if (errorInfo == null) {
+              String networkErrorReason = transientNetworkErrorReason(e);
+              if (networkErrorReason != null) {
+                // Route all rows in this batch through InsertRetryPolicy so the outer insertAll
+                // loop handles retries consistently via the pipeline's configured policy.
+                serviceCallMetric.call(networkErrorReason);
+                result.updateFailedRpcMetrics(start, start, BigQuerySinkMetrics.UNKNOWN);
+                LOG.warn(
+                    "BigQuery insertAll transient network error, routing rows to retry policy", e);
+                List<TableDataInsertAllResponse.InsertErrors> syntheticErrors = new ArrayList<>();
+                for (int i = 0; i < rows.size(); i++) {
+                  syntheticErrors.add(
+                      new TableDataInsertAllResponse.InsertErrors()
+                          .setIndex((long) i)
+                          .setErrors(
+                              Collections.singletonList(
+                                  new ErrorProto()
+                                      .setReason(networkErrorReason)
+                                      .setMessage(Strings.nullToEmpty(e.getMessage())))));
+                }
+                return syntheticErrors;
+              }
               serviceCallMetric.call(ServiceCallMetric.CANONICAL_STATUS_UNKNOWN);
               result.updateFailedRpcMetrics(start, start, BigQuerySinkMetrics.UNKNOWN);
               throw e;
@@ -1048,13 +1172,18 @@ public class BigQueryServicesImpl implements BigQueryServices {
              */
             if (!ApiErrorExtractor.INSTANCE.rateLimited(e)
                 && !errorInfo.getReason().equals(QUOTA_EXCEEDED)) {
-              if (ApiErrorExtractor.INSTANCE.badRequest(e)
-                  && e.getMessage().contains(NO_ROWS_PRESENT)) {
-                LOG.error(
-                    "No rows present in the request error likely caused by BigQuery Insert"
-                        + " timing out. Update BigQueryOptions.setHTTPWriteTimeout to be longer,"
-                        + " or 0 to disable timeouts",
-                    e.getCause());
+              String exceptionMessage = e.getMessage();
+              if (ApiErrorExtractor.INSTANCE.badRequest(e) && exceptionMessage != null) {
+                if (exceptionMessage.contains(NO_ROWS_PRESENT)) {
+                  LOG.error(
+                      "No rows present in the request error likely caused by BigQuery Insert"
+                          + " timing out. Update BigQueryOptions.setHTTPWriteTimeout to be longer,"
+                          + " or 0 to disable timeouts",
+                      e.getCause());
+                } else if (exceptionMessage.contains(BIGQUERY_NOT_ENABLED)) {
+                  LOG.error(BIGQUERY_NOT_ENABLED_GUIDANCE, e);
+                  throw new IOException(exceptionMessage + " " + BIGQUERY_NOT_ENABLED_GUIDANCE, e);
+                }
               }
               throw e;
             }
@@ -1101,12 +1230,14 @@ public class BigQueryServicesImpl implements BigQueryServices {
         boolean ignoreInsertIds,
         List<ValueInSingleWindow<TableRow>> successfulRows)
         throws IOException, InterruptedException {
-      checkNotNull(ref, "ref");
+      checkArgumentNotNull(ref, "ref");
+      BoundedExecutorService executor = this.executor;
       if (executor == null) {
-        this.executor =
+        executor =
             new BoundedExecutorService(
                 MoreExecutors.listeningDecorator(options.as(GcsOptions.class).getExecutorService()),
                 options.as(BigQueryOptions.class).getInsertBundleParallelism());
+        this.executor = executor;
       }
       if (insertIdList != null && rowList.size() != insertIdList.size()) {
         throw new AssertionError(
@@ -1288,7 +1419,9 @@ public class BigQueryServicesImpl implements BigQueryServices {
                 // errorIndex) from the batch of rows which attempted insertion in this call.
                 // Not the entire set of rows in rowsToPublish.
                 if (retryIds != null) {
-                  retryIds.add(idsToPublish.get(errorIndex));
+                  // retryIds is non-null exactly when idsToPublish is non-null; see where both are
+                  // initialized above.
+                  retryIds.add(checkStateNotNull(idsToPublish).get(errorIndex));
                 }
               } else {
                 numFailedRows += 1;
@@ -1425,6 +1558,33 @@ public class BigQueryServicesImpl implements BigQueryServices {
           successfulRows);
     }
 
+    /**
+     * Returns a BigQuery-style error reason string for transient network errors that occur outside
+     * the scope of {@link com.google.api.client.http.HttpRequest#execute} (e.g. during chunked
+     * response body reading), or {@code null} if the exception is not a transient network error.
+     */
+    static @Nullable String transientNetworkErrorReason(IOException e) {
+      Throwable cause = e;
+      while (cause != null) {
+        if (cause instanceof SocketTimeoutException) {
+          return "socketTimeout";
+        }
+        if (cause instanceof SocketException) {
+          String msg = cause.getMessage();
+          if (msg != null) {
+            if (msg.contains("Connection reset")) {
+              return "connectionReset";
+            }
+            if (msg.contains("Broken pipe")) {
+              return "brokenPipe";
+            }
+          }
+        }
+        cause = cause.getCause();
+      }
+      return null;
+    }
+
     protected static GoogleJsonError.@Nullable ErrorInfo getErrorInfo(IOException e) {
       if (!(e instanceof GoogleJsonResponseException)) {
         return null;
@@ -1439,8 +1599,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
     public Table patchTableDescription(
         TableReference tableReference, @Nullable String tableDescription)
         throws IOException, InterruptedException {
-      Table table = new Table();
-      table.setDescription(tableDescription);
+      @SuppressWarnings("nullness") // setDescription is not annotated, but does accept nulls
+      Table table = new Table().setDescription(tableDescription);
 
       return executeWithRetries(
           client
@@ -1539,8 +1699,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
 
     @Override
     public @Nullable TableSchema getWriteStreamSchema(String writeStream) {
-      @Nullable
-      WriteStream stream =
+      @Nullable WriteStream stream =
           newWriteClient.getWriteStream(
               GetWriteStreamRequest.newBuilder()
                   .setView(WriteStreamView.FULL)
@@ -1720,6 +1879,12 @@ public class BigQueryServicesImpl implements BigQueryServices {
         return request.execute();
       } catch (IOException e) {
         lastException = e;
+        if (ApiErrorExtractor.INSTANCE.badRequest(e)
+            && e.getMessage() != null
+            && e.getMessage().contains(BIGQUERY_NOT_ENABLED)) {
+          LOG.error(BIGQUERY_NOT_ENABLED_GUIDANCE, e);
+          throw new IOException(e.getMessage() + " " + BIGQUERY_NOT_ENABLED_GUIDANCE, e);
+        }
         if (!shouldRetry.apply(e)) {
           break;
         }
@@ -1739,7 +1904,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
   }
 
   /** Returns a BigQuery client builder using the specified {@link BigQueryOptions}. */
-  private static Bigquery.Builder newBigQueryClient(BigQueryOptions options) {
+  @VisibleForTesting
+  static Bigquery.Builder newBigQueryClient(BigQueryOptions options) {
     // Do not log 404. It clutters the output and is possibly even required by the
     // caller.
     RetryHttpRequestInitializer httpRequestInitializer =
@@ -1757,6 +1923,18 @@ public class BigQueryServicesImpl implements BigQueryServices {
     initBuilder.add(new LatencyRecordingHttpRequestInitializer(API_METRIC_LABEL));
 
     initBuilder.add(httpRequestInitializer);
+    // Set the quota project as a request header instead of deriving credentials: a derived
+    // credential inherits the shared credential's cached request metadata, which lacks
+    // x-goog-user-project until the next token refresh. Applied by an execute interceptor so it
+    // is re-applied on every attempt; HttpCredentialsAdapter re-initializes the request headers
+    // from the credential after a 401 refresh, which would otherwise override it.
+    @Nullable String quotaProjectId = options.getBigQueryQuotaProjectId();
+    if (!Strings.isNullOrEmpty(quotaProjectId)) {
+      initBuilder.add(
+          request ->
+              request.setInterceptor(
+                  r -> r.getHeaders().set("x-goog-user-project", quotaProjectId)));
+    }
     HttpRequestInitializer chainInitializer =
         new ChainingHttpRequestInitializer(
             Iterables.toArray(initBuilder.build(), HttpRequestInitializer.class));
@@ -1786,6 +1964,10 @@ public class BigQueryServicesImpl implements BigQueryServices {
       @Nullable String endpoint = options.getBigQueryEndpoint();
       if (!Strings.isNullOrEmpty(endpoint)) {
         builder.setEndpoint(trimSchemaIfNecessary(endpoint));
+      }
+      @Nullable String quotaProjectId = options.getBigQueryQuotaProjectId();
+      if (!Strings.isNullOrEmpty(quotaProjectId)) {
+        builder.setQuotaProjectId(quotaProjectId);
       }
       return BigQueryWriteClient.create(
           builder
@@ -1877,7 +2059,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
             && metadata != null
             && metadata.containsKey(KEY_RETRY_INFO)) {
           LOG.info("BigQuery direct read quota exceeded, retrying.");
-          RetryInfo retryInfo = metadata.get(KEY_RETRY_INFO);
+          // containsKey() was just checked above, so the value must be present.
+          RetryInfo retryInfo = checkStateNotNull(metadata.get(KEY_RETRY_INFO));
           if (retryInfo.hasRetryDelay()) {
             long delay =
                 retryInfo.getRetryDelay().getSeconds() * 1000
@@ -1911,14 +2094,16 @@ public class BigQueryServicesImpl implements BigQueryServices {
       if (!Strings.isNullOrEmpty(endpoint)) {
         settingsBuilder.setEndpoint(trimSchemaIfNecessary(endpoint));
       }
+      @Nullable String quotaProjectId = options.getBigQueryQuotaProjectId();
+      if (!Strings.isNullOrEmpty(quotaProjectId)) {
+        settingsBuilder.setQuotaProjectId(quotaProjectId);
+      }
 
       UnaryCallSettings.Builder<CreateReadSessionRequest, ReadSession> createReadSessionSettings =
           settingsBuilder.getStubSettingsBuilder().createReadSessionSettings();
 
       createReadSessionSettings.setRetrySettings(
-          createReadSessionSettings
-              .getRetrySettings()
-              .toBuilder()
+          createReadSessionSettings.getRetrySettings().toBuilder()
               .setInitialRpcTimeout(org.threeten.bp.Duration.ofHours(2))
               .setMaxRpcTimeout(org.threeten.bp.Duration.ofHours(2))
               .setTotalTimeout(org.threeten.bp.Duration.ofHours(2))
@@ -1929,9 +2114,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
               settingsBuilder.getStubSettingsBuilder().splitReadStreamSettings();
 
       splitReadStreamSettings.setRetrySettings(
-          splitReadStreamSettings
-              .getRetrySettings()
-              .toBuilder()
+          splitReadStreamSettings.getRetrySettings().toBuilder()
               .setInitialRpcTimeout(org.threeten.bp.Duration.ofSeconds(30))
               .setMaxRpcTimeout(org.threeten.bp.Duration.ofSeconds(30))
               .setTotalTimeout(org.threeten.bp.Duration.ofSeconds(30))
@@ -1989,7 +2172,9 @@ public class BigQueryServicesImpl implements BigQueryServices {
       ServiceCallMetric serviceCallMetric = BigQueryUtils.readCallMetric(tableReference);
       try {
         BigQueryServerStream<ReadRowsResponse> response = readRows(request);
-        serviceCallMetric.call("ok");
+        if (serviceCallMetric != null) {
+          serviceCallMetric.call("ok");
+        }
         return response;
       } catch (ApiException e) {
         if (serviceCallMetric != null) {

@@ -17,11 +17,12 @@
  */
 package org.apache.beam.runners.core.triggers;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.collect.ImmutableList;
 import java.util.Objects;
 import org.apache.beam.sdk.state.TimeDomain;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -51,9 +52,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * AfterWatermark.pastEndOfWindow.withEarlyFirings(OnceTrigger)} or {@code
  * AfterWatermark.pastEndOfWindow.withEarlyFirings(OnceTrigger)}.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class AfterWatermarkStateMachine {
 
   private static final String TO_STRING = "AfterWatermark.pastEndOfWindow()";
@@ -77,7 +75,7 @@ public class AfterWatermarkStateMachine {
 
     @SuppressWarnings("unchecked")
     private AfterWatermarkEarlyAndLate(
-        TriggerStateMachine earlyTrigger, TriggerStateMachine lateTrigger) {
+        TriggerStateMachine earlyTrigger, @Nullable TriggerStateMachine lateTrigger) {
       super(
           lateTrigger == null
               ? ImmutableList.of(earlyTrigger)
@@ -109,7 +107,11 @@ public class AfterWatermarkStateMachine {
 
       if (!c.trigger().isMerging()) {
         // If merges can never happen, we just run the unfinished subtrigger
-        c.trigger().firstUnfinishedSubTrigger().invokeOnElement(c);
+        checkStateNotNull(
+                c.trigger().firstUnfinishedSubTrigger(),
+                "%s invoked after all of its subtriggers finished",
+                this)
+            .invokeOnElement(c);
       } else {
         // If merges can happen, we run for all subtriggers because they might be
         // de-activated or re-activated
@@ -225,8 +227,10 @@ public class AfterWatermarkStateMachine {
         // This is an early firing, since we have not arrived at the end of the window
         // Implicitly repeats
         earlySubtrigger.invokeOnFire(context);
-        earlySubtrigger.invokeClear(context);
-        earlyContext.trigger().setFinished(false);
+        // Reset tree will recursively clear the finished bits, and invoke clear. Clearing only the
+        // finished bit of the early trigger would leave the subtriggers of a composite such as
+        // AfterFirst finished, and the composite would then be ready to fire on every element.
+        earlyContext.trigger().resetTree();
       } else {
         // We have arrived at the end of the window; terminate the early trigger
         // and clear out the late trigger's state
@@ -251,9 +255,9 @@ public class AfterWatermarkStateMachine {
       // We are firing the late trigger, with implicit repeat
       ExecutableTriggerStateMachine lateSubtrigger = context.trigger().subTrigger(LATE_INDEX);
       lateSubtrigger.invokeOnFire(context);
-      // It is a OnceTrigger, so it must have finished; unfinished it and clear it
-      lateSubtrigger.invokeClear(context);
-      context.forTrigger(lateSubtrigger).trigger().setFinished(false);
+      // It is a OnceTrigger, so it must have finished. Reset tree will recursively clear the
+      // finished bits, including those of the subtriggers of a composite, and invoke clear.
+      context.forTrigger(lateSubtrigger).trigger().resetTree();
     }
   }
 

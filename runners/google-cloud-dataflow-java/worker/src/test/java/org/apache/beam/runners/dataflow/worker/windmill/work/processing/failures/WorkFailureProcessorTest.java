@@ -21,6 +21,8 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -29,7 +31,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.apache.beam.runners.dataflow.worker.WorkCancellingException;
+import org.apache.beam.runners.dataflow.worker.WorkItemCancelledException;
 import org.apache.beam.runners.dataflow.worker.streaming.ExecutableWork;
+import org.apache.beam.runners.dataflow.worker.streaming.FailedWorkHandler;
+import org.apache.beam.runners.dataflow.worker.streaming.MultiKeyCommitValidationException;
 import org.apache.beam.runners.dataflow.worker.streaming.Watermarks;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
@@ -37,9 +43,8 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItem;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
+import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Test;
@@ -50,6 +55,7 @@ import org.junit.runners.JUnit4;
 public class WorkFailureProcessorTest {
 
   private static final String DEFAULT_COMPUTATION_ID = "computationId";
+  private static final String DEFAULT_SYSTEM_NAME = "systemName";
 
   private static WorkFailureProcessor createWorkFailureProcessor(
       FailureTracker failureTracker, Supplier<Instant> clock) {
@@ -64,8 +70,8 @@ public class WorkFailureProcessorTest {
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
                 .build(),
-            /*useFairMonitor=*/ false,
-            /*useKeyGroupWorkQueue=*/ false);
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
 
     return WorkFailureProcessor.forTesting(workExecutor, failureTracker, Optional::empty, clock, 0);
   }
@@ -118,7 +124,11 @@ public class WorkFailureProcessorTest {
         createWorkFailureProcessor(streamingEngineFailureReporter());
     Set<Work> invalidWork = new HashSet<>();
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work),
+        new RuntimeException(),
+        invalidWork::add);
 
     assertThat(executedWork).isEmpty();
     assertThat(invalidWork).containsExactly(work.work());
@@ -135,7 +145,11 @@ public class WorkFailureProcessorTest {
         OutOfMemoryError.class,
         () ->
             workFailureProcessor.logAndProcessFailureBatch(
-                DEFAULT_COMPUTATION_ID, List.of(work), new OutOfMemoryError(), invalidWork::add));
+                DEFAULT_COMPUTATION_ID,
+                DEFAULT_SYSTEM_NAME,
+                List.of(work),
+                new OutOfMemoryError(),
+                invalidWork::add));
 
     assertThat(executedWork).isEmpty();
     assertThat(invalidWork).isEmpty();
@@ -150,7 +164,11 @@ public class WorkFailureProcessorTest {
         createWorkFailureProcessor(streamingApplianceFailureReporter(true));
     Set<Work> invalidWork = new HashSet<>();
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work),
+        new RuntimeException(),
+        invalidWork::add);
 
     assertThat(executedWork).isEmpty();
     assertThat(invalidWork).containsExactly(work.work());
@@ -165,7 +183,11 @@ public class WorkFailureProcessorTest {
         createWorkFailureProcessor(streamingEngineFailureReporter());
     Set<Work> invalidWork = new HashSet<>();
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(veryOldWork), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(veryOldWork),
+        new RuntimeException(),
+        invalidWork::add);
 
     assertThat(executedWork).isEmpty();
     assertThat(invalidWork).contains(veryOldWork.work());
@@ -180,7 +202,11 @@ public class WorkFailureProcessorTest {
         createWorkFailureProcessor(streamingEngineFailureReporter());
     Set<Work> invalidWork = new HashSet<>();
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work),
+        new RuntimeException(),
+        invalidWork::add);
 
     runWork.await();
     assertThat(invalidWork).isEmpty();
@@ -195,7 +221,11 @@ public class WorkFailureProcessorTest {
         createWorkFailureProcessor(streamingApplianceFailureReporter(false));
     Set<Work> invalidWork = new HashSet<>();
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work),
+        new RuntimeException(),
+        invalidWork::add);
 
     runWork.await();
     assertThat(invalidWork).isEmpty();
@@ -213,7 +243,11 @@ public class WorkFailureProcessorTest {
     Set<Work> invalidWork = new HashSet<>();
 
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work1, work2), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work1, work2),
+        new RuntimeException(),
+        invalidWork::add);
 
     runWork1.await();
     runWork2.await();
@@ -233,10 +267,95 @@ public class WorkFailureProcessorTest {
     Set<Work> invalidWork = new HashSet<>();
 
     workFailureProcessor.logAndProcessFailureBatch(
-        DEFAULT_COMPUTATION_ID, List.of(work1, work2), new RuntimeException(), invalidWork::add);
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work1, work2),
+        new RuntimeException(),
+        invalidWork::add);
 
     runWork1.await();
     assertThat(executedWork2).isEmpty();
     assertThat(invalidWork).containsExactly(work2.work());
+  }
+
+  @Test
+  public void logAndProcessFailureBatch_retriesOnMultiKeyCommitValidationException()
+      throws Throwable {
+    CountDownLatch runWork = new CountDownLatch(1);
+    ExecutableWork work = createWork(ignored -> runWork.countDown());
+    FailureTracker failureTracker = streamingEngineFailureReporter();
+    WorkFailureProcessor workFailureProcessor = createWorkFailureProcessor(failureTracker);
+    Set<Work> invalidWork = new HashSet<>();
+
+    workFailureProcessor.logAndProcessFailureBatch(
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_COMPUTATION_ID,
+        List.of(work),
+        new MultiKeyCommitValidationException("test"),
+        (FailedWorkHandler) invalidWork::add);
+
+    runWork.await();
+    assertThat(invalidWork).isEmpty();
+    assertThat(failureTracker.drainPendingFailuresToReport()).isEmpty();
+  }
+
+  @Test
+  public void logAndProcessFailureBatch_retriesUnfailedWorkOnWorkCancellingException()
+      throws Throwable {
+    CountDownLatch runWork1 = new CountDownLatch(1);
+    Set<Work> executedWork2 = new HashSet<>();
+    ExecutableWork work1 = createWork(ignored -> runWork1.countDown());
+    ExecutableWork work2 = createWork(executedWork2::add);
+    work2.work().setFailed();
+    FailureTracker failureTracker = streamingEngineFailureReporter();
+    WorkFailureProcessor workFailureProcessor = createWorkFailureProcessor(failureTracker);
+    Set<Work> invalidWork = new HashSet<>();
+
+    workFailureProcessor.logAndProcessFailureBatch(
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work1, work2),
+        UserCodeException.wrap(new RuntimeException(new WorkCancellingException(2L))),
+        invalidWork::add);
+
+    runWork1.await();
+    assertThat(executedWork2).isEmpty();
+    assertThat(invalidWork).containsExactly(work2.work());
+    assertThat(failureTracker.drainPendingFailuresToReport()).isEmpty();
+  }
+
+  @Test
+  public void logAndProcessFailureBatch_retriesUnfailedWorkOnWorkItemCancelledException()
+      throws Throwable {
+    CountDownLatch runWork1 = new CountDownLatch(1);
+    Set<Work> executedWork2 = new HashSet<>();
+    ExecutableWork work1 = createWork(ignored -> runWork1.countDown());
+    ExecutableWork work2 = createWork(executedWork2::add);
+    work2.work().setFailed();
+    FailureTracker failureTracker = streamingEngineFailureReporter();
+    WorkFailureProcessor workFailureProcessor = createWorkFailureProcessor(failureTracker);
+    Set<Work> invalidWork = new HashSet<>();
+
+    workFailureProcessor.logAndProcessFailureBatch(
+        DEFAULT_COMPUTATION_ID,
+        DEFAULT_SYSTEM_NAME,
+        List.of(work1, work2),
+        UserCodeException.wrap(new RuntimeException(new WorkItemCancelledException(2L))),
+        invalidWork::add);
+
+    runWork1.await();
+    assertThat(executedWork2).isEmpty();
+    assertThat(invalidWork).containsExactly(work2.work());
+    assertThat(failureTracker.drainPendingFailuresToReport()).isEmpty();
+  }
+
+  @Test
+  public void isWorkItemCancelledException_handlesCircularCausalChain() {
+    RuntimeException exception1 = new RuntimeException("err1");
+    RuntimeException exception2 = new RuntimeException("err2", exception1);
+    exception1.initCause(exception2);
+
+    assertThat(WorkItemCancelledException.isWorkItemCancelledException(exception1)).isFalse();
+    assertThat(WorkCancellingException.isWorkCancellingException(exception1)).isFalse();
   }
 }

@@ -34,6 +34,12 @@ import org.joda.time.Duration;
 })
 public interface DataflowStreamingPipelineOptions extends PipelineOptions {
 
+  /**
+   * Don't use. Experiment guarding multi key bundles. The feature is work in progress and
+   * incomplete.
+   */
+  String UNSTABLE_ENABLE_MULTI_KEY_BUNDLE = "unstable_enable_multi_key_bundle";
+
   /** Custom windmill_main binary to use with the streaming runner. */
   @Description("Custom windmill_main binary to use with the streaming runner")
   String getOverrideWindmillBinary();
@@ -133,14 +139,18 @@ public interface DataflowStreamingPipelineOptions extends PipelineOptions {
 
   void setWindmillMessagesBetweenIsReadyChecks(int value);
 
-  /** @deprecated since 2.73.0 */
+  /**
+   * @deprecated since 2.73.0
+   */
   @Deprecated
   @Description("Unused flag.")
   Boolean getUseWindmillIsolatedChannels();
 
   void setUseWindmillIsolatedChannels(Boolean value);
 
-  /** @deprecated since beam 2.73.0 */
+  /**
+   * @deprecated since beam 2.73.0
+   */
   @Deprecated
   @Description("Unused Flag")
   Boolean getUseSeparateWindmillHeartbeatStreams();
@@ -190,7 +200,7 @@ public interface DataflowStreamingPipelineOptions extends PipelineOptions {
 
   void setMaxStackTraceDepthToReport(int value);
 
-  @Description("Necessary duration for a commit to be considered stuck and invalidated.")
+  @Description("Necessary duration for a commit to be considered stuck and mark worker unhealthy.")
   @Default.Integer(60 * 60 * 1000)
   int getStuckCommitDurationMillis();
 

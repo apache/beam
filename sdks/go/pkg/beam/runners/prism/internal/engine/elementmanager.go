@@ -235,6 +235,10 @@ type ElementManager struct {
 	livePending     atomic.Int64   // An accessible live pending count. DEBUG USE ONLY
 	pendingElements sync.WaitGroup // pendingElements counts all unprocessed elements in a job. Jobs with no pending elements terminate successfully.
 
+	// Latched once any bundle returns a residual, after which a stage watermark
+	// can be pinned indefinitely and can't be relied on to schedule consumers.
+	sawResidual atomic.Bool
+
 	processTimeEvents *stageRefreshQueue // Manages sequence of stage updates when interfacing with processing time. Callers must hold refreshCond.L lock.
 	testStreamHandler *testStreamHandler // Optional test stream handler when a test stream is in the pipeline.
 }
@@ -309,6 +313,15 @@ func (em *ElementManager) StageStateful(ID string, stateTypeLen map[LinkID]func(
 	ss.kind = &statefulStageKind{}
 	ss.stateTypeLen = stateTypeLen
 	ss.inprogressKeys = set[string]{}
+}
+
+// StageRequiresTimeSortedInput marks the given stateful stage as requiring its
+// input sorted by event time. Data is held until the watermark passes its
+// timestamp plus the input's allowed lateness, then processed in timestamp order.
+func (em *ElementManager) StageRequiresTimeSortedInput(ID string, allowedLateness time.Duration) {
+	ss := em.stages[ID]
+	ss.requiresTimeSortedInput = true
+	ss.timeSortedAllowedLateness = allowedLateness
 }
 
 // StageOnWindowExpiration marks the given stage as stateful, which means elements are
@@ -454,6 +467,9 @@ func (em *ElementManager) Bundles(ctx context.Context, upstreamCancelFn context.
 			// Check each advanced stage, to see if it's able to execute based on the watermark.
 			for stageID := range advanced {
 				ss := em.stages[stageID]
+				if adj := ss.releaseDelayedResiduals(em, emNow); adj != 0 {
+					em.addPending(adj)
+				}
 				watermark, ready, ptimeEventsReady, injectedReady := ss.bundleReady(em, emNow)
 				if injectedReady {
 					ss.mu.Lock()
@@ -545,7 +561,7 @@ func (em *ElementManager) DumpStages() string {
 		if upS == "" {
 			upS = "IMPULSE  " // (extra spaces to allow print to align better.)
 		}
-		stageState = append(stageState, fmt.Sprintln(id, "watermark in", inW, "out", outW, "upstream", upW, "from", upS, "pending", ss.pending, "byKey", ss.pendingByKeys, "inprogressKeys", ss.inprogressKeys, "byBundle", ss.inprogressKeysByBundle, "holds", ss.watermarkHolds.heap, "holdCounts", ss.watermarkHolds.counts, "holdsInBundle", ss.inprogressHoldsByBundle, "pttEvents", ss.processingTimeTimers.toFire, "bundlesToInject", ss.bundlesToInject))
+		stageState = append(stageState, fmt.Sprintln(id, "watermark in", inW, "out", outW, "upstream", upW, "from", upS, "pending", ss.pending, "byKey", ss.pendingByKeys, "inprogressKeys", ss.inprogressKeys, "byBundle", ss.inprogressKeysByBundle, "holds", ss.watermarkHolds.heap, "holdCounts", ss.watermarkHolds.counts, "holdsInBundle", ss.inprogressHoldsByBundle, "pttEvents", ss.processingTimeTimers.toFire, "bundlesToInject", ss.bundlesToInject, "delayedResiduals", ss.delayedResiduals))
 
 		var outputConsumers, sideConsumers []string
 		for _, col := range ss.outputIDs {
@@ -755,12 +771,15 @@ func (em *ElementManager) StateForBundle(rb RunBundle) TentativeData {
 					linkMap[w] = wlinkMap
 				}
 				var mm map[string][][]byte
-				if len(data.Multimap) > 0 {
-					mm = map[string][][]byte{}
-					for uk, v := range data.Multimap {
-						// Clone the "holding" slice, but refer to the existing data bytes.
-						mm[uk] = append([][]byte(nil), v...)
+				for uk, v := range data.Multimap {
+					if len(v) == 0 {
+						continue
 					}
+					if mm == nil {
+						mm = map[string][][]byte{}
+					}
+					// Clone the "holding" slice, but refer to the existing data bytes.
+					mm[uk] = append([][]byte(nil), v...)
 				}
 				// Clone the "holding" slice, but refer to the existing data bytes.
 				wlinkMap[key] = StateData{
@@ -790,6 +809,24 @@ type Residuals struct {
 
 // reElementResiduals extracts the windowed value header from residual bytes, and explodes them
 // back out to their windows.
+// partitionResiduals splits residuals into those that return to pending at
+// once and those to park, grouped by the processing time they become
+// schedulable per their SDK requested resume delay.
+func partitionResiduals(emNow mtime.Time, data []Residual) (immediate []Residual, delayed map[mtime.Time][]Residual) {
+	for _, r := range data {
+		if r.Delay <= 0 {
+			immediate = append(immediate, r)
+			continue
+		}
+		if delayed == nil {
+			delayed = map[mtime.Time][]Residual{}
+		}
+		fireAt := emNow.Add(r.Delay)
+		delayed[fireAt] = append(delayed[fireAt], r)
+	}
+	return immediate, delayed
+}
+
 func reElementResiduals(residuals []Residual, inputInfo PColInfo, rb RunBundle) []element {
 	var unprocessedElements []element
 	for _, residual := range residuals {
@@ -841,6 +878,17 @@ func reElementResiduals(residuals []Residual, inputInfo PColInfo, rb RunBundle) 
 // input elements, and the committed output elements.
 func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PColInfo, d TentativeData, inputInfo PColInfo, residuals Residuals) {
 	stage := em.stages[rb.StageID]
+	// Consumers that received data from this bundle, recorded so they can still
+	// be scheduled when this stage's output watermark is held back. Only needed
+	// once something self checkpoints, so pipelines that never do keep their
+	// previous bundle scheduling exactly.
+	if len(residuals.Data) > 0 {
+		em.sawResidual.Store(true)
+	}
+	var changedConsumers set[string]
+	if em.sawResidual.Load() {
+		changedConsumers = set[string]{}
+	}
 	var seq int
 	for output, data := range d.Raw {
 		info := col2Coders[output]
@@ -910,6 +958,9 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 				count = consumer.AddPending(em, newPending)
 			}
 			em.addPending(count)
+			if changedConsumers != nil && count > 0 {
+				changedConsumers.insert(sID)
+			}
 		}
 		for _, link := range sideConsumers {
 			consumer := em.stages[link.Global]
@@ -917,21 +968,34 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 		}
 	}
 
+	// Single processing time sample for this persist, for timer rebasing and
+	// residual delays alike. processTimeEvents requires the refresh lock.
+	em.refreshCond.L.Lock()
+	emNow := em.processingTimeNow()
+	em.refreshCond.L.Unlock()
+
 	// Triage timers into their time domains for scheduling.
 	// EventTime timers are handled with normal elements,
 	// ProcessingTime timers need to be scheduled into the processing time based queue.
-	newHolds, ptRefreshes := em.triageTimers(d, inputInfo, stage)
+	newHolds, ptRefreshes := em.triageTimers(d, inputInfo, stage, emNow)
 
-	// TODO(https://github.com/apache/beam/issues/39446)
-	// Return unprocessed to this stage's pending
-	// TODO sort out pending element watermark holds for process continuation residuals.
-	unprocessedElements := reElementResiduals(residuals.Data, inputInfo, rb)
-
-	// Add unprocessed back to the pending stack.
+	// A residual with an SDK requested resume delay is parked until that
+	// processing time arrives; the rest return to pending immediately.
+	immediate, delayed := partitionResiduals(emNow, residuals.Data)
+	unprocessedElements := reElementResiduals(immediate, inputInfo, rb)
 	if len(unprocessedElements) > 0 {
-		// TODO actually reschedule based on the residuals delay...
 		count := stage.AddPending(em, unprocessedElements)
 		em.addPending(count)
+	}
+	for fireAt, rs := range delayed {
+		elems := reElementResiduals(rs, inputInfo, rb)
+		if len(elems) == 0 {
+			continue
+		}
+		stage.parkResiduals(fireAt, elems)
+		em.addPending(len(elems))
+		// Schedules the release and, under a real-time clock, the wake-up.
+		ptRefreshes.insert(fireAt)
 	}
 	// Clear out the inprogress elements associated with the completed bundle.
 	// Must be done after adding the new pending elements to avoid an incorrect
@@ -942,6 +1006,12 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 		// even if a panic occurs during `em.addPending`. This prevents potential deadlocks
 		// if the waitgroup unexpectedly drops below zero due to a runner bug.
 		defer stage.mu.Unlock()
+		if len(changedConsumers) > 0 {
+			if stage.consumersWithNewData == nil {
+				stage.consumersWithNewData = set[string]{}
+			}
+			stage.consumersWithNewData.merge(changedConsumers)
+		}
 		completed := stage.inprogress[rb.BundleID]
 		em.addPending(-len(completed.es))
 		delete(stage.inprogress, rb.BundleID)
@@ -1011,7 +1081,7 @@ func (em *ElementManager) PersistBundle(rb RunBundle, col2Coders map[string]PCol
 }
 
 // triageTimers prepares received timers for eventual firing, as well as rebasing processing time timers as needed.
-func (em *ElementManager) triageTimers(d TentativeData, inputInfo PColInfo, stage *stageState) (map[mtime.Time]int, set[mtime.Time]) {
+func (em *ElementManager) triageTimers(d TentativeData, inputInfo PColInfo, stage *stageState, emNow mtime.Time) (map[mtime.Time]int, set[mtime.Time]) {
 	// Process each timer family in the order we received them, so we can filter to the last one.
 	// Since we're process each timer family individually, use a unique key for each userkey, tag, window.
 	// The last timer set for each combination is the next one we're keeping.
@@ -1020,10 +1090,6 @@ func (em *ElementManager) triageTimers(d TentativeData, inputInfo PColInfo, stag
 		tag string
 		win typex.Window
 	}
-	em.refreshCond.L.Lock()
-	emNow := em.processingTimeNow()
-	em.refreshCond.L.Unlock()
-
 	var pendingEventTimers []element
 	var pendingProcessingTimers []fireElement
 	stageRefreshTimes := set[mtime.Time]{}
@@ -1046,6 +1112,10 @@ func (em *ElementManager) triageTimers(d TentativeData, inputInfo PColInfo, stag
 			elm.family = tentativeKey.Family
 
 			if stage.processingTimeTimersFamilies[elm.family] {
+				if elm.sequence < 0 {
+					pendingProcessingTimers = append(pendingProcessingTimers, fireElement{timer: elm})
+					continue
+				}
 				// Conditionally rebase processing time or always rebase?
 				newTimerFire := rebaseProcessingTime(emNow, elm.timestamp)
 				elm.timestamp = elm.holdTimestamp // Processing Time always uses the hold timestamp as the resulting event time.
@@ -1101,6 +1171,9 @@ func (em *ElementManager) ReturnResiduals(rb RunBundle, firstRsIndex int, inputI
 	stage := em.stages[rb.StageID]
 
 	stage.splitBundle(rb, firstRsIndex, em)
+	if len(residuals.Data) > 0 {
+		em.sawResidual.Store(true)
+	}
 	unprocessedElements := reElementResiduals(residuals.Data, inputInfo, rb)
 	if len(unprocessedElements) > 0 {
 		slog.Debug("ReturnResiduals: unprocessed elements", "bundle", rb, "count", len(unprocessedElements))
@@ -1211,9 +1284,17 @@ type stageState struct {
 	estimatedOutput    mtime.Time // Estimated watermark output from DoFns
 	previousInput      mtime.Time // input watermark before the latest watermark refresh
 
+	// Consumers handed data by a bundle, pending delivery to the scheduler.
+	consumersWithNewData set[string]
+
 	pending    elementHeap                          // pending input elements for this stage that are to be processesd
 	inprogress map[string]elements                  // inprogress elements by active bundles, keyed by bundle
 	sideInputs map[LinkID]map[typex.Window][][]byte // side input data for this stage, from {tid, inputID} -> window
+
+	// Residual elements parked until the processing time they become schedulable,
+	// per the SDK's requested resume delay. Parked elements pin the input
+	// watermark like pending elements until they are released.
+	delayedResiduals map[mtime.Time][]element
 
 	// Fields for stateful stages which need to be per key.
 	pendingByKeys          map[string]*dataAndTimers                             // pending input elements by Key, if stateful.
@@ -1223,6 +1304,11 @@ type stageState struct {
 	stateTypeLen           map[LinkID]func([]byte) int                           // map from state to a function that will produce the total length of a single value in bytes.
 	bundlesToInject        []RunBundle                                           // bundlesToInject are triggered bundles that will be injected by the watermark loop to avoid premature pipeline termination.
 	bundlePanes            map[string]map[typex.Window]map[string]typex.PaneInfo // PaneInfo snapshot for bundles, from BundleID -> window -> userKey
+
+	// Whether the stage requires its input sorted by event time, and the
+	// allowed lateness of that input. See timeSortedDataReadyLocked.
+	requiresTimeSortedInput   bool
+	timeSortedAllowedLateness time.Duration
 
 	// Accounting for handling watermark holds for timers.
 	// We track the count of timers with the same hold, and clear it from
@@ -1343,6 +1429,38 @@ func (ss *stageState) AddPending(em *ElementManager, newPending []element) int {
 	return ss.kind.addPending(ss, em, newPending)
 }
 
+// parkResiduals defers residual elements until fireAt in processing time.
+// Parked elements pin the input watermark via minPendingTimestampLocked.
+// Callers must schedule a processing time refresh for the stage at fireAt.
+func (ss *stageState) parkResiduals(fireAt mtime.Time, elems []element) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.delayedResiduals == nil {
+		ss.delayedResiduals = map[mtime.Time][]element{}
+	}
+	ss.delayedResiduals[fireAt] = append(ss.delayedResiduals[fireAt], elems...)
+}
+
+// releaseDelayedResiduals moves parked residuals that are schedulable at
+// emNow to pending, and returns the resulting pending count adjustment.
+// Callers must hold em.refreshCond.L.
+func (ss *stageState) releaseDelayedResiduals(em *ElementManager, emNow mtime.Time) int {
+	ss.mu.Lock()
+	var due []element
+	for t, elems := range ss.delayedResiduals {
+		if t <= emNow {
+			due = append(due, elems...)
+			delete(ss.delayedResiduals, t)
+		}
+	}
+	ss.mu.Unlock()
+	if len(due) == 0 {
+		return 0
+	}
+	// The parked elements were counted when parked; report only the delta.
+	return ss.AddPending(em, due) - len(due)
+}
+
 func (ss *stageState) injectTriggeredBundlesIfReady(em *ElementManager, window typex.Window, key string) int {
 	// Check on triggers for this key.
 	// Callers must hold em.refreshCond.L
@@ -1418,6 +1536,20 @@ func (ss *stageState) injectTriggeredBundlesIfReady(em *ElementManager, window t
 	return count
 }
 
+// isTriggerFinished returns true if the root trigger for the given window and key
+// has finished, meaning the window is closed and no further panes will be produced.
+// Callers must hold ss.mu.
+func (ss *stageState) isTriggerFinished(window typex.Window, key string) bool {
+	if ss.strat.Trigger == nil {
+		return false
+	}
+	state, ok := ss.state[LinkID{}][window][key]
+	if !ok {
+		return false
+	}
+	return state.getTriggerState(ss.strat.Trigger).finished
+}
+
 // addPending for aggregate stages behaves likes stateful stages, but don't need to handle timers or a separate window
 // expiration condition.
 func (*aggregateStageKind) addPending(ss *stageState, em *ElementManager, newPending []element) int {
@@ -1446,6 +1578,13 @@ func (*aggregateStageKind) addPending(ss *stageState, em *ElementManager, newPen
 
 	count := 0
 	for _, e := range newPending {
+		if len(e.keyBytes) > 0 && ss.isTriggerFinished(e.window, string(e.keyBytes)) {
+			// The trigger for this window and key has already finished, so the
+			// window is closed. Drop the element, matching the Java ReduceFnRunner
+			// (droppedDueToClosedWindow). Otherwise the element would be emitted
+			// in an extra pane when the watermark passes the end of the window.
+			continue
+		}
 		count++
 		if len(e.keyBytes) == 0 {
 			panic(fmt.Sprintf("zero length key: %v %v", ss.ID, ss.inputID))
@@ -1478,6 +1617,7 @@ func (*statefulStageKind) addPending(ss *stageState, em *ElementManager, newPend
 		ss.pendingByKeys = map[string]*dataAndTimers{}
 	}
 	count := 0
+	owedCallbacks := 0
 	for _, e := range newPending {
 		count++
 		if len(e.keyBytes) == 0 {
@@ -1489,13 +1629,18 @@ func (*statefulStageKind) addPending(ss *stageState, em *ElementManager, newPend
 				timers: map[timerKey]timerTimes{},
 			}
 			ss.pendingByKeys[string(e.keyBytes)] = dnt
-			if ss.keysToExpireByWindow != nil {
-				w, ok := ss.keysToExpireByWindow[e.window]
-				if !ok {
-					w = make(set[string])
-					ss.keysToExpireByWindow[e.window] = w
-				}
+		}
+		// The key owes an OnWindowExpiration callback for each window it uses.
+		// A cleared timer, with a sequence of -1, doesn't use its window.
+		if ss.keysToExpireByWindow != nil && e.sequence >= 0 {
+			w, ok := ss.keysToExpireByWindow[e.window]
+			if !ok {
+				w = make(set[string])
+				ss.keysToExpireByWindow[e.window] = w
+			}
+			if !w.present(string(e.keyBytes)) {
 				w.insert(string(e.keyBytes))
+				owedCallbacks++
 			}
 		}
 		heap.Push(&dnt.elements, e)
@@ -1522,7 +1667,9 @@ func (*statefulStageKind) addPending(ss *stageState, em *ElementManager, newPend
 			}
 		}
 	}
-	return count
+	// Owed callbacks are pending too, so the job can't end before they run.
+	// Each is released when its expiry bundle persists.
+	return count + owedCallbacks
 }
 
 func (*ordinaryStageKind) addPending(ss *stageState, em *ElementManager, newPending []element) int {
@@ -1822,12 +1969,6 @@ keysPerBundle:
 		if ss.inprogressKeys.present(k) {
 			continue
 		}
-		newKeys.insert(k)
-		// Track the min-timestamp for later watermark handling.
-		if dnt.elements[0].timestamp < minTs {
-			minTs = dnt.elements[0].timestamp
-		}
-
 		dataInBundle := false
 
 		var toProcessForKey []element
@@ -1846,6 +1987,10 @@ keysPerBundle:
 					(!dataInBundle && !dnt.elements[0].IsTimer())) { // we're about to add data to a bundle that already has a time
 				break
 			}
+			if dnt.elements[0].IsData() && !ss.timeSortedDataReadyLocked(dnt.elements[0].timestamp, watermark) {
+				// Hold data, and anything after it, until it can be time sorted.
+				break
+			}
 			e := heap.Pop(&dnt.elements).(element)
 			if e.IsData() {
 				dataInBundle = true
@@ -1855,7 +2000,7 @@ keysPerBundle:
 					timerCleared = true
 					continue // Timer has "fired" already, so this can be ignored.
 				}
-				if e.timestamp != lastSet.firing {
+				if e.sequence < 0 || e.timestamp != lastSet.firing || e.holdTimestamp != lastSet.hold {
 					timerCleared = true
 					continue
 				}
@@ -1874,20 +2019,66 @@ keysPerBundle:
 				break
 			}
 		}
+		if len(toProcessForKey) > 0 {
+			newKeys.insert(k)
+			// Track the min-timestamp for later watermark handling. Elements pop
+			// in timestamp order, so the first selected one is the earliest.
+			if ts := toProcessForKey[0].timestamp; ts < minTs {
+				minTs = ts
+			}
+		}
 		toProcess = append(toProcess, toProcessForKey...)
 
 		if dnt.elements.Len() == 0 {
 			delete(ss.pendingByKeys, k)
 		}
-		if OneKeyPerBundle {
+		// A key that yielded nothing, such as one headed by a timer above the
+		// watermark, must not consume the single key slot, or the bundle is empty
+		// and the stage keeps rescheduling on it.
+		if OneKeyPerBundle && len(toProcessForKey) > 0 {
 			break keysPerBundle
 		}
 	}
 
-	// If we're out of data, and timers were not cleared then the watermark is accurate.
-	stillSchedulable := !(len(ss.pendingByKeys) == 0 && !timerCleared)
+	// Reschedule only when a later bundle could build something, or a cleared
+	// timer may have held back the minimum pending timestamp.
+	stillSchedulable := timerCleared || ss.hasBuildableDataLocked(watermark)
 
 	return toProcess, minTs, newKeys, holdsInBundle, nil, stillSchedulable, 0
+}
+
+// hasBuildableDataLocked reports whether a key that isn't in progress heads its
+// heap with data, or with a timer the watermark has reached. Callers hold ss.mu.
+func (ss *stageState) hasBuildableDataLocked(watermark mtime.Time) bool {
+	for k, dnt := range ss.pendingByKeys {
+		if ss.inprogressKeys.present(k) {
+			continue
+		}
+		if dnt.elements.Len() == 0 {
+			continue
+		}
+		e := dnt.elements[0]
+		if e.IsData() && ss.timeSortedDataReadyLocked(e.timestamp, watermark) {
+			return true
+		}
+		if e.IsTimer() && e.timestamp <= watermark {
+			return true
+		}
+	}
+	return false
+}
+
+// timeSortedDataReadyLocked reports whether a data element with the given
+// timestamp may be processed at the given watermark. Data for stages that
+// require time sorted input is held until the watermark passes its timestamp
+// plus the allowed lateness, so no earlier element that isn't droppably late
+// can still arrive, and held elements are processed in timestamp order.
+// Data for other stages is always ready. Callers hold ss.mu.
+func (ss *stageState) timeSortedDataReadyLocked(ts, watermark mtime.Time) bool {
+	if !ss.requiresTimeSortedInput || watermark == mtime.MaxTimestamp {
+		return true
+	}
+	return ts.Add(ss.timeSortedAllowedLateness) <= watermark
 }
 
 // buildEventTimeBundle for aggregation stages, processes all elements that are within the watermark for completed windows.
@@ -2123,7 +2314,15 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 		// triggers don't hold back the watermark, so no holds are in the triggered bundle.
 		var pendingAdjustment int
 		var elems []element
-		state := ss.state[LinkID{}][e.window][string(e.keyBytes)]
+		wv, ok := ss.state[LinkID{}][e.window]
+		if !ok {
+			// The window's trigger state has already been garbage collected because
+			// the output watermark passed the end of the window (e.g. the final
+			// on-time pane fired). The window is closed, so this stale
+			// AfterProcessingTime timer must not produce another pane.
+			return toProcess, panesInBundle, 0
+		}
+		state := wv[string(e.keyBytes)]
 		endOfWindowReached := e.window.MaxTimestamp() < ss.input
 		ready := ss.strat.IsTriggerReady(triggerInput{
 			newElementCount:    0,
@@ -2138,7 +2337,7 @@ func (*aggregateStageKind) buildProcessingTimeBundle(ss *stageState, em *Element
 			elems, pendingAdjustment = ss.buildTriggeredBundle(em, string(e.keyBytes), e.window)
 			toProcess = append(toProcess, elems...)
 
-			ss.state[LinkID{}][e.window][string(e.keyBytes)] = state
+			wv[string(e.keyBytes)] = state
 
 			panesInBundle = append(panesInBundle, bundlePane{})
 		}
@@ -2198,9 +2397,20 @@ func (ss *stageState) splitBundle(rb RunBundle, firstResidual int, em *ElementMa
 
 	es.es = prim
 
+	// A key stays assigned to this bundle while any primary element still
+	// carries it. Releasing it would let a residual of the same key run in a
+	// second bundle while the primary is still processing it, so both bundles
+	// would start from the same state and the last commit would drop the
+	// other's state changes.
+	primKeys := set[string]{}
+	for _, e := range prim {
+		primKeys.insert(string(e.keyBytes))
+	}
 	for _, e := range res {
-		delete(ss.inprogressKeysByBundle[rb.BundleID], string(e.keyBytes))
-		delete(ss.inprogressKeys, string(e.keyBytes))
+		if k := string(e.keyBytes); !primKeys.present(k) {
+			delete(ss.inprogressKeysByBundle[rb.BundleID], k)
+			delete(ss.inprogressKeys, k)
+		}
 
 		if e.IsTimer() {
 			slog.Warn("Unexpected split on a bundle with timers. See https://github.com/apache/beam/issues/35771 for information.")
@@ -2237,6 +2447,13 @@ func (ss *stageState) minPendingTimestampLocked() mtime.Time {
 	}
 	for _, es := range ss.inprogress {
 		minPending = mtime.Min(minPending, es.minTimestamp)
+	}
+	// Parked residuals are pending work that is not yet schedulable, and
+	// must pin the input watermark like any other pending element.
+	for _, elems := range ss.delayedResiduals {
+		for _, e := range elems {
+			minPending = mtime.Min(minPending, e.timestamp)
+		}
 	}
 	return minPending
 }
@@ -2286,9 +2503,16 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 	if minWatermarkHold < newOut {
 		newOut = minWatermarkHold
 	}
-	// If the newOut is smaller, then don't change downstream watermarks.
+	// If the newOut is smaller, then don't change downstream watermarks. Any
+	// consumer that received data still needs scheduling, since an unadvancing
+	// watermark is otherwise the only thing that would surface it.
 	if newOut <= ss.output {
-		return nil
+		// Late data may have used a window that has already expired, which still
+		// owes its OnWindowExpiration callbacks.
+		ss.createOnWindowExpirationBundles(ss.output, em)
+		refreshes := ss.consumersWithNewData
+		ss.consumersWithNewData = nil
+		return refreshes
 	}
 
 	// If bigger, advance the output watermark
@@ -2302,8 +2526,8 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 		for win := range wins {
 			// Clear out anything we've already used.
 			if ss.strat.EarliestCompletion(win) < newOut {
-				// If the expiry is in progress, skip this window.
-				if ss.inProgressExpiredWindows[win] > 0 {
+				// If the expiry is in progress or still owed, skip this window.
+				if ss.inProgressExpiredWindows[win] > 0 || ss.keysToExpireByWindow[win] != nil {
 					continue
 				}
 				delete(wins, win)
@@ -2313,8 +2537,8 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 	for _, wins := range ss.state {
 		for win := range wins {
 			if ss.strat.EarliestCompletion(win) < newOut {
-				// If the expiry is in progress, skip collecting this window.
-				if ss.inProgressExpiredWindows[win] > 0 {
+				// If the expiry is in progress or still owed, skip collecting this window.
+				if ss.inProgressExpiredWindows[win] > 0 || ss.keysToExpireByWindow[win] != nil {
 					continue
 				}
 				delete(wins, win)
@@ -2328,6 +2552,7 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 
 	// Update this stage's output watermark, and then propagate that to downstream stages
 	refreshes := set[string]{}
+	ss.consumersWithNewData = nil
 	ss.output = newOut
 	for _, outputCol := range ss.outputIDs {
 		consumers := em.consumers[outputCol]
@@ -2346,8 +2571,8 @@ func (ss *stageState) updateWatermarks(em *ElementManager) set[string] {
 
 // createOnWindowExpirationBundles injects bundles when windows
 // expire for all keys that were used in that window. Returns true if any
-// bundles are created, which means that the window must not yet be garbage
-// collected.
+// window has expired, which means that the output watermark must wait for
+// its bundles.
 //
 // Must be called within the stageState.mu's and the ElementManager.refreshCond
 // critical sections.
@@ -2360,9 +2585,6 @@ func (ss *stageState) createOnWindowExpirationBundles(newOut mtime.Time, em *Ele
 		}
 		// We can't advance the output watermark if there's garbage to collect.
 		preventDownstreamUpdate = true
-		// Hold off on garbage collecting data for these windows while these
-		// are in progress.
-		ss.inProgressExpiredWindows[win] += 1
 
 		// Produce bundle(s) for these keys and window, and inject them.
 		wm := win.MaxTimestamp()
@@ -2373,7 +2595,9 @@ func (ss *stageState) createOnWindowExpirationBundles(newOut mtime.Time, em *Ele
 		busyKeys := set[string]{}
 		usedKeys := set[string]{}
 		for k := range keys {
-			if ss.inprogressKeys.present(k) {
+			// A key in a bundle, or with late data still to process in this window,
+			// expires once that's done.
+			if ss.inprogressKeys.present(k) || ss.hasPendingDataLocked(k, win) {
 				busyKeys.insert(k)
 				continue
 			}
@@ -2390,7 +2614,17 @@ func (ss *stageState) createOnWindowExpirationBundles(newOut mtime.Time, em *Ele
 				elmBytes:      nil,
 			})
 		}
-		em.addPending(len(toProcess))
+		if len(toProcess) == 0 {
+			// Every key is busy, so there's no bundle to build. The window keeps all
+			// its keys, and expires once one of them is done.
+			continue
+		}
+		// Hold off on garbage collecting data for these windows while these
+		// are in progress. Only a bundle that gets built counts, since its
+		// persist is what releases this.
+		ss.inProgressExpiredWindows[win] += 1
+		// statefulStageKind.addPending already counted these callbacks as
+		// pending, when their keys first used the window.
 		ss.watermarkHolds.Add(wm, 1)
 		ss.makeInProgressBundle(
 			func() string { return rb.BundleID },
@@ -2418,6 +2652,21 @@ func (ss *stageState) createOnWindowExpirationBundles(newOut mtime.Time, em *Ele
 	return preventDownstreamUpdate
 }
 
+// hasPendingDataLocked reports whether the key has data to process in the window.
+// Callers hold ss.mu.
+func (ss *stageState) hasPendingDataLocked(key string, win typex.Window) bool {
+	dnt, ok := ss.pendingByKeys[key]
+	if !ok {
+		return false
+	}
+	for _, e := range dnt.elements {
+		if e.IsData() && e.window == win {
+			return true
+		}
+	}
+	return false
+}
+
 // bundleReady returns the maximum allowed watermark for this stage, and whether
 // it's permitted to execute by side inputs.
 func (ss *stageState) bundleReady(em *ElementManager, emNow mtime.Time) (mtime.Time, bool, bool, bool) {
@@ -2435,13 +2684,20 @@ func (ss *stageState) bundleReady(em *ElementManager, emNow mtime.Time) (mtime.T
 	previousInputW := ss.previousInput
 
 	_, isOrdinaryStage := ss.kind.(*ordinaryStageKind)
-	if isOrdinaryStage && len(ss.sides) == 0 {
+	_, isStatefulStage := ss.kind.(*statefulStageKind)
+	switch {
+	case isOrdinaryStage && len(ss.sides) == 0:
 		// For ordinary stage with no side inputs, we use whether there are pending elements to determine
 		// whether a bundle is ready or not.
 		if len(ss.pending) == 0 {
 			return mtime.MinTimestamp, false, ptimeEventsReady, injectedReady
 		}
-	} else if inputW == upstreamW && previousInputW == inputW {
+	case isStatefulStage && len(ss.sides) == 0 && em.sawResidual.Load() && ss.hasBuildableDataLocked(upstreamW):
+		// A stateful stage processes pending data at whatever the current
+		// watermark is, so data alone makes it ready once something is self
+		// checkpointing. Side input readiness comes from the watermark, so
+		// stages that read one keep waiting.
+	case inputW == upstreamW && previousInputW == inputW:
 		// Otherwise, use the progression of watermark to determine the bundle readiness.
 		slog.Debug("bundleReady: unchanged upstream watermark",
 			slog.String("stage", ss.ID),

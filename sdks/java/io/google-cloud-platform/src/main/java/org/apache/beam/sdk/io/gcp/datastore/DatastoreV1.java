@@ -17,6 +17,10 @@
  */
 package org.apache.beam.sdk.io.gcp.datastore;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.datastore.v1.PropertyFilter.Operator.EQUAL;
 import static com.google.datastore.v1.PropertyOrder.Direction.DESCENDING;
 import static com.google.datastore.v1.QueryResultBatch.MoreResultsType.NOT_FINISHED;
@@ -26,15 +30,18 @@ import static com.google.datastore.v1.client.DatastoreHelper.makeFilter;
 import static com.google.datastore.v1.client.DatastoreHelper.makeOrder;
 import static com.google.datastore.v1.client.DatastoreHelper.makeUpsert;
 import static com.google.datastore.v1.client.DatastoreHelper.makeValue;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Verify.verify;
 
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.auth.Credentials;
 import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.hadoop.util.ChainingHttpRequestInitializer;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.datastore.v1.CommitRequest;
 import com.google.datastore.v1.CommitResponse;
 import com.google.datastore.v1.Entity;
@@ -106,12 +113,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -1351,7 +1352,7 @@ public class DatastoreV1 {
     /** Same as {@link WriteWithSummary#withProjectId(String)} but with a {@link ValueProvider}. */
     public WriteWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Same as {@link WriteWithSummary#withDatabaseId(String)} but with a {@link ValueProvider}. */
@@ -1366,12 +1367,12 @@ public class DatastoreV1 {
      */
     public WriteWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Returns a new {@link WriteWithSummary} that does not throttle during ramp-up. */
     public WriteWithSummary withRampupThrottlingDisabled() {
-      return new WriteWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1387,7 +1388,7 @@ public class DatastoreV1 {
      */
     public WriteWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new WriteWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new WriteWithSummary(projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 
@@ -1399,6 +1400,7 @@ public class DatastoreV1 {
   public static class Write extends PTransform<PCollection<Entity>, PDone> {
 
     WriteWithSummary inner;
+
     /**
      * Note that {@code projectId} is only {@code @Nullable} as a matter of build order, but if it
      * is {@code null} at instantiation time, an error will be thrown.
@@ -1567,7 +1569,8 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1586,12 +1589,13 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /** Returns a new {@link DeleteEntityWithSummary} that does not throttle during ramp-up. */
     public DeleteEntityWithSummary withRampupThrottlingDisabled() {
-      return new DeleteEntityWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new DeleteEntityWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1609,7 +1613,8 @@ public class DatastoreV1 {
      */
     public DeleteEntityWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new DeleteEntityWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteEntityWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 
@@ -1798,7 +1803,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withLocalhost(String localhost) {
       checkArgument(localhost != null, "localhost can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1806,7 +1812,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withProjectId(ValueProvider<String> projectId) {
       checkArgument(projectId != null, "projectId can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
 
     /**
@@ -1820,7 +1827,7 @@ public class DatastoreV1 {
 
     /** Returns a new {@link DeleteKeyWithSummary} that does not throttle during ramp-up. */
     public DeleteKeyWithSummary withRampupThrottlingDisabled() {
-      return new DeleteKeyWithSummary(projectId, localhost, false, hintNumWorkers);
+      return new DeleteKeyWithSummary(projectId, databaseId, localhost, false, hintNumWorkers);
     }
 
     /**
@@ -1838,7 +1845,8 @@ public class DatastoreV1 {
      */
     public DeleteKeyWithSummary withHintNumWorkers(ValueProvider<Integer> hintNumWorkers) {
       checkArgument(hintNumWorkers != null, "hintNumWorkers can not be null");
-      return new DeleteKeyWithSummary(projectId, localhost, throttleRampup, hintNumWorkers);
+      return new DeleteKeyWithSummary(
+          projectId, databaseId, localhost, throttleRampup, hintNumWorkers);
     }
   }
 
@@ -1983,6 +1991,7 @@ public class DatastoreV1 {
     protected @Nullable String localhost;
     protected boolean throttleRampup;
     protected ValueProvider<Integer> hintNumWorkers;
+
     /** A function that transforms each {@code T} into a mutation. */
     private final SimpleFunction<T, Mutation> mutationFn;
 
@@ -2338,9 +2347,12 @@ public class DatastoreV1 {
       Mutation mutation = c.element();
       int size = mutation.getSerializedSize();
       ProcessContextAdapter<OutT> contextAdapter = new ProcessContextAdapter<>(c);
+      com.google.datastore.v1.Key key = getKey(mutation);
 
-      if (!uniqueMutationKeys.add(getKey(mutation))) {
+      if (!uniqueMutationKeys.add(key)) {
         flushBatch(contextAdapter);
+        checkState(
+            uniqueMutationKeys.add(key), "Key %s still present in batch after flushing.", key);
       }
 
       if (mutations.size() > 0

@@ -17,11 +17,13 @@
  */
 package org.apache.beam.sdk.io.aws2.kinesis;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.beam.sdk.io.aws2.kinesis.TimeUtil.minTimestamp;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
+import com.google.common.collect.ForwardingIterator;
+import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,8 +39,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Supplier;
 import org.apache.beam.repackaged.core.org.apache.commons.lang3.RandomStringUtils;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ForwardingIterator;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -185,8 +185,7 @@ class EFOShardSubscribersPool {
    * it is better to poll again instead of having {@link EFOKinesisReader#advance()} signalling
    * false to Beam. Otherwise, Beam would poll again later, which would introduce unnecessary delay.
    */
-  @Nullable
-  KinesisRecord getNextRecord() throws IOException {
+  @Nullable KinesisRecord getNextRecord() throws IOException {
     while (true) {
       if (!isStopped && subscriptionError != null) {
         // Stop the pool to cancel all subscribers and prevent new subscriptions.

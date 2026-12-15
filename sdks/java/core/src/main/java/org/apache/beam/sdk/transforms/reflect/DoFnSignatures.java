@@ -17,9 +17,14 @@
  */
 package org.apache.beam.sdk.transforms.reflect;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Maps;
 import com.google.errorprone.annotations.FormatMethod;
 import com.google.errorprone.annotations.FormatString;
 import java.lang.annotation.Annotation;
@@ -99,11 +104,6 @@ import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.TypeParameter;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -425,7 +425,7 @@ public class DoFnSignatures {
 
     /** Indicates whether the specified {@link Parameter} is known in this context. */
     public boolean hasParameter(Class<? extends Parameter> type) {
-      return extraParameters.stream().anyMatch(Predicates.instanceOf(type)::apply);
+      return extraParameters.stream().anyMatch(Predicates.instanceOf(type));
     }
 
     /**
@@ -461,6 +461,7 @@ public class DoFnSignatures {
     public Map<String, TimerParameter> getTimerParameters() {
       return Collections.unmodifiableMap(timerParameters);
     }
+
     /**
      * TimerMap parameters declared in this context, keyed by {@link
      * org.apache.beam.sdk.transforms.DoFn.TimerFamily}.
@@ -468,6 +469,7 @@ public class DoFnSignatures {
     public Map<String, TimerFamilyParameter> getTimerFamilyParameters() {
       return Collections.unmodifiableMap(timerFamilyParameters);
     }
+
     /** Extra parameters in their entirety. Unmodifiable. */
     public List<Parameter> getExtraParameters() {
       return Collections.unmodifiableList(extraParameters);

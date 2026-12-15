@@ -20,6 +20,11 @@ package org.apache.beam.sdk.io.gcp.firestore;
 import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.StatusCode;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Ints;
 import com.google.rpc.Code;
 import java.util.Collections;
 import java.util.Iterator;
@@ -44,11 +49,6 @@ import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.sdk.util.MovingFunction;
 import org.apache.beam.sdk.util.Sleeper;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -72,6 +72,7 @@ final class RpcQosImpl implements RpcQos {
           .stream()
           .map(Code::getNumber)
           .collect(ImmutableSet.toImmutableSet());
+
   /**
    * The target minimum number of requests per samplePeriodMs, even if no requests succeed. Must be
    * greater than 0, else we could throttle to zero. Because every decision is probabilistic, there
@@ -375,6 +376,9 @@ final class RpcQosImpl implements RpcQos {
     @Override
     public boolean awaitSafeToProceed(Instant instant) throws InterruptedException {
       state.checkActive();
+      if (!options.isShouldThrottleRampup()) {
+        return super.awaitSafeToProceed(instant);
+      }
       Optional<Duration> shouldThrottle = writeRampUp.shouldThrottle(instant);
       if (shouldThrottle.isPresent()) {
         Duration throttleDuration = shouldThrottle.get();
@@ -391,7 +395,10 @@ final class RpcQosImpl implements RpcQos {
     public <ElementT extends Element<?>> FlushBufferImpl<ElementT> newFlushBuffer(
         Instant instantSinceEpoch) {
       state.checkActive();
-      int availableWriteCountBudget = writeRampUp.getAvailableWriteCountBudget(instantSinceEpoch);
+      int availableWriteCountBudget =
+          options.isShouldThrottleRampup()
+              ? writeRampUp.getAvailableWriteCountBudget(instantSinceEpoch)
+              : Integer.MAX_VALUE;
       int nextBatchMaxCount = wb.nextBatchMaxCount(instantSinceEpoch);
       int batchMaxCount =
           Ints.min(

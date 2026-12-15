@@ -17,12 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.collect.AbstractIterator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.AbstractIterator;
 
 /**
  * An iterable over elements backed by paginated GetData requests to Windmill. The iterable may be
@@ -105,10 +105,10 @@ class PagingIterable<ContinuationT, ResultT> implements Iterable<ResultT> {
         currentPage = valuesAndContPosition.getValues().iterator();
         StateTag.Builder<ContinuationT> nextPageBuilder =
             StateTag.of(
-                    nextPagePos.getKind(),
-                    nextPagePos.getTag(),
-                    nextPagePos.getStateFamily(),
-                    valuesAndContPosition.getContinuationPosition())
+                nextPagePos.getKind(),
+                nextPagePos.getTag(),
+                nextPagePos.getStateFamily(),
+                valuesAndContPosition.getContinuationPosition())
                 .toBuilder();
         if (secondPagePos.getSortedListRange() != null) {
           nextPageBuilder.setSortedListRange(secondPagePos.getSortedListRange());

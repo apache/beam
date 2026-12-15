@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.transform;
 
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.MathContext;
@@ -45,9 +48,6 @@ import org.apache.beam.sdk.transforms.Min;
 import org.apache.beam.sdk.transforms.Sample;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Built-in aggregations functions for COUNT/MAX/MIN/SUM/AVG/VAR_POP/VAR_SAMP. */
@@ -526,7 +526,10 @@ public class BeamBuiltinAggregations {
   static class FloatAvg extends Avg<Float> {
     @Override
     public @Nullable Float extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).floatValue();
+      if (accumulator.getKey() == 0) {
+        return null;
+      }
+      return (float) (accumulator.getValue().doubleValue() / accumulator.getKey());
     }
 
     @Override
@@ -538,7 +541,10 @@ public class BeamBuiltinAggregations {
   static class DoubleAvg extends Avg<Double> {
     @Override
     public @Nullable Double extractOutput(KV<Integer, BigDecimal> accumulator) {
-      return accumulator.getKey() == 0 ? null : prepareOutput(accumulator).doubleValue();
+      if (accumulator.getKey() == 0) {
+        return null;
+      }
+      return accumulator.getValue().doubleValue() / accumulator.getKey();
     }
 
     @Override
@@ -563,6 +569,7 @@ public class BeamBuiltinAggregations {
     static class Accum implements Serializable {
       /** True if no inputs have been seen yet. */
       boolean isEmpty = true;
+
       /** The bitwise-or of the inputs seen so far. */
       long bitOr = 0L;
     }
@@ -611,6 +618,7 @@ public class BeamBuiltinAggregations {
     static class Accum implements Serializable {
       /** True if no inputs have been seen yet. */
       boolean isEmpty = true;
+
       /** The bitwise-and of the inputs seen so far. */
       long bitAnd = -1L;
     }
@@ -654,6 +662,7 @@ public class BeamBuiltinAggregations {
     static class Accum implements Serializable {
       /** True if no inputs have been seen yet. */
       boolean isEmpty = true;
+
       /** The bitwise-and of the inputs seen so far. */
       long bitXOr = 0L;
     }

@@ -38,7 +38,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * with these names.
  *
  * <pre>
- * {@code PCollection<Row> joined = pCollection1.apply(Join.innerJoin(pCollection2).using("user", "country"));
+ * {@code PCollection<Row> joined =
+ *     pCollection1.apply(Join.innerJoin(pCollection2).using("user", "country"));
  * }</pre>
  *
  * <p>If the right-hand PCollection contains fields with different names to join against, you can
@@ -146,7 +147,8 @@ public class Join {
   /** Perform a right outer join. */
   public static <LhsT, RhsT> Impl<LhsT, RhsT> rightOuterJoin(PCollection<RhsT> rhs) {
     return new Impl<>(JoinType.RIGHT_OUTER, rhs);
-  };
+  }
+  ;
 
   /** Perform an inner join, broadcasting the right side. */
   public static <LhsT, RhsT> Impl<LhsT, RhsT> innerBroadcastJoin(PCollection<RhsT> rhs) {

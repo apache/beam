@@ -18,6 +18,7 @@
 package org.apache.beam.runners.core;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ComparisonChain;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -32,7 +33,6 @@ import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.CausedByDrain;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ComparisonChain;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -80,11 +80,15 @@ public interface TimerInternals {
   void deleteTimer(
       StateNamespace namespace, String timerId, String timerFamilyId, TimeDomain timeDomain);
 
-  /** @deprecated use {@link #deleteTimer(StateNamespace, String, String, TimeDomain)}. */
+  /**
+   * @deprecated use {@link #deleteTimer(StateNamespace, String, String, TimeDomain)}.
+   */
   @Deprecated
   void deleteTimer(StateNamespace namespace, String timerId, String timerFamilyId);
 
-  /** @deprecated use {@link #deleteTimer(StateNamespace, String, String, TimeDomain)}. */
+  /**
+   * @deprecated use {@link #deleteTimer(StateNamespace, String, String, TimeDomain)}.
+   */
   @Deprecated
   void deleteTimer(TimerData timerKey);
 
@@ -95,8 +99,7 @@ public interface TimerInternals {
    * Returns the current timestamp in the {@link TimeDomain#SYNCHRONIZED_PROCESSING_TIME} time
    * domain or {@code null} if unknown.
    */
-  @Nullable
-  Instant currentSynchronizedProcessingTime();
+  @Nullable Instant currentSynchronizedProcessingTime();
 
   /**
    * Return the current, local input watermark timestamp for this computation in the {@link
@@ -163,8 +166,7 @@ public interface TimerInternals {
    * viewed on the output of a computation remains locally late on the input of a following
    * computation.
    */
-  @Nullable
-  Instant currentOutputWatermarkTime();
+  @Nullable Instant currentOutputWatermarkTime();
 
   /** Data about a timer as represented within {@link TimerInternals}. */
   @AutoValue
@@ -285,7 +287,7 @@ public interface TimerInternals {
       }
       ComparisonChain chain =
           ComparisonChain.start()
-              .compare(this.getDeleted(), that.getDeleted())
+              .compareFalseFirst(this.getDeleted(), that.getDeleted())
               .compare(this.getTimestamp(), that.getTimestamp())
               .compare(this.getOutputTimestamp(), that.getOutputTimestamp())
               .compare(this.getDomain(), that.getDomain())

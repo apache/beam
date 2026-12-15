@@ -17,9 +17,11 @@
  */
 package org.apache.beam.runners.direct;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Iterables.getOnlyElement;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
@@ -41,8 +43,6 @@ import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -52,8 +52,7 @@ import org.joda.time.Instant;
  * PTransform}.
  */
 @SuppressWarnings({
-  "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
+  "rawtypes" // TODO(https://github.com/apache/beam/issues/20447)
 })
 class UnboundedReadEvaluatorFactory implements TransformEvaluatorFactory {
   // Occasionally close an existing reader and resume from checkpoint, to exercise close-and-resume
@@ -239,10 +238,11 @@ class UnboundedReadEvaluatorFactory implements TransformEvaluatorFactory {
     private boolean startReader(
         UnboundedReader<OutputT> reader, UnboundedSourceShard<OutputT, CheckpointMarkT> shard)
         throws IOException {
-      if (shard.getExistingReader() == null) {
+      UnboundedReader<OutputT> existingReader = shard.getExistingReader();
+      if (existingReader == null) {
         return reader.start();
       } else {
-        return shard.getExistingReader().advance();
+        return existingReader.advance();
       }
     }
 
@@ -298,6 +298,7 @@ class UnboundedReadEvaluatorFactory implements TransformEvaluatorFactory {
       return of(source, deduplicator, null, null);
     }
 
+    @SuppressWarnings("nullness") // https://github.com/google/auto/issues/1320
     static <T, CheckpointT extends CheckpointMark> UnboundedSourceShard<T, CheckpointT> of(
         UnboundedSource<T, CheckpointT> source,
         UnboundedReadDeduplicator deduplicator,

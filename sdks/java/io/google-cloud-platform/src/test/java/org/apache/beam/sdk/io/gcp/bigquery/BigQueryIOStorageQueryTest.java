@@ -46,6 +46,9 @@ import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.cloud.bigquery.storage.v1.ReadStream;
 import com.google.cloud.bigquery.storage.v1.StreamStats;
 import com.google.cloud.bigquery.storage.v1.StreamStats.Progress;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.MoreCollectors;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
 import java.util.Collection;
@@ -83,9 +86,6 @@ import org.apache.beam.sdk.transforms.errorhandling.ErrorHandler;
 import org.apache.beam.sdk.transforms.errorhandling.ErrorHandlingTestUtils.ErrorSinkTransform;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.MoreCollectors;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -300,15 +300,15 @@ public class BigQueryIOStorageQueryTest {
 
     BigQueryStorageQuerySource<TableRow> querySource =
         BigQueryStorageQuerySource.create(
-            /* stepUuid = */ "stepUuid",
+            /* stepUuid= */ "stepUuid",
             ValueProvider.StaticValueProvider.of(fakeQuery),
-            /* flattenResults = */ true,
-            /* useLegacySql = */ true,
-            /* priority = */ QueryPriority.INTERACTIVE,
-            /* location = */ null,
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ true,
+            /* useLegacySql= */ true,
+            /* priority= */ QueryPriority.INTERACTIVE,
+            /* location= */ null,
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             null,
             new TableRowParser(),
             TableRowJsonCoder.of(),
@@ -416,13 +416,13 @@ public class BigQueryIOStorageQueryTest {
         BigQueryStorageQuerySource.create(
             stepUuid,
             ValueProvider.StaticValueProvider.of(encodedQuery),
-            /* flattenResults = */ true,
-            /* useLegacySql = */ true,
-            /* priority = */ QueryPriority.BATCH,
-            /* location = */ null,
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ true,
+            /* useLegacySql= */ true,
+            /* priority= */ QueryPriority.BATCH,
+            /* location= */ null,
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             null,
             new TableRowParser(),
             TableRowJsonCoder.of(),
@@ -518,13 +518,13 @@ public class BigQueryIOStorageQueryTest {
         BigQueryStorageQuerySource.create(
             stepUuid,
             ValueProvider.StaticValueProvider.of(encodedQuery),
-            /* flattenResults = */ true,
-            /* useLegacySql = */ true,
-            /* priority = */ QueryPriority.BATCH,
-            /* location = */ null,
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ true,
+            /* useLegacySql= */ true,
+            /* priority= */ QueryPriority.BATCH,
+            /* location= */ null,
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             null,
             new TableRowParser(),
             TableRowJsonCoder.of(),
@@ -667,13 +667,13 @@ public class BigQueryIOStorageQueryTest {
         BigQueryStorageQuerySource.create(
             stepUuid,
             ValueProvider.StaticValueProvider.of(encodedQuery),
-            /* flattenResults = */ true,
-            /* useLegacySql = */ true,
-            /* priority = */ QueryPriority.BATCH,
-            /* location = */ null,
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ true,
+            /* useLegacySql= */ true,
+            /* priority= */ QueryPriority.BATCH,
+            /* location= */ null,
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             DataFormat.AVRO,
             new TableRowParser(),
             TableRowJsonCoder.of(),
@@ -740,13 +740,13 @@ public class BigQueryIOStorageQueryTest {
         BigQueryStorageQuerySource.create(
             stepUuid,
             ValueProvider.StaticValueProvider.of(encodedQuery),
-            /* flattenResults = */ true,
-            /* useLegacySql = */ true,
-            /* priority = */ QueryPriority.BATCH,
-            /* location = */ null,
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ true,
+            /* useLegacySql= */ true,
+            /* priority= */ QueryPriority.BATCH,
+            /* location= */ null,
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             null,
             new TableRowParser(),
             TableRowJsonCoder.of(),
@@ -763,15 +763,15 @@ public class BigQueryIOStorageQueryTest {
   public void testQuerySourceCreateReader() throws Exception {
     BigQueryStorageQuerySource<TableRow> querySource =
         BigQueryStorageQuerySource.create(
-            /* stepUuid = */ "testStepUuid",
+            /* stepUuid= */ "testStepUuid",
             ValueProvider.StaticValueProvider.of("SELECT * FROM `dataset.table`"),
-            /* flattenResults = */ false,
-            /* useLegacySql = */ false,
-            /* priority = */ QueryPriority.INTERACTIVE,
-            /* location = */ "asia-northeast1",
-            /* queryTempDataset = */ null,
-            /* queryTempProject = */ null,
-            /* kmsKey = */ null,
+            /* flattenResults= */ false,
+            /* useLegacySql= */ false,
+            /* priority= */ QueryPriority.INTERACTIVE,
+            /* location= */ "asia-northeast1",
+            /* queryTempDataset= */ null,
+            /* queryTempProject= */ null,
+            /* kmsKey= */ null,
             null,
             new TableRowParser(),
             TableRowJsonCoder.of(),

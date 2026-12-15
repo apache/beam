@@ -18,6 +18,7 @@ import logging
 import smtplib, ssl
 from typing import List, Optional
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 @dataclass
 class GitHubIssue:
@@ -213,72 +214,6 @@ class SendingClient:
         self._make_github_request("POST", endpoint, json=payload)
         self.logger.info(f"Successfully added comment to GitHub issue: #{issue_number}")
 
-    def report_unmanaged_keys(self, project_id: str, compilance_issues: List[str]) -> None:
-        """
-        Report compliance issues regarding unmanaged keys into a single GitHub issue.
-        Creates a new issue if none exists. If it exists, updates the body with the newest
-        report and moves the previous content into a collapsed history section.
-
-        Args:
-            project_id (str): The ID of the project associated with the unmanaged keys.
-            compilance_issues (List[str]): A list of compliance issues related to the unmanaged keys.
-        """
-        if not compilance_issues:
-            self.logger.info("No compliance issues to report to Github.")
-            return
-
-        issue_title = "[SECURITY] Action Required: Unmanaged Service Account Keys Detected"
-        #markdown body
-        timestamp = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        new_report = f"### Unmanaged Keys Audit Report ({timestamp})\n"
-        new_report += f"The following unauthorized or unmanaged keys were detected in `{project_id}`:\n\n"
-
-        for issue_text in compilance_issues:
-            new_report += f"- {issue_text}\n"
-
-        new_report += "\n*Please investigate and revoke these keys if they are not part of the official rotation system.*"
-        open_issues = self._get_open_issues(issue_title)
-
-        if open_issues:
-            target_issue = open_issues[0]
-            self.logger.info(f"Appending report and archiving history to existing security issue #{target_issue.number}")
-
-            old_body = target_issue.body or ""
-            history_marker = "### History\n<details>\n<summary>Click to expand</summary>\n\n"
-
-            if history_marker in old_body:
-                # If history already exists, append the new report to it
-                headed = old_body.split(history_marker)
-                last_report = headed[0].strip()
-                old_history = headed[1].replace("</details>", "").strip()
-
-                combined_history = f"{last_report}\n\n---\n\n{old_history}"
-            else:
-                combined_history = old_body.strip()
-
-            final_body = f"{new_report}\n\n{history_marker}{combined_history}\n</details>"
-            self.update_issue_body(target_issue.number, final_body)
-        else:
-            self.logger.info("Creating new security issue for unmanaged keys report.")
-            new_issue = self.create_issue(issue_title, new_report)
-            self.logger.info(f"Created new security issue : {new_issue.html_url}.")
-
-    def resolve_unmanaged_keys(self) -> None:
-        """
-        Finds any open security issues regarding rogue keys and automatically closes them
-        if the infrastructure is now healthy.
-        """
-        issue_title = "[SECURITY] Action Required: Unmanaged Service Account Keys Detected"
-        open_issues = self._get_open_issues(issue_title)
-        if open_issues:
-            target_issue = open_issues[0]
-            self.logger.info(f"All rogue keys resolved! Auto-closing issue #{target_issue.number}.")
-            self.create_issue_comment(target_issue.number, "All previously reported unmanaged keys have been resolved. Closing this issue.")
-            endpoint = f"repos/{self.github_repo}/issues/{target_issue.number}"
-            payload = {"state": "closed"}
-            self._make_github_request("PATCH", endpoint, json=payload)
-
-
     def create_announcement(self, title: str, body: str, recipient: str, announcement: str) -> None:
         """
         This method sends an email with an announcement. The email will point to a GitHub issue.
@@ -294,18 +229,40 @@ class SendingClient:
         """
         open_issues = self._get_open_issues(title)
         open_issues.sort(key=lambda x: x.updated_at, reverse=True)
-        if open_issues:
-            self.logger.info(f"Issue with title '{title}' already exists: #{open_issues[0].number}")
-            announcement += f"\n\nRelated GitHub Issue: {open_issues[0].html_url}"
 
-            if open_issues[0].body != body:
-                self.logger.info(f"Updating body of issue #{open_issues[0].number}")
-                self.update_issue_body(open_issues[0].number, body)
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        new_report = f"### Compliance Audit Report ({timestamp})\n{body}"
+
+        if open_issues:
+            target_issue = open_issues[0]
+            self.logger.info(f"Issue with title '{title}' already exists: #{target_issue.number}")
+            announcement += f"\n\nRelated GitHub Issue: {target_issue.html_url}"
+
+            old_body = target_issue.body or ""
+            history_marker = "### History\n<details>\n<summary>Click to expand</summary>\n\n"
+
+            if history_marker in old_body:
+                # If history already exists, append the new report to it
+                headed = old_body.split(history_marker, 1)
+                last_report = headed[0].strip()
+                old_history = headed[1].rstrip()
+
+                if old_history.endswith("</details>"):
+                    old_history = old_history[:-10].rstrip()
+
+                combined_history = f"{last_report}\n\n---\n\n{old_history}"
             else:
-                self.logger.info(f"No changes detected for issue #{open_issues[0].number}")
+                # First time updating, turn the entire old body into history
+                combined_history = old_body.strip()
+
+            final_body = f"{new_report}\n\n{history_marker}{combined_history}\n</details>"
+
+            self.logger.info(f"Appending report and archiving history to existing issue #{target_issue.number}")
+            self.update_issue_body(target_issue.number, final_body)
             self._send_email(title, announcement, recipient)
         else:
-            new_issue = self.create_issue(title, body)
+            self.logger.info(f"Creating new compliance issue for: {title}")
+            new_issue = self.create_issue(title, new_report)
             announcement += f"\n\nRelated GitHub Issue: {new_issue.html_url}"
             self._send_email(title, announcement, recipient)
 
@@ -319,6 +276,13 @@ class SendingClient:
         print(f"Recipient: {recipient}")
         print(f"Announcement: {announcement}")
 
-        print("\nSimulating GitHub issue creation...")
-        print(f"Title: {title}")
-        print(f"Body: {body}")
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        print("\n" + "="*60)
+        print("SIMULATING GITHUB GENERAL ISSUE CREATION/UPDATE")
+        print("="*60)
+        print(f"Title: {title}\n")
+        print(f"Body:\n### Compliance Audit Report ({timestamp})")
+        print(body)
+        print("### History\n<details>\n<summary>Click to expand</summary>\n\n[... Previous reports would be collapsed here ...]\n</details>")
+        print("="*60 + "\n")

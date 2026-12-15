@@ -17,14 +17,15 @@
  */
 package org.apache.beam.sdk.io.jdbc;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.jdbc.SchemaUtil.checkNullabilityForFields;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.net.URLClassLoader;
@@ -67,6 +68,7 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Filter;
+import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -85,18 +87,19 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.sdk.util.BackOffUtils;
 import org.apache.beam.sdk.util.FluentBackoff;
+import org.apache.beam.sdk.util.Secret;
 import org.apache.beam.sdk.util.Sleeper;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
+import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.TypeDescriptors.TypeVariableExtractor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.apache.commons.dbcp2.BasicDataSource;
 import org.apache.commons.dbcp2.DataSourceConnectionFactory;
 import org.apache.commons.dbcp2.PoolableConnectionFactory;
@@ -238,6 +241,12 @@ import org.slf4j.LoggerFactory;
  *       provided, but not upper or lower bounds.
  * </ul>
  *
+ * <p>Only rows with a partitioning column value between the lower and upper bound (both inclusive)
+ * are read. Rows where the partitioning column is {@code NULL} are not read unless {@link
+ * ReadWithPartitions#withIncludeNullPartitionColumn(boolean)} is set, in which case they are read
+ * with one additional query ({@code select * from table where column is null}). Depending on the
+ * database, that query may need a full table scan when {@code NULL} values are not indexed.
+ *
  * <p><b>Should I use this transform?</b> Consider using this transform in the following situations:
  *
  * <ul>
@@ -320,6 +329,27 @@ import org.slf4j.LoggerFactory;
  * since that risks duplicating records in the database, or failing due to primary key conflicts.
  * Consider using <a href="https://en.wikipedia.org/wiki/Merge_(SQL)">MERGE ("upsert")
  * statements</a> supported by your database instead.
+ *
+ * <h3>Using Secret Manager</h3>
+ *
+ * <p>Secret Manager is supported in both read and write operations to avoid storing sensitive
+ * credentials such as database passwords in plain text. You can configure Secret Manager on {@link
+ * DataSourceConfiguration} by specifying the secret manager provider using {@link
+ * DataSourceConfiguration#withSecretManager(String)} (e.g. {@code "GoogleCloudSecretManager"}) and
+ * providing the secret specification string in JSON format to {@link
+ * DataSourceConfiguration#withPassword(String)}.
+ *
+ * <p>For example for Google Cloud Secret Manager:
+ *
+ * <pre>{@code
+ * pipeline.apply(JdbcIO.<...>read()
+ *   .withDataSourceConfiguration(JdbcIO.DataSourceConfiguration.create(...)
+ *       ...
+ *       .withPassword("{\"name\": \"my-db-secret\", \"project\": \"my-project\"}")
+ *       .withSecretManager("GoogleCloudSecretManager"))
+ *   ...
+ * );
+ * }</pre>
  */
 @SuppressWarnings({
   "rawtypes" // TODO(https://github.com/apache/beam/issues/20447)
@@ -384,6 +414,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -402,6 +433,7 @@ public class JdbcIO {
         .setNumPartitions(DEFAULT_NUM_PARTITIONS)
         .setFetchSize(DEFAULT_FETCH_SIZE)
         .setDisableAutoCommit(DEFAULT_DISABLE_AUTO_COMMIT)
+        .setIncludeNullPartitionColumn(false)
         .setUseBeamSchema(false)
         .build();
   }
@@ -504,6 +536,9 @@ public class JdbcIO {
     abstract @Nullable ValueProvider<String> getDriverJars();
 
     @Pure
+    abstract @Nullable ValueProvider<@Nullable String> getSecretManager();
+
+    @Pure
     abstract @Nullable DataSource getDataSource();
 
     abstract Builder builder();
@@ -531,6 +566,8 @@ public class JdbcIO {
       abstract Builder setDriverClassLoader(ClassLoader driverClassLoader);
 
       abstract Builder setDriverJars(ValueProvider<String> driverJars);
+
+      abstract Builder setSecretManager(ValueProvider<@Nullable String> secretManager);
 
       abstract Builder setDataSource(@Nullable DataSource dataSource);
 
@@ -571,10 +608,19 @@ public class JdbcIO {
       return builder().setUsername(username).build();
     }
 
+    /**
+     * Sets the database password.
+     *
+     * <p>You can specify a plain password string. Alternatively, if a secret manager is configured
+     * via {@link #withSecretManager(String)}, you can set this to a secret specification in JSON
+     * format (e.g. {@code "{\"name\": \"my-db-secret\", \"project\": \"my-project\"}"} for Google
+     * Cloud Secret Manager) that the secret manager uses to retrieve the password.
+     */
     public DataSourceConfiguration withPassword(@Nullable String password) {
       return withPassword(ValueProvider.StaticValueProvider.of(password));
     }
 
+    /** Same as {@link #withPassword(String)} but accepting a ValueProvider. */
     public DataSourceConfiguration withPassword(ValueProvider<@Nullable String> password) {
       return builder().setPassword(password).build();
     }
@@ -668,6 +714,28 @@ public class JdbcIO {
       return builder().setDriverJars(driverJars).build();
     }
 
+    /**
+     * Sets the secret manager provider.
+     *
+     * <p>Currently supported options are:
+     *
+     * <ul>
+     *   <li>{@code "GoogleCloudSecretManager"}
+     *   <li>{@code "GoogleCloudHsmGeneratedSecretManager"}
+     * </ul>
+     *
+     * <p>If not set, no secret manager is used and the password is treated as a plain password.
+     */
+    public DataSourceConfiguration withSecretManager(@Nullable String secretManager) {
+      return withSecretManager(ValueProvider.StaticValueProvider.of(secretManager));
+    }
+
+    /** Same as {@link #withSecretManager(String)} but accepting a ValueProvider. */
+    public DataSourceConfiguration withSecretManager(
+        ValueProvider<@Nullable String> secretManager) {
+      return builder().setSecretManager(secretManager).build();
+    }
+
     void populateDisplayData(DisplayData.Builder builder) {
       if (getDataSource() != null) {
         builder.addIfNotNull(DisplayData.item("dataSource", getDataSource().getClass().getName()));
@@ -677,6 +745,7 @@ public class JdbcIO {
         builder.addIfNotNull(DisplayData.item("username", getUsername()));
         builder.addIfNotNull(DisplayData.item("driverJars", getDriverJars()));
         builder.addIfNotNull(DisplayData.item("queryTimeout", getQueryTimeout()));
+        builder.addIfNotNull(DisplayData.item("secretManager", getSecretManager()));
       }
     }
 
@@ -689,18 +758,27 @@ public class JdbcIO {
         if (getUrl() != null) {
           basicDataSource.setUrl(getUrl().get());
         }
+        ValueProvider<@Nullable String> secretManagerProvider = getSecretManager();
         if (getUsername() != null) {
           @SuppressWarnings(
               "nullness") // this is actually nullable, but apache commons dbcp2 not annotated
-          @NonNull
-          String username = getUsername().get();
+          @NonNull String username = getUsername().get();
           basicDataSource.setUsername(username);
         }
         if (getPassword() != null) {
           @SuppressWarnings(
               "nullness") // this is actually nullable, but apache commons dbcp2 not annotated
-          @NonNull
-          String password = getPassword().get();
+          @NonNull String password = getPassword().get();
+          if (password != null) {
+            String secretManager = null;
+            if (secretManagerProvider != null) {
+              secretManager = secretManagerProvider.get();
+            }
+            String fetched = Secret.fromJson(password, secretManager).getString(false);
+            if (fetched != null) {
+              password = fetched;
+            }
+          }
           basicDataSource.setPassword(password);
         }
         if (getConnectionProperties() != null) {
@@ -839,6 +917,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public ReadRows withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1026,6 +1108,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public Read<T> withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1221,6 +1307,10 @@ public class JdbcIO {
      * This method is used to set the size of the data that is going to be fetched and loaded in
      * memory per every database call. Please refer to: {@link java.sql.Statement#setFetchSize(int)}
      * It should ONLY be used if the default value throws memory errors.
+     *
+     * <p>The MySQL driver ignores a positive fetch size and loads the whole result into memory. Use
+     * {@link Integer#MIN_VALUE} to stream rows one by one, or set {@code useCursorFetch=true} in
+     * the JDBC URL or connection properties to fetch rows in batches of this size.
      */
     public ReadAll<ParameterT, OutputT> withFetchSize(int fetchSize) {
       // Note that api.java.sql.Statement#setFetchSize says it only accepts values >= 0
@@ -1385,6 +1475,9 @@ public class JdbcIO {
     abstract boolean getDisableAutoCommit();
 
     @Pure
+    abstract boolean getIncludeNullPartitionColumn();
+
+    @Pure
     abstract Builder<T, PartitionColumnT> toBuilder();
 
     @AutoValue.Builder
@@ -1420,6 +1513,9 @@ public class JdbcIO {
           JdbcReadWithPartitionsHelper<PartitionColumnT> partitionsHelper);
 
       abstract Builder<T, PartitionColumnT> setDisableAutoCommit(boolean disableAutoCommit);
+
+      abstract Builder<T, PartitionColumnT> setIncludeNullPartitionColumn(
+          boolean includeNullPartitionColumn);
 
       abstract ReadWithPartitions<T, PartitionColumnT> build();
     }
@@ -1465,9 +1561,18 @@ public class JdbcIO {
       return toBuilder().setPartitionColumn(partitionColumn).build();
     }
 
-    /** The number of rows to fetch from the database in the same {@link ResultSet} round-trip. */
+    /**
+     * The number of rows to fetch from the database in the same {@link ResultSet} round-trip.
+     *
+     * <p>As in {@link ReadRows#withFetchSize(int)}, MySQL ignores a positive fetch size unless
+     * {@code useCursorFetch=true} is set in the JDBC URL or connection properties, and accepts
+     * {@link Integer#MIN_VALUE} to stream the rows of each partition instead of loading them into
+     * memory.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withFetchSize(int fetchSize) {
-      checkArgument(fetchSize > 0, "fetchSize can not be less than 1");
+      checkArgument(
+          fetchSize > 0 || fetchSize == Integer.MIN_VALUE,
+          "fetchSize must be greater than 0 or equal to Integer.MIN_VALUE");
       return toBuilder().setFetchSize(fetchSize).build();
     }
 
@@ -1486,10 +1591,31 @@ public class JdbcIO {
       return toBuilder().setUseBeamSchema(true).build();
     }
 
+    /**
+     * Whether to also read rows where the partition column is {@code NULL}. Defaults to false.
+     *
+     * <p>These rows never match the range queries, so they are read with one additional query
+     * ({@code select * from table where column is null}). Depending on the database, that query may
+     * need a full table scan when {@code NULL} values are not indexed.
+     */
+    public ReadWithPartitions<T, PartitionColumnT> withIncludeNullPartitionColumn(
+        boolean includeNullPartitionColumn) {
+      return toBuilder().setIncludeNullPartitionColumn(includeNullPartitionColumn).build();
+    }
+
+    /**
+     * The lowest value of the partition column to read, inclusive. Must be provided together with
+     * {@link #withUpperBound}. If neither is provided, the bounds are inferred from the table. Rows
+     * outside of the bounds are not read, and neither are rows where the partition column is {@code
+     * NULL} unless {@link #withIncludeNullPartitionColumn} is set.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withLowerBound(PartitionColumnT lowerBound) {
       return toBuilder().setLowerBound(lowerBound).build();
     }
 
+    /**
+     * The highest value of the partition column to read, inclusive. See {@link #withLowerBound}.
+     */
     public ReadWithPartitions<T, PartitionColumnT> withUpperBound(PartitionColumnT upperBound) {
       return toBuilder().setUpperBound(upperBound).build();
     }
@@ -1551,14 +1677,21 @@ public class JdbcIO {
       PCollection<KV<Long, KV<PartitionColumnT, PartitionColumnT>>> params;
 
       if (getLowerBound() == null && getUpperBound() == null) {
+        // min and max are NULL for an empty or all-NULL column. The outer WHERE skips range
+        // generation in that case, as there is no range to read. HAVING is avoided here because
+        // not all databases support it without GROUP BY.
         String query =
             String.format(
-                "SELECT min(%s), max(%s) FROM %s", partitionColumn, partitionColumn, table);
+                "SELECT min_val, max_val FROM (SELECT min(%1$s) AS min_val, max(%1$s) AS max_val"
+                    + " FROM %2$s) beam_bounds WHERE min_val IS NOT NULL",
+                partitionColumn, table);
         if (getNumPartitions() == null) {
           query =
               String.format(
-                  "SELECT min(%s), max(%s), count(*) FROM %s",
-                  partitionColumn, partitionColumn, table);
+                  "SELECT min_val, max_val, row_count FROM (SELECT min(%1$s) AS min_val,"
+                      + " max(%1$s) AS max_val, count(*) AS row_count FROM %2$s) beam_bounds"
+                      + " WHERE min_val IS NOT NULL",
+                  partitionColumn, table);
         }
         params =
             input
@@ -1642,14 +1775,35 @@ public class JdbcIO {
               .withOutputParallelization(false)
               .withDisableAutoCommit(getDisableAutoCommit());
 
-      if (getUseBeamSchema()) {
-        checkStateNotNull(schema);
-        readAll = readAll.withCoder((Coder<T>) RowCoder.of(schema));
-      } else if (getCoder() != null) {
-        readAll = readAll.withCoder(getCoder());
+      @Nullable Coder<T> coder =
+          getUseBeamSchema() ? (Coder<T>) RowCoder.of(checkStateNotNull(schema)) : getCoder();
+      if (coder != null) {
+        readAll = readAll.withCoder(coder);
       }
 
-      return ranges.apply("Read ranges", readAll);
+      PCollection<T> rangeRows = ranges.apply("Read ranges", readAll);
+      if (!getIncludeNullPartitionColumn()) {
+        return rangeRows;
+      }
+
+      // NULL never matches the range condition, so rows with a NULL partition column are read
+      // with a separate query.
+      JdbcIO.Read<T> readNulls =
+          JdbcIO.<T>read()
+              .withDataSourceProviderFn(dataSourceProviderFn)
+              .withQuery(
+                  String.format("select * from %1$s where %2$s is null", table, partitionColumn))
+              .withRowMapper(rowMapper)
+              .withFetchSize(getFetchSize())
+              .withOutputParallelization(false)
+              .withDisableAutoCommit(getDisableAutoCommit());
+      if (coder != null) {
+        readNulls = readNulls.withCoder(coder);
+      }
+
+      return PCollectionList.of(rangeRows)
+          .and(input.apply("Read nulls", readNulls))
+          .apply("Flatten ranges and nulls", Flatten.pCollections());
     }
 
     @Override

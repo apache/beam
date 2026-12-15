@@ -19,16 +19,13 @@ package org.apache.beam.runners.dataflow.worker.windmill.work.refresh;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.google.api.services.dataflow.model.MapTask;
+import com.google.common.collect.ImmutableList;
 import com.google.common.truth.Correspondence;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -37,6 +34,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -53,10 +51,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDa
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.direct.Clock;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashBasedTable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Table;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Test;
@@ -81,8 +75,8 @@ public class ActiveWorkRefresherTest {
         1,
         10000000,
         new ThreadFactoryBuilder().setNameFormat("DataflowWorkUnits-%d").setDaemon(true).build(),
-        /*useFairMonitor=*/ false,
-        /*useKeyGroupWorkQueue=*/ false);
+        /* useFairMonitor= */ false,
+        /* multiKeyBundleEnabled= */ false);
   }
 
   private static ComputationState createComputationState(int computationIdSuffix) {
@@ -103,13 +97,11 @@ public class ActiveWorkRefresherTest {
   private ActiveWorkRefresher createActiveWorkRefresher(
       Supplier<Instant> clock,
       int activeWorkRefreshPeriodMillis,
-      int stuckCommitDurationMillis,
       Supplier<Collection<ComputationState>> computations,
       ActiveWorkRefresher.HeartbeatTracker heartbeatTracker) {
     return new ActiveWorkRefresher(
         clock,
         activeWorkRefreshPeriodMillis,
-        stuckCommitDurationMillis,
         computations,
         DataflowExecutionStateSampler.instance(),
         Executors.newSingleThreadScheduledExecutor(),
@@ -117,12 +109,12 @@ public class ActiveWorkRefresherTest {
   }
 
   private ExecutableWork createOldWork(int workIds, Consumer<Work> processWork) {
-    ShardedKey shardedKey = ShardedKey.create(ByteString.EMPTY, workIds);
-    return createOldWork(shardedKey, workIds, processWork);
+    return createOldWork(workIds, heartbeatSender, processWork);
   }
 
   private ExecutableWork createOldWork(
-      ShardedKey shardedKey, int workIds, Consumer<Work> processWork) {
+      int workIds, HeartbeatSender sender, Consumer<Work> processWork) {
+    ShardedKey shardedKey = ShardedKey.create(ByteString.EMPTY, workIds);
     WorkItem workItem =
         WorkItem.newBuilder()
             .setKey(shardedKey.key())
@@ -136,13 +128,21 @@ public class ActiveWorkRefresherTest {
             workItem.getSerializedSize(),
             Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build(),
             Work.createProcessingContext(
-                "computationId", new FakeGetDataClient(), ignored -> {}, heartbeatSender),
+                "computationId", new FakeGetDataClient(), ignored -> {}, sender),
             false,
             ActiveWorkRefresherTest::aLongTimeAgo,
             ImmutableList.of()),
-        (work, handle) -> {
-          processWork.accept(work);
-        });
+        (work, handle) -> processWork.accept(work));
+  }
+
+  private static Consumer<Work> awaitLatch(CountDownLatch latch) {
+    return ignored -> {
+      try {
+        latch.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
   }
 
   @Test
@@ -180,7 +180,6 @@ public class ActiveWorkRefresherTest {
         createActiveWorkRefresher(
             fakeClock::now,
             activeWorkRefreshPeriodMillis,
-            0,
             () -> computations,
             heartbeats -> heartbeatsSent::countDown);
 
@@ -238,7 +237,6 @@ public class ActiveWorkRefresherTest {
         createActiveWorkRefresher(
             fakeClock::now,
             activeWorkRefreshPeriodMillis,
-            0,
             () -> computations,
             heartbeats -> heartbeatsSent::countDown);
 
@@ -249,60 +247,91 @@ public class ActiveWorkRefresherTest {
   }
 
   @Test
-  public void testInvalidateStuckCommits() throws InterruptedException {
-    int stuckCommitDurationMillis = 100;
-    Table<ComputationState, ExecutableWork, WindmillStateCache.ForComputation> computations =
-        HashBasedTable.create();
-    WindmillStateCache stateCache = WindmillStateCache.builder().setSizeMb(100).build();
-    ByteString key = ByteString.EMPTY;
-    for (int i = 0; i < 5; i++) {
-      WindmillStateCache.ForComputation perComputationStateCache =
-          spy(stateCache.forComputation(COMPUTATION_ID_PREFIX + i));
-      ComputationState computationState = spy(createComputationState(i, perComputationStateCache));
-      ExecutableWork fakeWork = createOldWork(ShardedKey.create(key, i), i, ignored -> {});
-      fakeWork.work().setState(Work.State.COMMITTING);
-      computationState.activateWork(fakeWork);
-      computations.put(computationState, fakeWork, perComputationStateCache);
-    }
+  public void testStalledSenderDoesNotBlockOtherSenders() throws InterruptedException {
+    int activeWorkRefreshPeriodMillis = 50;
+    CountDownLatch workIsProcessed = new CountDownLatch(1);
+    CountDownLatch stalledSenderEntered = new CountDownLatch(1);
+    CountDownLatch releaseStalledSender = new CountDownLatch(1);
+    CountDownLatch stalledSenderCalledAgain = new CountDownLatch(2);
+    CountDownLatch healthySenderCalledThreeTimes = new CountDownLatch(3);
+    AtomicInteger stalledCalls = new AtomicInteger(0);
+
+    HeartbeatSender stalledSender =
+        heartbeats -> {
+          stalledCalls.incrementAndGet();
+          stalledSenderEntered.countDown();
+          stalledSenderCalledAgain.countDown();
+          try {
+            releaseStalledSender.await(10, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        };
+    HeartbeatSender healthySender = heartbeats -> healthySenderCalledThreeTimes.countDown();
+
+    ComputationState comp0 = createComputationState(0);
+    comp0.activateWork(createOldWork(0, stalledSender, awaitLatch(workIsProcessed)));
+    ComputationState comp1 = createComputationState(1);
+    comp1.activateWork(createOldWork(1, healthySender, awaitLatch(workIsProcessed)));
+    ImmutableList<ComputationState> computations = ImmutableList.of(comp0, comp1);
 
     TestClock fakeClock = new TestClock(Instant.now());
-    CountDownLatch invalidateStuckCommitRan = new CountDownLatch(computations.size());
-
-    // Count down the latch every time to avoid waiting/sleeping arbitrarily.
-    for (ComputationState computation : computations.rowKeySet()) {
-      doAnswer(
-              invocation -> {
-                invocation.callRealMethod();
-                invalidateStuckCommitRan.countDown();
-                return null;
-              })
-          .when(computation)
-          .invalidateStuckCommits(any(Instant.class));
-    }
-
     ActiveWorkRefresher activeWorkRefresher =
         createActiveWorkRefresher(
             fakeClock::now,
-            0,
-            stuckCommitDurationMillis,
-            computations.rowMap()::keySet,
-            ignored -> () -> {});
+            activeWorkRefreshPeriodMillis,
+            () -> computations,
+            heartbeats -> () -> {});
 
     activeWorkRefresher.start();
-    fakeClock.advance(Duration.millis(stuckCommitDurationMillis));
-    invalidateStuckCommitRan.await();
-    activeWorkRefresher.stop();
+    fakeClock.advance(Duration.millis(activeWorkRefreshPeriodMillis * 2));
+    try {
+      assertTrue(stalledSenderEntered.await(5, TimeUnit.SECONDS));
+      assertTrue(healthySenderCalledThreeTimes.await(5, TimeUnit.SECONDS));
+      assertThat(stalledCalls.get()).isEqualTo(1);
+      releaseStalledSender.countDown();
+      assertTrue(stalledSenderCalledAgain.await(5, TimeUnit.SECONDS));
+    } finally {
+      releaseStalledSender.countDown();
+      activeWorkRefresher.stop();
+      workIsProcessed.countDown();
+    }
+  }
 
-    for (Table.Cell<ComputationState, ExecutableWork, WindmillStateCache.ForComputation> cell :
-        computations.cellSet()) {
-      ComputationState computation = cell.getRowKey();
-      ExecutableWork work = cell.getColumnKey();
-      WindmillStateCache.ForComputation perComputationStateCache = cell.getValue();
-      verify(perComputationStateCache, times(1))
-          .invalidate(eq(key), eq(work.getWorkItem().getShardingKey()));
-      verify(computation, times(1))
-          .completeWorkAndScheduleNextWorkForKey(
-              eq(ShardedKey.create(key, work.getWorkItem().getShardingKey())), eq(work.id()));
+  @Test
+  public void testSenderExceptionDoesNotBlockFutureRefreshes() throws InterruptedException {
+    int activeWorkRefreshPeriodMillis = 50;
+    CountDownLatch workIsProcessed = new CountDownLatch(1);
+    CountDownLatch recoveredOnSecondCycle = new CountDownLatch(2);
+    AtomicInteger calls = new AtomicInteger(0);
+
+    HeartbeatSender flakySender =
+        heartbeats -> {
+          recoveredOnSecondCycle.countDown();
+          if (calls.incrementAndGet() == 1) {
+            throw new RuntimeException("transient failure");
+          }
+        };
+
+    ComputationState comp = createComputationState(0);
+    comp.activateWork(createOldWork(0, flakySender, awaitLatch(workIsProcessed)));
+    ImmutableList<ComputationState> computations = ImmutableList.of(comp);
+
+    TestClock fakeClock = new TestClock(Instant.now());
+    ActiveWorkRefresher activeWorkRefresher =
+        createActiveWorkRefresher(
+            fakeClock::now,
+            activeWorkRefreshPeriodMillis,
+            () -> computations,
+            heartbeats -> () -> {});
+
+    activeWorkRefresher.start();
+    fakeClock.advance(Duration.millis(activeWorkRefreshPeriodMillis * 2));
+    try {
+      assertTrue(recoveredOnSecondCycle.await(5, TimeUnit.SECONDS));
+    } finally {
+      activeWorkRefresher.stop();
+      workIsProcessed.countDown();
     }
   }
 

@@ -24,6 +24,8 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -52,11 +54,15 @@ import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.cloud.spanner.OptionsImposter;
 import com.google.cloud.spanner.ReadOnlyTransaction;
 import com.google.cloud.spanner.ResultSets;
+import com.google.cloud.spanner.SpannerException;
 import com.google.cloud.spanner.SpannerExceptionFactory;
 import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Type;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -67,6 +73,7 @@ import org.apache.beam.runners.core.metrics.MonitoringInfoConstants;
 import org.apache.beam.runners.core.metrics.MonitoringInfoMetricName;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.BatchableMutationFilterFn;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.FailureMode;
@@ -74,8 +81,15 @@ import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.GatherSortCreateBatchesFn;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.Write;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.WriteToSpannerFn;
 import org.apache.beam.sdk.metrics.Lineage;
+import org.apache.beam.sdk.metrics.MetricName;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
+import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
+import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
@@ -84,15 +98,17 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.FinishBundleContext;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.ProcessContext;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.Sleeper;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
+import org.apache.beam.sdk.values.TimestampedValue;
+import org.apache.beam.sdk.values.TupleTag;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -294,6 +310,42 @@ public class SpannerIOWriteTest implements Serializable {
   }
 
   @Test
+  public void withWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES).withWriteResults();
+  }
+
+  @Test
+  public void groupedWithWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write()
+        .withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES)
+        .grouped()
+        .withWriteResults();
+  }
+
+  @Test
+  public void writeWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(buildUpsertMutation(1L)));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    mutations.apply(new SpannerIO.WriteWithResults(spec));
+  }
+
+  @Test
+  public void writeGroupedWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<MutationGroup> groups =
+        pipeline.apply(Create.<MutationGroup>of(buildMutationGroup(buildUpsertMutation(1L))));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    groups.apply(new SpannerIO.WriteGroupedWithResults(spec));
+  }
+
+  @Test
   public void runBatchQueryTestWithMaxCommitDelay() {
     SpannerIO.Write write =
         SpannerIO.write()
@@ -316,6 +368,81 @@ public class SpannerIOWriteTest implements Serializable {
                   Options options = OptionsImposter.fromTransactionOptions(opts);
                   return java.time.Duration.ofMillis(100L)
                       .equals(OptionsImposter.maxCommitDelay(options));
+                }));
+  }
+
+  @Test
+  public void runBatchQueryTestWithExcludeTxnFromChangeStreams() {
+    SpannerIO.Write write =
+        SpannerIO.write()
+            .withSpannerConfig(SPANNER_CONFIG)
+            .withServiceFactory(serviceFactory)
+            .withExcludeTxnFromChangeStreams(true);
+    assertTrue(write.getSpannerConfig().getExcludeTxnFromChangeStreams().get());
+
+    Mutation mutation = buildUpsertMutation(2L);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(mutation));
+    mutations.apply(write);
+    pipeline.run();
+
+    verify(serviceFactory.mockDatabaseClient(), times(1))
+        .writeAtLeastOnceWithOptions(
+            mutationsInNoOrder(buildMutationBatch(mutation)),
+            any(ReadQueryUpdateTransactionOption.class),
+            argThat(
+                opts -> {
+                  Options options = OptionsImposter.fromTransactionOptions(opts);
+                  return Boolean.TRUE.equals(
+                      OptionsImposter.withExcludeTxnFromChangeStreams(options));
+                }));
+  }
+
+  @Test
+  public void runBatchQueryTestWithExcludeTxnFromChangeStreamsFalse() {
+    SpannerIO.Write write =
+        SpannerIO.write()
+            .withSpannerConfig(SPANNER_CONFIG)
+            .withServiceFactory(serviceFactory)
+            .withExcludeTxnFromChangeStreams(false);
+    assertFalse(write.getSpannerConfig().getExcludeTxnFromChangeStreams().get());
+
+    Mutation mutation = buildUpsertMutation(2L);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(mutation));
+    mutations.apply(write);
+    pipeline.run();
+
+    verify(serviceFactory.mockDatabaseClient(), times(1))
+        .writeAtLeastOnceWithOptions(
+            mutationsInNoOrder(buildMutationBatch(mutation)),
+            argThat(
+                (Options.TransactionOption opt) -> {
+                  Options options = OptionsImposter.fromTransactionOptions(opt);
+                  return OptionsImposter.withExcludeTxnFromChangeStreams(options) == null;
+                }));
+  }
+
+  @Test
+  public void runBatchQueryTestWithTransactionTag() {
+    SpannerIO.Write write =
+        SpannerIO.write()
+            .withSpannerConfig(SPANNER_CONFIG)
+            .withServiceFactory(serviceFactory)
+            .withTransactionTag("txBy=testJobId");
+    assertEquals("txBy=testJobId", write.getSpannerConfig().getTransactionTag().get());
+
+    Mutation mutation = buildUpsertMutation(2L);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(mutation));
+    mutations.apply(write);
+    pipeline.run();
+
+    verify(serviceFactory.mockDatabaseClient(), times(1))
+        .writeAtLeastOnceWithOptions(
+            mutationsInNoOrder(buildMutationBatch(mutation)),
+            any(ReadQueryUpdateTransactionOption.class),
+            argThat(
+                opts -> {
+                  Options options = OptionsImposter.fromTransactionOptions(opts);
+                  return "txBy=testJobId".equals(OptionsImposter.tag(options));
                 }));
   }
 
@@ -695,6 +822,95 @@ public class SpannerIOWriteTest implements Serializable {
 
     verifyTableWriteRequestMetricWasSet(SPANNER_CONFIG, TABLE_NAME, "ok", 0);
     verifyTableWriteRequestMetricWasSet(SPANNER_CONFIG, TABLE_NAME, "already_exists", 20);
+  }
+
+  @Test
+  public void writeBytesCounterCountsCommittedMutationGroups() throws Exception {
+    MutationGroup[] mutationGroups =
+        new MutationGroup[] {
+          buildMutationGroup(buildUpsertMutation(1L)),
+          buildMutationGroup(buildUpsertMutation(2L), buildUpsertMutation(3L)),
+          buildMutationGroup(buildDeleteMutation(4L, 5L, 6L))
+        };
+
+    pipeline
+        .apply(Create.of(Arrays.asList(mutationGroups)))
+        .apply(
+            SpannerIO.write()
+                .withSpannerConfig(SPANNER_CONFIG)
+                .withServiceFactory(serviceFactory)
+                .grouped());
+    PipelineResult result = pipeline.run();
+    result.waitUntilFinish();
+
+    assertEquals(estimatedSizeOf(mutationGroups), queryWriteBytesCounter(result));
+  }
+
+  @Test
+  public void writeBytesCounterSkipsFailedMutationGroupsWhenReportingFailures() throws Exception {
+    Mutation failingMutation = buildUpsertMutation(2L);
+    MutationGroup committedGroup1 = buildMutationGroup(buildUpsertMutation(1L));
+    MutationGroup failedGroup = buildMutationGroup(failingMutation, buildUpsertMutation(3L));
+    MutationGroup committedGroup2 =
+        buildMutationGroup(
+            buildUpsertMutation(4L), buildUpsertMutation(5L), buildUpsertMutation(6L));
+    failWritesContaining(failingMutation);
+
+    TupleTag<MutationGroup> failedTag = new TupleTag<>("failed");
+    DoFn<Iterable<MutationGroup>, Void>.ProcessContext mockProcessContext =
+        Mockito.mock(ProcessContext.class);
+    when(mockProcessContext.element())
+        .thenReturn(Arrays.asList(committedGroup1, failedGroup, committedGroup2));
+
+    WriteToSpannerFn fn =
+        new WriteToSpannerFn(
+            SPANNER_CONFIG.withServiceFactory(serviceFactory),
+            FailureMode.REPORT_FAILURES,
+            failedTag);
+    fn.setup(PipelineOptionsFactory.create());
+    try {
+      // The batch fails, so each group is retried on its own and only failedGroup fails again.
+      fn.processElement(mockProcessContext);
+    } finally {
+      fn.teardown();
+    }
+
+    verify(mockProcessContext).output(failedTag, failedGroup);
+    assertEquals(estimatedSizeOf(committedGroup1, committedGroup2), getWriteBytesCounter());
+  }
+
+  @Test
+  public void writeBytesCounterSkipsFailedBatchInFailFastMode() throws Exception {
+    Mutation failingMutation = buildUpsertMutation(3L);
+    MutationGroup[] committedBatch =
+        new MutationGroup[] {
+          buildMutationGroup(buildUpsertMutation(1L)), buildMutationGroup(buildUpsertMutation(2L))
+        };
+    MutationGroup[] failedBatch =
+        new MutationGroup[] {
+          buildMutationGroup(failingMutation), buildMutationGroup(buildUpsertMutation(4L))
+        };
+    failWritesContaining(failingMutation);
+
+    DoFn<Iterable<MutationGroup>, Void>.ProcessContext mockProcessContext =
+        Mockito.mock(ProcessContext.class);
+    WriteToSpannerFn fn =
+        new WriteToSpannerFn(
+            SPANNER_CONFIG.withServiceFactory(serviceFactory),
+            FailureMode.FAIL_FAST,
+            new TupleTag<>("failed"));
+    fn.setup(PipelineOptionsFactory.create());
+    try {
+      when(mockProcessContext.element()).thenReturn(Arrays.asList(committedBatch));
+      fn.processElement(mockProcessContext);
+
+      when(mockProcessContext.element()).thenReturn(Arrays.asList(failedBatch));
+      assertThrows(SpannerException.class, () -> fn.processElement(mockProcessContext));
+    } finally {
+      fn.teardown();
+    }
+
+    assertEquals(estimatedSizeOf(committedBatch), getWriteBytesCounter());
   }
 
   @Test
@@ -1554,8 +1770,7 @@ public class SpannerIOWriteTest implements Serializable {
   @Test
   public void testRefCountedSpannerAccessorOnlyOnce() {
     SpannerConfig config1 =
-        SpannerConfig.create()
-            .toBuilder()
+        SpannerConfig.create().toBuilder()
             .setServiceFactory(serviceFactory)
             .setProjectId(StaticValueProvider.of("project"))
             .setInstanceId(StaticValueProvider.of("test1"))
@@ -1586,8 +1801,7 @@ public class SpannerIOWriteTest implements Serializable {
   @Test
   public void testRefCountedSpannerAccessorDifferentDbsOnlyOnce() {
     SpannerConfig config1 =
-        SpannerConfig.create()
-            .toBuilder()
+        SpannerConfig.create().toBuilder()
             .setServiceFactory(serviceFactory)
             .setMaxCumulativeBackoff(StaticValueProvider.of(Duration.standardSeconds(10)))
             .setProjectId(StaticValueProvider.of("project"))
@@ -1595,8 +1809,7 @@ public class SpannerIOWriteTest implements Serializable {
             .setDatabaseId(StaticValueProvider.of("test1"))
             .build();
     SpannerConfig config2 =
-        config1
-            .toBuilder()
+        config1.toBuilder()
             .setInstanceId(StaticValueProvider.of("test2"))
             .setDatabaseId(StaticValueProvider.of("test2"))
             .build();
@@ -1627,6 +1840,199 @@ public class SpannerIOWriteTest implements Serializable {
     verify(serviceFactory.mockSpanner(), times(1))
         .getDatabaseClient(eq(DatabaseId.of("project", "test2", "test2")));
     verify(serviceFactory.mockSpanner(), times(2)).close();
+  }
+
+  @Test
+  public void testWriteResultsCoder() throws Exception {
+    Coder<WriteResults> coder = pipeline.getCoderRegistry().getCoder(WriteResults.class);
+    Timestamp commitTs = Timestamp.ofTimeSecondsAndNanos(1700000000L, 123456789);
+    Timestamp snapshotTs = Timestamp.ofTimeSecondsAndNanos(1699999999L, 987654321);
+
+    WriteResults full = WriteResults.create(5L, commitTs, snapshotTs);
+    WriteResults withoutSnapshot = WriteResults.create(3L, commitTs, null);
+    WriteResults allNullTimestamps = WriteResults.create(0L, null, null);
+
+    CoderProperties.coderDecodeEncodeEqual(coder, full);
+    CoderProperties.coderDecodeEncodeEqual(coder, withoutSnapshot);
+    CoderProperties.coderDecodeEncodeEqual(coder, allNullTimestamps);
+  }
+
+  @Test
+  public void testGatherSortAndBatchFn_usesMinBundleTimestamp() throws Exception {
+    GatherSortCreateBatchesFn testFn =
+        new GatherSortCreateBatchesFn(
+            10000000, // batch bytes
+            100, // batch cells
+            5, // batch rows
+            100, // groupingFactor
+            null);
+
+    DoFn<MutationGroup, Iterable<MutationGroup>>.ProcessContext mockProcessContext =
+        Mockito.mock(ProcessContext.class);
+    DoFn<MutationGroup, Iterable<MutationGroup>>.FinishBundleContext mockFinishBundleContext =
+        Mockito.mock(FinishBundleContext.class);
+    when(mockProcessContext.sideInput(any())).thenReturn(getSchema());
+
+    Instant t1 = Instant.ofEpochMilli(3000L);
+    Instant t2 = Instant.ofEpochMilli(1000L);
+    Instant t3 = Instant.ofEpochMilli(2000L);
+
+    when(mockProcessContext.element()).thenReturn(buildMutationGroup(buildUpsertMutation(1L)));
+    when(mockProcessContext.timestamp()).thenReturn(t1);
+    testFn.processElement(mockProcessContext, null);
+
+    when(mockProcessContext.element()).thenReturn(buildMutationGroup(buildUpsertMutation(2L)));
+    when(mockProcessContext.timestamp()).thenReturn(t2);
+    testFn.processElement(mockProcessContext, null);
+
+    when(mockProcessContext.element()).thenReturn(buildMutationGroup(buildUpsertMutation(3L)));
+    when(mockProcessContext.timestamp()).thenReturn(t3);
+    testFn.processElement(mockProcessContext, null);
+
+    testFn.finishBundle(mockFinishBundleContext);
+
+    verify(mockFinishBundleContext, times(1)).output(any(), eq(t2), any());
+  }
+
+  @Test
+  public void testWriteWithResultsEmitsCommitMetadataAndEnablesCommitStats() throws Exception {
+    Timestamp expectedCommitTs = Timestamp.ofTimeSecondsAndNanos(1700000000L, 500);
+    Timestamp expectedSnapshotTs = Timestamp.ofTimeSecondsAndNanos(1699999995L, 250);
+    CommitResponse commitResponse =
+        OptionsImposter.createCommitResponse(
+            com.google.spanner.v1.CommitResponse.newBuilder()
+                .setCommitTimestamp(expectedCommitTs.toProto())
+                .setSnapshotTimestamp(expectedSnapshotTs.toProto())
+                .setCommitStats(
+                    com.google.spanner.v1.CommitResponse.CommitStats.newBuilder()
+                        .setMutationCount(2L)
+                        .build())
+                .build());
+
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                mutationBatchesCaptor.capture(),
+                any(ReadQueryUpdateTransactionOption.class),
+                eq(Options.commitStats())))
+        .thenReturn(commitResponse);
+
+    Mutation m1 = buildUpsertMutation(1L);
+
+    PCollection<WriteResults> results =
+        pipeline
+            .apply(Create.of(m1))
+            .apply(
+                SpannerIO.write()
+                    .withProjectId(PROJECT_NAME)
+                    .withInstanceId(INSTANCE_NAME)
+                    .withDatabaseId(DATABASE_NAME)
+                    .withServiceFactory(serviceFactory)
+                    .withWriteResults());
+
+    PAssert.that(results)
+        .containsInAnyOrder(WriteResults.create(2L, expectedCommitTs, expectedSnapshotTs));
+
+    pipeline.run();
+
+    verify(serviceFactory.mockDatabaseClient(), times(1))
+        .writeAtLeastOnceWithOptions(
+            mutationsInNoOrder(buildMutationBatch(m1)),
+            any(ReadQueryUpdateTransactionOption.class),
+            eq(Options.commitStats()));
+  }
+
+  @Test
+  public void testWriteGroupedWithResultsEmitsCommitMetadata() throws Exception {
+    Timestamp expectedCommitTs = Timestamp.ofTimeSecondsAndNanos(1700000100L, 0);
+    CommitResponse commitResponse =
+        OptionsImposter.createCommitResponse(
+            com.google.spanner.v1.CommitResponse.newBuilder()
+                .setCommitTimestamp(expectedCommitTs.toProto())
+                .setCommitStats(
+                    com.google.spanner.v1.CommitResponse.CommitStats.newBuilder()
+                        .setMutationCount(2L)
+                        .build())
+                .build());
+
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                mutationBatchesCaptor.capture(),
+                any(ReadQueryUpdateTransactionOption.class),
+                eq(Options.commitStats())))
+        .thenReturn(commitResponse);
+
+    Mutation m1 = buildUpsertMutation(1L);
+    Mutation m2 = buildUpsertMutation(2L);
+    MutationGroup g = buildMutationGroup(m1, m2);
+
+    PCollection<WriteResults> results =
+        pipeline
+            .apply(Create.of(Arrays.asList(g)))
+            .apply(
+                SpannerIO.write()
+                    .withProjectId(PROJECT_NAME)
+                    .withInstanceId(INSTANCE_NAME)
+                    .withDatabaseId(DATABASE_NAME)
+                    .withServiceFactory(serviceFactory)
+                    .grouped()
+                    .withWriteResults());
+
+    PAssert.that(results).containsInAnyOrder(WriteResults.create(2L, expectedCommitTs, null));
+
+    pipeline.run();
+  }
+
+  @Test
+  public void testWriteWithResultsPreservesElementTimestampWhenBatchingDisabled() throws Exception {
+    Timestamp expectedCommitTs = Timestamp.ofTimeSecondsAndNanos(1700000200L, 0);
+    CommitResponse commitResponse =
+        OptionsImposter.createCommitResponse(
+            com.google.spanner.v1.CommitResponse.newBuilder()
+                .setCommitTimestamp(expectedCommitTs.toProto())
+                .setCommitStats(
+                    com.google.spanner.v1.CommitResponse.CommitStats.newBuilder()
+                        .setMutationCount(1L)
+                        .build())
+                .build());
+
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(
+                mutationBatchesCaptor.capture(),
+                any(ReadQueryUpdateTransactionOption.class),
+                eq(Options.commitStats())))
+        .thenReturn(commitResponse);
+
+    Mutation m1 = buildUpsertMutation(1L);
+    Instant recordTimestamp = Instant.ofEpochMilli(123456789L);
+
+    PCollection<KV<Instant, WriteResults>> timestampedResults =
+        pipeline
+            .apply(Create.timestamped(TimestampedValue.of(m1, recordTimestamp)))
+            .apply(
+                SpannerIO.write()
+                    .withProjectId(PROJECT_NAME)
+                    .withInstanceId(INSTANCE_NAME)
+                    .withDatabaseId(DATABASE_NAME)
+                    .withBatchSizeBytes(0)
+                    .withServiceFactory(serviceFactory)
+                    .withWriteResults())
+            .apply(
+                ParDo.of(
+                    new DoFn<WriteResults, KV<Instant, WriteResults>>() {
+                      @ProcessElement
+                      public void processElement(ProcessContext c) {
+                        c.output(KV.of(c.timestamp(), c.element()));
+                      }
+                    }));
+
+    PAssert.that(timestampedResults)
+        .containsInAnyOrder(
+            KV.of(recordTimestamp, WriteResults.create(1L, expectedCommitTs, null)));
+
+    pipeline.run();
   }
 
   static MutationGroup buildMutationGroup(Mutation m, Mutation... other) {
@@ -1691,6 +2097,57 @@ public class SpannerIOWriteTest implements Serializable {
     MetricsContainerImpl container =
         (MetricsContainerImpl) MetricsEnvironment.getCurrentContainer();
     assertEquals(count, (long) container.getCounter(name).getCumulative());
+  }
+
+  /**
+   * Makes every write that contains {@code failingMutation} fail, and every other write succeed.
+   */
+  private void failWritesContaining(Mutation failingMutation) {
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(any(), any(ReadQueryUpdateTransactionOption.class)))
+        .thenAnswer(
+            invocationOnMock -> {
+              Iterable<Mutation> batch = invocationOnMock.getArgument(0);
+              if (Iterables.contains(batch, failingMutation)) {
+                throw SpannerExceptionFactory.newSpannerException(ErrorCode.ALREADY_EXISTS, "oops");
+              }
+              return new CommitResponse(Timestamp.now());
+            });
+  }
+
+  private static long estimatedSizeOf(MutationGroup... mutationGroups) {
+    long size = 0;
+    for (MutationGroup mutationGroup : mutationGroups) {
+      size += MutationSizeEstimator.sizeOf(mutationGroup);
+    }
+    return size;
+  }
+
+  /** Reads the write bytes counter from the metrics container set up in {@link #setUp()}. */
+  private static long getWriteBytesCounter() {
+    MetricsContainerImpl container =
+        (MetricsContainerImpl) MetricsEnvironment.getCurrentContainer();
+    return container
+        .getCounter(MetricName.named(SpannerIO.WriteGrouped.class, "spanner_write_bytes"))
+        .getCumulative();
+  }
+
+  /** Reads the write bytes counter that a pipeline run reported. */
+  private static long queryWriteBytesCounter(PipelineResult result) {
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(
+                        MetricNameFilter.named(SpannerIO.WriteGrouped.class, "spanner_write_bytes"))
+                    .build());
+    long total = 0;
+    for (MetricResult<Long> counter : metrics.getCounters()) {
+      total += counter.getAttempted();
+    }
+    return total;
   }
 
   private HashMap<String, String> getBaseMetricsLabels(SpannerConfig config) {

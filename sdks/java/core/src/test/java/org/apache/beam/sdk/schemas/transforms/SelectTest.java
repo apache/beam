@@ -20,6 +20,8 @@ package org.apache.beam.sdk.schemas.transforms;
 import static org.junit.Assert.assertEquals;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -36,8 +38,6 @@ import org.apache.beam.sdk.testing.UsesSchema;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -65,7 +65,8 @@ public class SelectTest {
     static Schema1 create() {
       return new AutoValue_SelectTest_Schema1("field1", 42, 3.14);
     }
-  };
+  }
+  ;
 
   /** A class matching the schema resulting from selection field1, field3. */
   @DefaultSchema(AutoValueSchema.class)

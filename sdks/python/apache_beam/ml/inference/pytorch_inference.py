@@ -112,12 +112,16 @@ def _load_model(
     if not torch_script_model_path:
       file = FileSystems.open(state_dict_path, 'rb')
       model = model_class(**model_params)  # type: ignore[arg-type,misc]
-      state_dict = torch.load(file, map_location=device, **load_model_args)
+      state_dict = torch.load(
+          file, map_location=device,
+          **load_model_args)  # pyrefly:ignore[bad-unpacking]
       model.load_state_dict(state_dict)
       model.requires_grad_(False)
     else:
       file = FileSystems.open(torch_script_model_path, 'rb')
-      model = torch.jit.load(file, map_location=device, **load_model_args)
+      model = torch.jit.load(
+          file, map_location=device,
+          **load_model_args)  # pyrefly:ignore[bad-unpacking]
   except RuntimeError as e:
     if device == torch.device('cuda'):
       message = "Loading the model onto a GPU device failed due to an " \
@@ -258,12 +262,14 @@ class PytorchModelHandlerTensor(ModelHandler[torch.Tensor,
         GPU capacity and want to maximize resource utilization.
       load_model_args: a dictionary of parameters passed to the torch.load
         function to specify custom config for loading models.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 
@@ -358,7 +364,7 @@ class PytorchModelHandlerTensor(ModelHandler[torch.Tensor,
     Returns:
       The number of bytes of data for a batch of Tensors.
     """
-    return sum((el.element_size() for tensor in batch for el in tensor))
+    return sum(tensor.element_size() * tensor.nelement() for tensor in batch)
 
   def get_metrics_namespace(self) -> str:
     """
@@ -503,12 +509,14 @@ class PytorchModelHandlerKeyedTensor(ModelHandler[dict[str, torch.Tensor],
         GPU capacity and want to maximize resource utilization.
       load_model_args: a dictionary of parameters passed to the torch.load
         function to specify custom config for loading models.
-      max_batch_weight: the maximum total weight of a batch.
+      max_batch_weight: the maximum total weight of a batch. Cannot be
+        combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: a function that returns the size (weight) of an element.
       batch_length_fn: a callable that returns the length of an element for
-        length-aware batching.
+        length-aware batching. Cannot be used together with max_batch_weight.
       batch_bucket_boundaries: a sorted list of positive boundary values for
-        length-aware batching buckets.
+        length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 

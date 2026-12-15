@@ -28,6 +28,7 @@ import com.google.cloud.language.v1.Document;
 import com.google.cloud.language.v1.Entity;
 import com.google.cloud.language.v1.Sentence;
 import com.google.cloud.language.v1.Token;
+import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
 import java.io.File;
 import java.io.IOException;
@@ -112,7 +113,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.joda.time.format.DateTimeFormat;
@@ -737,6 +737,7 @@ public class Snippets {
     // each other) will be merged.
     return Arrays.asList(new IntervalWindow(c.timestamp(), gapDuration));
   }
+
   // [END CustomSessionWindow1]
 
   // [START CustomSessionWindow2]
@@ -767,6 +768,7 @@ public class Snippets {
       }
       return Arrays.asList(new IntervalWindow(c.timestamp(), dataDrivenGap));
     }
+
     // [END CustomSessionWindow3]
 
     // [START CustomSessionWindow4]
@@ -1251,6 +1253,7 @@ public class Snippets {
         return OffsetRange.Coder.of();
       }
     }
+
     // [END SDF_BasicExample]
 
     @SuppressWarnings("unused")
@@ -1360,6 +1363,7 @@ public class Snippets {
         return new MyCustomWatermarkEstimator(oldState);
       }
     }
+
     // [END SDF_CustomWatermarkEstimator]
 
     @SuppressWarnings("unused")

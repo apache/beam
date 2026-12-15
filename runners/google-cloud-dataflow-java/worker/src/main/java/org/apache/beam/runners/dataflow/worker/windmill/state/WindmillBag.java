@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.collect.Iterables;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -34,7 +35,6 @@ import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
@@ -48,6 +48,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   private final Coder<T> elemCoder;
 
   private boolean cleared = false;
+
   /**
    * If non-{@literal null}, this contains the complete contents of the bag, except for any local
    * additions. If {@literal null} then we don't know if Windmill contains additional values which

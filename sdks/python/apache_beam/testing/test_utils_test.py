@@ -19,9 +19,12 @@
 
 # pytype: skip-file
 
+import importlib
 import logging
 import os
+import sys
 import tempfile
+import types
 import unittest
 
 import mock
@@ -93,6 +96,122 @@ class TestUtilsTest(unittest.TestCase):
     topic.name = 'test_topic'
     utils.cleanup_topics(pub_client, [topic])
     pub_client.delete_topic.assert_called_with(topic=topic.name)
+
+
+class BlockImportsTest(unittest.TestCase):
+  def test_block_imports_blocks_and_records_imports(self):
+    with utils.block_imports('colorsys') as attempted_imports:
+      with self.assertRaises(ImportError):
+        importlib.import_module('colorsys')
+    self.assertEqual(attempted_imports, ['colorsys'])
+    # The module can be imported again after exiting the context.
+    importlib.import_module('colorsys')
+
+  def test_block_imports_hides_and_restores_imported_modules(self):
+    wsgiref_util = importlib.import_module('wsgiref.util')
+    wsgiref = sys.modules['wsgiref']
+    with utils.block_imports('wsgiref') as attempted_imports:
+      self.assertNotIn('wsgiref', sys.modules)
+      self.assertNotIn('wsgiref.util', sys.modules)
+      with self.assertRaises(ImportError):
+        importlib.import_module('wsgiref.util')
+    # Importing a submodule first imports its parent package.
+    self.assertEqual(attempted_imports, ['wsgiref'])
+    self.assertIs(sys.modules['wsgiref'], wsgiref)
+    self.assertIs(sys.modules['wsgiref.util'], wsgiref_util)
+
+  def test_block_imports_only_blocks_given_packages(self):
+    with utils.block_imports('wsgi', 'colorsys.foo') as attempted_imports:
+      importlib.import_module('wsgiref')
+      importlib.import_module('colorsys')
+    self.assertEqual(attempted_imports, [])
+
+
+class RequireLinuxDockerTest(unittest.TestCase):
+  def _fake_docker(self, os_type=None, error=None):
+    fake_docker = mock.MagicMock()
+    client = fake_docker.from_env.return_value
+    if error:
+      client.info.side_effect = error
+    else:
+      client.info.return_value = {'OSType': os_type}
+    return fake_docker, client
+
+  def test_linux_docker_does_not_skip(self):
+    fake_docker, client = self._fake_docker(os_type='linux')
+    with mock.patch.dict(sys.modules, {'docker': fake_docker}):
+      utils.require_linux_docker()
+    client.close.assert_called_once()
+
+  def test_windows_docker_skips(self):
+    fake_docker, client = self._fake_docker(os_type='windows')
+    with mock.patch.dict(sys.modules, {'docker': fake_docker}):
+      with self.assertRaisesRegex(unittest.SkipTest, 'windows containers'):
+        utils.require_linux_docker()
+    client.close.assert_called_once()
+
+  def test_unreachable_docker_skips(self):
+    fake_docker, client = self._fake_docker(
+        error=ConnectionError('no such file'))
+    with mock.patch.dict(sys.modules, {'docker': fake_docker}):
+      with self.assertRaisesRegex(unittest.SkipTest, 'Docker is not available'):
+        utils.require_linux_docker()
+    client.close.assert_called_once()
+
+  def test_missing_docker_sdk_skips(self):
+    with utils.block_imports('docker'):
+      with self.assertRaisesRegex(unittest.SkipTest, 'Docker is not available'):
+        utils.require_linux_docker()
+
+  def test_cleanup_testcontainer_on_retry_rotates_ryuk_session_id(self):
+    fake_tc = types.ModuleType('testcontainers')
+    fake_tc_core = types.ModuleType('testcontainers.core')
+    fake_tc_container = types.ModuleType('testcontainers.core.container')
+    fake_tc_docker_client = types.ModuleType(
+        'testcontainers.core.docker_client')
+    fake_tc_labels = types.ModuleType('testcontainers.core.labels')
+
+    class FakeReaper:
+      _instance = None
+      delete_instance = mock.MagicMock()
+
+    old_sid = 'old-session-id'
+    fake_tc_labels.SESSION_ID = old_sid
+    fake_tc_container.SESSION_ID = old_sid
+    fake_tc_container.Reaper = FakeReaper
+    fake_tc_docker_client.SESSION_ID = old_sid
+    fake_tc.core = fake_tc_core
+    fake_tc_core.container = fake_tc_container
+    fake_tc_core.docker_client = fake_tc_docker_client
+    fake_tc_core.labels = fake_tc_labels
+
+    container = mock.MagicMock()
+    container._container = None
+    docker_client = container.get_docker_client.return_value
+    docker_client.client.api.headers = {'x-tc-sid': old_sid}
+    # Simulate dockerd still creating the Ryuk container (NotFound on get)
+    docker_client.client.containers.get.side_effect = RuntimeError('NotFound')
+
+    with mock.patch.dict(
+        sys.modules,
+        {
+            'testcontainers': fake_tc,
+            'testcontainers.core': fake_tc_core,
+            'testcontainers.core.container': fake_tc_container,
+            'testcontainers.core.docker_client': fake_tc_docker_client,
+            'testcontainers.core.labels': fake_tc_labels,
+        }):
+      utils.cleanup_testcontainer_on_retry(container)
+
+    FakeReaper.delete_instance.assert_called_once()
+    docker_client.client.containers.get.assert_called_once_with(
+        f'testcontainers-ryuk-{old_sid}')
+    self.assertNotEqual(fake_tc_labels.SESSION_ID, old_sid)
+    self.assertEqual(fake_tc_container.SESSION_ID, fake_tc_labels.SESSION_ID)
+    self.assertEqual(
+        fake_tc_docker_client.SESSION_ID, fake_tc_labels.SESSION_ID)
+    self.assertEqual(
+        docker_client.client.api.headers['x-tc-sid'], fake_tc_labels.SESSION_ID)
 
 
 class LCGeneratorTest(unittest.TestCase):

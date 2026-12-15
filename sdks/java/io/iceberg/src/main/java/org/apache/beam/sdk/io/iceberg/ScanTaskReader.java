@@ -23,28 +23,32 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Queue;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.BoundedSource;
+import org.apache.beam.sdk.io.iceberg.cdc.CdcReadUtils.GenericDeleteFilter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.avro.Avro;
-import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.avro.DataReader;
+import org.apache.iceberg.data.avro.PlannedDataReader;
 import org.apache.iceberg.data.orc.GenericOrcReader;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.InputFilesDecryptor;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.orc.ORC;
@@ -58,7 +62,7 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
   private final ScanTaskSource source;
   private final Schema beamSchema;
 
-  transient @Nullable FileIO io;
+  transient @Nullable EncryptingFileIO io;
   transient @Nullable InputFilesDecryptor decryptor;
   transient @Nullable Queue<FileScanTask> fileScanTasks;
   transient @Nullable CloseableIterator<Record> currentIterator;
@@ -78,7 +82,7 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
     EncryptionManager encryptionManager = table.encryption();
 
     current = null;
-    io = table.io();
+    io = EncryptingFileIO.combine(table.io(), encryptionManager);
     decryptor = new InputFilesDecryptor(source.getTask(), io, encryptionManager);
     fileScanTasks = new ArrayDeque<>();
     fileScanTasks.addAll(source.getTask().files());
@@ -124,6 +128,16 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
       InputFile input = decryptor.getInputFile(fileTask);
       Map<Integer, ?> idToConstants =
           PartitionUtils.constantsMap(fileTask.spec(), fileTask.file(), null);
+      GenericDeleteFilter deleteFilter =
+          new GenericDeleteFilter(
+              checkStateNotNull(io),
+              file.location(),
+              ReadUtils.fieldLookup(source.getTable()),
+              ReadUtils.withEqualityFields(
+                  fileTask.schema(), requiredSchema, equalityFieldIds(fileTask)),
+              fileTask.deletes());
+      // also reads the columns that the deletes need: equality fields and the row position
+      org.apache.iceberg.Schema readSchema = deleteFilter.requiredSchema();
 
       CloseableIterable<Record> iterable;
       switch (file.format()) {
@@ -132,10 +146,10 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
           ORC.ReadBuilder orcReader =
               ORC.read(input)
                   .split(fileTask.start(), fileTask.length())
-                  .project(requiredSchema)
+                  .project(readSchema)
                   .createReaderFunc(
                       fileSchema ->
-                          GenericOrcReader.buildReader(requiredSchema, fileSchema, idToConstants))
+                          GenericOrcReader.buildReader(readSchema, fileSchema, idToConstants))
                   .filter(fileTask.residual());
 
           if (nameMapping != null) {
@@ -149,11 +163,10 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
           Parquet.ReadBuilder parquetReader =
               Parquet.read(input)
                   .split(fileTask.start(), fileTask.length())
-                  .project(requiredSchema)
+                  .project(readSchema)
                   .createReaderFunc(
                       fileSchema ->
-                          GenericParquetReaders.buildReader(
-                              requiredSchema, fileSchema, idToConstants))
+                          GenericParquetReaders.buildReader(readSchema, fileSchema, idToConstants))
                   .filter(fileTask.residual());
 
           if (nameMapping != null) {
@@ -167,9 +180,8 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
           Avro.ReadBuilder avroReader =
               Avro.read(input)
                   .split(fileTask.start(), fileTask.length())
-                  .project(requiredSchema)
-                  .createReaderFunc(
-                      fileSchema -> DataReader.create(requiredSchema, fileSchema, idToConstants));
+                  .project(readSchema)
+                  .createResolvingReader(schema -> PlannedDataReader.create(schema, idToConstants));
 
           if (nameMapping != null) {
             avroReader.withNameMapping(NameMappingParser.fromJson(nameMapping));
@@ -180,16 +192,23 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
         default:
           throw new UnsupportedOperationException("Cannot read format: " + file.format());
       }
-      GenericDeleteFilter deleteFilter =
-          new GenericDeleteFilter(
-              checkStateNotNull(io), fileTask, fileTask.schema(), requiredSchema);
       iterable = deleteFilter.filter(iterable);
 
-      iterable = ReadUtils.maybeApplyFilter(iterable, source.getScanConfig());
+      iterable = ReadUtils.maybeApplyFilter(iterable, source.getScanConfig(), readSchema);
       currentIterator = iterable.iterator();
     } while (true);
 
     return false;
+  }
+
+  private static Set<Integer> equalityFieldIds(FileScanTask task) {
+    Set<Integer> ids = new HashSet<>();
+    for (DeleteFile delete : task.deletes()) {
+      if (delete.content() == FileContent.EQUALITY_DELETES) {
+        ids.addAll(delete.equalityFieldIds());
+      }
+    }
+    return ids;
   }
 
   @Override

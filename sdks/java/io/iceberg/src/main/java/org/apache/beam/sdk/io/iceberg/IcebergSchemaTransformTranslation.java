@@ -22,14 +22,15 @@ import static org.apache.beam.sdk.io.iceberg.IcebergWriteSchemaTransformProvider
 import static org.apache.beam.sdk.schemas.transforms.SchemaTransformTranslation.SchemaTransformPayloadTranslator;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
+import org.apache.beam.sdk.io.iceberg.AddFilesSchemaTransformProvider.AddFilesSchemaTransform;
 import org.apache.beam.sdk.io.iceberg.IcebergCdcReadSchemaTransformProvider.IcebergCdcReadSchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.util.construction.PTransformTranslation.TransformPayloadTranslator;
 import org.apache.beam.sdk.util.construction.TransformPayloadTranslatorRegistrar;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 @SuppressWarnings({"rawtypes", "nullness"})
 public class IcebergSchemaTransformTranslation {
@@ -87,6 +88,19 @@ public class IcebergSchemaTransformTranslation {
     }
   }
 
+  static class AddFilesSchemaTransformTranslator
+      extends SchemaTransformPayloadTranslator<AddFilesSchemaTransform> {
+    @Override
+    public SchemaTransformProvider provider() {
+      return new AddFilesSchemaTransformProvider();
+    }
+
+    @Override
+    public Row toConfigRow(AddFilesSchemaTransform transform) {
+      return transform.getConfigurationRow();
+    }
+  }
+
   @AutoService(TransformPayloadTranslatorRegistrar.class)
   public static class WriteRegistrar implements TransformPayloadTranslatorRegistrar {
     @Override
@@ -97,6 +111,7 @@ public class IcebergSchemaTransformTranslation {
         getTransformPayloadTranslators() {
       return ImmutableMap.<Class<? extends PTransform>, TransformPayloadTranslator>builder()
           .put(IcebergWriteSchemaTransform.class, new IcebergWriteSchemaTransformTranslator())
+          .put(AddFilesSchemaTransform.class, new AddFilesSchemaTransformTranslator())
           .build();
     }
   }

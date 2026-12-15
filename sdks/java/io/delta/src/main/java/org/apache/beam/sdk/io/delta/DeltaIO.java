@@ -36,12 +36,16 @@ import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -70,6 +74,14 @@ public class DeltaIO {
   public static final String COMMIT_TIMESTAMP_COLUMN = "_commit_timestamp";
 
   /**
+   * The metadata columns that {@link ReadChanges#withMetadataColumns} can add to the rows of a
+   * change read, in the order of the Delta Lake Change Data Feed.
+   */
+  public static final List<String> METADATA_COLUMNS =
+      Collections.unmodifiableList(
+          Arrays.asList(CHANGE_TYPE_COLUMN, COMMIT_VERSION_COLUMN, COMMIT_TIMESTAMP_COLUMN));
+
+  /**
    * Reads rows from a Delta Lake table.
    *
    * <p>Normally, it is recommended to use {@link org.apache.beam.sdk.managed.Managed#read(String)}
@@ -79,7 +91,13 @@ public class DeltaIO {
     return new AutoValue_DeltaIO_ReadRows.Builder().build();
   }
 
-  /** Reads change data feed (CDC) from a Delta Lake table. */
+  /**
+   * Reads change data feed (CDC) from a Delta Lake table.
+   *
+   * <p>Change Data Feed ({@code delta.enableChangeDataFeed = true}) must have been enabled on the
+   * table for every version that the read covers, since Delta Lake writers only record the changes
+   * of a commit while it is enabled. Otherwise the read fails.
+   */
   public static ReadChanges readChanges() {
     return new AutoValue_DeltaIO_ReadChanges.Builder().build();
   }
@@ -132,14 +150,8 @@ public class DeltaIO {
       if (path == null) {
         throw new IllegalArgumentException("Table path must be set.");
       }
-      if (getTimestamp() != null) {
-        throw new UnsupportedOperationException(
-            "Reading from a specific timestamp is not supported yet");
-      }
-
-      if (getVersion() != null) {
-        throw new UnsupportedOperationException(
-            "Reading from a specific version is not supported yet");
+      if (getVersion() != null && getTimestamp() != null) {
+        throw new IllegalArgumentException("Cannot set both version and timestamp.");
       }
 
       Configuration conf = new Configuration();
@@ -151,7 +163,17 @@ public class DeltaIO {
       }
       Engine engine = DefaultEngine.create(conf);
       Table table = Table.forPath(engine, path);
-      io.delta.kernel.Snapshot snapshot = table.getLatestSnapshot(engine);
+      Snapshot snapshot;
+      Long versionVal = getVersion();
+      String timestampVal = getTimestamp();
+      if (versionVal != null) {
+        snapshot = table.getSnapshotAsOfVersion(engine, versionVal);
+      } else if (timestampVal != null) {
+        long timestampMillis = java.time.Instant.parse(timestampVal).toEpochMilli();
+        snapshot = table.getSnapshotAsOfTimestamp(engine, timestampMillis);
+      } else {
+        snapshot = table.getLatestSnapshot(engine);
+      }
       StructType deltaSchema = snapshot.getSchema();
       if (deltaSchema == null) {
         throw new IllegalStateException("Table schema is null.");
@@ -160,7 +182,9 @@ public class DeltaIO {
 
       return input
           .apply("Create Path", Create.of(path))
-          .apply("Plan Files", ParDo.of(new CreateReadTasksDoFn(hadoopConfig)))
+          .apply(
+              "Plan Files",
+              ParDo.of(new CreateReadTasksDoFn(hadoopConfig, getVersion(), getTimestamp())))
           .apply("Read Logical Data", ParDo.of(new DeltaSourceDoFn(hadoopConfig)))
           .setRowSchema(beamSchema);
     }
@@ -168,7 +192,9 @@ public class DeltaIO {
     static Schema convertToBeamSchema(StructType deltaSchema) {
       Schema.Builder builder = Schema.builder();
       for (StructField field : deltaSchema.fields()) {
-        builder.addField(field.getName(), convertToBeamFieldType(field.getDataType()));
+        builder.addField(
+            Schema.Field.of(field.getName(), convertToBeamFieldType(field.getDataType()))
+                .withNullable(field.isNullable()));
       }
       return builder.build();
     }
@@ -189,9 +215,11 @@ public class DeltaIO {
       } else if (deltaType instanceof BinaryType) {
         return Schema.FieldType.BYTES;
       } else if (deltaType instanceof TimestampType) {
-        return Schema.FieldType.DATETIME;
+        return Schema.FieldType.logicalType(Timestamp.MICROS);
+      } else if (deltaType instanceof TimestampNTZType) {
+        return Schema.FieldType.logicalType(SqlTypes.DATETIME);
       } else if (deltaType instanceof DateType) {
-        return Schema.FieldType.DATETIME;
+        return Schema.FieldType.logicalType(SqlTypes.DATE);
       } else if (deltaType instanceof ArrayType) {
         DataType elementType = ((ArrayType) deltaType).getElementType();
         return Schema.FieldType.iterable(convertToBeamFieldType(elementType));
@@ -222,7 +250,7 @@ public class DeltaIO {
       } else if (col.equals(COMMIT_VERSION_COLUMN)) {
         builder.addField(COMMIT_VERSION_COLUMN, Schema.FieldType.INT64);
       } else if (col.equals(COMMIT_TIMESTAMP_COLUMN)) {
-        builder.addField(COMMIT_TIMESTAMP_COLUMN, Schema.FieldType.DATETIME);
+        builder.addField(COMMIT_TIMESTAMP_COLUMN, Schema.FieldType.logicalType(Timestamp.MICROS));
       }
     }
     return builder.build();
@@ -287,9 +315,7 @@ public class DeltaIO {
 
     public ReadChanges withMetadataColumns(String... metadataColumns) {
       for (String col : metadataColumns) {
-        if (!col.equals(CHANGE_TYPE_COLUMN)
-            && !col.equals(COMMIT_VERSION_COLUMN)
-            && !col.equals(COMMIT_TIMESTAMP_COLUMN)) {
+        if (!METADATA_COLUMNS.contains(col)) {
           throw new IllegalArgumentException(
               String.format(
                   "Unsupported metadata column %s. Supported columns are: %s, %s, and %s.",
@@ -333,6 +359,18 @@ public class DeltaIO {
 
       TableImpl tableImpl = (TableImpl) table;
 
+      long resolvedStartVersion;
+      Long startVersionVal = getStartVersion();
+      String startTimestampVal = getStartTimestamp();
+      if (startVersionVal != null) {
+        resolvedStartVersion = startVersionVal;
+      } else if (startTimestampVal != null) {
+        long startMillis = java.time.Instant.parse(startTimestampVal).toEpochMilli();
+        resolvedStartVersion = tableImpl.getVersionAtOrAfterTimestamp(engine, startMillis);
+      } else {
+        throw new IllegalArgumentException("Either startVersion or startTimestamp must be set.");
+      }
+
       long resolvedEndVersion;
       Long endVersionVal = getEndVersion();
       String endTimestampVal = getEndTimestamp();
@@ -345,11 +383,49 @@ public class DeltaIO {
         resolvedEndVersion = table.getLatestSnapshot(engine).getVersion();
       }
 
-      Snapshot endSnapshot = table.getSnapshotAsOfVersion(engine, resolvedEndVersion);
+      if (resolvedStartVersion > resolvedEndVersion) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Resolved start version %d is greater than resolved end version %d",
+                resolvedStartVersion, resolvedEndVersion));
+      }
+
+      Snapshot startSnapshot = table.getSnapshotAsOfVersion(engine, resolvedStartVersion);
+      Snapshot endSnapshot =
+          resolvedStartVersion == resolvedEndVersion
+              ? startSnapshot
+              : table.getSnapshotAsOfVersion(engine, resolvedEndVersion);
+      // Fail early if Change Data Feed was not enabled at either end of the range.
+      // CreateCDCReadTasksDoFn additionally verifies every change of the table configuration within
+      // the range while reading the commits of the range.
+      DeltaChangeDataFeedUtils.checkEnabled(
+          path,
+          resolvedStartVersion,
+          startSnapshot.getTableProperties(),
+          resolvedStartVersion,
+          resolvedEndVersion);
+      DeltaChangeDataFeedUtils.checkEnabled(
+          path,
+          resolvedEndVersion,
+          endSnapshot.getTableProperties(),
+          resolvedStartVersion,
+          resolvedEndVersion);
+      StructType startDeltaSchema = startSnapshot.getSchema();
       StructType deltaSchema = endSnapshot.getSchema();
-      if (deltaSchema == null) {
+      if (startDeltaSchema == null || deltaSchema == null) {
         throw new IllegalStateException("Table schema is null.");
       }
+      // All changes within the range are read using the table schema at the end version, which is
+      // only supported if the range only spans additive schema changes (see DeltaSchemaUtils). Fail
+      // early here if the schema at the start version can't be read using the schema at the end
+      // version. CreateCDCReadTasksDoFn additionally verifies all schema changes within the range
+      // while reading the commits of the range.
+      DeltaSchemaUtils.checkReadCompatible(
+          startDeltaSchema,
+          resolvedStartVersion,
+          deltaSchema,
+          resolvedStartVersion,
+          resolvedEndVersion);
       Schema baseSchema = ReadRows.convertToBeamSchema(deltaSchema);
       Schema publicBeamSchema = buildPublicBeamSchema(baseSchema, getMetadataColumns());
 

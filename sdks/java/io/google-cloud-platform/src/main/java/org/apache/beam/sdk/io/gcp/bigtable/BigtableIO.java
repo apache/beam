@@ -17,13 +17,13 @@
  */
 package org.apache.beam.sdk.io.gcp.bigtable;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.gcp.bigtable.BigtableServiceFactory.BigtableServiceEntry;
 import static org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import static org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter.BAD_RECORD_TAG;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.gax.batching.BatchingException;
 import com.google.api.gax.rpc.ApiException;
@@ -38,6 +38,12 @@ import com.google.cloud.bigtable.config.BigtableOptions;
 import com.google.cloud.bigtable.data.v2.models.ChangeStreamMutation;
 import com.google.cloud.bigtable.data.v2.models.ChangeStreamRecord;
 import com.google.cloud.bigtable.data.v2.models.KeyOffset;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.MoreObjects.ToStringHelper;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.TextFormat;
 import java.io.IOException;
@@ -97,12 +103,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.ToStringHelper;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -112,7 +112,7 @@ import org.slf4j.LoggerFactory;
 /**
  * {@link PTransform Transforms} for reading from and writing to Google Cloud Bigtable.
  *
- * <p>Please note the Cloud BigTable HBase connector available <a
+ * <p>Please note the Cloud Bigtable HBase connector available <a
  * href="https://github.com/googleapis/java-bigtable-hbase/tree/master/bigtable-dataflow-parent/bigtable-hbase-beam">here</a>.
  * We recommend using that connector over this one if <a
  * href="https://cloud.google.com/bigtable/docs/hbase-bigtable">HBase API</a></> works for your
@@ -642,8 +642,7 @@ public class BigtableIO {
       BigtableReadOptions bigtableReadOptions = getBigtableReadOptions();
       return toBuilder()
           .setBigtableReadOptions(
-              bigtableReadOptions
-                  .toBuilder()
+              bigtableReadOptions.toBuilder()
                   .setMaxBufferElementCount(maxBufferElementCount)
                   .build())
           .build();
@@ -794,7 +793,7 @@ public class BigtableIO {
     static SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder>
         enableBulkApiConfigurator(
             final @Nullable SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder>
-                    userConfigurator) {
+                userConfigurator) {
       return optionsBuilder -> {
         if (userConfigurator != null) {
           optionsBuilder = userConfigurator.apply(optionsBuilder);
@@ -1142,14 +1141,18 @@ public class BigtableIO {
           .build();
     }
 
-    /** @deprecated This method has been deprecated in Beam 2.60.0. It does not have an effect. */
+    /**
+     * @deprecated This method has been deprecated in Beam 2.60.0. It does not have an effect.
+     */
     @Deprecated
     public Write withThrottlingTargetMs(int throttlingTargetMs) {
       LOG.warn("withThrottlingTargetMs has been removed and does not have effect.");
       return this;
     }
 
-    /** @deprecated This method has been deprecated in Beam 2.60.0. It does not have an effect. */
+    /**
+     * @deprecated This method has been deprecated in Beam 2.60.0. It does not have an effect.
+     */
     @Deprecated
     public Write withThrottlingReportTargetMs(int throttlingReportTargetMs) {
       LOG.warn("withThrottlingReportTargetMs has been removed and does not have an effect.");
@@ -1264,8 +1267,7 @@ public class BigtableIO {
                       new BigtableWriterFn(
                           factory,
                           bigtableConfig,
-                          bigtableWriteOptions
-                              .toBuilder()
+                          bigtableWriteOptions.toBuilder()
                               .setCloseWaitTimeout(closeWaitTimeout)
                               .build(),
                           input.getCoder(),
@@ -2125,6 +2127,7 @@ public class BigtableIO {
       return record;
     }
   }
+
   /**
    * Overwrite options to determine what to do if change stream name is being reused and there
    * exists metadata of the same change stream name.

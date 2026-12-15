@@ -22,6 +22,8 @@ import static org.apache.beam.runners.flink.translation.utils.FlinkPortableRunne
 import static org.apache.beam.runners.flink.translation.utils.FlinkPortableRunnerUtils.requiresTimeSortedInput;
 import static org.apache.flink.util.Preconditions.checkNotNull;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterables;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -111,8 +113,6 @@ import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.StatusRuntimeException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.runtime.state.AbstractKeyedStateBackend;
@@ -150,6 +150,7 @@ public class ExecutableStageDoFnOperator<InputT, OutputT>
   private final FlinkExecutableStageContextFactory contextFactory;
   private final Map<String, TupleTag<?>> outputMap;
   private final Map<RunnerApi.ExecutableStagePayload.SideInputId, PCollectionView<?>> sideInputIds;
+
   /** A lock which has to be acquired when concurrently accessing state and timers. */
   private final ReentrantLock stateBackendLock;
 
@@ -373,10 +374,13 @@ public class ExecutableStageDoFnOperator<InputT, OutputT>
 
     private final StateInternals stateInternals;
     private final KeyedStateBackend<FlinkKey> keyedStateBackend;
+
     /** Lock to hold whenever accessing the state backend. */
     private final Lock stateBackendLock;
+
     /** For debugging: The key coder used by the Runner. */
     private final @Nullable Coder runnerKeyCoder;
+
     /** For debugging: Same as keyedStateBackend but upcasted, to access key group meta info. */
     private final @Nullable AbstractKeyedStateBackend<FlinkKey> keyStateBackendWithKeyGroupInfo;
 
@@ -779,6 +783,7 @@ public class ExecutableStageDoFnOperator<InputT, OutputT>
               keyedBufferingBackend != null
                   ? input -> FlinkKey.of(((KV) input).getKey(), (Coder) keyCoder)
                   : null,
+              null,
               sdkHarnessRunner::emitResults);
     }
     return wrappedRunner;
@@ -917,6 +922,7 @@ public class ExecutableStageDoFnOperator<InputT, OutputT>
      * this consistent. Please see the description in DoFnOperator.
      */
     private volatile RemoteBundle remoteBundle;
+
     /**
      * Current main input receiver. Volatile to ensure mutually exclusive bundle processing threads
      * see this consistent. Please see the description in DoFnOperator.

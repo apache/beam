@@ -22,6 +22,8 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import java.time.Duration;
@@ -30,12 +32,12 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
 import org.apache.beam.sdk.util.InstanceBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.apache.beam.sdk.util.Secret;
 import org.checkerframework.checker.index.qual.NonNegative;
 
 /** Options that are used to control configuration of the SDK harness. */
@@ -466,14 +468,46 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
 
   /**
    * The OpenTelemetry properties that will be appended to the set of system properties for SDK
-   * harness instances. Property names must be specified without the 'otel.' prefix.
+   * harness instances.
+   *
+   * <p>Property values may contain inline secret placeholders formatted as {@code
+   * ${type:<secret_type>;<secret_param>:<value>}}, which are resolved on the worker before setting
+   * system properties (see {@link Secret#resolvePlaceholders(String)}). For example: {@code
+   * otel.exporter.otlp.metrics.headers=api-key=${type:GcpSecret;version_name:projects/my-project/secrets/my-secret/versions/latest}}.
+   * Only {@code ${...}} with a {@code type} parameter is a secret placeholder; other text is left
+   * unchanged. Secret parameter values may contain {@code ':'} (such as ARNs or URLs), but cannot
+   * contain {@code ';'} or {@code '}'}.
    */
   @Description(
       "The OpenTelemetry properties that will be appended to the set of system properties for SDK "
-          + "harness instances. Property names must be specified without the 'otel.' prefix.")
+          + "harness instances. Property values may reference secrets using "
+          + "${type:<secret_type>;<secret_param>:<value>} (parameter values cannot contain ';' or '}').")
   Map<String, String> getOpenTelemetryProperties();
 
   void setOpenTelemetryProperties(Map<String, String> value);
+
+  static void configureOpenTelemetry(PipelineOptions options) {
+    SdkHarnessOptions sdkHarnessOptions = options.as(SdkHarnessOptions.class);
+    Map<String, String> openTelemetryProperties = sdkHarnessOptions.getOpenTelemetryProperties();
+    if (openTelemetryProperties != null && !openTelemetryProperties.isEmpty()) {
+      openTelemetryProperties.forEach(
+          (k, v) -> {
+            if (k != null && v != null) {
+              System.setProperty(k, Secret.resolvePlaceholders(v));
+            }
+          });
+      if (System.getProperty("otel.service.instance.id") == null) {
+        String instanceId = UUID.randomUUID().toString();
+        System.setProperty("otel.service.instance.id", instanceId);
+      }
+    } else {
+      // turn off auth extension so it doesn't interfere if user is configuring otel e.g. via
+      // JvmInitializer.
+      if (System.getProperty("google.otel.auth.target.signals") == null) {
+        System.setProperty("google.otel.auth.target.signals", "none");
+      }
+    }
+  }
 
   @JsonIgnore
   @Hidden
@@ -494,4 +528,54 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   String getPipelineProtoHash();
 
   void setPipelineProtoHash(String hash);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness data stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). Experimental named data streams currently each
+   * have a separate buffer of this size. When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness data stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Experimental named data streams "
+          + "currently each have a separate buffer of this size. Set to 0 to use the legacy "
+          + "periodic message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getDataOutboundBufferSizeBytes();
+
+  void setDataOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness state stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness state stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getStateOutboundBufferSizeBytes();
+
+  void setStateOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness control stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness control stream. Defaults to 20 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(20L * 1024 * 1024)
+  @NonNegative
+  long getControlOutboundBufferSizeBytes();
+
+  void setControlOutboundBufferSizeBytes(@NonNegative long value);
 }

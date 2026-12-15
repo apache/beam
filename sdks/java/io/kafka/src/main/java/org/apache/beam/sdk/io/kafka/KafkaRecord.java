@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
+import com.google.common.base.Objects;
 import java.util.Arrays;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
 import org.apache.kafka.common.header.Headers;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
@@ -84,11 +84,6 @@ public class KafkaRecord<K, V> {
 
   @Pure
   public @Nullable Headers getHeaders() {
-    if (!ConsumerSpEL.hasHeaders()) {
-      throw new RuntimeException(
-          "The version kafka-clients does not support record headers, "
-              + "please use version 0.11.0.0 or newer");
-    }
     return headers;
   }
 

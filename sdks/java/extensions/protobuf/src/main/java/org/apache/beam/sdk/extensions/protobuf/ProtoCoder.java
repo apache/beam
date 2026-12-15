@@ -17,8 +17,10 @@
  */
 package org.apache.beam.sdk.extensions.protobuf;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.ExtensionRegistry;
 import com.google.protobuf.Message;
@@ -42,8 +44,6 @@ import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.DefaultCoder;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -309,7 +309,16 @@ public class ProtoCoder<T extends Message> extends CustomCoder<T> {
           Parser<T> tParser = (Parser<T>) protoMessageInstance.getParserForType();
           memoizedParser = tParser;
         }
-      } catch (IllegalAccessException | InvocationTargetException | NoSuchMethodException e) {
+      } catch (NoSuchMethodException e) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Cannot decode %s: it has no static getDefaultInstance() method, so its Parser "
+                    + "cannot be determined. This happens for the raw %s interface, e.g. when the "
+                    + "coder was inferred for a generic 'T extends Message'. Use a concrete "
+                    + "generated message class, DynamicProtoCoder, or call setCoder().",
+                protoMessageClass.getName(), Message.class.getName()),
+            e);
+      } catch (IllegalAccessException | InvocationTargetException e) {
         throw new IllegalArgumentException(e);
       }
     }

@@ -17,13 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /** Static utility methods that provide {@link GroupingTable} implementations. */
 @SuppressWarnings({
@@ -150,6 +150,7 @@ public class GroupingTables {
 
   // How many bytes a word in the JVM has.
   static final int BYTES_PER_JVM_WORD = getBytesPerJvmWord();
+
   /**
    * The number of bytes of overhead to store an entry in the grouping table (a {@code
    * HashMap<StructuralByteArray, KeyAndValues>}), ignoring the actual number of bytes in the keys

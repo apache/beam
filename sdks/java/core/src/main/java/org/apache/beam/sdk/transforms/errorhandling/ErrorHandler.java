@@ -52,7 +52,8 @@ import org.slf4j.LoggerFactory;
  *     <p>Simple usage with one DLQ
  *     <pre>{@code
  * PCollection<?> records = ...;
- * try (BadRecordErrorHandler<T> errorHandler = pipeline.registerBadRecordErrorHandler(SomeSink.write())) {
+ * try (BadRecordErrorHandler<T> errorHandler =
+ *     pipeline.registerBadRecordErrorHandler(SomeSink.write())) {
  *  PCollection<?> results = records.apply(SomeIO.write().withErrorHandler(errorHandler));
  * }
  * results.apply(SomeOtherTransform);
@@ -60,7 +61,8 @@ import org.slf4j.LoggerFactory;
  *     Usage with multiple DLQ stages
  *     <pre>{@code
  * PCollection<?> records = ...;
- * try (BadRecordErrorHandler<T> errorHandler = pipeline.registerBadRecordErrorHandler(SomeSink.write())) {
+ * try (BadRecordErrorHandler<T> errorHandler =
+ *     pipeline.registerBadRecordErrorHandler(SomeSink.write())) {
  *  PCollection<?> results = records.apply(SomeIO.write().withErrorHandler(errorHandler))
  *                        .apply(OtherTransform.builder().withErrorHandler(errorHandler));
  * }
@@ -75,8 +77,7 @@ public interface ErrorHandler<ErrorT, OutputT extends POutput> extends AutoClose
 
   boolean isClosed();
 
-  @Nullable
-  OutputT getOutput();
+  @Nullable OutputT getOutput();
 
   class PTransformErrorHandler<ErrorT, OutputT extends POutput>
       implements ErrorHandler<ErrorT, OutputT> {

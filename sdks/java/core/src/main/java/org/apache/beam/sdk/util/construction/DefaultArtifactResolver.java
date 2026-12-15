@@ -17,6 +17,10 @@
  */
 package org.apache.beam.sdk.util.construction;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -25,9 +29,6 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 
 /**
  * A default artifact resolver. This resolver applies {@link ResolutionFn} in the reversed order
@@ -37,6 +38,12 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
+@SuppressFBWarnings(
+    value = "CT_CONSTRUCTOR_THROW",
+    justification =
+        "Pre-existing finding, not triaged yet."
+            + " Making the class final or moving the throwing code"
+            + " into a static factory method may fix it.")
 public class DefaultArtifactResolver implements ArtifactResolver {
   public static final ArtifactResolver INSTANCE = new DefaultArtifactResolver();
 
@@ -96,23 +103,17 @@ public class DefaultArtifactResolver implements ArtifactResolver {
     for (Map.Entry<String, RunnerApi.Environment> entry :
         pipeline.getComponents().getEnvironmentsMap().entrySet()) {
       List<RunnerApi.ArtifactInformation> resolvedDependencies =
-          entry
-              .getValue()
-              .getDependenciesList()
-              .parallelStream()
+          entry.getValue().getDependenciesList().parallelStream()
               .flatMap(resolver)
               .collect(Collectors.toList());
       environmentMapBuilder.put(
           entry.getKey(),
-          entry
-              .getValue()
-              .toBuilder()
+          entry.getValue().toBuilder()
               .clearDependencies()
               .addAllDependencies(resolvedDependencies)
               .build());
     }
-    return pipeline
-        .toBuilder()
+    return pipeline.toBuilder()
         .setComponents(
             pipeline.getComponents().toBuilder().putAllEnvironments(environmentMapBuilder.build()))
         .build();

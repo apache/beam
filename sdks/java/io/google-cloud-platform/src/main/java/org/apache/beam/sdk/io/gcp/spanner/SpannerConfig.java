@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Strings.isNullOrEmpty;
 
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.StatusCode.Code;
@@ -28,14 +28,14 @@ import com.google.cloud.ServiceFactory;
 import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.cloud.spanner.Spanner;
 import com.google.cloud.spanner.SpannerOptions;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.util.JsonFormat;
 import com.google.spanner.v1.DirectedReadOptions;
 import java.io.Serializable;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.transforms.display.DisplayData;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -46,7 +46,7 @@ import org.joda.time.Duration;
 })
 public abstract class SpannerConfig implements Serializable {
   // A default host name for batch traffic.
-  private static final String DEFAULT_HOST = "https://batch-spanner.googleapis.com/";
+  static final String DEFAULT_HOST = "https://batch-spanner.googleapis.com/";
   // Deadline for Commit API call.
   private static final Duration DEFAULT_COMMIT_DEADLINE = Duration.standardSeconds(15);
   // Total allowable backoff time.
@@ -116,6 +116,10 @@ public abstract class SpannerConfig implements Serializable {
   public abstract @Nullable ValueProvider<java.time.Duration> getWaitForSessionCreationDuration();
 
   public abstract @Nullable ValueProvider<Boolean> getEnableOpenTelemetryTracing();
+
+  public abstract @Nullable ValueProvider<Boolean> getExcludeTxnFromChangeStreams();
+
+  public abstract @Nullable ValueProvider<String> getTransactionTag();
 
   abstract Builder toBuilder();
 
@@ -210,6 +214,11 @@ public abstract class SpannerConfig implements Serializable {
     abstract Builder setEnableOpenTelemetryTracing(
         ValueProvider<Boolean> enableOpenTelemetryTracing);
 
+    abstract Builder setExcludeTxnFromChangeStreams(
+        ValueProvider<Boolean> excludeTxnFromChangeStreams);
+
+    abstract Builder setTransactionTag(ValueProvider<String> transactionTag);
+
     abstract Builder setClientCertPath(ValueProvider<String> clientCertPath);
 
     abstract Builder setClientCertKeyPath(ValueProvider<String> clientCertKeyPath);
@@ -249,13 +258,23 @@ public abstract class SpannerConfig implements Serializable {
     return withDatabaseId(ValueProvider.StaticValueProvider.of(databaseId));
   }
 
-  /** Specifies the Cloud Spanner host. */
+  /**
+   * Specifies the Cloud Spanner host.
+   *
+   * <p>Setting a non-default host overrides any {@code SPANNER_EMULATOR_HOST} environment variable.
+   */
   public SpannerConfig withHost(ValueProvider<String> host) {
     checkNotNull(host, "withHost(host) called with null input.");
     return toBuilder().setHost(host).build();
   }
 
-  /** Specifies the Cloud Spanner host, when an emulator is used. */
+  /**
+   * Specifies the Cloud Spanner host, when an emulator is used.
+   *
+   * <p>If not set (or empty), {@code SpannerIO} falls back to the {@code SPANNER_EMULATOR_HOST}
+   * environment variable when neither an experimental host nor a non-default host is configured. An
+   * explicit non-empty value set here takes precedence over {@code SPANNER_EMULATOR_HOST}.
+   */
   public SpannerConfig withEmulatorHost(ValueProvider<String> emulatorHost) {
     return toBuilder().setEmulatorHost(emulatorHost).build();
   }
@@ -477,6 +496,34 @@ public abstract class SpannerConfig implements Serializable {
   public SpannerConfig withEnableOpenTelemetryTracing(boolean enableOpenTelemetryTracing) {
     return withEnableOpenTelemetryTracing(
         ValueProvider.StaticValueProvider.of(enableOpenTelemetryTracing));
+  }
+
+  /**
+   * Specifies whether transactions should be excluded from being recorded in change streams with
+   * the DDL option {@code allow_txn_exclusion=true}.
+   */
+  public SpannerConfig withExcludeTxnFromChangeStreams(
+      ValueProvider<Boolean> excludeTxnFromChangeStreams) {
+    return toBuilder().setExcludeTxnFromChangeStreams(excludeTxnFromChangeStreams).build();
+  }
+
+  /**
+   * Specifies whether transactions should be excluded from being recorded in change streams with
+   * the DDL option {@code allow_txn_exclusion=true}.
+   */
+  public SpannerConfig withExcludeTxnFromChangeStreams(boolean excludeTxnFromChangeStreams) {
+    return withExcludeTxnFromChangeStreams(
+        ValueProvider.StaticValueProvider.of(excludeTxnFromChangeStreams));
+  }
+
+  /** Specifies the transaction tag to use for write transactions. */
+  public SpannerConfig withTransactionTag(ValueProvider<String> transactionTag) {
+    return toBuilder().setTransactionTag(transactionTag).build();
+  }
+
+  /** Specifies the transaction tag to use for write transactions. */
+  public SpannerConfig withTransactionTag(String transactionTag) {
+    return withTransactionTag(ValueProvider.StaticValueProvider.of(transactionTag));
   }
 
   /**

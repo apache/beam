@@ -27,6 +27,7 @@ import static org.apache.beam.sdk.io.iceberg.cdc.SerializableChangelogTask.getSp
 import static org.apache.beam.sdk.io.iceberg.cdc.SerializableChangelogTask.getType;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -50,7 +51,6 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.iceberg.AddedRowsScanTask;
 import org.apache.iceberg.BeamBaseIncrementalChangelogScan;
 import org.apache.iceberg.ChangelogScanTask;
@@ -392,8 +392,7 @@ class ChangelogScanner
         for (Map.Entry<StructLike, List<ChangelogScanTask>> tasksInPartition :
             tasksPerSpec.getValue().entrySet()) {
           StructLike partition = tasksInPartition.getKey();
-          @Nullable
-          Set<SerializableChangelogTask.Type> partitionChangeTypes =
+          @Nullable Set<SerializableChangelogTask.Type> partitionChangeTypes =
               changeTypesInPartition.typesFor(specId, partition);
 
           // If this partition has only uni-directional changes, output to UNIDIRECTIONAL and bypass
@@ -466,8 +465,7 @@ class ChangelogScanner
           .add(type);
     }
 
-    @Nullable
-    Set<SerializableChangelogTask.Type> typesFor(Integer specId, StructLike partition) {
+    @Nullable Set<SerializableChangelogTask.Type> typesFor(Integer specId, StructLike partition) {
       if (!changeTypesPerPartition.containsKey(specId)) {
         return null;
       }
@@ -499,15 +497,13 @@ class ChangelogScanner
       this.overlapUpper = overlapUpper;
     }
 
-    @Nullable
-    Row overlapLowerRow(org.apache.beam.sdk.schemas.Schema idSchema) {
+    @Nullable Row overlapLowerRow(org.apache.beam.sdk.schemas.Schema idSchema) {
       return this.overlapLower == null
           ? null
           : IcebergUtils.icebergRecordToBeamRow(idSchema, (Record) this.overlapLower);
     }
 
-    @Nullable
-    Row overlapUpperRow(org.apache.beam.sdk.schemas.Schema idSchema) {
+    @Nullable Row overlapUpperRow(org.apache.beam.sdk.schemas.Schema idSchema) {
       return this.overlapUpper == null
           ? null
           : IcebergUtils.icebergRecordToBeamRow(idSchema, (Record) this.overlapUpper);
@@ -828,6 +824,10 @@ class ChangelogScanner
           throw new NoBoundMetricsException("Could not fetch metric value for column: " + name);
         }
         Object data = checkStateNotNull(Conversions.fromByteBuffer(type, value));
+        // a string bound decodes as a CharBuffer, but the bound's Beam Row needs a String
+        if (type.typeId() == Type.TypeID.STRING) {
+          data = data.toString();
+        }
         recId.setField(name, data);
       }
       return recId;

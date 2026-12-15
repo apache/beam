@@ -21,6 +21,7 @@ import static org.apache.beam.runners.dataflow.util.Structs.getBytes;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Map;
@@ -39,7 +40,6 @@ import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.WindowedValueCoder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A Reader that receives elements from Pubsub, via a Windmill server. */
@@ -98,8 +98,7 @@ class PubsubReader<T> extends NativeReader<WindowedValue<T>> {
             (SimpleFunction<PubsubMessage, Object>)
                 SerializableUtils.deserializeFromByteArray(attributesFnBytes, "serialized fn info");
       }
-      @Nullable
-      ValueProvider<Boolean> skipUndecodableElements =
+      @Nullable ValueProvider<Boolean> skipUndecodableElements =
           (options != null)
               ? options
                   .as(DataflowStreamingPipelineOptions.class)

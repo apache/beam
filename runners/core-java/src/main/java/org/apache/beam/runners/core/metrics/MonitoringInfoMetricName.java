@@ -17,14 +17,14 @@
  */
 package org.apache.beam.runners.core.metrics;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import java.util.Objects;
 import org.apache.beam.model.pipeline.v1.MetricsApi;
 import org.apache.beam.sdk.metrics.MetricName;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -79,7 +79,9 @@ public class MonitoringInfoMetricName extends MetricName {
     return this.urn;
   }
 
-  /** @return The labels associated with this MonitoringInfo. */
+  /**
+   * @return The labels associated with this MonitoringInfo.
+   */
   @Override
   public Map<String, String> getLabels() {
     return this.labels;

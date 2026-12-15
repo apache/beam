@@ -72,9 +72,6 @@ from apache_beam.transforms import window
 from apache_beam.transforms.core import FlatMapTuple
 from apache_beam.transforms.trigger import AfterCount
 from apache_beam.transforms.trigger import Repeatedly
-from apache_beam.transforms.util import GcpHsmGeneratedSecret
-from apache_beam.transforms.util import GcpSecret
-from apache_beam.transforms.util import Secret
 from apache_beam.transforms.util import _BatchSizeEstimator
 from apache_beam.transforms.util import _GlobalWindowsBatchingDoFn
 from apache_beam.transforms.window import FixedWindows
@@ -88,6 +85,9 @@ from apache_beam.typehints import typehints
 from apache_beam.typehints.sharded_key_type import ShardedKeyType
 from apache_beam.utils import proto_utils
 from apache_beam.utils import timestamp
+from apache_beam.utils.secret import GcpHsmGeneratedSecret
+from apache_beam.utils.secret import GcpSecret
+from apache_beam.utils.secret import Secret
 from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.windowed_value import PANE_INFO_UNKNOWN
@@ -257,12 +257,15 @@ class FakeSecret(beam.Secret):
 class MockNoOpDecrypt(beam.transforms.util._DecryptMessage):
   def __init__(self, hmac_key_secret, key_coder, value_coder):
     hmac_key = hmac_key_secret.get_secret_bytes()
-    self.fernet_tester = Fernet(hmac_key)
     self.known_hmacs = []
     for key in ['a', 'b', 'c']:
       self.known_hmacs.append(
           hmac.new(hmac_key, key_coder.encode(key), hashlib.sha256).digest())
     super().__init__(hmac_key_secret, key_coder, value_coder)
+
+  def setup(self):
+    super().setup()
+    self.fernet_tester = Fernet(self.hmac_key_secret.get_secret_bytes())
 
   def process(self, element):
     final_elements = list(super().process(element))
@@ -285,37 +288,6 @@ class MockNoOpDecrypt(beam.transforms.util._DecryptMessage):
         raise ValueError(f'GBK produced unencrypted value {e[1]}')
 
     return final_elements
-
-
-class SecretTest(unittest.TestCase):
-  @parameterized.expand([
-      param(
-          secret_string='type:GcpSecret;version_name:my_secret/versions/latest',
-          secret=GcpSecret('my_secret/versions/latest')),
-      param(
-          secret_string='type:GcpSecret;version_name:foo',
-          secret=GcpSecret('foo')),
-      param(
-          secret_string='type:gcpsecreT;version_name:my_secret/versions/latest',
-          secret=GcpSecret('my_secret/versions/latest')),
-  ])
-  def test_secret_manager_parses_correctly(self, secret_string, secret):
-    self.assertEqual(secret, Secret.parse_secret_option(secret_string))
-
-  @parameterized.expand([
-      param(
-          secret_string='version_name:foo',
-          exception_str='must contain a valid type parameter'),
-      param(
-          secret_string='type:gcpsecreT',
-          exception_str='missing 1 required positional argument'),
-      param(
-          secret_string='type:gcpsecreT;version_name:foo;extra:val',
-          exception_str='Invalid secret parameter extra'),
-  ])
-  def test_secret_manager_throws_on_invalid(self, secret_string, exception_str):
-    with self.assertRaisesRegex(Exception, exception_str):
-      Secret.parse_secret_option(secret_string)
 
 
 class GroupByEncryptedKeyTest(unittest.TestCase):
@@ -387,7 +359,7 @@ class GroupByEncryptedKeyTest(unittest.TestCase):
           result, equal_to([('a', ([1, 2])), ('b', ([3])), ('c', ([4]))]))
 
   @mock.patch('apache_beam.transforms.util._DecryptMessage', MockNoOpDecrypt)
-  @mock.patch('apache_beam.transforms.util.GcpSecret', FakeSecret)
+  @mock.patch('apache_beam.utils.secret.GcpSecret', FakeSecret)
   def test_gbk_actually_does_encryption(self):
     options = PipelineOptions()
     # Version of GcpSecret doesn't matter since it is replaced by FakeSecret
@@ -433,124 +405,6 @@ class GroupByEncryptedKeyTest(unittest.TestCase):
         result = (pcoll_1) | beam.GroupByEncryptedKey(gcp_secret)
         assert_that(
             result, equal_to([('a', ([1, 2])), ('b', ([3])), ('c', ([4]))]))
-
-
-@unittest.skipIf(secretmanager is None, 'GCP dependencies are not installed')
-class GcpHsmGeneratedSecretTest(unittest.TestCase):
-  def setUp(self):
-    self.mock_secret_manager_client = mock.MagicMock()
-    self.mock_kms_client = mock.MagicMock()
-
-    # Patch the clients
-    self.secretmanager_patcher = mock.patch(
-        'google.cloud.secretmanager.SecretManagerServiceClient',
-        return_value=self.mock_secret_manager_client)
-    self.kms_patcher = mock.patch(
-        'google.cloud.kms.KeyManagementServiceClient',
-        return_value=self.mock_kms_client)
-    self.os_urandom_patcher = mock.patch('os.urandom', return_value=b'0' * 32)
-    self.hkdf_patcher = mock.patch(
-        'cryptography.hazmat.primitives.kdf.hkdf.HKDF.derive',
-        return_value=b'derived_key')
-
-    self.secretmanager_patcher.start()
-    self.kms_patcher.start()
-    self.os_urandom_patcher.start()
-    self.hkdf_patcher.start()
-
-  def tearDown(self):
-    self.secretmanager_patcher.stop()
-    self.kms_patcher.stop()
-    self.os_urandom_patcher.stop()
-    self.hkdf_patcher.stop()
-
-  def test_happy_path_secret_creation(self):
-    from google.api_core import exceptions as api_exceptions
-
-    project_id = 'test-project'
-    location_id = 'global'
-    key_ring_id = 'test-key-ring'
-    key_id = 'test-key'
-    job_name = 'test-job'
-
-    secret = GcpHsmGeneratedSecret(
-        project_id, location_id, key_ring_id, key_id, job_name)
-
-    # Mock responses for secret creation path
-    self.mock_secret_manager_client.access_secret_version.side_effect = [
-        api_exceptions.NotFound('not found'),  # first check
-        api_exceptions.NotFound('not found'),  # second check
-        mock.MagicMock(payload=mock.MagicMock(data=b'derived_key'))
-    ]
-    self.mock_kms_client.encrypt.return_value = mock.MagicMock(
-        ciphertext=b'encrypted_nonce')
-
-    secret_bytes = secret.get_secret_bytes()
-    self.assertEqual(secret_bytes, b'derived_key')
-
-    # Assertions on mocks
-    secret_version_path = (
-        f'projects/{project_id}/secrets/{secret._secret_version_name}'
-        '/versions/1')
-    self.mock_secret_manager_client.access_secret_version.assert_any_call(
-        request={'name': secret_version_path})
-    self.assertEqual(
-        self.mock_secret_manager_client.access_secret_version.call_count, 3)
-    self.mock_secret_manager_client.create_secret.assert_called_once()
-    self.mock_kms_client.encrypt.assert_called_once()
-    self.mock_secret_manager_client.add_secret_version.assert_called_once()
-
-  def test_secret_already_exists(self):
-    from google.api_core import exceptions as api_exceptions
-
-    project_id = 'test-project'
-    location_id = 'global'
-    key_ring_id = 'test-key-ring'
-    key_id = 'test-key'
-    job_name = 'test-job'
-
-    secret = GcpHsmGeneratedSecret(
-        project_id, location_id, key_ring_id, key_id, job_name)
-
-    # Mock responses for secret creation path
-    self.mock_secret_manager_client.access_secret_version.side_effect = [
-        api_exceptions.NotFound('not found'),
-        api_exceptions.NotFound('not found'),
-        mock.MagicMock(payload=mock.MagicMock(data=b'derived_key'))
-    ]
-    self.mock_secret_manager_client.create_secret.side_effect = (
-        api_exceptions.AlreadyExists('exists'))
-    self.mock_kms_client.encrypt.return_value = mock.MagicMock(
-        ciphertext=b'encrypted_nonce')
-
-    secret_bytes = secret.get_secret_bytes()
-    self.assertEqual(secret_bytes, b'derived_key')
-
-    # Assertions on mocks
-    self.mock_secret_manager_client.create_secret.assert_called_once()
-    self.mock_secret_manager_client.add_secret_version.assert_called_once()
-
-  def test_secret_version_already_exists(self):
-    project_id = 'test-project'
-    location_id = 'global'
-    key_ring_id = 'test-key-ring'
-    key_id = 'test-key'
-    job_name = 'test-job'
-
-    secret = GcpHsmGeneratedSecret(
-        project_id, location_id, key_ring_id, key_id, job_name)
-
-    self.mock_secret_manager_client.access_secret_version.return_value = (
-        mock.MagicMock(payload=mock.MagicMock(data=b'existing_dek')))
-
-    secret_bytes = secret.get_secret_bytes()
-    self.assertEqual(secret_bytes, b'existing_dek')
-
-    # Assertions
-    self.mock_secret_manager_client.access_secret_version.assert_called_once()
-    self.mock_secret_manager_client.create_secret.assert_not_called()
-    self.mock_secret_manager_client.add_secret_version.assert_not_called()
-    self.mock_kms_client.encrypt.assert_not_called()
 
 
 class FakeClock(object):
@@ -715,6 +569,86 @@ class BatchElementsTest(unittest.TestCase):
               'a' * 6,  # Elements in [6, 9)
               'a' * 7,
           ]))
+
+  def test_sized_batches_oversized_element(self):
+    # An element that exceeds the batch size on its own is emitted in a batch
+    # by itself, instead of after an empty batch.
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create(['a' * 20, 'a', 'a'], reshuffle=False)
+          | util.BatchElements(
+              min_batch_size=10, max_batch_size=10, element_size_fn=len)
+          | beam.Map(lambda batch: tuple(len(e) for e in batch)))
+      assert_that(res, equal_to([(20, ), (1, 1)]))
+
+  def test_sized_windowed_batches_oversized_element(self):
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create(['a' * 20, 'a', 'a'], reshuffle=False)
+          | beam.Map(lambda e: window.TimestampedValue(e, 1))
+          | beam.WindowInto(window.FixedWindows(10))
+          | util.BatchElements(
+              min_batch_size=10,
+              max_batch_size=10,
+              element_size_fn=len,
+              clock=FakeClock())
+          | beam.Map(lambda batch: tuple(len(e) for e in batch)))
+      assert_that(res, equal_to([(20, ), (1, 1)]))
+
+  def test_max_batch_weight(self):
+    # Batches have at most 3 elements, with a total length of at most 10.
+    # The first batch of a bundle is limited by its number of elements, as the
+    # estimator replays its size as the next target.
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create([1, 1, 1, 4, 4, 4, 1, 20, 1], reshuffle=False)
+          | beam.Map(lambda length: 'a' * length)
+          | util.BatchElements(
+              min_batch_size=3,
+              max_batch_size=3,
+              max_batch_weight=10,
+              element_size_fn=len)
+          | beam.Map(lambda batch: tuple(len(e) for e in batch)))
+      assert_that(res, equal_to([(1, 1, 1), (4, 4), (4, 1), (20, ), (1, )]))
+
+  def test_max_batch_weight_windowed(self):
+    # As above, the first batch of the bundle is limited by its number of
+    # elements.
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create([(1, 11), (1, 11), (1, 11), (1, 11), (4, 1), (4, 1),
+                         (4, 1)],
+                        reshuffle=False)
+          | beam.MapTuple(
+              lambda length, ts: window.TimestampedValue('a' * length, ts))
+          | beam.WindowInto(window.FixedWindows(10))
+          | util.BatchElements(
+              min_batch_size=3,
+              max_batch_size=3,
+              max_batch_weight=10,
+              element_size_fn=len,
+              clock=FakeClock())
+          | beam.Map(lambda batch: tuple(len(e) for e in batch)))
+      assert_that(
+          res,
+          equal_to([
+              (4, 4),
+              (4, ),  # Elements in [0, 10)
+              (1, 1, 1),
+              (1, ),  # Elements in [10, 20)
+          ]))
+
+  def test_max_batch_weight_requires_element_size_fn(self):
+    with self.assertRaisesRegex(ValueError, 'requires element_size_fn'):
+      util.BatchElements(max_batch_weight=10)
+
+  def test_max_batch_weight_must_be_positive(self):
+    with self.assertRaisesRegex(ValueError, 'must be >= 1'):
+      util.BatchElements(max_batch_weight=0, element_size_fn=len)
 
   def test_target_duration(self):
     clock = FakeClock()
@@ -1028,6 +962,93 @@ class BatchElementsTest(unittest.TestCase):
           | beam.Map(len))
       assert_that(res, equal_to([1, 1, 2, 4, 8, 16, 32, 50, 50]))
 
+  def test_stateful_sized_batches(self):
+    # The stateful implementation used to ignore element_size_fn.
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create(['aaaaa'] * 6)
+          | util.BatchElements(
+              min_batch_size=10,
+              max_batch_size=10,
+              max_batch_duration_secs=100,
+              element_size_fn=len)
+          | beam.Map(len))
+      assert_that(res, equal_to([2, 2, 2]))
+
+  def test_stateful_max_batch_weight(self):
+    def batch_lengths(label, elements):
+      return (
+          p
+          | f'Create{label}' >> beam.Create(elements)
+          | f'Batch{label}' >> util.BatchElements(
+              min_batch_size=3,
+              max_batch_size=3,
+              max_batch_duration_secs=100,
+              max_batch_weight=10,
+              element_size_fn=len)
+          | f'Len{label}' >> beam.Map(len))
+
+    with TestPipeline('FnApiRunner') as p:
+      # At most 2 elements of length 4 fit within max_batch_weight.
+      assert_that(
+          batch_lengths('Heavy', ['aaaa'] * 6),
+          equal_to([2, 2, 2]),
+          label='CheckHeavy')
+      # At most 3 elements fit within max_batch_size.
+      assert_that(
+          batch_lengths('Light', ['a'] * 7),
+          equal_to([3, 3, 1]),
+          label='CheckLight')
+
+  def test_stateful_max_batch_weight_oversized_element(self):
+    with TestPipeline('FnApiRunner') as p:
+      res = (
+          p
+          | beam.Create(['a' * 20, 'a', 'a'])
+          | util.BatchElements(
+              min_batch_size=3,
+              max_batch_size=3,
+              max_batch_duration_secs=100,
+              max_batch_weight=10,
+              element_size_fn=len)
+          | beam.Map(lambda batch: sorted(len(e) for e in batch)))
+
+      def check(batches):
+        # Whatever the order of the elements, the oversized element is emitted
+        # in a batch by itself, and no batch is empty.
+        assert [20] in batches, batches
+        assert all(batches), batches
+        assert sorted(sum(batches, [])) == [1, 1, 20], batches
+
+      assert_that(res, check)
+
+  def test_stateful_element_size_fn_keeps_state_and_label(self):
+    # Setting element_size_fn only adds a 'weight' state, and keeps the
+    # transform names, to minimize the impact on the update compatibility of
+    # streaming pipelines.
+    def stateful_transforms(**kwargs):
+      p = beam.Pipeline()
+      batch_elements = util.BatchElements(max_batch_duration_secs=100, **kwargs)
+      _ = p | beam.Create(['a']) | 'Batch' >> batch_elements
+      transforms = {}
+      for transform in p.to_runner_api().components.transforms.values():
+        if transform.spec.urn == common_urns.primitives.PAR_DO.urn:
+          payload = proto_utils.parse_Bytes(
+              transform.spec.payload, beam_runner_api_pb2.ParDoPayload)
+          if payload.state_specs:
+            transforms[transform.unique_name] = set(payload.state_specs)
+      return transforms
+
+    state = {'values', 'count', 'batch_size', 'batch_estimator'}
+    label = 'Batch/ParDo(_StatefulBatchElementsDoFn)'
+    self.assertEqual(stateful_transforms(), {label: state})
+    self.assertEqual(
+        stateful_transforms(element_size_fn=len), {label: state | {'weight'}})
+    self.assertEqual(
+        stateful_transforms(element_size_fn=len, max_batch_weight=10),
+        {label: state | {'weight'}})
+
   def test_length_bucket_assignment(self):
     """WithLengthBucketKey assigns correct bucket indices."""
     boundaries = [10, 50, 100]
@@ -1105,12 +1126,15 @@ class BatchElementsTest(unittest.TestCase):
 
   def test_length_fn_without_stateful_is_ignored(self):
     """length_fn without max_batch_duration_secs uses non-stateful path."""
+    with self.assertLogs(util.__name__, level='WARNING') as logs:
+      batch_elements = util.BatchElements(
+          min_batch_size=3, max_batch_size=3, length_fn=len)
+    self.assertIn('ignores length_fn', logs.output[0])
     with TestPipeline() as p:
       res = (
           p
           | beam.Create(['a', 'bb', 'ccc'])
-          | util.BatchElements(
-              min_batch_size=3, max_batch_size=3, length_fn=len)
+          | batch_elements
           | beam.Map(len))
       assert_that(res, equal_to([3]))
 
@@ -1259,6 +1283,166 @@ class BatchElementsTest(unittest.TestCase):
 
       checks = batches | beam.Map(check_batch_homogeneity)
       assert_that(checks, is_not_empty())
+
+  def test_batch_elements_key_fn_groups_homogeneous_batches(self):
+    """BatchElements with key_fn batches each key separately."""
+    elements = ['sysA:q1', 'sysB:q1', 'sysA:q2', 'sysB:q2', 'sysA:q3']
+    with TestPipeline('FnApiRunner') as p:
+      batches = (
+          p
+          | beam.Create(elements, reshuffle=False)
+          | util.BatchElements(
+              min_batch_size=1,
+              max_batch_size=2,
+              max_batch_duration_secs=1.0,
+              key_fn=lambda s: s.split(':', 1)[0]))
+
+      def check_homogeneous(batch_list):
+        flattened = []
+        for b in batch_list:
+          prefixes = {s.split(':', 1)[0] for s in b}
+          assert len(prefixes) == 1, f'Mixed prefixes in batch: {b}'
+          assert len(b) <= 2, f'Batch exceeded max_batch_size: {b}'
+          flattened.extend(b)
+        assert sorted(flattened) == sorted(elements)
+
+      assert_that(batches, check_homogeneous)
+
+  def test_with_batch_key_num_shards(self):
+    """WithBatchKey appends a bounded random shard suffix to the key."""
+    dofn = util.WithBatchKey(key_fn=lambda d: d['cat'], num_shards=4)
+    element = {'cat': 'math', 'q': '1+1'}
+    out = list(dofn.process(element))
+    self.assertEqual(len(out), 1)
+    key, val = out[0]
+    self.assertIs(val, element)
+    self.assertTrue(key.startswith('math:'))
+    shard = int(key.split(':', 1)[1])
+    self.assertIn(shard, range(4))
+
+  def test_with_batch_key_num_shards_mapping_handles_skew(self):
+    """A per-key shard mapping fans out only the listed hot keys."""
+    dofn = util.WithBatchKey(
+        key_fn=lambda d: d['cat'], num_shards={
+            'hot': 4, 'warm': 2
+        })
+    hot_keys = {list(dofn.process({'cat': 'hot'}))[0][0] for _ in range(200)}
+    warm_keys = {list(dofn.process({'cat': 'warm'}))[0][0] for _ in range(200)}
+    cold_keys = {list(dofn.process({'cat': 'cold'}))[0][0] for _ in range(200)}
+    self.assertEqual(hot_keys, {f'hot:{i}' for i in range(4)})
+    self.assertEqual(warm_keys, {'warm:0', 'warm:1'})
+    # Keys absent from the mapping are not sharded at all.
+    self.assertEqual(cold_keys, {'cold'})
+
+  def test_with_batch_key_num_shards_mapping_matches_str_key(self):
+    """Mapping lookup falls back to the str() form of the key."""
+    dofn = util.WithBatchKey(key_fn=lambda d: d['tenant'], num_shards={'7': 3})
+    keys = {list(dofn.process({'tenant': 7}))[0][0] for _ in range(100)}
+    self.assertEqual(keys, {'7:0', '7:1', '7:2'})
+    # An unhashable key can still match by its str() form.
+    dofn = util.WithBatchKey(key_fn=lambda d: d['ids'], num_shards={'[1]': 2})
+    keys = {list(dofn.process({'ids': [1]}))[0][0] for _ in range(100)}
+    self.assertEqual(keys, {'[1]:0', '[1]:1'})
+
+  def test_with_batch_key_num_shards_callable(self):
+    """A callable computes the shard count per key."""
+    dofn = util.WithBatchKey(
+        key_fn=lambda s: s, num_shards=lambda k: 3 if k == 'hot' else 1)
+    hot_keys = {list(dofn.process('hot'))[0][0] for _ in range(100)}
+    self.assertEqual(hot_keys, {'hot:0', 'hot:1', 'hot:2'})
+    self.assertEqual(list(dofn.process('cold')), [('cold', 'cold')])
+    for bad_count in (0, True, 2.0):
+      bad = util.WithBatchKey(
+          key_fn=lambda s: s, num_shards=lambda k, n=bad_count: n)
+      with self.assertRaises(ValueError):
+        list(bad.process('x'))
+
+  def test_batch_elements_key_fn_validation(self):
+    with self.assertRaises(ValueError):
+      util.BatchElements(key_fn='not_callable')
+    with self.assertRaises(ValueError):
+      util.BatchElements(key_fn=len, num_shards=0)
+    with self.assertRaises(ValueError):
+      util.BatchElements(num_shards=2)
+    with self.assertRaises(ValueError):
+      util.BatchElements(num_shards={'a': 2})
+    with self.assertRaises(ValueError):
+      util.BatchElements(key_fn=len, num_shards={'a': 0})
+    with self.assertRaises(ValueError):
+      util.BatchElements(key_fn=len, num_shards='4')
+    # key_fn and length_fn both choose the state key.
+    with self.assertRaises(ValueError):
+      util.BatchElements(key_fn=len, length_fn=len)
+    # Valid specs.
+    util.BatchElements(key_fn=len, num_shards={'a': 2})
+    util.BatchElements(key_fn=len, num_shards=lambda k: 2)
+    util.BatchElements(
+        key_fn=len, max_batch_weight=10, element_size_fn=lambda x: 1)
+
+  def test_batch_elements_key_fn_uses_stateful_batching(self):
+    """Keyed batching reuses the stateful DoFn and always has a flush timer."""
+    def buffering_secs(**kwargs):
+      with mock.patch.object(
+          util,
+          '_pardo_stateful_batch_elements',
+          wraps=util._pardo_stateful_batch_elements) as stateful:
+        p = beam.Pipeline()
+        _ = p | beam.Create(['a']) | util.BatchElements(key_fn=len, **kwargs)
+      self.assertEqual(stateful.call_count, 1)
+      # (coder, batch_size_estimator, max_buffering_duration_secs, clock)
+      return stateful.call_args[0][2]
+
+    self.assertEqual(buffering_secs(), 1.0)
+    self.assertEqual(buffering_secs(max_batch_duration_secs=2.5), 2.5)
+
+  def test_batch_elements_key_fn_honors_batch_size_estimator(self):
+    """Batch sizes adapt from min_batch_size rather than max_batch_size."""
+    elements = [f'k:{i}' for i in range(5)]
+    with TestPipeline('FnApiRunner') as p:
+      batches = (
+          p
+          | beam.Create(elements, reshuffle=False)
+          | util.BatchElements(
+              min_batch_size=1,
+              max_batch_size=10000,
+              max_batch_duration_secs=100,
+              clock=FakeClock(),
+              key_fn=lambda s: s.split(':', 1)[0]))
+
+      # The estimator starts at min_batch_size, so the first batch for the key
+      # is emitted as soon as it holds one element.
+      def check_not_one_batch(batch_list):
+        assert len(batch_list) > 1, batch_list
+        assert sorted(e for b in batch_list for e in b) == sorted(elements)
+
+      assert_that(batches, check_not_one_batch)
+
+  def test_batch_elements_key_fn_with_max_batch_weight(self):
+    """Keyed batches are bounded by weight as well as homogeneous."""
+    elements = ['a:xx', 'b:xx', 'a:xx', 'a:xx', 'b:xx', 'a:xxxxx']
+    with TestPipeline('FnApiRunner') as p:
+      batches = (
+          p
+          | beam.Create(elements, reshuffle=False)
+          | util.BatchElements(
+              min_batch_size=10,
+              max_batch_size=10,
+              max_batch_duration_secs=100,
+              element_size_fn=lambda s: len(s.split(':', 1)[1]),
+              max_batch_weight=4,
+              key_fn=lambda s: s.split(':', 1)[0]))
+
+      def check(batch_list):
+        flattened = []
+        for b in batch_list:
+          assert len({s.split(':', 1)[0] for s in b}) == 1, b
+          weight = sum(len(s.split(':', 1)[1]) for s in b)
+          # An element heavier than max_batch_weight is batched by itself.
+          assert weight <= 4 or len(b) == 1, b
+          flattened.extend(b)
+        assert sorted(flattened) == sorted(elements), flattened
+
+      assert_that(batches, check)
 
   def test_global_batching_dofn_single_vs_multiple_bundles(self):
     # This test directly verifies how bundling affects the batch sizes produced by
@@ -1565,6 +1749,22 @@ class SortAndBatchElementsDoFnDirectTest(unittest.TestCase):
     for batch in batches:
       self.assertEqual(len(batch), 2)
 
+  def test_global_dofn_batch_can_reach_max_batch_weight(self):
+    """Test that a batch can weigh exactly max_batch_weight."""
+    from apache_beam.transforms.util import _SortAndBatchElementsDoFn
+
+    # Each element has size 5, max_batch_weight=10 -> 2 per batch
+    dofn = _SortAndBatchElementsDoFn(
+        min_batch_size=1,
+        max_batch_size=100,
+        max_batch_weight=10,
+        element_size_fn=len)
+    dofn.start_bundle()
+    for elem in ['aaaaa', 'bbbbb', 'ccccc', 'ddddd']:
+      dofn.process(elem)
+    batches = [wv.value for wv in dofn.finish_bundle()]
+    self.assertEqual([len(batch) for batch in batches], [2, 2])
+
   def test_windowed_dofn_flush_and_finish(self):
     """Test _WindowAwareSortAndBatchElementsDoFn directly."""
     from apache_beam.transforms.util import _WindowAwareSortAndBatchElementsDoFn
@@ -1641,6 +1841,21 @@ class SortAndBatchElementsDoFnDirectTest(unittest.TestCase):
     for wv in batches:
       self.assertEqual(len(wv.value), 2)
       self.assertEqual(wv.windows[0], win)
+
+  def test_windowed_dofn_batch_can_reach_max_batch_weight(self):
+    """Test that a windowed batch can weigh exactly max_batch_weight."""
+    from apache_beam.transforms.util import _WindowAwareSortAndBatchElementsDoFn
+
+    dofn = _WindowAwareSortAndBatchElementsDoFn(
+        min_batch_size=1,
+        max_batch_size=100,
+        max_batch_weight=10,
+        element_size_fn=len)
+    dofn.start_bundle()
+    win = IntervalWindow(0, 10)
+    dofn._buffers[win].extend(['aaaaa', 'bbbbb', 'ccccc', 'ddddd'])
+    batches = list(dofn._flush_window(win))
+    self.assertEqual([len(wv.value) for wv in batches], [2, 2])
 
 
 class IdentityWindowTest(unittest.TestCase):
@@ -2513,6 +2728,60 @@ class GroupIntoBatchesTest(unittest.TestCase):
         util.GroupIntoBatches.WithShardedKey(batch_size),
         common_urns.composites.GROUP_INTO_BATCHES_WITH_SHARDED_KEY.urn)
 
+  def test_window_timer_set_only_on_first_element_of_batch(self):
+    dofn = util._pardo_group_into_batches(
+        coders.FastPrimitivesCoder(),
+        batch_size=3,
+        max_buffering_duration_secs=10,
+        clock=lambda: 100)
+    window = IntervalWindow(0, 60)
+
+    class FakeBagState:
+      def __init__(self):
+        self.items = []
+
+      def add(self, x):
+        self.items.append(x)
+
+      def read(self):
+        return list(self.items)
+
+      def clear(self):
+        self.items.clear()
+
+    class FakeCountState:
+      def __init__(self):
+        self.val = 0
+
+      def add(self, n):
+        self.val += n
+
+      def read(self):
+        return self.val
+
+      def clear(self):
+        self.val = 0
+
+    element_state = FakeBagState()
+    count_state = FakeCountState()
+    window_timer = mock.Mock()
+    buffering_timer = mock.Mock()
+
+    for i in range(7):
+      res = dofn.process(('k', i),
+                         window=window,
+                         element_state=element_state,
+                         count_state=count_state,
+                         window_timer=window_timer,
+                         buffering_timer=buffering_timer)
+      if res is not None:
+        list(res)
+
+    # 7 elements with batch_size=3 starts 3 batches (at elements 0, 3, and 6),
+    # so window_timer.set and buffering_timer.set are called 3 times, not 7.
+    self.assertEqual(window_timer.set.call_count, 3)
+    self.assertEqual(buffering_timer.set.call_count, 3)
+
 
 class ToStringTest(unittest.TestCase):
   def test_tostring_elements(self):
@@ -2629,6 +2898,14 @@ class LogElementsTest(unittest.TestCase):
           | beam.Create(['a', 'b', 'c'])
           | util.LogElements(prefix='prefix_'))
       assert_that(result, equal_to(['a', 'b', 'c']))
+
+  def test_global_window_with_timestamp_and_window(self):
+    with TestPipeline() as p:
+      result = (
+          p
+          | beam.Create(['a'])
+          | util.LogElements(with_timestamp=True, with_window=True))
+      assert_that(result, equal_to(['a']))
 
   @pytest.fixture(scope="function")
   def _capture_logs(request, caplog):
@@ -2824,8 +3101,35 @@ class RegexTest(unittest.TestCase):
           pcol | 'all non empty groups' >> util.Regex.find_all(
               'a(b*)', util.Regex.ALL, outputEmpty=False),
           equal_to([[('ab', 'b'), ('ab', 'b'), ('ab', 'b')],
-                    [('abb', 'bb'), ('abbb', 'bbb')]]),
+                    [('abb', 'bb'), ('a', ''), ('abbb', 'bbb')]]),
           label='CheckAllNonEmptyGroups')
+
+  def test_find_all_groups_multiple_and_no_groups(self):
+    with TestPipeline() as p:
+      pcol = (p | beam.Create(['a=1 b=2 c=']))
+      assert_that(
+          pcol
+          | 'two groups' >> util.Regex.find_all(r'(\w)=(\d?)', util.Regex.ALL),
+          equal_to([[('a=1', 'a', '1'), ('b=2', 'b', '2'), ('c=', 'c', '')]]),
+          label='CheckTwoGroups')
+
+      assert_that(
+          pcol | 'two groups non empty match' >> util.Regex.find_all(
+              r'(\w)=(\d?)', util.Regex.ALL, outputEmpty=False),
+          equal_to([[('a=1', 'a', '1'), ('b=2', 'b', '2'), ('c=', 'c', '')]]),
+          label='CheckTwoGroupsNonEmptyMatch')
+
+      digits = (p | 'create digits' >> beam.Create(['1 2']))
+      assert_that(
+          digits | 'no groups' >> util.Regex.find_all(r'\d*', util.Regex.ALL),
+          equal_to([[('1', ), ('', ), ('2', ), ('', )]]),
+          label='CheckNoGroups')
+
+      assert_that(
+          digits | 'no groups non empty' >> util.Regex.find_all(
+              r'\d*', util.Regex.ALL, outputEmpty=False),
+          equal_to([[('1', ), ('2', )]]),
+          label='CheckNoGroupsNonEmpty')
 
   def test_find_kv(self):
     with TestPipeline() as p:
@@ -2936,6 +3240,22 @@ class RegexTest(unittest.TestCase):
       expected_result = [["x x", "x", "x"], ["y y", "y", "y"],
                          ["z z", "z", "z"]]
       assert_that(result, equal_to(expected_result))
+
+  def test_all_matched_returns_every_group(self):
+    with TestPipeline() as p:
+      pcol = (p | beam.Create(["ab"]))
+      assert_that(
+          pcol | 'nested groups' >> util.Regex.all_matches("((a)(b))"),
+          equal_to([["ab", "ab", "a", "b"]]),
+          label='CheckNestedGroups')
+      assert_that(
+          pcol | 'optional group' >> util.Regex.all_matches("(a)(c)?"),
+          equal_to([["a", "a", None]]),
+          label='CheckOptionalGroup')
+      assert_that(
+          pcol | 'no groups' >> util.Regex.all_matches("a+"),
+          equal_to([["a"]]),
+          label='CheckNoGroups')
 
   def test_match_group_kv(self):
     with TestPipeline() as p:

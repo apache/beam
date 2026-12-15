@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.core.metrics;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.model.pipeline.v1.MetricsApi.monitoringInfoSpec;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeBoundedTrie;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeDoubleCounter;
@@ -26,7 +27,6 @@ import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encod
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeInt64Gauge;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeInt64Histogram;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeStringSet;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -197,6 +197,7 @@ public class SimpleMonitoringInfoBuilder {
   public void clear() {
     this.builder = MonitoringInfo.newBuilder();
   }
+
   /** Clear the builder and merge from the provided monitoringInfo. */
   public void merge(MonitoringInfo monitoringInfo) {
     this.builder.mergeFrom(monitoringInfo);

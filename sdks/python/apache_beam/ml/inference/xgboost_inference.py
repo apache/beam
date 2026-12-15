@@ -24,7 +24,6 @@ from typing import Any
 from typing import Optional
 from typing import Union
 
-import datatable
 import numpy
 import pandas
 import scipy
@@ -36,13 +35,13 @@ from apache_beam.ml.inference.base import ModelHandler
 from apache_beam.ml.inference.base import ModelT
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.ml.inference.base import PredictionT
+from apache_beam.utils.annotations import deprecated
 
 __all__ = [
     'XGBoostModelHandler',
     'XGBoostModelHandlerNumpy',
     'XGBoostModelHandlerPandas',
-    'XGBoostModelHandlerSciPy',
-    'XGBoostModelHandlerDatatable'
+    'XGBoostModelHandlerSciPy'
 ]
 
 XGBoostInferenceFn = Callable[[
@@ -108,18 +107,21 @@ class XGBoostModelHandler(ModelHandler[ExampleT, PredictionT, ModelT], ABC):
         inputs.
       max_batch_duration_secs: optional. the maximum amount of time to buffer
         a batch before emitting; used in streaming contexts.
-      max_batch_weight: optional. the maximum total weight of a batch.
+      max_batch_weight: optional. the maximum total weight of a batch. Cannot
+        be combined with batch_length_fn or batch_bucket_boundaries.
       element_size_fn: optional. a function that returns the size (weight)
         of an element.
       batch_length_fn: optional. a callable that returns the length of an
-        element for length-aware batching.
+        element for length-aware batching. Cannot be used together with
+        max_batch_weight.
       batch_bucket_boundaries: optional. a sorted list of positive boundary
-        values for length-aware batching buckets.
+        values for length-aware batching buckets. Cannot be used together with
+        max_batch_weight.
       kwargs: 'env_vars' can be used to set environment variables
         before loading the model.
 
     **Supported Versions:** RunInference APIs in Apache Beam have been tested
-    with XGBoost 1.6.0 and 1.7.0
+    with XGBoost 2.x and 3.x
 
     XGBoost 1.0.0 introduced support for using JSON to save and load
     XGBoost models. XGBoost 1.6.0, additional support for Universal Binary JSON.
@@ -153,6 +155,9 @@ class XGBoostModelHandler(ModelHandler[ExampleT, PredictionT, ModelT], ABC):
     model_state_bytearray = bytearray(model_state_bytes)
     model.load_model(model_state_bytearray)
     return model
+
+  def update_model_path(self, model_path: Optional[str] = None):
+    self._model_state = model_path if model_path else self._model_state
 
   def get_metrics_namespace(self) -> str:
     return 'BeamML_XGBoost'
@@ -306,59 +311,6 @@ class XGBoostModelHandlerSciPy(XGBoostModelHandler[scipy.sparse.csr_matrix,
     return self._inference_fn(batch, model, inference_args)
 
   def get_num_bytes(self, batch: Sequence[scipy.sparse.csr_matrix]) -> int:
-    """
-    Returns:
-      The number of bytes of data for a batch.
-    """
-    return sum(sys.getsizeof(element) for element in batch)
-
-
-class XGBoostModelHandlerDatatable(XGBoostModelHandler[datatable.Frame,
-                                                       PredictionResult,
-                                                       Union[xgboost.Booster,
-                                                             xgboost.XGBModel]]
-                                   ):
-  """Implementation of the ModelHandler interface for XGBoost
-  using datatable dataframes as input.
-
-  Example Usage::
-
-      pcoll | RunInference(
-                  XGBoostModelHandlerDatatable(
-                      model_class="XGBoost Model Class",
-                      model_state="my_model_state.json")))
-
-  Args:
-    model_class: class of the XGBoost model that defines the model
-      structure.
-    model_state: path to a json file that contains the model's
-      configuration.
-    inference_fn: the inference function to use during RunInference.
-      default=default_xgboost_inference_fn
-  """
-  def run_inference(
-      self,
-      batch: Sequence[datatable.Frame],
-      model: Union[xgboost.Booster, xgboost.XGBModel],
-      inference_args: Optional[dict[str, Any]] = None
-  ) -> Iterable[PredictionResult]:
-    """Runs inferences on a batch of datatable dataframe.
-
-    Args:
-      batch: A sequence of examples as datatable dataframes. Each
-        row in a dataframe is a single example. The dimensions
-        must match the dimensions of the data used to train
-        the model.
-      model: XGBoost booster or XBGModel (sklearn interface). Must implement
-        predict(X). Where the parameter X is a datatable dataframe.
-      inference_args: Any additional arguments for an inference.
-
-    Returns:
-      An Iterable of type PredictionResult.
-    """
-    return self._inference_fn(batch, model, inference_args)
-
-  def get_num_bytes(self, batch: Sequence[datatable.Frame]) -> int:
     """
     Returns:
       The number of bytes of data for a batch.

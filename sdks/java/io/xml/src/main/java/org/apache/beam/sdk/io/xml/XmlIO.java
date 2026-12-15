@@ -17,9 +17,10 @@
  */
 package org.apache.beam.sdk.io.xml;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Serializable;
@@ -49,7 +50,6 @@ import org.apache.beam.sdk.transforms.display.HasDisplayData;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Transforms for reading and writing XML files using JAXB mappers. */
@@ -252,7 +252,9 @@ public class XmlIO {
       abstract Read<T> build();
     }
 
-    /** @deprecated Use {@link Compression} instead. */
+    /**
+     * @deprecated Use {@link Compression} instead.
+     */
     @Deprecated
     public enum CompressionType {
       /** See {@link Compression#AUTO}. */
@@ -340,7 +342,9 @@ public class XmlIO {
       return toBuilder().setMinBundleSize(minBundleSize).build();
     }
 
-    /** @deprecated use {@link #withCompression}. */
+    /**
+     * @deprecated use {@link #withCompression}.
+     */
     @Deprecated
     public Read<T> withCompressionType(CompressionType compressionType) {
       return withCompression(compressionType.canonical);

@@ -33,6 +33,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
@@ -58,6 +59,14 @@ import com.google.api.services.dataflow.model.WorkItem;
 import com.google.api.services.dataflow.model.WorkItemStatus;
 import com.google.api.services.dataflow.model.WriteInstruction;
 import com.google.auto.value.AutoValue;
+import com.google.common.cache.CacheStats;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.primitives.UnsignedLong;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.ServerSocket;
@@ -74,7 +83,6 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -118,7 +126,6 @@ import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.WorkerPropertyNames;
 import org.apache.beam.runners.dataflow.worker.windmill.CloudWindmillServiceV1Alpha1Grpc;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
-import org.apache.beam.runners.dataflow.worker.windmill.Windmill.CommitStatus;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ComputationGetDataRequest;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ComputationGetDataResponse;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ComputationHeartbeatRequest;
@@ -153,9 +160,11 @@ import org.apache.beam.sdk.coders.TextualIntegerCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.extensions.gcp.util.Transport;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
@@ -193,14 +202,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.TextFormat;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheStats;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedLong;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles;
 import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
@@ -303,6 +304,11 @@ public class StreamingDataflowWorkerTest {
       };
 
   @Rule public transient Timeout globalTimeout = Timeout.seconds(600);
+
+  @Rule
+  public ExpectedLogs expectedStreamingModeExecutionContextLogs =
+      ExpectedLogs.none(StreamingModeExecutionContext.class);
+
   @Rule public BlockingFn blockingFn = new BlockingFn();
   @Rule public TestRule restoreMDC = new RestoreDataflowLoggingMDC();
   @Rule public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
@@ -348,6 +354,8 @@ public class StreamingDataflowWorkerTest {
 
   @Before
   public void setUp() {
+    FixedSizeBagCommitFn.SEEN_ELEMENTS.set(0);
+    LargeBagCommitFn.SEEN_ELEMENTS.set(0);
     server.clearCommitsReceived();
     streamingCounters = StreamingCounters.create();
   }
@@ -1524,13 +1532,583 @@ public class StreamingDataflowWorkerTest {
     worker.stop();
   }
 
+  @Test
+  public void testMultiKeyCommit_queuedWorkItemFailsAndSubsequentWorkItemPickedUp()
+      throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    BlockingKvDoFn.reset();
+    StreamingDataflowWorker worker = makeMultiKeyEnabledWorker(new BlockingKvDoFn());
+    worker.start();
+
+    String batchInputText1 =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+
+    String batchInputText2 =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 3"
+            + "    cache_token: 4"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput1 =
+        buildInput(
+            batchInputText1,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+    Windmill.GetWorkResponse batchInput2 =
+        buildInput(
+            batchInputText2,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetDataCalled().answerByDefault(StreamingDataflowWorkerTest::emptyDataResponder);
+
+    server.whenGetWorkCalled().thenReturn(batchInput1).thenReturn(batchInput2);
+    server.waitForEmptyWorkQueue();
+
+    // Wait for key1 to start processing and block on BlockingKvDoFn.
+    BlockingKvDoFn.counter.get().acquire(1);
+
+    // Fail key2 (work token 2) via failed heartbeat while key1 is still processing.
+    ComputationHeartbeatResponse.Builder failedHeartbeat =
+        ComputationHeartbeatResponse.newBuilder();
+    failedHeartbeat
+        .setComputationId(DEFAULT_COMPUTATION_ID)
+        .addHeartbeatResponsesBuilder()
+        .setCacheToken(3)
+        .setWorkToken(2)
+        .setShardingKey(2)
+        .setFailed(true);
+
+    // Fake server processes heartbeat responses are processed synchronously in sendFailedHeartbeats
+    server.sendFailedHeartbeats(Collections.singletonList(failedHeartbeat.build()));
+
+    // Unblock key1 to allow bundle to poll key2 (token 2 -> failed, skipped) and key2 (token 3).
+    BlockingKvDoFn.blocker.get().countDown();
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(2);
+
+    assertTrue(result.containsKey(1L));
+    assertTrue(result.containsKey(3L));
+    assertFalse(result.containsKey(2L));
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(1, multiKeyCommits.size());
+    Windmill.MultiKeyWorkItemCommitRequest multiKeyCommit = multiKeyCommits.get(0);
+    assertEquals(2, multiKeyCommit.getRequestsCount());
+    assertEquals(1, multiKeyCommit.getRequests(0).getWorkToken());
+    assertEquals(3, multiKeyCommit.getRequests(1).getWorkToken());
+
+    worker.stop();
+  }
+
+  private void runMultiKeyCombinationTest(
+      Map<String, List<String>> processOutputs, List<KV<String, String>> finishBundleOutputs)
+      throws Exception {
+    assumeTrue("Multi-key bundling is only supported in Streaming Engine", streamingEngine);
+    server.clearCommitsReceived();
+    StreamingDataflowWorker worker =
+        makeMultiKeyEnabledWorker(
+            new ConfigurableMultiKeyDoFn(processOutputs, finishBundleOutputs));
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetDataCalled().answerByDefault(StreamingDataflowWorkerTest::emptyDataResponder);
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(2);
+    assertEquals(2, result.size());
+
+    // Verify Key 1 commit: should only contain process outputs for key1
+    assertTrue(result.containsKey(1L));
+    Windmill.WorkItemCommitRequest commit1 = result.get(1L);
+    assertEquals("key1", commit1.getKey().toStringUtf8());
+    List<String> expectedKey1Outputs = processOutputs.getOrDefault("key1", Collections.emptyList());
+    if (expectedKey1Outputs.isEmpty()) {
+      assertEquals(0, commit1.getOutputMessagesCount());
+    } else {
+      assertEquals(1, commit1.getOutputMessagesCount());
+      Windmill.OutputMessageBundle outputBundle1 = commit1.getOutputMessages(0);
+      assertEquals(DEFAULT_DESTINATION_STREAM_ID, outputBundle1.getDestinationStreamId());
+      assertEquals(1, outputBundle1.getBundlesCount());
+      Windmill.KeyedMessageBundle keyedBundle1 = outputBundle1.getBundles(0);
+      assertEquals("key1", keyedBundle1.getKey().toStringUtf8());
+      assertEquals(expectedKey1Outputs.size(), keyedBundle1.getMessagesCount());
+      for (int i = 0; i < expectedKey1Outputs.size(); i++) {
+        assertEquals(
+            expectedKey1Outputs.get(i), keyedBundle1.getMessages(i).getData().toStringUtf8());
+      }
+    }
+    // Verify Key 2 commit: should only contain process outputs for key2 (NOT finishBundle outputs)
+    assertTrue(result.containsKey(2L));
+    Windmill.WorkItemCommitRequest commit2 = result.get(2L);
+    assertEquals("key2", commit2.getKey().toStringUtf8());
+    List<String> expectedKey2Outputs = processOutputs.getOrDefault("key2", Collections.emptyList());
+    if (expectedKey2Outputs.isEmpty()) {
+      assertEquals(0, commit2.getOutputMessagesCount());
+    } else {
+      assertEquals(1, commit2.getOutputMessagesCount());
+      Windmill.OutputMessageBundle outputBundle2 = commit2.getOutputMessages(0);
+      assertEquals(DEFAULT_DESTINATION_STREAM_ID, outputBundle2.getDestinationStreamId());
+      assertEquals(1, outputBundle2.getBundlesCount());
+      Windmill.KeyedMessageBundle keyedBundle2 = outputBundle2.getBundles(0);
+      assertEquals("key2", keyedBundle2.getKey().toStringUtf8());
+      assertEquals(expectedKey2Outputs.size(), keyedBundle2.getMessagesCount());
+      for (int i = 0; i < expectedKey2Outputs.size(); i++) {
+        assertEquals(
+            expectedKey2Outputs.get(i), keyedBundle2.getMessages(i).getData().toStringUtf8());
+      }
+    }
+
+    // Verify MultiKey commit: should contain all finishBundle outputs at the bundle level
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(1, multiKeyCommits.size());
+    Windmill.MultiKeyWorkItemCommitRequest multiKeyCommit = multiKeyCommits.get(0);
+    if (finishBundleOutputs.isEmpty()) {
+      assertEquals(0, multiKeyCommit.getOutputMessagesCount());
+    } else {
+      assertEquals(1, multiKeyCommit.getOutputMessagesCount());
+      Windmill.OutputMessageBundle outputBundle_fb = multiKeyCommit.getOutputMessages(0);
+      assertEquals(DEFAULT_DESTINATION_STREAM_ID, outputBundle_fb.getDestinationStreamId());
+      Map<String, List<String>> expectedFbByKey = new HashMap<>();
+      for (KV<String, String> kv : finishBundleOutputs) {
+        expectedFbByKey.computeIfAbsent(kv.getKey(), k -> new ArrayList<>()).add(kv.getValue());
+      }
+      assertEquals(expectedFbByKey.size(), outputBundle_fb.getBundlesCount());
+      for (Windmill.KeyedMessageBundle keyedBundle : outputBundle_fb.getBundlesList()) {
+        String key = keyedBundle.getKey().toStringUtf8();
+        assertTrue(expectedFbByKey.containsKey(key));
+        List<String> expectedValues = expectedFbByKey.get(key);
+        assertEquals(expectedValues.size(), keyedBundle.getMessagesCount());
+        for (int i = 0; i < expectedValues.size(); i++) {
+          assertEquals(expectedValues.get(i), keyedBundle.getMessages(i).getData().toStringUtf8());
+        }
+      }
+    }
+
+    worker.stop();
+  }
+
+  @Test
+  public void testMultiKey_allCombinationsOfProcessAndFinishBundleOutputs() throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    List<List<String>> key1Options =
+        List.of(Collections.emptyList(), List.of("k1_out1"), List.of("k1_out1", "k1_out2"));
+
+    List<List<String>> key2Options =
+        List.of(Collections.emptyList(), List.of("k2_out1"), List.of("k2_out1", "k2_out2"));
+
+    List<List<KV<String, String>>> finishBundleOptions =
+        List.of(
+            Collections.emptyList(),
+            List.of(KV.of("fb_key", "fb_val1")),
+            List.of(KV.of("fb_key1", "fb_val1"), KV.of("fb_key2", "fb_val2")));
+
+    for (List<String> k1Out : key1Options) {
+      for (List<String> k2Out : key2Options) {
+        for (List<KV<String, String>> fbOut : finishBundleOptions) {
+          Map<String, List<String>> processOutputs = new HashMap<>();
+          if (!k1Out.isEmpty()) {
+            processOutputs.put("key1", k1Out);
+          }
+          if (!k2Out.isEmpty()) {
+            processOutputs.put("key2", k2Out);
+          }
+          runMultiKeyCombinationTest(processOutputs, fbOut);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testSingleKey_processAndFinishBundleOutputsAttachedToSameKey() throws Exception {
+    KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
+    List<ParallelInstruction> instructions =
+        Arrays.asList(
+            makeSourceInstruction(kvCoder),
+            makeDoFnInstruction(
+                new ConfigurableMultiKeyDoFn(
+                    ImmutableMap.of("key1", ImmutableList.of("data1")),
+                    ImmutableList.of(KV.of("finish_key", "finish_value"))),
+                0,
+                kvCoder),
+            makeSinkInstruction(kvCoder, 1));
+
+    StreamingDataflowWorker worker =
+        makeWorker(defaultWorkerParams().setInstructions(instructions).build());
+    worker.start();
+
+    String input =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 2"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse workResponse =
+        buildInput(
+            input,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.clearCommitsReceived();
+    server.whenGetDataCalled().answerByDefault(StreamingDataflowWorkerTest::emptyDataResponder);
+    server.whenGetWorkCalled().thenReturn(workResponse);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
+    assertEquals(1, result.size());
+
+    assertTrue(result.containsKey(1L));
+    Windmill.WorkItemCommitRequest commit = result.get(1L);
+    assertEquals("key1", commit.getKey().toStringUtf8());
+    // In single-key mode, finishKey does not flush; close flushes all outputs into the single key's
+    // commit
+    assertEquals(1, commit.getOutputMessagesCount());
+    Windmill.OutputMessageBundle outputBundle = commit.getOutputMessages(0);
+    assertEquals(DEFAULT_DESTINATION_STREAM_ID, outputBundle.getDestinationStreamId());
+    assertEquals(2, outputBundle.getBundlesCount());
+    Map<String, String> outputsByKey = new HashMap<>();
+    for (Windmill.KeyedMessageBundle bundle : outputBundle.getBundlesList()) {
+      assertEquals(1, bundle.getMessagesCount());
+      outputsByKey.put(
+          bundle.getKey().toStringUtf8(), bundle.getMessages(0).getData().toStringUtf8());
+    }
+    assertEquals("data1", outputsByKey.get("key1"));
+    assertEquals("finish_value", outputsByKey.get("finish_key"));
+
+    worker.stop();
+  }
+
+  @Test
+  public void testSingleKey_multiKeyBundleEnabled_finishBundleAttachesToBundleLevel()
+      throws Exception {
+    assumeTrue("Multi-key bundling is only supported in Streaming Engine", streamingEngine);
+
+    server.clearCommitsReceived();
+    StreamingDataflowWorker worker =
+        makeMultiKeyEnabledWorker(
+            new ConfigurableMultiKeyDoFn(
+                ImmutableMap.of("key1", ImmutableList.of("data1")),
+                ImmutableList.of(KV.of("finish_key", "finish_value"))));
+    worker.start();
+
+    String input =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse workResponse =
+        buildInput(
+            input,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetDataCalled().answerByDefault(StreamingDataflowWorkerTest::emptyDataResponder);
+    server.whenGetWorkCalled().thenReturn(workResponse);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
+    assertEquals(1, result.size());
+
+    assertTrue(result.containsKey(1L));
+    Windmill.WorkItemCommitRequest commit1 = result.get(1L);
+    assertEquals("key1", commit1.getKey().toStringUtf8());
+    // In multi-key mode, key1 only contains its own process outputs
+    assertEquals(1, commit1.getOutputMessagesCount());
+    Windmill.OutputMessageBundle outputBundle1 = commit1.getOutputMessages(0);
+    assertEquals(DEFAULT_DESTINATION_STREAM_ID, outputBundle1.getDestinationStreamId());
+    assertEquals(1, outputBundle1.getBundlesCount());
+    assertEquals("key1", outputBundle1.getBundles(0).getKey().toStringUtf8());
+    assertEquals("data1", outputBundle1.getBundles(0).getMessages(0).getData().toStringUtf8());
+
+    // finishBundle outputs are flushed to the bundle level of MultiKeyWorkItemCommitRequest
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(1, multiKeyCommits.size());
+    Windmill.MultiKeyWorkItemCommitRequest multiKeyCommit = multiKeyCommits.get(0);
+    assertEquals(1, multiKeyCommit.getOutputMessagesCount());
+    Windmill.OutputMessageBundle bundleLevel = multiKeyCommit.getOutputMessages(0);
+    assertEquals(DEFAULT_DESTINATION_STREAM_ID, bundleLevel.getDestinationStreamId());
+    assertEquals(1, bundleLevel.getBundlesCount());
+    assertEquals("finish_key", bundleLevel.getBundles(0).getKey().toStringUtf8());
+    assertEquals("finish_value", bundleLevel.getBundles(0).getMessages(0).getData().toStringUtf8());
+
+    worker.stop();
+  }
+
+  @Test
+  public void testMultiKey_threeKeys_withIntermediateEmptyKey() throws Exception {
+    assumeTrue("Multi-key bundling is only supported in Streaming Engine", streamingEngine);
+
+    server.clearCommitsReceived();
+    StreamingDataflowWorker worker =
+        makeMultiKeyEnabledWorker(
+            new ConfigurableMultiKeyDoFn(
+                ImmutableMap.of(
+                    "key1", ImmutableList.of("data1"),
+                    "key3", ImmutableList.of("data3")),
+                ImmutableList.of(KV.of("finish_key", "finish_value"))));
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key3\""
+            + "    sharding_key: 3"
+            + "    work_token: 3"
+            + "    cache_token: 4"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetDataCalled().answerByDefault(StreamingDataflowWorkerTest::emptyDataResponder);
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(3);
+    assertEquals(3, result.size());
+
+    // Verify Key 1 commit
+    assertTrue(result.containsKey(1L));
+    Windmill.WorkItemCommitRequest commit1 = result.get(1L);
+    assertEquals("key1", commit1.getKey().toStringUtf8());
+    assertEquals(1, commit1.getOutputMessagesCount());
+    assertEquals(
+        "data1",
+        commit1.getOutputMessages(0).getBundles(0).getMessages(0).getData().toStringUtf8());
+
+    // Verify Key 2 commit (empty outputs)
+    assertTrue(result.containsKey(2L));
+    Windmill.WorkItemCommitRequest commit2 = result.get(2L);
+    assertEquals("key2", commit2.getKey().toStringUtf8());
+    assertEquals(0, commit2.getOutputMessagesCount());
+
+    // Verify Key 3 commit
+    assertTrue(result.containsKey(3L));
+    Windmill.WorkItemCommitRequest commit3 = result.get(3L);
+    assertEquals("key3", commit3.getKey().toStringUtf8());
+    assertEquals(1, commit3.getOutputMessagesCount());
+    assertEquals(
+        "data3",
+        commit3.getOutputMessages(0).getBundles(0).getMessages(0).getData().toStringUtf8());
+
+    // Verify MultiKey commit: should contain all 3 requests and finishBundle outputs at bundle
+    // level
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(1, multiKeyCommits.size());
+    Windmill.MultiKeyWorkItemCommitRequest multiKeyCommit = multiKeyCommits.get(0);
+    assertEquals(3, multiKeyCommit.getRequestsCount());
+    assertEquals(1, multiKeyCommit.getOutputMessagesCount());
+    Windmill.OutputMessageBundle bundleLevel = multiKeyCommit.getOutputMessages(0);
+    assertEquals("finish_key", bundleLevel.getBundles(0).getKey().toStringUtf8());
+    assertEquals("finish_value", bundleLevel.getBundles(0).getMessages(0).getData().toStringUtf8());
+
+    worker.stop();
+  }
+
   private StreamingDataflowWorker makeMultiKeyEnabledWorker() {
+    return makeMultiKeyEnabledWorker(new WorkDoFn());
+  }
+
+  private StreamingDataflowWorker makeMultiKeyEnabledWorker(
+      DoFn<KV<String, String>, KV<String, String>> doFn) {
     KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
 
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(kvCoder),
-            makeDoFnInstruction(new WorkDoFn(), 0, kvCoder),
+            makeDoFnInstruction(doFn, 0, kvCoder),
             makeSinkInstruction(kvCoder, 1));
 
     StreamingDataflowWorker worker =
@@ -1827,10 +2405,10 @@ public class StreamingDataflowWorkerTest {
 
     // Wait until the worker has given up.
     int maxTries = 100;
-    while (maxTries-- > 0 && !worker.workExecutorIsEmpty()) {
+    while (maxTries-- > 0 && !worker.workExecutorIsEmptyForTesting()) {
       Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
     }
-    assertTrue(worker.workExecutorIsEmpty());
+    assertTrue(worker.workExecutorIsEmptyForTesting());
 
     // Spam worker updates a few times.
     maxTries = 10;
@@ -2963,6 +3541,118 @@ public class StreamingDataflowWorkerTest {
     worker.stop();
   }
 
+  private static class HookPrintFn extends DoFn<ValueWithRecordId<KV<Integer, Integer>>, String> {
+    private static final AtomicReference<Consumer<KV<Integer, Integer>>> ON_PROCESS_ELEMENT =
+        new AtomicReference<>();
+
+    @ProcessElement
+    public void processElement(ProcessContext c) {
+      KV<Integer, Integer> elem = c.element().getValue();
+      Consumer<KV<Integer, Integer>> hook = ON_PROCESS_ELEMENT.get();
+      if (hook != null) {
+        hook.accept(elem);
+      }
+      c.output(elem.getKey() + ":" + elem.getValue());
+    }
+  }
+
+  @Test
+  public void testUnboundedSources_sourceBytesIsolatedFromCounterExtractionAndConcurrentWork()
+      throws Exception {
+    List<Integer> finalizeTracker = Lists.newArrayList();
+    TestCountingSource.setFinalizeTracker(finalizeTracker);
+    AtomicReference<Iterable<CounterUpdate>> midBundleCounters = new AtomicReference<>();
+    HookPrintFn.ON_PROCESS_ELEMENT.set(
+        elem ->
+            // Simulate StreamingWorkerStatusReporter extracting modified delta counters after the
+            // ReadOperation has emitted the element, before WorkItemCommitRequest is built.
+            midBundleCounters.set(Lists.newArrayList(buildCounters())));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams()
+                .setInstructions(makeUnboundedSourcePipeline(2, new HookPrintFn()))
+                .publishCounters()
+                .build());
+    worker.start();
+
+    try {
+      server
+          .whenGetWorkCalled()
+          .thenReturn(
+              buildInput(
+                  "work {"
+                      + "  computation_id: \"computation\""
+                      + "  input_data_watermark: 0"
+                      + "  work {"
+                      + "    key: \"0000000000000001\""
+                      + "    sharding_key: 1"
+                      + "    work_token: 1"
+                      + "    cache_token: 1"
+                      + "  }"
+                      + "}",
+                  null));
+
+      Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
+      assertEquals(36L, result.get(1L).getSourceBytesProcessed());
+      assertNull(
+          getCounter(midBundleCounters.get(), "dataflow_source_bytes_processed-computation"));
+
+      // Verify concurrent work items on the same computation track distinct source_bytes_processed
+      // values independently without racing on a shared counter: sharding_key 2 starts fresh and
+      // reads 2 elements (36 bytes), while sharding_key 3 resumes from checkpoint 0 and reads 1
+      // element (18 bytes).
+      server.clearCommitsReceived();
+      CountDownLatch bothFinishedReading = new CountDownLatch(2);
+      HookPrintFn.ON_PROCESS_ELEMENT.set(
+          elem -> {
+            if (elem.getValue() == 1) {
+              bothFinishedReading.countDown();
+              try {
+                if (!bothFinishedReading.await(10, TimeUnit.SECONDS)) {
+                  throw new AssertionError("Timed out waiting for concurrent source work items");
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+              }
+            }
+          });
+
+      server
+          .whenGetWorkCalled()
+          .thenReturn(
+              buildInput(
+                  "work {"
+                      + "  computation_id: \"computation\""
+                      + "  input_data_watermark: 0"
+                      + "  work {"
+                      + "    key: \"0000000000000002\""
+                      + "    sharding_key: 2"
+                      + "    work_token: 2"
+                      + "    cache_token: 2"
+                      + "  }"
+                      + "  work {"
+                      + "    key: \"0000000000000003\""
+                      + "    sharding_key: 3"
+                      + "    work_token: 3"
+                      + "    cache_token: 3"
+                      + "    source_state {"
+                      + "      state: \"\000\""
+                      + "    }"
+                      + "  }"
+                      + "}",
+                  null));
+
+      result = server.waitForAndGetCommits(2);
+      assertEquals(36L, result.get(2L).getSourceBytesProcessed());
+      assertEquals(18L, result.get(3L).getSourceBytesProcessed());
+    } finally {
+      HookPrintFn.ON_PROCESS_ELEMENT.set(null);
+      worker.stop();
+    }
+  }
+
   @Test
   public void testUnboundedSourcesDrain() throws Exception {
     List<Integer> finalizeTracker = Lists.newArrayList();
@@ -3060,7 +3750,111 @@ public class StreamingDataflowWorkerTest {
     commit = result.get(3L);
 
     assertThat(
-        commit,
+        removeDynamicFields(commit),
+        equalTo(
+            parseCommitRequest(
+                    "key: \"0000000000000001\" "
+                        + "sharding_key: 1 "
+                        + "work_token: 3 "
+                        + "cache_token: 3 "
+                        + "source_state_updates {"
+                        + "  only_finalize: true"
+                        + "} ")
+                .build()));
+
+    assertThat(finalizeTracker, contains(0));
+    worker.stop();
+  }
+
+  @Test
+  public void testUnboundedSourcesDrain_multiKeyBundleEnabled() throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    List<Integer> finalizeTracker = Lists.newArrayList();
+    TestCountingSource.setFinalizeTracker(finalizeTracker);
+    server.clearCommitsReceived();
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams("--experiments=unstable_enable_multi_key_bundle")
+                .setInstructions(makeUnboundedSourcePipeline())
+                .publishCounters()
+                .build());
+    worker.start();
+
+    server
+        .whenGetWorkCalled()
+        .thenReturn(
+            buildInput(
+                "work {"
+                    + "  computation_id: \"computation\""
+                    + "  input_data_watermark: 0"
+                    + "  work {"
+                    + "    key: \"0000000000000001\""
+                    + "    sharding_key: 1"
+                    + "    work_token: 2"
+                    + "    cache_token: 3"
+                    + "    key_group { high: 0 low: 1 }"
+                    + "  }"
+                    + "}",
+                null));
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
+    Windmill.WorkItemCommitRequest commit = result.get(2L);
+    assertEquals(1, commit.getSourceStateUpdates().getFinalizeIdsCount());
+    UnsignedLong finalizeId =
+        UnsignedLong.fromLongBits(commit.getSourceStateUpdates().getFinalizeIds(0));
+
+    // Test drain work item with only_finalize.
+    server
+        .whenGetWorkCalled()
+        .thenReturn(
+            buildInput(
+                "work {"
+                    + "  computation_id: \"computation\""
+                    + "  input_data_watermark: 0"
+                    + "  work {"
+                    + "    key: \"0000000000000001\""
+                    + "    sharding_key: 1"
+                    + "    work_token: 3"
+                    + "    cache_token: 3"
+                    + "    key_group { high: 0 low: 1 }"
+                    + "    source_state {"
+                    + "      only_finalize: true"
+                    + "      finalize_ids: "
+                    + finalizeId
+                    + "    }"
+                    + "  }"
+                    + "}",
+                null));
+
+    result = server.waitForAndGetCommits(1);
+    commit = result.get(3L);
+
+    assertThat(
+        removeDynamicFields(commit),
+        equalTo(
+            parseCommitRequest(
+                    "key: \"0000000000000001\" "
+                        + "sharding_key: 1 "
+                        + "work_token: 3 "
+                        + "cache_token: 3 "
+                        + "source_state_updates {"
+                        + "  only_finalize: true"
+                        + "} ")
+                .build()));
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(2, multiKeyCommits.size());
+    Windmill.MultiKeyWorkItemCommitRequest finalizeMultiKeyCommit = multiKeyCommits.get(1);
+    assertEquals(
+        Windmill.Uint128Proto.newBuilder().setHigh(0).setLow(1).build(),
+        finalizeMultiKeyCommit.getKeyGroup());
+    assertEquals(1, finalizeMultiKeyCommit.getRequestsCount());
+    assertThat(
+        removeDynamicFields(finalizeMultiKeyCommit.getRequests(0)),
         equalTo(
             parseCommitRequest(
                     "key: \"0000000000000001\" "
@@ -3322,8 +4116,8 @@ public class StreamingDataflowWorkerTest {
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
                 .build(),
-            /*useFairMonitor=*/ false,
-            /*useKeyGroupWorkQueue=*/ false);
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
 
     ComputationState computationState =
         new ComputationState(
@@ -3384,8 +4178,8 @@ public class StreamingDataflowWorkerTest {
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
                 .build(),
-            /*useFairMonitor=*/ false,
-            /*useKeyGroupWorkQueue=*/ false);
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
 
     ComputationState computationState =
         new ComputationState(
@@ -3455,8 +4249,8 @@ public class StreamingDataflowWorkerTest {
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
                 .build(),
-            /*useFairMonitor=*/ false,
-            /*useKeyGroupWorkQueue=*/ false);
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
 
     ComputationState computationState =
         new ComputationState(
@@ -3530,8 +4324,8 @@ public class StreamingDataflowWorkerTest {
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
                 .build(),
-            /*useFairMonitor=*/ false,
-            /*useKeyGroupWorkQueue=*/ false);
+            /* useFairMonitor= */ false,
+            /* multiKeyBundleEnabled= */ false);
 
     ComputationState computationState =
         new ComputationState(
@@ -3781,8 +4575,7 @@ public class StreamingDataflowWorkerTest {
           // The commit will include a timer to clean up state - this timer is irrelevant
           // for the current test. Also remove source_bytes_processed because it's dynamic.
           setValuesTimestamps(
-                  removeDynamicFields(commit)
-                      .toBuilder()
+                  removeDynamicFields(commit).toBuilder()
                       .clearOutputTimers()
                       .clearSourceBytesProcessed())
               .build(),
@@ -4011,12 +4804,10 @@ public class StreamingDataflowWorkerTest {
   public void testLatencyAttributionToQueuedState() throws Exception {
     final int workToken = 3232; // A unique id makes it easier to search logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
-            makeDoFnInstruction(
-                new FakeSlowDoFn(clock, Duration.millis(1000)), 0, StringUtf8Coder.of()),
+            makeDoFnInstruction(blockingFn, 0, StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
     StreamingDataflowWorker worker =
@@ -4027,8 +4818,6 @@ public class StreamingDataflowWorkerTest {
                     // item in state QUEUED until the first work item is committed.
                     "--numberOfWorkerHarnessThreads=1")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
@@ -4039,34 +4828,39 @@ public class StreamingDataflowWorkerTest {
         .whenGetWorkCalled()
         .thenReturn(makeInput(workToken + 1, 0 /* timestamp */))
         .thenReturn(makeInput(workToken, 1 /* timestamp */));
-    server.waitForAndGetCommits(2);
 
+    Duration queuedDuration;
+    try {
+      BlockingFn.counter().acquire(1);
+      queuedDuration = awrSink.awaitIncreasingDurations(workToken, State.QUEUED, 2);
+    } finally {
+      BlockingFn.blocker().countDown();
+    }
+    server.waitForAndGetCommits(2);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.QUEUED));
-    assertEquals(Duration.ZERO, awrSink.getLatencyAttributionDuration(workToken + 1, State.QUEUED));
+    assertTrue(awrSink.getUpdateCount(workToken, State.QUEUED) >= 2);
+    assertTrue(queuedDuration.isLongerThan(Duration.ZERO));
+    assertTrue(
+        awrSink
+            .getLatencyAttributionDuration(workToken + 1, State.QUEUED)
+            .isShorterThan(queuedDuration));
   }
 
   @Test
   public void testLatencyAttributionToActiveState() throws Exception {
     final int workToken = 4242; // A unique id makes it easier to search logs.
 
-    FakeClock clock = new FakeClock();
-    // Inject processing latency on the fake clock in the worker via FakeSlowDoFn.
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
-            makeDoFnInstruction(
-                new FakeSlowDoFn(clock, Duration.millis(1000)), 0, StringUtf8Coder.of()),
+            makeDoFnInstruction(blockingFn, 0, StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
     StreamingDataflowWorker worker =
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
@@ -4074,19 +4868,25 @@ public class StreamingDataflowWorkerTest {
         new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
-    server.waitForAndGetCommits(1);
 
+    Duration activeDuration;
+    try {
+      BlockingFn.counter().acquire(1);
+      activeDuration = awrSink.awaitIncreasingDurations(workToken, State.ACTIVE, 2);
+    } finally {
+      BlockingFn.blocker().countDown();
+    }
+    server.waitForAndGetCommits(1);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.ACTIVE));
+    assertTrue(awrSink.getUpdateCount(workToken, State.ACTIVE) >= 2);
+    assertTrue(activeDuration.isLongerThan(Duration.ZERO));
   }
 
   @Test
   public void testLatencyAttributionToReadingState() throws Exception {
     final int workToken = 5454; // A unique id makes it easier to find logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
@@ -4097,46 +4897,48 @@ public class StreamingDataflowWorkerTest {
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
-    // Inject latency on the fake clock when the server receives a GetData call that isn't
-    // only for refreshing active work.
+    // Hold the non-refresh GetData call until multiple heartbeats report increasing READING time.
+    AtomicReference<ActiveWorkRefreshSink> awrSinkRef = new AtomicReference<>();
     ActiveWorkRefreshSink awrSink =
         new ActiveWorkRefreshSink(
             (request) -> {
-              clock.sleep(Duration.millis(1000));
+              awrSinkRef.get().awaitIncreasingDurations(workToken, State.READING, 2);
               return emptyDataResponder(request);
             });
+    awrSinkRef.set(awrSink);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
     server.waitForAndGetCommits(1);
-
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.READING));
+    assertTrue(awrSink.getUpdateCount(workToken, State.READING) >= 2);
+    assertTrue(
+        awrSink
+            .getLatencyAttributionDuration(workToken, State.READING)
+            .isLongerThan(Duration.ZERO));
   }
 
   @Test
   public void testLatencyAttributionToCommittingState() throws Exception {
     final int workToken = 6464; // A unique id makes it easier to find logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
-    // Inject latency on the fake clock when the server receives a CommitWork call.
+    ActiveWorkRefreshSink awrSink =
+        new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
 
+    // Hold CommitWork until multiple heartbeats report increasing COMMITTING time.
     server
         .whenCommitWorkCalled()
         .answerByDefault(
             (request) -> {
-              clock.sleep(Duration.millis(1000));
+              awrSink.awaitIncreasingDurations(workToken, State.COMMITTING, 2);
               return Windmill.CommitWorkResponse.getDefaultInstance();
             });
 
@@ -4144,21 +4946,17 @@ public class StreamingDataflowWorkerTest {
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
-    ActiveWorkRefreshSink awrSink =
-        new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0L /* microseconds */));
     server.waitForAndGetCommits(1);
-
+    Duration committingDuration = awrSink.awaitIncreasingDurations(workToken, State.COMMITTING, 2);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.COMMITTING));
+    assertTrue(awrSink.getUpdateCount(workToken, State.COMMITTING) >= 2);
+    assertTrue(committingDuration.isLongerThan(Duration.ZERO));
   }
 
   @Test
@@ -4450,10 +5248,9 @@ public class StreamingDataflowWorkerTest {
   }
 
   @Test
-  public void testStuckCommit() throws Exception {
+  public void testStuckCommitMarksWorkerUnhealthy() throws Exception {
     if (!streamingEngine) {
-      // Stuck commits have only been observed with streaming engine and thus recovery from them is
-      // not implemented for non-streaming engine.
+      // Stuck commits have only been observed with streaming engine.
       return;
     }
 
@@ -4462,40 +5259,31 @@ public class StreamingDataflowWorkerTest {
             makeSourceInstruction(StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
+    FakeClock clock = new FakeClock();
     StreamingDataflowWorker worker =
         makeWorker(
             defaultWorkerParams("--stuckCommitDurationMillis=2000")
                 .setInstructions(instructions)
+                .setClock(clock)
                 .publishCounters()
                 .build());
     worker.start();
+    assertTrue(worker.isHealthy());
+
     // Prevent commit callbacks from being called to simulate a stuck commit.
     server.setDropStreamingCommits(true);
 
-    // Add some work for key 1.
+    // Add work to trigger a commit that will get stuck.
     server
         .whenGetWorkCalled()
-        .thenReturn(makeInput(10, TimeUnit.MILLISECONDS.toMicros(2), DEFAULT_KEY_STRING, 1))
-        .thenReturn(makeInput(15, TimeUnit.MILLISECONDS.toMicros(3), DEFAULT_KEY_STRING, 5));
-    ConcurrentHashMap<Long, Consumer<CommitStatus>> droppedCommits =
-        server.waitForDroppedCommits(2);
-    server.setDropStreamingCommits(false);
-    // Enqueue another work item for key 1.
-    server
-        .whenGetWorkCalled()
-        .thenReturn(makeInput(1, TimeUnit.MILLISECONDS.toMicros(1), DEFAULT_KEY_STRING, 1));
-    // Ensure that this work item processes.
-    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
-    // Now ensure that nothing happens if a dropped commit actually completes.
-    droppedCommits.values().iterator().next().accept(CommitStatus.OK);
-    worker.stop();
+        .thenReturn(makeInput(10, TimeUnit.MILLISECONDS.toMicros(2), DEFAULT_KEY_STRING, 1));
+    server.waitForDroppedCommits(1);
 
-    assertTrue(result.containsKey(1L));
-    assertEquals(
-        makeExpectedOutput(
-                1, TimeUnit.MILLISECONDS.toMicros(1), DEFAULT_KEY_STRING, 1, DEFAULT_KEY_STRING)
-            .build(),
-        removeDynamicFields(result.get(1L)));
+    clock.sleep(Duration.millis(3000));
+
+    assertFalse(worker.isHealthy());
+    server.setDropStreamingCommits(false);
+    worker.stop();
   }
 
   @Test
@@ -4763,6 +5551,479 @@ public class StreamingDataflowWorkerTest {
         "12345", commit.getOutputMessages(0).getBundles(0).getMessages(0).getData().toStringUtf8());
   }
 
+  // TODO: Add similar tests with productions after changing WindmillSink to flush in finishKey.
+
+  @Test
+  public void testMultiKeyCommit_batchCommitSizeExceededUnBatchSucceeds() throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
+
+    List<ParallelInstruction> instructions =
+        Arrays.asList(
+            makeSourceInstruction(kvCoder),
+            makeDoFnInstruction(new FixedSizeBagCommitFn(500), 0, kvCoder),
+            makeSinkInstruction(kvCoder, 1));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams(
+                    "--experiments=unstable_enable_multi_key_bundle,windmill_max_key_group_batch_time_ms=50000",
+                    "--numberOfWorkerHarnessThreads=1")
+                .setLocalRetryTimeoutMs(100)
+                .setInstructions(instructions)
+                .setStreamingGlobalConfig(
+                    StreamingGlobalConfig.builder()
+                        .setOperationalLimits(
+                            OperationalLimits.builder().setMaxWorkItemCommitBytes(1000).build())
+                        .build())
+                .build());
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 1"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key3\""
+            + "    sharding_key: 3"
+            + "    work_token: 3"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(3);
+
+    assertEquals(3, result.size());
+    assertTrue(result.containsKey(1L));
+    assertTrue(result.containsKey(2L));
+    assertTrue(result.containsKey(3L));
+    for (Windmill.WorkItemCommitRequest commitRequest : result.values()) {
+      assertFalse(commitRequest.getExceedsMaxWorkItemCommitBytes());
+    }
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(3, multiKeyCommits.size());
+    assertEquals(1, multiKeyCommits.get(0).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(1).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(2).getRequestsCount());
+    // 2 in initial batch (item 1 succeeds with 500 bytes, item 2 fails after accumulating 1000
+    // bytes) + 3 unbatched retries
+    assertEquals(5, FixedSizeBagCommitFn.SEEN_ELEMENTS.get());
+    expectedStreamingModeExecutionContextLogs.verifyWarn(
+        "Windmill Commit limit exceeded on a multi key bundle");
+
+    worker.stop();
+  }
+
+  @Test
+  public void testMultiKeyCommit_batchCommitSizeExceededUnBatchTruncates() throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
+
+    List<ParallelInstruction> instructions =
+        Arrays.asList(
+            makeSourceInstruction(kvCoder),
+            makeDoFnInstruction(new FixedSizeBagCommitFn(500), 0, kvCoder),
+            makeSinkInstruction(kvCoder, 1));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams(
+                    "--experiments=unstable_enable_multi_key_bundle,windmill_max_key_group_batch_time_ms=50000",
+                    "--numberOfWorkerHarnessThreads=1")
+                .setLocalRetryTimeoutMs(100)
+                .setInstructions(instructions)
+                .setStreamingGlobalConfig(
+                    StreamingGlobalConfig.builder()
+                        .setOperationalLimits(
+                            // All workitems exceed commit limits
+                            OperationalLimits.builder().setMaxWorkItemCommitBytes(400).build())
+                        .build())
+                .build());
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"key1\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 1"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key2\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"key3\""
+            + "    sharding_key: 3"
+            + "    work_token: 3"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(3);
+
+    assertEquals(3, result.size());
+    assertTrue(result.containsKey(1L));
+    assertTrue(result.containsKey(2L));
+    assertTrue(result.containsKey(3L));
+    for (Windmill.WorkItemCommitRequest commitRequest : result.values()) {
+      assertTrue(commitRequest.getExceedsMaxWorkItemCommitBytes());
+    }
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(3, multiKeyCommits.size());
+    assertEquals(1, multiKeyCommits.get(0).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(1).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(2).getRequestsCount());
+    // 1 in initial batch (fails after first item's bag write exceeds limit) + 3 unbatched retries
+    assertEquals(4, FixedSizeBagCommitFn.SEEN_ELEMENTS.get());
+    expectedStreamingModeExecutionContextLogs.verifyWarn(
+        "Windmill Commit limit exceeded on a multi key bundle");
+
+    worker.stop();
+  }
+
+  @Test
+  public void testMultiKeyCommit_batchCommitSizeExceededUnBatchFirstItemTruncates()
+      throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
+
+    List<ParallelInstruction> instructions =
+        Arrays.asList(
+            makeSourceInstruction(kvCoder),
+            makeDoFnInstruction(new LargeBagCommitFn(), 0, kvCoder),
+            makeSinkInstruction(kvCoder, 1));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams(
+                    "--experiments=unstable_enable_multi_key_bundle,windmill_max_key_group_batch_time_ms=50000",
+                    "--numberOfWorkerHarnessThreads=1")
+                .setLocalRetryTimeoutMs(100)
+                .setInstructions(instructions)
+                .setStreamingGlobalConfig(
+                    StreamingGlobalConfig.builder()
+                        .setOperationalLimits(
+                            OperationalLimits.builder().setMaxWorkItemCommitBytes(1000).build())
+                        .build())
+                .build());
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"large_key\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 1"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"small_key\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"small_key\""
+            + "    sharding_key: 3"
+            + "    work_token: 3"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(3);
+
+    assertEquals(3, result.size());
+    assertTrue(result.containsKey(1L));
+    assertTrue(result.containsKey(2L));
+    assertTrue(result.containsKey(3L));
+    assertTrue(result.get(1L).getExceedsMaxWorkItemCommitBytes());
+    assertFalse(result.get(2L).getExceedsMaxWorkItemCommitBytes());
+    assertFalse(result.get(3L).getExceedsMaxWorkItemCommitBytes());
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(3, multiKeyCommits.size());
+    assertEquals(1, multiKeyCommits.get(0).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(1).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(2).getRequestsCount());
+    // 1 in initial batch (fails after first item's bag write exceeds limit) + 3 unbatched retries
+    assertEquals(4, LargeBagCommitFn.SEEN_ELEMENTS.get());
+
+    expectedStreamingModeExecutionContextLogs.verifyWarn(
+        "Windmill Commit limit exceeded on a multi key bundle");
+
+    worker.stop();
+  }
+
+  @Test
+  public void testMultiKeyCommit_batchCommitSizeExceededUnBatchSecondItemTruncates()
+      throws Exception {
+    if (!streamingEngine) {
+      return;
+    }
+    KvCoder<String, String> kvCoder = KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of());
+
+    List<ParallelInstruction> instructions =
+        Arrays.asList(
+            makeSourceInstruction(kvCoder),
+            makeDoFnInstruction(new LargeBagCommitFn(), 0, kvCoder),
+            makeSinkInstruction(kvCoder, 1));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams(
+                    "--experiments=unstable_enable_multi_key_bundle,windmill_max_key_group_batch_time_ms=50000",
+                    "--numberOfWorkerHarnessThreads=1")
+                .setLocalRetryTimeoutMs(100)
+                .setInstructions(instructions)
+                .setStreamingGlobalConfig(
+                    StreamingGlobalConfig.builder()
+                        .setOperationalLimits(
+                            OperationalLimits.builder().setMaxWorkItemCommitBytes(1000).build())
+                        .build())
+                .build());
+    worker.start();
+
+    String batchInputText =
+        "work {"
+            + "  computation_id: \""
+            + DEFAULT_COMPUTATION_ID
+            + "\""
+            + "  input_data_watermark: 0"
+            + "  work {"
+            + "    key: \"small_key\""
+            + "    sharding_key: 1"
+            + "    work_token: 1"
+            + "    cache_token: 1"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data1\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"large_key\""
+            + "    sharding_key: 2"
+            + "    work_token: 2"
+            + "    cache_token: 2"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data2\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "  work {"
+            + "    key: \"small_key\""
+            + "    sharding_key: 3"
+            + "    work_token: 3"
+            + "    cache_token: 3"
+            + "    key_group { high: 0 low: 1 }"
+            + "    message_bundles {"
+            + "      source_computation_id: \""
+            + DEFAULT_SOURCE_COMPUTATION_ID
+            + "\""
+            + "      messages {"
+            + "        timestamp: 0"
+            + "        data: \"data3\""
+            + "      }"
+            + "    }"
+            + "  }"
+            + "}";
+    Windmill.GetWorkResponse batchInput =
+        buildInput(
+            batchInputText,
+            CoderUtils.encodeToByteArray(
+                CollectionCoder.of(IntervalWindow.getCoder()),
+                Collections.singletonList(DEFAULT_WINDOW)));
+
+    server.whenGetWorkCalled().thenReturn(batchInput);
+
+    Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(3);
+
+    assertEquals(3, result.size());
+    assertTrue(result.containsKey(1L));
+    assertTrue(result.containsKey(2L));
+    assertTrue(result.containsKey(3L));
+    assertFalse(result.get(1L).getExceedsMaxWorkItemCommitBytes());
+    assertTrue(result.get(2L).getExceedsMaxWorkItemCommitBytes());
+    assertFalse(result.get(3L).getExceedsMaxWorkItemCommitBytes());
+
+    List<Windmill.MultiKeyWorkItemCommitRequest> multiKeyCommits =
+        server.getMultiKeyCommitsReceived();
+    assertEquals(3, multiKeyCommits.size());
+    assertEquals(1, multiKeyCommits.get(0).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(1).getRequestsCount());
+    assertEquals(1, multiKeyCommits.get(2).getRequestsCount());
+    // 2 in initial batch (item 1 succeeds, fails after item 2's bag write exceeds limit) + 3
+    // unbatched retries
+    assertEquals(5, LargeBagCommitFn.SEEN_ELEMENTS.get());
+
+    expectedStreamingModeExecutionContextLogs.verifyWarn(
+        "Windmill Commit limit exceeded on a multi key bundle");
+
+    worker.stop();
+  }
+
   static class BlockingFn extends DoFn<String, String> implements TestRule {
 
     public static AtomicReference<CountDownLatch> blocker =
@@ -4837,8 +6098,26 @@ public class StreamingDataflowWorkerTest {
     }
   }
 
-  static class LargeCommitFn extends DoFn<KV<String, String>, KV<String, String>> {
+  static class BlockingKvDoFn extends DoFn<KV<String, String>, KV<String, String>> {
+    public static final AtomicReference<CountDownLatch> blocker =
+        new AtomicReference<>(new CountDownLatch(1));
+    public static final AtomicReference<Semaphore> counter =
+        new AtomicReference<>(new Semaphore(0));
 
+    @ProcessElement
+    public void processElement(ProcessContext c) throws InterruptedException {
+      counter.get().release();
+      blocker.get().await();
+      c.output(c.element());
+    }
+
+    public static void reset() {
+      blocker.set(new CountDownLatch(1));
+      counter.set(new Semaphore(0));
+    }
+  }
+
+  static class LargeCommitFn extends DoFn<KV<String, String>, KV<String, String>> {
     @ProcessElement
     public void processElement(ProcessContext c) {
       if (c.element().getKey().equals("large_key")) {
@@ -4849,6 +6128,58 @@ public class StreamingDataflowWorkerTest {
         c.output(KV.of(c.element().getKey(), s.toString()));
       } else {
         c.output(c.element());
+      }
+    }
+  }
+
+  static class LargeBagCommitFn extends DoFn<KV<String, String>, KV<String, String>> {
+    @StateId("bag")
+    private final StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
+
+    public static AtomicInteger SEEN_ELEMENTS = new AtomicInteger();
+
+    @ProcessElement
+    public void processElement(ProcessContext c, @StateId("bag") BagState<String> bag) {
+      SEEN_ELEMENTS.incrementAndGet();
+      if (c.element().getKey().equals("large_key")) {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < 100; ++i) {
+          s.append("large_commit");
+        }
+        bag.add(s.toString());
+      } else {
+        bag.add(c.element().getValue());
+      }
+    }
+  }
+
+  static class FixedSizeBagCommitFn extends DoFn<KV<String, String>, KV<String, String>> {
+    @StateId("bag")
+    private final StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
+
+    private final int size;
+    public static AtomicInteger SEEN_ELEMENTS = new AtomicInteger();
+    private List<String> bundleElements = new ArrayList<>();
+
+    FixedSizeBagCommitFn(int size) {
+      this.size = size;
+    }
+
+    @StartBundle
+    public void startBundle() {
+      bundleElements = new ArrayList<>();
+    }
+
+    @ProcessElement
+    public void processElement(ProcessContext c, @StateId("bag") BagState<String> bag) {
+      SEEN_ELEMENTS.incrementAndGet();
+      StringBuilder s = new StringBuilder();
+      for (int i = 0; i < size; ++i) {
+        s.append("a");
+      }
+      bundleElements.add(s.toString());
+      for (String elem : bundleElements) {
+        bag.add(elem);
       }
     }
   }
@@ -5216,14 +6547,59 @@ public class StreamingDataflowWorkerTest {
     private final Function<GetDataRequest, GetDataResponse> responder;
     private final Map<Long, EnumMap<LatencyAttribution.State, Duration>> totalDurations =
         new HashMap<>();
+    private final Map<Long, EnumMap<LatencyAttribution.State, Integer>> updateCounts =
+        new HashMap<>();
 
     ActiveWorkRefreshSink(Function<GetDataRequest, GetDataResponse> responder) {
       this.responder = responder;
     }
 
-    Duration getLatencyAttributionDuration(long workToken, LatencyAttribution.State state) {
+    synchronized Duration getLatencyAttributionDuration(
+        long workToken, LatencyAttribution.State state) {
       EnumMap<LatencyAttribution.State, Duration> durations = totalDurations.get(workToken);
       return durations == null ? Duration.ZERO : durations.getOrDefault(state, Duration.ZERO);
+    }
+
+    synchronized int getUpdateCount(long workToken, LatencyAttribution.State state) {
+      EnumMap<LatencyAttribution.State, Integer> counts = updateCounts.get(workToken);
+      return counts == null ? 0 : counts.getOrDefault(state, 0);
+    }
+
+    synchronized Duration awaitIncreasingDurations(
+        long workToken, LatencyAttribution.State state, int minUpdates) {
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      try {
+        while (getUpdateCount(workToken, state) < minUpdates) {
+          long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          if (remainingMillis <= 0) {
+            break;
+          }
+          wait(remainingMillis);
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeException(e);
+      }
+      return getLatencyAttributionDuration(workToken, state);
+    }
+
+    // Track the max duration per (workToken, state) and count strictly increasing non-zero
+    // updates so tests can verify multiple heartbeats advance latency attribution.
+    private void recordLatencyAttributions(long workToken, List<LatencyAttribution> attributions) {
+      EnumMap<LatencyAttribution.State, Duration> durations =
+          totalDurations.computeIfAbsent(
+              workToken, unused -> new EnumMap<>(LatencyAttribution.State.class));
+      for (LatencyAttribution la : attributions) {
+        Duration cur = Duration.millis(la.getTotalDurationMillis());
+        Duration prev = durations.getOrDefault(la.getState(), Duration.ZERO);
+        if (!cur.isLongerThan(prev)) {
+          continue;
+        }
+        durations.put(la.getState(), cur);
+        updateCounts
+            .computeIfAbsent(workToken, unused -> new EnumMap<>(LatencyAttribution.State.class))
+            .merge(la.getState(), 1, Integer::sum);
+      }
     }
 
     boolean isActiveWorkRefresh(GetDataRequest request) {
@@ -5252,34 +6628,21 @@ public class StreamingDataflowWorkerTest {
       if (!isActiveWorkRefresh(request)) {
         return responder.apply(request);
       }
-      for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
-        for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
-          for (LatencyAttribution la : keyedRequest.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    keyedRequest.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+      synchronized (this) {
+        for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
+          for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
+            recordLatencyAttributions(
+                keyedRequest.getWorkToken(), keyedRequest.getLatencyAttributionList());
           }
         }
-      }
-      for (ComputationHeartbeatRequest heartbeatRequest :
-          request.getComputationHeartbeatRequestList()) {
-        for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
-          for (LatencyAttribution la : heartbeat.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    heartbeat.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+        for (ComputationHeartbeatRequest heartbeatRequest :
+            request.getComputationHeartbeatRequestList()) {
+          for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
+            recordLatencyAttributions(
+                heartbeat.getWorkToken(), heartbeat.getLatencyAttributionList());
           }
         }
+        notifyAll();
       }
       return emptyDataResponder(request);
     }
@@ -5313,6 +6676,35 @@ public class StreamingDataflowWorkerTest {
       char[] chars = new char[inflatedSize];
       Arrays.fill(chars, ' ');
       c.output(new String(chars));
+    }
+  }
+
+  static class ConfigurableMultiKeyDoFn extends DoFn<KV<String, String>, KV<String, String>> {
+    private final Map<String, List<String>> processOutputs;
+    private final List<KV<String, String>> finishBundleOutputs;
+
+    ConfigurableMultiKeyDoFn(
+        Map<String, List<String>> processOutputs, List<KV<String, String>> finishBundleOutputs) {
+      this.processOutputs = processOutputs;
+      this.finishBundleOutputs = finishBundleOutputs;
+    }
+
+    @ProcessElement
+    public void processElement(ProcessContext c) {
+      String key = c.element().getKey();
+      List<String> outputs = processOutputs.get(key);
+      if (outputs != null) {
+        for (String output : outputs) {
+          c.output(KV.of(key, output));
+        }
+      }
+    }
+
+    @FinishBundle
+    public void finishBundle(FinishBundleContext c) {
+      for (KV<String, String> output : finishBundleOutputs) {
+        c.output(output, new Instant(0), DEFAULT_WINDOW);
+      }
     }
   }
 

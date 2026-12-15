@@ -23,6 +23,9 @@ import static org.junit.Assert.assertNotEquals;
 
 import com.google.auto.value.AutoValue;
 import com.google.bigtable.v2.Mutation;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.Serializable;
@@ -44,16 +47,13 @@ import org.apache.beam.sdk.testing.TestPipelineOptions;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 
 /**
- * BigTableIO performance tests.
+ * BigtableIO performance tests.
  *
  * <p>Example trigger command for all tests: "mvn test -pl it/google-cloud-platform -am
  * -Dtest=BigTableIOLT \ -Dproject=[gcpProject] -DartifactBucket=[temp bucket]
@@ -248,7 +248,7 @@ public class BigTableIOLT extends IOLoadTestBase {
     abstract Builder toBuilder();
   }
 
-  /** Maps long number to the BigTable format record. */
+  /** Maps long number to the Bigtable format record. */
   private static class MapToBigTableFormat extends DoFn<Long, KV<ByteString, Iterable<Mutation>>>
       implements Serializable {
 

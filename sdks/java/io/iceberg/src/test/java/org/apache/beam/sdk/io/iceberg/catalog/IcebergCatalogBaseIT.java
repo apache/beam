@@ -33,6 +33,9 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.api.services.storage.model.StorageObject;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.LocalDateTime;
@@ -55,10 +58,14 @@ import org.apache.beam.sdk.extensions.gcp.options.GcpOptions;
 import org.apache.beam.sdk.extensions.gcp.options.GcsOptions;
 import org.apache.beam.sdk.extensions.gcp.util.GcsUtil;
 import org.apache.beam.sdk.extensions.gcp.util.gcsfs.GcsPath;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.Method;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -79,15 +86,11 @@ import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.CombinedScanTask;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
-import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -101,7 +104,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.data.GenericAppenderFactory;
+import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
@@ -112,6 +115,8 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.encryption.InputFilesDecryptor;
+import org.apache.iceberg.exceptions.ForbiddenException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileIO;
@@ -120,6 +125,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.PartitionUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -127,6 +133,7 @@ import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.joda.time.LocalDate;
 import org.joda.time.LocalTime;
+import org.joda.time.ReadableInstant;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -169,17 +176,43 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
 
   public abstract String type();
 
+  /**
+   * Catalogs whose tables are also queryable with BigQuery return the BigQuery table reference for
+   * the given Iceberg table id: either the 4-part {@code project.catalog.namespace.table} form for
+   * Lakehouse runtime catalog (Iceberg REST) tables, or the 3-part {@code project.dataset.table}
+   * form for the BigQuery metastore federation, where namespaces surface as datasets. Returning
+   * null (the default) disables the cross-engine read checks in {@link #testReadWithBigQueryIO()}.
+   */
+  public @Nullable String bigQueryTableSpec(String tableId) {
+    return null;
+  }
+
   public void catalogSetup() {
     ((SupportsNamespaces) catalog).createNamespace(Namespace.of(namespace()));
   }
 
   public void catalogCleanup(List<Namespace> namespaces) throws IOException {
     for (Namespace namespace : namespaces) {
-      for (TableIdentifier identifier : catalog.listTables(namespace)) {
-        catalog.dropTable(identifier);
-      }
-      if (catalog instanceof SupportsNamespaces) {
-        ((SupportsNamespaces) catalog).dropNamespace(namespace);
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+          for (TableIdentifier identifier : catalog.listTables(namespace)) {
+            catalog.dropTable(identifier);
+          }
+          if (catalog instanceof SupportsNamespaces) {
+            ((SupportsNamespaces) catalog).dropNamespace(namespace);
+          }
+          break;
+        } catch (ForbiddenException e) {
+          if (attempt == 3) {
+            throw e;
+          }
+          try {
+            Thread.sleep(SETUP_TEARDOWN_SLEEP_MS * attempt);
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting to retry catalog cleanup", ie);
+          }
+        }
       }
     }
   }
@@ -207,6 +240,7 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
   @Before
   public void setUp() throws Exception {
     OPTIONS.as(DirectOptions.class).setTargetParallelism(1);
+    pipeline.getOptions().as(DirectOptions.class).setTargetParallelism(1);
     warehouse = warehouse(getClass());
     namespacesToCleanup.add(namespace());
     catalog = createCatalog();
@@ -223,15 +257,14 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     try {
       GcsUtil gcsUtil = OPTIONS.as(GcsOptions.class).getGcsUtil();
       GcsPath path = GcsPath.fromUri(warehouse);
+      // The warehouse may be a bare bucket (no object path), where getFileName() throws.
+      String prefix =
+          path.getObject().isEmpty()
+              ? getClass().getSimpleName()
+              : getClass().getSimpleName() + "/" + path.getFileName();
 
-      @Nullable
-      List<StorageObject> objects =
-          gcsUtil
-              .listObjects(
-                  path.getBucket(),
-                  getClass().getSimpleName() + "/" + path.getFileName().toString(),
-                  null)
-              .getItems();
+      @Nullable List<StorageObject> objects =
+          gcsUtil.listObjects(path.getBucket(), prefix, null).getItems();
 
       // sometimes a catalog's cleanup will take care of all the files.
       // If any files are left though, manually delete them with GCS utils
@@ -418,7 +451,7 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     }
   }
 
-  private List<Record> readRecords(Table table) throws IOException {
+  protected List<Record> readRecords(Table table) throws IOException {
     org.apache.iceberg.Schema tableSchema = table.schema();
     TableScan tableScan = table.newScan().project(tableSchema);
     List<Record> writtenRecords = new ArrayList<>();
@@ -738,6 +771,250 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
         containsInAnyOrder(expectedRows.stream().map(RECORD_FUNC::apply).toArray()));
   }
 
+  /**
+   * Cross-engine consistency: rows written through the Iceberg catalog must be readable with
+   * BigQueryIO's Storage Read API using the catalog's BigQuery table reference (see {@link
+   * #bigQueryTableSpec(String)}). Exercises the full read, server-side projection + filtering
+   * push-down, and a query read with the reference embedded in SQL.
+   *
+   * <p>Rows are compared on a projection of fields whose types survive the Iceberg-to-BigQuery
+   * mapping losslessly; BigQuery widens e.g. {@code int32} to {@code INT64}, so whole-row equality
+   * against the Iceberg schema does not hold by design.
+   */
+  @Test
+  public void testReadWithBigQueryIO() throws Exception {
+    String tableSpec = bigQueryTableSpec(tableId());
+    assumeTrue("Catalog does not surface its tables in BigQuery", tableSpec != null);
+    Table table = catalog.createTable(TableIdentifier.parse(tableId()), ICEBERG_SCHEMA);
+    List<Row> expectedRows = populateTable(table);
+    int intCutoff = numRecords() / 2;
+
+    List<String> expectedFull =
+        expectedRows.stream()
+            .map(
+                r ->
+                    canonical(
+                        r.getString("str"),
+                        r.getInt64("modulo_5"),
+                        r.getBoolean("bool_field"),
+                        r.getInt32("int_field")))
+            .collect(Collectors.toList());
+    List<String> expectedFiltered =
+        expectedRows.stream()
+            .filter(r -> checkStateNotNull(r.getInt32("int_field")) < intCutoff)
+            .map(r -> canonical(r.getString("str"), r.getInt32("int_field")))
+            .collect(Collectors.toList());
+
+    PCollection<String> fullRead =
+        pipeline
+            .apply(
+                "BQ direct read",
+                BigQueryIO.readTableRows().from(tableSpec).withMethod(Method.DIRECT_READ))
+            .apply(
+                "canonicalize full",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(
+                        tr ->
+                            canonical(
+                                tr.get("str"),
+                                tr.get("modulo_5"),
+                                tr.get("bool_field"),
+                                tr.get("int_field"))));
+    PAssert.that(fullRead).containsInAnyOrder(expectedFull);
+
+    PCollection<String> pushdownRead =
+        pipeline
+            .apply(
+                "BQ pushdown read",
+                BigQueryIO.readTableRows()
+                    .from(tableSpec)
+                    .withMethod(Method.DIRECT_READ)
+                    .withSelectedFields(Arrays.asList("str", "int_field"))
+                    .withRowRestriction("int_field < " + intCutoff))
+            .apply(
+                "canonicalize pushdown",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(tr -> canonical(tr.get("str"), tr.get("int_field"))));
+    PAssert.that(pushdownRead).containsInAnyOrder(expectedFiltered);
+
+    PCollection<String> queryRead =
+        pipeline
+            .apply(
+                "BQ query read",
+                BigQueryIO.readTableRows()
+                    .fromQuery(
+                        String.format(
+                            "SELECT str, int_field FROM `%s` WHERE int_field < %d",
+                            tableSpec, intCutoff))
+                    .usingStandardSql()
+                    .withMethod(Method.DIRECT_READ))
+            .apply(
+                "canonicalize query",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(tr -> canonical(tr.get("str"), tr.get("int_field"))));
+    PAssert.that(queryRead).containsInAnyOrder(expectedFiltered);
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * String canonicalization for cross-engine row comparison: {@code String.valueOf} normalizes
+   * representation differences (e.g. {@code Long} vs {@code Integer} vs numeric strings in {@code
+   * TableRow}).
+   */
+  private static String canonical(Object... values) {
+    StringBuilder sb = new StringBuilder();
+    for (Object value : values) {
+      sb.append(String.valueOf(normalize(value))).append('|');
+    }
+    return sb.toString();
+  }
+
+  /**
+   * Normalizes representation differences that are inherent to the Iceberg-to-BigQuery type mapping
+   * so that values compare equal across engines: BigQuery widens {@code float32} to {@code
+   * FLOAT64}, and the schema'd Beam Row conversion used by the Managed BigQuery read maps TIMESTAMP
+   * to Beam's DATETIME field type, a millisecond Joda instant, while the Iceberg-side rows carry
+   * microsecond {@code java.time.Instant}s. (Plain {@code readTableRows()} is not affected: its
+   * {@code TableRow} values are strings with full microsecond precision.)
+   */
+  private static Object normalize(Object value) {
+    if (value instanceof Float) {
+      return ((Float) value).doubleValue();
+    }
+    if (value instanceof java.time.Instant) {
+      return ((java.time.Instant) value).toEpochMilli();
+    }
+    if (value instanceof ReadableInstant) {
+      return ((ReadableInstant) value).getMillis();
+    }
+    return value;
+  }
+
+  /**
+   * Full-schema canonicalization for the type-fidelity check. Works on both the Iceberg-side
+   * expected rows and the BigQuery-lens rows returned by the Managed BigQuery read; {@link
+   * #normalize(Object)} absorbs the documented type widenings.
+   */
+  private static String fidelityCanonical(Row row) {
+    Row nested = checkStateNotNull(row.getRow("row"));
+    @Nullable Row nullableNested = row.getRow("nullable_row");
+    return canonical(
+        row.getValue("str"),
+        row.getValue("char"),
+        row.getValue("modulo_5"),
+        row.getValue("bool_field"),
+        row.getValue("int_field"),
+        nestedCanonical(nested),
+        (Object) row.getValue("arr_long"),
+        nullableNested == null ? "null" : nestedCanonical(nullableNested),
+        row.getValue("nullable_long"),
+        row.getValue("datetime_tz"),
+        row.getValue("datetime"),
+        row.getValue("date"),
+        row.getValue("time"));
+  }
+
+  private static String nestedCanonical(Row nested) {
+    Row doubly = checkStateNotNull(nested.getRow("nested_row"));
+    return canonical(
+        nested.getValue("nested_str"),
+        doubly.getValue("doubly_nested_str"),
+        doubly.getValue("doubly_nested_float"),
+        nested.getValue("nested_int"),
+        nested.getValue("nested_float"));
+  }
+
+  /**
+   * Type fidelity across the Iceberg-to-BigQuery read: every field of {@link #BEAM_SCHEMA}
+   * (including timestamps, datetime/date/time, arrays, and nullable nested rows) must survive the
+   * round trip with its value intact, modulo the documented widenings handled by {@link
+   * #normalize(Object)}.
+   */
+  @Test
+  public void testReadWithBigQueryIOTypeFidelity() throws Exception {
+    String tableSpec = bigQueryTableSpec(tableId());
+    assumeTrue("Catalog does not surface its tables in BigQuery", tableSpec != null);
+    Table table = catalog.createTable(TableIdentifier.parse(tableId()), ICEBERG_SCHEMA);
+    List<Row> expectedRows = populateTable(table);
+    List<String> expected =
+        expectedRows.stream()
+            .map(IcebergCatalogBaseIT::fidelityCanonical)
+            .collect(Collectors.toList());
+
+    PCollection<String> actual =
+        pipeline
+            .apply(
+                "BQ managed read",
+                Managed.read(Managed.BIGQUERY).withConfig(ImmutableMap.of("table", tableSpec)))
+            .getSinglePCollection()
+            .apply(
+                "fidelity canonicalize",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(IcebergCatalogBaseIT::fidelityCanonical));
+    PAssert.that(actual).containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * Merge-on-read: BigQuery reads must apply Iceberg v2 row-level delete files. Writes an
+   * equality-delete file with the Iceberg API (as an external engine would), commits it as a row
+   * delta, and asserts the deleted rows are absent from the BigQueryIO read.
+   */
+  @Test
+  public void testReadWithBigQueryIOAfterRowLevelDeletes() throws Exception {
+    String tableSpec = bigQueryTableSpec(tableId());
+    assumeTrue("Catalog does not surface its tables in BigQuery", tableSpec != null);
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            ICEBERG_SCHEMA,
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of("format-version", "2"));
+    List<Row> expectedRows = populateTable(table);
+    int deleteBelow = numRecords() / 2;
+
+    org.apache.iceberg.Schema deleteRowSchema = ICEBERG_SCHEMA.select("int_field");
+    OutputFile deleteOutputFile;
+    try (FileIO io = table.io()) {
+      deleteOutputFile = io.newOutputFile(table.location() + "/deletes-" + UUID.randomUUID());
+    }
+    EqualityDeleteWriter<Record> deleteWriter =
+        Parquet.writeDeletes(deleteOutputFile)
+            .createWriterFunc(GenericParquetWriter::create)
+            .overwrite()
+            .rowSchema(deleteRowSchema)
+            .withSpec(PartitionSpec.unpartitioned())
+            .equalityFieldIds(ICEBERG_SCHEMA.findField("int_field").fieldId())
+            .buildEqualityWriter();
+    try (EqualityDeleteWriter<Record> closingWriter = deleteWriter) {
+      for (int i = 0; i < deleteBelow; i++) {
+        GenericRecord deleteRecord = GenericRecord.create(deleteRowSchema);
+        deleteRecord.setField("int_field", i);
+        closingWriter.write(deleteRecord);
+      }
+    }
+    table.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).commit();
+
+    List<String> expectedRemaining =
+        expectedRows.stream()
+            .filter(r -> checkStateNotNull(r.getInt32("int_field")) >= deleteBelow)
+            .map(r -> canonical(r.getString("str"), r.getInt32("int_field")))
+            .collect(Collectors.toList());
+
+    PCollection<String> afterDeletes =
+        pipeline
+            .apply(
+                "BQ read after deletes",
+                BigQueryIO.readTableRows().from(tableSpec).withMethod(Method.DIRECT_READ))
+            .apply(
+                "canonicalize after deletes",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(tr -> canonical(tr.get("str"), tr.get("int_field"))));
+    PAssert.that(afterDeletes).containsInAnyOrder(expectedRemaining);
+    pipeline.run().waitUntilFinish();
+  }
+
   @Test
   public void testWriteReadWithFilter() throws IOException {
     Table table = catalog.createTable(TableIdentifier.parse(tableId()), ICEBERG_SCHEMA);
@@ -764,6 +1041,121 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     assertThat(
         returnedRecords,
         containsInAnyOrder(expectedRows.stream().map(RECORD_FUNC::apply).toArray()));
+  }
+
+  /** An Iceberg v3 unknown column reads as nulls, and a write creates one in a new table. */
+  @Test
+  public void testWriteReadUnknownColumns() throws IOException {
+    // Hive can't create unknown columns.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema nullSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addNullableField("always_null", Schema.FieldType.logicalType(new NullType()))
+            .build();
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(i -> Row.withSchema(nullSchema).addValues(i, null).build())
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "always_null", Types.UnknownType.get())),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "unknown.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    PCollection<Row> read =
+        pipeline
+            .apply("read", Managed.read(ICEBERG).withConfig(managedIcebergConfig(tableId())))
+            .getSinglePCollection();
+    assertEquals(nullSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.UnknownType.get(), written.schema().findType("always_null"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
+  }
+
+  /**
+   * Iceberg v3 nanosecond timestamps keep all nine digits through a filtered read and a write that
+   * creates the destination table. The values sit 1 ns apart, so the filter only works if it
+   * compares nanoseconds.
+   */
+  @Test
+  public void testWriteReadNanosTimestamps() throws IOException {
+    // Hive can't create timestamp_ns columns, and Google lists them as unsupported in BigQuery
+    // and Lakehouse.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema nanosSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addLogicalTypeField("datetime_tz_ns", Timestamp.NANOS)
+            .addLogicalTypeField("datetime_ns", DateTime.NANOS)
+            .build();
+    java.time.Instant instant = java.time.Instant.parse("2025-01-01T00:00:00.123456789Z");
+    LocalDateTime dateTime = LocalDateTime.parse("2025-01-01T00:00:00.123456789");
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(
+                i ->
+                    Row.withSchema(nanosSchema)
+                        .addValues(i, instant.plusNanos(i), dateTime.plusNanos(i))
+                        .build())
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            beamSchemaToIcebergSchema(nanosSchema),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "nanos.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    Map<String, Object> readConfig = new HashMap<>(managedIcebergConfig(tableId()));
+    readConfig.put("filter", "\"datetime_tz_ns\" > '2025-01-01T00:00:00.123456793'");
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    writeConfig.put("partition_fields", Arrays.asList("hour(datetime_tz_ns)"));
+
+    PCollection<Row> read =
+        pipeline.apply("read", Managed.read(ICEBERG).withConfig(readConfig)).getSinglePCollection();
+    assertEquals(nanosSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.TimestampNanoType.withZone(), written.schema().findType("datetime_tz_ns"));
+    assertEquals(Types.TimestampNanoType.withoutZone(), written.schema().findType("datetime_ns"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
+                .filter(row -> checkStateNotNull(row.getInt64("id")) > 4)
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
   }
 
   @Test
@@ -1292,15 +1684,18 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
   private DeleteFile writeCdcEqualityDelete(Table table, String filename, long id)
       throws IOException {
     org.apache.iceberg.Schema deleteSchema = table.schema().select("id");
-    GenericAppenderFactory appenderFactory =
-        new GenericAppenderFactory(table.schema(), table.spec(), new int[] {1}, deleteSchema, null);
+    GenericFileWriterFactory appenderFactory =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(new int[] {1})
+            .equalityDeleteRowSchema(deleteSchema)
+            .build();
     EqualityDeleteWriter<Record> writer =
-        appenderFactory.newEqDeleteWriter(
+        appenderFactory.newEqualityDeleteWriter(
             EncryptedFiles.plainAsEncryptedOutput(
                 table
                     .io()
                     .newOutputFile(table.location() + "/" + UUID.randomUUID() + "-" + filename)),
-            FileFormat.PARQUET,
+            table.spec(),
             null);
 
     try (writer) {
@@ -1312,15 +1707,14 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
 
   private DeleteFile writeCdcPositionDelete(
       Table table, String filename, DataFile dataFile, long... positions) throws IOException {
-    GenericAppenderFactory appenderFactory =
-        new GenericAppenderFactory(table.schema(), table.spec());
+    GenericFileWriterFactory appenderFactory = new GenericFileWriterFactory.Builder(table).build();
     PositionDeleteWriter<Record> writer =
-        appenderFactory.newPosDeleteWriter(
+        appenderFactory.newPositionDeleteWriter(
             EncryptedFiles.plainAsEncryptedOutput(
                 table
                     .io()
                     .newOutputFile(table.location() + "/" + UUID.randomUUID() + "-" + filename)),
-            FileFormat.PARQUET,
+            table.spec(),
             null);
 
     try (writer) {

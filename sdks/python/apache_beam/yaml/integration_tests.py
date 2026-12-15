@@ -21,6 +21,7 @@ import contextlib
 import copy
 import glob
 import itertools
+import json
 import logging
 import os
 import random
@@ -28,7 +29,6 @@ import secrets
 import shutil
 import sqlite3
 import string
-import struct
 import tempfile
 import time
 import unittest
@@ -37,48 +37,26 @@ from datetime import datetime
 from datetime import timezone
 
 import mock
-import requests
-
-from apache_beam.coders import Coder
-from apache_beam.coders.coder_impl import CoderImpl
-
-
-class BigEndianIntegerCoderImpl(CoderImpl):
-  """Coder implementation for big-endian integers used in cross-language tests.
-
-  This is needed because Java's BigEndianIntegerCoder falls back to the generic
-  'beam:coders:javasdk:0.1' URN when used in cross-language pipelines, and
-  Python's FnApiRunner needs to know how to decode it.
-  """
-  def encode_to_stream(self, value, stream, nested):
-    stream.write(struct.pack('>i', value))
-
-  def decode_from_stream(self, stream, nested):
-    return struct.unpack('>i', stream.read(4))[0]
-
-
-class BigEndianIntegerCoder(Coder):
-  def get_impl(self):
-    return BigEndianIntegerCoderImpl()
-
-
-# Register the coder with the fallback URN used by the Java SDK for this coder.
-# This allows the Python FnApiRunner to handle data sharded by Java transforms
-# using BigEndianIntegerCoder in integration tests.
-Coder.register_urn(
-    'beam:coders:javasdk:0.1',
-    None, lambda payload, components, context: BigEndianIntegerCoder())
-
 import psycopg2
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytds
+import requests
 import sqlalchemy
 import yaml
 from apitools.base.py.exceptions import HttpError
 from google.cloud import pubsub_v1
 from google.cloud.bigtable import client
 from google.cloud.bigtable_admin_v2.types import instance
+
+try:
+  from google.cloud import firestore
+except ImportError:
+  firestore = None
+try:
+  from google.cloud import secretmanager
+except ImportError:
+  secretmanager = None
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.waiting_utils import wait_for_logs
 from testcontainers.google import PubSubContainer
@@ -91,10 +69,13 @@ from testcontainers.postgres import PostgresContainer
 import apache_beam as beam
 from apache_beam.io import filesystems
 from apache_beam.io.gcp.bigquery_tools import BigQueryWrapper
+from apache_beam.io.gcp.bigquery_tools import get_table_schema_from_string
 from apache_beam.io.gcp.internal.clients import bigquery
 from apache_beam.io.gcp.spanner_wrapper import SpannerWrapper
+from apache_beam.options.pipeline_options import GoogleCloudOptions
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.utils import python_callable
+from apache_beam.utils import retry
 from apache_beam.yaml import yaml_provider
 from apache_beam.yaml import yaml_transform
 from apache_beam.yaml.conftest import yaml_test_files_dir
@@ -160,13 +141,104 @@ def temp_spanner_table(project, prefix='temp_spanner_db_'):
 
 
 @contextlib.contextmanager
-def temp_bigquery_table(project, prefix='yaml_bq_it_'):
+def temp_firestore_collection(
+    project='apache-beam-testing',
+    database='firestoredb',
+    prefix='yaml_firestore_it_'):
+  """Context manager for an isolated Firestore collection used in YAML ITs.
+
+  Uses the shared Beam test project and the ``firestoredb`` database, matching
+  the Java Firestore integration tests.
+
+  Args:
+    project (str): GCP project id.
+    database (str): Firestore database id.
+    prefix (str): Prefix for the temporary collection name.
+
+  Yields:
+    dict: Keys ``PROJECT``, ``DATABASE``, and ``COLLECTION``.
+  """
+  if firestore is None:
+    raise RuntimeError("google-cloud-firestore is not installed.")
+
+  client = firestore.Client(project=project, database=database)
+  collection_id = f'{prefix}{uuid.uuid4().hex}'
+  logging.info(
+      'Using Firestore collection %s in project %s database %s',
+      collection_id,
+      project,
+      database)
+  try:
+    yield {
+        'PROJECT': project,
+        'DATABASE': database,
+        'COLLECTION': collection_id,
+    }
+  finally:
+    logging.info('Deleting documents in Firestore collection %s', collection_id)
+    collection_ref = client.collection(collection_id)
+    batch = client.batch()
+    pending = 0
+    for doc in collection_ref.stream():
+      batch.delete(doc.reference)
+      pending += 1
+      if pending >= 400:
+        batch.commit()
+        batch = client.batch()
+        pending = 0
+    if pending:
+      batch.commit()
+
+
+class AssertBigQueryQueryEqual(beam.PTransform):
+  """Asserts that a BigQuery SQL query returns exactly the expected rows.
+
+  Used by CDC YAML ITs: Storage Read (ReadFromBigQuery table:) does not see
+  unapplied CDC UPSERTs, while a query job applies them (same approach as
+  xlang_bigqueryio_it_test.BigqueryFullResultMatcher).
+  """
+  def __init__(self, project, query, expected):
+    self._project = project
+    self._query = query
+    self._expected = expected
+
+  def expand(self, pcoll):
+    project = self._project
+    query = self._query
+    expected = [dict(row) for row in self._expected]
+
+    def _verify(_):
+      # Local import: google-cloud-bigquery is a gcp_test extra.
+      from google.cloud import bigquery as gcbq
+      client = gcbq.Client(project=project)
+      actual = [dict(row.items()) for row in client.query(query).result()]
+
+      # Compare as sorted JSON for stable, type-tolerant equality.
+      def _key(row):
+        return json.dumps(row, sort_keys=True, default=str)
+
+      if sorted(actual, key=_key) != sorted(expected, key=_key):
+        raise AssertionError(
+            'BigQuery query %r returned %r, expected %r' %
+            (query, actual, expected))
+      return _
+
+    return pcoll | beam.Map(_verify)
+
+
+@contextlib.contextmanager
+def temp_bigquery_table(
+    project,
+    prefix='yaml_bq_it_',
+    use_colon_table_spec=False,
+    table_schema=None,
+    primary_key=None):
   """Context manager to create and clean up a temporary BigQuery dataset.
 
   Creates a unique temporary BigQuery dataset within the specified project.
   It yields a placeholder table name string within that dataset (e.g.,
   'project.dataset_id.tmp_table'). The actual table is expected to be
-  created by the test using this context.
+  created by the test using this context, unless ``table_schema`` is set.
 
   Upon exiting the context, the temporary dataset and all its contents
   (including any tables created within it) are deleted.
@@ -175,21 +247,64 @@ def temp_bigquery_table(project, prefix='yaml_bq_it_'):
     project (str): The Google Cloud project ID.
     prefix (str): A prefix to use for the temporary dataset name.
       Defaults to 'yaml_bq_it_'.
+    use_colon_table_spec (bool): If True, yield ``project:dataset.tmp_table``.
+      Defaults to False (``project.dataset.tmp_table``).
+    table_schema (str|None): Optional BigQuery schema string
+      (``name:TYPE,...``). When set, creates ``tmp_table`` before yield.
+    primary_key (list|None): Optional primary-key column names. Requires
+      ``table_schema``. Primary-key columns are created as REQUIRED.
 
   Yields:
     str: The full path for a temporary BigQuery table within the created
     dataset.
          Example: 'my-project.yaml_bq_it_a1b2c3d4e5f6...tmp_table'
   """
-  bigquery_client = BigQueryWrapper()
+  if primary_key and not table_schema:
+    raise ValueError('primary_key requires table_schema')
+  options = PipelineOptions()
+  options.view_as(GoogleCloudOptions).project = project
+  bigquery_client = BigQueryWrapper.from_pipeline_options(options)
   dataset_id = '%s_%s' % (prefix, uuid.uuid4().hex)
+  table_id = 'tmp_table'
   bigquery_client.get_or_create_dataset(project, dataset_id)
   logging.info("Created dataset %s in project %s", dataset_id, project)
-  yield f'{project}.{dataset_id}.tmp_table'
-  request = bigquery.BigqueryDatasetsDeleteRequest(
-      projectId=project, datasetId=dataset_id, deleteContents=True)
-  logging.info("Deleting dataset %s in project %s", dataset_id, project)
-  bigquery_client.client.datasets.Delete(request)
+  try:
+    if table_schema:
+      schema = get_table_schema_from_string(table_schema)
+      additional_create_parameters = None
+      if primary_key:
+        pk_columns = set(primary_key)
+        for field in schema.fields:
+          if field.name in pk_columns:
+            field.mode = 'REQUIRED'
+        additional_create_parameters = {
+            'tableConstraints': bigquery.TableConstraints(
+                primaryKey=bigquery.TableConstraints.PrimaryKeyValue(
+                    columns=list(primary_key)))
+        }
+      bigquery_client.get_or_create_table(
+          project_id=project,
+          dataset_id=dataset_id,
+          table_id=table_id,
+          schema=schema,
+          create_disposition='CREATE_IF_NEEDED',
+          write_disposition='WRITE_APPEND',
+          additional_create_parameters=additional_create_parameters)
+      logging.info(
+          "Created table %s.%s.%s (primary_key=%s)",
+          project,
+          dataset_id,
+          table_id,
+          primary_key)
+    if use_colon_table_spec:
+      yield f'{project}:{dataset_id}.{table_id}'
+    else:
+      yield f'{project}.{dataset_id}.{table_id}'
+  finally:
+    request = bigquery.BigqueryDatasetsDeleteRequest(
+        projectId=project, datasetId=dataset_id, deleteContents=True)
+    logging.info("Deleting dataset %s in project %s", dataset_id, project)
+    bigquery_client.client.datasets.Delete(request)
 
 
 def instance_prefix(instance):
@@ -199,23 +314,47 @@ def instance_prefix(instance):
   return instance_id
 
 
+_BIGTABLE_TEST_ZONES = (
+    'us-central1-a',
+    'us-central1-b',
+    'us-central1-c',
+    'us-central1-f',
+    'us-east1-b',
+)
+
+
 @contextlib.contextmanager
 def temp_bigtable_table(project, prefix='yaml_bt_it_'):
   INSTANCE = "bt-write-tests"
   TABLE_ID = "test-table"
 
-  instance_id = instance_prefix(INSTANCE)
-
   clientT = client.Client(admin=True, project=project)
-  # create cluster and instance
-  instanceT = clientT.instance(
-      instance_id,
-      display_name=INSTANCE,
-      instance_type=instance.Instance.Type.DEVELOPMENT)
-  cluster = instanceT.cluster("test-cluster", "us-central1-a")
-  operation = instanceT.create(clusters=[cluster])
-  operation.result(timeout=500)
-  _LOGGER.info("Created instance [%s] in project [%s]", instance_id, project)
+  # create cluster and instance, falling back across zones on stockout
+  for i, zone in enumerate(_BIGTABLE_TEST_ZONES):
+    instance_id = instance_prefix(INSTANCE)
+    instanceT = clientT.instance(
+        instance_id,
+        display_name=INSTANCE,
+        instance_type=instance.Instance.Type.DEVELOPMENT)
+    cluster = instanceT.cluster("test-cluster", zone)
+    try:
+      operation = instanceT.create(clusters=[cluster])
+      operation.result(timeout=500)
+      _LOGGER.info(
+          "Created instance [%s] in project [%s] (zone %s)",
+          instance_id,
+          project,
+          zone)
+      break
+    except Exception as exn:
+      msg = str(exn).lower()
+      if i < len(_BIGTABLE_TEST_ZONES) - 1 and (
+          'sold out' in msg or 'not enough servers' in msg or
+          'zone_resource_pool_exhausted' in msg):
+        _LOGGER.warning(
+            "Bigtable zone %s unavailable (%s); trying next zone.", zone, exn)
+        continue
+      raise
 
   # create table inside instance
   table = instanceT.table(TABLE_ID)
@@ -266,6 +405,15 @@ def temp_mongodb_table():
   try:
     mongo_container.start()
     mongo_uri = mongo_container.get_connection_url()
+
+    # MongoDbContainer's entrypoint restarts mongod after init scripts; wait
+    # until the server is stably accepting connections and responds to ping.
+    @retry.with_exponential_backoff(num_retries=5, initial_delay_secs=1)
+    def _wait_for_mongo():
+      mongo_client = mongo_container.get_connection_client()
+      mongo_client.admin.command('ping')
+
+    _wait_for_mongo()
 
     db_name = f'db_{uuid.uuid4().hex}'
     collection_name = f'collection_{uuid.uuid4().hex}'
@@ -392,6 +540,41 @@ def temp_mysql_database():
 
 
 @contextlib.contextmanager
+def snowflake_fixture():
+  options = PipelineOptions().get_all_options()
+
+  required = [
+      'server_name',
+      'username',
+      'password',
+      'staging_bucket_name',
+      'storage_integration_name',
+      'database',
+      'schema',
+      'table',
+  ]
+
+  missing = [name for name in required if not options.get(name)]
+  if missing:
+    raise unittest.SkipTest(
+        'Snowflake YAML integration test requires external configuration: ' +
+        ', '.join(missing))
+
+  yield {
+      'SERVER_NAME': options['server_name'],
+      'USERNAME': options['username'],
+      'PASSWORD': options['password'],
+      'STAGING_BUCKET_NAME': options['staging_bucket_name'],
+      'STORAGE_INTEGRATION_NAME': options['storage_integration_name'],
+      'DATABASE': options['database'],
+      'SCHEMA': options['schema'],
+      'TABLE': options['table'],
+      'WAREHOUSE': options.get('warehouse'),
+      'ROLE': options.get('role'),
+  }
+
+
+@contextlib.contextmanager
 def temp_debezium_postgres_database():
   """Provides a temporary PostgreSQL database configured for Debezium CDC."""
 
@@ -505,6 +688,148 @@ def temp_postgres_database():
       yield jdbc_url
     except (psycopg2.Error, Exception) as err:
       logging.error("Error interacting with temporary Postgres DB: %s", err)
+      raise err
+
+
+@contextlib.contextmanager
+def temp_postgres_database_with_secret_manager(
+    project=None, prefix='yaml_jdbc_sm_it_'):
+  """Context manager to provide a temporary PostgreSQL database authenticated
+  via GCP Secret Manager for testing.
+
+  This function utilizes the 'testcontainers' library to spin up a
+  PostgreSQL instance within a Docker container, creates a predefined 'tmp_table',
+  registers the database container password in GCP Secret Manager, and yields
+  a dictionary containing the JDBC connection URL, username, secret specification,
+  and secret manager identifier.
+
+  The Docker container, database instance, and GCP secret are automatically
+  managed and torn down when the context manager exits.
+
+  Args:
+      project (str): Google Cloud Project ID. If not provided, reads from
+        the GOOGLE_CLOUD_PROJECT environment variable or defaults to
+        'apache-beam-testing'.
+      prefix (str): Prefix to use for the temporary GCP secret name.
+
+  Yields:
+      dict: A dictionary containing connection and secret details:
+            {
+                'URL': 'jdbc:postgresql://<host>:<port>/<dbname>',
+                'USERNAME': '<username>',
+                'PASSWORD_SPEC': '{"name": "<secret_id>", "project": "<project_id>"}',
+                'SECRET_MANAGER': 'googlecloudsecretmanager',
+            }
+  """
+  if secretmanager is None:
+    raise RuntimeError("google-cloud-secret-manager is not installed.")
+
+  project_id = project or os.environ.get(
+      'GOOGLE_CLOUD_PROJECT', 'apache-beam-testing')
+  secret_client = secretmanager.SecretManagerServiceClient()
+
+  default_port = 5432
+  with PostgresContainer(port=default_port) as postgres_container:
+    secret_postfix = (
+        datetime.now(timezone.utc).strftime('%m%d_%H%M%S') + '_' +
+        uuid.uuid4().hex[:6])
+    secret_id = f'{prefix}{secret_postfix}'
+    project_path = f'projects/{project_id}'
+    secret_path = f'{project_path}/secrets/{secret_id}'
+
+    _LOGGER.info("Creating GCP secret %s in project %s", secret_id, project_id)
+    try:
+      try:
+        secret_client.get_secret(request={'name': secret_path})
+      except Exception:
+        secret_client.create_secret(
+            request={
+                'parent': project_path,
+                'secret_id': secret_id,
+                'secret': {
+                    'replication': {
+                        'automatic': {}
+                    }
+                }
+            })
+
+      secret_client.add_secret_version(
+          request={
+              'parent': secret_path,
+              'payload': {
+                  'data': postgres_container.password.encode('utf-8')
+              }
+          })
+
+      # Make connection to temp database and create tmp table
+      engine = sqlalchemy.create_engine(postgres_container.get_connection_url())
+      with engine.begin() as connection:
+        connection.execute(
+            sqlalchemy.text(
+                "CREATE TABLE tmp_table (value INTEGER, rank INTEGER);"))
+
+      # Construct the JDBC url for connections
+      jdbc_url = (
+          f"jdbc:postgresql://{postgres_container.get_container_host_ip()}:"
+          f"{postgres_container.get_exposed_port(default_port)}/"
+          f"{postgres_container.dbname}")
+
+      secret_password_spec = json.dumps({
+          'name': secret_id,
+          'project': project_id,
+      })
+
+      yield {
+          'URL': jdbc_url,
+          'USERNAME': postgres_container.username,
+          'PASSWORD_SPEC': secret_password_spec,
+          'SECRET_MANAGER': 'googlecloudsecretmanager',
+      }
+    except (psycopg2.Error, Exception) as err:
+      logging.error(
+          "Error interacting with temporary Postgres DB with secret manager: %s",
+          err)
+      raise err
+    finally:
+      try:
+        _LOGGER.info("Deleting GCP secret: %s", secret_path)
+        secret_client.delete_secret(request={'name': secret_path})
+      except Exception as err:
+        _LOGGER.warning("Could not delete GCP secret %s: %s", secret_path, err)
+
+
+@contextlib.contextmanager
+def cloudsql_postgres_fixture():
+  """Context manager to provide a PostgreSQL testcontainer database for testing."""
+  default_port = 5432
+  with PostgresContainer(port=default_port) as postgres_container:
+    try:
+      engine = sqlalchemy.create_engine(postgres_container.get_connection_url())
+      with engine.begin() as connection:
+        connection.execute(
+            sqlalchemy.text(
+                "CREATE TABLE tmp_table (id INTEGER, name VARCHAR(255), score FLOAT);"
+            ))
+
+      jdbc_url = (
+          f"jdbc:postgresql://{postgres_container.get_container_host_ip()}:"
+          f"{postgres_container.get_exposed_port(default_port)}/"
+          f"{postgres_container.dbname}?"
+          f"user={postgres_container.username}&"
+          f"password={postgres_container.password}")
+
+      yield {
+          'JDBC_URL': jdbc_url,
+          'DRIVER_CLASS_NAME': 'org.postgresql.Driver',
+          'USERNAME': postgres_container.username,
+          'PASSWORD': postgres_container.password,
+          'DATABASE': postgres_container.dbname,
+          'TABLE': 'tmp_table',
+      }
+    except (psycopg2.Error, Exception) as err:
+      logging.error(
+          "Error interacting with temporary Postgres DB in cloudsql_postgres_fixture: %s",
+          err)
       raise err
 
 
@@ -697,6 +1022,166 @@ def temp_iceberg_table_with_pk(table_data):
     shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+_LOCALSTACK_KINESIS_IMAGE = 'localstack/localstack:3.8.1'
+_LOCALSTACK_KINESIS_ACCESS_KEY = 'accesskey'
+_LOCALSTACK_KINESIS_SECRET_KEY = 'secretkey'
+_LOCALSTACK_KINESIS_REGION = 'us-east-1'
+
+
+def _create_kinesis_stream(kinesis_client, stream_name):
+  """Creates a Kinesis stream and waits until it is active."""
+  retries = 10
+  for attempt in range(retries):
+    try:
+      kinesis_client.create_stream(StreamName=stream_name, ShardCount=1)
+      time.sleep(2)
+      break
+    except Exception as exn:
+      if attempt == retries - 1:
+        _LOGGER.error('Could not create kinesis stream')
+        raise exn
+      # LocalStack's HTTP endpoint may not be ready to accept connections
+      # immediately after container startup; sleep before retrying so all
+      # attempts are not exhausted immediately on ConnectionClosedError.
+      time.sleep(3)
+
+  for attempt in range(retries):
+    stream = kinesis_client.describe_stream(StreamName=stream_name)
+    if stream['StreamDescription']['StreamStatus'] == 'ACTIVE':
+      return
+    time.sleep(2)
+    if attempt == retries - 1:
+      raise RuntimeError(
+          'Unable to initialize Kinesis stream %s. Status: %s' % (
+              stream['StreamDescription']['StreamName'],
+              stream['StreamDescription']['StreamStatus']))
+
+
+@contextlib.contextmanager
+def temp_kinesis_localstack():
+  """Context manager to provide a temporary LocalStack Kinesis stream.
+
+  Starts a LocalStack container, creates a unique Kinesis stream, and yields
+  connection details for YAML Kinesis read/write transforms.
+
+  Yields:
+      dict: Keys include STREAM_NAME, AWS_ACCESS_KEY, AWS_SECRET_KEY, REGION,
+          SERVICE_ENDPOINT (https), and VERIFY_CERTIFICATE (False).
+  """
+  try:
+    import boto3
+  except ImportError as exn:
+    raise unittest.SkipTest('boto3 is not installed') from exn
+
+  _LOGGER.info('Setting up LocalStack Kinesis fixture...')
+  localstack = DockerContainer(_LOCALSTACK_KINESIS_IMAGE).with_bind_ports(
+      4566, 4566)
+  for port in range(4510, 4560):
+    localstack = localstack.with_bind_ports(port, port)
+
+  for attempt in range(4):
+    try:
+      localstack.start()
+      break
+    except Exception as exn:
+      if attempt == 3:
+        _LOGGER.error('Could not initialize localstack container')
+        raise exn
+
+  stream_name = f'yaml_kinesis_{uuid.uuid4().hex}'
+  kinesis_client = None
+  try:
+    host = localstack.get_container_host_ip()
+    port = localstack.get_exposed_port('4566')
+    service_endpoint = f'https://localhost.localstack.cloud:{port}'
+    http_endpoint = f'http://{host}:{port}'
+
+    kinesis_client = boto3.client(
+        service_name='kinesis',
+        region_name=_LOCALSTACK_KINESIS_REGION,
+        endpoint_url=http_endpoint,
+        aws_access_key_id=_LOCALSTACK_KINESIS_ACCESS_KEY,
+        aws_secret_access_key=_LOCALSTACK_KINESIS_SECRET_KEY,
+    )
+    _create_kinesis_stream(kinesis_client, stream_name)
+
+    _LOGGER.info(
+        'LocalStack Kinesis ready. Stream: [%s], endpoint: [%s]',
+        stream_name,
+        service_endpoint)
+
+    yield {
+        'STREAM_NAME': stream_name,
+        'AWS_ACCESS_KEY': _LOCALSTACK_KINESIS_ACCESS_KEY,
+        'AWS_SECRET_KEY': _LOCALSTACK_KINESIS_SECRET_KEY,
+        'REGION': _LOCALSTACK_KINESIS_REGION,
+        'SERVICE_ENDPOINT': service_endpoint,
+        'VERIFY_CERTIFICATE': False,
+    }
+  finally:
+    _LOGGER.info('Tearing down LocalStack Kinesis fixture...')
+    if kinesis_client is not None:
+      try:
+        kinesis_client.delete_stream(
+            StreamName=stream_name, EnforceConsumerDeletion=True)
+      except Exception:
+        _LOGGER.warning('Failed to delete kinesis stream [%s]', stream_name)
+    try:
+      localstack.stop()
+    except Exception:
+      _LOGGER.warning('Failed to stop localstack container')
+    _LOGGER.info('LocalStack Kinesis fixture stopped.')
+
+
+@contextlib.contextmanager
+def temp_jms_activemq_server():
+  """Context manager to provide a temporary ActiveMQ broker for JMS tests."""
+
+  broker = DockerContainer('apache/activemq-classic:5.18.3').with_exposed_ports(
+      61616)
+
+  try:
+    broker.start()
+    wait_for_logs(broker, '.*ActiveMQ .* started.*', timeout=30)
+
+    host = broker.get_container_host_ip()
+    port = broker.get_exposed_port(61616)
+
+    yield {
+        'SERVER_URI': f'tcp://{host}:{port}',
+        'CONNECTION_FACTORY_CLASS_NAME': 'org.apache.activemq.ActiveMQConnectionFactory',
+    }
+  finally:
+    broker.stop()
+
+
+@contextlib.contextmanager
+def temp_ibm_mq_server():
+  container = (
+      DockerContainer('icr.io/ibm-messaging/mq:9.3.0.25-r1').with_env(
+          'LICENSE', 'accept').with_env('MQ_QMGR_NAME', 'QM1').with_env(
+              'MQ_APP_PASSWORD', 'admin123').with_exposed_ports(1414))
+
+  try:
+    container.start()
+    wait_for_logs(container, '.*(MQQMNAME|Started queue manager).*', timeout=45)
+
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(1414)
+
+    yield {
+        'SERVER_URI': f'tcp://{host}:{port}?channel=DEV.APP.SVRCONN&queueManager=QM1',
+        'CONNECTION_FACTORY_CLASS_NAME': 'com.ibm.mq.jakarta.jms.MQConnectionFactory',
+        'USERNAME': 'app',
+        'PASSWORD': 'admin123',
+        'SOURCE_QUEUE': 'DEV.QUEUE.1',
+        'SINK_QUEUE': 'DEV.QUEUE.2',
+    }
+
+  finally:
+    container.stop()
+
+
 @contextlib.contextmanager
 def temp_kafka_server():
   """Context manager to provide a temporary Kafka server for testing.
@@ -760,6 +1245,134 @@ def temp_pubsub_emulator(project_id="apache-beam-testing"):
 
 
 @contextlib.contextmanager
+def temp_pubsub_subscriptions(project_id="apache-beam-testing"):
+  """Context manager providing a temporary Pub/Sub emulator with input and
+  deadletter topics and subscriptions, plus bounded ReadFromPubSub and
+  WriteToPubSub transforms compatible with FnApiRunner for E2E testing.
+  """
+  from google.api_core import exceptions as gcp_exceptions
+
+  with PubSubContainer(project=project_id) as pubsub_container:
+    emulator_host = pubsub_container.get_pubsub_emulator_host()
+    with mock.patch.dict(os.environ, {"PUBSUB_EMULATOR_HOST": emulator_host}):
+      suffix = uuid.uuid4().hex[:8]
+
+      input_topic = f"projects/{pubsub_container.project}/topics/input-{suffix}"
+      input_sub = (
+          f"projects/{pubsub_container.project}/subscriptions/"
+          f"input-sub-{suffix}")
+      dlq_topic = (
+          f"projects/{pubsub_container.project}/topics/deadletter-{suffix}")
+      dlq_sub = (
+          f"projects/{pubsub_container.project}/subscriptions/"
+          f"deadletter-sub-{suffix}")
+
+      with pubsub_v1.PublisherClient() as publisher, \
+           pubsub_v1.SubscriberClient() as subscriber:
+        publisher.create_topic(name=input_topic)
+        subscriber.create_subscription(name=input_sub, topic=input_topic)
+        publisher.create_topic(name=dlq_topic)
+        subscriber.create_subscription(name=dlq_sub, topic=dlq_topic)
+
+      class _BoundedReadFromPubSub(beam.PTransform):
+        def __init__(
+            self,
+            topic=None,
+            subscription=None,
+            id_label=None,
+            with_attributes=False,
+            timestamp_attribute=None):
+          super().__init__()
+          self._topic = topic
+          self._subscription = subscription
+          self._with_attributes = with_attributes
+
+        def expand(self, pbegin):
+          sub_name = self._subscription
+          with_attrs = self._with_attributes
+
+          class _PullFn(beam.DoFn):
+            def process(self, _):
+              os.environ["PUBSUB_EMULATOR_HOST"] = emulator_host
+              sub_client = pubsub_v1.SubscriberClient()
+              total_pulled = 0
+              try:
+                while True:
+                  try:
+                    response = sub_client.pull(
+                        request={
+                            "subscription": sub_name,
+                            "max_messages": 100,
+                        },
+                        timeout=5.0 if total_pulled == 0 else 1.0)
+                  except gcp_exceptions.DeadlineExceeded:
+                    break
+                  if not response.received_messages:
+                    break
+                  total_pulled += len(response.received_messages)
+                  ack_ids = [m.ack_id for m in response.received_messages]
+                  sub_client.acknowledge(
+                      request={
+                          "subscription": sub_name, "ack_ids": ack_ids
+                      })
+                  for received in response.received_messages:
+                    msg = received.message
+                    if with_attrs:
+                      yield beam.io.gcp.pubsub.PubsubMessage(
+                          data=msg.data, attributes=dict(msg.attributes))
+                    else:
+                      yield msg.data
+              finally:
+                sub_client.close()
+
+          return pbegin | beam.Impulse() | beam.ParDo(_PullFn())
+
+      class _BoundedWriteToPubSub(beam.PTransform):
+        def __init__(
+            self,
+            topic,
+            with_attributes=False,
+            id_label=None,
+            timestamp_attribute=None):
+          super().__init__()
+          self._topic = topic
+          self._with_attributes = with_attributes
+
+        def expand(self, pcoll):
+          topic_name = self._topic
+          with_attrs = self._with_attributes
+
+          class _PublishFn(beam.DoFn):
+            def setup(self):
+              os.environ["PUBSUB_EMULATOR_HOST"] = emulator_host
+              self._pub_client = pubsub_v1.PublisherClient()
+
+            def process(self, element):
+              if with_attrs:
+                data = element.data
+                attrs = dict(element.attributes or {})
+              else:
+                data = element
+                attrs = {}
+              self._pub_client.publish(topic_name, data, **attrs).result()
+
+            def teardown(self):
+              if hasattr(self, "_pub_client") and self._pub_client is not None:
+                self._pub_client.transport.close()
+
+          return pcoll | beam.ParDo(_PublishFn())
+
+      with mock.patch("apache_beam.io.ReadFromPubSub", _BoundedReadFromPubSub), \
+           mock.patch("apache_beam.io.WriteToPubSub", _BoundedWriteToPubSub):
+        yield {
+            "INPUT_TOPIC": input_topic,
+            "INPUT_SUBSCRIPTION": input_sub,
+            "DEADLETTER_TOPIC": dlq_topic,
+            "DEADLETTER_SUBSCRIPTION": dlq_sub,
+        }
+
+
+@contextlib.contextmanager
 def temp_delta_table():
   with tempfile.TemporaryDirectory() as temp_dir:
     log_dir = os.path.join(temp_dir, "_delta_log")
@@ -776,6 +1389,63 @@ def temp_delta_table():
     commit_file = os.path.join(log_dir, "00000000000000000000.json")
     with open(commit_file, "w") as f:
       f.write(commit_content)
+    yield temp_dir
+
+
+@contextlib.contextmanager
+def temp_delta_cdc_table():
+  try:
+    from deltalake import write_deltalake
+  except ImportError as exn:
+    raise unittest.SkipTest('deltalake is not installed') from exn
+
+  with tempfile.TemporaryDirectory() as temp_dir:
+    # Version 0 commit
+    table_data = pa.table({"name": ["a", "b"]})
+    write_deltalake(
+        temp_dir,
+        table_data,
+        mode="overwrite",
+        configuration={"delta.enableChangeDataFeed": "true"})
+
+    # Version 1 commit
+    table_data_1 = pa.table({"name": ["c"]})
+    write_deltalake(temp_dir, table_data_1, mode="append")
+
+    yield temp_dir
+
+
+@contextlib.contextmanager
+def temp_delta_cdc_table_with_updates():
+  try:
+    from deltalake import DeltaTable
+    from deltalake import write_deltalake
+  except ImportError as exn:
+    raise unittest.SkipTest('deltalake is not installed') from exn
+
+  # The CDC sink needs a non-null key.
+  schema = pa.schema([
+      pa.field("id", pa.int64(), nullable=False),
+      pa.field("item", pa.string()),
+      pa.field("qty", pa.int64()),
+  ])
+
+  def orders(*rows):
+    return pa.Table.from_pylist([dict(zip(schema.names, row)) for row in rows],
+                                schema=schema)
+
+  with tempfile.TemporaryDirectory() as temp_dir:
+    # Version 0: three new orders.
+    write_deltalake(
+        temp_dir,
+        orders((1, "apple", 3), (2, "pear", 5), (3, "plum", 2)),
+        configuration={"delta.enableChangeDataFeed": "true"})
+    # Versions 1 to 3: update order 1, delete order 2, add order 4.
+    table = DeltaTable(temp_dir)
+    table.update(updates={"qty": "4"}, predicate="id = 1")
+    table.delete("id = 2")
+    write_deltalake(temp_dir, orders((4, "kiwi", 1)), mode="append")
+
     yield temp_dir
 
 
@@ -807,6 +1477,8 @@ def replace_recursive(spec, vars):
   # callable in the if branch above instead of checking lambda here.
   elif isinstance(
       spec, str) and '{' in spec and '{\n' not in spec and 'lambda' not in spec:
+    if spec.startswith('{') and spec.endswith('}') and spec[1:-1] in vars:
+      return vars[spec[1:-1]]
     try:
       return spec.format(**vars)
     except Exception as exn:
@@ -958,12 +1630,29 @@ def create_test_methods(spec):
                 'apache_beam.yaml.yaml_provider.standard_providers',
                 lambda: providers))
         for fixture in spec.get('fixtures', []):
-          vars[fixture['name']] = stack.enter_context(
+          fixture_callable = (
               python_callable.PythonCallableWithSource.
-              load_from_fully_qualified_name(fixture['type'])(
-                  **yaml_transform.SafeLineLoader.strip_metadata(
-                      fixture.get('config', {}))))
+              load_from_fully_qualified_name(fixture['type']))
+          fixture_config = yaml_transform.SafeLineLoader.strip_metadata(
+              fixture.get('config', {}))
+          for attempt in range(3):
+            try:
+              vars[fixture['name']] = stack.enter_context(
+                  fixture_callable(**fixture_config))
+              break
+            except unittest.SkipTest:
+              raise
+            except Exception as exn:
+              if attempt == 2:
+                raise
+              _LOGGER.warning(
+                  'Fixture %s setup failed (attempt %d/3): %s',
+                  fixture['name'],
+                  attempt + 1,
+                  exn)
+              time.sleep(5)
         for pipeline_spec in spec['pipelines']:
+          vars['NOW_MS'] = int(time.time() * 1000) + 1000
           try:
             with beam.Pipeline(options=PipelineOptions(
                 pickle_library='cloudpickle',

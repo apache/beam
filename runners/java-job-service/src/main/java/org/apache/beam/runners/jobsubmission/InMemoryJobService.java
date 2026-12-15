@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.jobsubmission;
 
+import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -62,7 +63,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.StatusException;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.StatusRuntimeException;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -128,10 +128,13 @@ public class InMemoryJobService extends JobServiceGrpc.JobServiceImplBase implem
 
   /** Map of preparationId to preparation. */
   private final ConcurrentHashMap<String, JobPreparation> preparations;
+
   /** Map of preparationId to staging token. */
   private final ConcurrentHashMap<String, String> stagingSessionTokens;
+
   /** Map of invocationId to invocation. */
   private final ConcurrentHashMap<String, JobInvocation> invocations;
+
   /** InvocationIds of completed invocations in least-recently-completed order. */
   private final ConcurrentLinkedDeque<String> completedInvocationsIds;
 
@@ -311,8 +314,7 @@ public class InMemoryJobService extends JobServiceGrpc.JobServiceImplBase implem
         newSubEnvs.add(
             subEnv.getDependenciesCount() == 0
                 ? subEnv
-                : subEnv
-                    .toBuilder()
+                : subEnv.toBuilder()
                     .clearDependencies()
                     .addAllDependencies(resolvedDependencies.get(i + ":" + entry.getKey()))
                     .build());

@@ -20,6 +20,7 @@ package org.apache.beam.sdk.testing;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.core.Is.is;
 
+import com.google.common.base.MoreObjects;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.util.Arrays;
@@ -32,7 +33,6 @@ import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.SerializableSupplier;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.BaseMatcher;
 import org.hamcrest.Description;
@@ -769,7 +769,7 @@ public class SerializableMatchers implements Serializable {
    * is not likely to be a good encoding, so should be used only for tests, where data volume is
    * small and minor costs are not critical.
    */
-  private static class SerializableViaCoder<T> implements SerializableSupplier<T> {
+  private static final class SerializableViaCoder<T> implements SerializableSupplier<T> {
     /** Cached value that is not serialized. */
     private transient @Nullable T value;
 
@@ -806,7 +806,7 @@ public class SerializableMatchers implements Serializable {
    * Serializable}. This is not likely to be a good encoding, so should be used only for tests,
    * where data volume is small and minor costs are not critical.
    */
-  private static class SerializableArrayViaCoder<T> implements SerializableSupplier<T[]> {
+  private static final class SerializableArrayViaCoder<T> implements SerializableSupplier<T[]> {
     /** Cached value that is not serialized. */
     @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
     private transient T @Nullable [] value;

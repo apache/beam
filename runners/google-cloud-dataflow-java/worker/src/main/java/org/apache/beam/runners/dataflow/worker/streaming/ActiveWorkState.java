@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import java.io.PrintWriter;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -27,7 +30,6 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Queue;
-import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
@@ -36,10 +38,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache.ForComputation;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -225,17 +223,11 @@ public final class ActiveWorkState {
       return Optional.empty();
     }
 
-    removeCompletedWorkFromQueue(workQueue, shardedKey, workId);
-    return getNextWork(workQueue, shardedKey);
-  }
-
-  private synchronized void removeCompletedWorkFromQueue(
-      LinkedHashMap<WorkId, ExecutableWork> workQueue, ShardedKey shardedKey, WorkId workId) {
     Iterator<Entry<WorkId, ExecutableWork>> completedWorkIterator = workQueue.entrySet().iterator();
     if (!completedWorkIterator.hasNext()) {
-      // Work may have been completed due to clearing of stuck commits.
       LOG.warn("Active key {} without work, expected token {}", shardedKey, workId);
-      return;
+      activeWork.remove(shardedKey.shardingKey());
+      return Optional.empty();
     }
 
     ExecutableWork completedWork = completedWorkIterator.next().getValue();
@@ -249,11 +241,12 @@ public final class ActiveWorkState {
           shardedKey,
           workId,
           completedWork.id());
-      return;
+      return Optional.empty();
     }
     // We consumed the matching work item.
     completedWorkIterator.remove();
     decrementActiveWorkBudget(completedWork.work());
+    return getNextWork(workQueue, shardedKey);
   }
 
   @SuppressWarnings("ReferenceEquality")
@@ -266,46 +259,28 @@ public final class ActiveWorkState {
     return nextWork;
   }
 
-  /**
-   * Invalidates all {@link Work} that is in the {@link Work.State#COMMITTING} state which started
-   * before the stuckCommitDeadline.
-   */
-  synchronized void invalidateStuckCommits(
-      Instant stuckCommitDeadline, BiConsumer<ShardedKey, WorkId> shardedKeyAndWorkTokenConsumer) {
-    for (Entry<ShardedKey, WorkId> shardedKeyAndWorkId :
-        getStuckCommitsAt(stuckCommitDeadline).entrySet()) {
-      ShardedKey shardedKey = shardedKeyAndWorkId.getKey();
-      WorkId workId = shardedKeyAndWorkId.getValue();
-      computationStateCache.invalidate(shardedKey.key(), shardedKey.shardingKey());
-      shardedKeyAndWorkTokenConsumer.accept(shardedKey, workId);
-    }
-  }
-
   private static @Nullable ExecutableWork firstValue(Map<WorkId, ExecutableWork> map) {
     Iterator<Entry<WorkId, ExecutableWork>> iterator = map.entrySet().iterator();
     return iterator.hasNext() ? iterator.next().getValue() : null;
   }
 
-  private synchronized ImmutableMap<ShardedKey, WorkId> getStuckCommitsAt(
-      Instant stuckCommitDeadline) {
-    // Determine the stuck commit keys but complete them outside the loop iterating over
-    // activeWork as completeWork may delete the entry from activeWork.
-    ImmutableMap.Builder<ShardedKey, WorkId> stuckCommits = ImmutableMap.builder();
+  /**
+   * Returns true if there is any {@link Work} in the {@link Work.State#COMMITTING} state which
+   * started before the stuckCommitDeadline.
+   */
+  synchronized boolean hasStuckCommits(Instant stuckCommitDeadline) {
     for (Entry<Long, LinkedHashMap<WorkId, ExecutableWork>> entry : activeWork.entrySet()) {
       @Nullable ExecutableWork executableWork = firstValue(entry.getValue());
-      if (executableWork != null) {
-        Work work = executableWork.work();
-        if (work.isStuckCommittingAt(stuckCommitDeadline)) {
-          LOG.error(
-              "Detected key {} stuck in COMMITTING state since {}, completing it with error.",
-              work.getShardedKey(),
-              work.getStateStartTime());
-          stuckCommits.put(work.getShardedKey(), work.id());
-        }
+      if (executableWork != null
+          && executableWork.work().isStuckCommittingAt(stuckCommitDeadline)) {
+        LOG.warn(
+            "Detected key {} stuck in COMMITTING state since {}",
+            executableWork.work().getShardedKey(),
+            executableWork.work().getStateStartTime());
+        return true;
       }
     }
-
-    return stuckCommits.build();
+    return false;
   }
 
   /**

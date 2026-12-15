@@ -391,7 +391,13 @@ class AfterProcessingTime(TriggerFn):
     self.delay = delay
 
   def __repr__(self):
-    return 'AfterProcessingTime(delay=%d)' % self.delay
+    return 'AfterProcessingTime(delay=%s)' % self.delay
+
+  def __eq__(self, other):
+    return type(self) == type(other) and self.delay == other.delay
+
+  def __hash__(self):
+    return hash((type(self), self.delay))
 
   def on_element(self, element, window, context):
     if not context.get_state(self.STATE_TAG):
@@ -419,15 +425,17 @@ class AfterProcessingTime(TriggerFn):
 
   @staticmethod
   def from_runner_api(proto, context):
-    return AfterProcessingTime(
-        delay=(
-            proto.after_processing_time.timestamp_transforms[0].delay.
-            delay_millis) // 1000)
+    delay_millis = (
+        proto.after_processing_time.timestamp_transforms[0].delay.delay_millis)
+    # Keep a delay of whole seconds an int, and the fraction otherwise.
+    if delay_millis % 1000 == 0:
+      return AfterProcessingTime(delay=delay_millis // 1000)
+    return AfterProcessingTime(delay=delay_millis / 1000)
 
   def to_runner_api(self, context):
     delay_proto = beam_runner_api_pb2.TimestampTransform(
         delay=beam_runner_api_pb2.TimestampTransform.Delay(
-            delay_millis=self.delay * 1000))
+            delay_millis=round(self.delay * 1000)))
     return beam_runner_api_pb2.Trigger(
         after_processing_time=beam_runner_api_pb2.Trigger.AfterProcessingTime(
             timestamp_transforms=[delay_proto]))
@@ -817,23 +825,13 @@ class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
             time_domain, watermark, window, self._sub_context(context, ix))
         for ix, trigger in enumerate(self.triggers))
 
+  @abstractmethod
   def on_fire(self, watermark, window, context):
-    finished = []
-    for ix, trigger in enumerate(self.triggers):
-      nested_context = self._sub_context(context, ix)
-      if trigger.should_fire(TimeDomain.WATERMARK,
-                             watermark,
-                             window,
-                             nested_context):
-        finished.append(trigger.on_fire(watermark, window, nested_context))
-    return self.combine_op(finished)
+    pass
 
+  @abstractmethod
   def may_lose_data(self, windowing):
-    may_finish = self.combine_op(
-        _IncludesMayFinish(t.may_lose_data(windowing)) for t in self.triggers)
-    return (
-        DataLossReason.MAY_FINISH
-        if may_finish else DataLossReason.NO_POTENTIAL_LOSS)
+    pass
 
   def reset(self, window, context):
     for ix, trigger in enumerate(self.triggers):
@@ -882,17 +880,43 @@ class _ParallelTriggerFn(TriggerFn, metaclass=ABCMeta):
 class AfterAny(_ParallelTriggerFn):
   """Fires when any subtrigger fires.
 
-  Also finishes when any subtrigger finishes.
+  Finishes after its first firing.
   """
   combine_op = any
+
+  def on_fire(self, watermark, window, context):
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        trigger.on_fire(watermark, window, nested_context)
+    return True
+
+  def may_lose_data(self, windowing):
+    return DataLossReason.MAY_FINISH
 
 
 class AfterAll(_ParallelTriggerFn):
   """Fires when all subtriggers have fired.
 
-  Also finishes when all subtriggers have finished.
+  Finishes after its first firing.
   """
   combine_op = all
+
+  def on_fire(self, watermark, window, context):
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        trigger.on_fire(watermark, window, nested_context)
+    return True
+
+  def may_lose_data(self, windowing):
+    return DataLossReason.MAY_FINISH
 
 
 class AfterEach(TriggerFn):
@@ -988,7 +1012,28 @@ class AfterEach(TriggerFn):
                 for subtrigger in self.triggers)))
 
 
-class OrFinally(AfterAny):
+class OrFinally(_ParallelTriggerFn):
+  combine_op = any
+
+  def on_fire(self, watermark, window, context):
+    # OrFinally can fire repeatedly while its main trigger remains active.
+    finished = []
+    for ix, trigger in enumerate(self.triggers):
+      nested_context = self._sub_context(context, ix)
+      if trigger.should_fire(TimeDomain.WATERMARK,
+                             watermark,
+                             window,
+                             nested_context):
+        finished.append(trigger.on_fire(watermark, window, nested_context))
+    return any(finished)
+
+  def may_lose_data(self, windowing):
+    may_finish = any(
+        _IncludesMayFinish(t.may_lose_data(windowing)) for t in self.triggers)
+    return (
+        DataLossReason.MAY_FINISH
+        if may_finish else DataLossReason.NO_POTENTIAL_LOSS)
+
   @staticmethod
   def from_runner_api(proto, context):
     return OrFinally(
@@ -1277,7 +1322,12 @@ class TriggerDriver(metaclass=ABCMeta):
                                         MIN_TIMESTAMP):
       yield wvalue.with_value((key, wvalue.value))
     while state.timers:
-      fired = state.get_and_clear_timers()
+      # Real-time timers that are still in the future must stay queued.
+      # Firing them here would ignore AfterProcessingTime's delay.
+      processing_time = None if self.clock is None else self.clock.time()
+      fired = state.get_and_clear_timers(processing_time=processing_time)
+      if not fired:
+        break
       for timer_window, (name, time_domain, fire_time, _) in fired:
         for wvalue in self.process_timer(timer_window,
                                          name,
@@ -1557,7 +1607,8 @@ class GeneralTriggerDriver(TriggerDriver):
     if timestamp is None:
       # If no watermark hold was set, output at end of window.
       timestamp = window.max_timestamp()
-    elif output_watermark < window.end and self.trigger_fn.has_ontime_pane():
+    elif (not finished and output_watermark < window.end and
+          self.trigger_fn.has_ontime_pane()):
       # Hold the watermark in case there is an empty pane that needs to be fired
       # at the end of the window.
       pass
@@ -1660,6 +1711,9 @@ class InMemoryUnmergedState(UnmergedState):
       for (name, time_domain, dynamic_timer_tag), timestamp in list(
           timers.items()):
         if time_domain == TimeDomain.REAL_TIME:
+          if processing_time is None:
+            has_realtime_timer = True
+            continue
           time_marker = processing_time
           has_realtime_timer = True
         elif time_domain == TimeDomain.WATERMARK:
@@ -1677,8 +1731,9 @@ class InMemoryUnmergedState(UnmergedState):
         del self.timers[window]
     return expired, has_realtime_timer
 
-  def get_and_clear_timers(self, watermark=MAX_TIMESTAMP):
-    return self.get_timers(clear=True, watermark=watermark)[0]
+  def get_and_clear_timers(self, watermark=MAX_TIMESTAMP, processing_time=None):
+    return self.get_timers(
+        clear=True, watermark=watermark, processing_time=processing_time)[0]
 
   def get_earliest_hold(self):
     earliest_hold = MAX_TIMESTAMP

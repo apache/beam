@@ -22,11 +22,14 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableMap;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
@@ -36,13 +39,21 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import org.apache.beam.sdk.extensions.sql.meta.catalog.InMemoryCatalogManager;
 import org.apache.beam.sdk.extensions.sql.meta.provider.ReadOnlyTableProvider;
+import org.apache.beam.sdk.extensions.sql.meta.provider.seqgen.GenerateSequenceTableProvider;
 import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestBoundedTable;
 import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider;
 import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestUnboundedTable;
@@ -53,7 +64,6 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.SchemaPlus;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.DateTime;
 import org.joda.time.Duration;
 import org.joda.time.ReadableInstant;
@@ -342,6 +352,62 @@ public class JdbcDriverTest {
   }
 
   @Test
+  public void testUnnestArrayOfRowsWithNestedRow() throws Exception {
+    TestTableProvider tableProvider = new TestTableProvider();
+    Connection connection = JdbcDriver.connect(tableProvider, PipelineOptionsFactory.create());
+
+    connection
+        .createStatement()
+        .executeUpdate(
+            "CREATE EXTERNAL TABLE person ( \n"
+                + "name VARCHAR, \n"
+                + "items ARRAY<ROW< \n"
+                + "              description VARCHAR, \n"
+                + "              nestedRow ROW<id BIGINT, name VARCHAR>>> \n"
+                + ") \n"
+                + "TYPE 'test'");
+
+    Schema tableSchema =
+        Schema.builder()
+            .addNullableField("name", Schema.FieldType.STRING)
+            .addNullableField("items", Schema.FieldType.array(Schema.FieldType.row(COMPLEX_SCHEMA)))
+            .build();
+    tableProvider.addRows(
+        "person",
+        row(
+            tableSchema,
+            "person1",
+            Arrays.asList(
+                row(COMPLEX_SCHEMA, "description1", row(1L, "aaa")),
+                row(COMPLEX_SCHEMA, "description2", row(2L, "bbb")),
+                row(COMPLEX_SCHEMA, "description3", null))));
+
+    ResultSet selectResult =
+        connection
+            .createStatement()
+            .executeQuery(
+                "SELECT item.description, item.nestedRow.name "
+                    + "FROM person CROSS JOIN UNNEST(person.items) AS item");
+
+    Schema resultSchema =
+        Schema.builder()
+            .addNullableField("description", Schema.FieldType.STRING)
+            .addNullableField("name", Schema.FieldType.STRING)
+            .build();
+    List<Row> resultRows =
+        readResultSet(selectResult).stream()
+            .map(values -> values.stream().collect(toRow(resultSchema)))
+            .collect(Collectors.toList());
+
+    assertThat(
+        resultRows,
+        containsInAnyOrder(
+            row(resultSchema, "description1", "aaa"),
+            row(resultSchema, "description2", "bbb"),
+            row(resultSchema, "description3", null)));
+  }
+
+  @Test
   public void testInsertIntoCreatedTable() throws Exception {
     TestTableProvider tableProvider = new TestTableProvider();
     Connection connection = JdbcDriver.connect(tableProvider, PipelineOptionsFactory.create());
@@ -447,6 +513,47 @@ public class JdbcDriverTest {
     assertTrue(resultSet2.next());
     assertTrue(resultSet2.next());
     assertFalse(resultSet2.next());
+  }
+
+  /** Statement.cancel() (e.g. Ctrl+C in the SQL shell) must stop a never-ending pipeline. */
+  @Test
+  public void testCancelUnboundedQuery() throws Exception {
+    TestTableProvider testTables = new TestTableProvider();
+    InMemoryCatalogManager catalogManager = new InMemoryCatalogManager();
+    catalogManager.registerTableProvider(testTables);
+    catalogManager.registerTableProvider(new GenerateSequenceTableProvider());
+    Connection connection = JdbcDriver.connect(catalogManager, PipelineOptionsFactory.create());
+    Statement ddl = connection.createStatement();
+    ddl.execute(
+        "CREATE EXTERNAL TABLE seq (sequence BIGINT, event_time TIMESTAMP) TYPE 'sequence'");
+    ddl.execute("CREATE EXTERNAL TABLE sink (sequence BIGINT) TYPE 'test'");
+
+    ExecutorService executor = Executors.newCachedThreadPool();
+    try {
+      Statement insert = connection.createStatement();
+      Future<?> insertRun =
+          executor.submit(() -> insert.execute("INSERT INTO sink SELECT sequence FROM seq"));
+      while (testTables.tableRows("sink").isEmpty() && !insertRun.isDone()) {
+        Thread.sleep(100);
+      }
+      assertCancels(insert, insertRun);
+
+      // A SELECT without LIMIT returns rows while its pipeline runs. LiveResultTest cancels it.
+      Statement select = connection.createStatement();
+      assertCancels(
+          select,
+          executor.submit(() -> select.executeQuery("SELECT sequence FROM seq LIMIT 1000000")));
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static void assertCancels(Statement statement, Future<?> run) throws Exception {
+    statement.cancel();
+    ExecutionException e =
+        assertThrows(ExecutionException.class, () -> run.get(30, TimeUnit.SECONDS));
+    assertThat(e.getCause(), instanceOf(SQLException.class));
+    assertThat(e.getCause().getMessage(), containsString("Statement canceled"));
   }
 
   private List<List<Object>> readResultSet(ResultSet result) throws Exception {

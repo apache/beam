@@ -20,21 +20,24 @@ package org.apache.beam.sdk.io.iceberg;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.Read;
 import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
+import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -127,13 +130,22 @@ import org.joda.time.Duration;
  *     <td> SqlTypes.DATETIME </td> <td> TIMESTAMP </td>
  *   </tr>
  *   <tr>
- *     <td> DATETIME </td> <td> TIMESTAMPTZ </td>
+ *     <td> DateTime.NANOS </td> <td> TIMESTAMP_NS </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Timestamp.MICROS </td> <td> TIMESTAMPTZ </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Timestamp.NANOS </td> <td> TIMESTAMPTZ_NS </td>
  *   </tr>
  *   <tr>
  *     <td> SqlTypes.DATE </td> <td> DATE </td>
  *   </tr>
  *   <tr>
  *     <td> SqlTypes.TIME </td> <td> TIME </td>
+ *   </tr>
+ *   <tr>
+ *     <td> NullType </td> <td> UNKNOWN </td>
  *   </tr>
  *   <tr>
  *     <td> ITERABLE </td> <td> LIST </td>
@@ -149,28 +161,42 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes} are Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp} and {@code NullType} are
+ * Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *
- * <p>For an existing table, the following Beam types are supported for both {@code timestamp} and
- * {@code timestamptz}:
+ * <p>An existing {@code timestamp} or {@code timestamptz} column takes these Beam types:
  *
  * <ul>
- *   <li>{@code SqlTypes.DATETIME} --> Using a {@link java.time.LocalDateTime} object
- *   <li>{@code DATETIME} --> Using a {@link org.joda.time.DateTime} object
- *   <li>{@code INT64} --> Using a {@link Long} representing micros since EPOCH
- *   <li>{@code STRING} --> Using a timestamp {@link String} representation (e.g. {@code
- *       "2024-10-08T13:18:20.053+03:27"})
+ *   <li>{@code DateTime}, using a {@link java.time.LocalDateTime}
+ *   <li>{@code Timestamp}, using a {@link java.time.Instant}
+ *   <li>{@code DATETIME}, using a {@link org.joda.time.DateTime}
+ *   <li>{@code INT64}, using a {@link Long} of microseconds since the epoch
+ *   <li>{@code STRING}, using an ISO timestamp such as {@code "2024-10-08T13:18:20.053+03:27"},
+ *       without the offset for {@code timestamp}
  * </ul>
  *
- * <p><b>Note</b>: If you expect Beam to create the Iceberg table at runtime, please provide {@code
- * SqlTypes.DATETIME} for a {@code timestamp} column and {@code DATETIME} for a {@code timestamptz}
- * column. If the table does not exist, Beam will treat {@code STRING} and {@code INT64} at
- * face-value and create equivalent column types.
+ * <p>A value finer than microseconds is truncated.
+ *
+ * <p>Iceberg's {@code timestamp_ns} and {@code timestamptz_ns} take the same types except {@code
+ * INT64}, and need {@code format-version} 3. Their valid range is between 1677-09-21 and
+ * 2262-04-11.
+ *
+ * <p>When Beam creates the table, {@code DateTime} creates a {@code timestamp} column and {@code
+ * Timestamp} creates a {@code timestamptz} column. A precision of 7 to 9 creates the nanos
+ * equivalent instead ({@code timestamp_ns} and {@code timestamptz_ns}). {@code DATETIME} creates
+ * {@code timestamptz}, and {@code STRING} and {@code INT64} create string and long columns.
  *
  * <p>For Iceberg reads, the connector will produce Beam {@code SqlTypes.DATETIME} types for
- * Iceberg's {@code timestamp} and {@code DATETIME} types for {@code timestamptz}.
+ * Iceberg's {@code timestamp}, {@code Timestamp.MICROS} for {@code timestamptz}, {@code
+ * DateTime.NANOS} for {@code timestamp_ns} and {@code Timestamp.NANOS} for {@code timestamptz_ns}.
+ * With {@code --updateCompatibilityVersion} below 2.76.0, {@code timestamptz} reads as {@code
+ * DATETIME}.
+ *
+ * <p>Optional list elements and map values read as nullable Beam types. With {@code
+ * --updateCompatibilityVersion} below 2.80.0 they read as non-nullable types, and a null element or
+ * value fails the read.
  *
  * <h2>Writing to Tables</h2>
  *
@@ -390,7 +416,25 @@ public class IcebergIO {
         .setCatalogConfig(catalog)
         .setDistributionMode(DistributionMode.NONE)
         .setAutoSharding(false)
+        .setUseSideInputTableCache(false)
         .build();
+  }
+
+  /**
+   * Returns a {@link WriteCdcRows} transform: the CDC sink, applying inserts/updates/deletes from a
+   * {@code PCollection<Row>} of change records (each carrying a {@link
+   * org.apache.beam.sdk.values.ValueKind}) to one or more Iceberg V2+ tables via equality deletes;
+   * superseded rows are never written.
+   *
+   * <pre>{@code
+   * input.apply(IcebergIO.writeCdcRows(catalogConfig)
+   *     .to(tableId)
+   *     .withSequenceNumberColumn("seq")
+   *     .withTriggeringFrequency(Duration.standardMinutes(1)));
+   * }</pre>
+   */
+  public static WriteCdcRows writeCdcRows(IcebergCatalogConfig catalog) {
+    return WriteCdcRows.of(catalog);
   }
 
   @AutoValue
@@ -416,6 +460,14 @@ public class IcebergIO {
 
     abstract @Nullable List<String> getSortFields();
 
+    abstract boolean getUseSideInputTableCache();
+
+    abstract @Nullable Integer getMaximumTableCacheSize();
+
+    abstract @Nullable Duration getTableCacheRefreshInterval();
+
+    abstract @Nullable Integer getTableCachePollingBuckets();
+
     abstract Builder toBuilder();
 
     @AutoValue.Builder
@@ -439,6 +491,14 @@ public class IcebergIO {
       abstract Builder setPartitionFields(List<String> partitionFields);
 
       abstract Builder setSortFields(List<String> sortFields);
+
+      abstract Builder setUseSideInputTableCache(boolean useSideInputTableCache);
+
+      abstract Builder setMaximumTableCacheSize(@Nullable Integer maximumTableCacheSize);
+
+      abstract Builder setTableCacheRefreshInterval(@Nullable Duration refreshInterval);
+
+      abstract Builder setTableCachePollingBuckets(@Nullable Integer pollingBuckets);
 
       abstract WriteRows build();
     }
@@ -476,11 +536,11 @@ public class IcebergIO {
      * Defines distribution of write data. Supported distributions:
      *
      * <ol>
-     *   <li>{@link DistributionMode.NONE}: don't shuffle rows (default)
-     *   <li>{@link DistributionMode.HASH}: shuffle rows by partition key before writing data
+     *   <li>{@link DistributionMode#NONE}: don't shuffle rows (default)
+     *   <li>{@link DistributionMode#HASH}: shuffle rows by partition key before writing data
      * </ol>
      *
-     * {@link DistributionMode.RANGE} is not supported yet
+     * {@link DistributionMode#RANGE} is not supported yet
      */
     public WriteRows withDistributionMode(DistributionMode mode) {
       return toBuilder().setDistributionMode(mode).build();
@@ -524,6 +584,70 @@ public class IcebergIO {
       return toBuilder().setSortFields(sortFields).build();
     }
 
+    /**
+     * Enables expirable side-input caching of Iceberg table metadata across workers.
+     *
+     * <p>When enabled, a driver transform periodically polls the Iceberg catalog and broadcasts
+     * lightweight table specifications as a side input. Workers construct in-memory {@link Table}
+     * representations without issuing remote catalog RPCs, drastically reducing catalog load.
+     */
+    public WriteRows withSideInputTableCache() {
+      return toBuilder().setUseSideInputTableCache(true).build();
+    }
+
+    /**
+     * Sets the maximum number of distinct table metadata specifications to broadcast in the
+     * side-input cache. Any tables exceeding this limit fall back to worker-local catalog loading.
+     *
+     * <p><b>Note:</b> This option is only supported for bounded (batch) pipelines. Calling this on
+     * an unbounded streaming pipeline will throw an exception at pipeline construction.
+     */
+    public WriteRows withMaximumTableCacheSize(int maximumTableCacheSize) {
+      Preconditions.checkArgument(
+          maximumTableCacheSize > 0, "maximumTableCacheSize must be greater than 0");
+      return toBuilder().setMaximumTableCacheSize(maximumTableCacheSize).build();
+    }
+
+    /**
+     * Sets the interval at which table metadata is refreshed from the Iceberg catalog.
+     *
+     * <p>Applicable for unbounded streaming pipelines. Defaults to 5 minutes.
+     */
+    public WriteRows withTableCacheRefreshInterval(Duration refreshInterval) {
+      Preconditions.checkNotNull(refreshInterval, "refreshInterval must not be null");
+      Preconditions.checkArgument(
+          refreshInterval.isLongerThan(Duration.ZERO), "refreshInterval must be greater than 0");
+      return toBuilder().setTableCacheRefreshInterval(refreshInterval).build();
+    }
+
+    /**
+     * Sets the number of parallel buckets/workers used to query the Iceberg catalog during
+     * refreshes. Defaults to 1 to serialize catalog queries and protect catalogs from connection
+     * spikes.
+     */
+    public WriteRows withTableCachePollingBuckets(int pollingBuckets) {
+      Preconditions.checkArgument(
+          pollingBuckets > 0, "tableCachePollingBuckets must be greater than 0");
+      return toBuilder().setTableCachePollingBuckets(pollingBuckets).build();
+    }
+
+    @Override
+    public void populateDisplayData(DisplayData.Builder builder) {
+      super.populateDisplayData(builder);
+      builder.add(
+          DisplayData.item("useSideInputTableCache", getUseSideInputTableCache())
+              .withLabel("Using Side-Input Table Cache"));
+      builder.addIfNotNull(
+          DisplayData.item("maximumTableCacheSize", getMaximumTableCacheSize())
+              .withLabel("Maximum Cache Size"));
+      builder.addIfNotNull(
+          DisplayData.item("tableCacheRefreshInterval", getTableCacheRefreshInterval())
+              .withLabel("Table Refresh Interval"));
+      builder.addIfNotNull(
+          DisplayData.item("tableCachePollingBuckets", getTableCachePollingBuckets())
+              .withLabel("Catalog Polling Buckets"));
+    }
+
     @Override
     public IcebergWriteResult expand(PCollection<Row> input) {
       List<?> allToArgs = Arrays.asList(getTableIdentifier(), getDynamicDestinations());
@@ -549,6 +673,35 @@ public class IcebergIO {
             "Must only provide direct write limit for unbounded pipelines.");
       }
 
+      boolean hasSideInputOptions =
+          getMaximumTableCacheSize() != null
+              || getTableCacheRefreshInterval() != null
+              || getTableCachePollingBuckets() != null;
+      Preconditions.checkArgument(
+          getUseSideInputTableCache() || !hasSideInputOptions,
+          "Cannot specify side-input cache sub-options (maximumTableCacheSize, "
+              + "tableCacheRefreshInterval, tableCachePollingBuckets) without enabling side-input table cache via withSideInputTableCache().");
+
+      PCollectionView<Map<String, SerializableTableSpec>> metadataView = null;
+      if (getUseSideInputTableCache()) {
+        TableMetadataDriver.Builder driverBuilder =
+            TableMetadataDriver.builder()
+                .setCatalogConfig(getCatalogConfig())
+                .setDynamicDestinations(destinations);
+
+        if (getMaximumTableCacheSize() != null) {
+          driverBuilder.setMaximumCacheSize(getMaximumTableCacheSize());
+        }
+        if (getTableCacheRefreshInterval() != null) {
+          driverBuilder.setRefreshInterval(getTableCacheRefreshInterval());
+        }
+        if (getTableCachePollingBuckets() != null) {
+          driverBuilder.setPollingBuckets(getTableCachePollingBuckets());
+        }
+
+        metadataView = input.apply("GenerateTableMetadataView", driverBuilder.build().asView());
+      }
+
       switch (getDistributionMode()) {
         case NONE:
           Preconditions.checkArgument(
@@ -563,12 +716,14 @@ public class IcebergIO {
                       destinations,
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
-                      getWriteProperties()));
+                      getWriteProperties(),
+                      metadataView));
         case HASH:
           return input
               .apply(
                   "AssignDestinationAndPartition",
-                  new AssignDestinationsAndPartitions(destinations, getCatalogConfig()))
+                  new AssignDestinationsAndPartitions(
+                      destinations, getCatalogConfig(), metadataView))
               .apply(
                   "Write Rows to Partitions",
                   new WriteToPartitions(
@@ -576,7 +731,8 @@ public class IcebergIO {
                       destinations,
                       getTriggeringFrequency(),
                       getAutoSharding(),
-                      getWriteProperties()));
+                      getWriteProperties(),
+                      metadataView));
         default:
           throw new UnsupportedOperationException(
               "Unsupported distribution mode: " + getDistributionMode());
@@ -750,8 +906,7 @@ public class IcebergIO {
 
       Table table = TableCache.get(getCatalogConfig(), tableId);
 
-      @Nullable
-      String updateCompatibilityVersion =
+      @Nullable String updateCompatibilityVersion =
           input
               .getPipeline()
               .getOptions()

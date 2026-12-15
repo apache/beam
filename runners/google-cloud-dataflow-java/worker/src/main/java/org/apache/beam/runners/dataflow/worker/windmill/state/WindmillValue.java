@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.util.concurrent.Futures;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
@@ -28,7 +29,6 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
 
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
@@ -41,8 +41,10 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
 
   /** Whether we've modified the value since creation of this state. */
   private boolean modified = false;
+
   /** Whether the in memory value is the true value. */
   private boolean valueIsKnown = false;
+
   /** The size of the encoded value */
   private long cachedSize = -1;
 

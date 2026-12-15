@@ -39,6 +39,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import com.google.common.io.Files;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -57,7 +58,6 @@ import org.apache.beam.sdk.transforms.Distinct;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Files;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.junit.Rule;
@@ -151,8 +151,7 @@ abstract class FileWriteSchemaTransformFormatProviderTest {
   public void invalidConfigurationWithParquet() {
     String to = folder(getFormat(), "configuration_with_parquet");
     FileWriteSchemaTransformConfiguration configuration =
-        buildConfiguration(to)
-            .toBuilder()
+        buildConfiguration(to).toBuilder()
             .setParquetConfiguration(
                 parquetConfigurationBuilder()
                     .setCompressionCodecName(CompressionCodecName.GZIP.name())
@@ -184,8 +183,7 @@ abstract class FileWriteSchemaTransformFormatProviderTest {
   public void invalidConfigurationWithXml() {
     String to = folder(getFormat(), "configuration_with_xml");
     FileWriteSchemaTransformConfiguration configuration =
-        buildConfiguration(to)
-            .toBuilder()
+        buildConfiguration(to).toBuilder()
             .setXmlConfiguration(
                 xmlConfigurationBuilder()
                     .setRootElement("rootElement")
@@ -289,8 +287,7 @@ abstract class FileWriteSchemaTransformFormatProviderTest {
     String to = folder(getFormat(), "csv_configuration");
     FileWriteSchemaTransformProvider provider = new FileWriteSchemaTransformProvider();
     FileWriteSchemaTransformConfiguration configuration =
-        buildConfiguration(to)
-            .toBuilder()
+        buildConfiguration(to).toBuilder()
             .setCsvConfiguration(
                 csvConfigurationBuilder()
                     .setPredefinedCsvFormat(CSVFormat.Predefined.Default.name())

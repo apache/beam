@@ -19,6 +19,7 @@ package org.apache.beam.it.gcp.bigquery;
 
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.toTableReference;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryUtils.toTableSpec;
+import static org.apache.beam.sdk.io.gcp.testing.BigtableUtils.TEMP_DATASET_PREFIX;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
@@ -28,6 +29,9 @@ import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.bigquery.storage.v1.FlushRowsResponse;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
@@ -59,9 +63,6 @@ import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.junit.AfterClass;
@@ -95,7 +96,7 @@ public class BigQueryStreamingLT extends IOLoadTestBase {
 
   private static final BigqueryClient BQ_CLIENT = new BigqueryClient("BigQueryStreamingLT");
   private static final String BIG_QUERY_DATASET_ID =
-      "storage_api_sink_load_test_" + System.nanoTime();
+      TEMP_DATASET_PREFIX + "sink_load_test_" + System.nanoTime();
 
   private TestConfiguration config;
   private Integer crashIntervalSeconds;
@@ -128,8 +129,7 @@ public class BigQueryStreamingLT extends IOLoadTestBase {
     }
 
     // Set expected table if the property is provided,
-    @Nullable
-    String expectedTable =
+    @Nullable String expectedTable =
         TestProperties.getProperty("expectedTable", "", TestProperties.Type.PROPERTY);
     if (!Strings.isNullOrEmpty(expectedTable)) {
       config = config.toBuilder().setExpectedTable(expectedTable).build();

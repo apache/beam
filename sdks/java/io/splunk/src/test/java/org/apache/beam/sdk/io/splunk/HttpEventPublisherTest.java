@@ -26,6 +26,9 @@ import static org.mockserver.integration.ClientAndServer.startClientAndServer;
 import com.google.api.client.http.GenericUrl;
 import com.google.api.client.http.HttpContent;
 import com.google.api.client.util.ExponentialBackOff;
+import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableList;
+import com.google.common.io.Resources;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -35,9 +38,6 @@ import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import javax.net.ssl.SSLHandshakeException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Resources;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockserver.configuration.ConfigurationProperties;
@@ -96,7 +96,10 @@ public class HttpEventPublisherTest {
 
   @Test
   public void stringPayloadTest()
-      throws IOException, NoSuchAlgorithmException, KeyStoreException, KeyManagementException,
+      throws IOException,
+          NoSuchAlgorithmException,
+          KeyStoreException,
+          KeyManagementException,
           CertificateException {
 
     HttpEventPublisher publisher =
@@ -121,7 +124,10 @@ public class HttpEventPublisherTest {
 
   @Test
   public void contentTest()
-      throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, IOException,
+      throws NoSuchAlgorithmException,
+          KeyStoreException,
+          KeyManagementException,
+          IOException,
           CertificateException {
 
     HttpEventPublisher publisher =
@@ -166,7 +172,10 @@ public class HttpEventPublisherTest {
 
   @Test
   public void configureBackOffDefaultTest()
-      throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, IOException,
+      throws NoSuchAlgorithmException,
+          KeyStoreException,
+          KeyManagementException,
+          IOException,
           CertificateException {
 
     HttpEventPublisher publisherDefaultBackOff =
@@ -184,7 +193,10 @@ public class HttpEventPublisherTest {
 
   @Test
   public void configureBackOffCustomTest()
-      throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, IOException,
+      throws NoSuchAlgorithmException,
+          KeyStoreException,
+          KeyManagementException,
+          IOException,
           CertificateException {
 
     int timeoutInMillis = 600000; // 10 minutes

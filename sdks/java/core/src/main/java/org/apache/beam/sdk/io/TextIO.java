@@ -17,13 +17,17 @@
  */
 package org.apache.beam.sdk.io;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.FileIO.ReadMatches.DirectoryTreatment;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 import static org.apache.commons.compress.utils.CharsetNames.UTF_8;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Predicates;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
@@ -56,10 +60,6 @@ import org.apache.beam.sdk.transforms.errorhandling.ErrorHandler;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -346,7 +346,9 @@ public class TextIO {
       return toBuilder().setMatchConfiguration(matchConfiguration).build();
     }
 
-    /** @deprecated Use {@link #withCompression}. */
+    /**
+     * @deprecated Use {@link #withCompression}.
+     */
     @Deprecated
     public Read withCompressionType(TextIO.CompressionType compressionType) {
       return withCompression(compressionType.canonical);
@@ -511,7 +513,9 @@ public class TextIO {
       return toBuilder().setMatchConfiguration(configuration).build();
     }
 
-    /** @deprecated Use {@link #withCompression}. */
+    /**
+     * @deprecated Use {@link #withCompression}.
+     */
     @Deprecated
     public ReadAll withCompressionType(TextIO.CompressionType compressionType) {
       return withCompression(compressionType.canonical);
@@ -709,6 +713,9 @@ public class TextIO {
     /** Batch max buffering duration for input records. */
     abstract @Nullable Duration getBatchMaxBufferingDuration();
 
+    /** Byte threshold above which a streaming bundle is written directly to temporary files. */
+    abstract @Nullable Long getDirectWriteByteThreshold();
+
     /** Whether to write windowed output files. */
     abstract boolean getWindowedWrites();
 
@@ -775,6 +782,9 @@ public class TextIO {
 
       abstract Builder<UserT, DestinationT> setBatchMaxBufferingDuration(
           @Nullable Duration batchMaxBufferingDuration);
+
+      abstract Builder<UserT, DestinationT> setDirectWriteByteThreshold(
+          @Nullable Long directWriteByteThreshold);
 
       abstract Builder<UserT, DestinationT> setWindowedWrites(boolean windowedWrites);
 
@@ -920,6 +930,13 @@ public class TextIO {
     public TypedWrite<UserT, DestinationT> withBatchMaxBufferingDuration(
         @Nullable Duration batchMaxBufferingDuration) {
       return toBuilder().setBatchMaxBufferingDuration(batchMaxBufferingDuration).build();
+    }
+
+    /** See {@link WriteFiles#withDirectWriteByteThreshold(long)}. */
+    public TypedWrite<UserT, DestinationT> withDirectWriteByteThreshold(long thresholdBytes) {
+      checkArgument(
+          thresholdBytes > 0, "thresholdBytes must be positive, but was: %s", thresholdBytes);
+      return toBuilder().setDirectWriteByteThreshold(thresholdBytes).build();
     }
 
     /** Set the base directory used to generate temporary files. */
@@ -1130,9 +1147,7 @@ public class TextIO {
       checkArgument(
           1
               == Iterables.size(
-                  allToArgs.stream()
-                      .filter(Predicates.notNull()::apply)
-                      .collect(Collectors.toList())),
+                  allToArgs.stream().filter(Predicates.notNull()).collect(Collectors.toList())),
           "Exactly one of filename policy, dynamic destinations, filename prefix, or destination "
               + "function must be set");
 
@@ -1190,6 +1205,9 @@ public class TextIO {
       }
       if (getBatchMaxBufferingDuration() != null) {
         write = write.withBatchMaxBufferingDuration(getBatchMaxBufferingDuration());
+      }
+      if (getDirectWriteByteThreshold() != null) {
+        write = write.withDirectWriteByteThreshold(getDirectWriteByteThreshold());
       }
       return input.apply("WriteFiles", write);
     }
@@ -1384,6 +1402,11 @@ public class TextIO {
       return new Write(inner.withBatchMaxBufferingDuration(batchMaxBufferingDuration));
     }
 
+    /** See {@link TypedWrite#withDirectWriteByteThreshold(long)}. */
+    public Write withDirectWriteByteThreshold(long thresholdBytes) {
+      return new Write(inner.withDirectWriteByteThreshold(thresholdBytes));
+    }
+
     /**
      * Specify that output filenames are wanted.
      *
@@ -1412,7 +1435,9 @@ public class TextIO {
     }
   }
 
-  /** @deprecated Use {@link Compression}. */
+  /**
+   * @deprecated Use {@link Compression}.
+   */
   @Deprecated
   public enum CompressionType {
     /** See {@link Compression#AUTO}. */

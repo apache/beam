@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.firestore;
 
+import static com.google.common.collect.Lists.newArrayList;
 import static org.apache.beam.sdk.io.gcp.firestore.FirestoreProtoHelpers.newWrite;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists.newArrayList;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -44,6 +44,7 @@ import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.ApiExceptionFactory;
 import com.google.api.gax.rpc.UnaryCallable;
+import com.google.common.collect.ImmutableMap;
 import com.google.firestore.v1.BatchWriteRequest;
 import com.google.firestore.v1.BatchWriteResponse;
 import com.google.firestore.v1.Write;
@@ -72,7 +73,6 @@ import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.Sleeper;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Before;
@@ -359,8 +359,7 @@ public abstract class BaseFirestoreV1WriteFnTest<
     final long docCount = totalDocCount / numWorkers;
     LOG.info("docCount = {}", docCount);
     RpcQosOptions options =
-        rpcQosOptions
-            .toBuilder()
+        rpcQosOptions.toBuilder()
             .withHintMaxNumWorkers(numWorkers)
             .withSamplePeriod(Duration.standardMinutes(10))
             // .withBatchInitialCount(5)
@@ -483,9 +482,7 @@ public abstract class BaseFirestoreV1WriteFnTest<
         BatchWriteRequest.newBuilder().setDatabase("projects/testing-project/databases/(default)");
 
     BatchWriteRequest expectedGroup1Request =
-        builder
-            .build()
-            .toBuilder()
+        builder.build().toBuilder()
             .addWrites(write0)
             .addWrites(write1)
             .addWrites(write2)

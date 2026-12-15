@@ -19,6 +19,8 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
+import com.google.common.primitives.Primitives;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Type;
@@ -45,9 +47,9 @@ import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.TypeConversionsFactory;
 import org.apache.beam.sdk.transforms.SerializableFunction;
+import org.apache.beam.sdk.transforms.SerializableFunctions;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Primitives;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,8 +69,32 @@ public class ConvertHelpers {
 
   private static final Logger LOG = LoggerFactory.getLogger(ConvertHelpers.class);
   private static final Object lock = new Object();
+  private static final ByteBuddy BYTE_BUDDY = new ByteBuddy();
+  // Anchored directly to non-parameterized output classes so parameterized container types
+  // (e.g. List<UserEnum>) never pin user ClassLoaders on immortal bootstrap JDK classes.
+  private static final ClassValue<SerializableFunction<?, ?>> CACHED_PRIMITIVE_CONVERTERS =
+      new ClassValue<SerializableFunction<?, ?>>() {
+        @Override
+        protected SerializableFunction<?, ?> computeValue(Class<?> outputClass) {
+          TypeDescriptor<?> resolvedOutputType = TypeDescriptor.of(outputClass);
+          Type expectedInputType =
+              ByteBuddyUtils.DefaultTypeConversionsFactory.INSTANCE
+                  .createTypeConversion(false)
+                  .convert(resolvedOutputType);
+          return buildConvertPrimitive(
+              expectedInputType,
+              resolvedOutputType,
+              ByteBuddyUtils.DefaultTypeConversionsFactory.INSTANCE);
+        }
+      };
 
   /** Return value after converting a schema. */
+  @SuppressFBWarnings(
+      value = "CT_CONSTRUCTOR_THROW",
+      justification =
+          "Pre-existing finding, not triaged yet."
+              + " Making the class final or moving the throwing code"
+              + " into a static factory method may fix it.")
   public static class ConvertedSchemaInformation<T> implements Serializable {
     // If the output type is a composite type, this is the schema coder.
     public final @Nullable SchemaCoder<T> outputSchemaCoder;
@@ -164,9 +190,6 @@ public class ConvertHelpers {
               + fieldType);
     }
 
-    Type expectedInputType =
-        typeConversionsFactory.createTypeConversion(false).convert(outputTypeDescriptor);
-
     TypeDescriptor<?> outputType = outputTypeDescriptor;
     if (outputType.getRawType().isPrimitive()) {
       // A SerializableFunction can only return an Object type, so if the DoFn parameter is a
@@ -175,18 +198,42 @@ public class ConvertHelpers {
       outputType = TypeDescriptor.of(Primitives.wrap(outputType.getRawType()));
     }
 
+    final TypeDescriptor<?> resolvedOutputType = outputType;
+    // Only cache for the stateless DefaultTypeConversionsFactory and non-parameterized output
+    // classes so stateful factories never collide and parameterized container types never pin
+    // user ClassLoaders onto bootstrap JDK classes.
+    if (typeConversionsFactory.getClass() == ByteBuddyUtils.DefaultTypeConversionsFactory.class
+        && resolvedOutputType.getType() instanceof Class<?>) {
+      return (SerializableFunction<?, OutputT>)
+          CACHED_PRIMITIVE_CONVERTERS.get(resolvedOutputType.getRawType());
+    }
+    Type expectedInputType =
+        typeConversionsFactory.createTypeConversion(false).convert(outputTypeDescriptor);
+    return (SerializableFunction<?, OutputT>)
+        buildConvertPrimitive(expectedInputType, resolvedOutputType, typeConversionsFactory);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static SerializableFunction<?, ?> buildConvertPrimitive(
+      Type expectedInputType,
+      TypeDescriptor<?> resolvedOutputType,
+      TypeConversionsFactory typeConversionsFactory) {
+    if (ByteBuddyUtils.isIdentityConversion(
+        s -> typeConversionsFactory.createSetterConversions(s).convert(resolvedOutputType))) {
+      return SerializableFunctions.identity();
+    }
     TypeDescription.Generic genericType =
         TypeDescription.Generic.Builder.parameterizedType(
-                SerializableFunction.class, expectedInputType, outputType.getType())
+                SerializableFunction.class, expectedInputType, resolvedOutputType.getType())
             .build();
     DynamicType.Builder<SerializableFunction> builder =
-        (DynamicType.Builder<SerializableFunction>) new ByteBuddy().subclass(genericType);
+        (DynamicType.Builder<SerializableFunction>) BYTE_BUDDY.subclass(genericType);
 
     try {
       return builder
           .visit(new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES))
           .method(ElementMatchers.named("apply"))
-          .intercept(new ConvertPrimitiveInstruction(outputType, typeConversionsFactory))
+          .intercept(new ConvertPrimitiveInstruction(resolvedOutputType, typeConversionsFactory))
           .make()
           .load(
               ReflectHelpers.findClassLoader(), getClassLoadingStrategy(SerializableFunction.class))

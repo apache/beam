@@ -126,6 +126,8 @@ class OffsetRangeTracker(iobase.RangeTracker):
       self._last_attempted_record_start = record_start
       if record_start >= self.stop_position():
         return False
+      if self._last_record_start == -1:
+        self._start_offset = record_start
       self._offset_of_last_split_point = record_start
       self._last_record_start = record_start
       self._split_points_seen += 1
@@ -429,7 +431,7 @@ class LexicographicKeyRangeTracker(OrderedPositionRangeTracker):
     istart = cls._bytestring_to_int(start, prec)
     ikey = cls._bytestring_to_int(key, prec)
     iend = cls._bytestring_to_int(end, prec) if end else 1 << (prec * 8)
-    return float(ikey - istart) / (iend - istart)
+    return (ikey - istart) / (iend - istart)
 
   @staticmethod
   def _bytestring_to_int(s: Union[bytes, str], prec: int) -> int:

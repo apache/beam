@@ -17,10 +17,10 @@
  */
 package org.apache.beam.sdk.options;
 
+import com.google.common.collect.Comparators;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Comparators;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Options used to configure streaming. */
@@ -41,10 +41,19 @@ public interface StreamingOptions extends ApplicationNameOptions, PipelineOption
       "If set, attempts to produce a pipeline compatible with this prior version of the Beam SDK."
           + " This string should be interpreted and compared per https://semver.org/."
           + " See, for example, https://cloud.google.com/dataflow/docs/guides/updating-a-pipeline.")
-  @Nullable
-  String getUpdateCompatibilityVersion();
+  @Nullable String getUpdateCompatibilityVersion();
 
   void setUpdateCompatibilityVersion(@Nullable String updateCompatibilityVersion);
+
+  /**
+   * The desired number of initial splits for UnboundedSources. If this value is <=0, a default
+   * number of splits will be chosen.
+   */
+  @Description("The desired number of initial splits for UnboundedSources.")
+  @Default.Integer(0)
+  int getDesiredNumUnboundedSourceSplits();
+
+  void setDesiredNumUnboundedSourceSplits(int value);
 
   static boolean updateCompatibilityVersionLessThan(PipelineOptions options, String version) {
     if (options == null) {

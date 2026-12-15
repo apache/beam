@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.spark;
 
+import com.google.common.base.Joiner;
+import com.google.common.collect.Lists;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
@@ -31,8 +33,6 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.PInput;
 import org.apache.beam.sdk.values.POutput;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 
 /**
  * Pipeline visitor for translating a Beam pipeline into equivalent Spark operations. Used for
@@ -175,7 +175,9 @@ public class SparkNativePipelineVisitor extends SparkRunner.Evaluator {
 
     private String replaceFnString(
         Class<? extends PTransform> transformClass, String transformString, String fnFieldName)
-        throws IllegalAccessException, InvocationTargetException, NoSuchMethodException,
+        throws IllegalAccessException,
+            InvocationTargetException,
+            NoSuchMethodException,
             NoSuchFieldException {
       Object fn =
           transformClass.getMethod("get" + StringUtils.capitalize(fnFieldName)).invoke(transform);

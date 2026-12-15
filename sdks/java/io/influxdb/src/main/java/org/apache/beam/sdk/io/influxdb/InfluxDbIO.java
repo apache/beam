@@ -17,11 +17,12 @@
  */
 package org.apache.beam.sdk.io.influxdb;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.influxdb.BatchOptions.DEFAULT_BUFFER_LIMIT;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,7 +46,6 @@ import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.influxdb.InfluxDB;
 import org.influxdb.InfluxDB.ConsistencyLevel;
@@ -234,6 +234,7 @@ public class InfluxDbIO {
       builder.addIfNotNull(DisplayData.item("query", query()));
     }
   }
+
   /** A InfluxDb {@link BoundedSource} reading {@link String} from a given instance. */
   static class InfluxDBSource extends BoundedSource<String> {
     private final Read spec;

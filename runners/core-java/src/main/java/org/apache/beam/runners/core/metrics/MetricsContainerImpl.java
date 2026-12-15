@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.core.metrics;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoConstants.TypeUrns.BOUNDED_TRIE_TYPE;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoConstants.TypeUrns.DISTRIBUTION_INT64_TYPE;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoConstants.TypeUrns.HISTOGRAM_TYPE;
@@ -35,8 +36,10 @@ import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encod
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeInt64Gauge;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeInt64Histogram;
 import static org.apache.beam.runners.core.metrics.MonitoringInfoEncodings.encodeStringSet;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
@@ -57,9 +60,6 @@ import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.util.HistogramData;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -290,7 +290,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
         extractHistogramUpdates(histograms));
   }
 
-  /** @return The MonitoringInfo metadata from the metric. */
+  /**
+   * @return The MonitoringInfo metadata from the metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder metricToMonitoringMetadata(
       MetricKey metricKey, String typeUrn, String userUrn) {
     SimpleMonitoringInfoBuilder builder = new SimpleMonitoringInfoBuilder(true);
@@ -339,7 +341,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     return builder.build();
   }
 
-  /** @return The MonitoringInfo metadata from the counter metric. */
+  /**
+   * @return The MonitoringInfo metadata from the counter metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder counterToMonitoringMetadata(MetricKey metricKey) {
     return metricToMonitoringMetadata(
         metricKey,
@@ -347,7 +351,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
         MonitoringInfoConstants.Urns.USER_SUM_INT64);
   }
 
-  /** @return The MonitoringInfo generated from the counter metricUpdate. */
+  /**
+   * @return The MonitoringInfo generated from the counter metricUpdate.
+   */
   private @Nullable MonitoringInfo counterUpdateToMonitoringInfo(MetricUpdate<Long> metricUpdate) {
     SimpleMonitoringInfoBuilder builder = counterToMonitoringMetadata(metricUpdate.getKey());
     if (builder == null) {
@@ -357,7 +363,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     return builder.build();
   }
 
-  /** @return The MonitoringInfo metadata from the distribution metric. */
+  /**
+   * @return The MonitoringInfo metadata from the distribution metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder distributionToMonitoringMetadata(
       MetricKey metricKey) {
     return metricToMonitoringMetadata(
@@ -380,7 +388,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     return builder.build();
   }
 
-  /** @return The MonitoringInfo metadata from the gauge metric. */
+  /**
+   * @return The MonitoringInfo metadata from the gauge metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder gaugeToMonitoringMetadata(MetricKey metricKey) {
     return metricToMonitoringMetadata(
         metricKey,
@@ -402,7 +412,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     return builder.build();
   }
 
-  /** @return The MonitoringInfo metadata from the string set metric. */
+  /**
+   * @return The MonitoringInfo metadata from the string set metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder stringSetToMonitoringMetadata(MetricKey metricKey) {
     return metricToMonitoringMetadata(
         metricKey,
@@ -410,7 +422,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
         MonitoringInfoConstants.Urns.USER_SET_STRING);
   }
 
-  /** @return The MonitoringInfo metadata from the string set metric. */
+  /**
+   * @return The MonitoringInfo metadata from the string set metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder boundedTrieToMonitoringMetadata(
       MetricKey metricKey) {
     return metricToMonitoringMetadata(
@@ -419,7 +433,9 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
         MonitoringInfoConstants.Urns.USER_BOUNDED_TRIE);
   }
 
-  /** @return The MonitoringInfo metadata from the histogram metric. */
+  /**
+   * @return The MonitoringInfo metadata from the histogram metric.
+   */
   private @Nullable SimpleMonitoringInfoBuilder histogramToMonitoringMetadata(MetricKey metricKey) {
     return metricToMonitoringMetadata(
         metricKey,

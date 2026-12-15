@@ -20,6 +20,8 @@ package org.apache.beam.runners.spark;
 import static org.apache.beam.runners.fnexecution.translation.PipelineTranslatorUtils.hasUnboundedPCollections;
 import static org.apache.beam.runners.spark.SparkCommonPipelineOptions.prepareFilesToStage;
 
+import com.google.common.base.Preconditions;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +37,7 @@ import org.apache.beam.runners.jobsubmission.PortablePipelineRunner;
 import org.apache.beam.runners.spark.metrics.MetricsAccumulator;
 import org.apache.beam.runners.spark.translation.SparkBatchPortablePipelineTranslator;
 import org.apache.beam.runners.spark.translation.SparkContextFactory;
+import org.apache.beam.runners.spark.translation.SparkDatasetPortablePipelineTranslator;
 import org.apache.beam.runners.spark.translation.SparkPortablePipelineTranslator;
 import org.apache.beam.runners.spark.translation.SparkStreamingPortablePipelineTranslator;
 import org.apache.beam.runners.spark.translation.SparkStreamingTranslationContext;
@@ -52,8 +55,6 @@ import org.apache.beam.sdk.util.construction.graph.ProtoOverrides;
 import org.apache.beam.sdk.util.construction.graph.SplittableParDoExpander;
 import org.apache.beam.sdk.util.construction.graph.TrivialNativeTransformExpander;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.Struct;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.streaming.api.java.JavaStreamingContext;
 import org.apache.spark.streaming.api.java.JavaStreamingListener;
@@ -81,8 +82,14 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
   @Override
   public PortablePipelineResult run(RunnerApi.Pipeline pipeline, JobInfo jobInfo) {
     SparkPortablePipelineTranslator translator;
-    boolean isStreaming = pipelineOptions.isStreaming() || hasUnboundedPCollections(pipeline);
-    if (isStreaming) {
+    boolean useStructuredStreaming = pipelineOptions.getUseStructuredStreaming();
+    // The Dataset backend never uses the DStream translator or a streaming context.
+    boolean useDStreams =
+        !useStructuredStreaming
+            && (pipelineOptions.isStreaming() || hasUnboundedPCollections(pipeline));
+    if (useStructuredStreaming) {
+      translator = new SparkDatasetPortablePipelineTranslator();
+    } else if (useDStreams) {
       translator = new SparkStreamingPortablePipelineTranslator();
     } else {
       translator = new SparkBatchPortablePipelineTranslator();
@@ -108,26 +115,35 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
             ? trimmedPipeline
             : GreedyPipelineFuser.fuse(trimmedPipeline).toPipeline();
 
+    // Avoid inheriting a stale Spark ExecutorClassLoader leaked onto shared executor threads.
+    Thread.currentThread().setContextClassLoader(SparkPipelineRunner.class.getClassLoader());
     prepareFilesToStage(pipelineOptions);
     PortablePipelineResult result;
     final JavaSparkContext jsc = SparkContextFactory.getSparkContext(pipelineOptions);
 
-    // Initialize accumulators.
+    // Initialize accumulators. Only the DStream streaming path uses the metrics checkpoint.
     MetricsEnvironment.setMetricsSupported(true);
-    MetricsAccumulator.init(pipelineOptions, jsc);
+    MetricsAccumulator.init(
+        pipelineOptions, jsc, !useStructuredStreaming && pipelineOptions.isStreaming());
 
     final SparkTranslationContext context =
         translator.createTranslationContext(jsc, pipelineOptions, jobInfo);
     final ExecutorService executorService =
         Executors.newSingleThreadExecutor(
             new ThreadFactoryBuilder()
+                .setThreadFactory(
+                    r -> {
+                      Thread t = new Thread(r);
+                      t.setContextClassLoader(SparkPipelineRunner.class.getClassLoader());
+                      return t;
+                    })
                 .setDaemon(true)
                 .setNameFormat("DefaultSparkRunner-thread")
                 .build());
 
     LOG.info("Running job {} on Spark master {}", jobInfo.jobId(), jsc.master());
 
-    if (isStreaming) {
+    if (useDStreams) {
       final JavaStreamingContext jssc =
           ((SparkStreamingTranslationContext) context).getStreamingContext();
 

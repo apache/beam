@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.extensions.protobuf;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
@@ -41,8 +43,6 @@ import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.initialization.qual.UnknownInitialization;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNull;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -316,13 +316,11 @@ public class ProtoBeamConverter {
       return (BeamToProtoConverter<T, T>) IDENTITY;
     }
 
-    @NonNull
-    ProtoT convert(@NonNull BeamT value);
+    @NonNull ProtoT convert(@NonNull BeamT value);
   }
 
   interface FromProtoGetter<BeamT> {
-    @Nullable
-    BeamT getFromProto(Message message);
+    @Nullable BeamT getFromProto(Message message);
   }
 
   @FunctionalInterface
@@ -333,8 +331,7 @@ public class ProtoBeamConverter {
       return (ProtoToBeamConverter<T, T>) IDENTITY;
     }
 
-    @NonNull
-    BeamT convert(@NonNull ProtoT protoValue);
+    @NonNull BeamT convert(@NonNull ProtoT protoValue);
   }
 
   interface ToProtoSetter<BeamT> {

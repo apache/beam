@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.schemas;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.CaseFormat;
 import java.io.Serializable;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
@@ -37,7 +38,6 @@ import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.utils.ReflectUtils;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Represents type information for a Java type that will be used to infer a Schema type. */
@@ -162,8 +162,7 @@ public abstract class FieldValueTypeInformation implements Serializable {
       String original, T member) {
     @Nullable SchemaFieldName fieldName = member.getAnnotation(SchemaFieldName.class);
     @Nullable SchemaCaseFormat caseFormatAnnotation = member.getAnnotation(SchemaCaseFormat.class);
-    @Nullable
-    SchemaCaseFormat classCaseFormatAnnotation =
+    @Nullable SchemaCaseFormat classCaseFormatAnnotation =
         member.getDeclaringClass().getAnnotation(SchemaCaseFormat.class);
     if (fieldName != null) {
       if (caseFormatAnnotation != null) {
@@ -184,8 +183,8 @@ public abstract class FieldValueTypeInformation implements Serializable {
 
   public static <T extends AnnotatedElement & Member> @Nullable String getFieldDescription(
       T member) {
-    @Nullable
-    SchemaFieldDescription fieldDescription = member.getAnnotation(SchemaFieldDescription.class);
+    @Nullable SchemaFieldDescription fieldDescription =
+        member.getAnnotation(SchemaFieldDescription.class);
     if (fieldDescription == null) {
       return null;
     }

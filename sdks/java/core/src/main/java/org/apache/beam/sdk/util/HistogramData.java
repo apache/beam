@@ -19,6 +19,9 @@ package org.apache.beam.sdk.util;
 
 import com.google.auto.value.AutoValue;
 import com.google.auto.value.extension.memoized.Memoized;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.math.DoubleMath;
+import com.google.common.math.IntMath;
 import java.io.Serializable;
 import java.math.RoundingMode;
 import java.util.Arrays;
@@ -29,9 +32,6 @@ import org.apache.beam.model.pipeline.v1.MetricsApi.HistogramValue.BucketOptions
 import org.apache.beam.model.pipeline.v1.MetricsApi.HistogramValue.BucketOptions.Base2Exponent;
 import org.apache.beam.model.pipeline.v1.MetricsApi.HistogramValue.BucketOptions.Linear;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.DoubleMath;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.IntMath;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -469,14 +469,19 @@ public class HistogramData implements Serializable {
   public interface BucketType extends Serializable {
     // Lower bound of a starting bucket.
     double getRangeFrom();
+
     // Upper bound of an ending bucket.
     double getRangeTo();
+
     // The number of buckets.
     int getNumBuckets();
+
     // Get the bucket array index for the given value.
     int getBucketIndex(double value);
+
     // Get the bucket size for the given bucket array index.
     double getBucketSize(int index);
+
     // Get the accumulated bucket size from bucket index 0 until endIndex.
     // Generally, this can be calculated as `sigma(0 <= i < endIndex) getBucketSize(i)`.
     double getAccumulatedBucketSize(int endIndex);

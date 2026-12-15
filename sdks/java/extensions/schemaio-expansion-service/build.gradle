@@ -52,7 +52,7 @@ dependencies {
     implementation project(path: ":model:pipeline", configuration: "shadow")
     implementation project(path: ":sdks:java:core", configuration: "shadow")
     implementation library.java.vendored_grpc_1_69_0
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     // Stage default drivers for JdbcIO schema transforms
     implementation 'mysql:mysql-connector-java:8.0.22'
     permitUnusedDeclared 'mysql:mysql-connector-java:8.0.22' // BEAM-11761
@@ -66,6 +66,12 @@ dependencies {
     permitUnusedDeclared 'com.google.cloud.sql:postgres-socket-factory:1.25.0'
     implementation 'com.google.cloud.sql:mysql-socket-factory-connector-j-8:1.25.0'
     permitUnusedDeclared 'com.google.cloud.sql:mysql-socket-factory-connector-j-8:1.25.0'
+    implementation enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
+    permitUnusedDeclared enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
+    implementation library.java.google_cloud_secret_manager
+    permitUnusedDeclared library.java.google_cloud_secret_manager
+    implementation library.java.proto_google_cloud_secret_manager_v1
+    permitUnusedDeclared library.java.proto_google_cloud_secret_manager_v1
     testImplementation library.java.junit
     testImplementation library.java.mockito_core
     runtimeOnly ("org.xerial:sqlite-jdbc:3.49.1.0")

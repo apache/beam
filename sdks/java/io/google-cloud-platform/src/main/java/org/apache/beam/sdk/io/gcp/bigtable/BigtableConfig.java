@@ -17,10 +17,12 @@
  */
 package org.apache.beam.sdk.io.gcp.bigtable;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
 import com.google.cloud.bigtable.config.BigtableOptions;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
 import java.io.Serializable;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.extensions.gcp.auth.CredentialFactory;
@@ -29,8 +31,6 @@ import org.apache.beam.sdk.io.gcp.bigtable.changestreams.dao.BigtableClientOverr
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.display.DisplayData;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Configuration for a Cloud Bigtable client. */
@@ -62,8 +62,9 @@ public abstract class BigtableConfig implements Serializable {
   abstract @Nullable BigtableOptions getBigtableOptions();
 
   /** Configurator of the effective Bigtable Options. */
-  abstract @Nullable SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder>
-      getBigtableOptionsConfigurator();
+  abstract @Nullable
+      SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder>
+          getBigtableOptionsConfigurator();
 
   /** Weather validate that table exists before writing. */
   abstract boolean getValidate();
@@ -98,13 +99,17 @@ public abstract class BigtableConfig implements Serializable {
 
     abstract Builder setAppProfileId(ValueProvider<String> appProfileId);
 
-    /** @deprecated please set the options directly in BigtableIO. */
+    /**
+     * @deprecated please set the options directly in BigtableIO.
+     */
     @Deprecated
     abstract Builder setBigtableOptions(BigtableOptions options);
 
     abstract Builder setValidate(boolean validate);
 
-    /** @deprecated please set the options directly in BigtableIO. */
+    /**
+     * @deprecated please set the options directly in BigtableIO.
+     */
     @Deprecated
     abstract Builder setBigtableOptionsConfigurator(
         SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder> optionsConfigurator);
@@ -123,12 +128,12 @@ public abstract class BigtableConfig implements Serializable {
   }
 
   public BigtableConfig withProjectId(ValueProvider<String> projectId) {
-    checkArgument(projectId != null, "Project Id of BigTable can not be null");
+    checkArgument(projectId != null, "Project Id of Bigtable can not be null");
     return toBuilder().setProjectId(projectId).build();
   }
 
   public BigtableConfig withInstanceId(ValueProvider<String> instanceId) {
-    checkArgument(instanceId != null, "Instance Id of BigTable can not be null");
+    checkArgument(instanceId != null, "Instance Id of Bigtable can not be null");
     return toBuilder().setInstanceId(instanceId).build();
   }
 
@@ -137,14 +142,18 @@ public abstract class BigtableConfig implements Serializable {
     return toBuilder().setAppProfileId(appProfileId).build();
   }
 
-  /** @deprecated please set the options directly in BigtableIO. */
+  /**
+   * @deprecated please set the options directly in BigtableIO.
+   */
   @Deprecated
   public BigtableConfig withBigtableOptions(BigtableOptions options) {
     checkArgument(options != null, "Bigtable options can not be null");
     return toBuilder().setBigtableOptions(options).build();
   }
 
-  /** @deprecated please set the options directly in BigtableIO. */
+  /**
+   * @deprecated please set the options directly in BigtableIO.
+   */
   @Deprecated
   public BigtableConfig withBigtableOptionsConfigurator(
       SerializableFunction<BigtableOptions.Builder, BigtableOptions.Builder> configurator) {

@@ -26,12 +26,20 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasProperty;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -57,10 +65,6 @@ import org.apache.beam.sdk.util.RowFilter;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogUtil;
@@ -75,7 +79,12 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.EqualityDeleteWriter;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
+import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappedFields;
@@ -85,6 +94,7 @@ import org.apache.iceberg.parquet.ParquetUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.StringType;
 import org.apache.iceberg.types.Types.StructType;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -239,19 +249,6 @@ public class IcebergIOReadTest {
   }
 
   @Test
-  public void testCdcFailsWhenProjectionDropsIdentifierFields() {
-    assumeTrue(useIncrementalScan);
-    TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
-    warehouse.createTable(tableId, schemaForMode(TestFixtures.SCHEMA, 1));
-    IcebergIO.ReadRows read =
-        IcebergIO.readRows(catalogConfig()).from(tableId).withCdc().dropping(singletonList("id"));
-
-    thrown.expect(IllegalArgumentException.class);
-    thrown.expectMessage("projected schema must not drop primary key fields");
-    read.expand(PBegin.in(testPipeline));
-  }
-
-  @Test
   public void testFailWhenDropAndKeepAreSet() {
     TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
     warehouse.createTable(tableId, TestFixtures.SCHEMA);
@@ -288,6 +285,26 @@ public class IcebergIOReadTest {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage(
         "Invalid source configuration: 'keep' specifies unknown field(s): [unknown]");
+    read.expand(PBegin.in(testPipeline));
+  }
+
+  /** A filter that can't be converted fails at construction, not on the workers. */
+  @Test
+  public void testFailWhenFilterCannotBeConverted() {
+    TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
+    warehouse.createTable(
+        tableId,
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(required(1, "ts", Types.TimestampType.withZone())),
+            ImmutableSet.of(1)));
+    IcebergIO.ReadRows read =
+        IcebergIO.readRows(catalogConfig()).from(tableId).withFilter("\"ts\" < 'not a timestamp'");
+
+    if (useIncrementalScan) {
+      read = read.withCdc();
+    }
+
+    thrown.expectCause(hasProperty("message", containsString("could not be parsed")));
     read.expand(PBegin.in(testPipeline));
   }
 
@@ -410,11 +427,6 @@ public class IcebergIOReadTest {
               return null;
             });
 
-    if (useIncrementalScan) {
-      testPipeline.run();
-      return;
-    }
-
     // test drop fields
     read = read.keeping(null).dropping(singletonList("id"));
     PCollection<Row> outputDrop =
@@ -472,6 +484,97 @@ public class IcebergIOReadTest {
               assertThat(rows, containsInAnyOrder(expectedRows.toArray()));
               return null;
             });
+
+    testPipeline.run();
+  }
+
+  /**
+   * A projected read applies deletes on the row position, nested 'metadata.source' and 'id', which
+   * is dropped after the deletes are written.
+   */
+  @Test
+  public void testScanWithMergeOnReadDeletes() throws Exception {
+    assumeFalse(useIncrementalScan);
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Table table =
+        warehouse.createTable(
+            tableId,
+            TestFixtures.NESTED_SCHEMA,
+            null,
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "2"));
+    DataFile file =
+        warehouse.writeRecords(
+            testName.getMethodName() + ".parquet",
+            table.schema(),
+            ImmutableList.of(
+                createRecord(table.schema(), ImmutableMap.of("id", 1L, "data", "a")),
+                createRecord(table.schema(), ImmutableMap.of("id", 2L, "data", "b")),
+                createRecord(table.schema(), ImmutableMap.of("id", 3L, "data", "c")),
+                createRecord(table.schema(), ImmutableMap.of("id", 4L, "data", "d")),
+                icebergGenericRecord(
+                    table.schema().asStruct(),
+                    ImmutableMap.of(
+                        "id", 5L, "data", "e", "metadata", ImmutableMap.of("source", "x")))));
+    table.newFastAppend().appendFile(file).commit();
+    org.apache.iceberg.Schema idSchema = table.schema().select("id");
+    GenericFileWriterFactory deletes =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(new int[] {1})
+            .equalityDeleteRowSchema(idSchema)
+            .build();
+    PositionDeleteWriter<Record> positionDeletes =
+        deletes.newPositionDeleteWriter(
+            EncryptedFiles.plainAsEncryptedOutput(
+                table.io().newOutputFile(file.location() + ".pos.parquet")),
+            table.spec(),
+            null);
+    try (positionDeletes) {
+      positionDeletes.write(PositionDelete.<Record>create().set(file.location(), 1L));
+    }
+    EqualityDeleteWriter<Record> equalityDeletes =
+        deletes.newEqualityDeleteWriter(
+            EncryptedFiles.plainAsEncryptedOutput(
+                table.io().newOutputFile(file.location() + ".eq.parquet")),
+            table.spec(),
+            null);
+    try (equalityDeletes) {
+      equalityDeletes.write(createRecord(idSchema, ImmutableMap.of("id", 3L)));
+    }
+    org.apache.iceberg.Schema sourceSchema = table.schema().select("metadata.source");
+    EqualityDeleteWriter<Record> nestedDeletes =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(new int[] {4})
+            .equalityDeleteRowSchema(sourceSchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table.io().newOutputFile(file.location() + ".nested.parquet")),
+                table.spec(),
+                null);
+    try (nestedDeletes) {
+      nestedDeletes.write(
+          icebergGenericRecord(
+              sourceSchema.asStruct(),
+              ImmutableMap.of("metadata", ImmutableMap.of("source", "x"))));
+    }
+    table
+        .newRowDelta()
+        .addDeletes(positionDeletes.toDeleteFile())
+        .addDeletes(equalityDeletes.toDeleteFile())
+        .addDeletes(nestedDeletes.toDeleteFile())
+        .commit();
+    table.updateSchema().deleteColumn("id").commit();
+
+    IcebergIO.ReadRows read =
+        IcebergIO.readRows(catalogConfig())
+            .from(tableId)
+            .withFilter("\"data\" <> 'd'")
+            .keeping(singletonList("data"));
+    Schema outputSchema = icebergSchemaToBeamSchema(table.schema().select("data"));
+
+    PAssert.that(testPipeline.apply(read))
+        .containsInAnyOrder(Row.withSchema(outputSchema).addValue("a").build());
 
     testPipeline.run();
   }
@@ -578,6 +681,65 @@ public class IcebergIOReadTest {
               return null;
             });
 
+    testPipeline.run();
+  }
+
+  /**
+   * Nanosecond timestamps read back exactly, also from an identity partition, and a filter keeps
+   * their nanoseconds. In CDC mode the filter's residual also goes through JSON.
+   */
+  @Test
+  public void testNanosTimestampScan() throws Exception {
+    // a CDC filter on a nanos column fails: Iceberg's ExpressionParser reads its literal as micros
+    assumeFalse(useIncrementalScan);
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        schemaForMode(
+            new org.apache.iceberg.Schema(
+                required(1, "id", Types.LongType.get()),
+                required(2, "ts", Types.TimestampNanoType.withZone()),
+                required(3, "local", Types.TimestampNanoType.withoutZone())),
+            1);
+    PartitionSpec spec = PartitionSpec.builderFor(schema).identity("ts").build();
+    Table table =
+        warehouse.createTable(
+            tableId, schema, spec, ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    OffsetDateTime ts = OffsetDateTime.parse("2024-01-01T00:00:00.123456789Z");
+    OffsetDateTime beforeEpoch = OffsetDateTime.parse("1969-12-31T23:59:59.999999999Z");
+    LocalDateTime local = LocalDateTime.parse("2024-01-01T00:00:00.000000001");
+    LocalDateTime max = LocalDateTime.parse("2262-04-11T23:47:16.854775807");
+    for (OffsetDateTime partition : Arrays.asList(ts, beforeEpoch)) {
+      PartitionKey partitionKey = new PartitionKey(spec, schema);
+      partitionKey.set(0, DateTimeUtil.nanosFromTimestamptz(partition));
+      List<Record> records =
+          partition.equals(ts)
+              ? Arrays.asList(
+                  createRecord(schema, ImmutableMap.of("id", 1L, "ts", ts, "local", local)),
+                  createRecord(
+                      schema, ImmutableMap.of("id", 2L, "ts", ts, "local", local.plusNanos(1))))
+              : Arrays.asList(
+                  createRecord(schema, ImmutableMap.of("id", 3L, "ts", beforeEpoch, "local", max)));
+      table
+          .newFastAppend()
+          .appendFile(
+              warehouse.writeRecords(
+                  partition.getYear() + ".parquet", schema, spec, partitionKey, records))
+          .commit();
+    }
+
+    IcebergIO.ReadRows read =
+        IcebergIO.readRows(catalogConfig())
+            .from(tableId)
+            .withFilter(
+                "\"ts\" >= '1969-12-31T23:59:59.999999999'"
+                    + " AND \"local\" > '2024-01-01T00:00:00.000000001'");
+    Schema beamSchema = icebergSchemaToBeamSchema(table.schema());
+    PAssert.that(testPipeline.apply(read))
+        .containsInAnyOrder(
+            Row.withSchema(beamSchema).addValues(2L, ts.toInstant(), local.plusNanos(1)).build(),
+            Row.withSchema(beamSchema).addValues(3L, beforeEpoch.toInstant(), max).build());
     testPipeline.run();
   }
 

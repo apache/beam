@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Status;
 import java.time.Instant;
 import javax.annotation.Nonnull;
@@ -31,7 +32,6 @@ import org.apache.beam.sdk.metrics.Histogram;
 import org.apache.beam.sdk.metrics.LabeledMetricNameUtils;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.util.HistogramData;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /**
  * Helper class to create perworker metrics for BigQuery Sink stages.
@@ -51,6 +51,7 @@ public class BigQuerySinkMetrics {
   public static final String OK = Status.Code.OK.toString();
   static final String INTERNAL = "INTERNAL";
   public static final String PAYLOAD_TOO_LARGE = "PayloadTooLarge";
+  public static final String SCHEMA_MISMATCHED = "SchemaMismatched";
 
   // Base Metric names
   private static final String RPC_REQUESTS = "RpcRequestsCount";

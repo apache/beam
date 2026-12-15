@@ -18,9 +18,11 @@
 package org.apache.beam.sdk.io.jdbc;
 
 import static org.apache.beam.sdk.io.jdbc.JdbcUtil.JDBC_DRIVER_MAP;
+import static org.apache.beam.sdk.io.jdbc.JdbcUtil.MYSQL;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
@@ -36,7 +38,6 @@ import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.UnknownKeyFor;
@@ -111,7 +112,24 @@ public class JdbcReadSchemaTransformProvider
         + "      config:\n"
         + "        connectionProperties: \"characterEncoding=UTF-8;\"\n"
         + "        ...\n"
-        + "All properties should be semi-colon-delimited (e.g. \"key1=value1;key2=value2;\")\n";
+        + "All properties should be semi-colon-delimited (e.g. \"key1=value1;key2=value2;\")\n"
+        + "\n"
+        + "#### Using Secret Manager\n"
+        + "\n"
+        + "Secret Manager is supported to avoid storing sensitive credentials such as database passwords "
+        + "in plain text. You can configure `secret_manager` (e.g. `GoogleCloudSecretManager`) and provide the "
+        + "secret specification string in JSON format to `password`.\n"
+        + "\n"
+        + "For example, for Google Cloud Secret Manager: ::\n"
+        + "\n"
+        + "    - type: ReadFromJdbc\n"
+        + "      config:\n"
+        + "        jdbc_type: mysql\n"
+        + "        url: \"jdbc:mysql://my-host:3306/database\"\n"
+        + "        username: \"my-username\"\n"
+        + "        password: \"{\\\"name\\\": \\\"my-db-secret\\\", \\\"project\\\": \\\"my-project\\\"}\"\n"
+        + "        secret_manager: \"GoogleCloudSecretManager\"\n"
+        + "        query: \"SELECT * FROM table\"\n";
   }
 
   protected String inheritedDescription(
@@ -135,13 +153,7 @@ public class JdbcReadSchemaTransformProvider
             + "    - type: %s%n"
             + "      config:%n"
             + "        url: \"jdbc:%s://my-host:%d/database\"%n"
-            + "        table: \"my-table\"%n"
-            + "%n"
-            + "#### Advanced Usage%n"
-            + "%n"
-            + "It might be necessary to use a custom JDBC driver that is not packaged with this "
-            + "transform. If that is the case, see ReadFromJdbc which "
-            + "allows for more custom configuration.",
+            + "        table: \"my-table\"%n",
         prettyName,
         prettyName,
         transformName,
@@ -200,6 +212,11 @@ public class JdbcReadSchemaTransformProvider
         dsConfig = dsConfig.withConnectionProperties(connectionProperties);
       }
 
+      String secretManager = config.getSecretManager();
+      if (secretManager != null) {
+        dsConfig = dsConfig.withSecretManager(secretManager);
+      }
+
       List<@org.checkerframework.checker.nullness.qual.Nullable String> initialSql =
           config.getConnectionInitSql();
       if (initialSql != null && initialSql.size() > 0) {
@@ -234,7 +251,7 @@ public class JdbcReadSchemaTransformProvider
         }
 
         @Nullable Integer fetchSize = config.getFetchSize();
-        if (fetchSize != null && fetchSize > 0) {
+        if (fetchSize != null && (fetchSize > 0 || fetchSize == Integer.MIN_VALUE)) {
           readRowsWithParitions = readRowsWithParitions.withFetchSize(fetchSize);
         }
 
@@ -254,7 +271,7 @@ public class JdbcReadSchemaTransformProvider
               .withQuery(readQuery);
 
       @Nullable Integer fetchSize = config.getFetchSize();
-      if (fetchSize != null && fetchSize > 0) {
+      if (fetchSize != null && (fetchSize > 0 || fetchSize == Integer.MIN_VALUE)) {
         readRows = readRows.withFetchSize(fetchSize);
       }
       @Nullable Boolean outputParallelization = config.getOutputParallelization();
@@ -329,7 +346,9 @@ public class JdbcReadSchemaTransformProvider
     public abstract String getDriverJars();
 
     @SchemaFieldDescription(
-        "This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors.")
+        "This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors. "
+            + "MySQL loads the whole result into memory unless the fetch size is -2147483648 (Integer.MIN_VALUE), which streams rows one by one, "
+            + "or useCursorFetch=true is set in the JDBC URL or connection properties, which fetches rows in batches of the fetch size.")
     @Nullable
     public abstract Integer getFetchSize();
 
@@ -355,13 +374,19 @@ public class JdbcReadSchemaTransformProvider
     @Nullable
     public abstract Boolean getOutputParallelization();
 
-    @SchemaFieldDescription("Password for the JDBC source.")
+    @SchemaFieldDescription(
+        "Password for the JDBC source. Can be specified as a plain password, or as a secret specification in JSON format if used with a secret manager.")
     @Nullable
     public abstract String getPassword();
 
     @SchemaFieldDescription("SQL query used to query the JDBC source.")
     @Nullable
     public abstract String getReadQuery();
+
+    @SchemaFieldDescription(
+        "Secret Manager to use for fetching secret values. Available options: 'GoogleCloudSecretManager', 'GoogleCloudHsmGeneratedSecretManager'. If not set, no secret manager is used and the password is treated as a plain password.")
+    @Nullable
+    public abstract String getSecretManager();
 
     @SchemaFieldDescription("Username for the JDBC source.")
     @Nullable
@@ -410,6 +435,21 @@ public class JdbcReadSchemaTransformProvider
       if (partitionColumnPresent && !locationPresent) {
         throw new IllegalArgumentException("Table must be specified to read with partitions.");
       }
+
+      @Nullable Integer fetchSize = getFetchSize();
+      if (fetchSize != null && fetchSize < 0) {
+        if (jdbcTypePresent && !MYSQL.equalsIgnoreCase(jdbcType)) {
+          if (fetchSize == Integer.MIN_VALUE) {
+            throw new IllegalArgumentException(
+                "fetchSize of Integer.MIN_VALUE (-2147483648) is only supported for MySQL");
+          }
+          throw new IllegalArgumentException("fetchSize must be >= 0 for " + jdbcType);
+        }
+        if (fetchSize != Integer.MIN_VALUE) {
+          throw new IllegalArgumentException(
+              "fetchSize must be >= 0 or equal to Integer.MIN_VALUE (-2147483648)");
+        }
+      }
     }
 
     public static Builder builder() {
@@ -450,6 +490,8 @@ public class JdbcReadSchemaTransformProvider
       public abstract Builder setDisableAutoCommit(Boolean value);
 
       public abstract Builder setDriverJars(String value);
+
+      public abstract Builder setSecretManager(String value);
 
       public abstract JdbcReadSchemaTransformConfiguration build();
     }

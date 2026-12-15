@@ -17,8 +17,10 @@
  */
 package org.apache.beam.sdk.schemas;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.BiMap;
+import com.google.common.collect.ImmutableBiMap;
 import java.lang.reflect.ParameterizedType;
 import java.util.Collection;
 import java.util.Map;
@@ -27,8 +29,6 @@ import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.BiMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableBiMap;
 import org.joda.time.Instant;
 
 /**
@@ -54,6 +54,7 @@ public class FieldTypeDescriptors {
           .put(TypeName.BOOLEAN, TypeDescriptors.booleans())
           .put(TypeName.BYTES, TypeDescriptor.of(byte[].class))
           .build();
+
   /** Get a {@link TypeDescriptor} from a {@link FieldType}. */
   public static TypeDescriptor javaTypeForFieldType(FieldType fieldType) {
     switch (fieldType.getTypeName()) {
@@ -75,6 +76,7 @@ public class FieldTypeDescriptors {
         return PRIMITIVE_MAPPING.get(fieldType.getTypeName());
     }
   }
+
   /** Get a {@link FieldType} from a {@link TypeDescriptor}. */
   public static FieldType fieldTypeForJavaType(TypeDescriptor typeDescriptor) {
     // TODO: Convert for registered logical types.

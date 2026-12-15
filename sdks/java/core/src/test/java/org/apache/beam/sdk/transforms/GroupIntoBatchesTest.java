@@ -17,9 +17,18 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Splitter;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Streams;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -29,6 +38,7 @@ import java.util.stream.Collectors;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.testing.BeamParallelJunit4Runner;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -43,6 +53,7 @@ import org.apache.beam.sdk.testing.UsesTestStream;
 import org.apache.beam.sdk.testing.UsesTestStreamWithProcessingTime;
 import org.apache.beam.sdk.testing.UsesTimersInParDo;
 import org.apache.beam.sdk.testing.ValidatesRunner;
+import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
@@ -53,12 +64,6 @@ import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Streams;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Rule;
@@ -66,12 +71,11 @@ import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.junit.rules.Timeout;
 import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Test Class for {@link GroupIntoBatches}. */
-@RunWith(JUnit4.class)
+@RunWith(BeamParallelJunit4Runner.class)
 public class GroupIntoBatchesTest implements Serializable {
 
   private static final int BATCH_SIZE = 5;
@@ -804,5 +808,95 @@ public class GroupIntoBatchesTest implements Serializable {
       }
     }
     return true;
+  }
+
+  /**
+   * Tests that when elements arrive out of order, the watermark hold is updated to the minimum
+   * timestamp. With ofSize(3) and 2 elements, elements remain buffered while the watermark advances
+   * past the second element's timestamp. If the watermark hold were not updated to the minimum
+   * timestamp, the watermark would advance past the window of the second element and the batch
+   * would be dropped as late data downstream.
+   */
+  @Test
+  @Category({
+    ValidatesRunner.class,
+    NeedsRunner.class,
+    UsesTimersInParDo.class,
+    UsesStatefulParDo.class,
+    UsesTestStream.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testOutOfOrderTimestampsInBatch() {
+    Instant baseTs = new Instant(0L);
+    TestStream<KV<String, String>> stream =
+        TestStream.create(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+            .advanceWatermarkTo(baseTs)
+            .addElements(
+                TimestampedValue.of(
+                    KV.of("key", "val1"), baseTs.plus(Duration.standardSeconds(10))))
+            .addElements(
+                TimestampedValue.of(KV.of("key", "val2"), baseTs.plus(Duration.standardSeconds(2))))
+            .advanceWatermarkTo(baseTs.plus(Duration.standardSeconds(7)))
+            .advanceWatermarkToInfinity();
+
+    PCollection<KV<String, Iterable<String>>> output =
+        pipeline
+            .apply(stream)
+            .apply(GroupIntoBatches.ofSize(3))
+            .apply(Window.into(FixedWindows.of(Duration.standardSeconds(5))))
+            .apply(
+                ParDo.of(
+                    new DoFn<KV<String, Iterable<String>>, KV<String, String>>() {
+                      @ProcessElement
+                      public void processElement(
+                          @Element KV<String, Iterable<String>> element,
+                          OutputReceiver<KV<String, String>> receiver) {
+                        receiver.output(KV.of(element.getKey(), "val"));
+                      }
+                    }))
+            .apply(GroupByKey.create());
+
+    PAssert.that(output)
+        .satisfies(
+            iterable -> {
+              assertTrue(
+                  "Expected output from GroupByKey but was dropped as late data",
+                  iterable.iterator().hasNext());
+              return null;
+            });
+    pipeline.run();
+  }
+
+  @Test
+  public void testMaxBatchSizeThrows() {
+    assertThrows(IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(Long.MAX_VALUE));
+    assertThrows(
+        IllegalArgumentException.class, () -> GroupIntoBatches.ofSize(10).withSize(Long.MAX_VALUE));
+  }
+
+  @Test
+  public void testMaxBatchSizeBytesThrows() {
+    assertThrows(IllegalArgumentException.class, () -> GroupIntoBatches.ofByteSize(Long.MAX_VALUE));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> GroupIntoBatches.ofByteSize(10).withByteSize(Long.MAX_VALUE));
+  }
+
+  @Test
+  public void testDisplayData() {
+    GroupIntoBatches<String, Integer> transform =
+        GroupIntoBatches.<String, Integer>ofSize(10)
+            .withByteSize(20)
+            .withMaxBufferingDuration(Duration.standardSeconds(5));
+    DisplayData displayData = DisplayData.from(transform);
+    assertThat(displayData, hasDisplayItem("batchSize", 10));
+    assertThat(displayData, hasDisplayItem("batchSizeBytes", 20));
+    assertThat(displayData, hasDisplayItem("maxBufferingDuration", Duration.standardSeconds(5)));
+
+    DisplayData shardedDisplayData = DisplayData.from(transform.withShardedKey());
+    assertThat(shardedDisplayData, hasDisplayItem("batchSize", 10));
+    assertThat(shardedDisplayData, hasDisplayItem("batchSizeBytes", 20));
+    assertThat(
+        shardedDisplayData, hasDisplayItem("maxBufferingDuration", Duration.standardSeconds(5)));
   }
 }

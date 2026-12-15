@@ -99,7 +99,7 @@ public class XmlSource<T> extends FileBasedSource<T> {
    *
    * @param <T> Type of objects that will be read by the reader.
    */
-  private static class XMLReader<T> extends FileBasedReader<T> {
+  private static final class XMLReader<T> extends FileBasedReader<T> {
     // The amount of bytes read from the channel to memory when determining the starting offset of
     // the first record in a bundle. After matching to starting offset of the first record the
     // remaining bytes read to this buffer and the bytes still not read from the channel are used to
@@ -354,6 +354,8 @@ public class XmlSource<T> extends FileBasedSource<T> {
         // character locations incorrectly. Note that Woodstox still currently reports *byte*
         // locations incorrectly when parsing documents that contain multi-byte characters.
         XMLInputFactory2 xmlInputFactory = (XMLInputFactory2) XMLInputFactory.newInstance();
+        xmlInputFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        xmlInputFactory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
         this.parser =
             xmlInputFactory.createXMLStreamReader(
                 new SequenceInputStream(

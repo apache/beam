@@ -41,6 +41,9 @@ import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonError.ErrorInfo;
 import com.google.api.client.googleapis.json.GoogleJsonErrorContainer;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
+import com.google.api.client.http.ByteArrayContent;
+import com.google.api.client.http.GenericUrl;
+import com.google.api.client.http.HttpRequest;
 import com.google.api.client.http.HttpResponseException;
 import com.google.api.client.http.LowLevelHttpResponse;
 import com.google.api.client.json.GenericJson;
@@ -48,6 +51,7 @@ import com.google.api.client.json.Json;
 import com.google.api.client.json.gson.GsonFactory;
 import com.google.api.client.testing.http.MockHttpTransport;
 import com.google.api.client.testing.http.MockLowLevelHttpRequest;
+import com.google.api.client.testing.http.MockLowLevelHttpResponse;
 import com.google.api.client.testing.util.MockSleeper;
 import com.google.api.client.util.BackOff;
 import com.google.api.client.util.Sleeper;
@@ -56,6 +60,8 @@ import com.google.api.gax.rpc.StatusCode;
 import com.google.api.services.bigquery.Bigquery;
 import com.google.api.services.bigquery.model.ErrorProto;
 import com.google.api.services.bigquery.model.Job;
+import com.google.api.services.bigquery.model.JobConfigurationLoad;
+import com.google.api.services.bigquery.model.JobConfigurationTableCopy;
 import com.google.api.services.bigquery.model.JobReference;
 import com.google.api.services.bigquery.model.JobStatus;
 import com.google.api.services.bigquery.model.Table;
@@ -75,6 +81,10 @@ import com.google.cloud.bigquery.storage.v1.SplitReadStreamRequest;
 import com.google.cloud.bigquery.storage.v1.SplitReadStreamResponse;
 import com.google.cloud.hadoop.util.ApiErrorExtractor;
 import com.google.cloud.hadoop.util.RetryBoundedBackOff;
+import com.google.common.base.Strings;
+import com.google.common.base.Verify;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.protobuf.Parser;
 import com.google.rpc.RetryInfo;
 import io.grpc.Metadata;
@@ -82,12 +92,15 @@ import io.grpc.Status;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Executors;
+import javax.annotation.Nullable;
 import org.apache.beam.runners.core.metrics.GcpResourceIdentifiers;
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.runners.core.metrics.MonitoringInfoConstants;
@@ -110,10 +123,6 @@ import org.apache.beam.sdk.util.FastNanoClockAndSleeper;
 import org.apache.beam.sdk.util.FluentBackoff;
 import org.apache.beam.sdk.values.FailsafeValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Verify;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.joda.time.Duration;
 import org.junit.Before;
 import org.junit.Rule;
@@ -266,6 +275,118 @@ public class BigQueryServicesImplTest {
 
     verifyAllResponsesAreRead();
     expectedLogs.verifyInfo(String.format("Started BigQuery job: %s", jobRef));
+  }
+
+  @Test
+  public void testLoadJobReservationInRequest() throws Exception {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(new Job()));
+        });
+    String reservation = "projects/p/locations/us/reservations/r";
+    new JobServiceImpl(bigquery)
+        .startLoadJob(
+            new JobReference().setProjectId("p").setJobId("job"),
+            new JobConfigurationLoad(),
+            reservation);
+    Job sent = fromString(request.getContentAsString(), Job.class);
+    assertEquals(reservation, sent.getConfiguration().getReservation());
+    assertNotNull(sent.getConfiguration().getLoad());
+  }
+
+  @Test
+  public void testLoadJobWithoutReservationInRequest() throws Exception {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(new Job()));
+        });
+    new JobServiceImpl(bigquery)
+        .startLoadJob(
+            new JobReference().setProjectId("p").setJobId("job"), new JobConfigurationLoad());
+    Job sent = fromString(request.getContentAsString(), Job.class);
+    assertNull(sent.getConfiguration().getReservation());
+  }
+
+  @Test
+  public void testCopyJobReservationInRequest() throws Exception {
+    testCopyJobRequest("projects/p/locations/us/reservations/r");
+  }
+
+  @Test
+  public void testCopyJobWithoutReservationInRequest() throws Exception {
+    testCopyJobRequest(null);
+  }
+
+  private void testCopyJobRequest(@Nullable String reservation) throws Exception {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(new Job()));
+        });
+    JobServiceImpl service = new JobServiceImpl(bigquery);
+    JobReference jobRef = new JobReference().setProjectId("p").setJobId("job");
+    JobConfigurationTableCopy copyConfig = new JobConfigurationTableCopy();
+    if (reservation == null) {
+      service.startCopyJob(jobRef, copyConfig);
+    } else {
+      service.startCopyJob(jobRef, copyConfig, reservation);
+    }
+    Job sent = fromString(request.getContentAsString(), Job.class);
+    assertEquals(reservation, sent.getConfiguration().getReservation());
+    assertNotNull(sent.getConfiguration().getCopy());
+  }
+
+  @Test
+  public void testStreamLoadJobReservationInRequest() throws Exception {
+    testStreamLoadJobRequest("projects/p/locations/us/reservations/r");
+  }
+
+  @Test
+  public void testStreamLoadJobWithoutReservationInRequest() throws Exception {
+    testStreamLoadJobRequest(null);
+  }
+
+  private void testStreamLoadJobRequest(@Nullable String reservation) throws Exception {
+    List<String> payloads = new ArrayList<>();
+    MockLowLevelHttpRequest uploadRequest =
+        new MockLowLevelHttpRequest() {
+          @Override
+          public LowLevelHttpResponse execute() throws IOException {
+            payloads.add(getContentAsString());
+            if (payloads.size() == 1) {
+              return new MockLowLevelHttpResponse()
+                  .setStatusCode(200)
+                  .addHeader("Location", "https://example.com/upload");
+            }
+            return new MockLowLevelHttpResponse()
+                .setStatusCode(200)
+                .setContentType(Json.MEDIA_TYPE)
+                .setContent("{}");
+          }
+        };
+    Bigquery uploadClient =
+        new Bigquery.Builder(
+                new MockHttpTransport.Builder().setLowLevelHttpRequest(uploadRequest).build(),
+                Transport.getJsonFactory(),
+                new RetryHttpRequestInitializer())
+            .build();
+    JobServiceImpl service = new JobServiceImpl(uploadClient);
+    JobReference jobRef = new JobReference().setProjectId("p").setJobId("job");
+    JobConfigurationLoad loadConfig = new JobConfigurationLoad();
+    ByteArrayContent content = new ByteArrayContent("text/plain", new byte[0]);
+    if (reservation == null) {
+      service.startLoadJob(jobRef, loadConfig, content);
+    } else {
+      service.startLoadJob(jobRef, loadConfig, content, reservation);
+    }
+    Job sent = fromString(payloads.get(0), Job.class);
+    assertEquals(reservation, sent.getConfiguration().getReservation());
+    assertNotNull(sent.getConfiguration().getLoad());
   }
 
   /**
@@ -570,6 +691,46 @@ public class BigQueryServicesImplTest {
   }
 
   @Test
+  public void testDeleteTableNotFoundSucceeds() throws IOException, InterruptedException {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(404);
+        });
+
+    BigQueryServicesImpl.DatasetServiceImpl datasetService =
+        new BigQueryServicesImpl.DatasetServiceImpl(bigquery, PipelineOptionsFactory.create());
+
+    TableReference tableRef =
+        new TableReference()
+            .setProjectId("projectId")
+            .setDatasetId("datasetId")
+            .setTableId("tableId");
+
+    datasetService.deleteTable(tableRef);
+
+    // exactly one response is prepared, so a retry of the 404 would trip the Verify inside the mock
+    // request. the assertion is therefore both "did not throw" and "did not retry"
+    verifyAllResponsesAreRead();
+  }
+
+  @Test
+  public void testDeleteDatasetNotFoundSucceeds() throws IOException, InterruptedException {
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(404);
+        });
+
+    BigQueryServicesImpl.DatasetServiceImpl datasetService =
+        new BigQueryServicesImpl.DatasetServiceImpl(bigquery, PipelineOptionsFactory.create());
+
+    datasetService.deleteDataset("projectId", "datasetId");
+
+    verifyAllResponsesAreRead();
+  }
+
+  @Test
   public void testIsTableEmptySucceeds() throws Exception {
     TableReference tableRef =
         new TableReference()
@@ -778,6 +939,145 @@ public class BigQueryServicesImplTest {
     expectedLogs.verifyInfo("BigQuery insertAll error, retrying:");
 
     verifyWriteMetricWasSet("project", "dataset", "table", "quotaexceeded", 1);
+  }
+
+  @Test
+  public void testTransientNetworkErrorReason_socketTimeout() {
+    assertEquals(
+        "socketTimeout",
+        DatasetServiceImpl.transientNetworkErrorReason(
+            new SocketTimeoutException("Read timed out")));
+  }
+
+  @Test
+  public void testTransientNetworkErrorReason_wrappedSocketTimeout() {
+    assertEquals(
+        "socketTimeout",
+        DatasetServiceImpl.transientNetworkErrorReason(
+            new IOException("wrapper", new SocketTimeoutException("Read timed out"))));
+  }
+
+  @Test
+  public void testTransientNetworkErrorReason_connectionReset() {
+    assertEquals(
+        "connectionReset",
+        DatasetServiceImpl.transientNetworkErrorReason(new SocketException("Connection reset")));
+  }
+
+  @Test
+  public void testTransientNetworkErrorReason_brokenPipe() {
+    assertEquals(
+        "brokenPipe",
+        DatasetServiceImpl.transientNetworkErrorReason(new SocketException("Broken pipe")));
+  }
+
+  @Test
+  public void testTransientNetworkErrorReason_nonTransient() {
+    assertNull(DatasetServiceImpl.transientNetworkErrorReason(new IOException("Some other error")));
+  }
+
+  /**
+   * Tests that {@link DatasetServiceImpl#insertAll} retries when a SocketTimeoutException occurs
+   * during response body reading (outside RetryHttpRequestInitializer scope).
+   */
+  @Test
+  public void testInsertSocketTimeoutRetry() throws Exception {
+    TableReference ref =
+        new TableReference().setProjectId("project").setDatasetId("dataset").setTableId("table");
+    List<FailsafeValueInSingleWindow<TableRow, TableRow>> rows = new ArrayList<>();
+    rows.add(wrapValue(new TableRow()));
+
+    // First response: 200 OK but content stream throws SocketTimeoutException during body read,
+    // simulating a timeout mid-chunked-response. Second response succeeds.
+    setupMockResponses(
+        response -> {
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(
+                  new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                      throw new SocketTimeoutException("Read timed out");
+                    }
+                  });
+        },
+        response -> {
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent()).thenReturn(toStream(new TableDataInsertAllResponse()));
+        });
+
+    DatasetServiceImpl dataService =
+        new DatasetServiceImpl(bigquery, PipelineOptionsFactory.create());
+    dataService.insertAll(
+        ref,
+        rows,
+        null,
+        BackOffAdapter.toGcpBackOff(TEST_BACKOFF.backoff()),
+        TEST_BACKOFF,
+        new MockSleeper(),
+        InsertRetryPolicy.alwaysRetry(),
+        null,
+        null,
+        false,
+        false,
+        false,
+        null);
+
+    verifyAllResponsesAreRead();
+    expectedLogs.verifyWarn(
+        "BigQuery insertAll transient network error, routing rows to retry policy");
+  }
+
+  /**
+   * Tests that {@link DatasetServiceImpl#insertAll} throws IOException when SocketTimeoutException
+   * retries are exhausted via the outer insertAll backoff.
+   */
+  @Test
+  public void testInsertSocketTimeoutExhausted() throws Exception {
+    TableReference ref =
+        new TableReference().setProjectId("project").setDatasetId("dataset").setTableId("table");
+    List<FailsafeValueInSingleWindow<TableRow, TableRow>> rows = new ArrayList<>();
+    rows.add(wrapValue(new TableRow()));
+
+    // Single response that times out during body read. With maxRetries(0) on the outer backoff
+    // there is no retry; the synthetic timeout errors are collected and IOException is thrown.
+    setupMockResponses(
+        response -> {
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(
+                  new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                      throw new SocketTimeoutException("Read timed out");
+                    }
+                  });
+        });
+
+    DatasetServiceImpl dataService =
+        new DatasetServiceImpl(bigquery, PipelineOptionsFactory.create());
+    // Rows are routed through InsertRetryPolicy as synthetic "timeout" errors; when the outer
+    // backoff is exhausted insertAll throws IOException("Insert failed: ...").
+    assertThrows(
+        IOException.class,
+        () ->
+            dataService.insertAll(
+                ref,
+                rows,
+                null,
+                BackOffAdapter.toGcpBackOff(FluentBackoff.DEFAULT.withMaxRetries(0).backoff()),
+                FluentBackoff.DEFAULT.withMaxRetries(0),
+                new MockSleeper(),
+                InsertRetryPolicy.alwaysRetry(),
+                null,
+                null,
+                false,
+                false,
+                false,
+                null));
   }
 
   /** Tests that {@link DatasetServiceImpl#insertAll} can stop quotaExceeded retry attempts. */
@@ -1524,6 +1824,104 @@ public class BigQueryServicesImplTest {
   }
 
   /**
+   * Tests that {@link DatasetServiceImpl#insertAll} logs and includes suggested remedy when the
+   * BigQuery API is reported as not enabled for the project.
+   */
+  @Test
+  public void testInsertBigQueryNotEnabledErrorLog() throws Exception {
+    TableReference ref =
+        new TableReference().setProjectId("project").setDatasetId("dataset").setTableId("table");
+    List<FailsafeValueInSingleWindow<TableRow, TableRow>> rows = new ArrayList<>();
+    rows.add(wrapValue(new TableRow()));
+
+    setupMockResponses(
+        response -> {
+          when(response.getStatusCode()).thenReturn(400);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(
+                  toStream(
+                      errorWithReasonAndStatus(
+                          "The project project has not enabled BigQuery.", 400)));
+        });
+
+    DatasetServiceImpl dataService =
+        new DatasetServiceImpl(bigquery, PipelineOptionsFactory.create());
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                dataService.insertAll(
+                    ref,
+                    rows,
+                    null,
+                    BackOffAdapter.toGcpBackOff(TEST_BACKOFF.backoff()),
+                    TEST_BACKOFF,
+                    new MockSleeper(),
+                    InsertRetryPolicy.alwaysRetry(),
+                    null,
+                    null,
+                    false,
+                    false,
+                    false,
+                    null));
+
+    assertThat(e.getCause().getMessage(), containsString("has not enabled BigQuery."));
+    assertThat(
+        e.getCause().getMessage(),
+        containsString(
+            "check the Google Cloud Status Dashboard (https://status.cloud.google.com/)"));
+
+    verifyAllResponsesAreRead();
+    expectedLogs.verifyError(
+        "check the Google Cloud Status Dashboard (https://status.cloud.google.com/)");
+
+    verifyWriteMetricWasSet(
+        "project", "dataset", "table", "the project project has not enabled bigquery.", 1);
+  }
+
+  /**
+   * Tests that {@link BigQueryServicesImpl#executeWithRetries} fails fast without retrying and
+   * includes both the BigQuery error and suggested remedy when the BigQuery API is reported as not
+   * enabled for the project.
+   */
+  @Test
+  public void testExecuteWithRetriesBigQueryNotEnabled() throws Exception {
+    setupMockResponses(
+        response -> {
+          when(response.getStatusCode()).thenReturn(400);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(
+                  toStream(
+                      errorWithReasonAndStatus(
+                          "The project projectId has not enabled BigQuery.", 400)));
+        });
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                BigQueryServicesImpl.executeWithRetries(
+                    bigquery.tables().get("projectId", "datasetId", "tableId"),
+                    "Unable to get table: tableId, aborting after 9 retries.",
+                    new MockSleeper(),
+                    BackOffAdapter.toGcpBackOff(TEST_BACKOFF.backoff()),
+                    BigQueryServicesImpl.ALWAYS_RETRY));
+
+    assertThat(e.getMessage(), containsString("The project projectId has not enabled BigQuery."));
+    assertThat(
+        e.getMessage(),
+        containsString(
+            "check the Google Cloud Status Dashboard (https://status.cloud.google.com/)"));
+    assertFalse(e.getMessage().contains("aborting after 9 retries."));
+
+    verifyAllResponsesAreRead();
+    expectedLogs.verifyError(
+        "check the Google Cloud Status Dashboard (https://status.cloud.google.com/)");
+  }
+
+  /**
    * Tests that {@link DatasetServiceImpl#insertAll} uses the supplied {@link InsertRetryPolicy},
    * and returns the list of rows not retried.
    */
@@ -2171,6 +2569,58 @@ public class BigQueryServicesImplTest {
     counter.onRetryAttempt(Status.UNAVAILABLE.withDescription("Server is gone"), metadata);
     impl.reportPendingMetrics();
     assertEquals(123456, (long) container.getCounter(metricName).getCumulative());
+  }
+
+  @Test
+  public void testQuotaProjectIdOverrides() throws IOException {
+    BigQueryOptions options = PipelineOptionsFactory.create().as(BigQueryOptions.class);
+    options.setBigQueryQuotaProjectId("my-quota-project");
+
+    assertEquals(
+        "my-quota-project",
+        new BigQueryServicesImpl.StorageClientImpl(options)
+            .getClient()
+            .getSettings()
+            .getQuotaProjectId());
+    assertEquals(
+        "my-quota-project",
+        new BigQueryServicesImpl.WriteStreamServiceImpl(options)
+            .getClient()
+            .getSettings()
+            .getQuotaProjectId());
+  }
+
+  @Test
+  public void testQuotaProjectIdSetsRequestHeader() throws IOException {
+    BigQueryOptions options = PipelineOptionsFactory.create().as(BigQueryOptions.class);
+    options.setGcpCredential(null);
+    GenericUrl url = new GenericUrl("https://bigquery.googleapis.com/bigquery/v2/projects");
+
+    HttpRequest request =
+        BigQueryServicesImpl.newBigQueryClient(options)
+            .build()
+            .getRequestFactory()
+            .buildGetRequest(url);
+    request.getInterceptor().intercept(request);
+    assertNull(request.getHeaders().getFirstHeaderStringValue("x-goog-user-project"));
+
+    options.setBigQueryQuotaProjectId("my-quota-project");
+    request =
+        BigQueryServicesImpl.newBigQueryClient(options)
+            .build()
+            .getRequestFactory()
+            .buildGetRequest(url);
+    // The interceptor runs before every attempt, including retries.
+    request.getInterceptor().intercept(request);
+    assertEquals(
+        "my-quota-project", request.getHeaders().getFirstHeaderStringValue("x-goog-user-project"));
+
+    // Simulate HttpCredentialsAdapter re-initializing headers from a credential that carries
+    // its own quota project after a 401 refresh: the configured value must win on the retry.
+    request.getHeaders().set("x-goog-user-project", "credential-project");
+    request.getInterceptor().intercept(request);
+    assertEquals(
+        "my-quota-project", request.getHeaders().getFirstHeaderStringValue("x-goog-user-project"));
   }
 
   @Test

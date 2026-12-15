@@ -33,6 +33,8 @@ import com.google.api.services.dataflow.model.CounterMetadata;
 import com.google.api.services.dataflow.model.CounterStructuredName;
 import com.google.api.services.dataflow.model.CounterStructuredNameAndMetadata;
 import com.google.api.services.dataflow.model.CounterUpdate;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -54,6 +56,7 @@ import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker;
 import org.apache.beam.runners.dataflow.worker.MetricsToCounterUpdateConverter.Kind;
+import org.apache.beam.runners.dataflow.worker.StreamingModeExecutionContext.KeyTransitionListener;
 import org.apache.beam.runners.dataflow.worker.StreamingModeExecutionContext.StreamingModeExecutionState;
 import org.apache.beam.runners.dataflow.worker.StreamingModeExecutionContext.StreamingModeExecutionStateRegistry;
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
@@ -62,6 +65,7 @@ import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfi
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.runners.dataflow.worker.streaming.BoundedQueueExecutorWorkHandle;
 import org.apache.beam.runners.dataflow.worker.streaming.ExecutableWork;
+import org.apache.beam.runners.dataflow.worker.streaming.FailedWorkHandler;
 import org.apache.beam.runners.dataflow.worker.streaming.Watermarks;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.apache.beam.runners.dataflow.worker.streaming.config.FakeGlobalConfigHandle;
@@ -76,7 +80,8 @@ import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDa
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV1;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV2;
-import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.FailureTracker;
+import org.apache.beam.runners.dataflow.worker.windmill.work.processing.ExecuteWorkResult;
+import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.StreamingEngineFailureTracker;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.Coder;
@@ -91,11 +96,10 @@ import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -109,6 +113,15 @@ import org.mockito.MockitoAnnotations;
 @RunWith(JUnit4.class)
 public class StreamingModeExecutionContextTest {
 
+  private static final FailedWorkHandler FAILING_FAILED_WORK_HANDLER =
+      ignored -> {
+        Assert.fail();
+      };
+
+  private static final KeyTransitionListener FAILING_KEY_TRANSISITON =
+      (oldWork, newWork) -> {
+        Assert.fail();
+      };
   @Rule public transient Timeout globalTimeout = Timeout.seconds(600);
 
   @Mock private WorkExecutor workExecutor;
@@ -123,18 +136,30 @@ public class StreamingModeExecutionContextTest {
 
   private StreamingModeExecutionContext createExecutionContext(
       DataflowWorkerHarnessOptions options, StreamingGlobalConfigHandle configHandle) {
+    return createExecutionContext(
+        options,
+        configHandle,
+        new ReaderCache(Duration.standardMinutes(1), Executors.newCachedThreadPool()),
+        WindmillStateCache.builder()
+            .setSizeMb(options.getWorkerCacheMb())
+            .build()
+            .forComputation("comp"));
+  }
+
+  private StreamingModeExecutionContext createExecutionContext(
+      DataflowWorkerHarnessOptions options,
+      StreamingGlobalConfigHandle configHandle,
+      ReaderCache readerCache,
+      WindmillStateCache.ForComputation stateCache) {
     CounterSet counterSet = new CounterSet();
     ConcurrentHashMap<String, String> stateNameMap = new ConcurrentHashMap<>();
     stateNameMap.put(NameContextsForTests.nameContextForTest().userName(), "testStateFamily");
     return new StreamingModeExecutionContext(
         counterSet,
         COMPUTATION_ID,
-        new ReaderCache(Duration.standardMinutes(1), Executors.newCachedThreadPool()),
+        readerCache,
         stateNameMap,
-        WindmillStateCache.builder()
-            .setSizeMb(options.getWorkerCacheMb())
-            .build()
-            .forComputation("comp"),
+        stateCache,
         StreamingStepMetricsContainer.createRegistry(),
         new DataflowExecutionStateTracker(
             ExecutionStateSampler.newForTest(),
@@ -146,14 +171,13 @@ public class StreamingModeExecutionContextTest {
         executionStateRegistry,
         configHandle,
         Long.MAX_VALUE,
-        /*throwExceptionOnLargeOutput=*/ false,
+        /* throwExceptionOnLargeOutput= */ false,
         new HotKeyLogger(),
-        /*hotKeyLoggingEnabled=*/ false,
-        /*stepName=*/ "stepName",
-        /*systemName=*/ "systemName",
+        /* hotKeyLoggingEnabled= */ false,
+        /* stepName= */ "stepName",
+        /* systemName= */ "systemName",
         StreamingCounters.create(),
-        mock(FailureTracker.class),
-        "sourceBytesProcessCounterName",
+        StreamingEngineFailureTracker.create(10, 10),
         MultiKeyBundleOptions.fromOptions(options),
         SideInputStateFetcherFactory.fromOptions(options));
   }
@@ -198,10 +222,11 @@ public class StreamingModeExecutionContextTest {
       context.start(
           work,
           workExecutor,
-          /* workQueueExecutor= */ null,
-          /* budgetHandle= */ null,
+          /* workQueueExecutor= */ mock(BoundedQueueExecutor.class),
+          /* budgetHandle= */ mock(BoundedQueueExecutorWorkHandle.class),
           keyCoder,
-          /* keyTransitionListener= */ (k, c) -> {});
+          FAILING_KEY_TRANSISITON,
+          /* onFailedWorkHandler= */ FAILING_FAILED_WORK_HANDLER);
     } catch (CoderException e) {
       throw new RuntimeException(e);
     }
@@ -230,10 +255,11 @@ public class StreamingModeExecutionContextTest {
             TimeDomain.EVENT_TIME,
             CausedByDrain.NORMAL));
     executionContext.finishKey();
-    executionContext.flushState();
+    ExecuteWorkResult result = executionContext.flushStateAndReset();
 
-    Windmill.WorkItemCommitRequest.Builder outputBuilder = executionContext.getOutputBuilder();
-    Windmill.Timer timer = outputBuilder.buildPartial().getOutputTimers(0);
+    assertEquals(1, result.workItemCommits().size());
+    Windmill.WorkItemCommitRequest commitRequest = result.workItemCommits().get(0);
+    Windmill.Timer timer = commitRequest.getOutputTimers(0);
     assertThat(timer.getTag().toStringUtf8(), equalTo("/skey+0:5000"));
     assertThat(timer.getTimestamp(), equalTo(TimeUnit.MILLISECONDS.toMicros(5000)));
     assertThat(timer.getType(), equalTo(Windmill.Timer.Type.WATERMARK));
@@ -484,9 +510,10 @@ public class StreamingModeExecutionContextTest {
 
     stepContext.setBacklogBytes(1234.0);
     executionContext.finishKey();
-    executionContext.flushState();
+    ExecuteWorkResult result = executionContext.flushStateAndReset();
 
-    assertEquals(1234, executionContext.getOutputBuilder().getSourceBacklogBytes());
+    assertEquals(1, result.workItemCommits().size());
+    assertEquals(1234, result.workItemCommits().get(0).getSourceBacklogBytes());
   }
 
   @Test
@@ -546,13 +573,20 @@ public class StreamingModeExecutionContextTest {
             workItem2, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
     ExecutableWork executableWork2 = ExecutableWork.create(work2, (w, h) -> {});
 
-    when(mockExecutor.pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle)))
+    when(mockExecutor.pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle), any()))
         .thenReturn(executableWork2)
         .thenReturn(null);
 
     StreamingModeExecutionContext.KeyTransitionListener mockListener =
         mock(StreamingModeExecutionContext.KeyTransitionListener.class);
-    executionContext.start(work1, workExecutor, mockExecutor, mockHandle, null, mockListener);
+    executionContext.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        mockListener,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertTrue(executionContext.advance());
     assertEquals("key2", executionContext.getSerializedKey().toStringUtf8());
@@ -577,11 +611,17 @@ public class StreamingModeExecutionContextTest {
         createMockWork(
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
-    when(mockExecutor.pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle)))
+    when(mockExecutor.pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle), any()))
         .thenReturn(null);
 
     executionContext.start(
-        work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertFalse(executionContext.advance());
   }
@@ -611,7 +651,14 @@ public class StreamingModeExecutionContextTest {
         createMockWork(
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
-    context.start(work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+    context.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertFalse(context.advance());
     verifyNoInteractions(mockExecutor);
@@ -642,7 +689,14 @@ public class StreamingModeExecutionContextTest {
         createMockWork(
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
-    context.start(work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+    context.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertFalse(context.advance());
     verifyNoInteractions(mockExecutor);
@@ -666,7 +720,13 @@ public class StreamingModeExecutionContextTest {
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
     executionContext.start(
-        work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     work1.setFailed();
 
@@ -689,7 +749,13 @@ public class StreamingModeExecutionContextTest {
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
     executionContext.start(
-        work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertFalse(executionContext.advance());
     verifyNoInteractions(mockExecutor);
@@ -717,7 +783,14 @@ public class StreamingModeExecutionContextTest {
         createMockWork(
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
-    context.start(work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+    context.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     assertFalse(context.advance());
     verifyNoInteractions(mockExecutor);
@@ -750,11 +823,19 @@ public class StreamingModeExecutionContextTest {
         createMockWork(
             workItem1, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
 
-    context.start(work1, workExecutor, mockExecutor, mockHandle, null, (oldWork, newWork) -> {});
+    context.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
 
     context.reportBytesSinked(50);
     assertFalse(context.advance());
-    verify(mockExecutor).pollWork(COMPUTATION_ID, work1.getKeyGroup(), mockHandle);
+    verify(mockExecutor)
+        .pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle), any());
 
     reset(mockExecutor);
 
@@ -799,7 +880,7 @@ public class StreamingModeExecutionContextTest {
     StateInternals stateInternals = stepContext.stateInternals();
 
     executionContext.finishKey();
-    executionContext.flushState();
+    executionContext.flushStateAndReset();
 
     // Verify timerInternals is poisoned
     try {
@@ -832,5 +913,182 @@ public class StreamingModeExecutionContextTest {
     } catch (IllegalStateException e) {
       assertThat(e.getMessage(), Matchers.containsString("poisoned"));
     }
+  }
+
+  @Test
+  public void testAdvance_stopsWhenCurrentWorkBatchingDisabled() throws Exception {
+    DataflowWorkerHarnessOptions optionsMultiKey =
+        PipelineOptionsFactory.as(DataflowWorkerHarnessOptions.class);
+    optionsMultiKey
+        .as(ExperimentalOptions.class)
+        .setExperiments(Arrays.asList("unstable_enable_multi_key_bundle"));
+    StreamingModeExecutionContext context =
+        createExecutionContext(optionsMultiKey, globalConfigHandle);
+
+    BoundedQueueExecutor mockExecutor = mock(BoundedQueueExecutor.class);
+    BoundedQueueExecutorWorkHandle mockHandle = mock(BoundedQueueExecutorWorkHandle.class);
+    Windmill.Uint128Proto keyGroup =
+        Windmill.Uint128Proto.newBuilder().setHigh(1).setLow(2).build();
+
+    Work work1 =
+        createMockWork(
+            Windmill.WorkItem.newBuilder()
+                .setKey(ByteString.copyFromUtf8("key1"))
+                .setWorkToken(1L)
+                .setKeyGroup(keyGroup)
+                .build(),
+            Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
+    work1.setMultiKeyBatchingDisabled(true);
+
+    AtomicBoolean transitionListenerCalled = new AtomicBoolean(false);
+    context.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        (oldWork, newWork) -> transitionListenerCalled.set(true),
+        FAILING_FAILED_WORK_HANDLER);
+
+    assertFalse(context.advance());
+    assertFalse(transitionListenerCalled.get());
+    verifyNoInteractions(mockExecutor);
+  }
+
+  @Test
+  public void testInvalidateCachesOnKeyCommitTooLargeException() throws Exception {
+    ReaderCache mockReaderCache = mock(ReaderCache.class);
+    WindmillStateCache.ForComputation mockStateCache =
+        spy(
+            WindmillStateCache.builder()
+                .setSizeMb(options.getWorkerCacheMb())
+                .build()
+                .forComputation("comp"));
+    FakeGlobalConfigHandle fakeConfigHandle =
+        new FakeGlobalConfigHandle(
+            StreamingGlobalConfig.builder()
+                .setOperationalLimits(
+                    OperationalLimits.builder().setMaxWorkItemCommitBytes(50).build())
+                .build());
+
+    StreamingModeExecutionContext context =
+        createExecutionContext(options, fakeConfigHandle, mockReaderCache, mockStateCache);
+
+    BoundedQueueExecutor mockExecutor = mock(BoundedQueueExecutor.class);
+    BoundedQueueExecutorWorkHandle mockHandle = mock(BoundedQueueExecutorWorkHandle.class);
+
+    ByteString key = ByteString.copyFromUtf8("large_key");
+    Windmill.WorkItem workItem =
+        Windmill.WorkItem.newBuilder()
+            .setKey(key)
+            .setShardingKey(123L)
+            .setWorkToken(1L)
+            .setCacheToken(2L)
+            .build();
+    Work work =
+        createMockWork(workItem, Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
+    when(mockHandle.getWorkBatch()).thenReturn(ImmutableList.of(work));
+
+    NameContext nameContext = NameContextsForTests.nameContextForTest();
+    DataflowOperationContext operationContext = context.createOperationContext(nameContext);
+    StreamingModeExecutionContext.StepContext stepContext =
+        context.getStepContext(operationContext);
+
+    context.start(
+        work,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        FAILING_KEY_TRANSISITON,
+        FAILING_FAILED_WORK_HANDLER);
+
+    // Set a timer that generates commit output exceeding the 50-byte limit.
+    stepContext
+        .timerInternals()
+        .setTimer(
+            TimerData.of(
+                new StateNamespaceForTest(
+                    "large_timer_namespace_to_exceed_commit_limit_bytes_threshold"),
+                new Instant(5000),
+                new Instant(5000),
+                TimeDomain.EVENT_TIME,
+                CausedByDrain.NORMAL));
+
+    context.finishKey();
+    ExecuteWorkResult result = context.flushStateAndReset();
+
+    // Verify commit was truncated due to KeyCommitTooLargeException.
+    assertEquals(1, result.workItemCommits().size());
+    Windmill.WorkItemCommitRequest commitRequest = result.workItemCommits().get(0);
+    assertTrue(commitRequest.getExceedsMaxWorkItemCommitBytes());
+
+    // Verify caches were invalidated.
+    verify(mockStateCache)
+        .invalidate(eq(work.getShardedKey().key()), eq(work.getShardedKey().shardingKey()));
+    verify(mockReaderCache)
+        .invalidateReader(eq(WindmillComputationKey.create(COMPUTATION_ID, work.getShardedKey())));
+  }
+
+  @Test
+  public void testSourceBytesProcessedTrackedPerKeyAndReset() throws Exception {
+    BoundedQueueExecutor mockExecutor = mock(BoundedQueueExecutor.class);
+    BoundedQueueExecutorWorkHandle mockHandle = mock(BoundedQueueExecutorWorkHandle.class);
+
+    Windmill.Uint128Proto keyGroup =
+        Windmill.Uint128Proto.newBuilder().setHigh(1).setLow(2).build();
+    Work work1 =
+        createMockWork(
+            Windmill.WorkItem.newBuilder()
+                .setKey(ByteString.copyFromUtf8("key1"))
+                .setShardingKey(1L)
+                .setWorkToken(1L)
+                .setKeyGroup(keyGroup)
+                .build(),
+            Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
+    Work work2 =
+        createMockWork(
+            Windmill.WorkItem.newBuilder()
+                .setKey(ByteString.copyFromUtf8("key2"))
+                .setShardingKey(2L)
+                .setWorkToken(2L)
+                .setKeyGroup(keyGroup)
+                .build(),
+            Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build());
+
+    ExecutableWork executableWork2 = ExecutableWork.create(work2, (w, h) -> {});
+    when(mockExecutor.pollWork(eq(COMPUTATION_ID), eq(work1.getKeyGroup()), eq(mockHandle), any()))
+        .thenReturn(executableWork2)
+        .thenReturn(null);
+    when(mockHandle.getWorkBatch()).thenReturn(ImmutableList.of(work1, work2));
+
+    executionContext.start(
+        work1,
+        workExecutor,
+        mockExecutor,
+        mockHandle,
+        null,
+        (oldWork, newWork) -> {},
+        FAILING_FAILED_WORK_HANDLER);
+
+    executionContext.addSourceBytesProcessed(42L);
+    assertEquals(42L, executionContext.getSourceBytesProcessed());
+    executionContext.finishKey();
+
+    assertTrue(executionContext.advance());
+    assertEquals(0L, executionContext.getSourceBytesProcessed());
+
+    executionContext.addSourceBytesProcessed(99L);
+    executionContext.finishKey();
+
+    ExecuteWorkResult result = executionContext.flushStateAndReset();
+    assertEquals(0L, executionContext.getSourceBytesProcessed());
+    assertEquals(2, result.workItemCommits().size());
+    assertEquals(42L, result.workItemCommits().get(0).getSourceBytesProcessed());
+    assertEquals(99L, result.workItemCommits().get(1).getSourceBytesProcessed());
+
+    executionContext.addSourceBytesProcessed(15L);
+    executionContext.reset();
+    assertEquals(0L, executionContext.getSourceBytesProcessed());
   }
 }

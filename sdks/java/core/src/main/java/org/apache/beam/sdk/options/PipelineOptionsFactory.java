@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.options;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Locale.ROOT;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.JsonParseException;
@@ -48,6 +48,28 @@ import com.fasterxml.jackson.databind.ser.DefaultSerializerProvider;
 import com.fasterxml.jackson.databind.type.TypeBindings;
 import com.fasterxml.jackson.databind.util.SimpleBeanPropertyDefinition;
 import com.fasterxml.jackson.databind.util.TokenBuffer;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CaseFormat;
+import com.google.common.base.Joiner;
+import com.google.common.base.Optional;
+import com.google.common.base.Predicate;
+import com.google.common.base.Predicates;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Ordering;
+import com.google.common.collect.RowSortedTable;
+import com.google.common.collect.Sets;
+import com.google.common.collect.SortedSetMultimap;
+import com.google.common.collect.TreeBasedTable;
+import com.google.common.collect.TreeMultimap;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.beans.BeanInfo;
 import java.beans.IntrospectionException;
@@ -85,33 +107,12 @@ import javax.annotation.Nonnull;
 import org.apache.beam.model.jobmanagement.v1.JobApi.PipelineOptionDescriptor;
 import org.apache.beam.model.jobmanagement.v1.JobApi.PipelineOptionType;
 import org.apache.beam.sdk.PipelineRunner;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.options.Validation.Required;
 import org.apache.beam.sdk.runners.PipelineRunnerRegistrar;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.StringUtils;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Optional;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicate;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableListMultimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSortedSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ListMultimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Ordering;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.RowSortedTable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.SortedSetMultimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeBasedTable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeMultimap;
 import org.checkerframework.checker.nullness.qual.KeyFor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -573,6 +574,49 @@ public class PipelineOptionsFactory {
 
   public static Set<Class<? extends PipelineOptions>> getRegisteredOptions() {
     return Collections.unmodifiableSet(CACHE.get().registeredOptions);
+  }
+
+  /**
+   * <b><i>For internal use only; no backwards-compatibility guarantees.</i></b>
+   *
+   * <p>Jackson serialization attribute (see {@link
+   * com.fasterxml.jackson.databind.ObjectWriter#withAttribute}) which, when set to {@code true},
+   * makes the serialized form of a {@link PipelineOptions} additionally record which of the
+   * serialized values were lazily bound defaults, so that {@link #explicitlySetProperties} on the
+   * deserialized copy gives the same answer as on the original.
+   *
+   * <p>It is off by default: the serialized form handed to runners and workers is unchanged, and a
+   * {@link PipelineOptions} deserialized from JSON without this marker reports every serialized
+   * property as explicitly set.
+   */
+  @Internal
+  public static final String SERIALIZE_DEFAULTS_ATTRIBUTE =
+      ProxyInvocationHandler.SERIALIZE_DEFAULTS_ATTRIBUTE;
+
+  /**
+   * <b><i>For internal use only; no backwards-compatibility guarantees.</i></b>
+   *
+   * <p>Returns the names of the properties of {@code options} that have been explicitly set
+   * (through a setter, from command-line arguments, or from the JSON the object was deserialized
+   * from), as opposed to defaults that were lazily bound the first time a getter was called.
+   *
+   * <p>Unlike the serialized form of {@code options}, which contains every bound value, this allows
+   * callers to compare two options objects by what was actually configured on them without being
+   * confused by which getters happen to have been invoked on each. Note that a serialization round
+   * trip loses this distinction unless the producer set {@link #SERIALIZE_DEFAULTS_ATTRIBUTE}.
+   *
+   * @throws IllegalArgumentException if {@code options} was not created by this factory
+   */
+  @Internal
+  public static Set<String> explicitlySetProperties(PipelineOptions options) {
+    checkArgumentNotNull(options);
+    checkArgument(
+        Proxy.isProxyClass(options.getClass())
+            && Proxy.getInvocationHandler(options) instanceof ProxyInvocationHandler,
+        "PipelineOptions %s was not created by PipelineOptionsFactory",
+        options.getClass().getName());
+    return Collections.unmodifiableSet(
+        ((ProxyInvocationHandler) Proxy.getInvocationHandler(options)).explicitlySetProperties());
   }
 
   /**

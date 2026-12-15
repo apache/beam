@@ -25,13 +25,11 @@ import datetime
 import itertools
 import pickle
 import unittest
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
-from typing import ByteString
-from typing import List
-from typing import Mapping
 from typing import NamedTuple
 from typing import Optional
-from typing import Sequence
 
 import numpy as np
 import pytest
@@ -54,7 +52,14 @@ from apache_beam.typehints.schemas import named_tuple_to_schema
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.typehints.testing.strategies import named_fields
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
+
+# Simplify to collections.abc implementation once Python 3.11 is deprecated.
+try:
+  from collections.abc import Buffer
+except ImportError:
+  from typing_extensions import Buffer
 
 all_nonoptional_primitives = [
     np.int8,
@@ -77,6 +82,11 @@ basic_array_types = [Sequence[typ] for typ in all_primitives]
 basic_map_types = [
     Mapping[key_type, value_type] for key_type, value_type in itertools.product(
         all_primitives, all_primitives)
+]
+
+basic_tuple_types = [
+    tuple[str, np.int64],
+    tuple[np.int64, ...],
 ]
 
 
@@ -109,6 +119,8 @@ class ComplexSchema(NamedTuple):
   array_optional: Sequence[Optional[bool]]
   timestamp: Timestamp
   date: datetime.date
+  fixed_tuple: tuple[str, np.int64]
+  var_tuple: tuple[np.int64, ...]
 
 
 def get_test_beam_fieldtype_protos():
@@ -390,7 +402,8 @@ class SchemaTest(unittest.TestCase):
   @parameterized.expand([(user_type,) for user_type in
       all_primitives + \
       basic_array_types + \
-      basic_map_types]
+      basic_map_types + \
+      basic_tuple_types]
                         )
   def test_typing_survives_proto_roundtrip(self, user_type):
     self.assertEqual(
@@ -652,15 +665,72 @@ class SchemaTest(unittest.TestCase):
             schema_registry=SchemaTypeRegistry()),
         PythonCallableWithSource)
 
+  def test_geo_types_map_to_logical_types(self):
+    field_type = typing_to_runner_api(schemas.Geometry())
+    self.assertEqual(
+        field_type,
+        schema_pb2.FieldType(
+            logical_type=schema_pb2.LogicalType(
+                urn=common_urns.geometry.urn,
+                representation=typing_to_runner_api(bytes),
+                argument_type=typing_to_runner_api(str),
+                argument=schema_pb2.FieldValue(
+                    atomic_value=schema_pb2.AtomicTypeValue(
+                        string='OGC:CRS84')))))
+    self.assertEqual(
+        schemas.LogicalType.from_runner_api(field_type.logical_type),
+        schemas.Geometry())
+
+    # a geography's argument is a row, here as Java sends it
+    string = schema_pb2.FieldType(atomic_type=schema_pb2.STRING)
+    java_geography = schema_pb2.LogicalType(
+        urn=common_urns.geography.urn,
+        representation=typing_to_runner_api(bytes),
+        argument_type=schema_pb2.FieldType(
+            row_type=schema_pb2.RowType(
+                schema=schema_pb2.Schema(
+                    fields=[
+                        schema_pb2.Field(name='crs', type=string),
+                        schema_pb2.Field(name='algorithm', type=string),
+                    ]))),
+        argument=schema_pb2.FieldValue(
+            row_value=schema_pb2.Row(
+                values=[
+                    schema_pb2.FieldValue(
+                        atomic_value=schema_pb2.AtomicTypeValue(string=value))
+                    for value in ('EPSG:4269', 'karney')
+                ])))
+    for geography in [
+        schemas.LogicalType.from_runner_api(java_geography),
+        schemas.Geography('EPSG:4269', 'KARNEY'),
+    ]:
+      round_trip = schemas.LogicalType.from_runner_api(
+          typing_to_runner_api(geography).logical_type)
+      self.assertEqual(round_trip, schemas.Geography('EPSG:4269', 'karney'))
+    self.assertEqual(schemas.Geography().argument(), ('OGC:CRS84', 'spherical'))
+    self.assertEqual(
+        len({schemas.Geography(), schemas.Geography('OGC:CRS84', 'SPHERICAL')}),
+        1)
+    self.assertNotEqual(
+        schemas.Geography(), schemas.Geography('OGC:CRS84', 'karney'))
+    self.assertNotEqual(schemas.Geometry(), schemas.Geometry('EPSG:4326'))
+    self.assertEqual(repr(schemas.Geometry()), "Geometry('OGC:CRS84')")
+    self.assertEqual(
+        repr(schemas.Geography()), "Geography('OGC:CRS84', 'spherical')")
+    self.assertRaises(ValueError, schemas.Geometry, '')
+    self.assertRaises(ValueError, schemas.Geography, '')
+    self.assertRaises(ValueError, schemas.Geography, algorithm=None)
+    self.assertRaises(ValueError, schemas.Geography, algorithm='planar')
+
   def test_trivial_example(self):
     MyCuteClass = NamedTuple(
         'MyCuteClass',
         [
             ('name', str),
             ('age', Optional[int]),
-            ('interests', List[str]),
+            ('interests', list[str]),
             ('height', float),
-            ('blob', ByteString),
+            ('blob', Buffer),
         ])
 
     expected = schema_pb2.FieldType(
@@ -703,9 +773,9 @@ class SchemaTest(unittest.TestCase):
     class MyCuteDataclass:
       name: str
       age: Optional[int]
-      interests: List[str]
+      interests: list[str]
       height: float
-      blob: ByteString
+      blob: Buffer
 
     expected = schema_pb2.FieldType(
         row_type=schema_pb2.RowType(
@@ -878,6 +948,111 @@ class ParameterizedTimestampTest(unittest.TestCase):
     millis_value = Timestamp(seconds=1, subseconds=500, precision=3)
     representation = logical_type.to_representation_type(millis_value)
     self.assertEqual(representation.subseconds, 500000)
+
+  def test_from_runner_api_rejects_missing_argument(self):
+    # A proto without the precision argument must be rejected; guessing a
+    # default precision would silently misscale subseconds.
+    proto = schema_pb2.LogicalType(
+        urn=common_urns.timestamp.urn,
+        representation=typing_to_runner_api(
+            schemas.ParameterizedTimestampShortRepresentation))
+    with self.assertRaises(ValueError):
+      schemas.LogicalType.from_runner_api(proto)
+
+
+class DateTimeLogicalTypeTest(unittest.TestCase):
+  def test_typehints(self):
+    logical_type = typing_to_runner_api(DateTime).logical_type
+    self.assertEqual(logical_type.urn, 'beam:logical_type:datetime:v1')
+    # No precision, the same type as Java's SqlTypes.DATETIME.
+    self.assertEqual(logical_type.argument_type.atomic_type, schema_pb2.STRING)
+    self.assertTrue(logical_type.HasField('argument'))
+    self.assertEqual(logical_type.argument.atomic_value.string, '')
+    self.assertEqual(
+        [(f.name, f.type.atomic_type)
+         for f in logical_type.representation.row_type.schema.fields],
+        [('Date', schema_pb2.INT64), ('Time', schema_pb2.INT64)])
+    # datetime.datetime fields keep their pickled encoding.
+    self.assertEqual(
+        typing_to_runner_api(datetime.datetime).logical_type.urn,
+        schemas.PYTHON_ANY_URN)
+
+  def test_from_runner_api_argument_shapes(self):
+    def from_proto(argument_type=None, argument=None):
+      proto = schema_pb2.LogicalType(
+          urn='beam:logical_type:datetime:v1',
+          representation=typing_to_runner_api(schemas.DateTimeRepresentation))
+      if argument_type is not None:
+        proto.argument_type.CopyFrom(
+            schema_pb2.FieldType(atomic_type=argument_type))
+        proto.argument.CopyFrom(schema_pb2.FieldValue(atomic_value=argument))
+      return schemas.LogicalType.from_runner_api(proto)
+
+    # A STRING "" argument, or none, means no precision, which keeps every
+    # digit. A value without digits finer than a microsecond reads as micros.
+    for unused in [
+        from_proto(),
+        from_proto(schema_pb2.STRING, schema_pb2.AtomicTypeValue(string='')),
+    ]:
+      self.assertEqual(unused.argument(), '')
+      self.assertEqual(unused.argument_type(), str)
+      for time, expected in [
+          (51_254_123_456_000, DateTime(18487, 51_254_123_456, 6)),
+          (51_254_123_456_789, DateTime(18487, 51_254_123_456_789, 9)),
+      ]:
+        value = unused.to_language_type(
+            schemas.DateTimeRepresentation(np.int64(18487), np.int64(time)))
+        self.assertEqual(value, expected)
+        self.assertEqual(value.precision(), expected.precision())
+        self.assertEqual(unused.to_representation_type(value), (18487, time))
+    nanos = from_proto(schema_pb2.INT32, schema_pb2.AtomicTypeValue(int32=9))
+    self.assertIsInstance(nanos, schemas.DateTimeLogicalType)
+    self.assertEqual(nanos.argument(), 9)
+    self.assertEqual(
+        nanos.to_language_type(
+            schemas.DateTimeRepresentation(np.int64(0), np.int64(1))),
+        DateTime(0, 1, 9))
+    with self.assertRaises(ValueError):
+      from_proto(schema_pb2.INT32, schema_pb2.AtomicTypeValue(int32=10))
+    with self.assertRaises(ValueError):
+      from_proto(schema_pb2.STRING, schema_pb2.AtomicTypeValue(string='6'))
+
+  def test_explicit_precision(self):
+    for precision, time_of_day, time in [
+        (3, 51_254_123, 51_254_123_000_000),
+        (6, 51_254_123_456, 51_254_123_456_000),
+        (9, 51_254_123_456_789, 51_254_123_456_789),
+    ]:
+      logical_type = schemas.DateTimeLogicalType(precision)
+      value = DateTime(18487, time_of_day, precision)
+      self.assertEqual(
+          logical_type.to_representation_type(value), (18487, time))
+      back = logical_type.to_language_type(
+          schemas.DateTimeRepresentation(np.int64(18487), np.int64(time)))
+      self.assertEqual(back, value)
+      self.assertEqual(back.precision(), precision)
+
+    micros = schemas.DateTimeLogicalType(6)
+    self.assertEqual(
+        micros.to_representation_type(DateTime(18487, 51_254_123, 3)),
+        (18487, 51_254_123_000_000))
+    with self.assertRaises(ValueError):
+      micros.to_representation_type(DateTime(18487, 51_254_123_456_789, 9))
+    # Java never sends a time outside the day, or digits finer than the
+    # precision.
+    for logical_type in [schemas.DateTimeLogicalType(), micros]:
+      for time in [-1, 86_400 * 10**9]:
+        with self.assertRaises(ValueError):
+          logical_type.to_language_type(
+              schemas.DateTimeRepresentation(np.int64(0), np.int64(time)))
+    with self.assertRaises(ValueError):
+      schemas.DateTimeLogicalType(3).to_language_type(
+          schemas.DateTimeRepresentation(np.int64(0), np.int64(1)))
+
+  def test_rejects_non_datetime_values(self):
+    with self.assertRaisesRegex(TypeError, 'from_datetime'):
+      schemas.DateTimeLogicalType().to_representation_type(
+          datetime.datetime(2020, 8, 13))
 
 
 class HypothesisTest(unittest.TestCase):

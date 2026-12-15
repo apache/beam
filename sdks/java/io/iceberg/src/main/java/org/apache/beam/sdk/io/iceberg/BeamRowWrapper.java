@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.iceberg;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -34,6 +35,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.types.Type;
@@ -53,6 +55,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p><b>Note:</b> This implementation is <b>read-only</b>. Calls to {@link #set(int, Object)} will
  * throw an {@link UnsupportedOperationException}.
  */
+@SuppressFBWarnings(
+    value = "CT_CONSTRUCTOR_THROW",
+    justification =
+        "Pre-existing finding, not triaged yet."
+            + " Making the class final or moving the throwing code"
+            + " into a static factory method may fix it.")
 public class BeamRowWrapper implements StructLike {
 
   private final FieldType[] types;
@@ -68,7 +76,7 @@ public class BeamRowWrapper implements StructLike {
 
     for (int i = 0; i < size; i++) {
       types[i] = schema.getField(i).getType();
-      getters[i] = buildGetter(types[i], struct.fields().get(i).type());
+      getters[i] = buildGetter(types[i], struct.fields().get(i));
     }
   }
 
@@ -119,10 +127,18 @@ public class BeamRowWrapper implements StructLike {
    * <ul>
    *   <li>UUID: Converts {@code byte[]} to Iceberg's UUID representation.
    *   <li>DateTime: Converts Beam {@code DateTime} or logical types to microsecond timestamps.
+   *   <li>Nanos timestamp columns: Converts any Beam timestamp value to nanoseconds.
    *   <li>Nested Rows: Recursively wraps nested structures in a new {@code BeamRowWrapper}.
    * </ul>
    */
-  private static @Nullable PositionalGetter<?> buildGetter(FieldType beamType, Type icebergType) {
+  private static @Nullable PositionalGetter<?> buildGetter(
+      FieldType beamType, Types.NestedField field) {
+    Type icebergType = field.type();
+    if (icebergType.typeId() == Type.TypeID.TIMESTAMP_NANO) {
+      return (row, pos) ->
+          IcebergUtils.timestampNanos(
+              field.name(), icebergType, checkStateNotNull(row.getValue(pos)));
+    }
     switch (beamType.getTypeName()) {
       case BYTE:
         return Row::getByte;
@@ -151,7 +167,8 @@ public class BeamRowWrapper implements StructLike {
         BeamRowWrapper nestedWrapper = new BeamRowWrapper(beamSchema, structType);
         return (row, pos) -> nestedWrapper.wrap(row.getRow(pos));
       case LOGICAL_TYPE:
-        if (beamType.isLogicalType(MicrosInstant.IDENTIFIER)) {
+        if (beamType.isLogicalType(MicrosInstant.IDENTIFIER)
+            || beamType.isLogicalType(Timestamp.IDENTIFIER)) {
           return (row, pos) -> {
             Instant instant = checkStateNotNull(row.getLogicalTypeValue(pos, Instant.class));
             return TimeUnit.SECONDS.toMicros(instant.getEpochSecond()) + instant.getNano() / 1000;

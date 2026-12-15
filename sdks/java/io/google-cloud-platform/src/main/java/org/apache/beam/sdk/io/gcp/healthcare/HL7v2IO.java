@@ -19,6 +19,9 @@ package org.apache.beam.sdk.io.gcp.healthcare;
 
 import com.google.api.services.healthcare.v1.model.Message;
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.text.ParseException;
 import java.util.Collections;
@@ -53,9 +56,6 @@ import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -294,6 +294,7 @@ public class HL7v2IO {
 
     /** The tag for the main output of HL7v2 Messages. */
     public static final TupleTag<HL7v2Message> OUT = new TupleTag<HL7v2Message>() {};
+
     /** The tag for the deadletter output of HL7v2 Messages. */
     public static final TupleTag<HealthcareIOError<String>> DEAD_LETTER =
         new TupleTag<HealthcareIOError<String>>() {};
@@ -420,6 +421,7 @@ public class HL7v2IO {
 
     /** The tag for the main output of HL7v2 read responses. */
     public static final TupleTag<HL7v2ReadResponse> OUT = new TupleTag<HL7v2ReadResponse>() {};
+
     /** The tag for the deadletter output of HL7v2 read responses. */
     public static final TupleTag<HealthcareIOError<HL7v2ReadParameter>> DEAD_LETTER =
         new TupleTag<HealthcareIOError<HL7v2ReadParameter>>() {};
@@ -762,6 +764,7 @@ public class HL7v2IO {
     /** The tag for the successful writes to HL7v2 store`. */
     public static final TupleTag<HealthcareIOError<HL7v2Message>> SUCCESS =
         new TupleTag<HealthcareIOError<HL7v2Message>>() {};
+
     /** The tag for the failed writes to HL7v2 store`. */
     public static final TupleTag<HealthcareIOError<HL7v2Message>> FAILED =
         new TupleTag<HealthcareIOError<HL7v2Message>>() {};

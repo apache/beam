@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.util.construction.graph;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import java.util.List;
 import java.util.Map;
@@ -98,8 +98,7 @@ public class ProtoOverrides {
      *
      * <p>Introduced components must not collide with any components in the existing components.
      */
-    @Nullable
-    MessageWithComponents getReplacement(
+    @Nullable MessageWithComponents getReplacement(
         String transformId, ComponentsOrBuilder existingComponents);
   }
 }

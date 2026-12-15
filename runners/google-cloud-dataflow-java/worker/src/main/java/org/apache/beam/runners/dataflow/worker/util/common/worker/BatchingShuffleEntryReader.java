@@ -17,8 +17,8 @@
  */
 package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import java.util.ListIterator;
 import java.util.NoSuchElementException;
@@ -60,6 +60,7 @@ public final class BatchingShuffleEntryReader implements ShuffleEntryReader {
 
     /** The most recently read batch. */
     ShuffleBatchReader.@Nullable Batch currentBatch;
+
     /** An iterator over the most recently read batch. */
     private @Nullable ListIterator<ShuffleEntry> entries;
 

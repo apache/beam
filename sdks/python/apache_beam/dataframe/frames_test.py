@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -331,6 +332,19 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.num_legs.xs(('bird', 'walks'), level=[0, 'locomotion']),
         df)
 
+    # Test cases reported in BEAM-28559
+    df_single_index = df.reset_index().set_index('class')
+    self._run_test(
+        lambda df: df.num_legs.xs('mammal'), df_single_index, check_proxy=False)
+    self._run_test(lambda df: df.num_legs.xs('bird'), df_single_index)
+
+    # Categorical Series single match
+    s_cat = pd.Series(
+        pd.Categorical(['a', 'b', 'c']),
+        index=['r1', 'r2', 'r3'],
+        name='cat_col')
+    self._run_test(lambda s: s.xs('r1'), s_cat, check_proxy=False)
+
   def test_dataframe_xs(self):
     # Test cases reported in BEAM-13421
     df = pd.DataFrame(
@@ -342,9 +356,66 @@ class DeferredFrameTest(_AbstractFrameTest):
         ]),
         columns=['provider', 'time', 'value'])
 
-    self._run_test(lambda df: df.xs('state'), df.set_index(['provider']))
+    self._run_test(
+        lambda df: df.xs('state'),
+        df.set_index(['provider']),
+        check_proxy=False)
     self._run_test(
         lambda df: df.xs('state'), df.set_index(['provider', 'time']))
+
+    # Test cases reported in BEAM-28559
+    self._run_test(lambda df: df.xs('county'), df.set_index(['provider']))
+    self._run_test(
+        lambda df: df.xs(('state', 'day1')),
+        df.set_index(['provider', 'time']),
+        check_proxy=False)
+
+    df_unique = pd.DataFrame(
+        np.array([
+            ['state', 'day1', 12],
+            ['state', 'day2', 14],
+            ['county', 'day1', 9],
+        ]),
+        columns=['provider', 'time', 'value'])
+    self._run_test(
+        lambda df: df.xs(('state', 'day2')),
+        df_unique.set_index(['provider', 'time']))
+
+    # Categorical and extension dtype tests
+    df_cat = pd.DataFrame({
+        'cat': pd.Categorical(['a', 'b', 'c']), 'val': [1, 2, 3]
+    },
+                          index=['r1', 'r2', 'r3'])
+    self._run_test(lambda df: df.xs('r1'), df_cat)
+
+    df_dt_tz = pd.DataFrame({
+        'dt': pd.Series([
+            pd.Timestamp('2023-01-01', tz='UTC'),
+            pd.Timestamp('2023-01-02', tz='UTC')
+        ],
+                        dtype='datetime64[ns, UTC]'),
+        'val': [1, 2]
+    },
+                            index=['r1', 'r2'])
+    self._run_test(lambda df: df.xs('r1'), df_dt_tz)
+
+    df_null_int = pd.DataFrame({'num': pd.Series([1, 2, None], dtype='Int64')},
+                               index=['r1', 'r2', 'r3'])
+    self._run_test(lambda df: df.xs('r1'), df_null_int)
+
+  def test_dataframe_xs_non_empty_duplicate_proxy(self):
+    df_dups = pd.DataFrame({'a': [1, 2]}, index=['x', 'x'])
+    p = beam.Pipeline()
+    deferred = to_dataframe(p | beam.Create([{'a': 1}]), proxy=df_dups)
+    res = deferred.xs('x')
+    self.assertIsInstance(res, frames.DeferredSeries)
+    self.assertTrue(res._expr.proxy().empty)
+
+    s_dups = pd.Series(pd.Categorical(['a', 'b']), index=['x', 'x'], name='s')
+    deferred_s = to_dataframe(
+        p | 'CreateSeries' >> beam.Create(['a']), proxy=s_dups)
+    res_s = deferred_s.xs('x')
+    self.assertIsInstance(res_s, frame_base.DeferredBase)
 
   def test_set_column(self):
     def new_column(df):
@@ -726,6 +797,15 @@ class DeferredFrameTest(_AbstractFrameTest):
             value_counts(dropna=dropna, normalize=normalize),
             df)
 
+  def test_series_value_counts_with_bins(self):
+    s = pd.Series([1, 2, 2, 3, 5, 8, 8, 9, np.nan])
+
+    self._run_test(lambda s: s.value_counts(bins=3), s, nonparallel=True)
+    self._run_test(
+        lambda s: s.value_counts(bins=3, normalize=True), s, nonparallel=True)
+    self._run_test(
+        lambda s: s.value_counts(bins=[0, 5, 10]), s, nonparallel=True)
+
   def test_value_counts_does_not_support_sort(self):
     df = pd.DataFrame({
         'num_legs': [2, 4, 4, 6, np.nan, np.nan],
@@ -847,6 +927,76 @@ class DeferredFrameTest(_AbstractFrameTest):
       self._run_test(lambda s: s.kurtosis(), s)
       self._run_test(lambda s: s.kurt(), s)
 
+  def test_series_skew_kurtosis_single_partition(self):
+    # With distributed=False all the data is in one partition, so the moments
+    # are never merged.
+    s = pd.Series([x**3 for x in range(1, 20)])
+    self._run_test(lambda s: s.skew(), s, distributed=False)
+    self._run_test(lambda s: s.kurtosis(), s, distributed=False)
+
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]),
+                             ('all_na', [np.nan] * 3), ]
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_nonfinite_and_controls(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]), ]
+                         for method in ('var', 'std', 'cov')
+                         for ddof in (-2, -1) for distributed in (False, True)])
+  def test_variance_negative_ddof(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(method, ddof, distributed)
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_empty(self, method, ddof, distributed):
+    data = pd.Series([], dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([
+      ('fractions', [Fraction(1, 3), Fraction(2, 3), Fraction(4, 3)]),
+      ('large_ints', [10**30, 2 * 10**30, 3 * 10**30]),
+  ])
+  def test_variance_numeric_object(self, name, values):
+    s = pd.Series(values, dtype=object)
+    for distributed in (False, True):
+      self._run_test(lambda s: s.var(), s, distributed=distributed)
+      self._run_test(lambda s: s.std(), s, distributed=distributed)
+      self._run_test(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+
   def test_dataframe_cov_corr(self):
     df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
     df.loc[df.index[:5], 'a'] = np.nan
@@ -861,6 +1011,26 @@ class DeferredFrameTest(_AbstractFrameTest):
     df2 = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
     self._run_test(
         lambda df, df2: df.corrwith(df2, axis=1), df, df2, check_proxy=False)
+
+  def test_dataframe_cov_corr_diagonal(self):
+    df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
+    self._run_test(lambda df: df.cov(ddof=0), df)
+    self._run_test(lambda df: df.cov(ddof=2), df)
+
+    df.loc[df.index[:5], 'a'] = np.nan
+    self._run_test(lambda df: df.cov(min_periods=16), df)
+    self._run_test(lambda df: df.corr(min_periods=16), df)
+
+  def test_cov_single_row_ddof_0(self):
+    df = pd.DataFrame({'a': [1.0], 'b': [2.0]})
+    self._run_test(lambda df: df.cov(ddof=0), df)
+    self._run_test(lambda df: df.a.cov(df.b, ddof=0), df)
+
+  def test_corr_no_variance(self):
+    df = pd.DataFrame({'a': np.random.randn(10), 'b': 0.1})
+    self._run_test(lambda df: df.a.corr(df.b), df)
+    self._run_test(lambda df: df.b.corr(df.b), df)
+    self._run_test(lambda df: df.corr(), df)
 
   def test_corrwith_bad_axis(self):
     df = pd.DataFrame({'a': range(3), 'b': range(3, 6), 'c': range(6, 9)})
@@ -1051,6 +1221,33 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby(level=0, observed=False).mean(),
         df,
         nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=False).A.describe(),
+        df,
+        nonparallel=True)
+
+  def test_categorical_groupby_column(self):
+    df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
+    df['B'] = df['B'].astype(pd.CategoricalDtype(list('cabd')))
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).sum(), df, nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).mean(), df, nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).A.median(),
+        df,
+        nonparallel=True)
+
+  def test_categorical_groupby_observed(self):
+    # With observed=True a partition emits only the categories it holds, so
+    # these are parallelizable, for a column and for an index level.
+    df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
+    df['B'] = df['B'].astype(pd.CategoricalDtype(list('cabd')))
+    self._run_test(lambda df: df.groupby('B', observed=True).sum(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).mean(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).A.median(), df)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=True).sum(), df.set_index('B'))
 
   def test_astype_categorical(self):
     df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
@@ -1119,6 +1316,30 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(
         lambda df: df.drop_duplicates(subset=['brand', 'style'], keep=False),
         df)
+
+  def test_duplicates_with_nan(self):
+    df = pd.DataFrame({
+        'a': [1.0, 1.0, np.nan, np.nan, 2.0, 3.0, 0.0, -0.0],
+        'b': ['x', 'x', 'y', 'y', None, 'z', 'w', 'w'],
+    })
+
+    self._run_test(lambda df: df.drop_duplicates(keep=False), df)
+    self._run_test(lambda df: df.duplicated(keep=False), df)
+    self._run_test(lambda df: df.drop_duplicates(subset=['b'], keep=False), df)
+
+    s = pd.Series([1.0, 1.0, np.nan, 2.0], name='a')
+    self._run_test(lambda s: s.drop_duplicates(keep=False), s)
+    self._run_test(lambda s: s.duplicated(keep=False), s)
+    self._run_test(lambda s: s.nunique(), s)
+    self._run_test(lambda s: s.nunique(dropna=False), s)
+
+    s_unnamed = pd.Series([1.0, 1.0, np.nan, 2.0])
+    self._run_test(lambda s: s.drop_duplicates(keep=False), s_unnamed)
+    self._run_test(lambda s: s.duplicated(keep=False), s_unnamed)
+
+  def test_nunique_categorical_with_unused_categories(self):
+    s = pd.Series(['a', 'b', 'a'], dtype=pd.CategoricalDtype(['a', 'b', 'c']))
+    self._run_test(lambda s: s.nunique(), s)
 
   @parameterized.expand([
       (
@@ -1376,6 +1597,47 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(lambda s: s.idxmax(skipna=False), s, check_proxy=False)
     self._run_test(lambda s2: s2.idxmax(), s2)
     self._run_test(lambda s2: s2.idxmax(skipna=False), s2)
+
+  def test_idxmin_idxmax_all_na_partition(self):
+    # Each test partition holds a single row here, so the NaT rows make
+    # partitions with only missing values.
+    s = pd.Series(
+        pd.to_datetime([None, '2024-01-05', None, '2024-01-02']),
+        index=['A', 'B', 'C', 'D'])
+    df = pd.DataFrame({'t': s, 'x': [1.0, 4.0, 3.0, 2.0]})
+    df2 = pd.DataFrame({
+        't': pd.to_datetime(['2024-01-03', '2024-01-05', '2024-01-01', None]),
+        'x': [1.0, None, 3.0, 2.0]
+    },
+                       index=['A', 'B', 'C', 'D'])
+
+    self._run_test(lambda s: s.idxmin(), s)
+    self._run_test(lambda s: s.idxmax(), s)
+    self._run_test(lambda s: s.idxmin(skipna=False), s, check_proxy=False)
+    self._run_test(lambda s: s.idxmax(skipna=False), s, check_proxy=False)
+    self._run_test(lambda df: df.idxmin(), df)
+    self._run_test(lambda df: df.idxmax(), df)
+    self._run_test(lambda df2: df2.idxmin(numeric_only=True), df2)
+    self._run_test(lambda df2: df2.idxmax(numeric_only=True), df2)
+
+  def test_idxmin_idxmax_all_na_partition_is_reduced(self):
+    # An all-NA column in a partition should not stop the other columns from
+    # being reduced before the final step.
+    df = pd.DataFrame({
+        't': pd.Series(pd.NaT, index=range(100), dtype='datetime64[ns]'),
+        'x': np.arange(100.0),
+    })
+    deferred_df, = _get_deferred_args(df)
+
+    def partial_rows(result):
+      return len(expressions.Session({}).evaluate(result._expr.args()[0]))
+
+    self.assertEqual(partial_rows(deferred_df.idxmin()), 1)
+    self.assertEqual(partial_rows(deferred_df.idxmax(skipna=False)), 1)
+    self.assertEqual(partial_rows(deferred_df.idxmin(numeric_only=True)), 1)
+    self.assertEqual(partial_rows(deferred_df[['t']].idxmax()), 1)
+    self.assertEqual(partial_rows(deferred_df.t.idxmin()), 1)
+    self.assertEqual(partial_rows(deferred_df.t.idxmax(skipna=False)), 1)
 
   def test_pipe(self):
     def df_times(df, column, times):
@@ -1776,10 +2038,6 @@ class GroupByTest(_AbstractFrameTest):
   def test_groupby_project_series(self, agg_type):
     df = GROUPBY_DF
 
-    if agg_type == 'describe':
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20967: proxy generation of "
-          "SeriesGroupBy.describe fails")
     if agg_type in ('corr', 'cov'):
       self.skipTest(
           "https://github.com/apache/beam/issues/20895: "
@@ -1962,6 +2220,25 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda df: df.groupby('group').sum(min_count=2), df)
 
+  def test_groupby_describe_multiple_keys(self):
+    df = pd.DataFrame({
+        'foo': [1, 2, 3, 4, 5, 6, 7, 9],
+        'g1': list('xyxyxyxy'),
+        'g2': [1, 1, 1, 1, 2, 2, 2, 2],
+    })
+    self._run_test(lambda df: df.groupby(['g1', 'g2']).foo.describe(), df)
+
+  def test_groupby_skew_of_integer_columns(self):
+    df = pd.DataFrame({
+        'foo': [1, 2, 3, 4, 5, 6, 7, 9],
+        'bar': [2, 7, 1, 8, 2, 8, 1, 8],
+        'baz': np.array([1, 2, 3, 4, 5, 6, 7, 9], dtype=np.float32),
+        'group': list('xyxyxyxy'),
+    })
+    self._run_test(lambda df: df.groupby('group').foo.skew(), df)
+    self._run_test(
+        lambda df: df.groupby('group')[['foo', 'bar', 'baz']].skew(), df)
+
   @unittest.skipIf(
       PD_VERSION >= (2, 0), "dtypes on groups is deprecated in Pandas 2.")
   def test_groupby_dtypes(self):
@@ -1987,10 +2264,6 @@ class GroupByTest(_AbstractFrameTest):
 
   @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
   def test_series_groupby_series(self, agg_type):
-    if agg_type == 'describe':
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20967: proxy generation of "
-          "SeriesGroupBy.describe fails")
     if agg_type in ('corr', 'cov'):
       self.skipTest(
           "https://github.com/apache/beam/issues/20895: "
@@ -2041,15 +2314,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda s: s.agg(agg_method),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda s: s.agg(agg_method), s, nonparallel=nonparallel)
 
   # corr, cov on Series require an other argument
   # Series.size is a property
@@ -2060,15 +2325,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda s: getattr(s, agg_method)(),
-        s,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda s: getattr(s, agg_method)(), s, nonparallel=nonparallel)
 
   @parameterized.expand(frames.ALL_AGGREGATIONS)
   def test_dataframe_agg(self, agg_method):
@@ -2076,15 +2334,7 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
-    self._run_test(
-        lambda df: df.agg(agg_method),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+    self._run_test(lambda df: df.agg(agg_method), df, nonparallel=nonparallel)
 
   # DataFrame.size is a property
   @parameterized.expand(sorted(set(frames.ALL_AGGREGATIONS) - set(['size'])))
@@ -2093,15 +2343,8 @@ class AggregationTest(_AbstractFrameTest):
 
     nonparallel = agg_method in NONPARALLEL_METHODS
 
-    # TODO(https://github.com/apache/beam/issues/20926): max and min produce
-    # the wrong proxy
-    check_proxy = agg_method not in ('max', 'min')
-
     self._run_test(
-        lambda df: getattr(df, agg_method)(),
-        df,
-        nonparallel=nonparallel,
-        check_proxy=check_proxy)
+        lambda df: getattr(df, agg_method)(), df, nonparallel=nonparallel)
 
   def test_series_agg_modes(self):
     s = pd.Series(list(range(16)))
@@ -2111,6 +2354,12 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda s: s.agg(['mean']), s)
     self._run_test(lambda s: s.agg('mean'), s)
 
+  def test_series_agg_list_keeps_name(self):
+    s = pd.Series(list(range(16)), name='x')
+    self._run_test(lambda s: s.agg(['mean']), s)
+    self._run_test(lambda s: s.agg(['sum', 'mean']), s)
+    self._run_test(lambda s: s.agg(['std', 'var']), s)
+
   def test_dataframe_agg_modes(self):
     df = pd.DataFrame({'A': [1, 2, 3, 4], 'B': [2, 3, 5, 7]})
     self._run_test(lambda df: df.agg('sum'), df)
@@ -2119,6 +2368,37 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.agg({'A': 'sum', 'B': 'mean'}), df)
     self._run_test(lambda df: df.agg({'A': ['sum', 'mean']}), df)
     self._run_test(lambda df: df.agg({'A': ['sum', 'mean'], 'B': 'min'}), df)
+
+  def test_agg_list_with_count_and_size(self):
+    s = pd.Series([1.0, None, 3.0, 4.0])
+    self._run_test(lambda s: s.agg(['count']), s)
+    self._run_test(lambda s: s.agg(['count', 'size', 'mean']), s)
+
+    df = pd.DataFrame({'A': [1.0, None, 3.0, 4.0], 'B': [2, 3, 5, 7]})
+    self._run_test(lambda df: df.agg(['count', 'mean']), df)
+
+  def test_min_max_all_na_partition(self):
+    # Each test partition holds a single row here, so the NA rows make
+    # partitions with only missing values.
+    df = pd.DataFrame({
+        'td': pd.to_timedelta([None, 5, None, 2], unit='s'),
+        'tz': pd.to_datetime([None, '2024-01-05', None,
+                              '2024-01-02']).tz_localize('UTC'),
+        'int': pd.array([None, 5, None, 2], dtype='Int64'),
+        'str': pd.array([None, 'b', None, 'a'], dtype='string'),
+    })
+    for column in df.columns:
+      with self.subTest(column=column):
+        s = df[column]
+        self._run_test(lambda s: s.min(), s)
+        self._run_test(lambda s: s.max(), s)
+        self._run_test(lambda s: s.agg(['min', 'max']), s)
+        # Both results are NA here, and pandas infers the dtype of the
+        # result from those NA values, which the proxy can't know.
+        self._run_test(
+            lambda s: s.agg(['min', 'max'], skipna=False), s, check_proxy=False)
+    self._run_test(lambda df: df.min(numeric_only=False), df)
+    self._run_test(lambda df: df.max(skipna=False, numeric_only=False), df)
 
   @unittest.skipIf(PD_VERSION >= (2, 0), "level argument removed in Pandas 2")
   def test_series_agg_level(self):
@@ -2368,6 +2648,21 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.std(ddof=3), df)
     self._run_test(lambda df: df.std(ddof=4), df)
 
+  def test_moments_with_na_and_skipna_false(self):
+    # Each test partition holds 4 of these rows, so every NaN shares a
+    # partition with other values.
+    s = pd.Series([np.nan if i % 7 == 0 else float(i**2) for i in range(40)])
+    self._run_test(lambda s: s.var(skipna=False), s)
+    self._run_test(lambda s: s.std(skipna=False), s)
+    self._run_test(lambda s: s.skew(skipna=False), s)
+    self._run_test(lambda s: s.kurt(skipna=False), s)
+    self._run_test(lambda s: s.agg(['var', 'std'], skipna=False), s)
+    self._run_test(lambda s: s.dropna().var(skipna=False), s)
+
+    df = pd.DataFrame({'a': s, 'b': np.arange(40.0)})
+    self._run_test(lambda df: df.var(skipna=False), df)
+    self._run_test(lambda df: df.std(skipna=False), df)
+
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)
     self._run_test(lambda df: df.var(numeric_only=True), GROUPBY_DF)
@@ -2472,6 +2767,45 @@ class BeamSpecificTest(unittest.TestCase):
 
     return session_type({}).evaluate(func(*deferred_args)._expr)
 
+  def test_cov_ddof_equal_to_count(self):
+    # pandas divides by zero here; Beam returns NaN as Series.var does.
+    df = pd.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 5.0]})
+    result = self._evaluate(lambda df: df.cov(ddof=2), df)
+    self.assertTrue(result.isna().all().all())
+    result = self._evaluate(lambda df: df.a.cov(df.b, ddof=2), df)
+    self.assertTrue(np.isnan(result))
+
+  @parameterized.expand([(dtype, distributed)
+                         for dtype in (np.float64, np.longdouble)
+                         for distributed in (False, True)])
+  def test_variance_large_finite_constant(self, dtype, distributed):
+    # Intermediate sums or moments can overflow for a finite constant. The
+    # exact-zero correction must still apply, including for extended precision.
+    s = pd.Series([np.finfo(dtype).max / 4] * 3, dtype=dtype)
+    self.assertEqual(
+        self._evaluate(lambda s: s.var(), s, distributed=distributed), 0.0)
+    self.assertEqual(
+        self._evaluate(lambda s: s.std(), s, distributed=distributed), 0.0)
+    result = self._evaluate(
+        lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+    self.assertEqual(result.loc['x', 'x'], 0.0)
+
+  @parameterized.expand([(dtype, value) for dtype in ('Float32', 'Float64')
+                         for value in (np.inf, -np.inf)])
+  def test_variance_nullable_infinity(self, dtype, value):
+    s = pd.Series([value] * 3, dtype=dtype)
+    for distributed in (False, True):
+      for method in ('var', 'std'):
+        for skipna in (False, True):
+          result = self._evaluate(
+              lambda s: getattr(s, method)(skipna=skipna),
+              s,
+              distributed=distributed)
+          self.assertTrue(pd.isna(result))
+      result = self._evaluate(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+      self.assertTrue(pd.isna(result.loc['x', 'x']))
+
   def test_drop_duplicates_keep_any(self):
     df = pd.DataFrame({
         'brand': ['Yum Yum', 'Yum Yum', 'Indomie', 'Indomie', 'Indomie'],
@@ -2520,6 +2854,17 @@ class BeamSpecificTest(unittest.TestCase):
 
     # Verify that the result is the same as conventional duplicated
     self.assert_frame_data_equivalent(result, df.duplicated())
+
+  def test_series_duplicated_keep_any(self):
+    df = pd.DataFrame({
+        'brand': ['Yum Yum', 'Yum Yum', 'Indomie', 'Indomie', 'Indomie'],
+        'style': ['cup', 'cup', 'cup', 'pack', 'pack'],
+        'rating': [4, 4, 3.5, 15, 5]
+    })
+
+    result = self._evaluate(lambda df: df.brand.duplicated(keep='any'), df)
+
+    self.assert_frame_data_equivalent(result, df.brand.duplicated())
 
   def test_get_dummies_not_categoricaldtype(self):
     # Should not work because series is not a CategoricalDtype type

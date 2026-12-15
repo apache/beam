@@ -17,9 +17,13 @@
  */
 package org.apache.beam.sdk.schemas.transforms.providers;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.io.ByteStreams;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.File;
 import java.io.IOException;
@@ -53,11 +57,13 @@ import org.apache.beam.sdk.schemas.utils.StaticSchemaInference;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
+@SuppressFBWarnings(
+    value = "CT_CONSTRUCTOR_THROW",
+    justification =
+        "Pre-existing finding, not triaged yet."
+            + " Making the class final or moving the throwing code"
+            + " into a static factory method may fix it.")
 public class JavaRowUdf implements Serializable {
   private final Configuration config;
   private final Schema inputSchema;
@@ -87,9 +93,11 @@ public class JavaRowUdf implements Serializable {
     public abstract String getPath();
 
     @SchemaFieldDescription(
-        "Fully qualified name of either a class implementing Function<Row, T> (e.g. com.pkg.MyFunction), "
+        "Fully qualified name of either a class implementing Function<Row, T> "
+            + "(e.g. com.pkg.MyFunction), "
             + "or a method taking a single Row argument (e.g. com.pkg.MyClass::methodName). "
-            + "If a method is passed, it must either be static or belong to a class with a public nullary constructor.")
+            + "If a method is passed, it must either be static or belong to a class with a "
+            + "public nullary constructor.")
     @Nullable
     public abstract String getName();
 

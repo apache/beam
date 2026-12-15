@@ -17,6 +17,11 @@
  */
 package org.apache.beam.fn.harness.status;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.AtomicDouble;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.File;
 import java.io.FileInputStream;
@@ -47,11 +52,6 @@ import org.apache.beam.sdk.io.fs.ResourceId;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PortablePipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.AtomicDouble;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -81,7 +81,7 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
-public class MemoryMonitor implements Runnable {
+public final class MemoryMonitor implements Runnable {
   private static final Logger LOG = LoggerFactory.getLogger(MemoryMonitor.class);
 
   /** Amount of time (in ms) this thread must sleep between two consecutive iterations. */
@@ -199,6 +199,19 @@ public class MemoryMonitor implements Runnable {
   @VisibleForTesting final File localDumpFolder;
 
   @VisibleForTesting final boolean gzipCompress;
+
+  /** Interface for dumping the heap to a file (for testing). */
+  @VisibleForTesting
+  interface HeapDumper {
+    void dump(File destination)
+        throws MalformedObjectNameException,
+            InstanceNotFoundException,
+            ReflectionException,
+            MBeanException,
+            IOException;
+  }
+
+  @VisibleForTesting HeapDumper heapDumper = MemoryMonitor::dumpJvmHeap;
 
   public static MemoryMonitor fromOptions(PipelineOptions options) {
     SdkHarnessOptions sdkHarnessOptions = options.as(SdkHarnessOptions.class);
@@ -620,11 +633,27 @@ public class MemoryMonitor implements Runnable {
    * repeated dumps. These files can be of comparable size to the local disk.
    */
   public File dumpHeap()
-      throws MalformedObjectNameException, InstanceNotFoundException, ReflectionException,
-          MBeanException, IOException {
+      throws MalformedObjectNameException,
+          InstanceNotFoundException,
+          ReflectionException,
+          MBeanException,
+          IOException {
     Preconditions.checkState(
         canDumpHeap, "Bug! Attempt to dump heap even though it should be disabled.");
-    return dumpHeap(localDumpFolder);
+    return dumpHeap(localDumpFolder, heapDumper);
+  }
+
+  private static void dumpJvmHeap(File fileName)
+      throws MalformedObjectNameException,
+          InstanceNotFoundException,
+          ReflectionException,
+          MBeanException {
+    boolean liveObjectsOnly = false;
+    MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
+    ObjectName oname = new ObjectName("com.sun.management:type=HotSpotDiagnostic");
+    Object[] parameters = {fileName.getPath(), liveObjectsOnly};
+    String[] signatures = {String.class.getName(), boolean.class.getName()};
+    mbs.invoke(oname, "dumpHeap", parameters, signatures);
   }
 
   /**
@@ -633,21 +662,18 @@ public class MemoryMonitor implements Runnable {
    * <p>NOTE: We deliberately don't salt the heap dump filename so as to minimize disk impact of
    * repeated dumps. These files can be of comparable size to the local disk.
    */
-  private static synchronized File dumpHeap(File directory)
-      throws MalformedObjectNameException, InstanceNotFoundException, ReflectionException,
-          MBeanException, IOException {
-
-    boolean liveObjectsOnly = false;
+  private static synchronized File dumpHeap(File directory, HeapDumper heapDumper)
+      throws MalformedObjectNameException,
+          InstanceNotFoundException,
+          ReflectionException,
+          MBeanException,
+          IOException {
     File fileName = new File(directory, "heap_dump.hprof");
     if (fileName.exists() && !fileName.delete()) {
       throw new IOException("heap_dump.hprof already existed and couldn't be deleted!");
     }
 
-    MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
-    ObjectName oname = new ObjectName("com.sun.management:type=HotSpotDiagnostic");
-    Object[] parameters = {fileName.getPath(), liveObjectsOnly};
-    String[] signatures = {String.class.getName(), boolean.class.getName()};
-    mbs.invoke(oname, "dumpHeap", parameters, signatures);
+    heapDumper.dump(fileName);
 
     if (java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
       Files.setPosixFilePermissions(

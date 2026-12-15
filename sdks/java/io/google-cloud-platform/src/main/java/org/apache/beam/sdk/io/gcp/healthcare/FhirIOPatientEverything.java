@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.gcp.healthcare;
 import static org.apache.beam.sdk.io.gcp.healthcare.FhirIO.BASE_METRIC_PREFIX;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonArray;
 import java.io.IOException;
 import java.io.Serializable;
@@ -46,7 +47,6 @@ import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +57,7 @@ public class FhirIOPatientEverything
 
   /** The tag for the main output of FHIR Resources from a GetPatientEverything request. */
   public static final TupleTag<JsonArray> OUT = new TupleTag<JsonArray>() {};
+
   /** The tag for the deadletter output of FHIR Resources from a GetPatientEverything request. */
   public static final TupleTag<HealthcareIOError<String>> DEAD_LETTER =
       new TupleTag<HealthcareIOError<String>>() {};
@@ -74,6 +75,7 @@ public class FhirIOPatientEverything
      * projects/{p}/locations/{l}/datasets/{d}/fhirStores/{f}/fhir/{resourceType}/{id}.
      */
     abstract String getResourceName();
+
     /** Optional filters for the request, eg. start, end, _type, _since, _count */
     abstract @Nullable Map<String, String> getFilters();
 

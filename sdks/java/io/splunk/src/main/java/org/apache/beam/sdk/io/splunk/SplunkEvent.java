@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.splunk;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
 import com.google.gson.JsonObject;
@@ -42,6 +42,14 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 @DefaultCoder(SplunkEventCoder.class)
 @AutoValue
 public abstract class SplunkEvent {
+
+  public static final String TIME = "time";
+  public static final String HOST = "host";
+  public static final String SOURCE = "source";
+  public static final String SOURCE_TYPE = "sourcetype";
+  public static final String INDEX = "index";
+  public static final String FIELDS = "fields";
+  public static final String EVENT = "event";
 
   /** Provides a builder for creating {@link SplunkEvent} objects. */
   public static Builder newBuilder() {

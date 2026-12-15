@@ -20,11 +20,13 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Message;
 import java.io.IOException;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
@@ -32,12 +34,10 @@ import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Suppliers;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 
 public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonNull Object>
     extends StorageApiDynamicDestinations<T, DestinationT> {
@@ -48,7 +48,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
   private final CreateDisposition createDisposition;
   private final boolean ignoreUnknownValues;
   private final boolean autoSchemaUpdates;
-  private final Set<BigQueryIO.Write.SchemaUpdateOption> schemaUpdateOptions;
+  private final boolean useSchemaUpdatingTableRow;
   private static final TableSchemaCache SCHEMA_CACHE =
       new TableSchemaCache(Duration.standardSeconds(1));
 
@@ -64,7 +64,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       CreateDisposition createDisposition,
       boolean ignoreUnknownValues,
       boolean autoSchemaUpdates,
-      Set<BigQueryIO.Write.SchemaUpdateOption> schemaUpdateOptions) {
+      boolean useSchemaUpdatingTableRow) {
     super(inner);
     this.formatFunction = formatFunction;
     this.formatRecordOnFailureFunction = formatRecordOnFailureFunction;
@@ -72,7 +72,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     this.createDisposition = createDisposition;
     this.ignoreUnknownValues = ignoreUnknownValues;
     this.autoSchemaUpdates = autoSchemaUpdates;
-    this.schemaUpdateOptions = schemaUpdateOptions;
+    this.useSchemaUpdatingTableRow = useSchemaUpdatingTableRow;
   }
 
   static void clearSchemaCache() throws ExecutionException, InterruptedException {
@@ -94,7 +94,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
           }
         };
 
-    return schemaUpdateOptions.isEmpty()
+    return !useSchemaUpdatingTableRow
         ? getConverter.apply(getSchema(destination))
         : new SchemaUpgradingTableRowConverter(
             getConverter, options, datasetService, writeStreamService);
@@ -138,22 +138,47 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
       TableRowConverter converter = delegate.get();
-      StorageApiWritePayload payload =
-          converter.toMessage(element, rowMutationInformation, collectedExceptions);
       // Set the schema hash on the payload so the next transform knows whether it has an
       // out-of-date schema.
-      payload = payload.toBuilder().setSchemaHash(converter.getSchemaHash()).build();
-
-      return payload;
+      return converter.toMessageInternal(
+          element,
+          rowMutationInformation,
+          collectedExceptions,
+          timestamp,
+          converter.getSchemaHash());
     }
 
     @Override
     public void updateSchemaFromTable() throws IOException, InterruptedException {
+      TableRowConverter current = delegate.get();
       SCHEMA_CACHE.refreshSchema(
-          delegate.get().tableReference, datasetService, writeStreamService, bigQueryOptions);
+          current.tableReference, datasetService, writeStreamService, bigQueryOptions);
+      @Nullable TableSchema refreshed =
+          SCHEMA_CACHE.getSchema(current.tableReference, datasetService);
+      if (refreshed != null
+          && current.tableSchema != null
+          && refreshed.equals(current.tableSchema)) {
+        return;
+      }
       // Recycle the internal MessageConverter so that we pick up the new schema from the cache.
-      this.delegate.set(getConverter.apply(null));
+      this.delegate.set(getConverter.apply(refreshed));
+    }
+
+    @Override
+    public void updateSchema(com.google.cloud.bigquery.storage.v1.TableSchema schema) {
+      TableSchema modelTableSchema = TableRowToStorageApiProto.protoSchemaToTableSchema(schema);
+      this.delegate.set(getConverter.apply(modelTableSchema));
     }
 
     @Override
@@ -181,6 +206,15 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         // If the table already exists, then try and fetch the schema from the existing
         // table.
         localTableSchema = SCHEMA_CACHE.getSchema(tableReference, datasetService);
+        if (localTableSchema == null && createDisposition != CreateDisposition.CREATE_NEVER) {
+          localTableSchema = getSchema(destination);
+          if (localTableSchema != null) {
+            localTableSchema =
+                MoreObjects.firstNonNull(
+                    SCHEMA_CACHE.putSchemaIfAbsent(tableReference, localTableSchema),
+                    localTableSchema);
+          }
+        }
         if (localTableSchema == null) {
           if (createDisposition == CreateDisposition.CREATE_NEVER) {
             throw new RuntimeException(
@@ -214,11 +248,11 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       // This allows us to support field relaxation downstream.
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
-              Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, false);
+              protoTableSchema, !autoSchemaUpdates, false);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
-                Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, true);
+                protoTableSchema, !autoSchemaUpdates, true);
       } else {
         cdcDescriptor = null;
       }
@@ -257,6 +291,27 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessageInternal(element, rowMutationInformation, collectedExceptions, null, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
+      return toMessageInternal(
+          element, rowMutationInformation, collectedExceptions, timestamp, null);
+    }
+
+    StorageApiWritePayload toMessageInternal(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp,
+        byte @Nullable [] schemaHash)
+        throws Exception {
       TableRow tableRow = formatFunction.apply(schemaInformation, element);
 
       String changeType = null;
@@ -272,8 +327,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
       @Nullable TableRow unknownFields = autoSchemaUpdates ? new TableRow() : null;
       boolean allowMissingFields = autoSchemaUpdates;
-      @Nullable
-      Message msg =
+      @Nullable Message msg =
           TableRowToStorageApiProto.messageFromTableRow(
               schemaInformation,
               descriptorToUse,
@@ -284,10 +338,18 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
               changeType,
               changeSequenceNum,
               collectedExceptions);
+
+      if (unknownFields != null && unknownFields.isEmpty()) {
+        unknownFields = null;
+      }
+
       return StorageApiWritePayload.of(
           msg == null ? new byte[0] : msg.toByteArray(),
           unknownFields,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp,
+          schemaHash);
     }
-  };
+  }
+  ;
 }

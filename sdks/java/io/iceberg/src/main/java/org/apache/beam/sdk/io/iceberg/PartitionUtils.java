@@ -20,15 +20,16 @@ package org.apache.beam.sdk.io.iceberg;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.iceberg.data.IdentityPartitionConverters.convertConstant;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Maps;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.iceberg.ChangelogScanTask;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentScanTask;
@@ -36,10 +37,14 @@ import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SingleValueParser;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.data.GenericDataUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.JsonUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 class PartitionUtils {
@@ -147,6 +152,29 @@ class PartitionUtils {
   }
 
   /**
+   * Reads a partition tuple written by {@link SingleValueParser#toJson}. That method writes NaN and
+   * infinite values as quoted strings and {@link SingleValueParser#fromJson} rejects them, so this
+   * turns them back into numbers first.
+   */
+  static StructLike partitionFromJson(Types.StructType partitionType, String json) {
+    return JsonUtil.parse(
+        json,
+        node -> {
+          ObjectNode tuple = (ObjectNode) node;
+          for (Types.NestedField field : partitionType.fields()) {
+            String id = String.valueOf(field.fieldId());
+            boolean isFloatingPoint =
+                field.type().typeId() == Type.TypeID.FLOAT
+                    || field.type().typeId() == Type.TypeID.DOUBLE;
+            if (isFloatingPoint && tuple.path(id).isTextual()) {
+              tuple.put(id, Double.parseDouble(tuple.get(id).textValue()));
+            }
+          }
+          return (StructLike) SingleValueParser.fromJson(partitionType, tuple);
+        });
+  }
+
+  /**
    * Copied over from Apache Iceberg's <a
    * href="https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/PartitionUtil.java">PartitionUtil</a>.
    *
@@ -154,7 +182,7 @@ class PartitionUtils {
    * {@link ContentScanTask}s.
    */
   public static Map<Integer, ?> constantsMap(
-      PartitionSpec spec, ContentFile<?> file, @Nullable Long fileSequenceNumber) {
+      PartitionSpec spec, ContentFile<?> file, @Nullable Long dataSequenceNumber) {
     Preconditions.checkState(
         spec.specId() == file.specId(),
         "File spec ID (%s) does not match PartitionSpec ID (%s)",
@@ -172,13 +200,13 @@ class PartitionUtils {
           convertConstant(Types.LongType.get(), file.firstRowId()));
     }
 
-    // When reconstructing a DataFile, we lose the ability to attach its fileSequenceNumber,
+    // When reconstructing a DataFile, we lose the ability to attach its dataSequenceNumber,
     // so we pipe it along the util methods to include it here.
-    fileSequenceNumber =
-        fileSequenceNumber != null ? fileSequenceNumber : file.fileSequenceNumber();
+    dataSequenceNumber =
+        dataSequenceNumber != null ? dataSequenceNumber : file.dataSequenceNumber();
     idToConstant.put(
         MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId(),
-        convertConstant(Types.LongType.get(), fileSequenceNumber));
+        convertConstant(Types.LongType.get(), dataSequenceNumber));
 
     // add _file
     idToConstant.put(
@@ -194,8 +222,13 @@ class PartitionUtils {
     for (int pos = 0; pos < fields.size(); pos += 1) {
       PartitionField field = fields.get(pos);
       if (field.transform().isIdentity()) {
+        Type type = partitionFields.get(pos).type();
+        Object value = partitionData.get(pos, Object.class);
+        // convertConstant has no nanos case, and filters fail on the Long it leaves
         Object converted =
-            convertConstant(partitionFields.get(pos).type(), partitionData.get(pos, Object.class));
+            type.typeId() == Type.TypeID.TIMESTAMP_NANO
+                ? GenericDataUtil.internalToGeneric(type, value)
+                : convertConstant(type, value);
         idToConstant.put(field.sourceId(), converted);
       }
     }

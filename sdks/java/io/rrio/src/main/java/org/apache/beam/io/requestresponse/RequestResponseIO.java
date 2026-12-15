@@ -20,6 +20,8 @@ package org.apache.beam.io.requestresponse;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import java.io.Serializable;
 import java.util.Set;
 import org.apache.beam.repackaged.core.org.apache.commons.lang3.tuple.Pair;
@@ -43,8 +45,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -251,8 +251,7 @@ public class RequestResponseIO<RequestT, ResponseT>
    */
   public RequestResponseIO<RequestT, ResponseT> withCache(Cache.Pair<RequestT, ResponseT> pair) {
     return new RequestResponseIO<>(
-        rrioConfiguration
-            .toBuilder()
+        rrioConfiguration.toBuilder()
             .setCacheRead(pair.getRead())
             .setCacheWrite(pair.getWrite())
             .build(),
@@ -294,13 +293,13 @@ public class RequestResponseIO<RequestT, ResponseT>
      * {@link PCollection} of the original {@link RequestT}s and associated {@link ResponseT}, null
      * if no association persists in the cache.
      */
-    abstract @Nullable PTransform<PCollection<RequestT>, Result<KV<RequestT, @Nullable ResponseT>>>
-        getCacheRead();
+    abstract @Nullable
+        PTransform<PCollection<RequestT>, Result<KV<RequestT, @Nullable ResponseT>>> getCacheRead();
 
     /** Writes {@link RequestT} and {@link ResponseT} associations to a cache. */
-    abstract @Nullable PTransform<
-            PCollection<KV<RequestT, ResponseT>>, Result<KV<RequestT, ResponseT>>>
-        getCacheWrite();
+    abstract @Nullable
+        PTransform<PCollection<KV<RequestT, ResponseT>>, Result<KV<RequestT, ResponseT>>>
+            getCacheWrite();
 
     abstract Builder<RequestT, ResponseT> toBuilder();
 

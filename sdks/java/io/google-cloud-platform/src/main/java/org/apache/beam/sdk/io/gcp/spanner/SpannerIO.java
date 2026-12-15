@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.stream.Collectors.toList;
 import static org.apache.beam.sdk.io.gcp.spanner.MutationUtils.isPointDelete;
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.DEFAULT_CHANGE_STREAM_NAME;
@@ -30,8 +32,7 @@ import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsCons
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.LOW_LATENCY_REAL_TIME_CHECKPOINT_INTERVAL;
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.MAX_INCLUSIVE_END_AT;
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.THROUGHPUT_WINDOW_SECONDS;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.StatusCode.Code;
@@ -41,6 +42,7 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.ServiceFactory;
 import com.google.cloud.Timestamp;
 import com.google.cloud.spanner.AbortedException;
+import com.google.cloud.spanner.CommitResponse;
 import com.google.cloud.spanner.DatabaseClient;
 import com.google.cloud.spanner.DatabaseId;
 import com.google.cloud.spanner.Dialect;
@@ -59,6 +61,17 @@ import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.TimestampBound;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Stopwatch;
+import com.google.common.base.Strings;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.primitives.UnsignedBytes;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.spanner.v1.DirectedReadOptions;
@@ -147,17 +160,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheLoader;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.LoadingCache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedBytes;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -360,7 +362,7 @@ import org.slf4j.LoggerFactory;
  *
  * <h3>Monitoring</h3>
  *
- * <p>Several counters are provided for monitoring purpooses:
+ * <p>Several counters are provided for monitoring purposes:
  *
  * <ul>
  *   <li><tt>batchable_mutation_groups</tt><br>
@@ -369,7 +371,7 @@ import org.slf4j.LoggerFactory;
  *       Counts the mutations that can not be batched and are applied individually - either because
  *       they are too large to fit into a batch, or they are ranged deletes.
  *   <li><tt>mutation_group_batches_received, mutation_group_batches_write_success,
- *       mutation_group_batches_write_failed</tt><br>
+ *       mutation_group_batches_write_fail</tt><br>
  *       Count the number of batches that are processed. If Failure Mode is set to {@link
  *       FailureMode#REPORT_FAILURES REPORT_FAILURES}, then failed batches will be split up and the
  *       individual mutation groups retried separately.
@@ -378,6 +380,10 @@ import org.slf4j.LoggerFactory;
  *       Count the number of individual MutationGroups that are processed.
  *   <li><tt>spanner_write_success, spanner_write_fail</tt><br>
  *       The number of writes to Spanner that have occurred.
+ *   <li><tt>spanner_write_bytes</tt><br>
+ *       The estimated size in bytes of the mutation groups that were written successfully. This is
+ *       the same estimate that {@link Write#withBatchSizeBytes(long)} uses for batching, not the
+ *       number of bytes sent to Spanner. Mutation groups that fail to be written are not counted.
  *   <li><tt>spanner_write_retries</tt><br>
  *       The number of times a write is retried after a failure - either due to a timeout, or when
  *       batches fail and {@link FailureMode#REPORT_FAILURES REPORT_FAILURES} is set so that
@@ -385,8 +391,8 @@ import org.slf4j.LoggerFactory;
  *   <li><tt>spanner_write_timeouts</tt><br>
  *       The number of timeouts that occur when writing to Spanner. Writes that timed out are
  *       retried after a backoff. Large numbers of timeouts suggest an overloaded Spanner instance.
- *   <li><tt>spanner_write_total_latency_ms</tt><br>
- *       The total amount of time spent writing to Spanner, in milliseconds.
+ *   <li><tt>spanner_write_latency_ms</tt><br>
+ *       A distribution of the time taken by each attempt to write to Spanner, in milliseconds.
  * </ul>
  *
  * <h3>Database Schema Preparation</h3>
@@ -529,6 +535,7 @@ public class SpannerIO {
         .setMaxNumMutations(DEFAULT_MAX_NUM_MUTATIONS)
         .setMaxNumRows(DEFAULT_MAX_NUM_ROWS)
         .setFailureMode(FailureMode.FAIL_FAST)
+        .setCommitStats(false)
         .build();
   }
 
@@ -549,6 +556,7 @@ public class SpannerIO {
         .setRealTimeCheckpointInterval(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL)
         .setHeartbeatMillis(DEFAULT_HEARTBEAT_MILLIS)
         .setCancelQueryOnHeartbeat(false)
+        .setPerChangeRecordOpenTelemetryTracing(false)
         .build();
   }
 
@@ -1427,6 +1435,8 @@ public class SpannerIO {
 
     abstract @Nullable PCollectionView<Dialect> getDialectView();
 
+    abstract boolean getCommitStats();
+
     abstract Builder toBuilder();
 
     @AutoValue.Builder
@@ -1447,6 +1457,8 @@ public class SpannerIO {
       abstract Builder setGroupingFactor(int groupingFactor);
 
       abstract Builder setDialectView(PCollectionView<Dialect> dialect);
+
+      abstract Builder setCommitStats(boolean commitStats);
 
       abstract Write build();
     }
@@ -1609,6 +1621,41 @@ public class SpannerIO {
     }
 
     /**
+     * Specifies whether transactions should be excluded from being recorded in change streams with
+     * the DDL option {@code allow_txn_exclusion=true}. This does not exclude the transaction from
+     * being recorded in the change streams with the DDL option {@code allow_txn_exclusion} being
+     * false or unset.
+     */
+    public Write withExcludeTxnFromChangeStreams(boolean excludeTxnFromChangeStreams) {
+      SpannerConfig config = getSpannerConfig();
+      return withSpannerConfig(config.withExcludeTxnFromChangeStreams(excludeTxnFromChangeStreams));
+    }
+
+    /**
+     * Specifies whether transactions should be excluded from being recorded in change streams with
+     * the DDL option {@code allow_txn_exclusion=true}. This does not exclude the transaction from
+     * being recorded in the change streams with the DDL option {@code allow_txn_exclusion} being
+     * false or unset.
+     */
+    public Write withExcludeTxnFromChangeStreams(
+        ValueProvider<Boolean> excludeTxnFromChangeStreams) {
+      SpannerConfig config = getSpannerConfig();
+      return withSpannerConfig(config.withExcludeTxnFromChangeStreams(excludeTxnFromChangeStreams));
+    }
+
+    /** Specifies the transaction tag to use for write transactions. */
+    public Write withTransactionTag(String transactionTag) {
+      SpannerConfig config = getSpannerConfig();
+      return withSpannerConfig(config.withTransactionTag(transactionTag));
+    }
+
+    /** Specifies the transaction tag to use for write transactions. */
+    public Write withTransactionTag(ValueProvider<String> transactionTag) {
+      SpannerConfig config = getSpannerConfig();
+      return withSpannerConfig(config.withTransactionTag(transactionTag));
+    }
+
+    /**
      * Specifies the maximum cumulative backoff time when retrying after DEADLINE_EXCEEDED errors.
      * Default is 15 mins.
      *
@@ -1693,6 +1740,15 @@ public class SpannerIO {
       return withSpannerConfig(config.withRpcPriority(RpcPriority.HIGH));
     }
 
+    /**
+     * Returns a {@link WriteWithResults} transform that enables {@link Options#commitStats()} and
+     * emits a {@link WriteResults} for each batch of mutations written to Cloud Spanner.
+     */
+    public WriteWithResults withWriteResults() {
+      checkWriteResultsFailureMode(this);
+      return new WriteWithResults(toBuilder().setCommitStats(true).build());
+    }
+
     @Override
     public SpannerWriteResult expand(PCollection<Mutation> input) {
       getSpannerConfig().validate();
@@ -1728,6 +1784,81 @@ public class SpannerIO {
                       ? Integer.toString(getGroupingFactor().getAsInt())
                       : "DEFAULT"))
               .withLabel("Number of batches to sort over"));
+    }
+  }
+
+  /**
+   * Rejects a combination that cannot report failures: {@link WriteWithResults} exposes only a
+   * {@link PCollection} of {@link WriteResults}, so mutations routed to the failed-mutations tag by
+   * {@link FailureMode#REPORT_FAILURES} would be silently dropped.
+   */
+  private static void checkWriteResultsFailureMode(Write spec) {
+    checkArgument(
+        spec.getFailureMode() != FailureMode.REPORT_FAILURES,
+        "FailureMode.REPORT_FAILURES is not supported with withWriteResults(), because failed "
+            + "mutations cannot be exposed through PCollection<WriteResults>. Use "
+            + "FailureMode.FAIL_FAST, or use SpannerIO.write() without withWriteResults() and "
+            + "read failed mutations from SpannerWriteResult.getFailedMutations().");
+  }
+
+  /**
+   * A {@link PTransform} that writes {@link Mutation} objects to Google Cloud Spanner with {@link
+   * Options#commitStats()} enabled and emits a {@link WriteResults} for each committed batch.
+   */
+  public static class WriteWithResults
+      extends PTransform<PCollection<Mutation>, PCollection<WriteResults>> {
+
+    private final Write spec;
+
+    WriteWithResults(Write spec) {
+      this.spec = spec;
+    }
+
+    /** Same transform but can be applied to {@link PCollection} of {@link MutationGroup}. */
+    public WriteGroupedWithResults grouped() {
+      return new WriteGroupedWithResults(spec);
+    }
+
+    @Override
+    public PCollection<WriteResults> expand(PCollection<Mutation> input) {
+      checkWriteResultsFailureMode(spec);
+      spec.getSpannerConfig().validate();
+
+      return input
+          .apply("To mutation group", ParDo.of(new ToMutationGroupFn()))
+          .apply("Write mutations to Cloud Spanner", new WriteGroupedWithResults(spec));
+    }
+
+    @Override
+    public void populateDisplayData(DisplayData.Builder builder) {
+      super.populateDisplayData(builder);
+      spec.populateDisplayDataWithParamaters(builder);
+    }
+  }
+
+  /** Same as {@link WriteWithResults} but supports grouped mutations. */
+  public static class WriteGroupedWithResults
+      extends PTransform<PCollection<MutationGroup>, PCollection<WriteResults>> {
+
+    private final Write spec;
+
+    public WriteGroupedWithResults(Write spec) {
+      this.spec = spec;
+    }
+
+    @Override
+    public PCollection<WriteResults> expand(PCollection<MutationGroup> input) {
+      checkWriteResultsFailureMode(spec);
+      SpannerWriteResult result = input.apply(new WriteGrouped(spec));
+      return checkStateNotNull(
+          result.getWriteResults(),
+          "WriteResults PCollection must be present when commitStats is enabled.");
+    }
+
+    @Override
+    public void populateDisplayData(DisplayData.Builder builder) {
+      super.populateDisplayData(builder);
+      spec.populateDisplayDataWithParamaters(builder);
     }
   }
 
@@ -1769,6 +1900,8 @@ public class SpannerIO {
         new TupleTag<Iterable<MutationGroup>>("unbatchableMutations") {};
 
     private static final TupleTag<Void> MAIN_OUT_TAG = new TupleTag<Void>("mainOut") {};
+    private static final TupleTag<WriteResults> WRITE_RESULTS_TAG =
+        new TupleTag<WriteResults>("writeResults") {};
     private static final TupleTag<MutationGroup> FAILED_MUTATIONS_TAG =
         new TupleTag<MutationGroup>("failedMutations") {};
     private static final SerializableCoder<MutationGroup> CODER =
@@ -1776,6 +1909,16 @@ public class SpannerIO {
 
     public WriteGrouped(Write spec) {
       this.spec = spec;
+    }
+
+    /**
+     * Returns a {@link WriteGroupedWithResults} transform that enables {@link
+     * Options#commitStats()} and emits a {@link WriteResults} for each batch of mutations written
+     * to Cloud Spanner.
+     */
+    public WriteGroupedWithResults withWriteResults() {
+      checkWriteResultsFailureMode(spec);
+      return new WriteGroupedWithResults(spec.toBuilder().setCommitStats(true).build());
     }
 
     @Override
@@ -1876,12 +2019,19 @@ public class SpannerIO {
               "Write batches to Spanner",
               ParDo.of(
                       new WriteToSpannerFn(
-                          spec.getSpannerConfig(), spec.getFailureMode(), FAILED_MUTATIONS_TAG))
-                  .withOutputTags(MAIN_OUT_TAG, TupleTagList.of(FAILED_MUTATIONS_TAG)));
+                          spec.getSpannerConfig(),
+                          spec.getFailureMode(),
+                          FAILED_MUTATIONS_TAG,
+                          spec.getCommitStats(),
+                          WRITE_RESULTS_TAG))
+                  .withOutputTags(
+                      MAIN_OUT_TAG, TupleTagList.of(FAILED_MUTATIONS_TAG).and(WRITE_RESULTS_TAG)));
 
       return new SpannerWriteResult(
           input.getPipeline(),
           result.get(MAIN_OUT_TAG),
+          spec.getCommitStats() ? result.get(WRITE_RESULTS_TAG) : null,
+          spec.getCommitStats() ? WRITE_RESULTS_TAG : null,
           result.get(FAILED_MUTATIONS_TAG),
           FAILED_MUTATIONS_TAG);
     }
@@ -1918,6 +2068,8 @@ public class SpannerIO {
 
     abstract @Nullable List<String> getTvfNameList();
 
+    abstract @Nullable String getMetadataProjectId();
+
     abstract @Nullable String getMetadataInstance();
 
     abstract @Nullable String getMetadataDatabase();
@@ -1930,7 +2082,9 @@ public class SpannerIO {
 
     abstract @Nullable RpcPriority getRpcPriority();
 
-    /** @deprecated This configuration has no effect, as tracing is not available */
+    /**
+     * @deprecated This configuration has no effect, as tracing is not available
+     */
     @Deprecated
     abstract @Nullable Double getTraceSampleProbability();
 
@@ -1950,6 +2104,8 @@ public class SpannerIO {
 
     abstract boolean getCancelQueryOnHeartbeat();
 
+    abstract boolean getPerChangeRecordOpenTelemetryTracing();
+
     abstract Builder toBuilder();
 
     @AutoValue.Builder
@@ -1960,6 +2116,8 @@ public class SpannerIO {
       abstract Builder setChangeStreamName(String changeStreamName);
 
       abstract Builder setTvfNameList(List<String> tvfNameList);
+
+      abstract Builder setMetadataProjectId(@Nullable String metadataProjectId);
 
       abstract Builder setMetadataInstance(String metadataInstance);
 
@@ -1984,6 +2142,8 @@ public class SpannerIO {
       abstract Builder setClientCertPath(ValueProvider<String> clientCertPath);
 
       abstract Builder setClientCertKeyPath(ValueProvider<String> clientCertKeyPath);
+
+      abstract Builder setPerChangeRecordOpenTelemetryTracing(boolean enableOpenTelemetryTracing);
 
       /**
        * When caught up to real-time, checkpoint processing of change stream this often. This sets a
@@ -2038,17 +2198,13 @@ public class SpannerIO {
       return withSpannerConfig(config.withDatabaseId(databaseId));
     }
 
-    /** Specifies whether OpenTelemetry tracing is enabled. */
-    public ReadChangeStream withEnableOpenTelemetryTracing(boolean enableOpenTelemetryTracing) {
-      return withEnableOpenTelemetryTracing(
-          ValueProvider.StaticValueProvider.of(enableOpenTelemetryTracing));
-    }
-
-    /** Specifies whether OpenTelemetry tracing is enabled. */
-    public ReadChangeStream withEnableOpenTelemetryTracing(
-        ValueProvider<Boolean> enableOpenTelemetryTracing) {
-      SpannerConfig config = getSpannerConfig();
-      return withSpannerConfig(config.withEnableOpenTelemetryTracing(enableOpenTelemetryTracing));
+    /**
+     * Specifies whether OpenTelemetry tracing should start trace and span on each change record.
+     * Spanner Client library tracing can be enabled via the SpannerConfig passed to
+     * withSpannerConfig.
+     */
+    public ReadChangeStream withPerChangeRecordOpenTelemetryTracing(boolean openTelemetryTracing) {
+      return toBuilder().setPerChangeRecordOpenTelemetryTracing(openTelemetryTracing).build();
     }
 
     /** Specifies the change stream name. */
@@ -2059,6 +2215,30 @@ public class SpannerIO {
     /** Specifies the list of TVF names to query and union. */
     public ReadChangeStream withTvfNameList(List<String> tvfNameList) {
       return toBuilder().setTvfNameList(tvfNameList).build();
+    }
+
+    /**
+     * Specifies the project containing the metadata database. If unset, uses the source project.
+     *
+     * <p>Specifying a metadata project requires both the metadata instance and database to be set,
+     * even if this project is the source project. When omitted or cleared, the existing instance
+     * and database defaults apply. Access requires permissions to read and write metadata and
+     * update its schema in the metadata database. This does not change the source configuration.
+     *
+     * <pre>{@code
+     * SpannerIO.readChangeStream()
+     *     .withProjectId("source-project")
+     *     .withInstanceId("source-instance")
+     *     .withDatabaseId("source-database")
+     *     .withMetadataProjectId("metadata-project")
+     *     .withMetadataInstance("metadata-instance")
+     *     .withMetadataDatabase("metadata-database");
+     * }</pre>
+     *
+     * @param metadataProjectId metadata project, or null to use the source project
+     */
+    public ReadChangeStream withMetadataProjectId(@Nullable String metadataProjectId) {
+      return toBuilder().setMetadataProjectId(metadataProjectId).build();
     }
 
     /** Specifies the metadata database. */
@@ -2244,6 +2424,11 @@ public class SpannerIO {
       checkArgument(
           getInclusiveEndAt() != null,
           "SpannerIO.readChangeStream() requires the end time to be set. If you'd like to process the stream without an end time, you can omit this parameter.");
+      if (getMetadataProjectId() != null) {
+        checkArgument(
+            getMetadataInstance() != null && getMetadataDatabase() != null,
+            "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.");
+      }
       if (getMetadataInstance() != null) {
         checkArgument(
             getMetadataDatabase() != null,
@@ -2268,9 +2453,14 @@ public class SpannerIO {
           MoreObjects.firstNonNull(getMetadataDatabase(), changeStreamDatabaseId.getDatabase());
 
       final SpannerConfig changeStreamSpannerConfig = buildChangeStreamSpannerConfig();
-      final SpannerConfig partitionMetadataSpannerConfig =
+      SpannerConfig partitionMetadataSpannerConfig =
           MetadataSpannerConfigFactory.create(
               changeStreamSpannerConfig, partitionMetadataInstanceId, partitionMetadataDatabaseId);
+      final String metadataProjectId = getMetadataProjectId();
+      if (metadataProjectId != null) {
+        partitionMetadataSpannerConfig =
+            partitionMetadataSpannerConfig.withProjectId(metadataProjectId);
+      }
       final Dialect changeStreamDatabaseDialect =
           getDialect(changeStreamSpannerConfig, input.getPipeline().getOptions());
       final Dialect metadataDatabaseDialect =
@@ -2353,7 +2543,8 @@ public class SpannerIO {
               actionFactory,
               metrics,
               getRealTimeCheckpointInterval(),
-              getCancelQueryOnHeartbeat());
+              getCancelQueryOnHeartbeat(),
+              getPerChangeRecordOpenTelemetryTracing());
       final PostProcessingMetricsDoFn postProcessingMetricsDoFn =
           new PostProcessingMetricsDoFn(metrics);
 
@@ -2403,13 +2594,12 @@ public class SpannerIO {
       // Set default retry timeouts for ReadChangeStream
       if (changeStreamSpannerConfig.getExecuteStreamingSqlRetrySettings() == null) {
         changeStreamSpannerConfig =
-            changeStreamSpannerConfig
-                .toBuilder()
+            changeStreamSpannerConfig.toBuilder()
                 .setExecuteStreamingSqlRetrySettings(
                     RetrySettings.newBuilder()
                         .setTotalTimeout(org.threeten.bp.Duration.ofMinutes(5))
-                        .setInitialRpcTimeout(org.threeten.bp.Duration.ofMinutes(1))
-                        .setMaxRpcTimeout(org.threeten.bp.Duration.ofMinutes(1))
+                        .setInitialRpcTimeout(org.threeten.bp.Duration.ofMinutes(5))
+                        .setMaxRpcTimeout(org.threeten.bp.Duration.ofMinutes(5))
                         .build())
                 .build();
       }
@@ -2500,6 +2690,8 @@ public class SpannerIO {
     private long sortableNumCells = 0;
     // total number of rows mutated in mutationsToSort
     private long sortableNumRows = 0;
+    // minimum timestamp of elements currently in mutationsToSort
+    private @Nullable Instant minBundleTimestamp = null;
 
     GatherSortCreateBatchesFn(
         long maxBatchSizeBytes,
@@ -2528,11 +2720,13 @@ public class SpannerIO {
       sortableSizeBytes = 0;
       sortableNumCells = 0;
       sortableNumRows = 0;
+      minBundleTimestamp = null;
     }
 
     @FinishBundle
     public synchronized void finishBundle(FinishBundleContext c) throws Exception {
-      sortAndOutputBatches(new OutputReceiverForFinishBundle(c));
+      Instant outputTimestamp = minBundleTimestamp != null ? minBundleTimestamp : Instant.now();
+      sortAndOutputBatches(new OutputReceiverForFinishBundle(c, outputTimestamp));
     }
 
     private synchronized void sortAndOutputBatches(OutputReceiver<Iterable<MutationGroup>> out)
@@ -2616,6 +2810,12 @@ public class SpannerIO {
           sortAndOutputBatches(out);
         }
 
+        Instant elementTimestamp = c.timestamp();
+        if (elementTimestamp != null
+            && (minBundleTimestamp == null || elementTimestamp.isBefore(minBundleTimestamp))) {
+          minBundleTimestamp = elementTimestamp;
+        }
+
         mutationsToSort.add(
             new MutationGroupContainer(
                 mg, groupSize, groupCells, groupRows, encoder.encodeTableNameAndKey(mg.primary())));
@@ -2662,7 +2862,7 @@ public class SpannerIO {
       private final OutputBuilderSupplier outputBuilderSupplier;
       private final DoFn<MutationGroup, Iterable<MutationGroup>>.FinishBundleContext context;
 
-      OutputReceiverForFinishBundle(FinishBundleContext context) {
+      OutputReceiverForFinishBundle(FinishBundleContext context, Instant timestamp) {
         this.context = context;
         this.outputBuilderSupplier =
             new OutputBuilderSupplier() {
@@ -2670,7 +2870,7 @@ public class SpannerIO {
               public <OutputT> WindowedValues.Builder<OutputT> builder(OutputT value) {
                 return WindowedValues.<OutputT>builder()
                     .setValue(value)
-                    .setTimestamp(Instant.now())
+                    .setTimestamp(timestamp)
                     .setPaneInfo(PaneInfo.NO_FIRING)
                     .setWindow(GlobalWindow.INSTANCE);
               }
@@ -2796,8 +2996,14 @@ public class SpannerIO {
         Metrics.counter(WriteGrouped.class, "spanner_write_timeouts");
     private final Counter spannerWriteRetries =
         Metrics.counter(WriteGrouped.class, "spanner_write_retries");
+    // Estimated size of the mutation groups that were committed, as computed by
+    // MutationSizeEstimator for withBatchSizeBytes. It is not the number of bytes sent to Spanner.
+    private final Counter spannerWriteBytes =
+        Metrics.counter(WriteGrouped.class, "spanner_write_bytes");
 
     private final TupleTag<MutationGroup> failedTag;
+    private final boolean commitStats;
+    private final @Nullable TupleTag<WriteResults> writeResultsTag;
 
     // Fluent Backoff is not serializable so create at runtime in setup().
     private transient FluentBackoff bundleWriteBackoff;
@@ -2805,9 +3011,20 @@ public class SpannerIO {
 
     WriteToSpannerFn(
         SpannerConfig spannerConfig, FailureMode failureMode, TupleTag<MutationGroup> failedTag) {
+      this(spannerConfig, failureMode, failedTag, false, null);
+    }
+
+    WriteToSpannerFn(
+        SpannerConfig spannerConfig,
+        FailureMode failureMode,
+        TupleTag<MutationGroup> failedTag,
+        boolean commitStats,
+        @Nullable TupleTag<WriteResults> writeResultsTag) {
       this.spannerConfig = spannerConfig;
       this.failureMode = failureMode;
       this.failedTag = failedTag;
+      this.commitStats = commitStats;
+      this.writeResultsTag = writeResultsTag;
     }
 
     @Setup
@@ -2850,9 +3067,13 @@ public class SpannerIO {
         mutationGroupBatchesReceived.inc();
         mutationGroupsReceived.inc(mutations.size());
         Iterable<Mutation> batch = Iterables.concat(mutations);
-        writeMutations(batch);
+        CommitResponse response = writeMutations(batch);
         mutationGroupBatchesWriteSuccess.inc();
         mutationGroupsWriteSuccess.inc(mutations.size());
+        spannerWriteBytes.inc(mutations.stream().mapToLong(MutationSizeEstimator::sizeOf).sum());
+        if (commitStats && writeResultsTag != null) {
+          c.output(writeResultsTag, WriteResults.fromCommitResponse(response));
+        }
         return;
       } catch (SpannerException e) {
         mutationGroupBatchesWriteFail.inc();
@@ -2871,8 +3092,12 @@ public class SpannerIO {
       for (MutationGroup mg : mutations) {
         try {
           spannerWriteRetries.inc();
-          writeMutations(mg);
+          CommitResponse response = writeMutations(mg);
           mutationGroupsWriteSuccess.inc();
+          spannerWriteBytes.inc(MutationSizeEstimator.sizeOf(mg));
+          if (commitStats && writeResultsTag != null) {
+            c.output(writeResultsTag, WriteResults.fromCommitResponse(response));
+          }
         } catch (SpannerException e) {
           mutationGroupsWriteFail.inc();
           LOG.warn("Failed to write the mutation group: {}", mg, e);
@@ -2885,13 +3110,15 @@ public class SpannerIO {
      Spanner aborts all inflight transactions during a schema change. Client is expected
      to retry silently. These must not be counted against retry backoff.
     */
-    private void spannerWriteWithRetryIfSchemaChange(List<Mutation> batch) throws SpannerException {
+    private CommitResponse spannerWriteWithRetryIfSchemaChange(List<Mutation> batch)
+        throws SpannerException {
       Set<String> tableNames = batch.stream().map(Mutation::getTable).collect(Collectors.toSet());
       for (int retry = 1; ; retry++) {
         try {
-          spannerAccessor
-              .getDatabaseClient()
-              .writeAtLeastOnceWithOptions(batch, getTransactionOptions());
+          CommitResponse response =
+              spannerAccessor
+                  .getDatabaseClient()
+                  .writeAtLeastOnceWithOptions(batch, getTransactionOptions());
           // Get names of all tables in batch of mutations.
           reportServiceCallMetricsForBatch(tableNames, "ok");
           for (String tableName : tableNames) {
@@ -2905,7 +3132,7 @@ public class SpannerIO {
                         spannerConfig.getDatabaseId().get(),
                         tableName));
           }
-          return;
+          return response;
         } catch (AbortedException e) {
           reportServiceCallMetricsForBatch(
               tableNames, e.getErrorCode().getGrpcStatusCode().toString());
@@ -2936,6 +3163,15 @@ public class SpannerIO {
                   ? Options.maxCommitDelay(
                       java.time.Duration.ofMillis(
                           spannerConfig.getMaxCommitDelay().get().getMillis()))
+                  : null,
+              commitStats ? Options.commitStats() : null,
+              spannerConfig.getExcludeTxnFromChangeStreams() != null
+                      && Boolean.TRUE.equals(spannerConfig.getExcludeTxnFromChangeStreams().get())
+                  ? Options.excludeTxnFromChangeStreams()
+                  : null,
+              spannerConfig.getTransactionTag() != null
+                      && !Strings.isNullOrEmpty(spannerConfig.getTransactionTag().get())
+                  ? Options.tag(spannerConfig.getTransactionTag().get())
                   : null)
           .filter(Objects::nonNull)
           .toArray(Options.TransactionOption[]::new);
@@ -2963,7 +3199,7 @@ public class SpannerIO {
     }
 
     /** Write the Mutations to Spanner, handling DEADLINE_EXCEEDED with backoff/retries. */
-    private void writeMutations(Iterable<Mutation> mutationIterable)
+    private CommitResponse writeMutations(Iterable<Mutation> mutationIterable)
         throws SpannerException, IOException {
       BackOff backoff = bundleWriteBackoff.backoff();
       List<Mutation> mutations = ImmutableList.copyOf(mutationIterable);
@@ -2972,9 +3208,9 @@ public class SpannerIO {
         Stopwatch timer = Stopwatch.createStarted();
         // loop is broken on success, timeout backoff/retry attempts exceeded, or other failure.
         try {
-          spannerWriteWithRetryIfSchemaChange(mutations);
+          CommitResponse response = spannerWriteWithRetryIfSchemaChange(mutations);
           spannerWriteSuccess.inc();
-          return;
+          return response;
         } catch (SpannerException exception) {
           if (exception.getErrorCode() == ErrorCode.DEADLINE_EXCEEDED) {
             spannerWriteTimeouts.inc();

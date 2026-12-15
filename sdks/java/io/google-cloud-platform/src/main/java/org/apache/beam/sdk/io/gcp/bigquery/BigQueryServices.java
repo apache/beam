@@ -82,6 +82,19 @@ public interface BigQueryServices extends Serializable {
         AbstractInputStreamContent streamContent)
         throws InterruptedException, IOException;
 
+    /** Start a BigQuery load job with a reservation. */
+    void startLoadJob(
+        JobReference jobRef, JobConfigurationLoad loadConfig, @Nullable String reservation)
+        throws InterruptedException, IOException;
+
+    /** Start a BigQuery load job with stream content and a reservation. */
+    void startLoadJob(
+        JobReference jobRef,
+        JobConfigurationLoad loadConfig,
+        AbstractInputStreamContent streamContent,
+        @Nullable String reservation)
+        throws InterruptedException, IOException;
+
     /** Start a BigQuery extract job. */
     void startExtractJob(JobReference jobRef, JobConfigurationExtract extractConfig)
         throws InterruptedException, IOException;
@@ -92,6 +105,11 @@ public interface BigQueryServices extends Serializable {
 
     /** Start a BigQuery copy job. */
     void startCopyJob(JobReference jobRef, JobConfigurationTableCopy copyConfig)
+        throws IOException, InterruptedException;
+
+    /** Start a BigQuery copy job with a reservation. */
+    void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation)
         throws IOException, InterruptedException;
 
     /**
@@ -131,15 +149,13 @@ public interface BigQueryServices extends Serializable {
      *
      * <p>Returns null if the table is not found.
      */
-    @Nullable
-    Table getTable(TableReference tableRef) throws InterruptedException, IOException;
+    @Nullable Table getTable(TableReference tableRef) throws InterruptedException, IOException;
 
-    @Nullable
-    Table getTable(TableReference tableRef, List<String> selectedFields)
+    @Nullable Table getTable(TableReference tableRef, List<String> selectedFields)
         throws InterruptedException, IOException;
 
-    @Nullable
-    Table getTable(TableReference tableRef, List<String> selectedFields, TableMetadataView view)
+    @Nullable Table getTable(
+        TableReference tableRef, List<String> selectedFields, TableMetadataView view)
         throws InterruptedException, IOException;
 
     /** Creates the specified table if it does not exist. */
@@ -216,8 +232,7 @@ public interface BigQueryServices extends Serializable {
     WriteStream createWriteStream(String tableUrn, WriteStream.Type type)
         throws IOException, InterruptedException;
 
-    @Nullable
-    TableSchema getWriteStreamSchema(String writeStream);
+    @Nullable TableSchema getWriteStreamSchema(String writeStream);
 
     /**
      * Create an append client for a given Storage API write stream. The stream must be created
@@ -250,8 +265,7 @@ public interface BigQueryServices extends Serializable {
     ApiFuture<AppendRowsResponse> appendRows(long offset, ProtoRows rows) throws Exception;
 
     /** If the table schema has been updated, returns the new schema. Otherwise returns null. */
-    @Nullable
-    TableSchema getUpdatedSchema();
+    @Nullable TableSchema getUpdatedSchema();
 
     /**
      * If the previous call to appendRows blocked due to flow control, returns how long the call

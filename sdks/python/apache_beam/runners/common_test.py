@@ -20,6 +20,7 @@
 import unittest
 
 import hamcrest as hc
+from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.io.restriction_trackers import OffsetRange
@@ -32,6 +33,8 @@ from apache_beam.runners.sdf_utils import SplitResultPrimary
 from apache_beam.runners.sdf_utils import SplitResultResidual
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_stream import TestStream
+from apache_beam.testing.util import assert_that
+from apache_beam.testing.util import equal_to
 from apache_beam.transforms import trigger
 from apache_beam.transforms import window
 from apache_beam.transforms.core import DoFn
@@ -120,6 +123,40 @@ class DoFnProcessTest(unittest.TestCase):
         DoFnProcessTest.all_records.append(element)
 
     return RecordDoFn()
+
+  @parameterized.expand([
+      ('implicit_default', 1, 'default'),
+      ('implicit_positional', 1, 'positional'),
+      ('implicit_keyword', 1, 'keyword'),
+      ('implicit_side_input', 1, 'side_input'),
+      ('explicit_default', DoFn.ElementParam, 'default'),
+      ('explicit_positional', DoFn.ElementParam, 'positional'),
+      ('explicit_keyword', DoFn.ElementParam, 'keyword'),
+      ('explicit_side_input', DoFn.ElementParam, 'side_input'),
+  ])
+  def test_dofn_process_default_element(self, name, element_default, side_mode):
+    class ProcessDefaults(DoFn):
+      def process(
+          self,
+          element=element_default,
+          timestamp=DoFn.TimestampParam,
+          side_input=3):
+        yield element, timestamp, side_input
+
+    with TestPipeline() as p:
+      args, kwargs = [], {}
+      if side_mode == 'positional':
+        args = [2]
+      elif side_mode == 'keyword':
+        kwargs = {'side_input': 2}
+      elif side_mode == 'side_input':
+        args = [beam.pvalue.AsSingleton(p | 'SideInput' >> beam.Create([2]))]
+      result = (
+          p
+          | 'Input' >> beam.Create([window.TimestampedValue(5, 123)])
+          | beam.ParDo(ProcessDefaults(), *args, **kwargs))
+      expected_side = 3 if side_mode == 'default' else 2
+      assert_that(result, equal_to([(5, Timestamp(123), expected_side)]))
 
   def test_dofn_process_keyparam(self):
     class DoFnProcessWithKeyparam(DoFn):
@@ -642,6 +679,53 @@ class PerWindowInvokerSplitTest(unittest.TestCase):
         residuals, hc.contains_inanyorder(
             expected_residual_windows,
         ))
+    self.assertEqual(stop_index, 2)
+
+  def test_window_observing_whole_window_split_passes_unwrapped_element(self):
+    class ElementInspectingRestrictionProvider(RestrictionProvider):
+      def initial_restriction(self, element):
+        return OffsetRange(0, 10)
+
+      def create_tracker(self, restriction):
+        return OffsetRestrictionTracker(restriction)
+
+      def restriction_size(self, element, restriction):
+        return element['weight'] * restriction.size()
+
+    provider = ElementInspectingRestrictionProvider()
+    restriction = OffsetRange(0, 100)
+    tracker = provider.create_tracker(restriction)
+    tracker.try_claim(30)
+    element = {'weight': 2}
+    windowed_value = WindowedValue(
+        element, 57, (self.window1, self.window2, self.window3))
+
+    primaries, residuals, stop_index = PerWindowInvoker._try_split(
+        0.6,
+        0,
+        3,
+        windowed_value,
+        restriction,
+        self.watermark_estimator_state,
+        provider,
+        tracker,
+        self.watermark_estimator)
+
+    expected_value = ((element, (restriction, self.watermark_estimator_state)),
+                      200)
+    self.assertEqual([
+        SplitResultPrimary(
+            primary_value=WindowedValue(
+                expected_value, 57, (self.window1, self.window2)))
+    ],
+                     primaries)
+    self.assertEqual([
+        SplitResultResidual(
+            residual_value=WindowedValue(expected_value, 57, (self.window3, )),
+            current_watermark=None,
+            deferred_timestamp=None)
+    ],
+                     residuals)
     self.assertEqual(stop_index, 2)
 
 

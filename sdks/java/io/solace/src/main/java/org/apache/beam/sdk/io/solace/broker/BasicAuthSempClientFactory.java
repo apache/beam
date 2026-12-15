@@ -20,8 +20,8 @@ package org.apache.beam.sdk.io.solace.broker;
 import com.google.api.client.http.HttpRequestFactory;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.sdk.util.SerializableSupplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -54,6 +54,7 @@ public abstract class BasicAuthSempClientFactory implements SempClientFactory {
 
     /** Set Solace username. */
     public abstract Builder username(String username);
+
     /** Set Solace password. */
     public abstract Builder password(String password);
 

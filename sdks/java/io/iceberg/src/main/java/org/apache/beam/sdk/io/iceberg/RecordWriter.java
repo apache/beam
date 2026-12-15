@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.util.Map;
 import org.apache.beam.sdk.metrics.Counter;
@@ -39,6 +40,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+@SuppressFBWarnings(
+    value = "CT_CONSTRUCTOR_THROW",
+    justification =
+        "Pre-existing finding, not triaged yet."
+            + " Making the class final or moving the throwing code"
+            + " into a static factory method may fix it.")
 class RecordWriter {
   private static final Logger LOG = LoggerFactory.getLogger(RecordWriter.class);
   private final Counter activeIcebergWriters =
@@ -83,19 +90,16 @@ class RecordWriter {
           fileFormat.addExtension(
               table.locationProvider().newDataLocation(table.spec(), partitionKey, filename));
     }
-    OutputFile outputFile;
-    EncryptionKeyMetadata keyMetadata;
     // table.io() may return a shared FileIO instance.
     // FileIO lifecycle is managed by RecordWriterManager.close().
     OutputFile tmpFile = table.io().newOutputFile(absoluteFilename);
     EncryptedOutputFile encryptedOutputFile = table.encryption().encrypt(tmpFile);
-    outputFile = encryptedOutputFile.encryptingOutputFile();
-    keyMetadata = encryptedOutputFile.keyMetadata();
+    EncryptionKeyMetadata keyMetadata = encryptedOutputFile.keyMetadata();
 
     switch (fileFormat) {
       case AVRO:
         icebergDataWriter =
-            Avro.writeData(outputFile)
+            Avro.writeData(encryptedOutputFile)
                 .forTable(table)
                 .createWriterFunc(org.apache.iceberg.data.avro.DataWriter::create)
                 .withPartition(partitionKey)
@@ -105,7 +109,7 @@ class RecordWriter {
         break;
       case PARQUET:
         Parquet.DataWriteBuilder parquetBuilder =
-            Parquet.writeData(outputFile)
+            Parquet.writeData(encryptedOutputFile)
                 .forTable(table)
                 .createWriterFunc(GenericParquetWriter::create)
                 .withPartition(partitionKey)

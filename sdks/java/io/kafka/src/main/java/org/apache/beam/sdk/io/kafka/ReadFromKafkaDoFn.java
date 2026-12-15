@@ -17,10 +17,21 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkState;
 
-import java.math.BigDecimal;
-import java.math.MathContext;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Joiner;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Stopwatch;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.cache.RemovalCause;
+import com.google.common.cache.RemovalNotification;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.io.Closeables;
+import com.google.common.primitives.UnsignedLong;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -53,18 +64,6 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.SerializableSupplier;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheLoader;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.LoadingCache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalCause;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalNotification;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Closeables;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -316,7 +315,7 @@ abstract class ReadFromKafkaDoFn<K, V>
   private transient @MonotonicNonNull LoadingCache<KafkaSourceDescriptor, Consumer<byte[], byte[]>>
       pollConsumerCache;
 
-  // Valid between bundle start and bundle finish.
+  // Initialized in setup() and closed in teardown().
   private transient @Nullable Deserializer<K> keyDeserializerInstance = null;
   private transient @Nullable Deserializer<V> valueDeserializerInstance = null;
   private static final long DEFAULT_KAFKA_POLL_TIMEOUT = 2L;
@@ -447,9 +446,8 @@ abstract class ReadFromKafkaDoFn<K, V>
       return new UnsplittableRestrictionTracker<>(new OffsetRangeTracker(restriction));
     }
 
-    // OffsetEstimators are cached for each topic-partition because they hold a stateful connection,
-    // so we want to minimize the amount of connections that we start and track with Kafka. Another
-    // point is that it has a memoized backlog, and this should make that more reusable estimations.
+    // Offset estimators are cached per topic-partition so that the latest known end offset updated
+    // by processElement() can be reused across restrictionTracker() and getSize() calls.
     final AtomicLong latestOffsetEstimator =
         latestOffsetEstimatorCache.getUnchecked(kafkaSourceDescriptor);
     return new UnsplittableRestrictionTracker<>(
@@ -489,9 +487,9 @@ abstract class ReadFromKafkaDoFn<K, V>
 
     // Stop processing current TopicPartition when it's time to stop.
     if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
-      // Attempt to claim the last element in the restriction, such that the restriction tracker
-      // doesn't throw an exception when checkDone is called
-      tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
+      // Attempt to claim the end of the restriction, such that the restriction tracker
+      // doesn't throw an exception when checkDone is called.
+      tracker.tryClaim(tracker.currentRestriction().getTo());
       return ProcessContinuation.stop();
     }
     // If there is a timestampPolicyFactory, create the TimestampPolicy for current
@@ -549,6 +547,7 @@ abstract class ReadFromKafkaDoFn<K, V>
           if (!topicPartitionExists(
               kafkaSourceDescriptor.getTopicPartition(),
               consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
+            tracker.tryClaim(tracker.currentRestriction().getTo());
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {
@@ -578,11 +577,13 @@ abstract class ReadFromKafkaDoFn<K, V>
                       rawRecord.topic(),
                       rawRecord.partition(),
                       rawRecord.offset(),
-                      ConsumerSpEL.getRecordTimestamp(rawRecord),
-                      ConsumerSpEL.getRecordTimestampType(rawRecord),
-                      ConsumerSpEL.hasHeaders() ? rawRecord.headers() : null,
-                      ConsumerSpEL.deserializeKey(keyDeserializerInstance, rawRecord),
-                      ConsumerSpEL.deserializeValue(valueDeserializerInstance, rawRecord));
+                      rawRecord.timestamp(),
+                      KafkaTimestampType.forOrdinal(rawRecord.timestampType().ordinal()),
+                      rawRecord.headers(),
+                      keyDeserializerInstance.deserialize(
+                          rawRecord.topic(), rawRecord.headers(), rawRecord.key()),
+                      valueDeserializerInstance.deserialize(
+                          rawRecord.topic(), rawRecord.headers(), rawRecord.value()));
               int recordSize =
                   (rawRecord.key() == null ? 0 : rawRecord.key().length)
                       + (rawRecord.value() == null ? 0 : rawRecord.value().length);
@@ -641,8 +642,8 @@ abstract class ReadFromKafkaDoFn<K, V>
 
         final long estimatedBacklogBytes =
             (long)
-                (BigDecimal.valueOf(Math.max(expectedOffset, latestOffsetEstimator.get()))
-                        .subtract(BigDecimal.valueOf(expectedOffset), MathContext.DECIMAL128)
+                (UnsignedLong.fromLongBits(
+                            Math.max(expectedOffset, latestOffsetEstimator.get()) - expectedOffset)
                         .doubleValue()
                     * avgRecordSize.get());
         backlogBytes.set(estimatedBacklogBytes);
@@ -721,7 +722,7 @@ abstract class ReadFromKafkaDoFn<K, V>
         keyDeserializerInstance = null;
       }
     } catch (Exception anyException) {
-      LOG.warn("Fail to close resource during finishing bundle.", anyException);
+      LOG.warn("Failed to close resource during teardown.", anyException);
     }
     if (checkStopReadingFn != null) {
       checkStopReadingFn.teardown();

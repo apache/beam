@@ -17,20 +17,18 @@
  */
 package org.apache.beam.runners.direct;
 
+import com.google.common.base.MoreObjects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Static factory methods for constructing instances of {@link TransformExecutorService}. */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 final class TransformExecutorServices {
   private TransformExecutorServices() {
     // Do not instantiate
@@ -76,7 +74,7 @@ final class TransformExecutorServices {
     public void schedule(TransformExecutor work) {
       if (active.get()) {
         try {
-          executor.submit(work);
+          executor.submit(skipIfShutDown(work));
         } catch (RejectedExecutionException rejected) {
           boolean stillActive = active.get();
           if (stillActive) {
@@ -102,6 +100,15 @@ final class TransformExecutorServices {
     public void shutdown() {
       active.set(false);
     }
+
+    /** Wraps the work so that it doesn't run if this is shut down while it waits for a thread. */
+    private Runnable skipIfShutDown(TransformExecutor work) {
+      return () -> {
+        if (active.get()) {
+          work.run();
+        }
+      };
+    }
   }
 
   /**
@@ -115,9 +122,9 @@ final class TransformExecutorServices {
   private static class SerialTransformExecutor implements TransformExecutorService {
     private final ExecutorService executor;
 
-    private AtomicReference<TransformExecutor> currentlyEvaluating;
+    private AtomicReference<@Nullable TransformExecutor> currentlyEvaluating;
     private final Queue<TransformExecutor> workQueue;
-    private boolean active = true;
+    private volatile boolean active = true;
 
     private SerialTransformExecutor(ExecutorService executor) {
       this.executor = executor;
@@ -165,13 +172,22 @@ final class TransformExecutorServices {
           TransformExecutor newWork = workQueue.poll();
           if (active && newWork != null) {
             if (currentlyEvaluating.compareAndSet(null, newWork)) {
-              executor.submit(newWork);
+              executor.submit(skipIfShutDown(newWork));
             } else {
               workQueue.offer(newWork);
             }
           }
         }
       }
+    }
+
+    /** Wraps the work so that it doesn't run if this is shut down while it waits for a thread. */
+    private Runnable skipIfShutDown(TransformExecutor work) {
+      return () -> {
+        if (active) {
+          work.run();
+        }
+      };
     }
 
     @Override

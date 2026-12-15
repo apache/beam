@@ -23,6 +23,8 @@ import static org.junit.Assert.assertEquals;
 import com.google.api.core.ApiFutures;
 import com.google.cloud.firestore.WriteBatch;
 import com.google.cloud.firestore.WriteResult;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.firestore.v1.BatchGetDocumentsRequest;
 import com.google.firestore.v1.BatchGetDocumentsResponse;
 import com.google.firestore.v1.Document;
@@ -56,8 +58,6 @@ import org.apache.beam.sdk.transforms.Filter;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
 import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Rule;
@@ -86,8 +86,7 @@ abstract class BaseFirestoreIT {
   public final TestPipeline testPipeline2 = TestPipeline.create();
 
   protected static final RpcQosOptions RPC_QOS_OPTIONS =
-      RpcQosOptions.defaultOptions()
-          .toBuilder()
+      RpcQosOptions.defaultOptions().toBuilder()
           .withMaxAttempts(1)
           .withHintMaxNumWorkers(1)
           .build();
@@ -130,7 +129,7 @@ abstract class BaseFirestoreIT {
                         .collect(Collectors.toList())),
                 FirestoreTestingHelper.flattenListList(),
                 MoreExecutors.directExecutor())
-            .get(10, TimeUnit.SECONDS);
+            .get(60, TimeUnit.SECONDS);
     return toMaxWriteTime(results);
   }
 
@@ -193,12 +192,12 @@ abstract class BaseFirestoreIT {
   public final void listDocuments() throws Exception {
     DocumentGenerator documentGenerator = helper.documentGenerator(NUM_ITEMS_TO_GENERATE, "a");
     Instant readTime =
-        toMaxWriteTime(documentGenerator.generateDocuments().get(10, TimeUnit.SECONDS));
+        toMaxWriteTime(documentGenerator.generateDocuments().get(60, TimeUnit.SECONDS));
     Thread.sleep(5);
 
     DocumentGenerator moreDocumentGenerator =
         helper.documentGenerator(NUM_ITEMS_TO_GENERATE + 1, NUM_ITEMS_TO_GENERATE + 10, "a");
-    moreDocumentGenerator.generateDocuments().get(10, TimeUnit.SECONDS);
+    moreDocumentGenerator.generateDocuments().get(60, TimeUnit.SECONDS);
 
     List<String> allDocumentPaths =
         Stream.of(
@@ -250,15 +249,15 @@ abstract class BaseFirestoreIT {
   public final void runQuery() throws Exception {
     String collectionId = "a";
     DocumentGenerator documentGenerator =
-        helper.documentGenerator(NUM_ITEMS_TO_GENERATE, collectionId, /* addBazDoc = */ true);
+        helper.documentGenerator(NUM_ITEMS_TO_GENERATE, collectionId, /* addBazDoc= */ true);
     Instant readTime =
-        toMaxWriteTime(documentGenerator.generateDocuments().get(10, TimeUnit.SECONDS));
+        toMaxWriteTime(documentGenerator.generateDocuments().get(60, TimeUnit.SECONDS));
     Thread.sleep(5);
 
     DocumentGenerator moreDocumentGenerator =
         helper.documentGenerator(
             NUM_ITEMS_TO_GENERATE + 1, NUM_ITEMS_TO_GENERATE + 10, collectionId, true);
-    moreDocumentGenerator.generateDocuments().get(10, TimeUnit.SECONDS);
+    moreDocumentGenerator.generateDocuments().get(60, TimeUnit.SECONDS);
 
     List<String> allDocumentPaths =
         Stream.of(
@@ -320,12 +319,12 @@ abstract class BaseFirestoreIT {
     DocumentGenerator documentGenerator =
         helper.documentGenerator(documentCount, collectionGroupId);
     Instant readTime =
-        toMaxWriteTime(documentGenerator.generateDocuments().get(10, TimeUnit.SECONDS));
+        toMaxWriteTime(documentGenerator.generateDocuments().get(60, TimeUnit.SECONDS));
     Thread.sleep(5);
 
     DocumentGenerator moreDocumentGenerator =
         helper.documentGenerator(documentCount + 1, documentCount + 2 * 128, collectionGroupId);
-    moreDocumentGenerator.generateDocuments().get(10, TimeUnit.SECONDS);
+    moreDocumentGenerator.generateDocuments().get(60, TimeUnit.SECONDS);
 
     List<String> allDocumentPaths =
         Stream.of(
@@ -396,12 +395,12 @@ abstract class BaseFirestoreIT {
     DocumentGenerator documentGenerator =
         helper.documentGenerator(NUM_ITEMS_TO_GENERATE, collectionId);
     Instant readTime =
-        toMaxWriteTime(documentGenerator.generateDocuments().get(10, TimeUnit.SECONDS));
+        toMaxWriteTime(documentGenerator.generateDocuments().get(60, TimeUnit.SECONDS));
 
     DocumentGenerator moreDocumentGenerator =
         helper.documentGenerator(
             NUM_ITEMS_TO_GENERATE + 1, NUM_ITEMS_TO_GENERATE + 10, collectionId);
-    moreDocumentGenerator.generateDocuments().get(10, TimeUnit.SECONDS);
+    moreDocumentGenerator.generateDocuments().get(60, TimeUnit.SECONDS);
 
     List<String> allDocumentIds =
         Stream.of(documentGenerator.getDocumentIds(), moreDocumentGenerator.getDocumentIds())

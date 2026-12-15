@@ -20,6 +20,9 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import static org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter.BAD_RECORD_TAG;
 
 import com.google.cloud.bigquery.storage.v1.TableSchema;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.UnsignedInteger;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
@@ -50,9 +53,6 @@ import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedInteger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
@@ -110,9 +110,10 @@ public class StorageApiConvertMessages<DestinationT, ElementT>
     // This code currently assumes that the input is in the global window.
     Preconditions.checkState(input.getWindowingStrategy().getWindowFn() instanceof GlobalWindows);
 
-    @SuppressWarnings({
-      "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-    })
+    // ConvertMessagesDoFn requires DestinationT to be @NonNull, but this transform (and its
+    // callers, up to BigQueryIO.Write) leave DestinationT unbounded.
+    // TODO(https://github.com/apache/beam/issues/20497)
+    @SuppressWarnings("nullness")
     ConvertMessagesDoFn<DestinationT, ElementT> convertMessagesDoFn =
         new ConvertMessagesDoFn<>(
             dynamicDestinations,

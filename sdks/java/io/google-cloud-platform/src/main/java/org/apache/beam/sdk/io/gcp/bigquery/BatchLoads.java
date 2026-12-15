@@ -17,14 +17,19 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.resolveTempLocation;
 import static org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter.BAD_RECORD_TAG;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.hadoop.util.AsyncWriteChannelOptions;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -79,11 +84,6 @@ import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.slf4j.Logger;
@@ -135,7 +135,11 @@ class BatchLoads<DestinationT, ElementT>
   // It sets to {@code Integer.MAX_VALUE} to block until the BigQuery job finishes.
   static final int LOAD_JOB_POLL_MAX_RETRIES = Integer.MAX_VALUE;
 
+  // The number of times a failed load or copy job is retried in place before the bundle is failed.
+  // A bounded pipeline keeps this low because the runner can just rerun the failed bundle; an
+  // unbounded pipeline retries far more, because failing a bundle in streaming is expensive.
   static final int DEFAULT_MAX_RETRY_JOBS = 3;
+  static final int DEFAULT_MAX_RETRY_JOBS_UNBOUNDED = 1000;
 
   private BigQueryServices bigQueryServices;
   private final WriteDisposition writeDisposition;
@@ -162,12 +166,13 @@ class BatchLoads<DestinationT, ElementT>
   private long maxBytesPerPartition;
   private int numFileShards;
   private @Nullable Duration triggeringFrequency;
-  private ValueProvider<String> customGcsTempLocation;
+  private @Nullable ValueProvider<String> customGcsTempLocation;
   private @Nullable ValueProvider<String> loadJobProjectId;
+  private @Nullable ValueProvider<String> loadJobReservation;
   private final Coder<ElementT> elementCoder;
   private final RowWriterFactory<ElementT, DestinationT> rowWriterFactory;
   private final @Nullable String kmsKey;
-  private final String tempDataset;
+  private final @Nullable String tempDataset;
   private final BadRecordRouter badRecordRouter;
   private final ErrorHandler<BadRecord, ?> badRecordErrorHandler;
   private Coder<TableDestination> tableDestinationCoder;
@@ -181,15 +186,16 @@ class BatchLoads<DestinationT, ElementT>
       boolean singletonTable,
       DynamicDestinations<?, DestinationT> dynamicDestinations,
       Coder<DestinationT> destinationCoder,
-      ValueProvider<String> customGcsTempLocation,
+      @Nullable ValueProvider<String> customGcsTempLocation,
       @Nullable ValueProvider<String> loadJobProjectId,
+      @Nullable ValueProvider<String> loadJobReservation,
       boolean ignoreUnknownValues,
       Coder<ElementT> elementCoder,
       RowWriterFactory<ElementT, DestinationT> rowWriterFactory,
       @Nullable String kmsKey,
       boolean clusteringEnabled,
       boolean useAvroLogicalTypes,
-      String tempDataset,
+      @Nullable String tempDataset,
       BadRecordRouter badRecordRouter,
       ErrorHandler<BadRecord, ?> badRecordErrorHandler) {
     bigQueryServices = new BigQueryServicesImpl();
@@ -209,6 +215,7 @@ class BatchLoads<DestinationT, ElementT>
     this.triggeringFrequency = null;
     this.customGcsTempLocation = customGcsTempLocation;
     this.loadJobProjectId = loadJobProjectId;
+    this.loadJobReservation = loadJobReservation;
     this.ignoreUnknownValues = ignoreUnknownValues;
     this.useAvroLogicalTypes = useAvroLogicalTypes;
     this.elementCoder = elementCoder;
@@ -249,7 +256,7 @@ class BatchLoads<DestinationT, ElementT>
     this.maxNumWritersPerBundle = maxNumWritersPerBundle;
   }
 
-  public void setTriggeringFrequency(Duration triggeringFrequency) {
+  public void setTriggeringFrequency(@Nullable Duration triggeringFrequency) {
     this.triggeringFrequency = triggeringFrequency;
   }
 
@@ -285,6 +292,7 @@ class BatchLoads<DestinationT, ElementT>
     PipelineOptions options = Preconditions.checkArgumentNotNull(maybeOptions);
     // We will use a BigQuery load job -- validate the temp location.
     String tempLocation;
+    ValueProvider<String> customGcsTempLocation = this.customGcsTempLocation;
     if (customGcsTempLocation == null) {
       tempLocation = options.getTempLocation();
     } else {
@@ -424,10 +432,11 @@ class BatchLoads<DestinationT, ElementT>
             .apply("ExtractTempTables", Values.create())
             .apply(
                 ParDo.of(
-                        new UpdateSchemaDestination<DestinationT>(
+                        new UpdateSchemaDestination<>(
                             bigQueryServices,
                             zeroLoadJobIdPrefixView,
                             loadJobProjectId,
+                            loadJobReservation,
                             WriteDisposition.WRITE_APPEND,
                             CreateDisposition.CREATE_NEVER,
                             maxRetryJobs,
@@ -445,6 +454,7 @@ class BatchLoads<DestinationT, ElementT>
                     maxRetryJobs,
                     kmsKey,
                     loadJobProjectId,
+                    loadJobReservation,
                     copyJobIdPrefixView));
 
     PCollection<TableDestination> successfulSinglePartitionWrites =
@@ -530,10 +540,11 @@ class BatchLoads<DestinationT, ElementT>
             .apply("ReifyRenameInput", new ReifyAsIterable<>())
             .apply(
                 ParDo.of(
-                        new UpdateSchemaDestination<DestinationT>(
+                        new UpdateSchemaDestination<>(
                             bigQueryServices,
                             zeroLoadJobIdPrefixView,
                             loadJobProjectId,
+                            loadJobReservation,
                             WriteDisposition.WRITE_APPEND,
                             CreateDisposition.CREATE_NEVER,
                             maxRetryJobs,
@@ -551,6 +562,7 @@ class BatchLoads<DestinationT, ElementT>
                     maxRetryJobs,
                     kmsKey,
                     loadJobProjectId,
+                    loadJobReservation,
                     copyJobIdPrefixView))
             .setCoder(tableDestinationCoder);
 
@@ -592,6 +604,8 @@ class BatchLoads<DestinationT, ElementT>
                       @ProcessElement
                       public void getTempFilePrefix(ProcessContext c) {
                         String tempLocationRoot;
+                        ValueProvider<String> customGcsTempLocation =
+                            BatchLoads.this.customGcsTempLocation;
                         if (customGcsTempLocation != null && customGcsTempLocation.get() != null) {
                           tempLocationRoot = customGcsTempLocation.get();
                         } else {
@@ -834,6 +848,7 @@ class BatchLoads<DestinationT, ElementT>
                 sideInputs,
                 destinationsWithMatching,
                 loadJobProjectId,
+                loadJobReservation,
                 maxRetryJobs,
                 ignoreUnknownValues,
                 kmsKey,
@@ -877,6 +892,7 @@ class BatchLoads<DestinationT, ElementT>
                     sideInputs,
                     dynamicDestinations,
                     loadJobProjectId,
+                    loadJobReservation,
                     maxRetryJobs,
                     ignoreUnknownValues,
                     kmsKey,

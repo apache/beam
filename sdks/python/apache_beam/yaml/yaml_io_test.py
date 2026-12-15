@@ -33,8 +33,10 @@ from apache_beam.testing.util import AssertThat
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.typehints import schemas as schema_utils
+from apache_beam.utils import subprocess_server
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.yaml.yaml_transform import YamlTransform
+from apache_beam.yaml.yaml_transform import expand_pipeline
 
 try:
   import jsonschema
@@ -805,6 +807,257 @@ class ReadFromBigQueryTest(unittest.TestCase):
           table='project:dataset.table',
           query='SELECT id FROM dataset.table',
           schema={'fields': []})
+
+
+class FakeDicomSearch(beam.PTransform):
+  def __init__(
+      self, buffer_size=8, max_workers=5, client=None, credential=None):
+    self.buffer_size = buffer_size
+    self.max_workers = max_workers
+
+  def expand(self, pcoll):
+    def do_search(element):
+      required = [
+          'project_id',
+          'region',
+          'dataset_id',
+          'dicom_store_id',
+          'search_type',
+      ]
+      for key in required:
+        if key not in element:
+          return {
+              'result': [],
+              'status': 'Must have %s in the dict.' % key,
+              'input': element,
+              'success': False,
+          }
+      if element['search_type'] not in ('instances', 'studies', 'series'):
+        return {
+            'result': [],
+            'status': (
+                'Search type can only be "studies", '
+                '"instances" or "series"'),
+            'input': element,
+            'success': False,
+        }
+      if element.get('project_id') == 'bad_project':
+        return {
+            'result': [],
+            'status': 500,
+            'input': element,
+            'success': False,
+        }
+      params = element.get('params') or {}
+      result = [{'PatientName': 'Alice', 'params': params}]
+      return {
+          'result': result,
+          'status': 200,
+          'input': element,
+          'success': True,
+      }
+
+    return pcoll | beam.Map(do_search)
+
+
+def _patch_dicom_search():
+  """Install a fake dicomio module so tests do not require GCP extras."""
+  import sys
+  import types
+
+  dicomio_mod = types.ModuleType('apache_beam.io.gcp.healthcare.dicomio')
+  dicomio_mod.DicomSearch = FakeDicomSearch
+  return mock.patch.dict(
+      sys.modules, {'apache_beam.io.gcp.healthcare.dicomio': dicomio_mod})
+
+
+class YamlDicomSearchTest(unittest.TestCase):
+  def test_dicom_search_success(self):
+    with _patch_dicom_search():
+      with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+          pickle_library='cloudpickle')) as p:
+        result = (
+            p
+            | beam.Create([
+                beam.Row(
+                    project_id='proj',
+                    region='us-central1',
+                    dataset_id='dataset',
+                    dicom_store_id='store',
+                    search_type='instances',
+                    params={'PatientName': 'Alice'})
+            ])
+            | YamlTransform(
+                '''
+                type: DicomSearch
+                '''))
+        assert_that(
+            result
+            | beam.Map(
+                lambda row:
+                (row.status, json.loads(row.result)[0]['PatientName'])),
+            equal_to([('200', 'Alice')]))
+
+  def test_dicom_search_coerces_string_limit_offset(self):
+    with _patch_dicom_search():
+      with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+          pickle_library='cloudpickle')) as p:
+        result = (
+            p
+            | beam.Create([
+                beam.Row(
+                    project_id='proj',
+                    region='us-central1',
+                    dataset_id='dataset',
+                    dicom_store_id='store',
+                    search_type='instances',
+                    params={
+                        'PatientName': 'Alice', 'limit': '500', 'offset': '0'
+                    })
+            ])
+            | YamlTransform(
+                '''
+                type: DicomSearch
+                '''))
+        assert_that(
+            result
+            | beam.Map(
+                lambda row: (
+                    row.status, json.loads(row.result)[0]['params']['limit'],
+                    json.loads(row.result)[0]['params']['offset'])),
+            equal_to([('200', 500, 0)]))
+
+  def test_dicom_search_with_error_handling(self):
+    with _patch_dicom_search():
+      with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+          pickle_library='cloudpickle')) as p:
+        result = (
+            p
+            | beam.Create([
+                beam.Row(
+                    project_id='proj',
+                    region='us-central1',
+                    dataset_id='dataset',
+                    dicom_store_id='store',
+                    search_type='instances'),
+                beam.Row(
+                    project_id='bad_project',
+                    region='us-central1',
+                    dataset_id='dataset',
+                    dicom_store_id='store',
+                    search_type='instances'),
+            ])
+            | YamlTransform(
+                '''
+                type: DicomSearch
+                config:
+                  error_handling:
+                    output: errors
+                '''))
+        assert_that(
+            result['good'] | beam.Map(lambda row: row.status),
+            equal_to(['200']),
+            label='CheckGood')
+        assert_that(
+            result['errors'] | beam.Map(lambda error: error.msg),
+            equal_to(['DicomSearch failed with status: 500']),
+            label='CheckErrors')
+
+  def test_dicom_search_without_error_handling_raises(self):
+    with self.assertRaises(Exception):
+      with _patch_dicom_search():
+        with beam.Pipeline(
+            options=beam.options.pipeline_options.PipelineOptions(
+                pickle_library='cloudpickle')) as p:
+          _ = (
+              p
+              | beam.Create([
+                  beam.Row(
+                      project_id='bad_project',
+                      region='us-central1',
+                      dataset_id='dataset',
+                      dicom_store_id='store',
+                      search_type='instances')
+              ])
+              | YamlTransform(
+                  '''
+                  type: DicomSearch
+                  '''))
+
+
+class YamlDeltaTest(unittest.TestCase):
+  def test_read_from_delta(self):
+    from apache_beam.yaml.yaml_io import read_from_delta
+    transform = read_from_delta(
+        table="my_table", version=5, timestamp="2026-01-01T00:00:00Z")
+    self.assertIsInstance(transform, beam.managed.Read)
+    self.assertEqual(transform._source, "delta")
+
+  def test_read_from_delta_cdc(self):
+    from apache_beam.yaml.yaml_io import read_from_delta_cdc
+    transform = read_from_delta_cdc(
+        table="my_table",
+        start_version=0,
+        end_version=10,
+        include_metadata_columns=["_change_type"])
+    self.assertIsInstance(transform, beam.managed.Read)
+    self.assertEqual(transform._source, "delta_cdc")
+
+
+@unittest.skipIf(
+    not os.path.exists(
+        subprocess_server.JavaJarServer.path_to_dev_beam_jar(
+            'sdks:java:io:expansion-service:shadowJar')),
+    "Requires expansion service jars.")
+class YamlKafkaTest(unittest.TestCase):
+  def test_read_from_kafka_json_schema_expansion(self):
+    # Regression test for https://github.com/apache/beam/issues/35186.
+    # Verifies that ReadFromKafka expands with a nested JSON schema map without
+    # UnsupportedOperationException.
+    p = beam.Pipeline(
+        options=beam.options.pipeline_options.PipelineOptions(
+            pickle_library='cloudpickle'))
+    expand_pipeline(
+        p,
+        '''
+        pipeline:
+          type: chain
+          transforms:
+            - type: ReadFromKafka
+              name: ReadFromMyTopic
+              config:
+                format: JSON
+                schema:
+                  type: "object"
+                  properties:
+                    value: { type: "string" }
+                topic: test
+                bootstrap_servers: kafka:9092
+                auto_offset_reset_config: earliest
+
+            - type: LogForTesting
+        ''')
+
+  def test_read_from_kafka_avro_schema_expansion(self):
+    # Verifies that ReadFromKafka expands with a nested AVRO schema map without
+    # UnsupportedOperationException.
+    p = beam.Pipeline(
+        options=beam.options.pipeline_options.PipelineOptions(
+            pickle_library='cloudpickle'))
+    _ = p | YamlTransform(
+        '''
+        type: ReadFromKafka
+        config:
+          topic: my-topic
+          bootstrap_servers: kafka:9092
+          format: AVRO
+          schema:
+            type: record
+            name: my_record
+            fields:
+              - name: bool
+                type: boolean
+        ''')
 
 
 if __name__ == '__main__':

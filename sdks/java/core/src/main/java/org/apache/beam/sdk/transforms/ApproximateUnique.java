@@ -17,6 +17,12 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import com.google.common.base.Objects;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.hash.Hashing;
+import com.google.common.hash.HashingOutputStream;
+import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.Iterator;
@@ -31,12 +37,6 @@ import org.apache.beam.sdk.transforms.Combine.CombineFn;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.HashingOutputStream;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -171,7 +171,9 @@ public class ApproximateUnique {
     /** The desired maximum estimation error or null if not specified. */
     private final @Nullable Double maximumEstimationError;
 
-    /** @see ApproximateUnique#globally(int) */
+    /**
+     * @see ApproximateUnique#globally(int)
+     */
     public Globally(int sampleSize) {
       if (sampleSize < 16) {
         throw new IllegalArgumentException(
@@ -185,7 +187,9 @@ public class ApproximateUnique {
       this.maximumEstimationError = null;
     }
 
-    /** @see ApproximateUnique#globally(double) */
+    /**
+     * @see ApproximateUnique#globally(double)
+     */
     public Globally(double maximumEstimationError) {
       if (maximumEstimationError < 0.01 || maximumEstimationError > 0.5) {
         throw new IllegalArgumentException(
@@ -228,7 +232,9 @@ public class ApproximateUnique {
     /** The desired maximum estimation error or null if not specified. */
     private final @Nullable Double maximumEstimationError;
 
-    /** @see ApproximateUnique#perKey(int) */
+    /**
+     * @see ApproximateUnique#perKey(int)
+     */
     public PerKey(int sampleSize) {
       if (sampleSize < 16) {
         throw new IllegalArgumentException(
@@ -241,7 +247,9 @@ public class ApproximateUnique {
       this.maximumEstimationError = null;
     }
 
-    /** @see ApproximateUnique#perKey(double) */
+    /**
+     * @see ApproximateUnique#perKey(double)
+     */
     public PerKey(double estimationError) {
       if (estimationError < 0.01 || estimationError > 0.5) {
         throw new IllegalArgumentException(

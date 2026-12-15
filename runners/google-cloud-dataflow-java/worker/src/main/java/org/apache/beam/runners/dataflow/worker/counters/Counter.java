@@ -17,11 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.counters;
 
+import com.google.common.annotations.VisibleForTesting;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory.CounterDistribution;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory.CounterMean;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -44,10 +45,17 @@ public class Counter<InputT, AccumT> {
 
   /**
    * An instance of {@link AtomicCounterValue} specifies how a counter is aggregated and stored
-   * internally. It should ensure that all operations are atomic when used in multiple threads.
+   * internally. Implementations must be thread-safe and ensure cross-thread visibility of updates
+   * returned by {@link #getAggregate}, {@link #getAndReset}, and {@link #extractUpdate} without
+   * relying on a volatile write to {@link Counter}'s dirty bit.
    */
   public interface AtomicCounterValue<InputT, AccumT> {
     void addValue(InputT value);
+
+    default void addValue(InputT sum, long count) {
+      throw new UnsupportedOperationException(
+          getClass().getSimpleName() + " does not support weighted addValue(sum, count)");
+    }
 
     AccumT getAggregate();
 
@@ -64,50 +72,35 @@ public class Counter<InputT, AccumT> {
    * <p>This class is essentially a visitor for counter values.
    */
   public interface CounterUpdateExtractor<UpdateT> {
-    @Nullable
-    UpdateT longSum(CounterName name, boolean delta, Long value);
+    @Nullable UpdateT longSum(CounterName name, boolean delta, Long value);
 
-    @Nullable
-    UpdateT longMin(CounterName name, boolean delta, Long value);
+    @Nullable UpdateT longMin(CounterName name, boolean delta, Long value);
 
-    @Nullable
-    UpdateT longMax(CounterName name, boolean delta, Long value);
+    @Nullable UpdateT longMax(CounterName name, boolean delta, Long value);
 
-    @Nullable
-    UpdateT longMean(CounterName name, boolean delta, CounterMean<Long> value);
+    @Nullable UpdateT longMean(CounterName name, boolean delta, CounterMean<Long> value);
 
-    @Nullable
-    UpdateT intSum(CounterName name, boolean delta, Integer value);
+    @Nullable UpdateT intSum(CounterName name, boolean delta, Integer value);
 
-    @Nullable
-    UpdateT intMin(CounterName name, boolean delta, Integer value);
+    @Nullable UpdateT intMin(CounterName name, boolean delta, Integer value);
 
-    @Nullable
-    UpdateT intMax(CounterName name, boolean delta, Integer value);
+    @Nullable UpdateT intMax(CounterName name, boolean delta, Integer value);
 
-    @Nullable
-    UpdateT intMean(CounterName name, boolean delta, CounterMean<Integer> value);
+    @Nullable UpdateT intMean(CounterName name, boolean delta, CounterMean<Integer> value);
 
-    @Nullable
-    UpdateT doubleSum(CounterName name, boolean delta, Double value);
+    @Nullable UpdateT doubleSum(CounterName name, boolean delta, Double value);
 
-    @Nullable
-    UpdateT doubleMin(CounterName name, boolean delta, Double value);
+    @Nullable UpdateT doubleMin(CounterName name, boolean delta, Double value);
 
-    @Nullable
-    UpdateT doubleMax(CounterName name, boolean delta, Double value);
+    @Nullable UpdateT doubleMax(CounterName name, boolean delta, Double value);
 
-    @Nullable
-    UpdateT doubleMean(CounterName name, boolean delta, CounterMean<Double> value);
+    @Nullable UpdateT doubleMean(CounterName name, boolean delta, CounterMean<Double> value);
 
-    @Nullable
-    UpdateT boolOr(CounterName name, boolean delta, Boolean value);
+    @Nullable UpdateT boolOr(CounterName name, boolean delta, Boolean value);
 
-    @Nullable
-    UpdateT boolAnd(CounterName name, boolean delta, Boolean value);
+    @Nullable UpdateT boolAnd(CounterName name, boolean delta, Boolean value);
 
-    @Nullable
-    UpdateT distribution(CounterName name, boolean delta, CounterDistribution value);
+    @Nullable UpdateT distribution(CounterName name, boolean delta, CounterDistribution value);
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -134,6 +127,19 @@ public class Counter<InputT, AccumT> {
   public Counter<InputT, AccumT> addValue(InputT value) {
     try {
       internal.addValue(value);
+    } finally {
+      setDirty();
+    }
+    return this;
+  }
+
+  /**
+   * Adds a new value with the given count/weight to the aggregation stream (for mean counters).
+   * Returns this (to allow method chaining).
+   */
+  public Counter<InputT, AccumT> addValue(InputT sum, long count) {
+    try {
+      internal.addValue(sum, count);
     } finally {
       setDirty();
     }
@@ -220,7 +226,15 @@ public class Counter<InputT, AccumT> {
    * add any new values to the counter (just returns the current values).
    */
   protected void setDirty() {
-    commitState.set(CommitState.DIRTY);
+    // Full fence ensures prior updates to `internal` (e.g. OpenJDK LongAdder's
+    // weakCompareAndSetRelease on base/Cell, or any AtomicCounterValue using release/opaque writes)
+    // are visible before reading commitState. This avoids cross-core write-invalidation traffic on
+    // commitState when already DIRTY while preventing StoreLoad reordering from stranding an update
+    // behind a concurrent committing() -> getAndReset() -> committed() cycle.
+    VarHandle.fullFence();
+    if (commitState.get() != CommitState.DIRTY) {
+      commitState.set(CommitState.DIRTY);
+    }
   }
 
   /**

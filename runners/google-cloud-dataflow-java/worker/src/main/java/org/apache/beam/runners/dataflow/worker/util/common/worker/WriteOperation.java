@@ -17,10 +17,10 @@
  */
 package org.apache.beam.runners.dataflow.worker.util.common.worker;
 
+import com.google.common.base.MoreObjects;
 import java.io.Closeable;
 import org.apache.beam.runners.dataflow.worker.counters.Counter;
 import org.apache.beam.runners.dataflow.worker.counters.CounterName;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A write operation. */
@@ -107,7 +107,14 @@ public class WriteOperation extends ReceivingOperation {
   }
 
   @Override
-  public void finishKey(@Nullable Object key) throws Exception {}
+  public void finishKey(@Nullable Object key) throws Exception {
+    try (Closeable scope = context.enterProcess()) {
+      checkStarted();
+      if (writer != null) {
+        writer.finishKey(key);
+      }
+    }
+  }
 
   @Override
   public void abort() throws Exception {

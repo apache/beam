@@ -25,6 +25,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -70,8 +72,6 @@ import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Test;
 import org.junit.experimental.runners.Enclosed;
@@ -159,10 +159,10 @@ public class CloudObjectsTest {
                       IntervalWindow.getCoder()))
               .add(ByteArrayCoder.of())
               .add(VarLongCoder.of())
-              .add(SerializableCoder.of(Record.class))
+              .add(SerializableCoder.of(TestRecord.class))
               .add(AvroCoder.generic(avroSchema))
               .add(AvroCoder.specific(AvroGeneratedUser.class))
-              .add(AvroCoder.reflect(Record.class))
+              .add(AvroCoder.reflect(TestRecord.class))
               .add(CollectionCoder.of(VarLongCoder.of()))
               .add(ListCoder.of(VarLongCoder.of()))
               .add(SetCoder.of(VarLongCoder.of()))
@@ -202,7 +202,7 @@ public class CloudObjectsTest {
 
     @Test
     public void toAndFromCloudObject() throws Exception {
-      CloudObject cloudObject = CloudObjects.asCloudObject(coder, /*sdkComponents=*/ null);
+      CloudObject cloudObject = CloudObjects.asCloudObject(coder, /* sdkComponents= */ null);
       Coder<?> fromCloudObject = CloudObjects.coderFromCloudObject(cloudObject);
 
       assertEquals(coder.getClass(), fromCloudObject.getClass());
@@ -254,7 +254,7 @@ public class CloudObjectsTest {
     }
   }
 
-  private static class Record implements Serializable {}
+  private static class TestRecord implements Serializable {}
 
   private static org.apache.avro.Schema avroSchema =
       new org.apache.avro.Schema.Parser()
@@ -286,13 +286,14 @@ public class CloudObjectsTest {
   }
 
   /** A non-custom coder with no registered translator. */
-  private static class ArbitraryCoder extends StructuredCoder<Record> {
+  private static class ArbitraryCoder extends StructuredCoder<TestRecord> {
     @Override
-    public void encode(Record value, OutputStream outStream) throws CoderException, IOException {}
+    public void encode(TestRecord value, OutputStream outStream)
+        throws CoderException, IOException {}
 
     @Override
-    public Record decode(InputStream inStream) throws CoderException, IOException {
-      return new Record();
+    public TestRecord decode(InputStream inStream) throws CoderException, IOException {
+      return new TestRecord();
     }
 
     @Override

@@ -17,14 +17,16 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.context.Context;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.runners.dataflow.options.DataflowStreamingPipelineOptions;
@@ -36,6 +38,7 @@ import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
@@ -43,7 +46,6 @@ import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -93,8 +95,7 @@ class UngroupedWindmillReader<T> extends NativeReader<WindowedValue<T>> {
         throws Exception {
       Coder<WindowedValue<Object>> typedCoder =
           (Coder<WindowedValue<Object>>) checkArgumentNotNull(coder);
-      @Nullable
-      ValueProvider<Boolean> skipUndecodableElements =
+      @Nullable ValueProvider<Boolean> skipUndecodableElements =
           options != null
               ? options
                   .as(DataflowStreamingPipelineOptions.class)
@@ -124,31 +125,88 @@ class UngroupedWindmillReader<T> extends NativeReader<WindowedValue<T>> {
       Instant timestampMillis =
           WindmillTimeUtils.windmillToHarnessTimestamp(message.getTimestamp());
       InputStream data = message.getData().newInput();
-      InputStream metadata = message.getMetadata().newInput();
+      int metadataSize = message.getMetadata().size();
+      Collection<? extends BoundedWindow> windows;
+      PaneInfo paneInfo;
+      if (metadataSize == 0) {
+        windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        paneInfo = PaneInfo.NO_FIRING;
+      } else {
+        InputStream metadataStream = message.getMetadata().newInput();
+        paneInfo = PaneInfo.PaneInfoCoder.INSTANCE.decode(metadataStream);
+        if (paneInfo.isElementMetadata()) {
+          return decodeMessageWithElementMetadata(
+              message, timestampMillis, data, metadataSize, metadataStream, paneInfo);
+        }
+        windows = windowsCoder.decode(metadataStream, Coder.Context.OUTER);
+      }
+      return decodePayload(
+          data,
+          metadataSize,
+          timestampMillis,
+          windows,
+          paneInfo,
+          CausedByDrain.NORMAL,
+          null,
+          ValueKind.INSERT);
+    }
+
+    private WindowedValue<T> decodeMessageWithElementMetadata(
+        Windmill.Message message,
+        Instant timestampMillis,
+        InputStream data,
+        int metadataSize,
+        InputStream metadataStream,
+        PaneInfo paneInfo)
+        throws IOException {
       Collection<? extends BoundedWindow> windows =
-          WindmillSink.decodeMetadataWindows(windowsCoder, message.getMetadata());
-      PaneInfo paneInfo = WindmillSink.decodeMetadataPane(message.getMetadata());
+          windowsCoder.decode(metadataStream, Coder.Context.NESTED);
       /**
        * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
        * drain happened upstream
        */
       CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
       ValueKind valueKind = ValueKind.INSERT;
-      Context openTelemetryContext = null;
+      @Nullable Context openTelemetryContext = null;
+      PaneInfo effectivePaneInfo = paneInfo;
       if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
         BeamFnApi.Elements.ElementMetadata elementMetadata =
-            WindmillSink.decodeAdditionalMetadata(windowsCoder, message.getMetadata());
+            WindmillMetadataCodec.parseTrailingElementMetadata(
+                message.getMetadata(), metadataStream);
         drainingValueFromUpstream =
-            elementMetadata.getDrain() == BeamFnApi.Elements.DrainMode.Enum.DRAINING
+            elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
                 ? CausedByDrain.CAUSED_BY_DRAIN
                 : CausedByDrain.NORMAL;
         valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
-        openTelemetryContext = WindmillOpenTelemetryContextPropagator.read(elementMetadata);
+        openTelemetryContext = WindmillMetadataCodec.extractOpenTelemetryContext(elementMetadata);
+      } else {
+        effectivePaneInfo = paneInfo.withElementMetadata(false);
       }
+      return decodePayload(
+          data,
+          metadataSize,
+          timestampMillis,
+          windows,
+          effectivePaneInfo,
+          drainingValueFromUpstream,
+          openTelemetryContext,
+          valueKind);
+    }
+
+    private WindowedValue<T> decodePayload(
+        InputStream data,
+        int metadataSize,
+        Instant timestampMillis,
+        Collection<? extends BoundedWindow> windows,
+        PaneInfo paneInfo,
+        CausedByDrain drainingValueFromUpstream,
+        @Nullable Context openTelemetryContext,
+        ValueKind valueKind)
+        throws IOException {
       if (valueCoder instanceof KvCoder) {
         KvCoder<?, ?> kvCoder = (KvCoder<?, ?>) valueCoder;
         InputStream key = checkNotNull(context.getSerializedKey()).newInput();
-        notifyElementRead(key.available() + data.available() + metadata.available());
+        notifyElementRead(key.available() + data.available() + metadataSize);
 
         @SuppressWarnings("unchecked")
         T result =
@@ -165,7 +223,7 @@ class UngroupedWindmillReader<T> extends NativeReader<WindowedValue<T>> {
             openTelemetryContext,
             valueKind);
       } else {
-        notifyElementRead(data.available() + metadata.available());
+        notifyElementRead(data.available() + metadataSize);
         // todo #37030 parse context from previous stage
         return WindowedValues.of(
             decode(valueCoder, data),

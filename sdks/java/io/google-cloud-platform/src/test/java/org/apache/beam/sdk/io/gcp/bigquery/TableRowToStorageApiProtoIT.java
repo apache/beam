@@ -26,6 +26,8 @@ import com.google.api.services.bigquery.model.TableFieldSchema;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
+import com.google.common.collect.ImmutableList;
+import com.google.common.io.BaseEncoding;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import java.io.IOException;
@@ -45,8 +47,6 @@ import org.apache.beam.sdk.io.gcp.testing.BigqueryClient;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableFunctions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -424,7 +424,8 @@ public class TableRowToStorageApiProtoIT {
 
   @Test
   public void testWriteProtosEncodedTypes()
-      throws IOException, InterruptedException,
+      throws IOException,
+          InterruptedException,
           TableRowToStorageApiProto.SchemaConversionException {
     String tableSpec = createTable(PROTO_ENCODED_TABLE_SCHEMA);
     final String timestamp = "1970-01-01T00:00:00.000043";
@@ -501,7 +502,8 @@ public class TableRowToStorageApiProtoIT {
 
   @Test
   public void testWriteProtosStringTypes()
-      throws IOException, InterruptedException,
+      throws IOException,
+          InterruptedException,
           TableRowToStorageApiProto.SchemaConversionException {
     String tableSpec = createTable(PROTO_UNENCODED_TABLE_SCHEMA);
     final String timestamp = "1970-01-01T00:00:00.000043";

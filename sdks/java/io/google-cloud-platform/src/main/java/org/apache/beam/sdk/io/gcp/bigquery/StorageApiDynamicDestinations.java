@@ -18,18 +18,20 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import com.google.api.services.bigquery.model.TableRow;
+import com.google.cloud.bigquery.storage.v1.TableSchema;
 import com.google.protobuf.DescriptorProtos;
 import java.io.IOException;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.joda.time.Instant;
 
 /** Base dynamicDestinations class used by the Storage API sink. */
 abstract class StorageApiDynamicDestinations<T, DestinationT>
     extends DynamicDestinationsHelpers.DelegatingDynamicDestinations<T, DestinationT> {
   public interface MessageConverter<T> {
-    com.google.cloud.bigquery.storage.v1.TableSchema getTableSchema();
+    TableSchema getTableSchema();
 
     DescriptorProtos.DescriptorProto getDescriptor(boolean includeCdcColumns) throws Exception;
 
@@ -39,9 +41,22 @@ abstract class StorageApiDynamicDestinations<T, DestinationT>
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception;
 
+    default StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
+      StorageApiWritePayload payload =
+          toMessage(element, rowMutationInformation, collectedExceptions);
+      return timestamp != null ? payload.withTimestamp(timestamp) : payload;
+    }
+
     TableRow toFailsafeTableRow(T element);
 
     void updateSchemaFromTable() throws IOException, InterruptedException;
+
+    default void updateSchema(TableSchema schema) {}
   }
 
   StorageApiDynamicDestinations(DynamicDestinations<T, DestinationT> inner) {
@@ -59,5 +74,18 @@ abstract class StorageApiDynamicDestinations<T, DestinationT>
   void setSideInputAccessorFromProcessContext(DoFn<?, ?>.ProcessContext context) {
     super.setSideInputAccessorFromProcessContext(context);
     inner.setSideInputAccessorFromProcessContext(context);
+  }
+
+  @Override
+  void setSideInputAccessorFromOnTimerContext(DoFn<?, ?>.OnTimerContext context) {
+    super.setSideInputAccessorFromOnTimerContext(context);
+    inner.setSideInputAccessorFromOnTimerContext(context);
+  }
+
+  @Override
+  void setSideInputAccessorFromOnWindowExpirationContext(
+      DoFn<?, ?>.OnWindowExpirationContext context) {
+    super.setSideInputAccessorFromOnWindowExpirationContext(context);
+    inner.setSideInputAccessorFromOnWindowExpirationContext(context);
   }
 }

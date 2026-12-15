@@ -17,7 +17,16 @@
  */
 package org.apache.beam.runners.direct;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
@@ -47,13 +56,6 @@ import org.apache.beam.sdk.util.construction.PTransformMatchers;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.joda.time.Duration;
 
 /**
@@ -66,9 +68,6 @@ import org.joda.time.Duration;
  * contained within a {@link Pipeline} does not break assumptions within the Beam model, to improve
  * the ability to execute a {@link Pipeline} at scale on a distributed backend.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
 
   enum Enforcement {
@@ -222,7 +221,7 @@ public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
         try {
           result.waitUntilFinish();
         } catch (UserCodeException userException) {
-          throw new PipelineExecutionException(userException.getCause());
+          throw new PipelineExecutionException(checkStateNotNull(userException.getCause()));
         } catch (RuntimeException | OutOfMemoryError e) {
           throw e;
         } catch (Throwable t) {
@@ -368,6 +367,10 @@ public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
      * org.apache.beam.sdk.PipelineResult.State#FAILED}.
      */
     @Override
+    // PipelineResult.waitUntilFinish(Duration) is documented to return null on timeout, but its
+    // interface return type is not annotated @Nullable; annotating it would ripple across every
+    // runner's override, so the timeout null is suppressed here rather than in the sdk-core API.
+    @SuppressWarnings("nullness")
     public State waitUntilFinish(Duration duration) {
       if (this.state.isTerminal()) {
         return this.state;
@@ -379,7 +382,7 @@ public class DirectRunner extends PipelineRunner<DirectPipelineResult> {
         // Emulates the behavior of Pipeline#run(), where a stack trace caused by a
         // UserCodeException is truncated and replaced with the stack starting at the call to
         // waitToFinish
-        throw new Pipeline.PipelineExecutionException(uce.getCause());
+        throw new Pipeline.PipelineExecutionException(checkStateNotNull(uce.getCause()));
       } catch (Exception e) {
         if (e instanceof InterruptedException) {
           Thread.currentThread().interrupt();

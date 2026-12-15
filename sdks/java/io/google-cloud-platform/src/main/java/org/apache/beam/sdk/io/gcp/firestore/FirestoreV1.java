@@ -17,9 +17,10 @@
  */
 package org.apache.beam.sdk.io.gcp.firestore;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.firestore.v1.BatchGetDocumentsRequest;
 import com.google.firestore.v1.BatchGetDocumentsResponse;
 import com.google.firestore.v1.BatchWriteRequest;
@@ -68,7 +69,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.PInput;
 import org.apache.beam.sdk.values.POutput;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -743,7 +743,12 @@ public final class FirestoreV1 {
               "listDocuments",
               ParDo.of(
                   new ListDocumentsFn(
-                      clock, firestoreStatefulComponentFactory, rpcQosOptions, readTime)))
+                      clock,
+                      firestoreStatefulComponentFactory,
+                      rpcQosOptions,
+                      readTime,
+                      projectId,
+                      databaseId)))
           .apply(ParDo.of(new ListDocumentsResponseToDocument()))
           .apply(Reshuffle.viaRandomKey());
     }
@@ -2005,14 +2010,12 @@ public final class FirestoreV1 {
       }
 
       @VisibleForTesting
-      @Nullable
-      String getProjectId() {
+      @Nullable String getProjectId() {
         return this.projectId;
       }
 
       @VisibleForTesting
-      @Nullable
-      String getDatabaseId() {
+      @Nullable String getDatabaseId() {
         return this.databaseId;
       }
     }

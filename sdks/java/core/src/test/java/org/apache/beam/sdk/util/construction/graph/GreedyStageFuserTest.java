@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.util.construction.graph;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.emptyIterable;
@@ -25,6 +25,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.Collections;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -42,7 +43,6 @@ import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.graph.PipelineNode.PCollectionNode;
 import org.apache.beam.sdk.util.construction.graph.PipelineNode.PTransformNode;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.hamcrest.Description;
 import org.hamcrest.TypeSafeMatcher;
 import org.junit.Before;
@@ -98,8 +98,7 @@ public class GreedyStageFuserTest {
     // read.out can't be fused with both 'go' and 'py', so we should refuse to create this stage
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms(
                     "read",
                     PTransform.newBuilder()
@@ -176,8 +175,7 @@ public class GreedyStageFuserTest {
             .build();
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("runnerTransform", gbkTransform)
                 .putPcollections(
                     "gbk.out", PCollection.newBuilder().setUniqueName("gbk.out").build())
@@ -226,8 +224,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("parDo", parDoTransform)
                 .putPcollections(
                     "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
@@ -286,8 +283,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("parDo", parDoTransform)
                 .putPcollections(
                     "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
@@ -347,8 +343,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("parDo", parDoTransform)
                 .putPcollections(
                     "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
@@ -430,8 +425,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections(
                     "read.out", PCollection.newBuilder().setUniqueName("read.out").build())
@@ -514,8 +508,7 @@ public class GreedyStageFuserTest {
             .build();
 
     Components components =
-        partialComponents
-            .toBuilder()
+        partialComponents.toBuilder()
             .putTransforms("read", readTransform)
             .putPcollections("read.out", PCollection.newBuilder().setUniqueName("read.out").build())
             .putTransforms("envRead", otherEnvRead)
@@ -627,8 +620,7 @@ public class GreedyStageFuserTest {
 
     PCollection flattenPc = PCollection.newBuilder().setUniqueName("flatten.out").build();
     Components components =
-        partialComponents
-            .toBuilder()
+        partialComponents.toBuilder()
             .putTransforms("pyRead", pyRead)
             .putPcollections(
                 "pyRead.out", PCollection.newBuilder().setUniqueName("pyRead.out").build())
@@ -706,8 +698,7 @@ public class GreedyStageFuserTest {
     PCollection parDoOutput = PCollection.newBuilder().setUniqueName("parDo.out").build();
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("parDo", parDoTransform)
                 .putPcollections("parDo.out", parDoOutput)
                 .putTransforms(
@@ -772,8 +763,7 @@ public class GreedyStageFuserTest {
             .build();
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections(
                     "read.out", PCollection.newBuilder().setUniqueName("read.out").build())
@@ -853,8 +843,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections(
                     "read.out", PCollection.newBuilder().setUniqueName("read.out").build())
@@ -957,8 +946,7 @@ public class GreedyStageFuserTest {
         PCollection.newBuilder().setUniqueName("side_read.out").build();
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections(
                     "read.out", PCollection.newBuilder().setUniqueName("read.out").build())
@@ -1042,8 +1030,7 @@ public class GreedyStageFuserTest {
     PCollection impulsePC = PCollection.newBuilder().setUniqueName("impulsePC").build();
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("impulse", impulse)
                 .putTransforms("createSide", createSide)
                 .putTransforms("processMain", processMain)
@@ -1098,8 +1085,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections("read.out", userStateMainInputPCollection)
                 .putTransforms(
@@ -1156,8 +1142,7 @@ public class GreedyStageFuserTest {
 
     QueryablePipeline p =
         QueryablePipeline.forPrimitivesIn(
-            partialComponents
-                .toBuilder()
+            partialComponents.toBuilder()
                 .putTransforms("read", readTransform)
                 .putPcollections(
                     "read.out", PCollection.newBuilder().setUniqueName("read.out").build())

@@ -25,8 +25,10 @@ import static org.apache.beam.sdk.values.PCollection.IsBounded.UNBOUNDED;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -107,6 +109,21 @@ public abstract class PipelineTranslator {
           InT extends PInput, OutT extends POutput, TransformT extends PTransform<InT, OutT>>
       TransformTranslator<InT, OutT, TransformT> getTransformTranslator(TransformT transform);
 
+  /** Precomputes side inputs before transform overrides if needed by the translator. */
+  public void prepareSideInputs(
+      Pipeline pipeline, SparkSession session, SparkCommonPipelineOptions options) {}
+
+  /** Returns whether {@code node} should be translated in this pass. */
+  protected boolean shouldTranslate(Node node) {
+    return true;
+  }
+
+  /** Returns a precomputed side input broadcast for {@code pCollection}, or {@code null}. */
+  protected @Nullable <T> Broadcast<SideInputValues<T>> precomputedSideInput(
+      PCollection<T> pCollection) {
+    return null;
+  }
+
   /**
    * Translates a Beam pipeline into its Spark correspondence using the Spark SQL / Dataset API.
    *
@@ -122,13 +139,37 @@ public abstract class PipelineTranslator {
   public EvaluationContext translate(
       Pipeline pipeline, SparkSession session, SparkCommonPipelineOptions options) {
     LOG.debug("starting translation of the pipeline using {}", getClass().getName());
+    TranslatingVisitor translator = translateVisitor(pipeline, session, options);
+    return createEvaluationContext(translator.leaves, session, options);
+  }
+
+  /** Translates {@code pipeline} and returns the resulting {@link TranslationState}. */
+  protected final TranslationState translateState(
+      Pipeline pipeline, SparkSession session, SparkCommonPipelineOptions options) {
+    return translateVisitor(pipeline, session, options);
+  }
+
+  private TranslatingVisitor translateVisitor(
+      Pipeline pipeline, SparkSession session, SparkCommonPipelineOptions options) {
     DependencyVisitor dependencies = new DependencyVisitor();
     pipeline.traverseTopologically(dependencies);
 
     TranslatingVisitor translator = new TranslatingVisitor(session, options, dependencies.results);
     pipeline.traverseTopologically(translator);
+    return translator;
+  }
 
-    return new EvaluationContext(translator.leaves, session);
+  /**
+   * Creates the {@link EvaluationContext} for the translated pipeline.
+   *
+   * <p>Subclasses may override this to return a specialized context, e.g. to evaluate streaming
+   * pipelines.
+   */
+  protected EvaluationContext createEvaluationContext(
+      Collection<? extends EvaluationContext.NamedDataset<?>> leaves,
+      SparkSession session,
+      SparkCommonPipelineOptions options) {
+    return new EvaluationContext(leaves, session);
   }
 
   /**
@@ -251,6 +292,7 @@ public abstract class PipelineTranslator {
     private final Supplier<PipelineOptions> optionsSupplier;
     private final StorageLevel storageLevel;
 
+    // Ordered, the streaming context derives each leaf's checkpoint location from its position.
     private final Set<TranslationResult<?, ?>> leaves;
 
     public TranslatingVisitor(
@@ -263,7 +305,7 @@ public abstract class PipelineTranslator {
       this.optionsSupplier = new BroadcastOptions(sparkSession, options);
       this.storageLevel = StorageLevel.fromString(options.getStorageLevel());
       this.encoders = new HashMap<>();
-      this.leaves = new HashSet<>();
+      this.leaves = new LinkedHashSet<>();
     }
 
     @Override
@@ -311,12 +353,14 @@ public abstract class PipelineTranslator {
       TranslationResult<?, T> result = getResult(pCollection);
       result.dataset = dataset;
 
-      if (cache && result.usages() > 1) {
+      // Caching and lineage breaking are batch-only optimizations, streaming datasets must pass
+      // through untouched.
+      if (cache && result.usages() > 1 && !dataset.isStreaming()) {
         LOG.info("Dataset {} will be cached for reuse.", result.name);
         dataset.persist(storageLevel); // use NONE to disable
       }
 
-      if (result.estimatePlanComplexity() > PLAN_COMPLEXITY_THRESHOLD) {
+      if (!dataset.isStreaming() && result.estimatePlanComplexity() > PLAN_COMPLEXITY_THRESHOLD) {
         // Break linage of dataset to limit planning overhead for complex query plans.
         LOG.info("Breaking linage of dataset {} to limit complexity of query plan.", result.name);
         result.dataset = sparkSession.createDataset(dataset.rdd(), dataset.encoder());
@@ -361,6 +405,10 @@ public abstract class PipelineTranslator {
     @Override
     public <T> Broadcast<SideInputValues<T>> getSideInputBroadcast(
         PCollection<T> pCollection, SideInputValues.Loader<T> loader) {
+      Broadcast<SideInputValues<T>> precomputed = precomputedSideInput(pCollection);
+      if (precomputed != null) {
+        return precomputed;
+      }
       TranslationResult<?, T> result = getResult(pCollection);
       if (result.sideInputBroadcast == null) {
         SideInputValues<T> sideInputValues = loader.apply(getOrResolve(result));
@@ -424,7 +472,11 @@ public abstract class PipelineTranslator {
       // every input is a dependency of each output of `transform`.
       List<TranslationResult<?, ?>> dependencies = new ArrayList<>(node.getInputs().size());
       for (Map.Entry<TupleTag<?>, PCollection<?>> entry : node.getInputs().entrySet()) {
-        TranslationResult<?, ?> input = checkStateNotNull(results.get(entry.getValue()));
+        TranslationResult<?, ?> input = results.get(entry.getValue());
+        if (input == null && precomputedSideInput(entry.getValue()) != null) {
+          continue;
+        }
+        input = checkStateNotNull(input);
         dependencies.add(input);
         input.dependentTransforms.add(transform);
       }
@@ -452,20 +504,23 @@ public abstract class PipelineTranslator {
     @Override
     public final CompositeBehavior enterCompositeTransform(Node node) {
       PTransform<PInput, POutput> transform = (PTransform<PInput, POutput>) node.getTransform();
-      TransformTranslator<PInput, POutput, PTransform<PInput, POutput>> translator =
-          getSupportedTranslator(transform);
-      if (transform != null && translator != null) {
-        visit(node, transform, translator);
-        return DO_NOT_ENTER_TRANSFORM;
-      } else {
-        return ENTER_TRANSFORM;
+      if (transform != null && shouldTranslate(node)) {
+        TransformTranslator<PInput, POutput, PTransform<PInput, POutput>> translator =
+            getSupportedTranslator(transform);
+        if (translator != null) {
+          visit(node, transform, translator);
+          return DO_NOT_ENTER_TRANSFORM;
+        }
       }
+      return ENTER_TRANSFORM;
     }
 
     @Override
     public final void visitPrimitiveTransform(Node node) {
       PTransform<PInput, POutput> transform = (PTransform<PInput, POutput>) node.getTransform();
-      if (transform == null || transform.getClass().equals(View.CreatePCollectionView.class)) {
+      if (transform == null
+          || transform.getClass().equals(View.CreatePCollectionView.class)
+          || !shouldTranslate(node)) {
         return; // ignore, nothing to be translated here, views are handled on the consumer side
       }
       TransformTranslator<PInput, POutput, PTransform<PInput, POutput>> translator =

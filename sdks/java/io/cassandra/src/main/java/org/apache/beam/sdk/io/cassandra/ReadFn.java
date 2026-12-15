@@ -22,6 +22,7 @@ import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.Token;
+import com.google.common.base.Joiner;
 import java.math.BigInteger;
 import java.util.Collections;
 import java.util.Iterator;
@@ -29,7 +30,6 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.cassandra.CassandraIO.Read;
 import org.apache.beam.sdk.transforms.DoFn;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,8 +47,13 @@ class ReadFn<T> extends DoFn<Read<T>, T> {
       Session session = ConnectionManager.getSession(read);
       Mapper<T> mapper = read.mapperFactoryFn().apply(session);
       String partitionKey =
-          session.getCluster().getMetadata().getKeyspace(read.keyspace().get())
-              .getTable(read.table().get()).getPartitionKey().stream()
+          session
+              .getCluster()
+              .getMetadata()
+              .getKeyspace(read.keyspace().get())
+              .getTable(read.table().get())
+              .getPartitionKey()
+              .stream()
               .map(ColumnMetadata::getName)
               .map(ReadFn::quoteIdentifier)
               .collect(Collectors.joining(","));

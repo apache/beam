@@ -16,53 +16,67 @@
 # under the License.
 
 # This workflow works with the infrastructure policy enforcer to
-# generate a report of IAM and Service Account Policies violations
+# generate a report of IAM policy violations
 
 name: Infrastructure Policy Enforcer
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform (print, check, or announce)'
+        required: false
+        type: choice
+        options:
+          - print
+          - check
+          - announce
+        default: print
   schedule:
     # Once a week at 9:00 AM on Monday
     - cron: '0 9 * * 1'
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.issue.number || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.comment.id || github.event.sender.login }}'
+  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login }}'
   cancel-in-progress: true
 
-#Setting explicit permissions for the action to avoid the default permissions which are `write-all` in case of pull_request_target event
+# Setting explicit permissions for the action
 permissions:
   contents: read
-  issues: write
 
 jobs:
   beam_Infrastructure_PolicyEnforcer:
     name: Check and Report Infrastructure Policies Violations
     runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write # Required to create or update compliance audit GitHub issues on announce runs
+      id-token: write # Required by google-github-actions/setup-gcloud for OIDC authentication
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      
+
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-          
+
       - name: Install Python dependencies
         working-directory: ./infra/enforcement
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          
+
       - name: Setup gcloud
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
-          
+
       - name: Run IAM Policy Enforcement
         working-directory: ./infra/enforcement
         env:
+          ENFORCER_ACTION: ${{ github.event_name == 'workflow_dispatch' && (inputs.action || 'print') || 'announce' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           SMTP_SERVER: smtp.gmail.com
@@ -70,16 +84,9 @@ jobs:
           EMAIL_ADDRESS: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_PASSWORD }}
           EMAIL_RECIPIENT: "dev@beam.apache.org"
-        run: python iam.py --action print
-
-      - name: Run Account Keys Policy Enforcement
-        working-directory: ./infra/enforcement
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          SMTP_SERVER: smtp.gmail.com
-          SMTP_PORT: 465
-          EMAIL_ADDRESS: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_ADDRESS }}
-          EMAIL_PASSWORD: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_PASSWORD }}
-          EMAIL_RECIPIENT: "dev@beam.apache.org"
-        run: python account_keys.py --action print
+        run: |
+          case "${ENFORCER_ACTION}" in
+            print|check|announce) ;;
+            *) echo "::error::Invalid action: ${ENFORCER_ACTION}"; exit 1 ;;
+          esac
+          python iam.py --action "${ENFORCER_ACTION}"

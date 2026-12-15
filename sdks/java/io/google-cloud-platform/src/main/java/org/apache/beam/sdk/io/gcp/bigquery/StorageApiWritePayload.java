@@ -62,9 +62,18 @@ public abstract class StorageApiWritePayload {
 
   public abstract Builder toBuilder();
 
-  @SuppressWarnings("nullness")
   static StorageApiWritePayload of(
       byte[] payload, @Nullable TableRow unknownFields, @Nullable TableRow failsafeTableRow)
+      throws IOException {
+    return of(payload, unknownFields, failsafeTableRow, null, null);
+  }
+
+  static StorageApiWritePayload of(
+      byte[] payload,
+      @Nullable TableRow unknownFields,
+      @Nullable TableRow failsafeTableRow,
+      @Nullable Instant timestamp,
+      @Nullable byte[] schemaHash)
       throws IOException {
     @Nullable byte[] unknownFieldsPayload = null;
     if (unknownFields != null) {
@@ -75,11 +84,21 @@ public abstract class StorageApiWritePayload {
       failsafeTableRowPayload =
           CoderUtils.encodeToByteArray(TableRowJsonCoder.of(), failsafeTableRow);
     }
+    return ofEncoded(payload, timestamp, unknownFieldsPayload, failsafeTableRowPayload, schemaHash);
+  }
+
+  static StorageApiWritePayload ofEncoded(
+      byte[] payload,
+      @Nullable Instant timestamp,
+      @Nullable byte[] unknownFieldsPayload,
+      @Nullable byte[] failsafeTableRowPayload,
+      @Nullable byte[] schemaHash) {
     return new AutoValue_StorageApiWritePayload.Builder()
         .setPayload(payload)
+        .setTimestamp(timestamp)
         .setUnknownFieldsPayload(unknownFieldsPayload)
         .setFailsafeTableRowPayload(failsafeTableRowPayload)
-        .setTimestamp(null)
+        .setSchemaHash(schemaHash)
         .build();
   }
 

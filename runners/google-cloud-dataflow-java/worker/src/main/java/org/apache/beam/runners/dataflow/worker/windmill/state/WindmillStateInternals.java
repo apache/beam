@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -32,8 +34,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItemCommitR
 import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.state.StateContext;
 import org.apache.beam.sdk.state.StateContexts;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Implementation of {@link StateInternals} using Windmill to manage the underlying data. */
@@ -44,6 +44,7 @@ public class WindmillStateInternals<K> implements StateInternals {
   @VisibleForTesting
   static final ThreadLocal<Supplier<Boolean>> COMPACT_NOW =
       ThreadLocal.withInitial(ShouldCompactNowFn::new);
+
   /**
    * The key will be null when not in a keyed context, from the users perspective. There is still a
    * "key" for the Windmill computation, but it cannot be meaningfully deserialized.

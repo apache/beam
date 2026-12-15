@@ -17,12 +17,24 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.services.dataflow.model.CounterUpdate;
 import com.google.api.services.dataflow.model.SideInputInfo;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.HashBasedTable;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.PeekingIterator;
+import com.google.common.collect.Sets;
+import com.google.common.collect.Table;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -53,7 +65,9 @@ import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.runners.dataflow.worker.streaming.BoundedQueueExecutorWorkHandle;
 import org.apache.beam.runners.dataflow.worker.streaming.ExecutableWork;
+import org.apache.beam.runners.dataflow.worker.streaming.FailedWorkHandler;
 import org.apache.beam.runners.dataflow.worker.streaming.KeyCommitTooLargeException;
+import org.apache.beam.runners.dataflow.worker.streaming.MultiKeyCommitValidationException;
 import org.apache.beam.runners.dataflow.worker.streaming.Watermarks;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalConfig;
@@ -64,8 +78,6 @@ import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStat
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcher;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcherFactory;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementCounter;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.OutputObjectAndByteCounter;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.WorkExecutor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.GlobalDataId;
@@ -80,6 +92,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodin
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV1;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV2;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTimerData;
+import org.apache.beam.runners.dataflow.worker.windmill.work.processing.ExecuteWorkResult;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.FailureTracker;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.Coder;
@@ -94,18 +107,6 @@ import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashBasedTable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.PeekingIterator;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Table;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
@@ -141,6 +142,7 @@ public class StreamingModeExecutionContext
   private final Map<TupleTag<?>, Map<BoundedWindow, SideInput<?>>> sideInputCache;
 
   private final WindmillTagEncoding windmillTagEncoding;
+
   /**
    * The current user-facing key for this execution context.
    *
@@ -160,7 +162,7 @@ public class StreamingModeExecutionContext
   // be used for processing many work items and these values can change during the context's
   // lifetime. start() is called for each work item.
   private OperationalLimits operationalLimits;
-  private Windmill.WorkItemCommitRequest.@Nullable Builder outputBuilder;
+  private Windmill.WorkItemCommitRequest.@Nullable Builder keyOutputBuilder;
 
   /**
    * Current reader used for processing {@link Work}. Set by calling {@link
@@ -172,10 +174,7 @@ public class StreamingModeExecutionContext
   private @Nullable WorkExecutor workExecutor;
   private boolean finishKeyCalled = false;
 
-  @SuppressWarnings("UnusedVariable")
   private @Nullable BoundedQueueExecutor workQueueExecutor;
-
-  @SuppressWarnings("UnusedVariable")
   private @Nullable BoundedQueueExecutorWorkHandle budgetHandle;
 
   private final HotKeyLogger hotKeyLogger;
@@ -192,18 +191,19 @@ public class StreamingModeExecutionContext
     void onKeyTransition(@Nullable Work oldWork, Work newWork);
   }
 
-  @SuppressWarnings("UnusedVariable")
   private @Nullable KeyTransitionListener keyTransitionListener;
+  private @Nullable FailedWorkHandler onFailedWorkHandler;
 
-  private List<Work> executedWorks = Collections.emptyList();
-  private List<Windmill.WorkItemCommitRequest.Builder> outputBuilders = Collections.emptyList();
+  private @Nullable List<Windmill.WorkItemCommitRequest> workItemCommits = null;
+  private @Nullable List<Windmill.OutputMessageBundle> bundleOutputMessages = null;
+  private @Nullable List<Windmill.PubSubMessageBundle> bundlePubsubMessages = null;
 
   // Map<finalizerId, Pair<callbackExpiration, callback>>
-  private Map<Long, Pair<Instant, Runnable>> finalizationCallbacks = Collections.emptyMap();
+  private @Nullable Map<Long, Pair<Instant, Runnable>> finalizationCallbacks = null;
   private AtomicBoolean workBatchFailed = new AtomicBoolean(false);
   private @Nullable WindmillStateReader activeStateReader;
   private long stateBytesRead = 0;
-  private final String sourceBytesProcessCounterName;
+  private final AtomicLong sourceBytesProcessed = new AtomicLong();
 
   private final MultiKeyBundleOptions multiKeyBundleOptions;
   private int workItemsPolled = 0;
@@ -227,7 +227,6 @@ public class StreamingModeExecutionContext
       String systemName,
       StreamingCounters streamingCounters,
       FailureTracker failureTracker,
-      String sourceBytesProcessCounterName,
       MultiKeyBundleOptions multiKeyBundleOptions,
       SideInputStateFetcherFactory sideInputStateFetcherFactory) {
     super(
@@ -250,7 +249,6 @@ public class StreamingModeExecutionContext
     this.systemName = checkNotNull(systemName);
     this.streamingCounters = checkNotNull(streamingCounters);
     this.failureTracker = checkNotNull(failureTracker);
-    this.sourceBytesProcessCounterName = checkNotNull(sourceBytesProcessCounterName);
     this.sideInputStateFetcherFactory = checkNotNull(sideInputStateFetcherFactory);
 
     this.multiKeyBundleOptions = checkNotNull(multiKeyBundleOptions);
@@ -321,9 +319,10 @@ public class StreamingModeExecutionContext
   public void reset() {
     // these lists and maps are returned to callers after processing
     // don't clear and reuse, instead reset the reference.
-    this.executedWorks = Collections.emptyList();
-    this.outputBuilders = Collections.emptyList();
-    this.finalizationCallbacks = Collections.emptyMap();
+    this.workItemCommits = null;
+    this.bundleOutputMessages = null;
+    this.bundlePubsubMessages = null;
+    this.finalizationCallbacks = null;
     // Work from prior bundles might have a reference to the old workBatchFailed.
     // If the work gets retried it'll get the new workBatchFailed to notify failure.
     this.workBatchFailed = new AtomicBoolean(false);
@@ -335,13 +334,24 @@ public class StreamingModeExecutionContext
     this.workQueueExecutor = null;
     this.budgetHandle = null;
     this.keyTransitionListener = null;
+    this.onFailedWorkHandler = null;
     this.work = null;
     this.key = null;
-    this.outputBuilder = null;
+    this.keyOutputBuilder = null;
     this.sideInputStateFetcher = null;
     this.backlogBytes = UnboundedReader.BACKLOG_UNKNOWN;
     clearSinkFullHint();
     this.stateBytesRead = 0;
+    this.sourceBytesProcessed.set(0L);
+  }
+
+  public void addSourceBytesProcessed(long bytes) {
+    this.sourceBytesProcessed.addAndGet(bytes);
+  }
+
+  @VisibleForTesting
+  public long getSourceBytesProcessed() {
+    return this.sourceBytesProcessed.get();
   }
 
   public void start(
@@ -350,17 +360,16 @@ public class StreamingModeExecutionContext
       BoundedQueueExecutor workQueueExecutor,
       BoundedQueueExecutorWorkHandle budgetHandle,
       @Nullable Coder<?> keyCoder,
-      KeyTransitionListener keyTransitionListener)
+      KeyTransitionListener keyTransitionListener,
+      FailedWorkHandler onFailedWorkHandler)
       throws CoderException {
     reset();
-    this.executedWorks = new ArrayList<>();
-    this.outputBuilders = new ArrayList<>();
-    this.finalizationCallbacks = new HashMap<>();
     this.keyCoder = keyCoder;
     this.workExecutor = workExecutor;
     this.workQueueExecutor = workQueueExecutor;
     this.budgetHandle = budgetHandle;
     this.keyTransitionListener = keyTransitionListener;
+    this.onFailedWorkHandler = checkStateNotNull(onFailedWorkHandler);
 
     this.workItemsPolled = 1;
     this.bundleStartTimeNanos = System.nanoTime();
@@ -441,9 +450,28 @@ public class StreamingModeExecutionContext
     }
   }
 
-  public void flushState() {
-    checkState(finishKeyCalled, "finishKey must be called before flushState");
+  public ExecuteWorkResult flushStateAndReset() {
+    checkState(finishKeyCalled, "finishKey must be called before flushStateAndReset");
     flushStateInternal();
+
+    List<Windmill.WorkItemCommitRequest> workItemCommits =
+        this.workItemCommits != null ? this.workItemCommits : Collections.emptyList();
+    List<Windmill.OutputMessageBundle> bundleOutputMessages =
+        this.bundleOutputMessages != null ? this.bundleOutputMessages : Collections.emptyList();
+    List<Windmill.PubSubMessageBundle> bundlePubsubMessages =
+        this.bundlePubsubMessages != null ? this.bundlePubsubMessages : Collections.emptyList();
+    Map<Long, Pair<Instant, Runnable>> finalizationCallbacks =
+        this.finalizationCallbacks != null ? this.finalizationCallbacks : Collections.emptyMap();
+    long stateBytesRead = this.stateBytesRead;
+
+    reset();
+
+    return ExecuteWorkResult.create(
+        workItemCommits,
+        bundleOutputMessages,
+        bundlePubsubMessages,
+        finalizationCallbacks,
+        stateBytesRead);
   }
 
   /**
@@ -557,8 +585,8 @@ public class StreamingModeExecutionContext
     return getWorkItem().getTimers().getTimersList();
   }
 
-  public Windmill.WorkItemCommitRequest.Builder getOutputBuilder() {
-    return checkStateNotNull(outputBuilder);
+  public Windmill.WorkItemCommitRequest.Builder getKeyOutputBuilder() {
+    return checkStateNotNull(keyOutputBuilder);
   }
 
   /**
@@ -577,11 +605,13 @@ public class StreamingModeExecutionContext
 
   /** Invalidate the state and reader caches for this computation and key. */
   public void invalidateCache() {
-    for (Work w : executedWorks) {
-      WindmillComputationKey compKey =
-          WindmillComputationKey.create(computationId, w.getShardedKey());
-      readerCache.invalidateReader(compKey);
-      stateCache.invalidate(w.getShardedKey());
+    if (budgetHandle != null) {
+      for (Work w : budgetHandle.getWorkBatch()) {
+        WindmillComputationKey compKey =
+            WindmillComputationKey.create(computationId, w.getShardedKey());
+        readerCache.invalidateReader(compKey);
+        stateCache.invalidate(w.getShardedKey());
+      }
     }
     if (activeReader != null) {
       try {
@@ -610,47 +640,50 @@ public class StreamingModeExecutionContext
   }
 
   private void flushStateInternal() {
-    Map<Long, Pair<Instant, Runnable>> callbacks = new HashMap<>();
-
     for (StepContext stepContext : getAllStepContexts()) {
       stepContext.flushState();
-      for (Pair<Instant, BundleFinalizer.Callback> bundleFinalizer :
-          stepContext.flushBundleFinalizerCallbacks()) {
-        long id = ThreadLocalRandom.current().nextLong();
-        callbacks.put(
-            id,
-            Pair.of(
-                bundleFinalizer.getLeft(),
-                () -> {
-                  try {
-                    bundleFinalizer.getRight().onBundleSuccess();
-                  } catch (Exception e) {
-                    throw new RuntimeException("Exception while running bundle finalizer", e);
-                  }
-                }));
-        getOutputBuilder().addFinalizeIds(id);
+      List<Pair<Instant, BundleFinalizer.Callback>> stepCallbacks =
+          stepContext.flushBundleFinalizerCallbacks();
+      if (!stepCallbacks.isEmpty()) {
+        Map<Long, Pair<Instant, Runnable>> targetMap = getOrCreateFinalizationCallbacks();
+        for (Pair<Instant, BundleFinalizer.Callback> bundleFinalizer : stepCallbacks) {
+          long id = ThreadLocalRandom.current().nextLong();
+          targetMap.put(
+              id,
+              Pair.of(
+                  bundleFinalizer.getLeft(),
+                  () -> {
+                    try {
+                      bundleFinalizer.getRight().onBundleSuccess();
+                    } catch (Exception e) {
+                      throw new RuntimeException("Exception while running bundle finalizer", e);
+                    }
+                  }));
+          getKeyOutputBuilder().addFinalizeIds(id);
+        }
       }
     }
 
     UnboundedReader<?> reader = activeReader;
     if (reader != null) {
-      Windmill.WorkItemCommitRequest.Builder builder = getOutputBuilder();
+      Windmill.WorkItemCommitRequest.Builder builder = getKeyOutputBuilder();
       Windmill.SourceState.Builder sourceStateBuilder = builder.getSourceStateUpdatesBuilder();
       final UnboundedSource.CheckpointMark checkpointMark = reader.getCheckpointMark();
       final Instant watermark = reader.getWatermark();
       long id = ThreadLocalRandom.current().nextLong();
       sourceStateBuilder.addFinalizeIds(id);
-      callbacks.put(
-          id,
-          Pair.of(
-              Instant.now().plus(Duration.standardMinutes(5)),
-              () -> {
-                try {
-                  checkpointMark.finalizeCheckpoint();
-                } catch (IOException e) {
-                  throw new RuntimeException("Exception while finalizing checkpoint", e);
-                }
-              }));
+      getOrCreateFinalizationCallbacks()
+          .put(
+              id,
+              Pair.of(
+                  Instant.now().plus(Duration.standardMinutes(5)),
+                  () -> {
+                    try {
+                      checkpointMark.finalizeCheckpoint();
+                    } catch (IOException e) {
+                      throw new RuntimeException("Exception while finalizing checkpoint", e);
+                    }
+                  }));
 
       @SuppressWarnings("unchecked")
       Coder<UnboundedSource.CheckpointMark> checkpointCoder =
@@ -690,19 +723,30 @@ public class StreamingModeExecutionContext
       // If activeReader is null, we might still have backlogBytes from an SDF. We ignore a reported
       // backlogBytes of 1 since older versions of the Java SDK use this value as a default when
       // RestrictionTracker.getProgress() or GetSize() are not defined.
-      getOutputBuilder().setSourceBacklogBytes(backlogBytes);
+      getKeyOutputBuilder().setSourceBacklogBytes(backlogBytes);
     }
 
-    this.finalizationCallbacks.putAll(callbacks);
-
-    getOutputBuilder()
-        .setSourceBytesProcessed(computeSourceBytesProcessed(sourceBytesProcessCounterName));
+    getKeyOutputBuilder().setSourceBytesProcessed(sourceBytesProcessed.getAndSet(0L));
 
     validateCommitRequestSize();
+
+    WorkItemCommitRequest workItemCommitRequest = getKeyOutputBuilder().build();
+    this.keyOutputBuilder = null;
+
+    if (multiKeyBundleOptions.multiKeyBundleEnabled()) {
+      if (this.workItemCommits == null) {
+        this.workItemCommits = new ArrayList<>();
+      }
+      this.workItemCommits.add(workItemCommitRequest);
+    } else {
+      checkState(this.workItemCommits == null);
+      this.workItemCommits = Collections.singletonList(workItemCommitRequest);
+    }
   }
 
   private void validateCommitRequestSize() {
-    Windmill.WorkItemCommitRequest.Builder currentBuilder = getOutputBuilder();
+    // TODO: Validate size of outputs at MultiKeyWorkItemCommitRequest level.
+    Windmill.WorkItemCommitRequest.Builder currentBuilder = getKeyOutputBuilder();
     Work currentWork = getWork();
     long byteLimit = operationalLimits.getMaxWorkItemCommitBytes();
     Windmill.WorkItemCommitRequest commitRequest = currentBuilder.build();
@@ -717,11 +761,30 @@ public class StreamingModeExecutionContext
       return;
     }
 
+    // If this is a multi-key work item, then we need to retry all of the individual work items
+    // without merging so that we can identify large commits to truncate.
+    // TODO: Can we request truncation without retrying if the first commit exceed the limits?
+    BoundedQueueExecutorWorkHandle handle = checkNotNull(budgetHandle);
+    List<Work> currentBatch = handle.getWorkBatch();
+    checkState(!currentBatch.isEmpty());
+    if (currentBatch.size() > 1) {
+      LOG.warn(
+          "Windmill Commit limit exceeded on a multi key bundle. Retrying without batching. Batch size: {}",
+          currentBatch.size());
+      for (Work w : currentBatch) {
+        w.setMultiKeyBatchingDisabled(true);
+      }
+      throw new MultiKeyCommitValidationException(
+          "Commit size validation failed for batch. Retrying individually.");
+    }
+
     KeyCommitTooLargeException e =
         KeyCommitTooLargeException.causedBy(
             systemName, byteLimit, commitRequest, key, hotKeyLoggingEnabled);
     failureTracker.trackFailure(systemName, currentWork.getWorkItem(), e);
     LOG.error("{}", e.toString());
+
+    invalidateCache();
 
     // Drop the current request in favor of a new, minimal one requesting truncation.
     // Messages, timers, counters, and other commit content will not be used by the service
@@ -730,11 +793,6 @@ public class StreamingModeExecutionContext
         buildWorkItemTruncationRequestBuilder(currentWork, estimatedCommitSize);
     currentBuilder.clear();
     currentBuilder.mergeFrom(truncationBuilder.build());
-
-    // TODO: throw and retry when truncation is not on a single key bundle.
-    checkState(
-        !multiKeyBundleOptions.multiKeyBundleEnabled(),
-        "Commit truncation not implemented for multikey bundles");
   }
 
   private Windmill.WorkItemCommitRequest.Builder buildWorkItemTruncationRequestBuilder(
@@ -743,21 +801,6 @@ public class StreamingModeExecutionContext
     outputBuilder.setExceedsMaxWorkItemCommitBytes(true);
     outputBuilder.setEstimatedWorkItemCommitBytes(estimatedCommitSize);
     return outputBuilder;
-  }
-
-  private final long computeSourceBytesProcessed(String sourceBytesCounterName) {
-    if (!(workExecutor instanceof DataflowMapTaskExecutor)) {
-      return 0L;
-    }
-    HashMap<String, ElementCounter> counters =
-        ((DataflowMapTaskExecutor) workExecutor)
-            .getReadOperation()
-            .receivers[0]
-            .getOutputCounters();
-
-    return Optional.ofNullable(counters.get(sourceBytesCounterName))
-        .map(counter -> ((OutputObjectAndByteCounter) counter).getByteCount().getAndReset())
-        .orElse(0L);
   }
 
   public boolean advance() throws CoderException {
@@ -773,13 +816,18 @@ public class StreamingModeExecutionContext
       throw new WorkItemCancelledException(activeWork.getWorkItem().getShardingKey());
     }
 
-    if (activeWork.getKeyGroup().equals(Work.KeyGroup.DEFAULT) || shouldStopBatching()) {
+    if (activeWork.getKeyGroup().equals(Work.KeyGroup.DEFAULT)
+        || activeWork.isMultiKeyBatchingDisabled()
+        || shouldStopBatching()) {
       return false;
     }
 
-    @Nullable
-    ExecutableWork additionalWork =
-        executor.pollWork(computationId, activeWork.getKeyGroup(), handle);
+    @Nullable ExecutableWork additionalWork =
+        executor.pollWork(
+            computationId,
+            activeWork.getKeyGroup(),
+            handle,
+            checkStateNotNull(onFailedWorkHandler));
     if (additionalWork != null) {
       flushStateInternal();
       Work newWork = additionalWork.work();
@@ -792,7 +840,6 @@ public class StreamingModeExecutionContext
   }
 
   private boolean shouldStopBatching() {
-    // TODO: stop batching if the previous work item requested truncation
     if (workItemsPolled >= multiKeyBundleOptions.maxKeyGroupBatchSize()) {
       return true;
     }
@@ -813,10 +860,8 @@ public class StreamingModeExecutionContext
     this.finishKeyCalled = false;
     this.computationKey = WindmillComputationKey.create(computationId, newWork.getShardedKey());
 
-    this.outputBuilder = createOutputBuilder(newWork);
-    this.outputBuilders.add(this.outputBuilder);
+    this.keyOutputBuilder = createOutputBuilder(newWork);
     newWork.setOnFailureListener(this.workBatchFailed);
-    this.executedWorks.add(newWork);
 
     logHotKeyIfDetected(newWork, this.key);
 
@@ -824,6 +869,7 @@ public class StreamingModeExecutionContext
         sideInputStateFetcherFactory.createSideInputStateFetcher(newWork::fetchSideInput);
     this.backlogBytes = UnboundedReader.BACKLOG_UNKNOWN;
     this.activeReader = null;
+    this.sourceBytesProcessed.set(0L);
 
     // Note: We do NOT clear sideInputCache here, allowing Key B to reuse warm side inputs!
 
@@ -843,28 +889,29 @@ public class StreamingModeExecutionContext
     }
   }
 
-  // Returns state bytes read during the bundle execution
-  public long getStateBytesRead() {
-    return stateBytesRead;
-  }
-
-  // Returns list of commit requests from the bundle
-  public List<Windmill.WorkItemCommitRequest> getWorkItemCommits() {
-    List<Windmill.WorkItemCommitRequest> commits = new ArrayList<>(outputBuilders.size());
-    for (Windmill.WorkItemCommitRequest.Builder builder : outputBuilders) {
-      commits.add(builder.build());
+  public void addBundleOutputMessages(Windmill.OutputMessageBundle outputBundle) {
+    if (this.bundleOutputMessages == null) {
+      this.bundleOutputMessages = new ArrayList<>();
     }
-    return commits;
+    this.bundleOutputMessages.add(outputBundle);
   }
 
-  // Returns list of Work that was executed in the bundle
-  public List<Work> getExecutedWorks() {
-    return executedWorks;
+  public void addBundlePubsubMessages(Windmill.PubSubMessageBundle pubsubBundle) {
+    if (this.bundlePubsubMessages == null) {
+      this.bundlePubsubMessages = new ArrayList<>();
+    }
+    this.bundlePubsubMessages.add(pubsubBundle);
   }
 
-  // Returns finalization callbacks recorded during the bundle execution
-  public Map<Long, Pair<Instant, Runnable>> getFinalizationCallbacks() {
-    return finalizationCallbacks;
+  private Map<Long, Pair<Instant, Runnable>> getOrCreateFinalizationCallbacks() {
+    if (this.finalizationCallbacks == null) {
+      this.finalizationCallbacks = new HashMap<>();
+    }
+    return this.finalizationCallbacks;
+  }
+
+  public boolean multiKeyBundleEnabled() {
+    return multiKeyBundleOptions.multiKeyBundleEnabled();
   }
 
   // Returns the current key being processed or null if an unkeyed stage.
@@ -900,8 +947,7 @@ public class StreamingModeExecutionContext
     return getWork().getWorkItem();
   }
 
-  @Nullable
-  String getStateFamily(NameContext nameContext) {
+  @Nullable String getStateFamily(NameContext nameContext) {
     return nameContext.userName() == null ? null : stateNameMap.get(nameContext.userName());
   }
 
@@ -1230,7 +1276,7 @@ public class StreamingModeExecutionContext
 
     public void flushState() {
       if (stateFamily != null) {
-        WorkItemCommitRequest.Builder builder = getOutputBuilder();
+        WorkItemCommitRequest.Builder builder = getKeyOutputBuilder();
         checkStateNotNull(stateInternals).persist(builder);
         checkStateNotNull(systemTimerInternals).persistTo(builder);
         checkStateNotNull(userTimerInternals).persistTo(builder);
@@ -1319,8 +1365,7 @@ public class StreamingModeExecutionContext
     }
 
     private boolean isTimerUnmodified(TimerData timerData) {
-      @Nullable
-      TimerData updatedTimer =
+      @Nullable TimerData updatedTimer =
           modifiedUserTimerKeys.get(
               WindmillTimerInternals.getTimerDataKey(timerData), timerData.getNamespace());
       return updatedTimer == null || updatedTimer.equals(timerData);
@@ -1446,7 +1491,7 @@ public class StreamingModeExecutionContext
               .setData(dataStream.toByteString())
               .setStateFamily(stateFamily);
 
-      getOutputBuilder().addGlobalDataUpdates(builder.build());
+      getKeyOutputBuilder().addGlobalDataUpdates(builder.build());
     }
 
     /** Fetch the given side input asynchronously and return true if it is present. */
@@ -1464,7 +1509,7 @@ public class StreamingModeExecutionContext
       String stateFamily = checkStateNotNull(this.stateFamily, "Tried to set global data request");
       sideInput =
           Windmill.GlobalDataRequest.newBuilder(sideInput).setStateFamily(stateFamily).build();
-      WorkItemCommitRequest.Builder builder = getOutputBuilder();
+      WorkItemCommitRequest.Builder builder = getKeyOutputBuilder();
       builder.addGlobalDataRequests(sideInput);
       builder.addGlobalDataIdRequests(sideInput.getDataId());
     }

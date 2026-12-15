@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.ProtoSchemaConverter;
 import com.google.cloud.bigquery.storage.v1.TableSchema;
+import com.google.common.base.Predicates;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
@@ -30,8 +31,8 @@ import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.joda.time.Instant;
 
 /** Storage API DynamicDestinations used when the input is a compiled protocol buffer. */
 class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends @NonNull Object>
@@ -39,7 +40,7 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
   private final DescriptorProtos.DescriptorProto descriptorProto;
   private final @Nullable BigQueryIO.TableRowFormatFunction<T> formatRecordOnFailureFunction;
 
-  @SuppressWarnings({"unchecked", "nullness"})
+  @SuppressWarnings("unchecked")
   StorageApiDynamicDestinationsProto(
       DynamicDestinations<T, DestinationT> inner,
       Class<T> protoClass,
@@ -47,11 +48,12 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
     super(inner);
     try {
       this.formatRecordOnFailureFunction = formatRecordOnFailureFunction;
+      // Method.invoke takes a null receiver for a static method; that is not expressible
+      // against the JDK's annotations.
+      @SuppressWarnings("nullness")
+      Object rawDescriptor = protoClass.getMethod("getDescriptor").invoke(null);
       this.descriptorProto =
-          fixNestedTypes(
-              (Descriptors.Descriptor)
-                  Preconditions.checkStateNotNull(protoClass.getMethod("getDescriptor"))
-                      .invoke(null));
+          fixNestedTypes((Descriptors.Descriptor) Preconditions.checkStateNotNull(rawDescriptor));
     } catch (IllegalAccessException | InvocationTargetException | NoSuchMethodException e) {
       throw new IllegalArgumentException(e);
     }
@@ -97,8 +99,7 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
     @Override
     public DescriptorProtos.DescriptorProto getDescriptor(boolean includeCdcColumns)
         throws Exception {
-      org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument(
-          !includeCdcColumns);
+      com.google.common.base.Preconditions.checkArgument(!includeCdcColumns);
       return descriptorProto;
     }
 
@@ -108,6 +109,16 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
       // NB: What makes this path efficient is that the storage API directly understands protos, so
       // we can forward
       // the through directly. This means that we don't currently support ignoreUnknownValues or
@@ -115,10 +126,11 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
       return StorageApiWritePayload.of(
           element.toByteArray(),
           null,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp,
+          null);
     }
 
-    @SuppressWarnings("nullness")
     @Override
     public TableRow toFailsafeTableRow(T element) {
       if (formatRecordOnFailureFunction != null) {
@@ -137,7 +149,8 @@ class StorageApiDynamicDestinationsProto<T extends Message, DestinationT extends
         }
       }
     }
-  };
+  }
+  ;
 
   private static DescriptorProtos.DescriptorProto fixNestedTypes(
       Descriptors.Descriptor descriptor) {

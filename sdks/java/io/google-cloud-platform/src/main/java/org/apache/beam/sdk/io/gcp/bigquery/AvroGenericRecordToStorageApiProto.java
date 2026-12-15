@@ -19,6 +19,11 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import com.google.cloud.bigquery.storage.v1.TableFieldSchema;
 import com.google.cloud.bigquery.storage.v1.TableSchema;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Functions;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Bytes;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
@@ -42,11 +47,6 @@ import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.sdk.extensions.avro.schemas.utils.AvroUtils.TypeWithNullability;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Functions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Bytes;
 
 /**
  * Utility methods for converting Avro {@link GenericRecord} objects to dynamic protocol message,
@@ -317,7 +317,6 @@ public class AvroGenericRecordToStorageApiProto {
     return builder.build();
   }
 
-  @SuppressWarnings("nullness")
   private static TableFieldSchema fieldDescriptorFromAvroField(org.apache.avro.Schema.Field field) {
     @Nullable Schema schema = field.schema();
 
@@ -360,12 +359,14 @@ public class AvroGenericRecordToStorageApiProto {
         if (valueType == null) {
           throw new RuntimeException("Unexpected null element type!");
         }
-        TableFieldSchema keyFieldSchema =
-            fieldDescriptorFromAvroField(
-                new Schema.Field("key", keyType, "key of the map entry", null));
-        TableFieldSchema valueFieldSchema =
-            fieldDescriptorFromAvroField(
-                new Schema.Field("value", valueType, "value of the map entry", null));
+        // The Avro Field constructor accepts a null default value, but Avro is not annotated.
+        @SuppressWarnings("nullness")
+        Schema.Field keyField = new Schema.Field("key", keyType, "key of the map entry", null);
+        @SuppressWarnings("nullness")
+        Schema.Field valueField =
+            new Schema.Field("value", valueType, "value of the map entry", null);
+        TableFieldSchema keyFieldSchema = fieldDescriptorFromAvroField(keyField);
+        TableFieldSchema valueFieldSchema = fieldDescriptorFromAvroField(valueField);
         builder =
             builder
                 .setType(TableFieldSchema.Type.STRUCT)
@@ -382,9 +383,10 @@ public class AvroGenericRecordToStorageApiProto {
         Preconditions.checkState(
             elementType.getType() != Schema.Type.UNION,
             "Multiple non-null union types are not supported.");
-        TableFieldSchema unionFieldSchema =
-            fieldDescriptorFromAvroField(
-                new Schema.Field(field.name(), elementType, field.doc(), null));
+        // The Avro Field constructor accepts a null default value, but Avro is not annotated.
+        @SuppressWarnings("nullness")
+        Schema.Field unionField = new Schema.Field(field.name(), elementType, field.doc(), null);
+        TableFieldSchema unionFieldSchema = fieldDescriptorFromAvroField(unionField);
         builder =
             builder
                 .setType(unionFieldSchema.getType())

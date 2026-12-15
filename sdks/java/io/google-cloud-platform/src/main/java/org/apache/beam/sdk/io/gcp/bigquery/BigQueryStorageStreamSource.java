@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.fromJsonString;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.toJsonString;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.FailedPreconditionException;
@@ -31,6 +31,8 @@ import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.cloud.bigquery.storage.v1.ReadStream;
 import com.google.cloud.bigquery.storage.v1.SplitReadStreamRequest;
 import com.google.cloud.bigquery.storage.v1.SplitReadStreamResponse;
+import com.google.common.base.Objects;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
@@ -52,8 +54,6 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 import org.slf4j.Logger;
@@ -77,7 +77,13 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
         toJsonString(Preconditions.checkArgumentNotNull(tableSchema, "tableSchema")),
         parseFn,
         outputCoder,
-        bqServices);
+        bqServices,
+        false);
+  }
+
+  public BigQueryStorageStreamSource<T> withFromQuery() {
+    return new BigQueryStorageStreamSource<>(
+        readSession, readStream, jsonTableSchema, parseFn, outputCoder, bqServices, true);
   }
 
   @Override
@@ -106,13 +112,13 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
    */
   public BigQueryStorageStreamSource<T> fromExisting(ReadStream newReadStream) {
     return new BigQueryStorageStreamSource<>(
-        readSession, newReadStream, jsonTableSchema, parseFn, outputCoder, bqServices);
+        readSession, newReadStream, jsonTableSchema, parseFn, outputCoder, bqServices, fromQuery);
   }
 
   public BigQueryStorageStreamSource<T> fromExisting(
       SerializableFunction<SchemaAndRecord, T> parseFn) {
     return new BigQueryStorageStreamSource<>(
-        readSession, readStream, jsonTableSchema, parseFn, outputCoder, bqServices);
+        readSession, readStream, jsonTableSchema, parseFn, outputCoder, bqServices, fromQuery);
   }
 
   private final ReadSession readSession;
@@ -121,6 +127,7 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
   private final SerializableFunction<SchemaAndRecord, T> parseFn;
   private final Coder<T> outputCoder;
   private final BigQueryServices bqServices;
+  private final boolean fromQuery;
 
   private BigQueryStorageStreamSource(
       ReadSession readSession,
@@ -128,13 +135,19 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
       String jsonTableSchema,
       SerializableFunction<SchemaAndRecord, T> parseFn,
       Coder<T> outputCoder,
-      BigQueryServices bqServices) {
+      BigQueryServices bqServices,
+      boolean fromQuery) {
     this.readSession = Preconditions.checkArgumentNotNull(readSession, "readSession");
     this.readStream = Preconditions.checkArgumentNotNull(readStream, "stream");
     this.jsonTableSchema = Preconditions.checkArgumentNotNull(jsonTableSchema, "jsonTableSchema");
     this.parseFn = Preconditions.checkArgumentNotNull(parseFn, "parseFn");
     this.outputCoder = Preconditions.checkArgumentNotNull(outputCoder, "outputCoder");
     this.bqServices = Preconditions.checkArgumentNotNull(bqServices, "bqServices");
+    this.fromQuery = fromQuery;
+  }
+
+  public boolean getFromQuery() {
+    return fromQuery;
   }
 
   @Override

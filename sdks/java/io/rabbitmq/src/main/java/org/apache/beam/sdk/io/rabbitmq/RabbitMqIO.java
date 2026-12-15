@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.rabbitmq;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
 import com.rabbitmq.client.Channel;
@@ -140,7 +140,7 @@ public class RabbitMqIO {
 
   private RabbitMqIO() {}
 
-  private static class ConnectionHandler {
+  private static final class ConnectionHandler {
 
     private final ConnectionFactory connectionFactory;
     private Connection connection;

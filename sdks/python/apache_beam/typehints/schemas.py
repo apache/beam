@@ -20,32 +20,38 @@
 Imposes a mapping between common Python types and Beam portable schemas
 (https://s.apache.org/beam-schemas)::
 
-  Python              Schema
-  np.int8     <-----> BYTE
-  np.int16    <-----> INT16
-  np.int32    <-----> INT32
-  np.int64    <-----> INT64
-  int         ------> INT64
-  np.float32  <-----> FLOAT
-  np.float64  <-----> DOUBLE
-  float       ------> DOUBLE
-  bool        <-----> BOOLEAN
-  str         <-----> STRING
-  bytes       <-----> BYTES
-  ByteString  ------> BYTES
-  Timestamp   <-----> LogicalType(urn="beam:logical_type:micros_instant:v1")
-  datetime.date <---> LogicalType(urn="beam:logical_type:date:v1")
-  Decimal     <-----> LogicalType(urn="beam:logical_type:fixed_decimal:v1")
-  Mapping     <-----> MapType
-  Sequence    <-----> ArrayType
-  NamedTuple  <-----> RowType
-  beam.Row    ------> RowType
+  Python                Schema
+  np.int8       <-----> BYTE
+  np.int16      <-----> INT16
+  np.int32      <-----> INT32
+  np.int64      <-----> INT64
+  int           ------> INT64
+  np.float32    <-----> FLOAT
+  np.float64    <-----> DOUBLE
+  float         ------> DOUBLE
+  bool          <-----> BOOLEAN
+  str           <-----> STRING
+  bytes         <-----> BYTES
+  Buffer        ------> BYTES
+  Timestamp     <-----> LogicalType(urn="beam:logical_type:micros_instant:v1")
+  DateTime      <-----> LogicalType(urn="beam:logical_type:datetime:v1")
+  datetime.date <-----> LogicalType(urn="beam:logical_type:date:v1")
+  datetime.time <-----> LogicalType(urn="beam:logical_type:time:v1")
+  Decimal       <-----> LogicalType(urn="beam:logical_type:fixed_decimal:v1")
+  tuple[T, ...] <-----> LogicalType(urn="beam:logical_type:var_tuple:v1")
+  tuple[T1, T2] <-----> LogicalType(urn="beam:logical_type:fixed_tuple:v1")
+  Mapping       <-----> MapType
+  Sequence      <-----> ArrayType
+  NamedTuple    <-----> RowType
+  beam.Row      ------> RowType
 
-One direction mapping of Python types from Beam portable schemas:
+One direction mapping of Python types from Beam portable schemas::
 
   bytes
     <------ LogicalType(urn="beam:logical_type:fixed_bytes:v1")
     <------ LogicalType(urn="beam:logical_type:var_bytes:v1")
+    <------ LogicalType(urn="beam:logical_type:geometry:v1")
+    <------ LogicalType(urn="beam:logical_type:geography:v1")
   str
     <------ LogicalType(urn="beam:logical_type:fixed_char:v1")
     <------ LogicalType(urn="beam:logical_type:var_char:v1")
@@ -68,20 +74,17 @@ any backwards-compatibility guarantee.
 # pytype: skip-file
 
 # ruff: noqa: UP006
+import dataclasses
 import datetime
 import decimal
 import logging
+from collections.abc import Iterable
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
-from typing import ByteString
-from typing import Dict
 from typing import Generic
-from typing import Iterable
-from typing import List
-from typing import Mapping
 from typing import NamedTuple
 from typing import Optional
-from typing import Sequence
-from typing import Tuple
 from typing import TypeVar
 from typing import Union
 
@@ -104,12 +107,21 @@ from apache_beam.typehints.schema_registry import SCHEMA_REGISTRY
 from apache_beam.typehints.schema_registry import SchemaTypeRegistry
 from apache_beam.utils import proto_utils
 from apache_beam.utils.python_callable import PythonCallableWithSource
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
+
+# Simplify to collections.abc implementation once Python 3.11 is deprecated.
+try:
+  from collections.abc import Buffer
+except ImportError:
+  from typing_extensions import Buffer
 
 PYTHON_ANY_URN = "beam:logical:pythonsdk_any:v1"
 _PYTHON_ANY_FIELD_TYPE_BYTE = "_pythonsdk_any_type_byte"
 _PYTHON_ANY_FIELD_PAYLOAD = "payload"
 _SCHEMA_OPTION_STATIC_ENCODING = "beam:option:row:static_encoding"
+FIXED_TUPLE_URN = "beam:logical_type:fixed_tuple:v1"
+VAR_TUPLE_URN = "beam:logical_type:var_tuple:v1"
 
 # Bi-directional mappings
 _PRIMITIVES = (
@@ -129,7 +141,7 @@ ATOMIC_TYPE_TO_PRIMITIVE = dict((atomic, typ) for typ, atomic in _PRIMITIVES)
 
 # One-way mappings
 PRIMITIVE_TO_ATOMIC_TYPE.update({
-    ByteString: schema_pb2.BYTES,
+    Buffer: schema_pb2.BYTES,
     # Allow users to specify a native int, and use INT64 as the cross-language
     # representation. Technically ints have unlimited precision, but RowCoder
     # should throw an error if it sees one with a bit width > 64 when encoding.
@@ -144,12 +156,12 @@ _SCHEMA_ID_CACHE = {}
 
 
 def named_fields_to_schema(
-    names_and_types: Union[Dict[str, type], Sequence[Tuple[str, type]]],
+    names_and_types: Union[dict[str, type], Sequence[tuple[str, type]]],
     schema_id: Optional[str] = None,
-    schema_options: Optional[Sequence[Tuple[str, Any]]] = None,
-    field_options: Optional[Dict[str, Sequence[Tuple[str, Any]]]] = None,
+    schema_options: Optional[Sequence[tuple[str, Any]]] = None,
+    field_options: Optional[dict[str, Sequence[tuple[str, Any]]]] = None,
     schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY,
-    field_descriptions: Optional[Dict[str, str]] = None,
+    field_descriptions: Optional[dict[str, str]] = None,
 ):
   schema_options = schema_options or []
   field_options = field_options or {}
@@ -195,7 +207,7 @@ def named_fields_to_schema(
 
 
 def named_fields_from_schema(
-    schema):  # (schema_pb2.Schema) -> typing.List[typing.Tuple[str, type]]
+    schema):  # (schema_pb2.Schema) -> list[typing.tuple[str, type]]
   return [(field.name, typing_from_runner_api(field.type))
           for field in schema.fields]
 
@@ -235,7 +247,7 @@ def value_from_runner_api(
 
 
 def option_to_runner_api(
-    option: Tuple[str, Any],
+    option: tuple[str, Any],
     schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY) -> schema_pb2.Option:
   return SchemaTranslation(
       schema_registry=schema_registry).option_to_runner_api(option)
@@ -243,7 +255,7 @@ def option_to_runner_api(
 
 def option_from_runner_api(
     option_proto: schema_pb2.Option,
-    schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY) -> Tuple[str, Any]:
+    schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY) -> tuple[str, Any]:
   return SchemaTranslation(
       schema_registry=schema_registry).option_from_runner_api(option_proto)
 
@@ -257,6 +269,14 @@ def schema_field(
       type=field_type if isinstance(field_type, schema_pb2.FieldType) else
       typing_to_runner_api(field_type),
       description=description)
+
+
+def _static_encoding_option_pb2() -> schema_pb2.Option:
+  return schema_pb2.Option(
+      name=_SCHEMA_OPTION_STATIC_ENCODING,
+      type=schema_pb2.FieldType(atomic_type=schema_pb2.BOOLEAN),
+      value=schema_pb2.FieldValue(
+          atomic_value=schema_pb2.AtomicTypeValue(boolean=True)))
 
 
 def _python_any_schema_pb2(has_repr):
@@ -276,15 +296,7 @@ def _python_any_schema_pb2(has_repr):
                         type=schema_pb2.FieldType(
                             atomic_type=schema_pb2.BYTES, nullable=False))
                 ],
-                options=[
-                    schema_pb2.Option(
-                        name=_SCHEMA_OPTION_STATIC_ENCODING,
-                        type=schema_pb2.FieldType(
-                            atomic_type=schema_pb2.BOOLEAN),
-                        value=schema_pb2.FieldValue(
-                            atomic_value=schema_pb2.AtomicTypeValue(
-                                boolean=True)))
-                ]))) if has_repr else None
+                options=[_static_encoding_option_pb2()]))) if has_repr else None
   else:
     representation = None
 
@@ -299,6 +311,12 @@ class SchemaTranslation(object):
     self.schema_registry = schema_registry
 
   def typing_to_runner_api(self, type_: type) -> schema_pb2.FieldType:
+    try:
+      if type_ in PRIMITIVE_TO_ATOMIC_TYPE:
+        return schema_pb2.FieldType(atomic_type=PRIMITIVE_TO_ATOMIC_TYPE[type_])
+    except TypeError:
+      pass
+
     if isinstance(type_, schema_pb2.Schema):
       return schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=type_))
 
@@ -374,7 +392,17 @@ class SchemaTranslation(object):
               element_type=schema_pb2.FieldType(
                   atomic_type=PRIMITIVE_TO_ATOMIC_TYPE[int])))
 
-    elif _safe_issubclass(type_, Sequence) and not _safe_issubclass(type_, str):
+    elif _safe_issubclass(type_, tuple) and not match_is_named_tuple(type_):
+      arg_types = _get_args(type_)
+      if len(arg_types) == 2 and arg_types[1] is Ellipsis:  # Tuple[typ, ...]
+        return self.typing_to_runner_api(VarTupleLogicalType(arg_types[0]))
+      elif len(arg_types) > 0:  # Tuple[typ1, typ2, ...]
+        return self.typing_to_runner_api(FixedTupleLogicalType(arg_types))
+      else:  # tuple of unknown type, just fallback to Any
+        return _python_any_schema_pb2(has_repr=True)
+
+    elif _safe_issubclass(
+        type_, Sequence) and not _safe_issubclass(type_, (str, tuple)):
       arg_types = _get_args(type_)
       if len(arg_types) > 0:
         element_type = self.typing_to_runner_api(arg_types[0])
@@ -386,7 +414,8 @@ class SchemaTranslation(object):
       return schema_pb2.FieldType(
           map_type=schema_pb2.MapType(key_type=key_type, value_type=value_type))
 
-    elif _safe_issubclass(type_, Iterable) and not _safe_issubclass(type_, str):
+    elif _safe_issubclass(
+        type_, Iterable) and not _safe_issubclass(type_, (str, tuple)):
       arg_types = _get_args(type_)
       if len(arg_types) > 0:
         element_type = self.typing_to_runner_api(arg_types[0])
@@ -397,7 +426,9 @@ class SchemaTranslation(object):
       return _python_any_schema_pb2(has_repr=False)
 
     try:
-      if LogicalType.is_known_logical_type(type_):
+      if isinstance(type_, LogicalType):
+        logical_type = type_
+      elif LogicalType.is_known_logical_type(type_):
         logical_type = type_
       else:
         logical_type = LogicalType.from_typing(type_)
@@ -515,21 +546,29 @@ class SchemaTranslation(object):
                   self.value_to_runner_api(element_type, element)
                   for element in value
               ]))
+    elif type_info == "row_type":
+      fields = typing_proto.row_type.schema.fields
+      return schema_pb2.FieldValue(
+          row_value=schema_pb2.Row(
+              values=[
+                  self.value_to_runner_api(field.type, field_value)
+                  for field, field_value in zip(fields, value)
+              ]))
     else:
       raise ValueError(
-          "Only atomic_type and array_type option values are currently "
+          "Only atomic_type, array_type and row_type values are currently "
           f"supported in Python. Got {value!r}, which maps to fieldtype "
           f"{typing_proto!r}.")
 
   def option_from_runner_api(
-      self, option_proto: schema_pb2.Option) -> Tuple[str, Any]:
+      self, option_proto: schema_pb2.Option) -> tuple[str, Any]:
     if not option_proto.HasField('type'):
       return option_proto.name, None
 
     value = self.value_from_runner_api(option_proto.type, option_proto.value)
     return option_proto.name, value
 
-  def option_to_runner_api(self, option: Tuple[str, Any]) -> schema_pb2.Option:
+  def option_to_runner_api(self, option: tuple[str, Any]) -> schema_pb2.Option:
     name, value = option
 
     if value is None:
@@ -648,7 +687,16 @@ class SchemaTranslation(object):
     if schema.id in self.schema_registry.by_id:
       user_type = self.schema_registry.by_id[schema.id][0]
     else:
-      user_type = NamedTuple(type_name, subfields)
+      if any(name.startswith('_') for name, _ in subfields):
+        # NamedTuple rejects field names with a leading underscore, like the
+        # CDC metadata column _change_type.
+        user_type = dataclasses.make_dataclass(
+            type_name,
+            subfields,
+            namespace={'_asdict': _dataclass_asdict},
+            frozen=True)
+      else:
+        user_type = NamedTuple(type_name, subfields)
 
       # Define a reduce function, otherwise these types can't be pickled
       # (See BEAM-9574)
@@ -665,9 +713,18 @@ class SchemaTranslation(object):
     return user_type
 
 
+def _dataclass_asdict(self):
+  # Matches NamedTuple._asdict, so code written for NamedTuple rows still works.
+  return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+
+
 def _named_tuple_reduce_method(serialized_schema):
   def __reduce__(self):
-    return _hydrate_namedtuple_instance, (serialized_schema, tuple(self))
+    if dataclasses.is_dataclass(self):
+      values = tuple(getattr(self, f.name) for f in dataclasses.fields(self))
+    else:
+      values = tuple(self)
+    return _hydrate_namedtuple_instance, (serialized_schema, values)
 
   return __reduce__
 
@@ -714,7 +771,7 @@ def schema_from_element_type(element_type: type) -> schema_pb2.Schema:
 
 
 def named_fields_from_element_type(
-    element_type: type) -> List[Tuple[str, type]]:
+    element_type: type) -> list[tuple[str, type]]:
   return named_fields_from_schema(schema_from_element_type(element_type))
 
 
@@ -910,6 +967,43 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
     raise NotImplementedError()
 
   @classmethod
+  def _from_runner_api(cls, logical_type_proto):
+    # type: (schema_pb2.LogicalType) -> LogicalType
+
+    """Construct an instance of this LogicalType implementation given a proto.
+    """
+    if not logical_type_proto.HasField(
+        "argument_type") or not logical_type_proto.HasField("argument"):
+      # logical type_proto without argument
+      return cls()
+    else:
+      argument_type = logical_type_proto.argument_type
+      args, kwargs = [], {}
+      try:
+        if argument_type.WhichOneof("type_info") == "row_type":
+          # Each field of a row argument is a keyword argument
+          kwargs = {
+              field.name: value_from_runner_api(field.type, value)
+              for field, value in zip(
+                  argument_type.row_type.schema.fields,
+                  logical_type_proto.argument.row_value.values)
+          }
+        else:
+          args = [
+              value_from_runner_api(argument_type, logical_type_proto.argument)
+          ]
+      except ValueError:
+        # TODO(https://github.com/apache/beam/issues/23373): Complete support
+        # for logical types that require arguments beyond atomic type.
+        # For now, skip arguments.
+        _LOGGER.warning(
+            'Logical type %s with argument is currently unsupported. '
+            'Argument values are omitted',
+            logical_type_proto.urn)
+        return cls()
+      return cls(*args, **kwargs)
+
+  @classmethod
   def from_runner_api(cls, logical_type_proto):
     # type: (schema_pb2.LogicalType) -> LogicalType
 
@@ -923,24 +1017,7 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
     if logical_type is None:
       raise ValueError(
           "No logical type registered for URN '%s'" % logical_type_proto.urn)
-    if not logical_type_proto.HasField(
-        "argument_type") or not logical_type_proto.HasField("argument"):
-      # logical type_proto without argument
-      return logical_type()
-    else:
-      try:
-        argument = value_from_runner_api(
-            logical_type_proto.argument_type, logical_type_proto.argument)
-      except ValueError:
-        # TODO(https://github.com/apache/beam/issues/23373): Complete support
-        # for logical types that require arguments beyond atomic type.
-        # For now, skip arguments.
-        _LOGGER.warning(
-            'Logical type %s with argument is currently unsupported. '
-            'Argument values are omitted',
-            logical_type_proto.urn)
-        return logical_type()
-      return logical_type(argument)
+    return logical_type._from_runner_api(logical_type_proto)
 
   @classmethod
   def is_known_logical_type(cls, logical_type):
@@ -1025,7 +1102,12 @@ class ParameterizedTimestamp(LogicalType[Timestamp,
   Timestamp to this logical type, re-register using
   :func:`~LogicalType.register_logical_type(ParameterizedTimestamp)`.
   """
-  def __init__(self, precision: int = Timestamp.MICROS_PRECISION) -> None:
+  def __init__(self, precision: Optional[int] = None) -> None:
+    if precision is None:
+      # A timestamp:v1 proto without its precision argument is malformed;
+      # decoding at a guessed precision would silently misscale subseconds.
+      raise ValueError(
+          'beam:logical_type:timestamp:v1 requires a precision argument.')
     # The argument arrives as np.int32 when decoded from a schema proto.
     precision = int(precision)
     if not 0 <= precision <= Timestamp.NANOS_PRECISION:
@@ -1077,7 +1159,8 @@ class ParameterizedTimestamp(LogicalType[Timestamp,
 
   @classmethod
   def _from_typing(cls, typ):
-    return cls()
+    # A bare Timestamp typehint has no precision; default to micros.
+    return cls(Timestamp.MICROS_PRECISION)
 
 
 @LogicalType._register_internal
@@ -1178,6 +1261,98 @@ class Date(NoArgumentLogicalType[datetime.date, np.int64]):
   def to_language_type(self, value):
     # type: (np.int64) -> datetime.date
     return self.EPOCH + datetime.timedelta(days=value)
+
+
+DateTimeRepresentation = NamedTuple(
+    'DateTimeRepresentation', [('Date', np.int64), ('Time', np.int64)])
+
+_NANOS_PER_DAY = 86400 * 10**9
+
+
+@LogicalType._register_internal
+class DateTimeLogicalType(LogicalType[DateTime,
+                                      DateTimeRepresentation,
+                                      np.int32]):
+  """Logical type for ``DateTime``, a date and wall-clock time with no zone.
+
+  ``Date`` counts days since 1970-01-01. ``Time`` counts nanoseconds since
+  midnight, whatever the precision.
+
+  The argument is an optional precision from 0 to 9. With one, a value with
+  finer digits is refused. Without one, like Java's ``SqlTypes.DATETIME``, every
+  digit is kept, and a value reads as nanos only if it has digits finer than a
+  microsecond.
+  """
+  def __init__(
+      self, precision: Optional[Union[int, np.integer, str]] = None) -> None:
+    self._precision: Optional[int] = None
+    # A STRING "" argument, or none, means no precision.
+    if precision is None or precision == '':
+      return
+    # The argument arrives as np.int32 when decoded from a schema proto.
+    if not isinstance(precision, (int, np.integer)):
+      raise ValueError(
+          'DateTime precision must be an integer, but was %r.' % (precision, ))
+    precision = int(precision)
+    if not 0 <= precision <= DateTime.NANOS_PRECISION:
+      raise ValueError(
+          'DateTime precision must be between 0 and %d (inclusive), '
+          'but was %d.' % (DateTime.NANOS_PRECISION, precision))
+    self._precision = precision
+
+  @classmethod
+  def urn(cls):
+    return common_urns.datetime.urn
+
+  @classmethod
+  def language_type(cls):
+    return DateTime
+
+  @classmethod
+  def representation_type(cls):
+    return DateTimeRepresentation
+
+  # An instance method, because the argument's type depends on whether there is
+  # a precision. Without one, it stays the unused STRING that Java always sent.
+  def argument_type(self):
+    return str if self._precision is None else np.int32
+
+  def argument(self):
+    return '' if self._precision is None else self._precision
+
+  @classmethod
+  def _from_typing(cls, typ):
+    return cls()
+
+  def to_representation_type(self, value: DateTime) -> DateTimeRepresentation:
+    if not isinstance(value, DateTime):
+      raise TypeError(
+          'Expected a DateTime, but got %r. Use DateTime.from_datetime to '
+          'convert a datetime.datetime.' % (value, ))
+    if self._precision is not None:
+      value = value.to_precision(self._precision)
+    return DateTimeRepresentation(
+        value.epoch_day(),
+        value.to_precision(DateTime.NANOS_PRECISION).time_of_day())
+
+  def to_language_type(self, value) -> DateTime:
+    nanos = int(value.Time)
+    if not 0 <= nanos < _NANOS_PER_DAY:
+      raise ValueError(
+          'Invalid Time %d for DateTime: it must count nanoseconds within a '
+          'day.' % nanos)
+    precision = self._precision
+    if precision is None:
+      # Micros hold the value unless it has finer digits.
+      precision = DateTime.MICROS_PRECISION
+      if nanos % 1000:
+        precision = DateTime.NANOS_PRECISION
+    scale = 10**(DateTime.NANOS_PRECISION - precision)
+    if nanos % scale:
+      raise ValueError(
+          'Invalid Time %d for DateTime with precision %d.' %
+          (nanos, precision))
+    return DateTime(int(value.Date), nanos // scale, precision)
 
 
 @LogicalType._register_internal
@@ -1417,6 +1592,95 @@ class VariableString(PassThroughLogicalType[str, np.int32]):
     return self.max_length
 
 
+@LogicalType._register_internal
+class Geometry(PassThroughLogicalType[bytes, str]):
+  """A geometry, like a point or a polygon, as ISO well-known binary (WKB).
+
+  The argument is the coordinate reference system (CRS). Edges are straight
+  lines in the CRS's coordinates.
+  """
+  def __init__(self, crs: str = 'OGC:CRS84'):
+    if not crs:
+      raise ValueError("A geometry's CRS can't be None or empty.")
+    self.crs = crs
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.crs == other.crs
+
+  def __hash__(self):
+    return hash((type(self), self.crs))
+
+  def __repr__(self):
+    return f'Geometry({self.crs!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geometry.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return str
+
+  def argument(self):
+    return self.crs
+
+
+GeographyArgumentRepresentation = NamedTuple(
+    'GeographyArgumentRepresentation', [('crs', str), ('algorithm', str)])
+
+
+@LogicalType._register_internal
+class Geography(PassThroughLogicalType[bytes, GeographyArgumentRepresentation]):
+  """A geography, like a point or a polygon on the Earth, as ISO WKB.
+
+  The arguments are the coordinate reference system (CRS) and the edge
+  algorithm. The algorithm says how to draw the edge between two points:
+  'spherical' (the default), 'vincenty', 'thomas', 'andoyer' or 'karney'.
+  These are the edge interpolation algorithms from the Parquet spec, which
+  Iceberg also uses:
+  https://github.com/apache/parquet-format/blob/master/Geospatial.md#edge-interpolation-algorithm
+  """
+  _ALGORITHMS = ('spherical', 'vincenty', 'thomas', 'andoyer', 'karney')
+
+  def __init__(self, crs: str = 'OGC:CRS84', algorithm: str = 'spherical'):
+    if not crs:
+      raise ValueError("A geography's CRS can't be None or empty.")
+    if algorithm is None or algorithm.lower() not in self._ALGORITHMS:
+      raise ValueError(
+          f'Unknown edge algorithm {algorithm!r}, expected one of '
+          f'{self._ALGORITHMS}')
+    self.crs = crs
+    self.algorithm = algorithm.lower()
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.argument() == other.argument()
+
+  def __hash__(self):
+    return hash((type(self), self.argument()))
+
+  def __repr__(self):
+    return f'Geography({self.crs!r}, {self.algorithm!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geography.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return GeographyArgumentRepresentation
+
+  def argument(self):
+    return GeographyArgumentRepresentation(self.crs, self.algorithm)
+
+
 # TODO: A temporary fix for missing jdbc logical types.
 # See the discussion in https://github.com/apache/beam/issues/35738 for
 # more detail.
@@ -1488,9 +1752,7 @@ class JdbcTimeType(LogicalType[datetime.time, MillisInstant, str]):
   def to_representation_type(self, value: datetime.time) -> Timestamp:
     return Timestamp.from_utc_datetime(
         datetime.datetime.combine(
-            datetime.datetime.utcfromtimestamp(0),
-            value,
-            tzinfo=datetime.timezone.utc))
+            datetime.datetime(1970, 1, 1), value, tzinfo=datetime.timezone.utc))
 
   def to_language_type(self, value: Timestamp) -> datetime.time:
     return value.to_utc_datetime().time()
@@ -1504,4 +1766,93 @@ class JdbcTimeType(LogicalType[datetime.time, MillisInstant, str]):
 
   @classmethod
   def _from_typing(cls, typ):
+    return cls()
+
+
+_TUPLE_NAMEDTUPLE_CACHE: dict[int, type] = {}
+
+
+def _get_tuple_namedtuple(n: int) -> type:
+  cls = _TUPLE_NAMEDTUPLE_CACHE.get(n)
+  if cls is None:
+    cls = NamedTuple(f"_FixedTuple{n}", [(f"f{i}", object) for i in range(n)])
+    _TUPLE_NAMEDTUPLE_CACHE[n] = cls
+  return cls
+
+
+@LogicalType._register_internal
+class FixedTupleLogicalType(NoArgumentLogicalType[tuple, Any]):
+  """Logical type representing fixed-length Python tuples backed by a Row."""
+  def __init__(self, tuple_types: Sequence[type] = ()):
+    self._tuple_types = tuple(tuple_types)
+    self._namedtuple_cls = _get_tuple_namedtuple(len(self._tuple_types))
+
+  @classmethod
+  def urn(cls):
+    return FIXED_TUPLE_URN
+
+  def language_type(self=None):
+    if self is None or not self._tuple_types:
+      return tuple
+    return tuple[self._tuple_types]
+
+  def representation_type(self):
+    if not self._tuple_types:
+      from apache_beam.pvalue import Row
+      return Row
+    fields = [(f"f{i}", t) for i, t in enumerate(self._tuple_types)]
+    options = []
+    st = SchemaTranslation(schema_registry=SCHEMA_REGISTRY)
+    if not any(st.typing_to_runner_api(t).nullable for t in self._tuple_types):
+      options.append((_SCHEMA_OPTION_STATIC_ENCODING, True))
+    return row_type.RowTypeConstraint.from_fields(
+        fields, schema_options=options)
+
+  def to_representation_type(self, value):
+    if len(value) != len(self._tuple_types):
+      raise ValueError(
+          f"Tuple length mismatch: expected {len(self._tuple_types)}, "
+          f"got {len(value)}")
+    return self._namedtuple_cls(*value)
+
+  def to_language_type(self, value):
+    return tuple(value)
+
+  @classmethod
+  def _from_runner_api(cls, logical_type_proto):
+    if logical_type_proto.HasField("representation"):
+      row_schema = logical_type_proto.representation.row_type.schema
+      return cls([typing_from_runner_api(f.type) for f in row_schema.fields])
+    return cls()
+
+
+@LogicalType._register_internal
+class VarTupleLogicalType(NoArgumentLogicalType[tuple, Sequence]):
+  """Logical type representing variable-length Python tuples backed by an Array."""
+  def __init__(self, elem_type: type = object):
+    self._elem_type = elem_type
+
+  @classmethod
+  def urn(cls):
+    return VAR_TUPLE_URN
+
+  def language_type(self=None):
+    if self is None or self._elem_type is object:
+      return tuple
+    return tuple[self._elem_type, ...]
+
+  def representation_type(self):
+    return Sequence[self._elem_type]
+
+  def to_representation_type(self, value):
+    return value
+
+  def to_language_type(self, value):
+    return tuple(value)
+
+  @classmethod
+  def _from_runner_api(cls, logical_type_proto):
+    if logical_type_proto.HasField("representation"):
+      elem_type = logical_type_proto.representation.array_type.element_type
+      return cls(typing_from_runner_api(elem_type))
     return cls()

@@ -20,20 +20,21 @@ package org.apache.beam.sdk.io.googleads;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.when;
 
-import com.google.ads.googleads.v23.errors.AuthenticationErrorEnum.AuthenticationError;
-import com.google.ads.googleads.v23.errors.ErrorCode;
-import com.google.ads.googleads.v23.errors.ErrorDetails;
-import com.google.ads.googleads.v23.errors.GoogleAdsError;
-import com.google.ads.googleads.v23.errors.GoogleAdsException;
-import com.google.ads.googleads.v23.errors.GoogleAdsFailure;
-import com.google.ads.googleads.v23.errors.InternalErrorEnum.InternalError;
-import com.google.ads.googleads.v23.errors.QuotaErrorDetails;
-import com.google.ads.googleads.v23.errors.QuotaErrorEnum.QuotaError;
-import com.google.ads.googleads.v23.services.GoogleAdsRow;
-import com.google.ads.googleads.v23.services.SearchGoogleAdsStreamRequest;
-import com.google.ads.googleads.v23.services.SearchGoogleAdsStreamResponse;
+import com.google.ads.googleads.v26.errors.AuthenticationErrorEnum.AuthenticationError;
+import com.google.ads.googleads.v26.errors.ErrorCode;
+import com.google.ads.googleads.v26.errors.ErrorDetails;
+import com.google.ads.googleads.v26.errors.GoogleAdsError;
+import com.google.ads.googleads.v26.errors.GoogleAdsException;
+import com.google.ads.googleads.v26.errors.GoogleAdsFailure;
+import com.google.ads.googleads.v26.errors.InternalErrorEnum.InternalError;
+import com.google.ads.googleads.v26.errors.QuotaErrorDetails;
+import com.google.ads.googleads.v26.errors.QuotaErrorEnum.QuotaError;
+import com.google.ads.googleads.v26.services.GoogleAdsRow;
+import com.google.ads.googleads.v26.services.SearchGoogleAdsStreamRequest;
+import com.google.ads.googleads.v26.services.SearchGoogleAdsStreamResponse;
 import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.rpc.ApiException;
+import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Duration;
 import io.grpc.Metadata;
 import io.grpc.Status.Code;
@@ -49,7 +50,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
@@ -294,15 +294,15 @@ public class GoogleAdsIOTest {
     public void init() {
       GoogleAdsOptions options = pipeline.getOptions().as(GoogleAdsOptions.class);
       options.setGoogleAdsCredentialFactoryClass(NoopCredentialFactory.class);
-      synchronized (GoogleAdsV23.ReadAll.ReadAllFn.class) {
-        GoogleAdsV23.ReadAll.ReadAllFn.sleeper = (long millis) -> {};
+      synchronized (GoogleAdsV26.ReadAll.ReadAllFn.class) {
+        GoogleAdsV26.ReadAll.ReadAllFn.sleeper = (long millis) -> {};
       }
     }
 
     @Test
     @Category(NeedsRunner.class)
     public void testRead() {
-      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V23
+      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V26
               .searchStreamCallable()
               .call(any(SearchGoogleAdsStreamRequest.class))
               .iterator())
@@ -331,7 +331,7 @@ public class GoogleAdsIOTest {
     @Test
     @Category(NeedsRunner.class)
     public void testReadWithFailureFromMaxRetriesExceeded() throws Exception {
-      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V23
+      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V26
               .searchStreamCallable()
               .call(any(SearchGoogleAdsStreamRequest.class)))
           .thenThrow(
@@ -370,7 +370,7 @@ public class GoogleAdsIOTest {
     @Test
     @Category(NeedsRunner.class)
     public void testReadWithFailureFromNonRetryableError() throws Exception {
-      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V23
+      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V26
               .searchStreamCallable()
               .call(any(SearchGoogleAdsStreamRequest.class)))
           .thenThrow(
@@ -403,7 +403,7 @@ public class GoogleAdsIOTest {
               pipeline::run);
       Assert.assertEquals(IOException.class, exception.getCause().getClass());
       Assert.assertEquals(
-          "com.google.ads.googleads.v23.errors.GoogleAdsException: errors {\n"
+          "com.google.ads.googleads.v26.errors.GoogleAdsException: errors {\n"
               + "  error_code {\n"
               + "    authentication_error: OAUTH_TOKEN_REVOKED\n"
               + "  }\n"
@@ -414,7 +414,7 @@ public class GoogleAdsIOTest {
     @Test
     @Category(NeedsRunner.class)
     public void testReadWithRecoveryFromInternalError() throws Exception {
-      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V23
+      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V26
               .searchStreamCallable()
               .call(any(SearchGoogleAdsStreamRequest.class))
               .iterator())
@@ -465,7 +465,7 @@ public class GoogleAdsIOTest {
     @Test
     @Category(NeedsRunner.class)
     public void testReadWithRecoveryFromQuotaErrorWithRetryDelay() throws Exception {
-      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V23
+      when(MockGoogleAdsClientFactory.GOOGLE_ADS_SERVICE_STUB_V26
               .searchStreamCallable()
               .call(any(SearchGoogleAdsStreamRequest.class))
               .iterator())

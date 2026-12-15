@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.gcp.spanner.changestreams.mapper;
 import com.google.cloud.Timestamp;
 import com.google.cloud.spanner.Dialect;
 import com.google.cloud.spanner.Struct;
+import com.google.common.collect.Sets;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Value;
 import com.google.protobuf.util.JsonFormat;
@@ -50,7 +51,6 @@ import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.PartitionMetadata;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.PartitionStartRecord;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.TypeCode;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.ValueCaptureType;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 
 /**
  * This class is responsible for transforming a {@link Struct} to a {@link List} of {@link
@@ -563,11 +563,17 @@ public class ChangeStreamRecordMapper {
             .orElseThrow(IllegalArgumentException::new)
             .getStringValue(),
         Optional.ofNullable(valueMap.get(COLUMN_TYPES_COLUMN))
-            .orElseThrow(IllegalArgumentException::new).getListValue().getValuesList().stream()
+            .orElseThrow(IllegalArgumentException::new)
+            .getListValue()
+            .getValuesList()
+            .stream()
             .map(this::columnTypeJsonFrom)
             .collect(Collectors.toList()),
-        Optional.ofNullable(valueMap.get(MODS_COLUMN)).orElseThrow(IllegalArgumentException::new)
-            .getListValue().getValuesList().stream()
+        Optional.ofNullable(valueMap.get(MODS_COLUMN))
+            .orElseThrow(IllegalArgumentException::new)
+            .getListValue()
+            .getValuesList()
+            .stream()
             .map(this::modJsonFrom)
             .collect(Collectors.toList()),
         modTypeFrom(
@@ -651,7 +657,10 @@ public class ChangeStreamRecordMapper {
             .orElseThrow(IllegalArgumentException::new)
             .getStringValue(),
         Optional.ofNullable(valueMap.get(CHILD_PARTITIONS_COLUMN))
-            .orElseThrow(IllegalArgumentException::new).getListValue().getValuesList().stream()
+            .orElseThrow(IllegalArgumentException::new)
+            .getListValue()
+            .getValuesList()
+            .stream()
             .map(value -> childPartitionJsonFrom(partition.getPartitionToken(), value))
             .collect(Collectors.toList()),
         changeStreamRecordMetadataFrom(

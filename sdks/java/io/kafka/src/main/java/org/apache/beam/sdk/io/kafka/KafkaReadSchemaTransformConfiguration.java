@@ -17,10 +17,11 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableSet;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -29,7 +30,6 @@ import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldDescription;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 
 /**
  * Configuration for reading from a Kafka topic.
@@ -42,11 +42,11 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 @AutoValue
 public abstract class KafkaReadSchemaTransformConfiguration {
 
-  public static final Set<String> VALID_START_OFFSET_VALUES = Sets.newHashSet("earliest", "latest");
+  public static final Set<String> VALID_START_OFFSET_VALUES = ImmutableSet.of("earliest", "latest");
 
   public static final String VALID_FORMATS_STR = "RAW,STRING,AVRO,JSON,PROTO";
   public static final Set<String> VALID_DATA_FORMATS =
-      Sets.newHashSet(VALID_FORMATS_STR.split(","));
+      ImmutableSet.copyOf(VALID_FORMATS_STR.split(","));
 
   public void validate() {
     final String startOffset = this.getAutoOffsetResetConfig();
@@ -198,6 +198,21 @@ public abstract class KafkaReadSchemaTransformConfiguration {
   @Nullable
   public abstract Boolean getRedistributeByRecordKey();
 
+  @SchemaFieldDescription(
+      "Whether to use Google Application Default Credentials (ADC) for authenticating with a "
+          + "Google Managed Kafka cluster.")
+  @SchemaFieldNumber("17")
+  @Nullable
+  public abstract Boolean getWithGcpAdc();
+
+  @SchemaFieldDescription(
+      "The number of partitions to read from the Kafka topic. If specified, partitions"
+          + " 0 to numPartitions-1 will be assigned statically without querying Kafka at pipeline"
+          + " construction time.")
+  @SchemaFieldNumber("18")
+  @Nullable
+  public abstract Integer getNumPartitions();
+
   /** Builder for the {@link KafkaReadSchemaTransformConfiguration}. */
   @AutoValue.Builder
   public abstract static class Builder {
@@ -237,6 +252,10 @@ public abstract class KafkaReadSchemaTransformConfiguration {
     public abstract Builder setOffsetDeduplication(Boolean offsetDeduplication);
 
     public abstract Builder setRedistributeByRecordKey(Boolean redistributeByRecordKey);
+
+    public abstract Builder setWithGcpAdc(Boolean withGcpAdc);
+
+    public abstract Builder setNumPartitions(Integer numPartitions);
 
     /** Builds a {@link KafkaReadSchemaTransformConfiguration} instance. */
     public abstract KafkaReadSchemaTransformConfiguration build();

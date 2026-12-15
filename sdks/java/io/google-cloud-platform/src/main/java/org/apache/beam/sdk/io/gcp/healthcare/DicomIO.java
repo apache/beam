@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.healthcare;
 
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Map;
@@ -31,7 +32,6 @@ import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 /**
  * The DicomIO connectors allows Beam pipelines to make calls to the Dicom API of the Google Cloud
@@ -73,6 +73,7 @@ public class DicomIO {
 
     /** TupleTag for the main output. */
     public static final TupleTag<String> METADATA = new TupleTag<String>() {};
+
     /** TupleTag for any error response. */
     public static final TupleTag<String> ERROR_MESSAGE = new TupleTag<String>() {};
 

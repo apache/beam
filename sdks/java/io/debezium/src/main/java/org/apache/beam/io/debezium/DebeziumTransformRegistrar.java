@@ -18,6 +18,7 @@
 package org.apache.beam.io.debezium;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +27,6 @@ import org.apache.beam.sdk.transforms.ExternalTransformBuilder;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Exposes {@link DebeziumIO.Read} as an external transform for cross-language usage. */
@@ -81,6 +81,7 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
       private @Nullable Long maxTimeToRun;
       private @Nullable List<String> startOffset;
       private @Nullable String offsetStoragePath;
+      private @Nullable Boolean fullMetadata;
 
       public void setConnectionProperties(@Nullable List<String> connectionProperties) {
         this.connectionProperties = connectionProperties;
@@ -100,6 +101,10 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
 
       public void setOffsetStoragePath(@Nullable String offsetStoragePath) {
         this.offsetStoragePath = offsetStoragePath;
+      }
+
+      public void setFullMetadata(@Nullable Boolean fullMetadata) {
+        this.fullMetadata = fullMetadata;
       }
     }
 
@@ -159,6 +164,10 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
         readTransform =
             readTransform.withOffsetRetainer(
                 FileSystemOffsetRetainer.of(configuration.offsetStoragePath));
+      }
+
+      if (Boolean.TRUE.equals(configuration.fullMetadata)) {
+        readTransform = readTransform.withFullMetadata(true);
       }
 
       return readTransform;

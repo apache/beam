@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.client.util.BackOff;
 import com.google.api.client.util.BackOffUtils;
@@ -26,6 +26,8 @@ import com.google.api.services.bigquery.model.Table;
 import com.google.api.services.bigquery.model.TableConstraints;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableSchema;
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.ImmutableList;
 import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.util.List;
@@ -46,8 +48,6 @@ import org.apache.beam.sdk.util.FluentBackoff;
 import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.slf4j.Logger;
@@ -73,12 +73,16 @@ class DynamicDestinationsHelpers {
     }
 
     static <T> ConstantTableDestinations<T> fromTableSpec(
-        ValueProvider<String> tableSpec, String tableDescription, boolean clusteringEnabled) {
+        ValueProvider<String> tableSpec,
+        @Nullable String tableDescription,
+        boolean clusteringEnabled) {
       return new ConstantTableDestinations<>(tableSpec, tableDescription, clusteringEnabled);
     }
 
     static <T> ConstantTableDestinations<T> fromJsonTableRef(
-        ValueProvider<String> jsonTableRef, String tableDescription, boolean clusteringEnabled) {
+        ValueProvider<String> jsonTableRef,
+        @Nullable String tableDescription,
+        boolean clusteringEnabled) {
       return new ConstantTableDestinations<>(
           NestedValueProvider.of(jsonTableRef, new JsonTableRefToTableSpec()),
           tableDescription,
@@ -216,6 +220,19 @@ class DynamicDestinationsHelpers {
     }
 
     @Override
+    void setSideInputAccessorFromOnTimerContext(DoFn<?, ?>.OnTimerContext context) {
+      super.setSideInputAccessorFromOnTimerContext(context);
+      inner.setSideInputAccessorFromOnTimerContext(context);
+    }
+
+    @Override
+    void setSideInputAccessorFromOnWindowExpirationContext(
+        DoFn<?, ?>.OnWindowExpirationContext context) {
+      super.setSideInputAccessorFromOnWindowExpirationContext(context);
+      inner.setSideInputAccessorFromOnWindowExpirationContext(context);
+    }
+
+    @Override
     public String toString() {
       return MoreObjects.toStringHelper(this).add("inner", inner).toString();
     }
@@ -286,8 +303,8 @@ class DynamicDestinationsHelpers {
 
     ConstantTimePartitioningClusteringDestinations(
         DynamicDestinations<T, TableDestination> inner,
-        ValueProvider<String> jsonTimePartitioning,
-        ValueProvider<String> jsonClustering) {
+        @Nullable ValueProvider<String> jsonTimePartitioning,
+        @Nullable ValueProvider<String> jsonClustering) {
       super(inner);
 
       checkArgument(

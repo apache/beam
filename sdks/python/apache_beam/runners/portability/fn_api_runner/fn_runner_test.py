@@ -207,6 +207,56 @@ class FnApiRunnerTest(unittest.TestCase):
 
         assert_that(res, equal_to([9, 15, 21]))
 
+  @pytest.mark.uses_pyarrow
+  def test_batch_rebatch_pardos_into_multi_column_batches(self):
+    # Rebatching passes the producer's exploded elements to the consumer's
+    # batch converter, which may read them more than once: the pyarrow Table
+    # converter reads them once per column.
+    import pyarrow as pa
+
+    from apache_beam.typehints.row_type import RowTypeConstraint
+
+    class ListBatchDoFn(beam.DoFn):
+      def process_batch(self, batch, *unused_args, **unused_kwargs):
+        assert isinstance(batch, list)
+        yield batch
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+      def get_input_batch_type(self, input_element_type):
+        return list[input_element_type]
+
+      def get_output_batch_type(self, input_element_type):
+        return list[input_element_type]
+
+    class TableBatchDoFn(beam.DoFn):
+      def process_batch(self, batch, *unused_args, **unused_kwargs):
+        assert isinstance(batch, pa.Table)
+        yield batch
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+      def get_input_batch_type(self, input_element_type):
+        return pa.Table
+
+      def get_output_batch_type(self, input_element_type):
+        return pa.Table
+
+    row_type = RowTypeConstraint.from_fields([('id', int), ('name', str)])
+    with self.create_pipeline() as p:
+      res = (
+          p
+          | beam.Create([
+              beam.Row(id=1, name='Ada'), beam.Row(id=2, name='Grace')
+          ]).with_output_types(row_type)
+          | beam.ParDo(ListBatchDoFn())
+          | beam.ParDo(TableBatchDoFn())
+          | beam.Map(lambda row: (row.id, row.name)))
+
+      assert_that(res, equal_to([(1, 'Ada'), (2, 'Grace')]))
+
   def test_batch_pardo_fusion_break(self):
     class NormalizeDoFn(beam.DoFn):
       @no_type_check
@@ -268,6 +318,29 @@ class FnApiRunnerTest(unittest.TestCase):
           | beam.ParDo(ConsumeParamsDoFn()))
 
       assert_that(res, equal_to([0, 1, 0, 3, 0, 5, 0, 7, 0, 9]))
+
+  def test_batch_pardo_default_element(self):
+    class ProcessDefaults(beam.DoFn):
+      @no_type_check
+      def process_batch(
+          self,
+          batch: np.ndarray = None,
+          ts=beam.DoFn.TimestampParam,
+          side_input=3) -> Iterator[np.ndarray]:
+        yield batch * (ts.seconds() + side_input)
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+    with self.create_pipeline() as p:
+      result = (
+          p
+          | beam.Create(np.array([1, 2, 3], dtype=np.int64)).with_output_types(
+              np.int64)
+          | beam.Map(lambda value: window.TimestampedValue(value, 123)).
+          with_output_types(np.int64)
+          | beam.ParDo(ProcessDefaults(), 2))
+      assert_that(result, equal_to([125, 250, 375]))
 
   def test_batch_pardo_window_param(self):
     class PerWindowDoFn(beam.DoFn):
@@ -2373,6 +2446,91 @@ class FnApiRunnerSplitTest(unittest.TestCase):
         assert_that(flat, equal_to(expected))
         if expected_groups:
           assert_that(grouped, equal_to(expected_groups), label='CheckGrouped')
+
+  def run_window_observing_sdf_split_pipeline(
+      self, split_manager, elements, element_counter):
+    class WindowObservingProvider(beam.transforms.core.RestrictionProvider):
+      def initial_restriction(self, element):
+        return restriction_trackers.OffsetRange(0, element)
+
+      def create_tracker(self, restriction):
+        return restriction_trackers.OffsetRestrictionTracker(restriction)
+
+      def split(self, element, restriction):
+        # Keep the full restriction with all windows so runtime splitting
+        # exercises multi-window splitting.
+        return [restriction]
+
+      def restriction_size(self, element, restriction):
+        return element * restriction.size()
+
+      def is_bounded(self):
+        return True
+
+    class WindowObservingSdf(beam.DoFn):
+      def process(
+          self,
+          element,
+          w=beam.DoFn.WindowParam,
+          restriction_tracker=beam.DoFn.RestrictionParam(
+              WindowObservingProvider())):
+        cur = restriction_tracker.current_restriction().start
+        window_bounds = (int(w.start), int(w.end))
+        while restriction_tracker.try_claim(cur):
+          yield (element, cur, window_bounds)
+          element_counter.increment()
+          cur += 1
+
+    expected = [(e, k, w_bounds) for e in elements for k in range(e)
+                for w_bounds in ((0, 3), (1, 4), (2, 5))]
+
+    with fn_runner.split_manager('SDF', split_manager):
+      with self.create_pipeline() as p:
+        res = (
+            p
+            | beam.Create(elements, reshuffle=False)
+            | beam.Map(lambda e: window.TimestampedValue(e, 2))
+            | 'WindowSliding' >> beam.WindowInto(window.SlidingWindows(3, 1))
+            | 'SDF' >> beam.ParDo(WindowObservingSdf())
+            | 'WindowGlobal' >> beam.WindowInto(window.GlobalWindows()))
+        assert_that(res, equal_to(expected))
+
+  def test_window_observing_sdf_split_first_window(self):
+    element_counter = ElementCounter()
+    is_first_bundle = True
+
+    def split_manager(num_elements):
+      nonlocal is_first_bundle
+      if is_first_bundle and num_elements > 0:
+        is_first_bundle = False
+        breakpoint = element_counter.set_breakpoint(1)
+        yield
+        breakpoint.wait()
+        split_result = yield 0.5
+        self.assertTrue(split_result.residual_roots)
+        breakpoint.clear()
+
+    self.run_window_observing_sdf_split_pipeline(
+        split_manager, [4], element_counter)
+
+  def test_window_observing_sdf_split_second_window(self):
+    element_counter = ElementCounter()
+    is_first_bundle = True
+
+    def split_manager(num_elements):
+      nonlocal is_first_bundle
+      if is_first_bundle and num_elements > 0:
+        is_first_bundle = False
+        # Element 4 claims offsets 0..3 in window 0, so count 5 is in window 1.
+        breakpoint = element_counter.set_breakpoint(5)
+        yield
+        breakpoint.wait()
+        split_result = yield 0.5
+        self.assertTrue(split_result.residual_roots)
+        breakpoint.clear()
+
+    self.run_window_observing_sdf_split_pipeline(
+        split_manager, [4], element_counter)
 
   def test_time_based_split_manager(self):
 
