@@ -31,13 +31,14 @@ import org.apache.beam.sdk.values.PCollectionList;
  * <p>Each emitted {@link FileInfo} takes its reachable flag from the snapshot it was reached from,
  * except that a manifest reached from both reachable and candidate snapshots is read once, as
  * reachable. The output is meant to be compared with {@link SetDifference}: files reached only from
- * candidate snapshots can be deleted. It may contain the same location more than once; {@link
- * SetDifference} removes duplicates.
+ * candidate snapshots can be deleted. It may contain the same location more than once, including as
+ * both reachable and candidate; {@link SetDifference} resolves those.
  *
  * <p>This is the walk that the table maintenance operations share. An operation's planning step
  * describes the snapshots to walk with {@link SnapshotDescriptor#describe}: for snapshot
  * expiration, the retained snapshots as reachable and the expired snapshots as candidates; for
- * orphan-file cleanup, every snapshot as reachable.
+ * orphan-file cleanup, every snapshot as reachable. Orphan-file cleanup also adds reachable files
+ * that no snapshot reaches, such as previous table metadata files, alongside this output.
  */
 class WalkSnapshots extends PTransform<PCollection<SnapshotDescriptor>, PCollection<FileInfo>> {
 

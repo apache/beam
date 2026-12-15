@@ -19,14 +19,20 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
@@ -55,6 +61,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
@@ -123,7 +130,7 @@ public class ReachabilityTest {
 
   /**
    * Describes the table's snapshots as a planning step would for an expiration of {@code expired}:
-   * every other snapshot is reachable, and expired snapshots carry the table's current specs.
+   * every other snapshot is reachable, and expired snapshots carry all of the table's specs.
    */
   private static List<SnapshotDescriptor> plan(String tableId, Table table, Set<Long> expired) {
     List<Snapshot> retainedSnapshots = new ArrayList<>();
@@ -184,13 +191,14 @@ public class ReachabilityTest {
     return paths;
   }
 
-  private static FileInfo deleted(String tableId, String path, FileCategory category) {
+  /** A deletion candidate ({@link FileInfo#getReachable()} is false) of {@code tableId}. */
+  private static FileInfo candidate(String tableId, String path, FileCategory category) {
     return FileInfo.of(path, category, false, tableId);
   }
 
   private static void addManifests(List<FileInfo> expected, String tableId, Set<String> paths) {
     for (String path : paths) {
-      expected.add(deleted(tableId, path, FileCategory.MANIFEST));
+      expected.add(candidate(tableId, path, FileCategory.MANIFEST));
     }
   }
 
@@ -220,8 +228,8 @@ public class ReachabilityTest {
 
     // The retained snapshot only records the file as deleted, so nothing retained references it.
     List<FileInfo> expected = new ArrayList<>();
-    expected.add(deleted(tableId, removed.location(), FileCategory.DATA));
-    expected.add(deleted(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+    expected.add(candidate(tableId, removed.location(), FileCategory.DATA));
+    expected.add(candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
     addManifests(
         expected,
         tableId,
@@ -247,7 +255,7 @@ public class ReachabilityTest {
 
     PAssert.that(deletions(plan(tableId, table, ImmutableSet.of(expired.snapshotId()))))
         .containsInAnyOrder(
-            deleted(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+            candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
     PipelineResult result = pipeline.run();
     result.waitUntilFinish();
 
@@ -258,27 +266,74 @@ public class ReachabilityTest {
   }
 
   @Test
+  public void testFileLiveInDifferentRetainedManifestIsKept() throws Exception {
+    String tableId = "default.different_manifest";
+    Table table = createTable("different_manifest", 2);
+    append(table, "file.parquet");
+    Snapshot expired = table.currentSnapshot();
+    // Rewriting manifests moves the file into a new manifest, so the expired snapshot's manifest
+    // is a candidate and its file is protected only by the retained snapshot's new manifest.
+    table.rewriteManifests().rewriteIf(manifest -> true).clusterBy(f -> "all").commit();
+    Snapshot retained = table.currentSnapshot();
+    Set<String> candidateManifests =
+        manifestsOnlyIn(table, ImmutableList.of(expired), ImmutableList.of(retained));
+    assertFalse(candidateManifests.isEmpty());
+
+    List<FileInfo> expected = new ArrayList<>();
+    expected.add(candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+    addManifests(expected, tableId, candidateManifests);
+
+    // The data file is reached from both sides, through different manifests, and is kept.
+    PAssert.that(deletions(plan(tableId, table, ImmutableSet.of(expired.snapshotId()))))
+        .containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
   public void testFilesReachableOnlyFromTagAreKept() throws Exception {
     String tableId = "default.tagged";
     Table table = createTable("tagged", 2);
     DataFile tagged = append(table, "tagged.parquet");
     Snapshot tag = table.currentSnapshot();
     table.manageSnapshots().createTag("audit", tag.snapshotId()).commit();
-    table.newDelete().deleteFile(tagged).commit();
+    // Rewriting manifests puts the tagged file in a manifest that only the next snapshot lists.
+    table.rewriteManifests().rewriteIf(manifest -> true).clusterBy(f -> "all").commit();
     Snapshot expired = table.currentSnapshot();
-    append(table, "later.parquet");
+    table.newDelete().deleteFile(tagged).commit();
     Snapshot head = table.currentSnapshot();
+    Set<String> candidateManifests =
+        manifestsOnlyIn(table, ImmutableList.of(expired), ImmutableList.of(tag, head));
+    assertFalse(candidateManifests.isEmpty());
 
-    // The main branch no longer references the tagged file, but the tag does, so it is kept.
+    // Plan before committing a real expiration of the middle snapshot.
+    List<SnapshotDescriptor> descriptors = new ArrayList<>();
+    for (SnapshotDescriptor descriptor :
+        plan(tableId, table, ImmutableSet.of(expired.snapshotId()))) {
+      if (!descriptor.getReachable()) {
+        descriptors.add(descriptor);
+      }
+    }
+    // Expire by age, keeping only the main branch's head: the tag alone keeps its snapshot.
+    table
+        .expireSnapshots()
+        .expireOlderThan(Long.MAX_VALUE)
+        .retainLast(1)
+        .cleanExpiredFiles(false)
+        .commit();
+    table.refresh();
+    List<Snapshot> retainedSnapshots = ImmutableList.copyOf(table.snapshots());
+    assertEquals(
+        ImmutableSet.of(tag.snapshotId(), head.snapshotId()),
+        ImmutableSet.copyOf(snapshotIds(retainedSnapshots)));
+    descriptors.addAll(retained(tableId, table, retainedSnapshots));
+
+    // The tagged file is a candidate through the expired snapshot's manifest and is no longer on
+    // the main branch, but the tag still references it, so it is kept.
     List<FileInfo> expected = new ArrayList<>();
-    expected.add(deleted(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
-    addManifests(
-        expected,
-        tableId,
-        manifestsOnlyIn(table, ImmutableList.of(expired), ImmutableList.of(tag, head)));
+    expected.add(candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+    addManifests(expected, tableId, candidateManifests);
 
-    PAssert.that(deletions(plan(tableId, table, ImmutableSet.of(expired.snapshotId()))))
-        .containsInAnyOrder(expected);
+    PAssert.that(deletions(descriptors)).containsInAnyOrder(expected);
     pipeline.run().waitUntilFinish();
   }
 
@@ -314,9 +369,9 @@ public class ReachabilityTest {
 
     PAssert.that(deletions(plan(tableId, table, ImmutableSet.of(expired.snapshotId()))))
         .containsInAnyOrder(
-            deleted(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST),
-            deleted(tableId, expiredStats, FileCategory.STATISTICS),
-            deleted(tableId, expiredPartitionStats, FileCategory.STATISTICS));
+            candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST),
+            candidate(tableId, expiredStats, FileCategory.STATISTICS),
+            candidate(tableId, expiredPartitionStats, FileCategory.STATISTICS));
     pipeline.run().waitUntilFinish();
   }
 
@@ -353,8 +408,8 @@ public class ReachabilityTest {
     table.manageSnapshots().rollbackTo(retained.snapshotId()).commit();
 
     List<FileInfo> expected = new ArrayList<>();
-    expected.add(deleted(tableId, puffin, FileCategory.POSITION_DELETES));
-    expected.add(deleted(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+    expected.add(candidate(tableId, puffin, FileCategory.POSITION_DELETES));
+    expected.add(candidate(tableId, expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
     addManifests(
         expected,
         tableId,
@@ -377,6 +432,8 @@ public class ReachabilityTest {
     DataFile partitioned = append(table, "partitioned.parquet");
     table.updateSpec().removeField("data").commit();
     table.newDelete().deleteFile(partitioned).commit();
+    // The next append drops the delete's manifest, which has no live files, so the head does not
+    // use the original spec.
     append(table, "unpartitioned.parquet");
     Snapshot head = table.currentSnapshot();
 
@@ -402,7 +459,7 @@ public class ReachabilityTest {
     // policy (5 days by default) would keep when deciding which specs are still in use.
     table
         .expireSnapshots()
-        .expireOlderThan(System.currentTimeMillis() + 1)
+        .expireOlderThan(Long.MAX_VALUE)
         .retainLast(1)
         .cleanExpiredMetadata(true)
         .cleanExpiredFiles(false)
@@ -414,9 +471,9 @@ public class ReachabilityTest {
     descriptors.addAll(retained(tableId, table, retained));
 
     List<FileInfo> expected = new ArrayList<>();
-    expected.add(deleted(tableId, partitioned.location(), FileCategory.DATA));
+    expected.add(candidate(tableId, partitioned.location(), FileCategory.DATA));
     for (Snapshot snapshot : expired) {
-      expected.add(deleted(tableId, snapshot.manifestListLocation(), FileCategory.MANIFEST_LIST));
+      expected.add(candidate(tableId, snapshot.manifestListLocation(), FileCategory.MANIFEST_LIST));
     }
     addManifests(expected, tableId, manifestsOnlyIn(table, expired, retained));
 
@@ -430,6 +487,37 @@ public class ReachabilityTest {
       ids.add(snapshot.snapshotId());
     }
     return ids;
+  }
+
+  @Test
+  public void testUnreadableReachableManifestFailsPipeline() throws Exception {
+    String tableId = "default.unreadable";
+    Table table = createTable("unreadable", 2);
+    append(table, "first.parquet");
+    Snapshot expired = table.currentSnapshot();
+    append(table, "second.parquet");
+    Snapshot retained = table.currentSnapshot();
+    // A manifest only the retained snapshot lists. Losing it must not shrink the reachable set.
+    Set<String> retainedOnly =
+        manifestsOnlyIn(table, ImmutableList.of(retained), ImmutableList.of(expired));
+    assertEquals(1, retainedOnly.size());
+    String manifest = retainedOnly.iterator().next();
+    Files.delete(Paths.get(URI.create(manifest)));
+
+    deletions(plan(tableId, table, ImmutableSet.of(expired.snapshotId())));
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertTrue(causeMentions(e, Paths.get(URI.create(manifest)).getFileName().toString()));
+  }
+
+  private static boolean causeMentions(Throwable error, String text) {
+    for (@Nullable Throwable cause = error; cause != null; cause = cause.getCause()) {
+      String message = cause.getMessage();
+      if (message != null && message.contains(text)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Test
@@ -447,9 +535,9 @@ public class ReachabilityTest {
     // The other table's reference does not protect the file, as if each table ran alone. Tables
     // that share files are expected to disable garbage collection.
     List<FileInfo> expected = new ArrayList<>();
-    expected.add(deleted("default.expiring", shared.location(), FileCategory.DATA));
+    expected.add(candidate("default.expiring", shared.location(), FileCategory.DATA));
     expected.add(
-        deleted("default.expiring", expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
+        candidate("default.expiring", expired.manifestListLocation(), FileCategory.MANIFEST_LIST));
     addManifests(
         expected,
         "default.expiring",
@@ -497,11 +585,11 @@ public class ReachabilityTest {
     // Every snapshot is reachable; the candidates are files "listed" from storage.
     List<FileInfo> listed =
         ImmutableList.of(
-            deleted(tableId, live.location(), FileCategory.UNKNOWN),
-            deleted(tableId, manifest, FileCategory.UNKNOWN),
-            deleted(tableId, head.manifestListLocation(), FileCategory.UNKNOWN),
-            deleted(tableId, orphanData, FileCategory.UNKNOWN),
-            deleted(tableId, orphanMetadata, FileCategory.UNKNOWN));
+            candidate(tableId, live.location(), FileCategory.UNKNOWN),
+            candidate(tableId, manifest, FileCategory.UNKNOWN),
+            candidate(tableId, head.manifestListLocation(), FileCategory.UNKNOWN),
+            candidate(tableId, orphanData, FileCategory.UNKNOWN),
+            candidate(tableId, orphanMetadata, FileCategory.UNKNOWN));
     PCollection<FileInfo> reachable =
         pipeline
             .apply(
@@ -522,8 +610,8 @@ public class ReachabilityTest {
                 .apply(Flatten.pCollections())
                 .apply(SetDifference.exactLocations()))
         .containsInAnyOrder(
-            deleted(tableId, orphanData, FileCategory.UNKNOWN),
-            deleted(tableId, orphanMetadata, FileCategory.UNKNOWN));
+            candidate(tableId, orphanData, FileCategory.UNKNOWN),
+            candidate(tableId, orphanMetadata, FileCategory.UNKNOWN));
     pipeline.run().waitUntilFinish();
   }
 }
