@@ -3758,6 +3758,28 @@ public class TableRowToStorageApiProtoTest {
                 .setType(com.google.cloud.bigquery.storage.v1.TableFieldSchema.Type.INT64)
                 .build());
     assertEquals("nested.extra_nested.leaf", grandChild.getFullName());
+
+    // 5. LazyUnknownFields restores parent row in finally when singular nested STRUCT throws.
+    TableRow nestedFailRow =
+        new TableRow()
+            .set("top_unknown", "v")
+            .set("nested", new TableRow().set("nested_unknown", "x").set("a", "not_an_int"));
+    TableRowToStorageApiProto.LazyUnknownFields lazyOnFail =
+        new TableRowToStorageApiProto.LazyUnknownFields();
+    assertThrows(
+        TableRowToStorageApiProto.SchemaDoesntMatchException.class,
+        () ->
+            TableRowToStorageApiProto.messageFromTableRowLazyUnknowns(
+                schemaInfo,
+                descriptor,
+                nestedFailRow,
+                true,
+                true,
+                lazyOnFail,
+                null,
+                null,
+                TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT));
+    assertEquals(new TableRow().set("top_unknown", "v"), lazyOnFail.row);
   }
 
   private static <T> List<T> nonRandomAccessList(List<T> delegate) {

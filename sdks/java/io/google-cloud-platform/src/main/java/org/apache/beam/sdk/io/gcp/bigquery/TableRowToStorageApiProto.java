@@ -2007,60 +2007,38 @@ public class TableRowToStorageApiProto {
             for (int idx = 0; idx < size; idx++) {
               @Nullable Object o = listValue.get(idx);
               if (o != null) { // repeated field cannot contain null.
-                lazyUnknownOut.row = null;
-                lazyUnknownOut.repeatedRows = null;
-                protoList.add(
-                    singularFieldToProtoValueInternal(
+                repeatedUnknowns =
+                    convertRepeatedStructItemLazy(
                         schemaInformation,
                         fieldDescriptor,
                         o,
                         ignoreUnknownValues,
                         allowMissingRequiredFields,
-                        null,
                         lazyUnknownOut,
-                        collectedExceptions));
-                @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-                if (itemUnknown != null) {
-                  if (repeatedUnknowns == null) {
-                    repeatedUnknowns = new ArrayList<>(size);
-                    for (int k = 0; k < nonNullIndex; k++) {
-                      repeatedUnknowns.add(new TableRow());
-                    }
-                  }
-                  repeatedUnknowns.add(itemUnknown);
-                } else if (repeatedUnknowns != null) {
-                  repeatedUnknowns.add(new TableRow());
-                }
+                        collectedExceptions,
+                        protoList,
+                        repeatedUnknowns,
+                        size,
+                        nonNullIndex);
                 nonNullIndex++;
               }
             }
           } else {
             for (@Nullable Object o : listValue) {
               if (o != null) { // repeated field cannot contain null.
-                lazyUnknownOut.row = null;
-                lazyUnknownOut.repeatedRows = null;
-                protoList.add(
-                    singularFieldToProtoValueInternal(
+                repeatedUnknowns =
+                    convertRepeatedStructItemLazy(
                         schemaInformation,
                         fieldDescriptor,
                         o,
                         ignoreUnknownValues,
                         allowMissingRequiredFields,
-                        null,
                         lazyUnknownOut,
-                        collectedExceptions));
-                @Nullable TableRow itemUnknown = lazyUnknownOut.row;
-                if (itemUnknown != null) {
-                  if (repeatedUnknowns == null) {
-                    repeatedUnknowns = new ArrayList<>(size);
-                    for (int k = 0; k < nonNullIndex; k++) {
-                      repeatedUnknowns.add(new TableRow());
-                    }
-                  }
-                  repeatedUnknowns.add(itemUnknown);
-                } else if (repeatedUnknowns != null) {
-                  repeatedUnknowns.add(new TableRow());
-                }
+                        collectedExceptions,
+                        protoList,
+                        repeatedUnknowns,
+                        size,
+                        nonNullIndex);
                 nonNullIndex++;
               }
             }
@@ -2120,18 +2098,23 @@ public class TableRowToStorageApiProto {
         && schemaInformation.getType() == TableFieldSchema.Type.STRUCT) {
       @Nullable TableRow savedParent = lazyUnknownOut.row;
       lazyUnknownOut.row = null;
-      @Nullable Object result =
-          singularFieldToProtoValueInternal(
-              schemaInformation,
-              fieldDescriptor,
-              Preconditions.checkStateNotNull(bqValue),
-              ignoreUnknownValues,
-              allowMissingRequiredFields,
-              null,
-              lazyUnknownOut,
-              collectedExceptions);
-      @Nullable TableRow nestedUnknown = lazyUnknownOut.row;
-      lazyUnknownOut.row = savedParent;
+      @Nullable Object result;
+      @Nullable TableRow nestedUnknown;
+      try {
+        result =
+            singularFieldToProtoValueInternal(
+                schemaInformation,
+                fieldDescriptor,
+                Preconditions.checkStateNotNull(bqValue),
+                ignoreUnknownValues,
+                allowMissingRequiredFields,
+                null,
+                lazyUnknownOut,
+                collectedExceptions);
+        nestedUnknown = lazyUnknownOut.row;
+      } finally {
+        lazyUnknownOut.row = savedParent;
+      }
       if (nestedUnknown != null) {
         TableRow parentRow = lazyUnknownOut.row;
         if (parentRow == null) {
@@ -2151,6 +2134,46 @@ public class TableRowToStorageApiProto {
         getUnknownNestedFields,
         lazyUnknownOut,
         collectedExceptions);
+  }
+
+  private static @Nullable List<TableRow> convertRepeatedStructItemLazy(
+      SchemaInformation schemaInformation,
+      @Nullable FieldDescriptor fieldDescriptor,
+      Object item,
+      boolean ignoreUnknownValues,
+      boolean allowMissingRequiredFields,
+      LazyUnknownFields lazyUnknownOut,
+      ErrorCollector collectedExceptions,
+      List<@Nullable Object> protoList,
+      @Nullable List<TableRow> repeatedUnknowns,
+      int listSize,
+      int nonNullIndex)
+      throws SchemaConversionException {
+    lazyUnknownOut.row = null;
+    lazyUnknownOut.repeatedRows = null;
+    protoList.add(
+        singularFieldToProtoValueInternal(
+            schemaInformation,
+            fieldDescriptor,
+            item,
+            ignoreUnknownValues,
+            allowMissingRequiredFields,
+            null,
+            lazyUnknownOut,
+            collectedExceptions));
+    @Nullable TableRow itemUnknown = lazyUnknownOut.row;
+    if (itemUnknown != null) {
+      if (repeatedUnknowns == null) {
+        repeatedUnknowns = new ArrayList<>(listSize);
+        for (int k = 0; k < nonNullIndex; k++) {
+          repeatedUnknowns.add(new TableRow());
+        }
+      }
+      repeatedUnknowns.add(itemUnknown);
+    } else if (repeatedUnknowns != null) {
+      repeatedUnknowns.add(new TableRow());
+    }
+    return repeatedUnknowns;
   }
 
   @VisibleForTesting
