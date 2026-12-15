@@ -172,5 +172,19 @@ public abstract class ExpireSnapshotsResult implements Serializable {
     public ExpireSnapshotsResult identity() {
       return zeros();
     }
+
+    @Override
+    public org.apache.beam.sdk.coders.Coder<ExpireSnapshotsResult> getAccumulatorCoder(
+        org.apache.beam.sdk.coders.CoderRegistry registry,
+        org.apache.beam.sdk.coders.Coder<ExpireSnapshotsResult> inputCoder) {
+      return inputCoder;
+    }
+
+    @Override
+    public org.apache.beam.sdk.coders.Coder<ExpireSnapshotsResult> getDefaultOutputCoder(
+        org.apache.beam.sdk.coders.CoderRegistry registry,
+        org.apache.beam.sdk.coders.Coder<ExpireSnapshotsResult> inputCoder) {
+      return inputCoder;
+    }
   }
 }
