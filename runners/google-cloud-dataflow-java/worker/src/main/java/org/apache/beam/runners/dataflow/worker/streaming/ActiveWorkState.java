@@ -189,41 +189,26 @@ public final class ActiveWorkState {
   /**
    * Fails any active work matching an element of the input Map.
    *
-   * <p>Failed work that reserved executor capacity and is queued behind its key's active work is
-   * removed and passed to {@code onPurgedWork}, so its reservation is released without waiting for
-   * the active work to finish.
-   *
    * @param failedWork a map from sharding_key to tokens for the corresponding work.
    */
-  void failWorkForKey(
-      ImmutableList<WorkIdWithShardingKey> failedWork, Consumer<ExecutableWork> onPurgedWork) {
-    List<ExecutableWork> purgedWork = new ArrayList<>();
-    synchronized (this) {
-      for (WorkIdWithShardingKey failedId : failedWork) {
-        @Nullable
-        LinkedHashMap<WorkId, ExecutableWork> workQueue = activeWork.get(failedId.shardingKey());
-        if (workQueue == null) {
-          // Work could complete/fail before heartbeat response arrives
-          continue;
-        }
-        @Nullable ExecutableWork executableWork = workQueue.get(failedId.workId());
-        if (executableWork == null) {
-          continue;
-        }
-        executableWork.work().setFailed();
-        if (executableWork.isReserved()
-            && !executableWork.equals(Preconditions.checkNotNull(firstValue(workQueue)))) {
-          workQueue.remove(failedId.workId());
-          decrementActiveWorkBudget(executableWork.work());
-          purgedWork.add(executableWork);
-        }
-        LOG.debug(
-            "Failing work {} {}. The work will be retried and is not lost.",
-            computationStateCache.getComputation(),
-            failedId);
+  synchronized void failWorkForKey(ImmutableList<WorkIdWithShardingKey> failedWork) {
+    for (WorkIdWithShardingKey failedId : failedWork) {
+      @Nullable
+      LinkedHashMap<WorkId, ExecutableWork> workQueue = activeWork.get(failedId.shardingKey());
+      if (workQueue == null) {
+        // Work could complete/fail before heartbeat response arrives
+        continue;
       }
+      @Nullable ExecutableWork executableWork = workQueue.get(failedId.workId());
+      if (executableWork == null) {
+        continue;
+      }
+      executableWork.work().setFailed();
+      LOG.debug(
+          "Failing work {} {}. The work will be retried and is not lost.",
+          computationStateCache.getComputation(),
+          failedId);
     }
-    purgedWork.forEach(onPurgedWork);
   }
 
   synchronized ImmutableList<RefreshableWork> getRefreshableWork(Instant refreshDeadline) {

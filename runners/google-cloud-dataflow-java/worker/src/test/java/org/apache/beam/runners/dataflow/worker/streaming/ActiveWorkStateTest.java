@@ -528,8 +528,7 @@ public class ActiveWorkStateTest {
             boolean shouldFail = ThreadLocalRandom.current().nextBoolean();
             if (shouldFail) {
               activeWorkState.failWorkForKey(
-                  ImmutableList.of(WorkIdWithShardingKey.create(shardingKey, workId)),
-                  unused -> {});
+                  ImmutableList.of(WorkIdWithShardingKey.create(shardingKey, workId)));
             }
             LinkedHashMap<WorkId, ExecutableWork> workIdExecutableWorkLinkedHashMap =
                 readOnlyActiveWork.get(shardingKey);
@@ -576,7 +575,7 @@ public class ActiveWorkStateTest {
     ImmutableList<WorkIdWithShardingKey> toFail1 = toFailBuilder1.build();
     ImmutableList<WorkIdWithShardingKey> toFail2 = toFailBuilder2.build();
 
-    activeWorkState.failWorkForKey(toFail1, unused -> {});
+    activeWorkState.failWorkForKey(toFail1);
 
     for (WorkIdWithShardingKey workIdWithShardingKey : toFail1) {
       assertTrue(
@@ -596,7 +595,7 @@ public class ActiveWorkStateTest {
               .isFailed());
     }
 
-    activeWorkState.failWorkForKey(toFail2, unused -> {});
+    activeWorkState.failWorkForKey(toFail2);
 
     for (WorkIdWithShardingKey workIdWithShardingKey : toFail1) {
       assertTrue(

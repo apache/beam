@@ -157,7 +157,7 @@ public class ComputationState {
   }
 
   public void failWork(ImmutableList<WorkIdWithShardingKey> failedWork) {
-    activeWorkState.failWorkForKey(failedWork, this::onPurgedQueuedWork);
+    activeWorkState.failWorkForKey(failedWork);
   }
 
   /**
