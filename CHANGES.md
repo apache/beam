@@ -102,6 +102,7 @@
 
 ### Performance
 
+* (Java) Deleting or looking up more than 100 GCS files in one call now sends the batch requests concurrently with the default GCS client, as it did before 2.78.0 ([#40712](https://github.com/apache/beam/issues/40712)).
 * Optimized (Java/Python) SDK ([#X](https://github.com/apache/beam/issues/X)).
 * Optimized (Dataflow/Flink) runner ([#X](https://github.com/apache/beam/issues/X)).
 

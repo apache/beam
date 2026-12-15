@@ -58,6 +58,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -72,11 +73,17 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import org.apache.beam.repackaged.core.org.apache.commons.compress.utils.SeekableInMemoryByteChannel;
 import org.apache.beam.runners.core.metrics.CounterCell;
 import org.apache.beam.runners.core.metrics.GcpResourceIdentifiers;
@@ -91,6 +98,7 @@ import org.apache.beam.sdk.extensions.gcp.util.GcsUtil.StorageObjectOrIOExceptio
 import org.apache.beam.sdk.extensions.gcp.util.gcsfs.GcsPath;
 import org.apache.beam.sdk.io.fs.MoveOptions.StandardMoveOptions;
 import org.apache.beam.sdk.metrics.MetricName;
+import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -1251,6 +1259,170 @@ public class GcsUtilV2Test {
     gcsUtilWithV2Storage(retryStorage)
         .remove(ImmutableList.of(deleted.toString(), transientError.toString()));
     verify(retryStorage).delete(BlobId.of("testbucket", "transient"));
+  }
+
+  private static List<GcsPath> testPaths(int count) {
+    List<GcsPath> paths = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      paths.add(GcsPath.fromComponents("testbucket", "object" + i));
+    }
+    return paths;
+  }
+
+  /**
+   * A java-storage client that returns a new batch per call, whose requests all succeed. {@code
+   * onSubmit} runs in place of sending a batch and is given the names of the batch's objects.
+   */
+  private static Storage storageWithBatches(Consumer<List<String>> onSubmit) {
+    Storage storage = Mockito.mock(Storage.class);
+    StorageBatchResult<Boolean> deleted = batchResult(true, null);
+    when(storage.batch())
+        .thenAnswer(
+            unused -> {
+              List<String> objects = new ArrayList<>();
+              StorageBatch batch = Mockito.mock(StorageBatch.class);
+              when(batch.delete(anyString(), anyString()))
+                  .thenAnswer(
+                      invocation -> {
+                        objects.add(invocation.getArgument(1));
+                        return deleted;
+                      });
+              when(batch.get(anyString(), anyString()))
+                  .thenAnswer(
+                      invocation -> {
+                        String object = invocation.getArgument(1);
+                        objects.add(object);
+                        return batchResult(mockBlob("testbucket", object, 1L), null);
+                      });
+              Mockito.doAnswer(
+                      invocation -> {
+                        onSubmit.accept(objects);
+                        return null;
+                      })
+                  .when(batch)
+                  .submit();
+              return batch;
+            });
+    return storage;
+  }
+
+  /** Waits for {@code latch} to reach zero, which takes other batches running at the same time. */
+  private static void awaitOtherBatches(CountDownLatch latch) {
+    assertTrue(
+        "batches did not overlap",
+        Uninterruptibles.awaitUninterruptibly(latch, 30, TimeUnit.SECONDS));
+  }
+
+  /** Every batch blocks until all have been submitted, so this only passes if they overlap. */
+  @Test
+  public void testV2RemoveSubmitsBatchesConcurrently() throws IOException {
+    MetricsContainerImpl container = new MetricsContainerImpl("step");
+    MetricsEnvironment.setCurrentContainer(container);
+    CountDownLatch allSubmitted = new CountDownLatch(3);
+    Queue<String> removed = new ConcurrentLinkedQueue<>();
+    Queue<MetricsContainer> containers = new ConcurrentLinkedQueue<>();
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              allSubmitted.countDown();
+              awaitOtherBatches(allSubmitted);
+              removed.addAll(objects);
+              containers.add(MetricsEnvironment.getCurrentContainer());
+            });
+    List<GcsPath> paths = testPaths(250);
+
+    gcsUtilWithV2Storage(storage).remove(paths, GcsUtilV2.MissingStrategy.FAIL_IF_MISSING);
+
+    verify(storage, Mockito.times(3)).batch();
+    assertEquals(250, removed.size());
+    assertEquals(
+        paths.stream().map(GcsPath::getObject).collect(Collectors.toSet()), new HashSet<>(removed));
+    // The batches report to the caller's container even though they run on other threads.
+    assertEquals(ImmutableList.of(container, container, container), new ArrayList<>(containers));
+  }
+
+  /** The batches finish in reverse order here, but the results must follow the paths. */
+  @Test
+  public void testV2GetObjectsSubmitsBatchesConcurrentlyInOrder() throws IOException {
+    CountDownLatch secondDone = new CountDownLatch(1);
+    CountDownLatch thirdDone = new CountDownLatch(1);
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              if (objects.contains("object0")) {
+                awaitOtherBatches(secondDone);
+              } else if (objects.contains("object100")) {
+                awaitOtherBatches(thirdDone);
+                secondDone.countDown();
+              } else {
+                thirdDone.countDown();
+              }
+            });
+    List<GcsPath> paths = testPaths(250);
+
+    List<StorageObjectOrIOException> results = gcsUtilWithV2Storage(storage).getObjects(paths);
+
+    assertEquals(
+        paths.stream().map(GcsPath::getObject).collect(Collectors.toList()),
+        results.stream().map(r -> r.storageObject().getName()).collect(Collectors.toList()));
+  }
+
+  /**
+   * When a batch fails, the failure keeps its type, the batches that have not started are never
+   * sent, and the ones in flight finish before the call returns.
+   */
+  @Test
+  public void testV2RemoveStopsAtFirstFailedBatch() {
+    int numBatches = GcsUtilV2.MAX_CONCURRENT_BATCHES + 50;
+    CountDownLatch poolFull = new CountDownLatch(GcsUtilV2.MAX_CONCURRENT_BATCHES);
+    AtomicInteger submitted = new AtomicInteger();
+    AtomicInteger finished = new AtomicInteger();
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              submitted.incrementAndGet();
+              poolFull.countDown();
+              awaitOtherBatches(poolFull);
+              if (objects.contains("object0")) {
+                throw new StorageException(403, "Forbidden");
+              }
+              // Occupy the pool until the failure has been noticed.
+              Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+              finished.incrementAndGet();
+            });
+
+    assertThrows(
+        AccessDeniedException.class,
+        () ->
+            gcsUtilWithV2Storage(storage)
+                .remove(testPaths(numBatches * 100), GcsUtilV2.MissingStrategy.SKIP_IF_MISSING));
+    assertTrue("all batches were submitted", submitted.get() < numBatches);
+    assertEquals(submitted.get() - 1, finished.get());
+  }
+
+  /**
+   * A transient failure of the whole batch request is retried per object, unless a missing object
+   * must be reported: the failed request may itself have deleted it.
+   */
+  @Test
+  public void testV2RemoveHandlesBatchSubmitFailure() throws IOException {
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              throw new StorageException(503, "Service Unavailable");
+            });
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
+
+    gcsUtil.remove(testPaths(2), GcsUtilV2.MissingStrategy.SKIP_IF_MISSING);
+    verify(storage).delete(BlobId.of("testbucket", "object0"));
+    verify(storage).delete(BlobId.of("testbucket", "object1"));
+
+    IOException thrown =
+        assertThrows(
+            IOException.class,
+            () -> gcsUtil.remove(testPaths(2), GcsUtilV2.MissingStrategy.FAIL_IF_MISSING));
+    assertTrue(thrown.getCause() instanceof StorageException);
+    verify(storage, Mockito.times(2)).delete(any(BlobId.class));
   }
 
   /**

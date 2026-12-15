@@ -76,6 +76,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -148,6 +149,12 @@ class GcsUtilV2 {
   private static final int MAX_REQUESTS_PER_BATCH = 100;
 
   /**
+   * Maximum number of batch requests that one {@link #getBlobs} or {@link #remove} call sends
+   * concurrently. Same as in {@code GcsUtilV1}.
+   */
+  @VisibleForTesting static final int MAX_CONCURRENT_BATCHES = 256;
+
+  /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
    * AsyncWriteChannelOptions} default, which java-storage does not share. Reference link:
    * https://github.com/GoogleCloudDataproc/hadoop-connectors/blob/v3.1.14/util/src/main/java/com/google/cloud/hadoop/util/AsyncWriteChannelOptions.java#L72
@@ -173,10 +180,10 @@ class GcsUtilV2 {
   private static final int DEFAULT_MAX_CONCURRENT_REWRITES = 128;
 
   /**
-   * How long {@link #copy} and {@link #move} wait for in-flight rewrites to finish after a failure
-   * before interrupting them.
+   * How long {@link #runConcurrently} waits for in-flight tasks to finish after a failure before
+   * interrupting them.
    */
-  private static final long REWRITE_TERMINATION_TIMEOUT_MINUTES = 5;
+  private static final long TERMINATION_TIMEOUT_MINUTES = 5;
 
   /**
    * Starts the resumable upload sessions of {@link #create} in the background. Unbounded, so that a
@@ -530,69 +537,80 @@ class GcsUtilV2 {
     }
   }
 
+  /** Looks up {@code gcsPaths}, returning one result per path in the same order. */
   public List<BlobResult> getBlobs(Iterable<GcsPath> gcsPaths, BlobGetOption... options)
       throws IOException {
-
-    List<BlobResult> results = new ArrayList<>();
-
+    List<IOCallable<List<BlobResult>>> batches = new ArrayList<>();
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(gcsPaths), MAX_REQUESTS_PER_BATCH)) {
-      if (pathPartition.size() == 1) {
-        // Avoid unretried multipart StorageBatch.submit() for single-path lookups so the
-        // client's configured retry strategy handles transient transport errors.
-        results.add(getBlobResult(pathPartition.get(0), options));
-        continue;
-      }
+      batches.add(() -> getBatch(pathPartition, options));
+    }
 
-      // Create a new empty batch every time
-      StorageBatch batch = storage().batch();
-      List<StorageBatchResult<Blob>> batchResultFutures = new ArrayList<>();
+    List<BlobResult> results = new ArrayList<>();
+    for (List<BlobResult> batchResults : runConcurrently("get", MAX_CONCURRENT_BATCHES, batches)) {
+      results.addAll(batchResults);
+    }
+    return results;
+  }
 
-      for (GcsPath path : pathPartition) {
-        batchResultFutures.add(batch.get(path.getBucket(), path.getObject(), options));
+  /** Looks up at most {@link #MAX_REQUESTS_PER_BATCH} paths in a single request. */
+  private List<BlobResult> getBatch(List<GcsPath> paths, BlobGetOption... options)
+      throws IOException {
+    List<BlobResult> results = new ArrayList<>();
+    if (paths.size() == 1) {
+      // Avoid unretried multipart StorageBatch.submit() for single-path lookups so the
+      // client's configured retry strategy handles transient transport errors.
+      results.add(getBlobResult(paths.get(0), options));
+      return results;
+    }
+
+    StorageBatch batch = storage().batch();
+    List<StorageBatchResult<Blob>> batchResultFutures = new ArrayList<>();
+
+    for (GcsPath path : paths) {
+      batchResultFutures.add(batch.get(path.getBucket(), path.getObject(), options));
+    }
+    try {
+      batch.submit();
+    } catch (StorageException e) {
+      if (e.isRetryable()) {
+        // StorageBatch.submit() does not retry transient transport failures (such as
+        // SocketTimeoutException); fall back to individual get() calls so the client's
+        // retry strategy can retry them.
+        for (GcsPath path : paths) {
+          results.add(getBlobResult(path, options));
+        }
+        return results;
       }
+      throw translateStorageException(paths.get(0), e);
+    }
+
+    for (int i = 0; i < batchResultFutures.size(); i++) {
+      GcsPath path = paths.get(i);
+      StorageBatchResult<Blob> future = batchResultFutures.get(i);
       try {
-        batch.submit();
-      } catch (StorageException e) {
-        if (e.isRetryable()) {
-          // StorageBatch.submit() does not retry transient transport failures (such as
-          // SocketTimeoutException); fall back to individual get() calls so the client's
-          // retry strategy can retry them.
-          for (GcsPath path : pathPartition) {
-            results.add(getBlobResult(path, options));
-          }
-          continue;
-        }
-        throw translateStorageException(pathPartition.get(0), e);
-      }
-
-      for (int i = 0; i < batchResultFutures.size(); i++) {
-        GcsPath path = pathPartition.get(i);
-        StorageBatchResult<Blob> future = batchResultFutures.get(i);
+        Blob blob;
         try {
-          Blob blob;
-          try {
-            blob = future.get();
-          } catch (StorageException e) {
-            if (!e.isRetryable()) {
-              throw e;
-            }
-            // StorageBatch.submit() does not retry individual sub-requests inside a multipart
-            // batch when one fails with a transient 5xx/429 error; fall back to an individual
-            // get() so the client's retry strategy can retry it.
-            blob = storage().get(path.getBucket(), path.getObject(), options);
-          }
-          if (blob != null) {
-            results.add(BlobResult.create(blob));
-          } else {
-            results.add(
-                BlobResult.create(
-                    new FileNotFoundException(
-                        String.format("The specified file does not exist: %s", path.toString()))));
-          }
+          blob = future.get();
         } catch (StorageException e) {
-          results.add(BlobResult.create(translateStorageException(path, e)));
+          if (!e.isRetryable()) {
+            throw e;
+          }
+          // StorageBatch.submit() does not retry individual sub-requests inside a multipart
+          // batch when one fails with a transient 5xx/429 error; fall back to an individual
+          // get() so the client's retry strategy can retry it.
+          blob = storage().get(path.getBucket(), path.getObject(), options);
         }
+        if (blob != null) {
+          results.add(BlobResult.create(blob));
+        } else {
+          results.add(
+              BlobResult.create(
+                  new FileNotFoundException(
+                      String.format("The specified file does not exist: %s", path.toString()))));
+        }
+      } catch (StorageException e) {
+        results.add(BlobResult.create(translateStorageException(path, e)));
       }
     }
     return results;
@@ -690,45 +708,72 @@ class GcsUtilV2 {
   }
 
   public void remove(Iterable<GcsPath> paths, MissingStrategy strategy) throws IOException {
+    List<IOCallable<Void>> batches = new ArrayList<>();
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(paths), MAX_REQUESTS_PER_BATCH)) {
+      batches.add(
+          () -> {
+            removeBatch(pathPartition, strategy);
+            return null;
+          });
+    }
+    runConcurrently("remove", MAX_CONCURRENT_BATCHES, batches);
+  }
 
-      // Create a new empty batch every time
-      StorageBatch batch = storage().batch();
-      List<StorageBatchResult<Boolean>> batchResultFutures = new ArrayList<>();
+  /** Deletes at most {@link #MAX_REQUESTS_PER_BATCH} paths in a single request. */
+  private void removeBatch(List<GcsPath> paths, MissingStrategy strategy) throws IOException {
+    StorageBatch batch = storage().batch();
+    List<StorageBatchResult<Boolean>> batchResultFutures = new ArrayList<>();
 
-      for (GcsPath path : pathPartition) {
-        batchResultFutures.add(batch.delete(path.getBucket(), path.getObject()));
-      }
+    for (GcsPath path : paths) {
+      batchResultFutures.add(batch.delete(path.getBucket(), path.getObject()));
+    }
+    try {
       batch.submit();
-
-      for (int i = 0; i < batchResultFutures.size(); i++) {
-        GcsPath path = pathPartition.get(i);
-        StorageBatchResult<Boolean> future = batchResultFutures.get(i);
-        try {
-          Boolean deleted;
+    } catch (StorageException e) {
+      // StorageBatch.submit() does not retry transient transport failures (such as
+      // SocketTimeoutException); fall back to individual delete() calls so the client's retry
+      // strategy can retry them. The failed request may have deleted some of the objects already,
+      // so this is only safe when missing objects are skipped.
+      if (e.isRetryable() && strategy == MissingStrategy.SKIP_IF_MISSING) {
+        for (GcsPath path : paths) {
           try {
-            deleted = future.get();
-          } catch (StorageException e) {
-            if (!e.isRetryable()) {
-              throw e;
-            }
-            // StorageBatch.submit() does not retry individual sub-requests inside a multipart
-            // batch when one fails with a transient 5xx/429 error; fall back to an individual
-            // delete() so the client's retry strategy can retry it.
-            deleted = storage().delete(BlobId.of(path.getBucket(), path.getObject()));
+            storage().delete(BlobId.of(path.getBucket(), path.getObject()));
+          } catch (StorageException deleteException) {
+            throw translateStorageException(path, deleteException);
           }
-          if (!Boolean.TRUE.equals(deleted)) {
-            if (strategy == MissingStrategy.FAIL_IF_MISSING) {
-              throw new FileNotFoundException(
-                  String.format("The specified file does not exist: %s", path.toString()));
-            } else {
-              LOG.warn("Ignoring failed deletion on file {}.", path.toString());
-            }
-          }
-        } catch (StorageException e) {
-          throw translateStorageException(path, e);
         }
+        return;
+      }
+      throw translateStorageException(paths.get(0), e);
+    }
+
+    for (int i = 0; i < batchResultFutures.size(); i++) {
+      GcsPath path = paths.get(i);
+      StorageBatchResult<Boolean> future = batchResultFutures.get(i);
+      try {
+        Boolean deleted;
+        try {
+          deleted = future.get();
+        } catch (StorageException e) {
+          if (!e.isRetryable()) {
+            throw e;
+          }
+          // StorageBatch.submit() does not retry individual sub-requests inside a multipart
+          // batch when one fails with a transient 5xx/429 error; fall back to an individual
+          // delete() so the client's retry strategy can retry it.
+          deleted = storage().delete(BlobId.of(path.getBucket(), path.getObject()));
+        }
+        if (!Boolean.TRUE.equals(deleted)) {
+          if (strategy == MissingStrategy.FAIL_IF_MISSING) {
+            throw new FileNotFoundException(
+                String.format("The specified file does not exist: %s", path.toString()));
+          } else {
+            LOG.warn("Ignoring failed deletion on file {}.", path.toString());
+          }
+        }
+      } catch (StorageException e) {
+        throw translateStorageException(path, e);
       }
     }
   }
@@ -755,59 +800,85 @@ class GcsUtilV2 {
         srcList.size(),
         dstList.size());
 
-    if (srcList.isEmpty()) {
-      return;
-    }
-    if (srcList.size() == 1) {
-      // Nothing to overlap, so skip the thread pool.
-      rewriteOne(srcList.get(0), dstList.get(0), deleteSrc, srcMissing, dstOverwrite);
-      return;
-    }
-
     // Each file costs up to three dependent round trips (target lookup, rewrite, source delete),
     // and java-storage cannot batch rewrites, so issue the files concurrently instead.
-    int numThreads = Math.min(srcList.size(), maxConcurrentRewrites);
+    List<IOCallable<Void>> rewrites = new ArrayList<>(srcList.size());
+    for (int i = 0; i < srcList.size(); i++) {
+      GcsPath srcPath = srcList.get(i);
+      GcsPath dstPath = dstList.get(i);
+      rewrites.add(
+          () -> {
+            rewriteOne(srcPath, dstPath, deleteSrc, srcMissing, dstOverwrite);
+            return null;
+          });
+    }
+    runConcurrently("rewrite", maxConcurrentRewrites, rewrites);
+  }
+
+  /** A {@link Callable} that only throws {@link IOException} or unchecked exceptions. */
+  private interface IOCallable<T> extends Callable<T> {
+    @Override
+    T call() throws IOException;
+  }
+
+  /**
+   * Runs {@code tasks} on at most {@code maxThreads} threads and returns their results in the order
+   * of {@code tasks}.
+   *
+   * <p>If a task fails, the tasks that have not started are cancelled, the ones in flight are
+   * allowed to finish, and the failure is rethrown as is.
+   *
+   * @param operation what a task does (e.g. {@code rewrite}), for thread names and messages.
+   */
+  private static <T> List<T> runConcurrently(
+      String operation, int maxThreads, List<IOCallable<T>> tasks) throws IOException {
+    List<T> results = new ArrayList<>(tasks.size());
+    if (tasks.isEmpty()) {
+      return results;
+    }
+    if (tasks.size() == 1) {
+      // Nothing to overlap, so skip the thread pool.
+      results.add(tasks.get(0).call());
+      return results;
+    }
+
     ExecutorService executor =
         Executors.newFixedThreadPool(
-            numThreads,
+            Math.min(tasks.size(), maxThreads),
             new ThreadFactoryBuilder()
                 .setDaemon(true)
-                .setNameFormat("gcsutil-v2-rewrite-%d")
+                .setNameFormat("gcsutil-v2-" + operation + "-%d")
                 .build());
     // Requests run on the pool's threads, so carry the caller's container over to them.
     MetricsContainer container = MetricsEnvironment.getCurrentContainer();
-    List<Future<Void>> futures = new ArrayList<>(srcList.size());
+    List<Future<T>> futures = new ArrayList<>(tasks.size());
     try {
-      for (int i = 0; i < srcList.size(); i++) {
-        GcsPath srcPath = srcList.get(i);
-        GcsPath dstPath = dstList.get(i);
+      for (IOCallable<T> task : tasks) {
         futures.add(
             executor.submit(
                 () -> {
                   if (container != null) {
                     try (Closeable scope = MetricsEnvironment.scopedMetricsContainer(container)) {
-                      rewriteOne(srcPath, dstPath, deleteSrc, srcMissing, dstOverwrite);
+                      return task.call();
                     }
-                  } else {
-                    rewriteOne(srcPath, dstPath, deleteSrc, srcMissing, dstOverwrite);
                   }
-                  return null;
+                  return task.call();
                 }));
       }
 
-      // Like the sequential loop this replaces, stop at the first failure: files not yet started
-      // are cancelled, while the ones already in flight are allowed to finish (awaited below).
+      // Like a sequential loop, stop at the first failure: tasks not yet started are cancelled,
+      // while the ones already in flight are allowed to finish (awaited below).
       @Nullable Throwable failure = null;
-      for (Future<Void> future : futures) {
+      for (Future<T> future : futures) {
         try {
-          future.get();
+          results.add(future.get());
         } catch (CancellationException e) {
           // Cancelled below after an earlier failure.
         } catch (ExecutionException e) {
           Throwable cause = e.getCause() != null ? e.getCause() : e;
           if (failure == null) {
             failure = cause;
-            for (Future<Void> other : futures) {
+            for (Future<T> other : futures) {
               other.cancel(false);
             }
           } else {
@@ -827,22 +898,24 @@ class GcsUtilV2 {
         if (failure instanceof Error) {
           throw (Error) failure;
         }
-        throw new IOException("Error rewriting objects", failure);
+        throw new IOException("Error during GCS " + operation, failure);
       }
+      return results;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new IOException("Interrupted while rewriting objects", e);
+      throw new IOException("Interrupted during GCS " + operation, e);
     } finally {
       // A cancelled future reports done even if its task is still running, so wait for the pool
-      // itself: no file is left mid-rewrite when this method returns. If the wait times out or the
-      // caller is interrupted (including above), stop waiting and interrupt the in-flight rewrites.
+      // itself: no task is left running when this method returns. If the wait times out or the
+      // caller is interrupted (including above), stop waiting and interrupt the in-flight tasks.
       executor.shutdown();
       try {
-        if (!executor.awaitTermination(REWRITE_TERMINATION_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
+        if (!executor.awaitTermination(TERMINATION_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
           LOG.warn(
-              "Timed out after {} minutes waiting for in-flight GCS rewrites to finish; "
-                  + "interrupting them. Some objects may be left partially copied or moved.",
-              REWRITE_TERMINATION_TIMEOUT_MINUTES);
+              "Timed out after {} minutes waiting for in-flight GCS {} tasks to finish; "
+                  + "interrupting them. Some objects may be left partially processed.",
+              TERMINATION_TIMEOUT_MINUTES,
+              operation);
           executor.shutdownNow();
         }
       } catch (InterruptedException e) {
