@@ -68,7 +68,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -79,16 +78,9 @@ import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.CommitFailedException;
-import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.hadoop.HadoopCatalog;
-import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.LocationProvider;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -119,19 +111,6 @@ public class ExpireSnapshotsTest {
         .setCatalogProperties(
             ImmutableMap.of(
                 "type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP, "warehouse", warehouse.location))
-        .build();
-  }
-
-  /** A catalog over the same warehouse whose tables fail as {@link FailingCatalog} describes. */
-  private IcebergCatalogConfig failingCatalogConfig() {
-    return IcebergCatalogConfig.builder()
-        .setCatalogName("failing")
-        .setCatalogProperties(
-            ImmutableMap.of(
-                CatalogProperties.CATALOG_IMPL,
-                FailingCatalog.class.getName(),
-                "warehouse",
-                warehouse.location))
         .build();
   }
 
@@ -894,18 +873,20 @@ public class ExpireSnapshotsTest {
   public void testCommitFailureFailsPipelineWithoutErrorHandler() {
     ExpirableTable commitFails =
         createExpirableTable(
-            "commit_fails",
+            FailingCatalog.COMMIT_FAILS,
             ImmutableMap.of(
                 TableProperties.FORMAT_VERSION, "2", TableProperties.COMMIT_NUM_RETRIES, "0"));
 
     expire(
-        ExpireSnapshots.of(failingCatalogConfig()).expireOlderThan(FAR_FUTURE).retainLast(1),
-        "default.commit_fails");
+        ExpireSnapshots.of(FailingCatalog.config(warehouse.location))
+            .expireOlderThan(FAR_FUTURE)
+            .retainLast(1),
+        "default." + FailingCatalog.COMMIT_FAILS);
     PipelineExecutionException e =
         assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
 
     assertTrue(causeMentions(e, "Injected commit failure"));
-    Table table = reload("commit_fails");
+    Table table = reload(FailingCatalog.COMMIT_FAILS);
     assertEquals(3, ImmutableList.copyOf(table.snapshots()).size());
     assertTrue(exists(table, commitFails.removedFile));
   }
@@ -914,24 +895,24 @@ public class ExpireSnapshotsTest {
   public void testCommitFailuresAreSentToErrorHandler() throws Exception {
     ExpirableTable commitFails =
         createExpirableTable(
-            "commit_fails",
+            FailingCatalog.COMMIT_FAILS,
             ImmutableMap.of(
                 TableProperties.FORMAT_VERSION, "2", TableProperties.COMMIT_NUM_RETRIES, "0"));
-    ExpirableTable commitUnknown = createExpirableTable("commit_unknown");
-    ExpirableTable refreshFails = createExpirableTable("refresh_fails");
+    ExpirableTable commitUnknown = createExpirableTable(FailingCatalog.COMMIT_UNKNOWN);
+    ExpirableTable refreshFails = createExpirableTable(FailingCatalog.REFRESH_FAILS);
     ExpirableTable ok = createExpirableTable("commits");
 
     BadRecordErrorHandler<PCollection<String>> errorHandler =
         pipeline.registerBadRecordErrorHandler(new SummarizeBadRecords());
     PCollection<KV<String, ExpireSnapshotsResult>> results =
         expire(
-            ExpireSnapshots.of(failingCatalogConfig())
+            ExpireSnapshots.of(FailingCatalog.config(warehouse.location))
                 .expireOlderThan(FAR_FUTURE)
                 .retainLast(1)
                 .withErrorHandler(errorHandler),
-            "default.commit_fails",
-            "default.commit_unknown",
-            "default.refresh_fails",
+            "default." + FailingCatalog.COMMIT_FAILS,
+            "default." + FailingCatalog.COMMIT_UNKNOWN,
+            "default." + FailingCatalog.REFRESH_FAILS,
             "default.commits");
     errorHandler.close();
 
@@ -942,32 +923,35 @@ public class ExpireSnapshotsTest {
               Map<String, String> byRecord = byRecord(summaries);
               assertEquals(
                   ImmutableSet.of(
-                      "default.commit_fails", "default.commit_unknown", "default.refresh_fails"),
+                      "default." + FailingCatalog.COMMIT_FAILS,
+                      "default." + FailingCatalog.COMMIT_UNKNOWN,
+                      "default." + FailingCatalog.REFRESH_FAILS),
                   byRecord.keySet());
               assertTrue(
                   byRecord
-                      .get("default.commit_fails")
+                      .get("default." + FailingCatalog.COMMIT_FAILS)
                       .startsWith(PlanExpireSnapshotsFn.COMMIT_FAILED));
               assertTrue(
                   byRecord
-                      .get("default.commit_unknown")
+                      .get("default." + FailingCatalog.COMMIT_UNKNOWN)
                       .startsWith(PlanExpireSnapshotsFn.COMMIT_OUTCOME_UNKNOWN));
               assertTrue(
                   byRecord
-                      .get("default.refresh_fails")
+                      .get("default." + FailingCatalog.REFRESH_FAILS)
                       .startsWith(PlanExpireSnapshotsFn.FAILED_AFTER_COMMIT));
               return null;
             });
     pipeline.run().waitUntilFinish();
 
     // The failed commit changed nothing.
-    Table table = reload("commit_fails");
+    Table table = reload(FailingCatalog.COMMIT_FAILS);
     assertEquals(3, ImmutableList.copyOf(table.snapshots()).size());
     assertTrue(exists(table, commitFails.removedFile));
     // The other two committed, but deleted nothing; an orphan file cleanup would remove the files.
     for (KV<String, ExpirableTable> committed :
         ImmutableList.of(
-            KV.of("commit_unknown", commitUnknown), KV.of("refresh_fails", refreshFails))) {
+            KV.of(FailingCatalog.COMMIT_UNKNOWN, commitUnknown),
+            KV.of(FailingCatalog.REFRESH_FAILS, refreshFails))) {
       table = reload(committed.getKey());
       assertEquals(
           ImmutableSet.of(committed.getValue().head.snapshotId()), snapshotIds(table.snapshots()));
@@ -976,77 +960,5 @@ public class ExpireSnapshotsTest {
     }
     table = reload("commits");
     assertFalse(exists(table, ok.removedFile));
-  }
-
-  /**
-   * A Hadoop catalog whose tables fail by name: {@code commit_fails} rejects commits with {@link
-   * CommitFailedException}; {@code commit_unknown} commits, then throws {@link
-   * CommitStateUnknownException}; {@code refresh_fails} fails to refresh its metadata after a
-   * commit.
-   */
-  public static class FailingCatalog extends HadoopCatalog {
-    @Override
-    protected TableOperations newTableOps(TableIdentifier identifier) {
-      TableOperations operations = super.newTableOps(identifier);
-      switch (identifier.name()) {
-        case "commit_fails":
-        case "commit_unknown":
-        case "refresh_fails":
-          return new FailingOperations(operations, identifier.name());
-        default:
-          return operations;
-      }
-    }
-  }
-
-  private static class FailingOperations implements TableOperations {
-    private final TableOperations delegate;
-    private final String failure;
-    private boolean committed = false;
-
-    FailingOperations(TableOperations delegate, String failure) {
-      this.delegate = delegate;
-      this.failure = failure;
-    }
-
-    @Override
-    public TableMetadata current() {
-      return delegate.current();
-    }
-
-    @Override
-    public TableMetadata refresh() {
-      if (committed && failure.equals("refresh_fails")) {
-        throw new IllegalStateException("Injected refresh failure");
-      }
-      return delegate.refresh();
-    }
-
-    @Override
-    public void commit(TableMetadata base, TableMetadata metadata) {
-      if (failure.equals("commit_fails")) {
-        throw new CommitFailedException("Injected commit failure");
-      }
-      delegate.commit(base, metadata);
-      committed = true;
-      if (failure.equals("commit_unknown")) {
-        throw new CommitStateUnknownException(new RuntimeException("Injected unknown state"));
-      }
-    }
-
-    @Override
-    public FileIO io() {
-      return delegate.io();
-    }
-
-    @Override
-    public String metadataFileLocation(String fileName) {
-      return delegate.metadataFileLocation(fileName);
-    }
-
-    @Override
-    public LocationProvider locationProvider() {
-      return delegate.locationProvider();
-    }
   }
 }
