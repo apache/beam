@@ -27,11 +27,14 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecord;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.iceberg.HasTableOperations;
@@ -39,7 +42,10 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Expires snapshots from each input table with a metadata-only commit, and describes the snapshots
@@ -66,6 +72,13 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *   <li>{@link #EXPIRED_COUNTS}: the number of expired snapshots of every table, including zero.
  * </ul>
  *
+ * <p>A table that fails is passed to the {@link BadRecordRouter}, with the table identifier as the
+ * record and a description of whether the table may have been changed ({@link
+ * #FAILED_BEFORE_COMMIT}, {@link #COMMIT_FAILED}, {@link #COMMIT_OUTCOME_UNKNOWN}, {@link
+ * #FAILED_AFTER_COMMIT}). The default {@link BadRecordRouter#THROWING_ROUTER} rethrows the failure;
+ * {@link BadRecordRouter#RECORDING_ROUTER} emits a {@link BadRecord} to {@link
+ * BadRecordRouter#BAD_RECORD_TAG} instead, and nothing else is emitted for the table.
+ *
  * <p>The commit is not idempotent. If the bundle is retried after the commit succeeds, the retry
  * finds nothing to expire, and the files that only the expired snapshots referenced remain in
  * storage until an orphan-file cleanup removes them. The same happens if the commit's outcome is
@@ -85,16 +98,51 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
   static final String TABLES_PROCESSED = "tablesProcessed";
   static final String SNAPSHOTS_EXPIRED = "snapshotsExpired";
 
+  /** Describes a table that failed before the expiration was committed. */
+  static final String FAILED_BEFORE_COMMIT =
+      "Failed to expire snapshots before committing. The table was not changed.";
+
+  /** Describes a table whose expiration commit failed. */
+  static final String COMMIT_FAILED =
+      "Failed to commit the snapshot expiration. The table was not changed.";
+
+  /** Describes a table whose expiration commit may or may not have succeeded. */
+  static final String COMMIT_OUTCOME_UNKNOWN =
+      "The outcome of the snapshot expiration commit is unknown. If snapshots were expired, no"
+          + " files were deleted: run an orphan file cleanup to remove the files that only the"
+          + " expired snapshots referenced.";
+
+  /** Describes a table whose expiration was committed, but whose deletions were not planned. */
+  static final String FAILED_AFTER_COMMIT =
+      "The snapshot expiration was committed, but planning the file deletions failed and no files"
+          + " were deleted. If snapshots were expired, run an orphan file cleanup to remove the files"
+          + " that only the expired snapshots referenced.";
+
+  private static final Logger LOG = LoggerFactory.getLogger(PlanExpireSnapshotsFn.class);
+
   private final IcebergCatalogConfig catalogConfig;
   private final Options options;
+  private final BadRecordRouter badRecordRouter;
   private final Counter tablesProcessed =
       Metrics.counter(PlanExpireSnapshotsFn.class, TABLES_PROCESSED);
   private final Counter snapshotsExpired =
       Metrics.counter(PlanExpireSnapshotsFn.class, SNAPSHOTS_EXPIRED);
 
+  /** Creates a planner that rethrows failures. */
   PlanExpireSnapshotsFn(IcebergCatalogConfig catalogConfig, Options options) {
+    this(catalogConfig, options, BadRecordRouter.THROWING_ROUTER);
+  }
+
+  /**
+   * Creates a planner that passes failed tables to {@code badRecordRouter}. With {@link
+   * BadRecordRouter#RECORDING_ROUTER}, the {@code ParDo} must declare {@link
+   * BadRecordRouter#BAD_RECORD_TAG} as an output.
+   */
+  PlanExpireSnapshotsFn(
+      IcebergCatalogConfig catalogConfig, Options options, BadRecordRouter badRecordRouter) {
     this.catalogConfig = catalogConfig;
     this.options = options;
+    this.badRecordRouter = badRecordRouter;
   }
 
   /** The expiration options. Unset options fall back to the table's properties. */
@@ -161,65 +209,90 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
   }
 
   @ProcessElement
-  public void processElement(@Element String tableIdentifier, MultiOutputReceiver output) {
-    // Plan from current metadata, on a table instance of our own: the instances in TableCache are
-    // shared by other threads, which may refresh their metadata concurrently, so metadata read
-    // through them after the commit could be older than the metadata read before it.
-    Table table =
-        catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(tableIdentifier));
-    MaintenanceChecks.checkGcEnabled(table, "expire snapshots");
-    MaintenanceChecks.checkFormatVersionSupported(table, "expire snapshots");
-    TableOperations operations = operations(table, tableIdentifier);
-
-    // The metadata objects are immutable, so each captures the table at one point in time.
-    TableMetadata before = operations.current();
-    commit(table, tableIdentifier);
-    TableMetadata after = operations.refresh();
-
-    Set<Long> retainedIds = new HashSet<>();
-    for (Snapshot snapshot : after.snapshots()) {
-      retainedIds.add(snapshot.snapshotId());
+  public void processElement(@Element String tableIdentifier, MultiOutputReceiver output)
+      throws Exception {
+    TableOperations operations;
+    TableMetadata before;
+    org.apache.iceberg.ExpireSnapshots expiration;
+    try {
+      // Plan from current metadata, on a table instance of our own: the instances in TableCache
+      // are shared by other threads, which may refresh their metadata concurrently, so metadata
+      // read through them after the commit could be older than the metadata read before it.
+      Table table =
+          catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(tableIdentifier));
+      MaintenanceChecks.checkGcEnabled(table, "expire snapshots");
+      MaintenanceChecks.checkFormatVersionSupported(table, "expire snapshots");
+      operations = operations(table, tableIdentifier);
+      // The metadata objects are immutable, so each captures the table at one point in time.
+      before = operations.current();
+      expiration = configure(table, options);
+    } catch (RuntimeException e) {
+      route(badRecordRouter, output, tableIdentifier, e, FAILED_BEFORE_COMMIT);
+      return;
     }
+
+    try {
+      commit(expiration, tableIdentifier);
+    } catch (RuntimeException e) {
+      String description = notCommitted(e) ? COMMIT_FAILED : COMMIT_OUTCOME_UNKNOWN;
+      route(badRecordRouter, output, tableIdentifier, e, description);
+      return;
+    }
+
+    // Everything is computed before anything is emitted, so that a failure here emits nothing for
+    // the table: emitting deletion candidates without all of the reachable snapshots would delete
+    // files that are still in use.
     List<Snapshot> expired = new ArrayList<>();
-    for (Snapshot snapshot : before.snapshots()) {
-      if (!retainedIds.contains(snapshot.snapshotId())) {
-        expired.add(snapshot);
+    List<SnapshotDescriptor> descriptors = new ArrayList<>();
+    try {
+      TableMetadata after = operations.refresh();
+      Set<Long> retainedIds = new HashSet<>();
+      for (Snapshot snapshot : after.snapshots()) {
+        retainedIds.add(snapshot.snapshotId());
       }
+      for (Snapshot snapshot : before.snapshots()) {
+        if (!retainedIds.contains(snapshot.snapshotId())) {
+          expired.add(snapshot);
+        }
+      }
+      if (!expired.isEmpty()) {
+        // Expired snapshots are read with the metadata from before the commit, which still has
+        // their statistics files and partition specs; retained snapshots with the metadata after.
+        descriptors.addAll(
+            SnapshotDescriptor.describe(
+                tableIdentifier,
+                expired,
+                false,
+                before.statisticsFiles(),
+                before.partitionStatisticsFiles(),
+                before.specsById()));
+        descriptors.addAll(
+            SnapshotDescriptor.describe(
+                tableIdentifier,
+                after.snapshots(),
+                true,
+                after.statisticsFiles(),
+                after.partitionStatisticsFiles(),
+                ImmutableMap.of()));
+      }
+    } catch (RuntimeException e) {
+      route(badRecordRouter, output, tableIdentifier, e, FAILED_AFTER_COMMIT);
+      return;
     }
 
     tablesProcessed.inc();
     snapshotsExpired.inc(expired.size());
     output.get(EXPIRED_COUNTS).output(KV.of(tableIdentifier, (long) expired.size()));
-    if (expired.isEmpty()) {
-      return;
-    }
-
-    // Expired snapshots are read with the metadata from before the commit, which still has their
-    // statistics files and partition specs; retained snapshots with the metadata after it.
-    for (SnapshotDescriptor descriptor :
-        SnapshotDescriptor.describe(
-            tableIdentifier,
-            expired,
-            false,
-            before.statisticsFiles(),
-            before.partitionStatisticsFiles(),
-            before.specsById())) {
-      output.get(SNAPSHOTS).output(descriptor);
-    }
-    for (SnapshotDescriptor descriptor :
-        SnapshotDescriptor.describe(
-            tableIdentifier,
-            after.snapshots(),
-            true,
-            after.statisticsFiles(),
-            after.partitionStatisticsFiles(),
-            ImmutableMap.of())) {
+    for (SnapshotDescriptor descriptor : descriptors) {
       output.get(SNAPSHOTS).output(descriptor);
     }
   }
 
-  /** Commits the expiration without deleting files. */
-  private void commit(Table table, String tableIdentifier) {
+  /**
+   * Returns Iceberg's expiration of {@code table} with the {@code options} that are set, configured
+   * not to delete files.
+   */
+  static org.apache.iceberg.ExpireSnapshots configure(Table table, Options options) {
     org.apache.iceberg.ExpireSnapshots expire = table.expireSnapshots().cleanExpiredFiles(false);
     Long expireOlderThanMillis = options.getExpireOlderThanMillis();
     if (expireOlderThanMillis != null) {
@@ -236,17 +309,61 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
     if (cleanExpiredMetadata != null) {
       expire = expire.cleanExpiredMetadata(cleanExpiredMetadata);
     }
+    return expire;
+  }
+
+  /** Commits {@code expiration}, adding the table to the message of an invalid request. */
+  private static void commit(
+      org.apache.iceberg.ExpireSnapshots expiration, String tableIdentifier) {
     try {
-      expire.commit();
+      expiration.commit();
     } catch (IllegalArgumentException e) {
-      // For example, "Cannot expire N. Still referenced by refs: [tag]".
-      throw new IllegalArgumentException(
-          String.format("Cannot expire snapshots of table %s: %s", tableIdentifier, e.getMessage()),
-          e);
+      throw withTable(e, tableIdentifier);
     }
   }
 
-  private static TableOperations operations(Table table, String tableIdentifier) {
+  /**
+   * Returns {@code e} with {@code tableIdentifier} in its message. Iceberg rejects an expiration
+   * with an {@link IllegalArgumentException}, for example "Cannot expire N. Still referenced by
+   * refs: [tag]", before committing.
+   */
+  static IllegalArgumentException withTable(IllegalArgumentException e, String tableIdentifier) {
+    return new IllegalArgumentException(
+        String.format("Cannot expire snapshots of table %s: %s", tableIdentifier, e.getMessage()),
+        e);
+  }
+
+  /**
+   * Returns whether a failed commit is known not to have changed the table. As in Iceberg's strict
+   * cleanup, only failures marked {@link CleanableFailure} (such as {@code CommitFailedException}
+   * and {@code ValidationException}) are known not to have committed, along with requests that
+   * Iceberg rejected before committing ({@link IllegalArgumentException}). Any other failure,
+   * including {@code CommitStateUnknownException}, may have committed.
+   */
+  static boolean notCommitted(RuntimeException e) {
+    return e instanceof CleanableFailure || e instanceof IllegalArgumentException;
+  }
+
+  /**
+   * Logs the failure of table {@code tableIdentifier} with {@code description}, which the default
+   * router does not report, and passes it to {@code router}. An interrupted thread is not a table
+   * failure, so the exception is rethrown instead, and the bundle fails.
+   */
+  static void route(
+      BadRecordRouter router,
+      MultiOutputReceiver output,
+      String tableIdentifier,
+      RuntimeException e,
+      String description)
+      throws Exception {
+    if (Thread.currentThread().isInterrupted()) {
+      throw e;
+    }
+    LOG.warn("Failed to expire snapshots of table {}. {}", tableIdentifier, description, e);
+    router.route(output, tableIdentifier, StringUtf8Coder.of(), e, description);
+  }
+
+  static TableOperations operations(Table table, String tableIdentifier) {
     if (!(table instanceof HasTableOperations)) {
       throw new UnsupportedOperationException(
           String.format(
