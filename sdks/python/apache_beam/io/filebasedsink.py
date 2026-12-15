@@ -68,12 +68,10 @@ def _delete_literal(paths):
 
 
 def _format_window_bound(timestamp):
-  """Formats a window bound for the window_utc part of a shard name.
+  """Formats a window bound as %Y-%m-%dT%H-%M-%S for window_utc.
 
-  The format is %Y-%m-%dT%H-%M-%S. to_utc_isoformat() also supports bounds that
-  datetime does not. For example, elements that GroupByKey or BatchElements
-  output in the global window have the timestamp of the end of the global
-  window, so FixedWindows assigns them to a window in the year 294247.
+  Uses to_utc_isoformat() to support years outside datetime's range (e.g. end
+  of the global window), dropping any fractional seconds.
   """
   return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
 
