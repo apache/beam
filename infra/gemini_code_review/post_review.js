@@ -18,14 +18,122 @@
 
 'use strict';
 
-module.exports = async function postReview({ github, context, core }) {
-  const fs = require('fs');
-  const prNumber = Number(process.env.PR_NUMBER);
+const fs = require('fs');
+const path = require('path');
+
+const READY_FOR_HUMAN_LABEL = 'ready-for-human';
+const BOT_LOGIN = 'github-actions[bot]';
+const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
+const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
+
+function isBlockingSeverity(severity) {
+  return typeof severity === 'string' && BLOCKING_SEVERITY_RE.test(severity);
+}
+
+function isPriorBlockingBotComment(comment) {
+  if (!comment || comment.user !== BOT_LOGIN) {
+    return false;
+  }
+  if (comment.in_reply_to_id) {
+    return false;
+  }
+  if (comment.isResolved === true || comment.isOutdated === true) {
+    return false;
+  }
+  return (
+    typeof comment.body === 'string' &&
+    BLOCKING_BODY_PREFIX_RE.test(comment.body)
+  );
+}
+
+function countPriorUnresolvedBlockingThreads(threadsData) {
+  if (!threadsData || !Array.isArray(threadsData.inline_comments)) {
+    return 0;
+  }
+  return threadsData.inline_comments.filter(isPriorBlockingBotComment).length;
+}
+
+function resolveThreadsPath(env = process.env) {
+  // run_review_agent.sh moves staged threads.json into pr_context/threads.json before Pass 2.
+  const prContextPath = path.resolve('pr_context', 'threads.json');
+  if (fs.existsSync(prContextPath)) {
+    return prContextPath;
+  }
+  if (env.RUNNER_TEMP) {
+    const tempPath = path.join(env.RUNNER_TEMP, 'gemini_review_threads.json');
+    if (fs.existsSync(tempPath)) {
+      return tempPath;
+    }
+  }
+  const fallback = path.resolve('verifier_only', 'threads.json');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+function isValidReviewPayload(obj) {
+  return Boolean(
+    obj &&
+      typeof obj === 'object' &&
+      typeof obj.summary === 'string' &&
+      Array.isArray(obj.comments)
+  );
+}
+
+async function syncReadyForHumanLabel({
+  github,
+  context,
+  core,
+  prNumber,
+  shouldApply,
+  dryRun,
+}) {
+  if (dryRun) {
+    core.info(
+      `[DRY RUN] Would ${shouldApply ? 'add' : 'remove'} label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
+    );
+    return;
+  }
+
+  if (shouldApply) {
+    await github.rest.issues.addLabels({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      labels: [READY_FOR_HUMAN_LABEL],
+    });
+    core.info(`Added label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`);
+  } else {
+    try {
+      await github.rest.issues.removeLabel({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        name: READY_FOR_HUMAN_LABEL,
+      });
+      core.info(
+        `Removed label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
+      );
+    } catch (err) {
+      if (err && err.status === 404) {
+        core.info(
+          `Label \`${READY_FOR_HUMAN_LABEL}\` not present on PR #${prNumber}; nothing to remove.`
+        );
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function postReview({ github, context, core, env = process.env }) {
+  const prNumber = Number(env.PR_NUMBER);
+  const dryRun = env.DRY_RUN === 'true';
   const rawResponse = fs.existsSync('gemini_response.txt')
     ? fs.readFileSync('gemini_response.txt', 'utf8').trim()
     : '';
   if (!rawResponse) {
-    core.warning('Gemini agent returned an empty response; skipping PR review submission.');
+    core.warning(
+      'Gemini agent returned an empty response; skipping PR review submission.'
+    );
     return;
   }
 
@@ -35,42 +143,64 @@ module.exports = async function postReview({ github, context, core }) {
   const validLines = fs.existsSync('pr_context/valid_lines.json')
     ? JSON.parse(fs.readFileSync('pr_context/valid_lines.json', 'utf8'))
     : {};
+  const threadsPath = resolveThreadsPath(env);
+  const threadsData = threadsPath
+    ? JSON.parse(fs.readFileSync(threadsPath, 'utf8'))
+    : null;
 
   function findContainingHunk(filePath, side, lineNum) {
     const entry = validLines[filePath];
     if (!entry) return null;
     const hunks = side === 'LEFT' ? entry.left : entry.right;
     if (!Array.isArray(hunks)) return null;
-    return hunks.find(([start, end]) => lineNum >= start && lineNum <= end) || null;
+    return (
+      hunks.find(([start, end]) => lineNum >= start && lineNum <= end) || null
+    );
   }
 
-  let parsed;
+  let parsed = null;
+  let parseFailed = false;
   const fencedMatch = rawResponse.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-  const candidateJson = fencedMatch ? fencedMatch[1].trim() : rawResponse;
-  try {
-    parsed = JSON.parse(candidateJson);
-  } catch (firstErr) {
-    const firstBrace = rawResponse.indexOf('{');
-    const lastBrace = rawResponse.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      try {
-        parsed = JSON.parse(rawResponse.slice(firstBrace, lastBrace + 1));
-      } catch (secondErr) {
-        core.warning(`Failed to parse Gemini JSON response (${secondErr.message}); falling back to summary-only output.`);
-        parsed = { summary: rawResponse, comments: [] };
+  const candidates = [fencedMatch ? fencedMatch[1].trim() : rawResponse];
+  const firstBrace = rawResponse.indexOf('{');
+  const lastBrace = rawResponse.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(rawResponse.slice(firstBrace, lastBrace + 1));
+  }
+  let lastParseErr = 'missing string summary or array comments';
+  for (const candidate of candidates) {
+    try {
+      const obj = JSON.parse(candidate);
+      if (isValidReviewPayload(obj)) {
+        parsed = obj;
+        break;
       }
-    } else {
-      core.warning(`Failed to parse Gemini JSON response (${firstErr.message}); falling back to summary-only output.`);
-      parsed = { summary: rawResponse, comments: [] };
+      lastParseErr = 'missing string summary or array comments';
+    } catch (err) {
+      lastParseErr = err.message;
     }
+  }
+  if (!parsed) {
+    parseFailed = true;
+    core.warning(
+      `Failed to parse Gemini review JSON response (${lastParseErr}); falling back to summary-only output.`
+    );
+    parsed = { summary: rawResponse, comments: [] };
   }
 
   const inlineComments = [];
   const unplacedNotes = [];
+  let newBlockingCount = 0;
   if (Array.isArray(parsed.comments)) {
     for (const item of parsed.comments) {
       if (!item || !item.path || !item.body) {
         continue;
+      }
+      if (
+        isBlockingSeverity(item.severity) ||
+        BLOCKING_BODY_PREFIX_RE.test(String(item.body))
+      ) {
+        newBlockingCount += 1;
       }
       const side = item.side === 'LEFT' ? 'LEFT' : 'RIGHT';
       const line = Number(item.line);
@@ -84,7 +214,9 @@ module.exports = async function postReview({ github, context, core }) {
         String(item.suggestion).trim() !== 'null';
 
       const isValidLine = Number.isInteger(line) && line > 0;
-      const endHunk = isValidLine ? findContainingHunk(item.path, side, line) : null;
+      const endHunk = isValidLine
+        ? findContainingHunk(item.path, side, line)
+        : null;
 
       if (!endHunk) {
         const lineLabel = isValidLine ? ` (line ${line})` : '';
@@ -135,16 +267,37 @@ module.exports = async function postReview({ github, context, core }) {
     }
   }
 
+  const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
+  const totalBlockingCount = newBlockingCount + priorBlockingCount;
+  const readyForHuman = !parseFailed && totalBlockingCount === 0;
+
   const baseSummary = parsed.summary
     ? String(parsed.summary).trim()
     : '## 📋 Review Summary\n\nAutomated code review completed.';
   const sections = [baseSummary];
   if (unplacedNotes.length > 0) {
-    sections.push('## 💬 Additional Findings (Outside Diff Hunks)\n\n' + unplacedNotes.join('\n\n'));
+    sections.push(
+      '## 💬 Additional Findings (Outside Diff Hunks)\n\n' +
+        unplacedNotes.join('\n\n')
+    );
   }
-  sections.push('---\n*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*');
+  const footerLines = [];
+  if (totalBlockingCount > 0) {
+    const scopeNote =
+      newBlockingCount > 0
+        ? 'please address the Critical/High/Medium finding(s) above (and mark addressed review threads as resolved)'
+        : 'please resolve the remaining unresolved Critical/High/Medium finding(s) on this PR (marking the review threads as resolved)';
+    footerLines.push(
+      `*Action required before human review: ${scopeNote} and comment \`/gemini review\` to re-verify and add the \`${READY_FOR_HUMAN_LABEL}\` label. Our reviewer-assignment bot may not assign a human reviewer until these issues are resolved; if you need help working through the findings, please reach out to [dev@beam.apache.org](https://beam.apache.org/community/contact-us/).*`
+    );
+  }
+  footerLines.push(
+    '*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*'
+  );
+  sections.push(`---\n${footerLines.join('\n')}`);
   const reviewBody = sections.join('\n\n');
 
+  // Advisory bot invariant: event is always COMMENT (never APPROVE).
   const reviewPayload = {
     owner: context.repo.owner,
     repo: context.repo.repo,
@@ -157,13 +310,15 @@ module.exports = async function postReview({ github, context, core }) {
     reviewPayload.commit_id = headSha;
   }
 
-  if (process.env.DRY_RUN === 'true') {
+  if (dryRun) {
     const headerLines = [
       '========== GEMINI CODE REVIEW DRY RUN (NOT POSTED) ==========',
       `PR: #${prNumber}`,
       `Commit: ${headSha || 'latest'}`,
       `Validated inline comments: ${inlineComments.length}`,
       `Unplaced notes: ${unplacedNotes.length}`,
+      `Blocking findings (new=${newBlockingCount}, prior=${priorBlockingCount}): ${totalBlockingCount}`,
+      `Would apply \`${READY_FOR_HUMAN_LABEL}\`: ${readyForHuman}`,
       '--- REVIEW BODY ---',
       reviewBody,
       '--- INLINE COMMENTS ---',
@@ -173,7 +328,9 @@ module.exports = async function postReview({ github, context, core }) {
     } else {
       inlineComments.forEach((c, idx) => {
         const range = c.start_line ? `${c.start_line}-${c.line}` : `${c.line}`;
-        headerLines.push(`\n[${idx + 1}/${inlineComments.length}] ${c.path}:${range} (${c.side})\n${c.body}`);
+        headerLines.push(
+          `\n[${idx + 1}/${inlineComments.length}] ${c.path}:${range} (${c.side})\n${c.body}`
+        );
       });
     }
     headerLines.push('========== END GEMINI CODE REVIEW DRY RUN ==========');
@@ -182,12 +339,14 @@ module.exports = async function postReview({ github, context, core }) {
     core.info(JSON.stringify(reviewPayload, null, 2));
     core.info('::endgroup::');
 
-    if (process.env.GITHUB_STEP_SUMMARY) {
+    if (env.GITHUB_STEP_SUMMARY) {
       const mdParts = [
         `# Gemini Code Review Dry Run — PR #${prNumber}`,
         `- **Commit:** \`${headSha || 'latest'}\``,
         `- **Validated inline comments:** ${inlineComments.length}`,
         `- **Unplaced notes:** ${unplacedNotes.length}`,
+        `- **Blocking findings (Critical/High/Medium):** ${totalBlockingCount} (new=${newBlockingCount}, prior=${priorBlockingCount})`,
+        `- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${readyForHuman}`,
         '- **Posted to GitHub:** No (`dry_run=true`)',
         '',
         reviewBody,
@@ -195,11 +354,18 @@ module.exports = async function postReview({ github, context, core }) {
       if (inlineComments.length > 0) {
         mdParts.push('', '## Validated Inline Comments');
         inlineComments.forEach((c, idx) => {
-          const range = c.start_line ? `lines ${c.start_line}-${c.line}` : `line ${c.line}`;
-          mdParts.push('', `### ${idx + 1}. \`${c.path}\` (${range}, \`${c.side}\`)`, '', c.body);
+          const range = c.start_line
+            ? `lines ${c.start_line}-${c.line}`
+            : `line ${c.line}`;
+          mdParts.push(
+            '',
+            `### ${idx + 1}. \`${c.path}\` (${range}, \`${c.side}\`)`,
+            '',
+            c.body
+          );
         });
       }
-      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, mdParts.join('\n') + '\n', 'utf8');
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, mdParts.join('\n') + '\n', 'utf8');
     }
     return;
   }
@@ -208,19 +374,22 @@ module.exports = async function postReview({ github, context, core }) {
     await github.rest.pulls.createReview(reviewPayload);
     core.info(
       `Posted Gemini review on PR #${prNumber} (${headSha || 'latest'}) with ` +
-      `${inlineComments.length} inline comment(s) and ${unplacedNotes.length} summary note(s).`
+        `${inlineComments.length} inline comment(s) and ${unplacedNotes.length} summary note(s).`
     );
   } catch (reviewErr) {
-    core.warning(`Failed to post inline review comments (${reviewErr.message}); falling back to summary-only review.`);
+    core.warning(
+      `Failed to post inline review comments (${reviewErr.message}); falling back to summary-only review.`
+    );
     const allNotes = inlineComments.map(
-      c => `- **\`${c.path}\` (${c.start_line ? `lines ${c.start_line}-${c.line}` : `line ${c.line}`})**: ${c.body}`
+      (c) =>
+        `- **\`${c.path}\` (${c.start_line ? `lines ${c.start_line}-${c.line}` : `line ${c.line}`})**: ${c.body}`
     );
     const fallbackSections = [baseSummary];
     const combined = [...allNotes, ...unplacedNotes];
     if (combined.length > 0) {
       fallbackSections.push('## 💬 Inline Findings\n\n' + combined.join('\n\n'));
     }
-    fallbackSections.push('---\n*💡 Tip: Comment `/gemini review` on this pull request to trigger a new Gemini code review.*');
+    fallbackSections.push(`---\n${footerLines.join('\n')}`);
 
     const fallbackPayload = {
       owner: context.repo.owner,
@@ -234,4 +403,25 @@ module.exports = async function postReview({ github, context, core }) {
     }
     await github.rest.pulls.createReview(fallbackPayload);
   }
-};
+
+  if (!parseFailed) {
+    await syncReadyForHumanLabel({
+      github,
+      context,
+      core,
+      prNumber,
+      shouldApply: readyForHuman,
+      dryRun,
+    });
+  }
+}
+
+postReview.READY_FOR_HUMAN_LABEL = READY_FOR_HUMAN_LABEL;
+postReview.isBlockingSeverity = isBlockingSeverity;
+postReview.isPriorBlockingBotComment = isPriorBlockingBotComment;
+postReview.countPriorUnresolvedBlockingThreads =
+  countPriorUnresolvedBlockingThreads;
+postReview.resolveThreadsPath = resolveThreadsPath;
+postReview.isValidReviewPayload = isValidReviewPayload;
+
+module.exports = postReview;
