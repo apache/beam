@@ -583,20 +583,29 @@ public class LogicalTypesTest {
         FieldType.logicalType(Geometry.of()), FieldType.logicalType(Geometry.of("ogc:crs84")));
     assertThrows(IllegalArgumentException.class, () -> Geometry.of(""));
     assertThrows(IllegalArgumentException.class, () -> Geography.of(""));
-    // Iceberg can't read back a geography CRS with a comma, but it can a geometry one
-    assertThrows(IllegalArgumentException.class, () -> Geography.of("OGC:CRS84, spherical"));
-    assertEquals("a,b", Geometry.of("a,b").getCrs());
+    assertEquals("a,b", Geography.of("a,b").getCrs());
+
+    // a geography's edge algorithm is part of its type, and spherical by default
+    assertEquals(Geography.EdgeAlgorithm.SPHERICAL, Geography.of().getAlgorithm());
+    assertEquals(
+        FieldType.logicalType(Geography.of()),
+        FieldType.logicalType(Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.SPHERICAL)));
+    assertNotEquals(
+        FieldType.logicalType(Geography.of()),
+        FieldType.logicalType(Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY)));
 
     // other SDKs send these types without a Java payload
     Schema schema =
         Schema.builder()
             .addLogicalTypeField("shape", Geometry.of())
             .addLogicalTypeField("place", Geography.of())
+            .addLogicalTypeField("route", Geography.of("EPSG:4326", Geography.EdgeAlgorithm.KARNEY))
             .build();
     Schema decoded =
         SchemaTranslation.schemaFromProto(SchemaTranslation.schemaToProto(schema, false));
     assertEquals(Geometry.class, decoded.getField("shape").getType().getLogicalType().getClass());
     assertEquals(Geography.class, decoded.getField("place").getType().getLogicalType().getClass());
+    assertEquals(schema.getField("route").getType(), decoded.getField("route").getType());
   }
 
   @Test

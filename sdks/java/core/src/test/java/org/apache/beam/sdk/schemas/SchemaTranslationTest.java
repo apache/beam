@@ -513,6 +513,7 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(DateTime.NANOS))
           .add(FieldType.logicalType(Geometry.of("EPSG:3857")))
           .add(FieldType.logicalType(Geography.of("EPSG:4326")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326", Geography.EdgeAlgorithm.VINCENTY)))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();
