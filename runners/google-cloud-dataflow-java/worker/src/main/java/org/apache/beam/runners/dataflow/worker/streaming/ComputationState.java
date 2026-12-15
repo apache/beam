@@ -128,8 +128,7 @@ public class ComputationState {
    * execution or successfully queued for its key.
    */
   public boolean tryActivateWork(ExecutableWork executableWork) {
-    long workBytes = executableWork.work().getSerializedWorkItemSize();
-    if (!executor.tryReserve(workBytes)) {
+    if (!executor.tryReserve(executableWork.work())) {
       return false;
     }
     executableWork.markReserved();
@@ -137,57 +136,28 @@ public class ComputationState {
         activeWorkState.activateWorkForKey(executableWork, this::onPurgedQueuedWork);
     if (result == ActiveWorkState.ActivateWorkResult.DUPLICATE
         || result == ActiveWorkState.ActivateWorkResult.STALE) {
-      executor.cancelReserve(workBytes);
+      executor.cancelReserve(executableWork.work());
       return false;
     }
     if (result == ActiveWorkState.ActivateWorkResult.QUEUED) {
       return true;
     }
     if (result == ActiveWorkState.ActivateWorkResult.EXECUTE) {
-      try {
-        executor.executeReserved(executableWork, workBytes);
-        return true;
-      } catch (Throwable t) {
-        rollbackFailedActivation(executableWork, t);
-        throw t;
-      }
+      executor.executeReserved(executableWork);
+      return true;
     }
-    executor.cancelReserve(workBytes);
+    executor.cancelReserve(executableWork.work());
     throw new IllegalStateException("Unrecognized ActivateWorkResult: " + result);
   }
 
   private void onPurgedQueuedWork(ExecutableWork purged) {
     if (purged.isReserved()) {
-      executor.cancelReserve(purged.work().getSerializedWorkItemSize());
-    }
-  }
-
-  private void rollbackFailedActivation(ExecutableWork failedWork, Throwable failure) {
-    Optional<ExecutableWork> nextWork =
-        activeWorkState.completeWorkAndGetNextWorkForKey(
-            failedWork.work().getShardedKey(), failedWork.id());
-    while (nextWork.isPresent()) {
-      ExecutableWork candidate = nextWork.get();
-      try {
-        if (candidate.isReserved()) {
-          executeReserved(candidate);
-        } else {
-          forceExecute(candidate);
-        }
-        return;
-      } catch (RuntimeException e) {
-        if (!failure.equals(e)) {
-          failure.addSuppressed(e);
-        }
-        nextWork =
-            activeWorkState.completeWorkAndGetNextWorkForKey(
-                candidate.work().getShardedKey(), candidate.id());
-      }
+      executor.cancelReserve(purged.work());
     }
   }
 
   public void failWork(ImmutableList<WorkIdWithShardingKey> failedWork) {
-    activeWorkState.failWorkForKey(failedWork);
+    activeWorkState.failWorkForKey(failedWork, this::onPurgedQueuedWork);
   }
 
   /**
@@ -199,7 +169,7 @@ public class ComputationState {
         .ifPresent(
             work -> {
               if (work.isReserved()) {
-                executeReserved(work);
+                executor.executeReserved(work);
               } else {
                 forceExecute(work);
               }
@@ -219,10 +189,6 @@ public class ComputationState {
 
   private void execute(ExecutableWork executableWork) {
     executor.execute(executableWork, executableWork.work().getSerializedWorkItemSize());
-  }
-
-  private void executeReserved(ExecutableWork executableWork) {
-    executor.executeReserved(executableWork, executableWork.work().getSerializedWorkItemSize());
   }
 
   private void forceExecute(ExecutableWork executableWork) {

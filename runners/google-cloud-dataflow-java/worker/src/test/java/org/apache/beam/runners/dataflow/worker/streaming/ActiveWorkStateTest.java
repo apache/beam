@@ -117,7 +117,7 @@ public class ActiveWorkStateTest {
   public void testActivateWorkForKey_EXECUTE_unknownKey() {
     ActivateWorkResult activateWorkResult =
         activeWorkState.activateWorkForKey(
-            createWork(createWorkItem(1L, 1L, shardedKey("someKey", 1L))));
+            createWork(createWorkItem(1L, 1L, shardedKey("someKey", 1L))), unused -> {});
 
     assertEquals(ActivateWorkResult.EXECUTE, activateWorkResult);
   }
@@ -130,7 +130,7 @@ public class ActiveWorkStateTest {
 
     ActivateWorkResult activateWorkResult =
         activeWorkState.activateWorkForKey(
-            createWork(createWorkItem(workToken, cacheToken, shardedKey)));
+            createWork(createWorkItem(workToken, cacheToken, shardedKey)), unused -> {});
 
     Optional<ExecutableWork> nextWorkForKey =
         activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workId(workToken, cacheToken));
@@ -146,9 +146,11 @@ public class ActiveWorkStateTest {
     ShardedKey shardedKey = shardedKey("someKey", 1L);
 
     // ActivateWork with the same shardedKey, and the same workTokens.
-    activeWorkState.activateWorkForKey(createWork(createWorkItem(workToken, 1L, shardedKey)));
+    activeWorkState.activateWorkForKey(
+        createWork(createWorkItem(workToken, 1L, shardedKey)), unused -> {});
     ActivateWorkResult activateWorkResult =
-        activeWorkState.activateWorkForKey(createWork(createWorkItem(workToken, 1L, shardedKey)));
+        activeWorkState.activateWorkForKey(
+            createWork(createWorkItem(workToken, 1L, shardedKey)), unused -> {});
 
     assertEquals(ActivateWorkResult.DUPLICATE, activateWorkResult);
   }
@@ -158,9 +160,11 @@ public class ActiveWorkStateTest {
     ShardedKey shardedKey = shardedKey("someKey", 1L);
 
     // ActivateWork with the same shardedKey, but different workTokens.
-    activeWorkState.activateWorkForKey(createWork(createWorkItem(1L, 1L, shardedKey)));
+    activeWorkState.activateWorkForKey(
+        createWork(createWorkItem(1L, 1L, shardedKey)), unused -> {});
     ActivateWorkResult activateWorkResult =
-        activeWorkState.activateWorkForKey(createWork(createWorkItem(2L, 1L, shardedKey)));
+        activeWorkState.activateWorkForKey(
+            createWork(createWorkItem(2L, 1L, shardedKey)), unused -> {});
 
     assertEquals(ActivateWorkResult.QUEUED, activateWorkResult);
   }
@@ -184,7 +188,7 @@ public class ActiveWorkStateTest {
     ExecutableWork workInQueue =
         createWork(createWorkItem(workTokenInQueue, cacheToken, shardedKey));
 
-    activeWorkState.activateWorkForKey(workInQueue);
+    activeWorkState.activateWorkForKey(workInQueue, unused -> {});
     activeWorkState.completeWorkAndGetNextWorkForKey(
         shardedKey, workId(otherWorkToken, cacheToken));
 
@@ -199,8 +203,8 @@ public class ActiveWorkStateTest {
     ExecutableWork activeWork = createWork(createWorkItem(1L, 1L, shardedKey));
     ExecutableWork nextWork = createWork(createWorkItem(2L, 2L, shardedKey));
 
-    activeWorkState.activateWorkForKey(activeWork);
-    activeWorkState.activateWorkForKey(nextWork);
+    activeWorkState.activateWorkForKey(activeWork, unused -> {});
+    activeWorkState.activateWorkForKey(nextWork, unused -> {});
     activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, activeWork.id());
 
     assertEquals(nextWork, firstValue(readOnlyActiveWork.get(shardedKey.shardingKey())));
@@ -214,7 +218,7 @@ public class ActiveWorkStateTest {
 
     ExecutableWork workInQueue = createWork(createWorkItem(1L, 1L, shardedKey));
 
-    activeWorkState.activateWorkForKey(workInQueue);
+    activeWorkState.activateWorkForKey(workInQueue, unused -> {});
     activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workInQueue.id());
 
     assertFalse(readOnlyActiveWork.containsKey(shardedKey.shardingKey()));
@@ -227,8 +231,8 @@ public class ActiveWorkStateTest {
     ExecutableWork workToBeCompleted = createWork(createWorkItem(1L, 1L, shardedKey));
     ExecutableWork nextWork = createWork(createWorkItem(2L, 2L, shardedKey));
 
-    activeWorkState.activateWorkForKey(workToBeCompleted);
-    activeWorkState.activateWorkForKey(nextWork);
+    activeWorkState.activateWorkForKey(workToBeCompleted, unused -> {});
+    activeWorkState.activateWorkForKey(nextWork, unused -> {});
 
     Optional<ExecutableWork> nextWorkOpt =
         activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
@@ -250,8 +254,8 @@ public class ActiveWorkStateTest {
     ExecutableWork workToBeCompleted = createWork(createWorkItem(1L, 1L, shardedKey));
     ExecutableWork nextWork = createWork(createWorkItem(2L, 2L, shardedKey));
 
-    activeWorkState.activateWorkForKey(workToBeCompleted);
-    activeWorkState.activateWorkForKey(nextWork);
+    activeWorkState.activateWorkForKey(workToBeCompleted, unused -> {});
+    activeWorkState.activateWorkForKey(nextWork, unused -> {});
 
     Optional<ExecutableWork> firstNextWork =
         activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
@@ -292,8 +296,8 @@ public class ActiveWorkStateTest {
     ExecutableWork work1 = createWork(createWorkItem(1L, 1L, shardedKey));
     ExecutableWork work2 = createWork(createWorkItem(2L, 2L, shardedKey));
 
-    activeWorkState.activateWorkForKey(work1);
-    activeWorkState.activateWorkForKey(work2);
+    activeWorkState.activateWorkForKey(work1, unused -> {});
+    activeWorkState.activateWorkForKey(work2, unused -> {});
 
     GetWorkBudget expectedActiveBudget1 =
         GetWorkBudget.builder()
@@ -321,8 +325,8 @@ public class ActiveWorkStateTest {
     ExecutableWork work1 = createWork(createWorkItem(1L, 1L, shardedKey));
     ExecutableWork work2 = createWork(createWorkItem(2L, 2L, shardedKey));
 
-    activeWorkState.activateWorkForKey(work1);
-    activeWorkState.activateWorkForKey(work2);
+    activeWorkState.activateWorkForKey(work1, unused -> {});
+    activeWorkState.activateWorkForKey(work2, unused -> {});
     activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, work1.id());
 
     GetWorkBudget expectedActiveBudget =
@@ -341,8 +345,8 @@ public class ActiveWorkStateTest {
     ExecutableWork work1 = createWork(createWorkItem(1L, 1L, shardedKey1));
     ExecutableWork work2 = createWork(createWorkItem(2L, 2L, shardedKey2));
 
-    activeWorkState.activateWorkForKey(work1);
-    activeWorkState.activateWorkForKey(work2);
+    activeWorkState.activateWorkForKey(work1, unused -> {});
+    activeWorkState.activateWorkForKey(work2, unused -> {});
 
     GetWorkBudget expectedActiveBudget =
         GetWorkBudget.builder()
@@ -363,8 +367,8 @@ public class ActiveWorkStateTest {
     ExecutableWork stuckWork1 = createWork(createWorkItem(1L, 1L, shardedKey1), () -> now);
     ExecutableWork unstuckWork2 = createWork(createWorkItem(2L, 1L, shardedKey2), () -> now);
 
-    activeWorkState.activateWorkForKey(stuckWork1);
-    activeWorkState.activateWorkForKey(unstuckWork2);
+    activeWorkState.activateWorkForKey(stuckWork1, unused -> {});
+    activeWorkState.activateWorkForKey(unstuckWork2, unused -> {});
 
     stuckWork1.work().setState(Work.State.COMMITTING);
     unstuckWork2.work().setState(Work.State.PROCESSING);
@@ -386,10 +390,11 @@ public class ActiveWorkStateTest {
     ExecutableWork secondWork = createWork(createWorkItem(workToken, cacheToken2, shardedKey));
     ExecutableWork differentWorkTokenWork = createWork(createWorkItem(1L, 1L, shardedKey));
 
-    activeWorkState.activateWorkForKey(differentWorkTokenWork);
+    activeWorkState.activateWorkForKey(differentWorkTokenWork, unused -> {});
     // ActivateWork with the same shardedKey, and the same workTokens, but different cacheTokens.
-    activeWorkState.activateWorkForKey(firstWork);
-    ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(secondWork);
+    activeWorkState.activateWorkForKey(firstWork, unused -> {});
+    ActivateWorkResult activateWorkResult =
+        activeWorkState.activateWorkForKey(secondWork, unused -> {});
 
     assertEquals(ActivateWorkResult.QUEUED, activateWorkResult);
     assertTrue(readOnlyActiveWork.get(shardedKey.shardingKey()).containsValue(secondWork));
@@ -415,8 +420,9 @@ public class ActiveWorkStateTest {
     ExecutableWork secondWork = createWork(createWorkItem(workToken, cacheToken2, shardedKey));
 
     // ActivateWork with the same shardedKey, and the same workTokens, but different cacheTokens.
-    activeWorkState.activateWorkForKey(firstWork);
-    ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(secondWork);
+    activeWorkState.activateWorkForKey(firstWork, unused -> {});
+    ActivateWorkResult activateWorkResult =
+        activeWorkState.activateWorkForKey(secondWork, unused -> {});
 
     assertEquals(ActivateWorkResult.QUEUED, activateWorkResult);
     assertEquals(firstWork, firstValue(readOnlyActiveWork.get(shardedKey.shardingKey())));
@@ -438,8 +444,9 @@ public class ActiveWorkStateTest {
     ExecutableWork queuedWork = createWork(createWorkItem(queuedWorkToken, cacheToken, shardedKey));
     ExecutableWork newWork = createWork(createWorkItem(newWorkToken, cacheToken, shardedKey));
 
-    activeWorkState.activateWorkForKey(queuedWork);
-    ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(newWork);
+    activeWorkState.activateWorkForKey(queuedWork, unused -> {});
+    ActivateWorkResult activateWorkResult =
+        activeWorkState.activateWorkForKey(newWork, unused -> {});
 
     // newWork should be queued and queuedWork should not be removed since it is currently active.
     assertEquals(ActivateWorkResult.QUEUED, activateWorkResult);
@@ -461,8 +468,8 @@ public class ActiveWorkStateTest {
     ExecutableWork newWork =
         createWork(createWorkItem(newWorkToken, matchingCacheToken, shardedKey));
 
-    activeWorkState.activateWorkForKey(differentWorkTokenWork);
-    activeWorkState.activateWorkForKey(queuedWork);
+    activeWorkState.activateWorkForKey(differentWorkTokenWork, unused -> {});
+    activeWorkState.activateWorkForKey(queuedWork, unused -> {});
     List<ExecutableWork> purgedWork = new ArrayList<>();
     ActivateWorkResult activateWorkResult =
         activeWorkState.activateWorkForKey(newWork, purgedWork::add);
@@ -485,8 +492,9 @@ public class ActiveWorkStateTest {
     ExecutableWork queuedWork = createWork(createWorkItem(queuedWorkToken, cacheToken, shardedKey));
     ExecutableWork newWork = createWork(createWorkItem(newWorkToken, cacheToken, shardedKey));
 
-    activeWorkState.activateWorkForKey(queuedWork);
-    ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(newWork);
+    activeWorkState.activateWorkForKey(queuedWork, unused -> {});
+    ActivateWorkResult activateWorkResult =
+        activeWorkState.activateWorkForKey(newWork, unused -> {});
 
     assertEquals(ActivateWorkResult.STALE, activateWorkResult);
     assertFalse(readOnlyActiveWork.get(shardedKey.shardingKey()).containsValue(newWork));
@@ -502,7 +510,8 @@ public class ActiveWorkStateTest {
           for (long cacheToken : Arrays.asList(5L, 6L)) {
             ShardedKey shardedKey = shardedKey(key, shardingKey);
             ExecutableWork work = createWork(createWorkItem(++workToken, cacheToken, shardedKey));
-            ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(work);
+            ActivateWorkResult activateWorkResult =
+                activeWorkState.activateWorkForKey(work, unused -> {});
             assertThat(activateWorkResult)
                 .isAnyOf(ActivateWorkResult.EXECUTE, ActivateWorkResult.QUEUED);
           }
@@ -519,7 +528,8 @@ public class ActiveWorkStateTest {
             boolean shouldFail = ThreadLocalRandom.current().nextBoolean();
             if (shouldFail) {
               activeWorkState.failWorkForKey(
-                  ImmutableList.of(WorkIdWithShardingKey.create(shardingKey, workId)));
+                  ImmutableList.of(WorkIdWithShardingKey.create(shardingKey, workId)),
+                  unused -> {});
             }
             LinkedHashMap<WorkId, ExecutableWork> workIdExecutableWorkLinkedHashMap =
                 readOnlyActiveWork.get(shardingKey);
@@ -545,7 +555,8 @@ public class ActiveWorkStateTest {
             ++workToken;
             ShardedKey shardedKey = shardedKey(key, shardingKey);
             ExecutableWork work = createWork(createWorkItem(workToken, cacheToken, shardedKey));
-            ActivateWorkResult activateWorkResult = activeWorkState.activateWorkForKey(work);
+            ActivateWorkResult activateWorkResult =
+                activeWorkState.activateWorkForKey(work, unused -> {});
             assertThat(activateWorkResult)
                 .isAnyOf(ActivateWorkResult.EXECUTE, ActivateWorkResult.QUEUED);
 
@@ -565,7 +576,7 @@ public class ActiveWorkStateTest {
     ImmutableList<WorkIdWithShardingKey> toFail1 = toFailBuilder1.build();
     ImmutableList<WorkIdWithShardingKey> toFail2 = toFailBuilder2.build();
 
-    activeWorkState.failWorkForKey(toFail1);
+    activeWorkState.failWorkForKey(toFail1, unused -> {});
 
     for (WorkIdWithShardingKey workIdWithShardingKey : toFail1) {
       assertTrue(
@@ -585,7 +596,7 @@ public class ActiveWorkStateTest {
               .isFailed());
     }
 
-    activeWorkState.failWorkForKey(toFail2);
+    activeWorkState.failWorkForKey(toFail2, unused -> {});
 
     for (WorkIdWithShardingKey workIdWithShardingKey : toFail1) {
       assertTrue(
@@ -615,7 +626,7 @@ public class ActiveWorkStateTest {
     assertNull(activeWorkState.getActiveWork(shardedKey, work.id()));
 
     // Activate work
-    activeWorkState.activateWorkForKey(work);
+    activeWorkState.activateWorkForKey(work, unused -> {});
 
     // Should find it now
     ExecutableWork activeWork = activeWorkState.getActiveWork(shardedKey, work.id());

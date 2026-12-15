@@ -95,29 +95,6 @@ public class StreamingWorkScheduler {
   private final MultiKeyBundleOptions multiKeyBundleOptions;
   private final boolean useWorkReservation;
 
-  public StreamingWorkScheduler(
-      Supplier<Instant> clock,
-      BoundedQueueExecutor workExecutor,
-      ComputationWorkExecutorFactory computationWorkExecutorFactory,
-      WorkFailureProcessor workFailureProcessor,
-      StreamingCommitFinalizer commitFinalizer,
-      StreamingCounters streamingCounters,
-      ConcurrentMap<String, StageInfo> stageInfoMap,
-      DataflowExecutionStateSampler sampler,
-      MultiKeyBundleOptions multiKeyBundleOptions) {
-    this(
-        clock,
-        workExecutor,
-        computationWorkExecutorFactory,
-        workFailureProcessor,
-        commitFinalizer,
-        streamingCounters,
-        stageInfoMap,
-        sampler,
-        multiKeyBundleOptions,
-        /* useWorkReservation= */ false);
-  }
-
   private StreamingWorkScheduler(
       Supplier<Instant> clock,
       BoundedQueueExecutor workExecutor,
