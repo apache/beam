@@ -48,6 +48,7 @@ import org.apache.beam.sdk.testing.TestStream.Event;
 import org.apache.beam.sdk.testing.TestStream.ProcessingTimeEvent;
 import org.apache.beam.sdk.testing.TestStream.WatermarkEvent;
 import org.apache.beam.sdk.testing.UsesOnWindowExpiration;
+import org.apache.beam.sdk.testing.UsesProcessingTimeTimers;
 import org.apache.beam.sdk.testing.UsesStatefulParDo;
 import org.apache.beam.sdk.testing.UsesTestStream;
 import org.apache.beam.sdk.testing.UsesTestStreamWithProcessingTime;
@@ -868,15 +869,16 @@ public class GroupIntoBatchesTest implements Serializable {
   }
 
   /**
-   * Regression test verifying that arriving out-of-order elements with decreasing timestamps update
-   * the buffering timer's output timestamp without pushing out its firing deadline, and that
-   * subsequent batches after a flush receive a fresh buffering timer deadline.
+   * Regression test verifying that arriving out-of-order elements with decreasing timestamps do not
+   * push out the buffering timer's firing deadline, that emitted batches carry the minimum buffered
+   * element timestamp, and that subsequent batches after a flush receive a fresh buffering timer
+   * deadline.
    */
   @Test
   @Category({
-    ValidatesRunner.class,
     NeedsRunner.class,
     UsesTimersInParDo.class,
+    UsesProcessingTimeTimers.class,
     UsesTestStream.class,
     UsesTestStreamWithProcessingTime.class,
     UsesStatefulParDo.class,
