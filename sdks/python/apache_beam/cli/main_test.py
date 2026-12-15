@@ -461,6 +461,20 @@ class PipeTest(unittest.TestCase):
     self.assertIn('beam pipe never overwrites data', err)
     self.assertNotIn(unrelated, err)
 
+  def test_matching_files_current_dir_prefix(self):
+    with tempfile.TemporaryDirectory() as out_dir:
+      existing = '-00000-of-00001'
+      with open(os.path.join(out_dir, existing), 'w') as f:
+        f.write('{"a": 1}\n')
+      cwd = os.getcwd()
+      self.addCleanup(os.chdir, cwd)
+      os.chdir(out_dir)
+
+      prefix = '.' + os.sep
+      self.assertEqual(
+          cli._matching_files(prefix, False, cli.EXIT_USAGE),
+          [prefix + existing])
+
   @unittest.skipIf(os.name == 'nt', 'Windows file names cannot contain * or ?')
   def test_matching_files_treats_wildcards_literally(self):
     names = ['a*b.json-00000-of-00001', 'a?b.json', 'axb.json', 'aXXb.json']
