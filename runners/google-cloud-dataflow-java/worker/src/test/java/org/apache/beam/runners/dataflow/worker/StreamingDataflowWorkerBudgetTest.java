@@ -47,14 +47,12 @@ import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.WindmillServerStub;
-import org.apache.beam.runners.dataflow.worker.windmill.client.commits.CompleteCommit;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.GetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillChannels;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactoryFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributor;
-import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetRefresher;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetSpender;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -218,6 +216,25 @@ public class StreamingDataflowWorkerBudgetTest {
             worker.refreshGetWorkBudget();
           }
         });
+  }
+
+  private static Work createWork(String key, long shardingKey, long workToken) {
+    Windmill.WorkItem workItem =
+        Windmill.WorkItem.newBuilder()
+            .setKey(ByteString.copyFromUtf8(key))
+            .setWorkToken(workToken)
+            .setShardingKey(shardingKey)
+            .setCacheToken(shardingKey)
+            .build();
+    return Work.create(
+        workItem,
+        (long) workItem.getSerializedSize(),
+        Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build(),
+        Work.createProcessingContext(
+            "computation_1", mock(GetDataClient.class), ignored -> {}, mock(HeartbeatSender.class)),
+        /* drainMode= */ false,
+        Instant::now,
+        ImmutableList.of());
   }
 
   private static void awaitElementsOutstanding(BoundedQueueExecutor executor, int expected)
@@ -664,111 +681,85 @@ public class StreamingDataflowWorkerBudgetTest {
   }
 
   @Test
-  public void testOnCompleteCommit_refreshesBudgetOnNonRetryableCommitOnly() throws Exception {
-    MemoryMonitor mockMemoryMonitor = mock(MemoryMonitor.class);
-    when(mockMemoryMonitor.isThrashing()).thenReturn(false);
-    StreamingDataflowWorker worker = createTestWorker(2, 100_000L, mockMemoryMonitor);
+  public void testLoad_excludesWorkAwaitingCommit() throws Exception {
+    StreamingDataflowWorker worker = createTestWorker(2, 100_000L);
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
     ComputationState computationState =
         worker.getComputationStateCache().get("computation_1").get();
 
-    FakeStreamingWorkerHarness fakeHarness =
-        new FakeStreamingWorkerHarness(
-            GetWorkBudget.noBudget(),
-            GetWorkBudget.builder().setItems(2).setBytes(100_000L).build(),
-            worker);
-    worker.setStreamingWorkerHarnessForTesting(fakeHarness);
-
     // Activate 2 items whose work callbacks finish immediately WITHOUT completing ActiveWorkState,
     // simulating work waiting on async CommitWorkStream responses after executor slots drained.
-    List<Work> activeWorks = new ArrayList<>();
     for (int i = 1; i <= 2; i++) {
-      Windmill.WorkItem workItem =
-          Windmill.WorkItem.newBuilder()
-              .setKey(ByteString.copyFromUtf8("commit_key_" + i))
-              .setWorkToken(i)
-              .setShardingKey(i)
-              .setCacheToken(i)
-              .build();
-      Work work =
-          Work.create(
-              workItem,
-              (long) workItem.getSerializedSize(),
-              Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build(),
-              Work.createProcessingContext(
-                  "computation_1",
-                  mock(GetDataClient.class),
-                  ignored -> {},
-                  mock(HeartbeatSender.class)),
-              /* drainMode= */ false,
-              Instant::now,
-              ImmutableList.of());
-      activeWorks.add(work);
+      Work work = createWork("commit_key_" + i, i, i);
       assertThat(computationState.tryActivateWork(ExecutableWork.create(work, (w, handle) -> {})))
           .isTrue();
     }
 
     awaitElementsOutstanding(executor, 0);
     assertThat(executor.elementsOutstanding()).isEqualTo(0);
-    // Both items remain active in ActiveWorkState awaiting commit completion.
-    assertThat(worker.activeAndQueuedGetWorkBudget().items()).isEqualTo(2);
+    // Both items remain active awaiting their commits, but they no longer count as load.
+    assertThat(computationState.getActiveWorkBudget().items()).isEqualTo(2);
+    assertThat(worker.activeAndQueuedGetWorkBudget()).isEqualTo(GetWorkBudget.noBudget());
 
-    GetWorkBudgetRefresher refresher = worker.getWorkBudgetRefresher();
-    assertThat(refresher).isNotNull();
-    refresher.start();
+    // So the full budget is offered again before either commit completes.
+    List<GetWorkBudget> assigned = new ArrayList<>();
+    GetWorkBudgetSpender spender =
+        (items, bytes) ->
+            assigned.add(GetWorkBudget.builder().setItems(items).setBytes(bytes).build());
+    GetWorkBudget totalBudget = GetWorkBudget.builder().setItems(2).setBytes(100_000L).build();
+    worker
+        .createActiveWorkAwareBudgetDistributor()
+        .distributeBudget(ImmutableList.of(spender), totalBudget);
+    assertThat(assigned).containsExactly(totalBudget);
+  }
+
+  @Test
+  public void testLoad_includesWorkQueuedBehindKey() throws Exception {
+    StreamingDataflowWorker worker = createTestWorker(10, 100_000L);
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    ComputationState computationState =
+        worker.getComputationStateCache().get("computation_1").get();
+
+    // The first item blocks in the executor; the second, for the same key, waits behind it.
+    CountDownLatch releaseFirst = new CountDownLatch(1);
+    Work first = createWork("queued_key", 1, 1);
+    Work second = createWork("queued_key", 1, 2);
+    assertThat(
+            computationState.tryActivateWork(
+                ExecutableWork.create(
+                    first,
+                    (w, handle) -> {
+                      try {
+                        releaseFirst.await(30, TimeUnit.SECONDS);
+                      } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                      } finally {
+                        computationState.completeWorkAndScheduleNextWorkForKey(
+                            w.getShardedKey(), w.id());
+                      }
+                    })))
+        .isTrue();
+    assertThat(
+            computationState.tryActivateWork(
+                ExecutableWork.create(
+                    second,
+                    (w, handle) ->
+                        computationState.completeWorkAndScheduleNextWorkForKey(
+                            w.getShardedKey(), w.id()))))
+        .isTrue();
+
     try {
-      // A retryable commit failure re-executes work locally and must NOT send a budget extension.
-      Work firstWork = activeWorks.get(0);
-      worker.onCompleteCommit(
-          CompleteCommit.create(
-              "computation_1",
-              firstWork.getShardedKey(),
-              firstWork.id(),
-              Windmill.CommitStatus.ABORTED,
-              /* retryableFailure= */ true));
-      assertThat(fakeHarness.sentExtensions).isEmpty();
-      assertThat(refresher.refreshRequests()).isEqualTo(0);
-
-      // Wait for re-executed work to drain from executor before completing both commits.
-      awaitElementsOutstanding(executor, 0);
-
-      // Complete first commit: active drops 2 -> 1 (still >= 50% threshold of 2) -> 0 extensions.
-      worker.onCompleteCommit(
-          CompleteCommit.create(
-              "computation_1",
-              firstWork.getShardedKey(),
-              firstWork.id(),
-              Windmill.CommitStatus.OK,
-              /* retryableFailure= */ false));
-      assertThat(worker.activeAndQueuedGetWorkBudget().items()).isEqualTo(1);
-      assertThat(fakeHarness.sentExtensions).isEmpty();
-      // The executor is below half its target, so the completion requests a refresh, but the
-      // distributor clamps to zero while active work is still at half the target.
-      assertThat(refresher.refreshRequests()).isEqualTo(1);
-
-      // Complete second commit: active drops 1 -> 0 (< 50% threshold) -> onCompleteCommit triggers
-      // the async refresher and sends extension (+2 items, +100,000 bytes).
-      Work secondWork = activeWorks.get(1);
-      worker.onCompleteCommit(
-          CompleteCommit.create(
-              "computation_1",
-              secondWork.getShardedKey(),
-              secondWork.id(),
-              Windmill.CommitStatus.OK,
-              /* retryableFailure= */ false));
-      assertThat(worker.activeAndQueuedGetWorkBudget().items()).isEqualTo(0);
-      assertThat(refresher.refreshRequests()).isEqualTo(2);
-
-      long deadline = System.currentTimeMillis() + 5000;
-      while (fakeHarness.sentExtensions.isEmpty() && System.currentTimeMillis() < deadline) {
-        Thread.sleep(5);
-      }
-      assertThat(fakeHarness.sentExtensions).hasSize(1);
-      assertThat(fakeHarness.sentExtensions.get(0))
-          .isEqualTo(GetWorkBudget.builder().setItems(2).setBytes(100_000L).build());
+      assertThat(worker.activeAndQueuedGetWorkBudget())
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(2)
+                  .setBytes(first.getSerializedWorkItemSize() + second.getSerializedWorkItemSize())
+                  .build());
     } finally {
-      refresher.stop();
+      releaseFirst.countDown();
     }
+    awaitElementsOutstanding(executor, 0);
+    assertThat(worker.activeAndQueuedGetWorkBudget()).isEqualTo(GetWorkBudget.noBudget());
   }
 
   @Test

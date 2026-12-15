@@ -73,10 +73,9 @@ public final class ActiveWorkState {
    * Current budget that is being processed or queued on the user worker. Incremented when work is
    * activated in {@link #activateWorkForKey(ExecutableWork, Consumer)}, and decremented when work
    * is completed in {@link #completeWorkAndGetNextWorkForKey(ShardedKey, WorkId)}.
-   *
-   * <p>Writes are guarded by {@code synchronized (this)}; reads are lock-free.
    */
-  private volatile GetWorkBudget activeGetWorkBudget;
+  @GuardedBy("this")
+  private GetWorkBudget activeGetWorkBudget;
 
   private ActiveWorkState(
       Map<Long, LinkedHashMap<WorkId, ExecutableWork>> activeWork,
@@ -313,7 +312,7 @@ public final class ActiveWorkState {
    * means that the work is received from Windmill, being processed or queued to be processed in
    * {@link ActiveWorkState}, and not committed back to Windmill.
    */
-  GetWorkBudget currentActiveWorkBudget() {
+  synchronized GetWorkBudget currentActiveWorkBudget() {
     return activeGetWorkBudget;
   }
 

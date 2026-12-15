@@ -660,6 +660,13 @@ public final class StreamingDataflowWorker {
     };
   }
 
+  /**
+   * Work the worker already holds, as counted by the work executor. This includes work queued
+   * behind its key, since {@link ComputationState#tryActivateWork} reserves executor capacity
+   * before activating work. Work waiting on its commit is not counted; the commit queue limits it.
+   * While the memory monitor reports GC thrashing, reports the full target so no new work is
+   * requested.
+   */
   @VisibleForTesting
   GetWorkBudget activeAndQueuedGetWorkBudget() {
     if (memoryMonitor.memoryMonitor().isThrashing()) {
@@ -668,11 +675,9 @@ public final class StreamingDataflowWorker {
           .setBytes(workUnitExecutor.targetBytesOutstanding())
           .build();
     }
-    GetWorkBudget activeWorkBudget =
-        checkNotNull(computationStateCache).totalCurrentActiveGetWorkBudget();
     return GetWorkBudget.builder()
-        .setItems(Math.max(workUnitExecutor.elementsOutstanding(), activeWorkBudget.items()))
-        .setBytes(Math.max(workUnitExecutor.bytesOutstanding(), activeWorkBudget.bytes()))
+        .setItems(workUnitExecutor.elementsOutstanding())
+        .setBytes(workUnitExecutor.bytesOutstanding())
         .build();
   }
 
