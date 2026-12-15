@@ -123,10 +123,10 @@ public final class SecretCredentialsProvider implements AwsCredentialsProvider, 
       String accessKeyId,
       String secretAccessKey,
       @Nullable String sessionToken) {
-    checkArgument(!Strings.isNullOrEmpty(secretManager), "secretManager is required");
+    String trimmedSecretManager = Strings.nullToEmpty(secretManager).trim();
+    checkArgument(!trimmedSecretManager.isEmpty(), "secretManager is required");
     checkArgument(!Strings.isNullOrEmpty(accessKeyId), "accessKeyId is required");
     checkArgument(!Strings.isNullOrEmpty(secretAccessKey), "secretAccessKey is required");
-    String trimmedSecretManager = secretManager.trim();
     checkArgument(
         !AWS_SECRET_MANAGERS.contains(trimmedSecretManager.toLowerCase(Locale.ROOT)),
         "The AWS credentials secret manager cannot be AWS Secrets Manager, because the AWS "

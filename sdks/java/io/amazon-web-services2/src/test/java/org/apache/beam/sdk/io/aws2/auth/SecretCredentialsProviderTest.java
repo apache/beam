@@ -115,6 +115,10 @@ public class SecretCredentialsProviderTest {
   public void testRequiresArguments() {
     assertThatThrownBy(() -> SecretCredentialsProvider.create("", spec("k"), spec("s")))
         .isInstanceOf(IllegalArgumentException.class);
+    // A blank secret manager is empty after trimming.
+    assertThatThrownBy(() -> SecretCredentialsProvider.create("  ", spec("k"), spec("s")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("secretManager is required");
     assertThatThrownBy(() -> SecretCredentialsProvider.create(NAME, "", spec("s")))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> SecretCredentialsProvider.create(NAME, spec("k"), ""))
