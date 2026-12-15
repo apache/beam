@@ -690,12 +690,6 @@ public class JmsIO {
     @Override
     public UnboundedJmsReader<T> createReader(
         PipelineOptions options, @Nullable JmsCheckpointMark checkpointMark) {
-      if (checkpointMark != null) {
-        // A runner resumes from a checkpoint only once it is committed, so its messages can be
-        // acknowledged if the reader that took it lives in this JVM. Its finalize callback may
-        // never arrive, e.g. when the runner recreates the reader instead of reusing it.
-        checkpointMark.finalizeCheckpoint();
-      }
       UnboundedJmsReader<T> reader = new UnboundedJmsReader<T>(this, options);
       LOG.debug(
           "Created reader {} for {}, resuming from checkpoint {}",
@@ -927,7 +921,7 @@ public class JmsIO {
             readerId,
             checkpointMark,
             checkpointMark.getMessageCount(),
-            checkpointMarkPreparer.pendingCheckpointCount(),
+            activeCheckpoints.get(),
             callerOutsideJmsIO());
       }
       return checkpointMark;
@@ -991,7 +985,7 @@ public class JmsIO {
         if (activeCheckpoints.get() == 0) {
           closeConsumer();
           closeSession();
-          abandonPendingCheckpointsAndCloseConnection();
+          closeConnection();
         } else {
           ScheduledExecutorService executorService =
               options.as(ExecutorOptions.class).getScheduledExecutorService();
@@ -1007,7 +1001,7 @@ public class JmsIO {
                         source.spec.getCloseTimeout());
                     closeConsumer();
                     closeSession();
-                    abandonPendingCheckpointsAndCloseConnection();
+                    closeConnection();
                   } else {
                     executorService.schedule(this, pollInterval, TimeUnit.SECONDS);
                   }
@@ -1019,25 +1013,6 @@ public class JmsIO {
       } catch (Exception e) {
         LOG.warn("Error closing reader", e);
       }
-    }
-
-    /**
-     * Drop the checkpoints that are still not finalized, since closing the connection returns their
-     * messages to the broker, and close the connection.
-     */
-    private void abandonPendingCheckpointsAndCloseConnection() {
-      int pending = checkpointMarkPreparer.pendingCheckpointCount();
-      int abandoned = checkpointMarkPreparer.abandonPendingCheckpoints();
-      if (pending > 0) {
-        LOG.info(
-            "Reader {} closes its JMS connection with {} checkpoint(s) not finalized within"
-                + " closeTimeout {}. The broker will redeliver their {} message(s).",
-            readerId,
-            pending,
-            source.spec.getCloseTimeout(),
-            abandoned);
-      }
-      closeConnection();
     }
 
     private void closeConnection() {
