@@ -110,6 +110,7 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+* (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 
 ### Package upgrades
 
@@ -131,10 +132,14 @@
 
 ## Bugfixes
 
+* (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
 * (Java) Fixed `MongoDbIO` reads with `withBucketAuto(true)` or an `AggregationQuery` failing on large collections with `Sort exceeded memory limit of 104857600 bytes` on MongoDB servers older than 6.0. The connector now sets `allowDiskUse` on its aggregations, as the Python and Go connectors do ([#26495](https://github.com/apache/beam/issues/26495)).
+* (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
+* (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
+* (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -251,6 +256,7 @@
 
 ## Bugfixes
 
+* (Python) Local filesystem copies reject ancestor/descendant paths before deleting an existing destination, preserving source and neighboring data (Python) ([#41747](https://github.com/apache/beam/issues/41747)).
 * (Java) Fixed `DatastoreV1` `Write`/`DeleteEntity`/`DeleteKey` silently dropping the configured `databaseId` when any builder method was chained after `withDatabaseId()`, so mutations targeted the default database ([#41956](https://github.com/apache/beam/pull/41956)).
 * [Beam SQL] Fixed host lookups failing on Java 18+ when the Beam SQL JDBC JAR is used directly ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) failing or reading a bogus range when the partition column is empty or all NULL. Rows whose partition column is NULL can now be read in Java with `withIncludeNullPartitionColumn(true)` ([#41843](https://github.com/apache/beam/issues/41843)).
