@@ -27,7 +27,7 @@ ext.summary = "IO to read and write to Datadog."
 dependencies {
     implementation enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
     implementation project(path: ":sdks:java:core", configuration: "shadow")
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation library.java.joda_time
     implementation library.java.slf4j_api
     implementation library.java.google_http_client

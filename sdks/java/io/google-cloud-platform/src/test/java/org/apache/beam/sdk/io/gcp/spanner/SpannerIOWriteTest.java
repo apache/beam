@@ -60,6 +60,9 @@ import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Type;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -104,9 +107,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Before;
@@ -307,6 +307,42 @@ public class SpannerIOWriteTest implements Serializable {
     thrown.expect(NullPointerException.class);
     thrown.expectMessage("requires database id to be set with");
     write.expand(null);
+  }
+
+  @Test
+  public void withWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES).withWriteResults();
+  }
+
+  @Test
+  public void groupedWithWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write()
+        .withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES)
+        .grouped()
+        .withWriteResults();
+  }
+
+  @Test
+  public void writeWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(buildUpsertMutation(1L)));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    mutations.apply(new SpannerIO.WriteWithResults(spec));
+  }
+
+  @Test
+  public void writeGroupedWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<MutationGroup> groups =
+        pipeline.apply(Create.<MutationGroup>of(buildMutationGroup(buildUpsertMutation(1L))));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    groups.apply(new SpannerIO.WriteGroupedWithResults(spec));
   }
 
   @Test

@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.jet.metrics;
 
+import com.google.common.base.Predicate;
+import com.google.common.collect.FluentIterable;
 import com.hazelcast.map.IMap;
 import java.util.Collections;
 import java.util.HashMap;
@@ -39,8 +41,6 @@ import org.apache.beam.sdk.metrics.MetricResults;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.metrics.StringSetResult;
 import org.apache.beam.sdk.util.HistogramData;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicate;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Jet specific {@link MetricResults}. */
