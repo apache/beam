@@ -651,7 +651,8 @@ class MainTest(unittest.TestCase):
             type: fixed
             size: 4
           input: {{input: input}}
-      output: {result['transforms'][0]['__uuid__']}
+      output:
+        __implicit_outputs__: {result['transforms'][0]['__uuid__']}
       config: 
         error_handling: {{}}
     '''
@@ -1127,6 +1128,90 @@ class ExpandPipelineTest(unittest.TestCase):
     with new_pipeline() as p:
       with self.assertRaises(jsonschema.ValidationError):
         expand_pipeline(p, spec, validate_schema='generic')
+
+  def test_windowed_transform_preserves_error_output(self):
+    spec = '''
+      pipeline:
+        transforms:
+          - type: Create
+            config:
+              elements: [1, 0]
+          - type: MapToFields
+            name: Inverse
+            input: Create
+            windowing:
+              type: fixed
+              size: 10
+            config:
+              language: python
+              fields:
+                inv:
+                  callable: "lambda row: 1 / row.element"
+              error_handling:
+                output: errors
+          - type: LogForTesting
+            name: LogGood
+            input: Inverse
+          - type: LogForTesting
+            name: LogErrors
+            input: Inverse.errors
+    '''
+    with new_pipeline() as p:
+      expand_pipeline(p, spec, validate_schema=None)
+
+  def test_windowed_transform_unconsumed_error_still_fails(self):
+    spec = '''
+      pipeline:
+        transforms:
+          - type: Create
+            config:
+              elements: [1]
+          - type: MapToFields
+            name: Inverse
+            input: Create
+            windowing:
+              type: fixed
+              size: 10
+            config:
+              language: python
+              fields:
+                val:
+                  callable: "lambda row: row.element"
+              error_handling:
+                output: errors
+          - type: LogForTesting
+            input: Inverse
+    '''
+    with new_pipeline() as p:
+      with self.assertRaisesRegex(ValueError, 'Unconsumed error output'):
+        expand_pipeline(p, spec, validate_schema=None)
+
+  def test_windowed_multi_output_transform(self):
+    spec = '''
+      pipeline:
+        transforms:
+          - type: Create
+            config:
+              elements: [1, 2, 3, 4]
+          - type: Partition
+            name: SplitParity
+            input: Create
+            windowing:
+              type: fixed
+              size: 10
+            config:
+              language: python
+              by: "'even' if element % 2 == 0 else 'odd'"
+              outputs: ['even', 'odd']
+          - type: LogForTesting
+            name: LogEven
+            input: SplitParity.even
+          - type: LogForTesting
+            name: LogOdd
+            input: SplitParity.odd
+    '''
+    with new_pipeline() as p:
+      expand_pipeline(p, spec, validate_schema=None)
 
 
 if __name__ == '__main__':
