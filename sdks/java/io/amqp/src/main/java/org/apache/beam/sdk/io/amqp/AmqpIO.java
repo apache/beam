@@ -29,6 +29,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -185,57 +186,59 @@ public class AmqpIO {
   @VisibleForTesting
   static class AmqpCheckpointMark implements UnboundedSource.CheckpointMark, Serializable {
 
-    // Pinned to the value computed before readerId and sequence were added, so checkpoints written
-    // by older versions can still be decoded.
+    // Pinned to the value computed before checkpoint id fields were added, so checkpoints written
+    // by older versions (including #41507's readerId/sequence) can still be decoded.
     private static final long serialVersionUID = 6903044759462496471L;
 
-    private final @Nullable String readerId;
-    private final long sequence;
+    /**
+     * Live checkpoints of this JVM that still hold unacknowledged trackers, by id. The messenger
+     * and trackers of a checkpoint are transient, so a runner that serializes and restores the mark
+     * would otherwise lose them and never acknowledge. A restored mark uses this registry to find
+     * the live checkpoint with the same id and finalize only that one. To bound memory, at most
+     * 10,000 checkpoints are kept and those not finalized within an hour are dropped; the broker
+     * redelivers their messages.
+     */
+    private static final Cache<String, AmqpCheckpointMark> LIVE_CHECKPOINTS =
+        CacheBuilder.newBuilder().maximumSize(10_000).expireAfterWrite(1, TimeUnit.HOURS).build();
+
+    // May be null when restored from a checkpoint written by a version without this field.
+    private final @Nullable String id = UUID.randomUUID().toString();
     private transient @Nullable Messenger messenger;
     private transient List<Tracker> trackers = new ArrayList<>();
-    private transient @Nullable PendingCheckpoints pendingCheckpoints;
     private transient @Nullable AtomicInteger activeCheckpoints;
     private transient @Nullable Runnable onCheckpointFinalized;
 
     public AmqpCheckpointMark() {
-      this(null, 0, null, new ArrayList<>(), null, null);
+      this(null, new ArrayList<>(), null, null);
     }
 
     private AmqpCheckpointMark(
-        @Nullable PendingCheckpoints pendingCheckpoints,
-        long sequence,
         @Nullable Messenger messenger,
         List<Tracker> trackers,
         @Nullable AtomicInteger activeCheckpoints,
         @Nullable Runnable onCheckpointFinalized) {
-      this.pendingCheckpoints = pendingCheckpoints;
-      this.readerId = pendingCheckpoints == null ? null : pendingCheckpoints.readerId;
-      this.sequence = sequence;
       this.messenger = messenger;
       this.trackers = trackers;
       this.activeCheckpoints = activeCheckpoints;
       this.onCheckpointFinalized = onCheckpointFinalized;
     }
 
+    /**
+     * Acknowledge all outstanding trackers of this checkpoint, at most once. A restored copy looks
+     * up and finalizes the matching live checkpoint if it is still registered in this JVM.
+     */
     @Override
-    public void finalizeCheckpoint() {
-      PendingCheckpoints pending = pendingCheckpoints;
-      if (pending == null && readerId != null) {
-        pending = PendingCheckpoints.LIVE.getIfPresent(readerId);
-      }
-      if (pending != null) {
-        for (AmqpCheckpointMark checkpoint : pending.removeUpTo(sequence)) {
-          checkpoint.acknowledge();
+    @SuppressWarnings("ReferenceEquality") // live must be a different instance, not an equal one
+    public synchronized void finalizeCheckpoint() {
+      if (id != null) {
+        // Atomic, so only one copy of this checkpoint ever finalizes the live one.
+        AmqpCheckpointMark live = LIVE_CHECKPOINTS.asMap().remove(id);
+        if (live != null && live != this) {
+          // This is a restored copy whose state lives in another instance.
+          live.finalizeCheckpoint();
+          return;
         }
-        return;
       }
-      if (readerId != null) {
-        return;
-      }
-      acknowledge();
-    }
-
-    private synchronized void acknowledge() {
       if (messenger != null) {
         for (Tracker tracker : trackers) {
           // flag as not cumulative
@@ -244,23 +247,24 @@ public class AmqpIO {
       }
       trackers.clear();
       messenger = null;
-      release(true);
-    }
-
-    private synchronized void abandon() {
-      trackers.clear();
-      messenger = null;
-      release(false);
-    }
-
-    private void release(boolean notifyIfDrained) {
       if (activeCheckpoints != null) {
         int remaining = activeCheckpoints.decrementAndGet();
         activeCheckpoints = null;
-        if (notifyIfDrained && remaining == 0 && onCheckpointFinalized != null) {
-          onCheckpointFinalized.run();
+        Runnable callback = onCheckpointFinalized;
+        onCheckpointFinalized = null;
+        if (remaining == 0 && callback != null) {
+          callback.run();
         }
       }
+    }
+
+    private void registerLive() {
+      LIVE_CHECKPOINTS.put(Objects.requireNonNull(id), this);
+    }
+
+    @VisibleForTesting
+    static long liveCheckpointCount() {
+      return LIVE_CHECKPOINTS.size();
     }
 
     // set an empty list to messages when deserialize
@@ -270,51 +274,7 @@ public class AmqpIO {
       trackers = new ArrayList<>();
     }
 
-    private static final class PendingCheckpoints {
-      private static final Cache<String, PendingCheckpoints> LIVE =
-          CacheBuilder.newBuilder().weakValues().build();
-
-      private final String readerId = UUID.randomUUID().toString();
-      private final List<AmqpCheckpointMark> checkpoints = new ArrayList<>();
-      private long nextSequence;
-
-      static PendingCheckpoints create() {
-        PendingCheckpoints pending = new PendingCheckpoints();
-        LIVE.put(pending.readerId, pending);
-        return pending;
-      }
-
-      synchronized long nextSequence() {
-        return nextSequence++;
-      }
-
-      synchronized void add(AmqpCheckpointMark checkpoint) {
-        checkpoints.add(checkpoint);
-      }
-
-      synchronized List<AmqpCheckpointMark> removeUpTo(long sequence) {
-        List<AmqpCheckpointMark> removed = new ArrayList<>();
-        checkpoints.removeIf(
-            checkpoint -> {
-              if (checkpoint.sequence <= sequence) {
-                removed.add(checkpoint);
-                return true;
-              }
-              return false;
-            });
-        return removed;
-      }
-
-      synchronized List<AmqpCheckpointMark> removeAll() {
-        LIVE.invalidate(readerId);
-        List<AmqpCheckpointMark> removed = new ArrayList<>(checkpoints);
-        checkpoints.clear();
-        return removed;
-      }
-    }
-
     static class Preparer {
-      private final PendingCheckpoints pendingCheckpoints = PendingCheckpoints.create();
       private final List<Tracker> trackers = new ArrayList<>();
       private boolean discarded = false;
 
@@ -336,35 +296,17 @@ public class AmqpIO {
           @Nullable Runnable onCheckpointFinalized) {
         if (discarded || trackers.isEmpty()) {
           trackers.clear();
-          return new AmqpCheckpointMark(
-              pendingCheckpoints,
-              pendingCheckpoints.nextSequence(),
-              null,
-              new ArrayList<>(),
-              null,
-              null);
+          return new AmqpCheckpointMark();
         }
         List<Tracker> snapshot = new ArrayList<>(trackers);
         trackers.clear();
         AmqpCheckpointMark mark =
-            new AmqpCheckpointMark(
-                pendingCheckpoints,
-                pendingCheckpoints.nextSequence(),
-                messenger,
-                snapshot,
-                activeCheckpoints,
-                onCheckpointFinalized);
-        pendingCheckpoints.add(mark);
+            new AmqpCheckpointMark(messenger, snapshot, activeCheckpoints, onCheckpointFinalized);
+        mark.registerLive();
         if (activeCheckpoints != null) {
           activeCheckpoints.incrementAndGet();
         }
         return mark;
-      }
-
-      void abandonPendingCheckpoints() {
-        for (AmqpCheckpointMark checkpoint : pendingCheckpoints.removeAll()) {
-          checkpoint.abandon();
-        }
       }
     }
   }
@@ -392,11 +334,6 @@ public class AmqpIO {
     @Override
     public UnboundedReader<Message> createReader(
         PipelineOptions pipelineOptions, @Nullable AmqpCheckpointMark checkpointMark) {
-      if (checkpointMark != null) {
-        // A runner resumes from a checkpoint only once it is committed, so its messages can be
-        // acknowledged if the reader that took it lives in this JVM.
-        checkpointMark.finalizeCheckpoint();
-      }
       return new UnboundedAmqpReader(this, pipelineOptions);
     }
 
@@ -506,26 +443,23 @@ public class AmqpIO {
       closed.set(true);
       checkpointPreparer.discard();
       if (activeCheckpoints.get() == 0) {
-        abandonPendingCheckpointsAndStopMessenger();
+        stopMessenger();
       } else {
         ScheduledExecutorService executorService =
             options.as(ExecutorOptions.class).getScheduledExecutorService();
         executorService.schedule(
-            this::abandonPendingCheckpointsAndStopMessenger,
-            DEFAULT_CLOSE_TIMEOUT.getMillis(),
-            TimeUnit.MILLISECONDS);
+            this::stopMessenger, DEFAULT_CLOSE_TIMEOUT.getMillis(), TimeUnit.MILLISECONDS);
       }
     }
 
     private void maybeStopMessenger() {
       if (closed.get() && activeCheckpoints.get() == 0) {
-        abandonPendingCheckpointsAndStopMessenger();
+        stopMessenger();
       }
     }
 
-    private void abandonPendingCheckpointsAndStopMessenger() {
+    private void stopMessenger() {
       synchronized (closeLock) {
-        checkpointPreparer.abandonPendingCheckpoints();
         if (messenger != null) {
           messenger.stop();
           messenger = null;
