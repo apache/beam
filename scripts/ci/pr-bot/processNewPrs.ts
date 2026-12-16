@@ -86,7 +86,7 @@ export async function hasAutomatedReviewBeenPosted(
     return reviews.some(
       (review: any) =>
         AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase()) &&
-        (!headSha || !review?.commit_id || review.commit_id === headSha)
+        (!headSha || review?.commit_id === headSha)
     );
   } catch (err) {
     console.log(

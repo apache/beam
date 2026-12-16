@@ -147,6 +147,9 @@ describe("checks", function () {
       true
     );
     assert.equal(isDeterministicLintWorkflow("PreCommit GHA"), true);
+    assert.equal(isDeterministicLintWorkflow("beam_PreCommit_PythonLint"), true);
+    assert.equal(isDeterministicLintWorkflow("beam_PreCommit_RAT"), true);
+    assert.equal(isDeterministicLintWorkflow("beam_PreCommit_Spotless"), true);
     // "Integration" contains "rat" as a substring and must NOT match RAT.
     assert.equal(
       isDeterministicLintWorkflow("PreCommit Python Integration"),
