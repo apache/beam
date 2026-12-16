@@ -65,13 +65,19 @@ export async function processCommand(
   commentText = commentText.toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
+  const assignedReviewers = Object.values(
+    prState.reviewersAssignedForLabels || {}
+  ) as string[];
   if (prState.stopReviewerNotifications) {
     // Notifications stopped, only allow "assign set of reviewers"
     if (commentText.indexOf("assign set of reviewers") > -1) {
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
           pullNumber,
-          commentStrings.externalCommandNotAllowed("assign set of reviewers")
+          commentStrings.externalCommandNotAllowed(
+            "assign set of reviewers",
+            assignedReviewers
+          )
         );
         return false;
       }
@@ -90,7 +96,10 @@ export async function processCommand(
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
           pullNumber,
-          commentStrings.externalCommandNotAllowed("r: @username")
+          commentStrings.externalCommandNotAllowed(
+            "r: @username",
+            assignedReviewers
+          )
         );
         return false;
       }
@@ -109,7 +118,8 @@ export async function processCommand(
         await addPrComment(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
-            "stop reviewer notifications"
+            "stop reviewer notifications",
+            assignedReviewers
           )
         );
         return false;
@@ -128,7 +138,10 @@ export async function processCommand(
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
           pullNumber,
-          commentStrings.externalCommandNotAllowed("assign set of reviewers")
+          commentStrings.externalCommandNotAllowed(
+            "assign set of reviewers",
+            assignedReviewers
+          )
         );
         return false;
       }
