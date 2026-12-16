@@ -120,46 +120,28 @@ public class SdkHarnessOptionsTest {
   }
 
   @Test
-  public void testResolveOpenTelemetryPropertyValuePlain() {
-    assertEquals(
-        "https://otlp.example.com/v1/metrics",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue("https://otlp.example.com/v1/metrics"));
+  public void testConfigureOpenTelemetryLeavesNonSecretPlaceholdersUnchanged() {
+    System.clearProperty("otel.resource.attributes");
+
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    options.setOpenTelemetryProperties(
+        ImmutableMap.of(
+            "otel.resource.attributes", "home=${env.HOME},key=${type:TestSecret;secret:foo}"));
+
+    SdkHarnessOptions.configureOpenTelemetry(options);
+
+    assertEquals("home=${env.HOME},key=foo", System.getProperty("otel.resource.attributes"));
   }
 
   @Test
-  public void testResolveOpenTelemetryPropertyValueWithSecretPlaceholder() {
-    assertEquals(
-        "api-key=my-secret-api-key,env=prod",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${type:TestSecret;secret:my-secret-api-key},env=prod"));
-    assertEquals(
-        "api-key=my-secret-api-key,env=prod",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${secret:my-secret-api-key;type:TestSecret},env=prod"));
-    assertEquals(
-        "endpoint=https://otlp.example.com:4318",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "endpoint=${type:TestSecret;secret:https://otlp.example.com:4318}"));
-  }
+  public void testConfigureOpenTelemetryWithInvalidSecretThrows() {
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    options.setOpenTelemetryProperties(
+        ImmutableMap.of(
+            "otel.exporter.otlp.metrics.headers", "api-key=${type:UnknownSecretType;secret:foo}"));
 
-  @Test
-  public void testResolveOpenTelemetryPropertyValueTrimsAndQuotesSpecialChars() {
-    assertEquals(
-        "api-key=sec$1\\path,token=tok2",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${type:TestSecret;secret:  sec$1\\path\n},token=${type:testsecret;secret:tok2\r\n}"));
-  }
-
-  @Test
-  public void testResolveOpenTelemetryPropertyValueWithInvalidSecretThrows() {
     assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-                "api-key=${type:UnknownSecretType;secret:foo}"));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> SdkHarnessOptions.resolveOpenTelemetryPropertyValue("api-key=${secret:foo}"));
+        IllegalArgumentException.class, () -> SdkHarnessOptions.configureOpenTelemetry(options));
   }
 
   @Test

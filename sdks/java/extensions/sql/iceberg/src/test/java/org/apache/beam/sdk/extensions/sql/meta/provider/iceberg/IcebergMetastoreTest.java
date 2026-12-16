@@ -117,8 +117,8 @@ public class IcebergMetastoreTest {
         .catalogConfig
         .catalog()
         .buildTable(
-            TableIdentifier.of(catalog.currentDatabase(), "unknown_table"),
-            new org.apache.iceberg.Schema(optional(1, "c", Types.UnknownType.get())))
+            TableIdentifier.of(catalog.currentDatabase(), "variant_table"),
+            new org.apache.iceberg.Schema(optional(1, "c", Types.VariantType.get())))
         .withProperty("format-version", "3")
         .create();
 
@@ -126,7 +126,7 @@ public class IcebergMetastoreTest {
 
     assertEquals(ImmutableSet.of(tableName), tables.keySet());
     assertEquals(tableName, tables.get(tableName).getName());
-    assertThrows(RuntimeException.class, () -> metastore().getTable("unknown_table"));
+    assertThrows(RuntimeException.class, () -> metastore().getTable("variant_table"));
   }
 
   @Test

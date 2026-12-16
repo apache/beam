@@ -21,12 +21,6 @@ on:
   - cron: '7 12 * * *'
   workflow_dispatch:
 
-permissions: {}
-
-concurrency:
-  group: pr-bot-state-writer
-  cancel-in-progress: false
-
 jobs:
   process-prs:
     permissions:

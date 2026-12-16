@@ -48,7 +48,7 @@ export async function commitStateToRepo(
   await execFn("git", ["add", "-A", "state"]);
   const changes = await execFn(
     "git",
-    ["diff", "--quiet", "--cached", "origin/pr-bot-state", "state"],
+    ["diff", "--quiet", "--cached", "--", "state"],
     { ignoreReturnCode: true }
   );
   if (changes !== 1) {
@@ -95,8 +95,6 @@ export async function commitStateToRepo(
 
 export class PersistentState {
   private switchedBranch = false;
-  private batchMode = false;
-  private dirty = false;
   private execFn: ExecFn;
 
   constructor(options?: { execFn?: ExecFn; skipBranchSwitch?: boolean }) {
@@ -104,21 +102,6 @@ export class PersistentState {
     if (options?.skipBranchSwitch) {
       this.switchedBranch = true;
     }
-  }
-
-  // Enables deferred committing so multiple state writes can be flushed in one commit/push.
-  beginBatch() {
-    this.batchMode = true;
-  }
-
-  // Commits and pushes any pending state writes accumulated in batch mode.
-  async flush(): Promise<boolean> {
-    if (!this.dirty) {
-      return false;
-    }
-    const pushed = await commitStateToRepo(this.execFn);
-    this.dirty = false;
-    return pushed;
   }
 
   // Returns a Pr object representing the current saved state of the pr.
@@ -194,10 +177,7 @@ export class PersistentState {
           prsToDelete[0].prNumber
         }, newest: PR ${prsToDelete[prsToDelete.length - 1].prNumber})`
       );
-      this.dirty = true;
-      if (!this.batchMode) {
-        await this.flush();
-      }
+      await commitStateToRepo(this.execFn);
     }
 
     return prsToDelete.length;
@@ -221,10 +201,7 @@ export class PersistentState {
     fs.writeFileSync(fileName, JSON.stringify(state, null, 2), {
       encoding: "utf-8",
     });
-    this.dirty = true;
-    if (!this.batchMode) {
-      await this.flush();
-    }
+    await commitStateToRepo(this.execFn);
   }
 
   private async ensureCorrectBranch() {

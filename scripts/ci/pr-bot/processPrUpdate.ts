@@ -376,79 +376,72 @@ async function processPrUpdate() {
   }
 
   const stateClient = new PersistentState();
-  stateClient.beginBatch();
 
-  try {
-    switch (github.context.eventName) {
-      case "issue_comment": {
-        console.log("Processing comment event");
-        if (payload.action !== "created") {
-          console.log("Comment wasnt just created, skipping");
-          return;
-        }
-        const pull = (
-          await getGitHubClient().rest.pulls.get({
-            owner: REPO_OWNER,
-            repo: REPO,
-            pull_number: pullNumber,
-          })
-        ).data;
-        await processPrComment(payload, pull, stateClient, reviewerConfig);
-        break;
+  switch (github.context.eventName) {
+    case "issue_comment": {
+      console.log("Processing comment event");
+      if (payload.action !== "created") {
+        console.log("Comment wasnt just created, skipping");
+        return;
       }
-      case "pull_request_target":
-      case "workflow_run":
-      case "workflow_dispatch": {
-        if (
-          (await stateClient.getPrState(pullNumber)).stopReviewerNotifications
-        ) {
-          console.log(
-            "Notifications have been paused for this pull - skipping"
-          );
-          return;
-        }
-        const pull = (
-          await getGitHubClient().rest.pulls.get({
-            owner: REPO_OWNER,
-            repo: REPO,
-            pull_number: pullNumber,
-          })
-        ).data;
-        const action = getPrActionFromPayload(payload);
-        if (action === "synchronize") {
-          console.log("Processing synchronize action");
-          await setNextActionReviewers(payload, pull, stateClient);
-        } else if (action === "review_requested") {
-          console.log("Processing review_requested action");
-          await handleReviewRequested(
-            payload,
-            pull,
-            stateClient,
-            reviewerConfig
-          );
-        } else if (action === "converted_to_draft") {
-          console.log("Processing converted_to_draft action");
-          await setNextActionAuthor(payload, pull, stateClient);
-        } else if (action === "ready_for_review") {
-          console.log("Processing ready_for_review action");
-          // If reviewers are already assigned, shift attention back to them.
-          // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
-          // PR with passing checks is marked ready for review) instead of waiting for cron.
-          if (await areReviewersAssigned(pull, stateClient)) {
-            await setNextActionReviewers(payload, pull, stateClient);
-          } else {
-            await processPull(pull, reviewerConfig, stateClient);
-          }
-        }
-        // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
-        // review requested, assigned, label added, label removed
-        break;
-      }
-      default:
-        console.log("Not a PR comment or push, doing nothing");
+      const pull = (
+        await getGitHubClient().rest.pulls.get({
+          owner: REPO_OWNER,
+          repo: REPO,
+          pull_number: pullNumber,
+        })
+      ).data;
+      await processPrComment(payload, pull, stateClient, reviewerConfig);
+      break;
     }
-  } finally {
-    await stateClient.flush();
+    case "pull_request_target":
+    case "workflow_run":
+    case "workflow_dispatch": {
+      if (
+        (await stateClient.getPrState(pullNumber)).stopReviewerNotifications
+      ) {
+        console.log("Notifications have been paused for this pull - skipping");
+        return;
+      }
+      const pull = (
+        await getGitHubClient().rest.pulls.get({
+          owner: REPO_OWNER,
+          repo: REPO,
+          pull_number: pullNumber,
+        })
+      ).data;
+      const action = getPrActionFromPayload(payload);
+      if (action === "synchronize") {
+        console.log("Processing synchronize action");
+        await setNextActionReviewers(payload, pull, stateClient);
+      } else if (action === "review_requested") {
+        console.log("Processing review_requested action");
+        await handleReviewRequested(
+          payload,
+          pull,
+          stateClient,
+          reviewerConfig
+        );
+      } else if (action === "converted_to_draft") {
+        console.log("Processing converted_to_draft action");
+        await setNextActionAuthor(payload, pull, stateClient);
+      } else if (action === "ready_for_review") {
+        console.log("Processing ready_for_review action");
+        // If reviewers are already assigned, shift attention back to them.
+        // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
+        // PR with passing checks is marked ready for review) instead of waiting for cron.
+        if (await areReviewersAssigned(pull, stateClient)) {
+          await setNextActionReviewers(payload, pull, stateClient);
+        } else {
+          await processPull(pull, reviewerConfig, stateClient);
+        }
+      }
+      // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
+      // review requested, assigned, label added, label removed
+      break;
+    }
+    default:
+      console.log("Not a PR comment or push, doing nothing");
   }
 }
 
