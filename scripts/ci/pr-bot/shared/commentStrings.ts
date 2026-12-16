@@ -82,7 +82,7 @@ export function assignReviewer(
 Note: If you would like to opt out of this review, comment \`assign to next reviewer\`.
 
 Available commands:
-- \`stop reviewer notifications\` - opt out of the automated review tooling
+- \`stop reviewer notifications\` - opt out of the automated review tooling (committers and trusted contributors only)
 - \`remind me after tests pass\` - tag the comment author after tests pass
 - \`waiting on author\` - shift the attention set back to the author (any comment or push by the author will return the attention set to the reviewers)
 
@@ -91,7 +91,7 @@ The PR bot will only process comments in the main thread (not review comments).`
 }
 
 export function failingChecksCantAssign(): string {
-  return "Checks are failing. Will not request review until checks are succeeding. If you'd like to override that behavior, comment `assign set of reviewers`";
+  return "Checks are failing. Will not request review until checks are succeeding. Committers and trusted contributors can override this behavior by commenting `assign set of reviewers`.";
 }
 
 export function someChecksFailing(reviewersToNotify: string[]): string {
@@ -99,7 +99,7 @@ export function someChecksFailing(reviewersToNotify: string[]): string {
 }
 
 export function stopNotifications(reason: string): string {
-  return `Stopping reviewer notifications for this pull request: ${reason}. If you'd like to restart, comment \`assign set of reviewers\``;
+  return `Stopping reviewer notifications for this pull request: ${reason}. Committers and trusted contributors can restart notifications by commenting \`assign set of reviewers\`.`;
 }
 
 export function remindReviewerAfterTestsPass(requester: string): string {
@@ -178,7 +178,7 @@ export function assignNewReviewer(
 
   commentString += `
 Available commands:
-- \`stop reviewer notifications\` - opt out of the automated review tooling
+- \`stop reviewer notifications\` - opt out of the automated review tooling (committers and trusted contributors only)
 - \`remind me after tests pass\` - tag the comment author after tests pass
 - \`waiting on author\` - shift the attention set back to the author (any comment or push by the author will return the attention set to the reviewers)`;
   return commentString;

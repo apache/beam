@@ -22,6 +22,7 @@ const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
   getGitHubClient,
+  isBotLogin,
   isBotUser,
   isCommitterOrTrustedContributor,
   nextActionAuthor,
@@ -97,8 +98,7 @@ async function processPrComment(
     commentAuthor,
     commentContents,
     stateClient,
-    reviewerConfig,
-    pull
+    reviewerConfig
   );
 
   // Check to see if notifications have been stopped before processing further.
@@ -112,8 +112,12 @@ async function processPrComment(
     return;
   }
 
-  // If there's been a comment by a non-author, we can remove the slow review label
-  if (commentAuthor !== pullAuthor && commentAuthor !== BOT_NAME) {
+  // If there's been a comment by a non-author, non-bot user, we can remove the slow review label
+  if (
+    commentAuthor !== pullAuthor &&
+    commentAuthor !== BOT_NAME &&
+    !isBotLogin(commentAuthor)
+  ) {
     await removeSlowReviewLabel(payload);
   }
   if (processedCommand) {
@@ -237,11 +241,11 @@ export async function handleReviewRequested(
     return actorAuthCache.get(key)!;
   };
 
-  let reviewRequestedEvents: any[] | null = null;
-  const getLatestRequester = async (reviewerLogin: string): Promise<any> => {
-    if (reviewRequestedEvents === null) {
+  let issueEvents: any[] | null = null;
+  const getIssueEvents = async (): Promise<any[]> => {
+    if (issueEvents === null) {
       try {
-        const events = await githubClient.paginate(
+        issueEvents = await githubClient.paginate(
           githubClient.rest.issues.listEvents,
           {
             owner: REPO_OWNER,
@@ -250,31 +254,89 @@ export async function handleReviewRequested(
             per_page: 100,
           }
         );
-        reviewRequestedEvents = events.filter(
-          (e: any) => e && e.event === "review_requested"
-        );
       } catch (err) {
         console.log(
           `Unable to list issue events for PR ${pull.number}: ${err}`
         );
-        reviewRequestedEvents = [];
+        issueEvents = [];
       }
     }
+    return issueEvents || [];
+  };
+
+  let priorReviewers: Set<string> | null = null;
+  const hasPriorReviewBy = async (reviewerLogin: string): Promise<boolean> => {
     const lower = reviewerLogin.toLowerCase();
-    const eventsList = reviewRequestedEvents || [];
-    for (let i = eventsList.length - 1; i >= 0; i--) {
-      const ev = eventsList[i];
+    const events = await getIssueEvents();
+    for (const ev of events) {
+      if (!ev) {
+        continue;
+      }
+      if (ev.event === "reviewed" || ev.event === "review_dismissed") {
+        const eventLogins = [
+          ev.user?.login,
+          ev.actor?.login,
+          ev.dismissed_review?.user?.login,
+        ];
+        if (eventLogins.some((l) => l && l.toLowerCase() === lower)) {
+          return true;
+        }
+      }
+    }
+    if (priorReviewers === null) {
+      priorReviewers = new Set<string>();
+      if (githubClient.rest?.pulls?.listReviews) {
+        try {
+          const reviews = await githubClient.paginate(
+            githubClient.rest.pulls.listReviews,
+            {
+              owner: REPO_OWNER,
+              repo: REPO,
+              pull_number: pull.number,
+              per_page: 100,
+            }
+          );
+          for (const review of reviews || []) {
+            if (review?.user?.login) {
+              priorReviewers.add(review.user.login.toLowerCase());
+            }
+          }
+        } catch (err) {
+          console.log(
+            `Unable to list reviews for PR ${pull.number}: ${err}`
+          );
+        }
+      }
+    }
+    return priorReviewers.has(lower);
+  };
+
+  const getRequesters = async (reviewerLogin: string): Promise<any[]> => {
+    const lower = reviewerLogin.toLowerCase();
+    const events = await getIssueEvents();
+    const requesters: any[] = [];
+    for (const ev of events) {
       if (
+        ev &&
+        ev.event === "review_requested" &&
         ev.requested_reviewer?.login &&
         ev.requested_reviewer.login.toLowerCase() === lower
       ) {
-        return ev.review_requester || ev.actor || null;
+        const requester = ev.review_requester || ev.actor || null;
+        if (requester) {
+          requesters.push(requester);
+        }
       }
     }
-    if (!payload?.workflow_run && payload?.requested_reviewer?.login) {
-      return payload.sender || null;
+    if (
+      requesters.length === 0 &&
+      !payload?.workflow_run &&
+      payload?.requested_reviewer?.login &&
+      payload.sender
+    ) {
+      requesters.push(payload.sender);
     }
-    return null;
+    return requesters;
   };
 
   for (const candidate of candidateReviewers) {
@@ -283,18 +345,32 @@ export async function handleReviewRequested(
     let isAuthorized = isAlreadyAssigned;
 
     if (!isAuthorized) {
-      const requester = await getLatestRequester(reviewerLogin);
-      if (!requester) {
-        console.log(
-          `PR ${pull.number}: unable to determine requester for ${reviewerLogin}; skipping unauthorized check`
-        );
-        continue;
+      const requesters = await getRequesters(reviewerLogin);
+      if (requesters.length === 0) {
+        if (await hasPriorReviewBy(reviewerLogin)) {
+          isAuthorized = true;
+        } else {
+          console.log(
+            `PR ${pull.number}: unable to determine requester for ${reviewerLogin}; skipping unauthorized check`
+          );
+          continue;
+        }
+      } else {
+        for (const requester of requesters) {
+          const requesterLogin: string = requester.login || "";
+          if (
+            isBotUser(requester) ||
+            (Boolean(requesterLogin) &&
+              (await checkActorAuthorized(requesterLogin)))
+          ) {
+            isAuthorized = true;
+            break;
+          }
+        }
+        if (!isAuthorized && (await hasPriorReviewBy(reviewerLogin))) {
+          isAuthorized = true;
+        }
       }
-      const requesterLogin: string = requester.login || "";
-      isAuthorized =
-        isBotUser(requester) ||
-        (Boolean(requesterLogin) &&
-          (await checkActorAuthorized(requesterLogin)));
     }
 
     if (!isAuthorized) {
