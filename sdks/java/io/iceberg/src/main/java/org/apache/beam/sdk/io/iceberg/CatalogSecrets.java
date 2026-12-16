@@ -19,14 +19,11 @@ package org.apache.beam.sdk.io.iceberg;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.Map;
-import java.util.TreeMap;
 import org.apache.beam.sdk.util.Secret;
 import org.apache.iceberg.util.JsonUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -37,42 +34,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <p>Properties are stored with their placeholders, and only resolved where a catalog, {@link
  * org.apache.iceberg.io.FileIO} or Hadoop configuration is created, so resolved secrets are not
- * serialized or logged.
+ * serialized.
  */
 class CatalogSecrets {
   /** The field of {@link org.apache.iceberg.io.FileIOParser} JSON that holds the properties. */
   private static final String FILE_IO_PROPERTIES_FIELD = "properties";
-
-  private static final String REDACTED = "<redacted>";
-
-  /**
-   * Parts of property names whose values may be credentials, e.g. {@code token}, {@code
-   * credential}, {@code jdbc.password}, {@code s3.secret-access-key}, {@code
-   * adls.sas-token.<account>}, {@code header.Authorization} or {@code
-   * fs.azure.account.key.<account>}. Only used to hide values in {@link #redact(Map)}.
-   */
-  private static final ImmutableList<String> SENSITIVE_NAME_PARTS =
-      ImmutableList.of(
-          "password",
-          "secret",
-          "token",
-          "credential",
-          "access-key",
-          "access.key",
-          "account.key",
-          "account-key",
-          "sas",
-          "connection-string",
-          "private-key",
-          "private.key",
-          "encryption-key",
-          "encryption.key",
-          "decryption-key",
-          "sse.key",
-          "authorization",
-          "api-key",
-          "apikey",
-          "urn:ietf:params:oauth:token-type");
 
   private CatalogSecrets() {}
 
@@ -180,49 +146,5 @@ class CatalogSecrets {
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to parse FileIO JSON", e);
     }
-  }
-
-  /**
-   * Returns {@link org.apache.iceberg.io.FileIOParser} JSON with the values of {@link #isSensitive}
-   * properties hidden, for {@code toString()} and logs.
-   */
-  static String redactFileIoJson(String fileIoJson) {
-    try {
-      return transformFileIoProperties(
-          fileIoJson,
-          props -> {
-            Map<String, String> redacted = new LinkedHashMap<>(props);
-            redacted.replaceAll((key, value) -> isSensitive(key) ? REDACTED : value);
-            return redacted;
-          });
-    } catch (UncheckedIOException e) {
-      return REDACTED;
-    }
-  }
-
-  /** Whether the value of a property with this name may be a credential. */
-  static boolean isSensitive(String propertyName) {
-    String name = propertyName.toLowerCase(Locale.ROOT);
-    for (String part : SENSITIVE_NAME_PARTS) {
-      if (name.contains(part)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Returns a string representation of {@code properties} with the values of {@link #isSensitive}
-   * properties hidden, for {@code toString()} and logs.
-   */
-  static String redact(@Nullable Map<String, String> properties) {
-    if (properties == null) {
-      return "null";
-    }
-    Map<String, String> redacted = new TreeMap<>();
-    properties.forEach(
-        (key, value) ->
-            redacted.put(String.valueOf(key), key != null && isSensitive(key) ? REDACTED : value));
-    return redacted.toString();
   }
 }

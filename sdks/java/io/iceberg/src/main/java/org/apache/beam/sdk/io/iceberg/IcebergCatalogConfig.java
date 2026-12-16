@@ -163,18 +163,6 @@ public abstract class IcebergCatalogConfig implements Serializable {
     }
   }
 
-  /** Like the AutoValue {@code toString()}, but hides the values of sensitive properties. */
-  @Override
-  public final String toString() {
-    return "IcebergCatalogConfig{catalogName="
-        + getCatalogName()
-        + ", catalogProperties="
-        + CatalogSecrets.redact(getCatalogProperties())
-        + ", configProperties="
-        + CatalogSecrets.redact(getConfigProperties())
-        + "}";
-  }
-
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
     String catalogName = catalogConfig.getCatalogName();
     if (catalogName == null) {

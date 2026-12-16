@@ -367,31 +367,6 @@ public class SerializableTableSpecTest {
   }
 
   @Test
-  public void testToStringHidesSensitiveFileIoPropertiesAndCredentials() {
-    InMemoryFileIO fileIO = new InMemoryFileIO();
-    fileIO.initialize(
-        ImmutableMap.of(
-            CatalogProperties.WAREHOUSE_LOCATION,
-            warehouseLocation,
-            "s3.secret-access-key",
-            "plain-secret-key"));
-    Table table =
-        catalog.createTable(TableIdentifier.of("default", "to_string"), TestFixtures.SCHEMA);
-    SerializableTableSpec spec =
-        SerializableTableSpec.fromTable(table).toBuilder()
-            .setFileIO(fileIO)
-            .setStorageCredentialJsons(ImmutableList.of("{\"vended\":\"plain-vended-token\"}"))
-            .build();
-
-    String string = spec.toString();
-    assertFalse(string, string.contains("plain-secret-key"));
-    assertFalse(string, string.contains("plain-vended-token"));
-    assertTrue(string, string.contains("s3.secret-access-key"));
-    assertTrue(string, string.contains("storageCredentialJsons=<1 redacted>"));
-    assertTrue(string, string.contains(warehouseLocation));
-  }
-
-  @Test
   public void testSharedFileIOClosedOnceNoSpecUsesIt() throws Exception {
     InMemoryFileIO fileIO = new InMemoryFileIO();
     fileIO.initialize(ImmutableMap.of(CatalogProperties.WAREHOUSE_LOCATION, warehouseLocation));

@@ -90,8 +90,6 @@ dependencies {
   implementation project(":sdks:java:extensions:kafka-factories")
   permitUnusedDeclared project(":sdks:java:extensions:kafka-factories")
   runtimeOnly project(":sdks:java:io:amazon-web-services2") // FileSystem may be used by Iceberg AddFiles
-  // GcpSecretRegistrar, for secret placeholders such as ${type:GcpSecret;...} in IO configs
-  runtimeOnly project(":sdks:java:extensions:google-cloud-platform-core")
 
   runtimeOnly project(":sdks:java:io:iceberg")
   runtimeOnly project(":sdks:java:io:iceberg:hive")

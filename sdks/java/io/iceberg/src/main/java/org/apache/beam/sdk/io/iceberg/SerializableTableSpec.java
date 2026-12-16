@@ -531,44 +531,6 @@ public abstract class SerializableTableSpec implements Serializable {
         : spec.toBuilder().setFileIoJson(restoredFileIoJson).build();
   }
 
-  /**
-   * Like the AutoValue {@code toString()}, but hides the values of sensitive {@link FileIO}
-   * properties and the storage credentials, which can hold secrets.
-   */
-  @Override
-  public final String toString() {
-    List<String> credentialJsons = getStorageCredentialJsons();
-    return "SerializableTableSpec{tableIdentifierString="
-        + getTableIdentifierString()
-        + ", name="
-        + getName()
-        + ", location="
-        + getLocation()
-        + ", schemaId="
-        + getSchemaId()
-        + ", schemasJson="
-        + getSchemasJson()
-        + ", specId="
-        + getSpecId()
-        + ", partitionSpecsJson="
-        + getPartitionSpecsJson()
-        + ", orderId="
-        + getOrderId()
-        + ", sortOrdersJson="
-        + getSortOrdersJson()
-        + ", properties="
-        + getProperties()
-        + ", fileIoJson="
-        + CatalogSecrets.redactFileIoJson(getFileIoJson())
-        + ", encryptedKeyJsons="
-        + getEncryptedKeyJsons()
-        + ", lastUpdatedMillis="
-        + getLastUpdatedMillis()
-        + ", storageCredentialJsons="
-        + (credentialJsons == null ? "null" : "<" + credentialJsons.size() + " redacted>")
-        + "}";
-  }
-
   /** Returns the cached {@link SchemaCoder} for {@link SerializableTableSpec}. */
   public static SchemaCoder<SerializableTableSpec> getCoder() {
     if (cachedCoder == null) {
