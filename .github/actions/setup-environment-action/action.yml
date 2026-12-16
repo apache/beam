@@ -82,9 +82,23 @@ runs:
         fi
         echo "sanitized=$sanitized" >> "$GITHUB_OUTPUT"
 
+    # Only scheduled and push runs save; other runs (pull requests) restore only,
+    # because caches saved under refs/pull/N/merge can't be read by any other ref.
     - name: Cache tox environments
-      if: ${{ inputs.python-version != '' && inputs.tox-cache == 'true' }}
+      if: ${{ inputs.python-version != '' && inputs.tox-cache == 'true' && (github.event_name == 'schedule' || github.event_name == 'push') }}
       uses: actions/cache@v6
+      with:
+        path: |
+          sdks/python/target/.tox
+          !sdks/python/target/.tox/**/log
+          !sdks/python/target/.tox/.package_cache
+        key: tox-${{ runner.os }}-py${{ steps.py-cache-key.outputs.sanitized }}-${{ hashFiles('sdks/python/tox.ini') }}-${{ hashFiles('sdks/python/setup.py') }}
+        restore-keys: |
+          tox-${{ runner.os }}-py${{ steps.py-cache-key.outputs.sanitized }}-${{ hashFiles('sdks/python/tox.ini') }}-
+          tox-${{ runner.os }}-py${{ steps.py-cache-key.outputs.sanitized }}-
+    - name: Restore tox environments
+      if: ${{ inputs.python-version != '' && inputs.tox-cache == 'true' && !(github.event_name == 'schedule' || github.event_name == 'push') }}
+      uses: actions/cache/restore@v6
       with:
         path: |
           sdks/python/target/.tox
@@ -106,7 +120,7 @@ runs:
       with:
         cache-disabled: ${{ inputs.disable-cache }}
         validate-wrappers: false
-        cache-read-only: ${{ !(github.event_name == 'schedule' || github.event_name == 'push' || (github.run_attempt > 1 && github.event_name != 'pull_request')) }}
+        cache-read-only: ${{ !(github.event_name == 'schedule' || github.event_name == 'push') }}
     - name: Install Go
       if: ${{ inputs.go-version != '' }}
       uses: actions/setup-go@v6
@@ -153,4 +167,4 @@ runs:
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: sdks/rust
-        save-if: ${{ github.event_name == 'schedule' || github.event_name == 'push' || (github.run_attempt > 1 && github.event_name != 'pull_request') }}
+        save-if: ${{ github.event_name == 'schedule' || github.event_name == 'push' }}
