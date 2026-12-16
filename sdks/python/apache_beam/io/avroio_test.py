@@ -440,6 +440,30 @@ class AvroBase(object):
     # return (num_blocks - 1, 1)
     self.assertEqual(split_points_report[-10:], [(num_blocks - 1, 1)] * 10)
 
+  def test_sdf_read_progress_matches_range_tracker(self):
+    # Regression test for https://github.com/apache/beam/issues/42267.
+    # Several blocks, so that the read claims several split points.
+    file_name = self._write_data(count=12000, sync_interval=16000)
+    source = _FastAvroSource(file_name)
+    provider = iobase._SDFBoundedSourceRestrictionProvider()
+    [restriction] = provider.split(source, provider.initial_restriction(source))
+    tracker = provider.create_tracker(restriction)
+
+    fractions = set()
+    records = restriction.source().read(restriction.range_tracker())
+    for count, _ in enumerate(records, start=1):
+      # The SDK harness sets the work completed so far (output bytes; the
+      # record count stands in here) on the tracker's progress, and reports
+      # the resulting completed and remaining work to the runner. The fraction
+      # done that they imply should match the range tracker's.
+      progress = tracker.current_progress().with_completed(count)
+      self.assertAlmostEqual(
+          progress.completed_work / progress.total_work,
+          progress.fraction_completed)
+      fractions.add(progress.fraction_completed)
+    # The read went through more than one block.
+    self.assertGreater(len(fractions), 1)
+
   def test_read_without_splitting_compressed_deflate(self):
     file_name = self._write_data(codec='deflate')
     expected_result = self.RECORDS
