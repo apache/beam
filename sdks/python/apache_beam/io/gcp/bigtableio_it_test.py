@@ -43,6 +43,7 @@ try:
   from google.cloud.bigtable.row import Cell
   from google.cloud.bigtable.row import DirectRow
   from google.cloud.bigtable.row import PartialRowData
+  from google.cloud.bigtable.row_filters import FamilyNameRegexFilter
   from google.cloud.bigtable.row_filters import TimestampRange
   from google.cloud.bigtable.table import Table
   from google.cloud.bigtable_admin_v2.types import instance
@@ -155,6 +156,31 @@ class TestReadFromBigtableIT(unittest.TestCase):
               instance_id=self.instance.instance_id,
               table_id=self.table.table_id,
               expansion_service=self._transform_service_address)
+          | "Extract cells" >> beam.Map(lambda row: row._cells))
+
+      assert_that(cells, equal_to(expected_cells))
+
+  def test_read_xlang_with_row_filter_and_key_ranges(self):
+    all_cells = self.add_rows(
+        num_rows=5, num_families=3, num_columns_per_family=4)
+    # key_ranges selects key-2 and key-3 (indices 1 and 2); row_filter selects
+    # only test_col_fam_0.
+    expected_cells = [{
+        'test_col_fam_0': row_cells['test_col_fam_0']
+    } for row_cells in all_cells[1:3]]
+
+    with beam.Pipeline(argv=self.args) as p:
+      cells = (
+          p
+          | bigtableio.ReadFromBigtable(
+              project_id=self.project,
+              instance_id=self.instance.instance_id,
+              table_id=self.table.table_id,
+              expansion_service=self._transform_service_address,
+              row_filter=FamilyNameRegexFilter('test_col_fam_0'),
+              key_ranges=[{
+                  'start_key': 'key-2', 'end_key': 'key-4'
+              }])
           | "Extract cells" >> beam.Map(lambda row: row._cells))
 
       assert_that(cells, equal_to(expected_cells))

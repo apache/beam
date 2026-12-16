@@ -118,119 +118,24 @@ class TestBeamRowToPartialRowData(unittest.TestCase):
                      bigtable_row.find_cells('family_2', b'column_qualifier'))
 
 
-class TestReadFromBigtable(unittest.TestCase):
-  def _fake_config(self):
-    config = MagicMock()
-    config.identifier = bigtableio.ReadFromBigtable.URN
-    return config
-
-  def _expand_and_capture_kwargs(self, transform):
-    captured = {}
-
-    def fake_external_transform(
-        identifier, expansion_service, rearrange_based_on_discovery, **kwargs):
-      captured['identifier'] = identifier
-      captured['expansion_service'] = expansion_service
-      captured['rearrange_based_on_discovery'] = rearrange_based_on_discovery
-      captured['kwargs'] = kwargs
-      return beam.Create([])
-
-    with patch.object(bigtableio,
-                      'SchemaAwareExternalTransform',
-                      side_effect=fake_external_transform):
-      p = beam.Pipeline()
-      _ = p | transform
-    return captured
-
-  def test_defaults_omit_optional_kwargs(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config',
-                      return_value=self._fake_config()):
-      transform = bigtableio.ReadFromBigtable(
-          'my-project', 'my-instance', 'my-table', 'localhost:12345')
-
-    captured = self._expand_and_capture_kwargs(transform)
-    self.assertEqual(captured['identifier'], bigtableio.ReadFromBigtable.URN)
-    self.assertEqual(captured['expansion_service'], 'localhost:12345')
-    self.assertTrue(captured['rearrange_based_on_discovery'])
-    self.assertEqual(
-        captured['kwargs'],
-        {
-            'table_id': 'my-table',
-            'instance_id': 'my-instance',
-            'project_id': 'my-project',
-            'flatten': False,
-        })
-
-  def test_all_options_forwarded(self):
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config',
-                      return_value=self._fake_config()):
-      transform = bigtableio.ReadFromBigtable(
-          project_id='my-project',
-          instance_id='my-instance',
-          table_id='my-table',
-          expansion_service='localhost:12345',
-          row_filter='cells_per_column_limit_filter: 1',
-          app_profile_id='my-app-profile',
-          key_ranges=[
-              {
-                  'start_key': 'a', 'end_key': 'm'
-              },
-              {
-                  'start_key': 'n'
-              },
-              {
-                  'start_key': None, 'end_key': '0'
-              },
-          ],
-          max_buffer_element_count=100)
-
-    captured = self._expand_and_capture_kwargs(transform)
-    self.assertEqual(
-        captured['kwargs'],
-        {
-            'table_id': 'my-table',
-            'instance_id': 'my-instance',
-            'project_id': 'my-project',
-            'flatten': False,
-            'row_filter': 'cells_per_column_limit_filter: 1',
-            'app_profile_id': 'my-app-profile',
-            'key_ranges': [
-                {
-                    'start_key': 'a', 'end_key': 'm'
-                },
-                {
-                    'start_key': 'n'
-                },
-                {
-                    'start_key': None, 'end_key': '0'
-                },
-            ],
-            'max_buffer_element_count': 100,
-        })
-
+class TestReadFromBigtableRowFilterConversion(unittest.TestCase):
   @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')
   def test_row_filter_object_converted_to_text_proto(self):
     row_filter = RowFilterChain([
         FamilyNameRegexFilter('cf1'),
         CellsColumnLimitFilter(2),
     ])
-    with patch.object(bigtableio.SchemaAwareExternalTransform,
-                      'discover_config',
-                      return_value=self._fake_config()):
-      transform = bigtableio.ReadFromBigtable(
-          project_id='my-project',
-          instance_id='my-instance',
-          table_id='my-table',
-          expansion_service='localhost:12345',
-          row_filter=row_filter)
-
-    captured = self._expand_and_capture_kwargs(transform)
-    filter_text = captured['kwargs']['row_filter']
+    filter_text = bigtableio.ReadFromBigtable._convert_row_filter(row_filter)
     self.assertIsInstance(filter_text, str)
     self.assertIn('family_name_regex_filter: "cf1"', filter_text)
     self.assertIn('cells_per_column_limit_filter: 2', filter_text)
+
+  def test_row_filter_string_and_none_passthrough(self):
+    self.assertEqual(
+        bigtableio.ReadFromBigtable._convert_row_filter(
+            'cells_per_column_limit_filter: 1'),
+        'cells_per_column_limit_filter: 1')
+    self.assertIsNone(bigtableio.ReadFromBigtable._convert_row_filter(None))
 
 
 @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')

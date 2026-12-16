@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.io.gcp.bigtable;
 
+import static org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.CELL_SCHEMA;
+import static org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.FLATTENED_ROW_SCHEMA;
+import static org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.ROW_SCHEMA;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -25,18 +28,37 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.bigtable.v2.RowFilter;
+import com.google.cloud.bigtable.admin.v2.BigtableTableAdminClient;
+import com.google.cloud.bigtable.admin.v2.BigtableTableAdminSettings;
+import com.google.cloud.bigtable.admin.v2.models.CreateTableRequest;
+import com.google.cloud.bigtable.data.v2.BigtableDataClient;
+import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
+import com.google.cloud.bigtable.data.v2.models.RowMutation;
+import com.google.cloud.bigtable.emulator.v2.BigtableEmulatorRule;
 import com.google.protobuf.ByteString;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransform;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransformConfiguration;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransformConfiguration.KeyRange;
 import org.apache.beam.sdk.io.range.ByteKey;
 import org.apache.beam.sdk.io.range.ByteKeyRange;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.testing.PAssert;
+import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.ClassRule;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -45,11 +67,84 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class BigtableReadSchemaTransformProviderTest {
 
+  private static final String PROJECT_ID = "test-project";
+  private static final String INSTANCE_ID = "test-instance";
+  private static final String TABLE_ID = "test-table";
+  private static final String CF1 = "cf1";
+  private static final String CF2 = "cf2";
+  private static final List<String> TEST_KEYS =
+      Arrays.asList("row-a", "row-b", "row-c", "row-d", "row-e");
+
+  @ClassRule
+  public static final BigtableEmulatorRule BIGTABLE_EMULATOR = BigtableEmulatorRule.create();
+
+  @Rule public final transient TestPipeline pipeline = TestPipeline.create();
+
+  private static BigtableTableAdminClient adminClient;
+  private static BigtableDataClient dataClient;
+
+  @BeforeClass
+  public static void setUpEmulator() throws IOException {
+    BigtableTableAdminSettings adminSettings =
+        BigtableTableAdminSettings.newBuilderForEmulator(BIGTABLE_EMULATOR.getPort())
+            .setProjectId(PROJECT_ID)
+            .setInstanceId(INSTANCE_ID)
+            .build();
+    adminClient = BigtableTableAdminClient.create(adminSettings);
+
+    BigtableDataSettings dataSettings =
+        BigtableDataSettings.newBuilderForEmulator(BIGTABLE_EMULATOR.getPort())
+            .setProjectId(PROJECT_ID)
+            .setInstanceId(INSTANCE_ID)
+            .build();
+    dataClient = BigtableDataClient.create(dataSettings);
+
+    adminClient.createTable(CreateTableRequest.of(TABLE_ID).addFamily(CF1).addFamily(CF2));
+    for (String key : TEST_KEYS) {
+      dataClient.mutateRow(
+          RowMutation.create(TABLE_ID, key)
+              .setCell(CF1, "col1", 1000L, key + "-old")
+              .setCell(CF1, "col1", 2000L, key + "-new")
+              .setCell(CF2, "col2", 1000L, key + "-cf2"));
+    }
+  }
+
+  @AfterClass
+  public static void tearDownEmulator() {
+    if (dataClient != null) {
+      dataClient.close();
+    }
+    if (adminClient != null) {
+      adminClient.close();
+    }
+  }
+
+  private static String emulatorHost() {
+    return "localhost:" + BIGTABLE_EMULATOR.getPort();
+  }
+
+  private static Row expectedFlattenedRow(
+      String key, String family, String qualifier, List<Row> cells) {
+    return Row.withSchema(FLATTENED_ROW_SCHEMA)
+        .withFieldValue("key", key.getBytes(StandardCharsets.UTF_8))
+        .withFieldValue("family_name", family)
+        .withFieldValue("column_qualifier", qualifier.getBytes(StandardCharsets.UTF_8))
+        .withFieldValue("cells", cells)
+        .build();
+  }
+
+  private static Row expectedCell(String value, long timestampMicros) {
+    return Row.withSchema(CELL_SCHEMA)
+        .withFieldValue("value", value.getBytes(StandardCharsets.UTF_8))
+        .withFieldValue("timestamp_micros", timestampMicros)
+        .build();
+  }
+
   private static BigtableReadSchemaTransformConfiguration.Builder baseConfigBuilder() {
     return BigtableReadSchemaTransformConfiguration.builder()
-        .setProjectId("test-project")
-        .setInstanceId("test-instance")
-        .setTableId("test-table");
+        .setProjectId(PROJECT_ID)
+        .setInstanceId(INSTANCE_ID)
+        .setTableId(TABLE_ID);
   }
 
   @Test
@@ -402,5 +497,124 @@ public class BigtableReadSchemaTransformProviderTest {
           baseConfigBuilder().setMaxBufferElementCount(count).build();
       assertThrows(IllegalArgumentException.class, () -> provider.from(config));
     }
+  }
+
+  @Test
+  public void testReadWithRowFilterOnEmulator() {
+    BigtableReadSchemaTransformProvider provider = new BigtableReadSchemaTransformProvider();
+    BigtableReadSchemaTransformConfiguration config =
+        baseConfigBuilder()
+            .setRowFilter(
+                "chain { filters { family_name_regex_filter: \"cf1\" }"
+                    + " filters { cells_per_column_limit_filter: 1 } }")
+            .build();
+
+    BigtableReadSchemaTransform transform =
+        ((BigtableReadSchemaTransform) provider.from(config)).withEmulator(emulatorHost());
+    PCollection<Row> output = PCollectionRowTuple.empty(pipeline).apply(transform).get("output");
+
+    List<Row> expected =
+        TEST_KEYS.stream()
+            .map(
+                key ->
+                    expectedFlattenedRow(
+                        key,
+                        CF1,
+                        "col1",
+                        Collections.singletonList(expectedCell(key + "-new", 2000L))))
+            .collect(Collectors.toList());
+
+    PAssert.that(output).containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testReadWithKeyRangesOnEmulator() {
+    BigtableReadSchemaTransformProvider provider = new BigtableReadSchemaTransformProvider();
+    BigtableReadSchemaTransformConfiguration config =
+        baseConfigBuilder()
+            .setKeyRanges(
+                Arrays.asList(
+                    KeyRange.builder().setStartKey("row-b").setEndKey("row-c").build(),
+                    KeyRange.builder().setStartKey("row-e").build()))
+            .build();
+
+    BigtableReadSchemaTransform transform =
+        ((BigtableReadSchemaTransform) provider.from(config)).withEmulator(emulatorHost());
+    PCollection<Row> output = PCollectionRowTuple.empty(pipeline).apply(transform).get("output");
+
+    List<Row> expected =
+        Arrays.asList(
+            expectedFlattenedRow(
+                "row-b",
+                CF1,
+                "col1",
+                Arrays.asList(expectedCell("row-b-new", 2000L), expectedCell("row-b-old", 1000L))),
+            expectedFlattenedRow(
+                "row-b", CF2, "col2", Collections.singletonList(expectedCell("row-b-cf2", 1000L))),
+            expectedFlattenedRow(
+                "row-e",
+                CF1,
+                "col1",
+                Arrays.asList(expectedCell("row-e-new", 2000L), expectedCell("row-e-old", 1000L))),
+            expectedFlattenedRow(
+                "row-e", CF2, "col2", Collections.singletonList(expectedCell("row-e-cf2", 1000L))));
+
+    PAssert.that(output).containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testReadWithRowFilterKeyRangesAndMaxBufferFromRowOnEmulator() {
+    BigtableReadSchemaTransformProvider provider = new BigtableReadSchemaTransformProvider();
+    Schema configSchema = provider.configurationSchema();
+    Schema keyRangeSchema =
+        configSchema.getField("key_ranges").getType().getCollectionElementType().getRowSchema();
+
+    Row configRow =
+        Row.withSchema(configSchema)
+            .withFieldValue("project_id", PROJECT_ID)
+            .withFieldValue("instance_id", INSTANCE_ID)
+            .withFieldValue("table_id", TABLE_ID)
+            .withFieldValue("flatten", false)
+            .withFieldValue(
+                "row_filter",
+                "chain { filters { family_name_regex_filter: \"cf1\" }"
+                    + " filters { cells_per_column_limit_filter: 1 } }")
+            .withFieldValue(
+                "key_ranges",
+                Arrays.asList(
+                    Row.withSchema(keyRangeSchema)
+                        .withFieldValue("start_key", null)
+                        .withFieldValue("end_key", "row-b")
+                        .build(),
+                    Row.withSchema(keyRangeSchema)
+                        .withFieldValue("start_key", "row-d")
+                        .withFieldValue("end_key", "row-e")
+                        .build()))
+            .withFieldValue("max_buffer_element_count", 1)
+            .build();
+
+    BigtableReadSchemaTransform transform =
+        ((BigtableReadSchemaTransform) provider.from(configRow)).withEmulator(emulatorHost());
+    PCollection<Row> output = PCollectionRowTuple.empty(pipeline).apply(transform).get("output");
+
+    List<Row> expected =
+        Arrays.asList("row-a", "row-d").stream()
+            .map(
+                key -> {
+                  Map<String, List<Row>> cf1Cols = new HashMap<>();
+                  cf1Cols.put("col1", Collections.singletonList(expectedCell(key + "-new", 2000L)));
+                  Map<String, Map<String, List<Row>>> families = new HashMap<>();
+                  families.put(CF1, cf1Cols);
+                  return Row.withSchema(ROW_SCHEMA)
+                      .withFieldValue("key", key.getBytes(StandardCharsets.UTF_8))
+                      .withFieldValue("column_families", families)
+                      .build();
+                })
+            .collect(Collectors.toList());
+
+    PAssert.that(output).containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
   }
 }

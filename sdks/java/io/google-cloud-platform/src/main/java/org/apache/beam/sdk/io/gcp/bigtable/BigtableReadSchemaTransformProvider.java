@@ -333,10 +333,22 @@ public class BigtableReadSchemaTransformProvider
   @VisibleForTesting
   static class BigtableReadSchemaTransform extends SchemaTransform {
     private final BigtableReadSchemaTransformConfiguration configuration;
+    private final @Nullable String emulatorHost;
 
     BigtableReadSchemaTransform(BigtableReadSchemaTransformConfiguration configuration) {
+      this(configuration, null);
+    }
+
+    private BigtableReadSchemaTransform(
+        BigtableReadSchemaTransformConfiguration configuration, @Nullable String emulatorHost) {
       configuration.validate();
       this.configuration = configuration;
+      this.emulatorHost = emulatorHost;
+    }
+
+    @VisibleForTesting
+    BigtableReadSchemaTransform withEmulator(String emulatorHost) {
+      return new BigtableReadSchemaTransform(configuration, emulatorHost);
     }
 
     @VisibleForTesting
@@ -366,6 +378,10 @@ public class BigtableReadSchemaTransformProvider
       Integer maxBufferElementCount = configuration.getMaxBufferElementCount();
       if (maxBufferElementCount != null) {
         read = read.withMaxBufferElementCount(maxBufferElementCount);
+      }
+
+      if (emulatorHost != null) {
+        read = read.withEmulator(emulatorHost);
       }
 
       return read;
