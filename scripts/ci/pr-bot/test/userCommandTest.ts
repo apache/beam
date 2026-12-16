@@ -91,7 +91,7 @@ describe("userCommand authorization", function () {
       }
     );
 
-    assert.equal(processed, true);
+    assert.equal(processed, false);
     const saved = await stateClient.getPrState(201);
     assert.equal(saved.stopReviewerNotifications, false);
     assert.equal(comments.length, 1);
@@ -122,7 +122,7 @@ describe("userCommand authorization", function () {
       }
     );
 
-    assert.equal(processedRestart, true);
+    assert.equal(processedRestart, false);
     assert.deepEqual(requested, []);
     assert.equal(
       (await stateClient.getPrState(202)).stopReviewerNotifications,
@@ -144,7 +144,7 @@ describe("userCommand authorization", function () {
       }
     );
 
-    assert.equal(processedStop, true);
+    assert.equal(processedStop, false);
     assert.equal(
       (await stateClient2.getPrState(203)).stopReviewerNotifications,
       false
