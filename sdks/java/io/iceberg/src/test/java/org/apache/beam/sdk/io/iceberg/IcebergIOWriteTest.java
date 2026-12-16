@@ -192,6 +192,37 @@ public class IcebergIOWriteTest implements Serializable {
   }
 
   @Test
+  public void testAppendWithSecretPlaceholderInCatalogProperties() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default", "secret_table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+
+    Map<String, String> catalogProps =
+        ImmutableMap.<String, String>builder()
+            .put("type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP)
+            .put("warehouse", "${type:TestSecret;secret:" + warehouse.location + "}")
+            .build();
+
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(catalogProps)
+            .build();
+
+    testPipeline
+        .apply("Records To Add", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+        .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
+        .apply("Append To Table", writeTransform(catalog, tableId));
+
+    testPipeline.run().waitUntilFinish();
+
+    Table table = warehouse.loadTable(tableId);
+    List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+
+    assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
   public void testCreateNamespaceAndTable() {
     Namespace newNamespace = Namespace.of("new_namespace");
     TableIdentifier tableId =
