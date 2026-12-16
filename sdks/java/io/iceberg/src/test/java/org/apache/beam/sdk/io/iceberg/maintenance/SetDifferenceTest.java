@@ -394,5 +394,25 @@ public class SetDifferenceTest {
     SetDifference.Decision decoded = CoderUtils.clone(coder, decision);
     assertEquals(decision.toDelete(), decoded.toDelete());
     assertTrue(decoded.hadCandidates());
+    assertTrue(decoded.conflicts().isEmpty());
+  }
+
+  @Test
+  public void testExactLocationsReportNoConflicts() {
+    SetDifference.Result result =
+        pipeline
+            .apply(
+                Create.of(
+                    candidate("s3://bucket/data/kept.parquet", TABLE_A),
+                    reachable("s3://bucket/data/kept.parquet", TABLE_A),
+                    candidate("s3a://bucket/data/kept.parquet", TABLE_A)))
+            .apply(SetDifference.withConflicts(new SetDifference.ExactLocationPolicy()));
+    PAssert.that(result.deletions())
+        .containsInAnyOrder(candidate("s3a://bucket/data/kept.parquet", TABLE_A));
+    PAssert.that(result.conflicts()).empty();
+    PipelineResult pipelineResult = pipeline.run();
+    pipelineResult.waitUntilFinish();
+
+    assertEquals(0, counter(pipelineResult, SetDifference.CANDIDATES_CONFLICTING));
   }
 }

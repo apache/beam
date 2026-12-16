@@ -17,13 +17,17 @@
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.BooleanCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
@@ -36,6 +40,7 @@ import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
+import org.apache.beam.sdk.transforms.Distinct;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -43,6 +48,12 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionTuple;
+import org.apache.beam.sdk.values.PInput;
+import org.apache.beam.sdk.values.POutput;
+import org.apache.beam.sdk.values.PValue;
+import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -66,14 +77,25 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * the location is compared, not the file category, as in Iceberg core's own reachability cleanup;
  * this protects at least the files that comparing both would.
  *
- * <p>Metrics: {@code candidatesEmitted} counts emitted candidates, and {@code candidatesProtected}
- * counts keys whose candidates were all protected. Both are attempted values, so retried bundles
- * may be counted more than once.
+ * <p>Metrics: {@code candidatesEmitted} counts emitted candidates, {@code candidatesProtected}
+ * counts keys whose candidates were all kept (protected by a reachable file, or kept because of a
+ * conflict), and {@code candidatesConflicting} counts keys whose policy reported conflicts. All are
+ * attempted values, so retried bundles may be counted more than once.
+ *
+ * <p>A policy may also report conflicts: candidates it kept because it could not decide whether a
+ * reachable file matches them. Such a policy ({@link Policy#reportsConflicts()}) must be applied
+ * with {@link #withConflicts}, which also emits the conflicts, so that an operation can act on them
+ * before deleting anything.
  */
 class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileInfo>> {
 
   static final String CANDIDATES_PROTECTED = "candidatesProtected";
   static final String CANDIDATES_EMITTED = "candidatesEmitted";
+  static final String CANDIDATES_CONFLICTING = "candidatesConflicting";
+
+  private static final TupleTag<FileInfo> DELETIONS = new TupleTag<FileInfo>() {};
+  private static final TupleTag<KV<String, String>> CONFLICTS =
+      new TupleTag<KV<String, String>>() {};
 
   /**
    * Decides how files are matched, and which candidates the files sharing a key emit.
@@ -88,6 +110,15 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
     /** Returns the key under which {@code file} is matched against other files. */
     abstract KV<String, String> key(FileInfo file);
+
+    /**
+     * Whether this policy may report conflicts. Such a policy keeps conflicting candidates on the
+     * understanding that the caller acts on the conflicts, so it must be applied with {@link
+     * SetDifference#withConflicts}. Defaults to false.
+     */
+    boolean reportsConflicts() {
+      return false;
+    }
 
     /**
      * Returns the coder for accumulators, which runners use when they combine before the shuffle.
@@ -108,14 +139,26 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
   static final class Decision {
     private final List<FileInfo> toDelete;
     private final boolean hadCandidates;
+    private final List<String> conflicts;
 
     /**
      * @param toDelete the candidates to delete: distinct files of the key that are not reachable
      * @param hadCandidates whether the key had any candidates, deleted or not
      */
     Decision(List<FileInfo> toDelete, boolean hadCandidates) {
+      this(toDelete, hadCandidates, Collections.emptyList());
+    }
+
+    /**
+     * @param toDelete the candidates to delete: distinct files of the key that are not reachable
+     * @param hadCandidates whether the key had any candidates, deleted or not
+     * @param conflicts distinct descriptions of why candidates of the key were kept without the
+     *     policy being able to decide whether a reachable file matches them; empty if none
+     */
+    Decision(List<FileInfo> toDelete, boolean hadCandidates, List<String> conflicts) {
       this.toDelete = toDelete;
       this.hadCandidates = hadCandidates;
+      this.conflicts = conflicts;
     }
 
     List<FileInfo> toDelete() {
@@ -124,6 +167,73 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
     boolean hadCandidates() {
       return hadCandidates;
+    }
+
+    List<String> conflicts() {
+      return conflicts;
+    }
+  }
+
+  /** The outputs of {@link WithConflicts}. */
+  static final class Result implements POutput {
+    private final Pipeline pipeline;
+    private final PCollection<FileInfo> deletions;
+    private final PCollection<KV<String, String>> conflicts;
+
+    private Result(
+        Pipeline pipeline,
+        PCollection<FileInfo> deletions,
+        PCollection<KV<String, String>> conflicts) {
+      this.pipeline = pipeline;
+      this.deletions = deletions;
+      this.conflicts = conflicts;
+    }
+
+    /** The candidates to delete, as {@link SetDifference} emits them. */
+    PCollection<FileInfo> deletions() {
+      return deletions;
+    }
+
+    /** The distinct conflicts the policy reported, keyed by table identifier. */
+    PCollection<KV<String, String>> conflicts() {
+      return conflicts;
+    }
+
+    @Override
+    public Pipeline getPipeline() {
+      return pipeline;
+    }
+
+    @Override
+    public Map<TupleTag<?>, PValue> expand() {
+      return ImmutableMap.of(DELETIONS, deletions, CONFLICTS, conflicts);
+    }
+
+    @Override
+    public void finishSpecifyingOutput(
+        String transformName, PInput input, PTransform<?, ?> transform) {}
+  }
+
+  /**
+   * Like {@link SetDifference}, but also emits the distinct conflicts of each table that the policy
+   * reports. A table-wide conflict, such as listing a table under a different authority than its
+   * metadata uses, is reported by every key; removing duplicates before the shuffle keeps it to one
+   * element per table.
+   */
+  static final class WithConflicts extends PTransform<PCollection<FileInfo>, Result> {
+    private final Policy<?> policy;
+
+    private WithConflicts(Policy<?> policy) {
+      this.policy = policy;
+    }
+
+    @Override
+    public Result expand(PCollection<FileInfo> files) {
+      Result result = SetDifference.expand(files, policy);
+      return new Result(
+          files.getPipeline(),
+          result.deletions(),
+          result.conflicts().apply("DistinctConflicts", Distinct.create()));
     }
   }
 
@@ -138,25 +248,50 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
     return new SetDifference(new ExactLocationPolicy());
   }
 
-  /** Matches files with {@code policy}. */
+  /**
+   * Matches files with {@code policy}.
+   *
+   * @throws IllegalArgumentException if {@code policy} reports conflicts, which this transform
+   *     would drop; use {@link #withConflicts} for such a policy
+   */
   static SetDifference withPolicy(Policy<?> policy) {
+    checkArgument(
+        !policy.reportsConflicts(),
+        "Policy %s reports conflicts; apply it with SetDifference.withConflicts",
+        policy);
     return new SetDifference(policy);
+  }
+
+  /** Matches files with {@code policy}, and also emits the conflicts that it reports. */
+  static WithConflicts withConflicts(Policy<?> policy) {
+    return new WithConflicts(policy);
   }
 
   @Override
   public PCollection<FileInfo> expand(PCollection<FileInfo> files) {
+    return expand(files, policy).deletions();
+  }
+
+  private static Result expand(PCollection<FileInfo> files, Policy<?> policy) {
     Coder<FileInfo> fileInfoCoder = files.getCoder();
-    Policy<?> policy = this.policy;
-    return files
-        .apply(
-            "Key",
-            WithKeys.of((SerializableFunction<FileInfo, KV<String, String>>) policy::key)
-                .withKeyType(
-                    TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptors.strings())))
-        .setCoder(KvCoder.of(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()), fileInfoCoder))
-        .apply("Combine", Combine.perKey(policy))
-        .apply("Emit", ParDo.of(new EmitFn(policy.toString())))
-        .setCoder(fileInfoCoder);
+    PCollectionTuple emitted =
+        files
+            .apply(
+                "Key",
+                WithKeys.of((SerializableFunction<FileInfo, KV<String, String>>) policy::key)
+                    .withKeyType(
+                        TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptors.strings())))
+            .setCoder(
+                KvCoder.of(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()), fileInfoCoder))
+            .apply("Combine", Combine.perKey(policy))
+            .apply(
+                "Emit",
+                ParDo.of(new EmitFn(policy.toString()))
+                    .withOutputTags(DELETIONS, TupleTagList.of(CONFLICTS)));
+    return new Result(
+        files.getPipeline(),
+        emitted.get(DELETIONS).setCoder(fileInfoCoder),
+        emitted.get(CONFLICTS).setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of())));
   }
 
   private static class EmitFn extends DoFn<KV<KV<String, String>, Decision>, FileInfo> {
@@ -165,6 +300,8 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
         Metrics.counter(SetDifference.class, CANDIDATES_PROTECTED);
     private final Counter candidatesEmitted =
         Metrics.counter(SetDifference.class, CANDIDATES_EMITTED);
+    private final Counter candidatesConflicting =
+        Metrics.counter(SetDifference.class, CANDIDATES_CONFLICTING);
 
     EmitFn(String policyName) {
       this.policyName = policyName;
@@ -172,7 +309,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
     @ProcessElement
     public void processElement(
-        @Element KV<KV<String, String>, Decision> decision, OutputReceiver<FileInfo> output) {
+        @Element KV<KV<String, String>, Decision> decision, MultiOutputReceiver output) {
       List<FileInfo> toDelete = decision.getValue().toDelete();
       for (FileInfo file : toDelete) {
         checkState(
@@ -180,17 +317,27 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
             "Policy %s chose reachable file %s for deletion",
             policyName,
             file.getPath());
-        output.output(file);
+        output.get(DELETIONS).output(file);
       }
       candidatesEmitted.inc(toDelete.size());
       if (toDelete.isEmpty() && decision.getValue().hadCandidates()) {
         candidatesProtected.inc();
+      }
+      List<String> conflicts = decision.getValue().conflicts();
+      if (!conflicts.isEmpty()) {
+        candidatesConflicting.inc();
+        String tableIdentifier = decision.getKey().getKey();
+        for (String conflict : conflicts) {
+          output.get(CONFLICTS).output(KV.of(tableIdentifier, conflict));
+        }
       }
     }
   }
 
   /** Encodes a {@link Decision} with the coder of the input files. */
   private static class DecisionCoder extends CustomCoder<Decision> {
+    private static final Coder<List<String>> CONFLICTS_CODER = ListCoder.of(StringUtf8Coder.of());
+
     private final Coder<List<FileInfo>> filesCoder;
 
     DecisionCoder(Coder<FileInfo> fileInfoCoder) {
@@ -201,12 +348,14 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
     public void encode(Decision decision, OutputStream outStream) throws IOException {
       filesCoder.encode(decision.toDelete(), outStream);
       BooleanCoder.of().encode(decision.hadCandidates(), outStream);
+      CONFLICTS_CODER.encode(decision.conflicts(), outStream);
     }
 
     @Override
     public Decision decode(InputStream inStream) throws IOException {
       List<FileInfo> toDelete = filesCoder.decode(inStream);
-      return new Decision(toDelete, BooleanCoder.of().decode(inStream));
+      boolean hadCandidates = BooleanCoder.of().decode(inStream);
+      return new Decision(toDelete, hadCandidates, CONFLICTS_CODER.decode(inStream));
     }
   }
 
