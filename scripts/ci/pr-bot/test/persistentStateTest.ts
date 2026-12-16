@@ -48,6 +48,12 @@ function createTempStateRepos() {
   git(seedDir, ["checkout", "-b", "pr-bot-state"]);
   fs.mkdirSync(path.join(seedDir, "state", "pr-state"), { recursive: true });
   fs.writeFileSync(
+    path.join(seedDir, "state", "pr-state", "pr-0.json"),
+    JSON.stringify({ nextAction: "Author" }, null, 2)
+  );
+  git(seedDir, ["add", "-A"]);
+  git(seedDir, ["commit", "-m", "Seed history"]);
+  fs.writeFileSync(
     path.join(seedDir, "state", "pr-state", "pr-1.json"),
     JSON.stringify({ nextAction: "Author" }, null, 2)
   );
@@ -66,6 +72,7 @@ function createTempStateRepos() {
     git(dir, ["remote", "add", "origin", `file://${bareDir}`]);
     git(dir, ["fetch", "origin", "pr-bot-state", "--depth=1"]);
     git(dir, ["checkout", "pr-bot-state"]);
+    assert.equal(fs.existsSync(path.join(dir, ".git", "shallow")), true);
     return dir;
   }
 
@@ -111,18 +118,23 @@ describe("PersistentState", function () {
       const worker1 = env.cloneShallow("worker1");
       const worker2 = env.cloneShallow("worker2");
 
-      // Worker 1 pushes pr-101.json first.
+      // Worker 1 advances origin/pr-bot-state by two commits before worker 2 pushes.
       process.chdir(worker1);
       fs.writeFileSync(
         path.join(worker1, "state", "pr-state", "pr-101.json"),
         JSON.stringify({ nextAction: "Reviewers" }, null, 2)
       );
       assert.equal(await commitStateToRepo(3), true);
+      fs.writeFileSync(
+        path.join(worker1, "state", "pr-state", "pr-102.json"),
+        JSON.stringify({ nextAction: "Reviewers" }, null, 2)
+      );
+      assert.equal(await commitStateToRepo(3), true);
 
-      // Worker 2 writes disjoint pr-102.json from the stale base and must rebase + retry.
+      // Worker 2 writes disjoint pr-103.json from the stale shallow base and must rebase + retry.
       process.chdir(worker2);
       fs.writeFileSync(
-        path.join(worker2, "state", "pr-state", "pr-102.json"),
+        path.join(worker2, "state", "pr-state", "pr-103.json"),
         JSON.stringify({ nextAction: "Author" }, null, 2)
       );
       assert.equal(await commitStateToRepo(3), true);
@@ -134,6 +146,10 @@ describe("PersistentState", function () {
       );
       assert.equal(
         fs.existsSync(path.join(verifier, "state", "pr-state", "pr-102.json")),
+        true
+      );
+      assert.equal(
+        fs.existsSync(path.join(verifier, "state", "pr-state", "pr-103.json")),
         true
       );
     } finally {
@@ -149,12 +165,13 @@ describe("PersistentState", function () {
       const worker1 = env.cloneShallow("worker1");
       const worker2 = env.cloneShallow("worker2");
 
-      // Worker 1 updates pr-1.json and adds pr-201.json.
+      // Worker 1 advances origin/pr-bot-state by two commits: updating pr-1.json, then adding pr-201.json.
       process.chdir(worker1);
       fs.writeFileSync(
         path.join(worker1, "state", "pr-state", "pr-1.json"),
         JSON.stringify({ nextAction: "Reviewers", committerAssigned: true }, null, 2)
       );
+      assert.equal(await commitStateToRepo(3), true);
       fs.writeFileSync(
         path.join(worker1, "state", "pr-state", "pr-201.json"),
         JSON.stringify({ nextAction: "Reviewers" }, null, 2)
@@ -207,6 +224,29 @@ describe("PersistentState", function () {
         JSON.stringify({ nextAction: "Author" }, null, 2)
       );
       await assert.rejects(() => commitStateToRepo(1));
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
+
+  it("clamps non-positive maxPushAttempts to at least one push attempt", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    try {
+      const worker = env.cloneShallow("worker");
+      process.chdir(worker);
+      fs.writeFileSync(
+        path.join(worker, "state", "pr-state", "pr-401.json"),
+        JSON.stringify({ nextAction: "Reviewers" }, null, 2)
+      );
+      assert.equal(await commitStateToRepo(0), true);
+
+      const verifier = env.cloneShallow("verifier");
+      assert.equal(
+        fs.existsSync(path.join(verifier, "state", "pr-state", "pr-401.json")),
+        true
+      );
     } finally {
       process.chdir(origCwd);
       env.cleanup();
