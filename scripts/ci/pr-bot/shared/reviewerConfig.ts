@@ -143,6 +143,8 @@ export class ReviewerConfig {
 # trustedContributors lists trusted external contributors who share committer pr-bot
 # privileges (e.g., reviewer override commands). Keep in sync with .asf.yaml
 # creation_cap bypass_users where appropriate.
+# rateLimit configures the global rolling reviewer cap across all labels (never bypassed).
+# Individual reviewers may override their cap (including 0 while OOO) under reviewerOverrides.
 ${yaml.dump(this.config)}`;
 
     fs.writeFileSync(this.configPath, contents, { encoding: "utf-8" });
