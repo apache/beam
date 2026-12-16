@@ -194,6 +194,8 @@ async function assignToNextReviewer(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const removeRequestedReviewers =
+    deps.removeRequestedReviewersFn ?? github.removeRequestedReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
   const addLabels = deps.addLabelsFn ?? github.addLabels;
