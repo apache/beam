@@ -763,9 +763,12 @@ public class BoundedQueueExecutor {
       }
 
       monitor.enter();
-      elementsOutstanding.addAndGet(-elementsToDecrement);
-      bytesOutstanding.addAndGet(-bytesToDecrement);
-      monitor.leave();
+      try {
+        elementsOutstanding.addAndGet(-elementsToDecrement);
+        bytesOutstanding.addAndGet(-bytesToDecrement);
+      } finally {
+        monitor.leave();
+      }
     }
     onCountersDecremented.run();
   }
