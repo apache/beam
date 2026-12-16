@@ -65,6 +65,11 @@ public final class ExecutableWork {
     this.isReserved = true;
   }
 
+  /** Marks that this work no longer holds reserved capacity in {@link BoundedQueueExecutor}. */
+  public void clearReserved() {
+    this.isReserved = false;
+  }
+
   public void run(BoundedQueueExecutorWorkHandle handle) {
     try {
       executeWorkFn().accept(work(), handle);

@@ -128,15 +128,14 @@ public class ComputationState {
    * execution or successfully queued for its key.
    */
   public boolean tryActivateWork(ExecutableWork executableWork) {
-    if (!executor.tryReserve(executableWork.work())) {
+    if (!executor.tryReserve(executableWork)) {
       return false;
     }
-    executableWork.markReserved();
     ActiveWorkState.ActivateWorkResult result =
         activeWorkState.activateWorkForKey(executableWork, this::onPurgedQueuedWork);
     if (result == ActiveWorkState.ActivateWorkResult.DUPLICATE
         || result == ActiveWorkState.ActivateWorkResult.STALE) {
-      executor.cancelReserve(executableWork.work());
+      executor.cancelReserve(executableWork);
       return false;
     }
     if (result == ActiveWorkState.ActivateWorkResult.QUEUED) {
@@ -146,13 +145,13 @@ public class ComputationState {
       executor.executeReserved(executableWork);
       return true;
     }
-    executor.cancelReserve(executableWork.work());
+    executor.cancelReserve(executableWork);
     throw new IllegalStateException("Unrecognized ActivateWorkResult: " + result);
   }
 
   private void onPurgedQueuedWork(ExecutableWork purged) {
     if (purged.isReserved()) {
-      executor.cancelReserve(purged.work());
+      executor.cancelReserve(purged);
     }
   }
 

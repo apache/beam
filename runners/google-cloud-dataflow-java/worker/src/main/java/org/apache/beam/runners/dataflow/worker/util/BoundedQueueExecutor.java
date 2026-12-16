@@ -173,7 +173,8 @@ public class BoundedQueueExecutor {
   }
 
   /**
-   * Attempts to reserve space for work without blocking the calling thread.
+   * Attempts to reserve space for work without blocking the calling thread, marking the work as
+   * reserved if it was admitted.
    *
    * <p>Checks against the hard limits so that work arriving above target capacity is admitted to
    * absorb transient in-flight skew and retries, while dropping work when the hard limit is
@@ -181,8 +182,8 @@ public class BoundedQueueExecutor {
    *
    * @return true if budget was reserved, false if rejected due to hard capacity limits.
    */
-  public boolean tryReserve(Work work) {
-    long workBytes = work.getSerializedWorkItemSize();
+  public boolean tryReserve(ExecutableWork work) {
+    long workBytes = work.work().getSerializedWorkItemSize();
     monitor.enter();
     try {
       if (elementsOutstanding.get() == 0
@@ -190,6 +191,7 @@ public class BoundedQueueExecutor {
               && elementsOutstanding.get() < hardMaxElementsOutstanding())) {
         elementsOutstanding.incrementAndGet();
         bytesOutstanding += workBytes;
+        work.markReserved();
         return true;
       }
     } finally {
@@ -221,15 +223,24 @@ public class BoundedQueueExecutor {
   }
 
   /**
-   * Releases a reservation for work that will not be executed (e.g. stale, duplicate or purged).
+   * Releases a reservation for work that will not be executed (e.g. stale, duplicate or purged),
+   * and marks the work as no longer reserved.
    *
    * <p>Executed work does not call this; its reservation is released when its work handle closes.
    */
-  public void cancelReserve(Work work) {
+  public void cancelReserve(ExecutableWork work) {
+    long workBytes = work.work().getSerializedWorkItemSize();
     monitor.enter();
     try {
+      Preconditions.checkState(
+          elementsOutstanding.get() > 0 && bytesOutstanding >= workBytes,
+          "Cancelling %s bytes would under-count outstanding work (%s elements, %s bytes).",
+          workBytes,
+          elementsOutstanding.get(),
+          bytesOutstanding);
       elementsOutstanding.decrementAndGet();
-      bytesOutstanding -= work.getSerializedWorkItemSize();
+      bytesOutstanding -= workBytes;
+      work.clearReserved();
     } finally {
       monitor.leave();
     }

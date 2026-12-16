@@ -171,8 +171,8 @@ public class BoundedQueueExecutorTest {
         (work, handle) -> executeWorkFn.accept(work));
   }
 
-  private static Work workWithBytes(long workBytes) {
-    return createWorkWithBytes(workBytes, ignored -> {}).work();
+  private static ExecutableWork workWithBytes(long workBytes) {
+    return createWorkWithBytes(workBytes, ignored -> {});
   }
 
   private ExecutableWork createSleepProcessWork(CountDownLatch start, CountDownLatch stop) {
@@ -913,27 +913,35 @@ public class BoundedQueueExecutorTest {
               }
             });
 
-    assertTrue(testExecutor.tryReserve(blockerWork.work()));
+    assertTrue(testExecutor.tryReserve(blockerWork));
+    assertTrue(blockerWork.isReserved());
     testExecutor.executeReserved(blockerWork);
     assertTrue(blockerStart.await(5, TimeUnit.SECONDS));
 
     // Reserve elements 2, 3, 4 (above target 2, up to hard limit 4).
-    assertTrue(testExecutor.tryReserve(workWithBytes(10)));
-    assertTrue(testExecutor.tryReserve(workWithBytes(10)));
-    assertTrue(testExecutor.tryReserve(workWithBytes(10)));
+    ExecutableWork work2 = workWithBytes(10);
+    ExecutableWork work3 = workWithBytes(10);
+    ExecutableWork work4 = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(work2));
+    assertTrue(testExecutor.tryReserve(work3));
+    assertTrue(testExecutor.tryReserve(work4));
+    assertTrue(work2.isReserved());
     assertEquals(4, testExecutor.elementsOutstanding());
     assertEquals(40, testExecutor.bytesOutstanding());
 
     // Element 5 rejected at hard limit 4.
-    assertFalse(testExecutor.tryReserve(workWithBytes(10)));
+    ExecutableWork rejectedWork = workWithBytes(10);
+    assertFalse(testExecutor.tryReserve(rejectedWork));
+    assertFalse(rejectedWork.isReserved());
     assertEquals(1, testExecutor.rejectedReservations());
     assertTrue(testExecutor.summaryHtml().contains("Rejected Reservations: 1<br>"));
 
     // Cancelling reservations frees capacity immediately, without double-counting on
     // executeReserved.
-    testExecutor.cancelReserve(workWithBytes(10));
-    testExecutor.cancelReserve(workWithBytes(10));
-    testExecutor.cancelReserve(workWithBytes(10));
+    testExecutor.cancelReserve(work2);
+    testExecutor.cancelReserve(work3);
+    testExecutor.cancelReserve(work4);
+    assertFalse(work2.isReserved());
     assertEquals(1, testExecutor.elementsOutstanding());
     assertEquals(10, testExecutor.bytesOutstanding());
 
@@ -963,8 +971,9 @@ public class BoundedQueueExecutorTest {
             /* multiKeyBundleEnabled= */ false);
 
     // First item must be admitted when empty even if workBytes (250) > hardMaxBytes (200).
-    assertTrue(testExecutor.tryReserve(workWithBytes(250)));
-    testExecutor.cancelReserve(workWithBytes(250));
+    ExecutableWork oversizedWork = workWithBytes(250);
+    assertTrue(testExecutor.tryReserve(oversizedWork));
+    testExecutor.cancelReserve(oversizedWork);
     assertEquals(0, testExecutor.elementsOutstanding());
     assertEquals(0, testExecutor.bytesOutstanding());
 
@@ -982,24 +991,62 @@ public class BoundedQueueExecutorTest {
               }
             });
 
-    assertTrue(testExecutor.tryReserve(blockerWork.work()));
+    assertTrue(testExecutor.tryReserve(blockerWork));
     testExecutor.executeReserved(blockerWork);
     assertTrue(blockerStart.await(5, TimeUnit.SECONDS));
 
     // 50 bytes pushes total to 110 bytes (above target 100, <= hard limit 200).
-    assertTrue(testExecutor.tryReserve(workWithBytes(50)));
+    ExecutableWork work50 = workWithBytes(50);
+    assertTrue(testExecutor.tryReserve(work50));
     // Additional 100 bytes pushes total to 210 bytes (> hard limit 200).
     assertFalse(testExecutor.tryReserve(workWithBytes(100)));
     assertEquals(1, testExecutor.rejectedReservations());
     // 90 bytes pushes total to 200 bytes (exact hard limit 200).
-    assertTrue(testExecutor.tryReserve(workWithBytes(90)));
+    ExecutableWork work90 = workWithBytes(90);
+    assertTrue(testExecutor.tryReserve(work90));
 
-    testExecutor.cancelReserve(workWithBytes(50));
-    testExecutor.cancelReserve(workWithBytes(90));
+    testExecutor.cancelReserve(work50);
+    testExecutor.cancelReserve(work90);
     blockerStop.countDown();
     while (testExecutor.elementsOutstanding() != 0 || testExecutor.bytesOutstanding() != 0) {
       Thread.sleep(10);
     }
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testCancelReserve_rejectsUnderCount() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 10,
+            /* targetBytesOutstanding= */ 100,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
+            new ThreadFactoryBuilder()
+                .setNameFormat("testCancelReserveUnderCount-%d")
+                .setDaemon(true)
+                .build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    // Nothing is outstanding, so there is no reservation to cancel.
+    Assert.assertThrows(
+        IllegalStateException.class, () -> testExecutor.cancelReserve(workWithBytes(10)));
+
+    // Cancelling more bytes than are outstanding is rejected and leaves the counters unchanged.
+    ExecutableWork reservedWork = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(reservedWork));
+    Assert.assertThrows(
+        IllegalStateException.class, () -> testExecutor.cancelReserve(workWithBytes(20)));
+    assertEquals(1, testExecutor.elementsOutstanding());
+    assertEquals(10, testExecutor.bytesOutstanding());
+
+    testExecutor.cancelReserve(reservedWork);
+    assertEquals(0, testExecutor.elementsOutstanding());
+    assertEquals(0, testExecutor.bytesOutstanding());
     testExecutor.shutdown();
   }
 
