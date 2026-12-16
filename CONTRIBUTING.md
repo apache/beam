@@ -247,7 +247,7 @@ Your pull request will automatically have reviewers assigned by `pr-bot` once th
 
 1. Pull requests can only be merged by a
    [Beam committer](https://home.apache.org/phonebook.html?pmc=beam).
-   Do not directly request reviewers or comment `R: @username` on external PRs unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist—`pr-bot` automatically removes direct reviewer requests from other external accounts so reviewer load stays balanced.
+   Do not comment `R: @username` to manually request reviewers on external PRs unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist—`pr-bot` ignores manual reviewer commands from other external accounts so reviewer load stays balanced.
 
 2. If your PR has been assigned a reviewer and you don't get any response in 3 business days, email the [dev@beam.apache.org mailing list](https://beam.apache.org/community/contact-us/) to ask for someone to look at your pull request.
 

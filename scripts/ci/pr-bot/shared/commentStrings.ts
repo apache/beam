@@ -193,21 +193,22 @@ export function slowReview(reviewers: string[]): string {
   return commentString;
 }
 
-export function externalDirectReviewerRequestRemoved(
-  reviewers: string[]
+export function externalCommandNotAllowed(
+  command: string,
+  assignedReviewers: string[] = []
 ): string {
-  const formatted = reviewers.map((r) => `\`${r}\``).join(", ");
-  return (
-    `Removed direct reviewer request(s) for ${formatted}. ` +
-    `To keep reviewer workload balanced across the community, reviewers are assigned automatically by \`pr-bot\` once checks and prerequisites are ready. ` +
-    `Direct reviewer requests are limited to Beam committers and trusted contributors.`
-  );
-}
-
-export function externalCommandNotAllowed(command: string): string {
+  const reviewers = Array.from(new Set((assignedReviewers || []).filter(Boolean)));
+  if (reviewers.length > 0) {
+    const formatted = reviewers.map((r) => `\`${r}\``).join(", ");
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `Please do not manually request reviewers so \`pr-bot\` can keep managing reviewer assignment. ` +
+      `Reviewers are already assigned to this PR: ${formatted}.`
+    );
+  }
   return (
     `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
-    `Reviewers will be assigned automatically by \`pr-bot\` once checks and prerequisites are ready.`
+    `Please do not manually request reviewers so \`pr-bot\` can manage reviewer assignment once checks and prerequisites are ready.`
   );
 }
 
