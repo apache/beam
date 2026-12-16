@@ -290,9 +290,9 @@ def should_document(public_config: dict, field_name: str) -> bool:
   if not public_config:
     return True
 
-  ignored = public_config.get("ignored", [])
-  denied = public_config.get("denied", [])
-  documented = public_config.get("available", [])
+  ignored = public_config.get("ignored") or []
+  denied = public_config.get("denied") or []
+  documented = public_config.get("available") or []
 
   if not ignored and not documented and not denied:
     raise RuntimeError(
