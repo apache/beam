@@ -195,6 +195,28 @@ class WindowTest(unittest.TestCase):
         pipeline | 'start' >> Create(timestamps)
         | Map(lambda x: WindowedValue((key, x), x, [GlobalWindow()])))
 
+  def test_sessions_merging_interval_windows(self):
+    def merge(*bounds):
+      results = []
+
+      class TestMergeContext(WindowFn.MergeContext):
+        def merge(self, to_be_merged, merge_result):
+          results.append(merge_result)
+
+      Sessions(10).merge(
+          TestMergeContext([IntervalWindow(start, end) for start, end in bounds
+                            ]))
+      return results
+
+    # Windows are half-open, so adjacent windows do not overlap.
+    self.assertEqual([], merge((0, 10), (10, 20)))
+    self.assertEqual([IntervalWindow(0, 30)], merge((0, 30), (5, 15)))
+    self.assertEqual([IntervalWindow(0, 25)], merge((0, 10), (0, 25)))
+    # The last window overlaps the running union, but not the window before it.
+    self.assertEqual([IntervalWindow(0, 40)], merge((0, 30), (5, 10), (25, 40)))
+    self.assertEqual([IntervalWindow(0, 15), IntervalWindow(15, 30)],
+                     merge((0, 10), (5, 15), (15, 25), (20, 30)))
+
   def test_sliding_windows(self):
     with TestPipeline() as p:
       pcoll = self.timestamped_key_values(p, 'key', 1, 2, 3)
