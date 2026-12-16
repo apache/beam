@@ -422,26 +422,18 @@ class ReadFromBigtable(PTransform):
     return row_filter
 
   def expand(self, input):
-    kwargs = {
-        'table_id': self._table_id,
-        'instance_id': self._instance_id,
-        'project_id': self._project_id,
-        'flatten': False,
-    }
-    if self._row_filter is not None:
-      kwargs['row_filter'] = self._row_filter
-    if self._app_profile_id is not None:
-      kwargs['app_profile_id'] = self._app_profile_id
-    if self._key_ranges is not None:
-      kwargs['key_ranges'] = self._key_ranges
-    if self._max_buffer_element_count is not None:
-      kwargs['max_buffer_element_count'] = self._max_buffer_element_count
-
     external_read = SchemaAwareExternalTransform(
         identifier=self.schematransform_config.identifier,
         expansion_service=self._expansion_service,
         rearrange_based_on_discovery=True,
-        **kwargs)
+        table_id=self._table_id,
+        instance_id=self._instance_id,
+        project_id=self._project_id,
+        flatten=False,
+        row_filter=self._row_filter,
+        app_profile_id=self._app_profile_id,
+        key_ranges=self._key_ranges,
+        max_buffer_element_count=self._max_buffer_element_count)
 
     return (
         input.pipeline
