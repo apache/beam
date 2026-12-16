@@ -40,14 +40,18 @@ class FakeStateClient {
   }
 }
 
-function makeFakeGitHubClient(events: any[] = []) {
+function makeFakeGitHubClient(events: any[] = [], reviews: any[] = []) {
   return {
     rest: {
       issues: {
         listEvents: "listEvents",
       },
+      pulls: {
+        listReviews: "listReviews",
+      },
     },
-    paginate: async () => events,
+    paginate: async (endpoint: any) =>
+      endpoint === "listReviews" ? reviews : events,
   };
 }
 
@@ -354,6 +358,122 @@ describe("processPrUpdate handleReviewRequested", function () {
     );
 
     assert.deepEqual(removed, [["committer1"]]);
+  });
+
+  it("allows external author to re-request a second reviewer previously requested by a committer", async function () {
+    const stateClient = new FakeStateClient({
+      506: {
+        reviewersAssignedForLabels: { python: "alice" },
+      },
+    });
+    const removed: string[][] = [];
+    let shiftedToReviewers = false;
+    const pull = {
+      number: 506,
+      draft: false,
+      user: { login: "ext-author" },
+      labels: [{ name: "python" }],
+      requested_reviewers: [
+        { login: "alice", type: "User" },
+        { login: "bob", type: "User" },
+      ],
+    };
+    const events = [
+      {
+        id: 40,
+        event: "review_requested",
+        requested_reviewer: { login: "bob", type: "User" },
+        review_requester: { login: "committer1", type: "User" },
+      },
+      {
+        id: 41,
+        event: "review_requested",
+        requested_reviewer: { login: "bob", type: "User" },
+        review_requester: { login: "ext-author", type: "User" },
+      },
+    ];
+
+    await handleReviewRequested(
+      { workflow_run: {} },
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ python: ["alice", "bob"] }),
+      {
+        githubClient: makeFakeGitHubClient(events),
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "bob",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+        },
+        isAuthorizedActorFn: async (u) => u === "committer1",
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        addPrCommentFn: async () => {
+          throw new Error("Should not comment on legitimate re-request");
+        },
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
+        },
+      }
+    );
+
+    assert.deepEqual(removed, []);
+    assert.equal(shiftedToReviewers, true);
+  });
+
+  it("allows external author to re-request a spontaneous reviewer who already submitted a review", async function () {
+    const stateClient = new FakeStateClient({});
+    const removed: string[][] = [];
+    let shiftedToReviewers = false;
+    const pull = {
+      number: 507,
+      draft: false,
+      user: { login: "ext-author" },
+      labels: [{ name: "java" }],
+      requested_reviewers: [{ login: "spontaneous-committer", type: "User" }],
+    };
+    const events = [
+      {
+        id: 50,
+        event: "review_requested",
+        requested_reviewer: { login: "spontaneous-committer", type: "User" },
+        review_requester: { login: "ext-author", type: "User" },
+      },
+    ];
+    const reviews = [
+      {
+        id: 500,
+        user: { login: "spontaneous-committer", type: "User" },
+        state: "COMMENTED",
+      },
+    ];
+
+    await handleReviewRequested(
+      { workflow_run: {} },
+      pull,
+      stateClient,
+      makeFakeReviewerConfig({ java: ["spontaneous-committer"] }),
+      {
+        githubClient: makeFakeGitHubClient(events, reviews),
+        env: {
+          PR_SIGNAL_REQUESTED_REVIEWER_LOGIN: "spontaneous-committer",
+          PR_SIGNAL_REQUESTED_REVIEWER_TYPE: "User",
+        },
+        isAuthorizedActorFn: async () => false,
+        removeRequestedReviewersFn: async (_num, revs) => {
+          removed.push(revs);
+        },
+        addPrCommentFn: async () => {
+          throw new Error("Should not comment on spontaneous reviewer re-request");
+        },
+        setNextActionReviewersFn: async () => {
+          shiftedToReviewers = true;
+        },
+      }
+    );
+
+    assert.deepEqual(removed, []);
+    assert.equal(shiftedToReviewers, true);
   });
 });
 

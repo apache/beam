@@ -128,9 +128,17 @@ export class ReviewersForLabel {
     }
 
     if (!earliestCommitter) {
+      if (
+        !fallbackReviewers ||
+        fallbackReviewers.length === 0 ||
+        fallbackReviewers === availableReviewers
+      ) {
+        console.log(`No committers available for label ${this.label}`);
+        return "";
+      }
       console.log(`No committers available for label ${this.label}`);
       console.log(`Using fallbackReviewers label instead of ${this.label}`);
-      return this.assignNextCommitter(fallbackReviewers, fallbackReviewers);
+      return this.assignNextCommitter(fallbackReviewers, []);
     }
     this.dateOfLastReviewAssignment[earliestCommitter] = Date.now();
     return earliestCommitter;

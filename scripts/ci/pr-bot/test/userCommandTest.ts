@@ -93,7 +93,6 @@ describe("userCommand authorization", function () {
       "R: @alice please review",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -122,7 +121,6 @@ describe("userCommand authorization", function () {
       "assign set of reviewers",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -148,7 +146,6 @@ describe("userCommand authorization", function () {
       "stop reviewer notifications",
       stateClient2,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -176,7 +173,6 @@ describe("userCommand authorization", function () {
       "R: @alice",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async (u) =>
           fakeReviewerConfig.isTrustedContributor(u),
@@ -196,7 +192,6 @@ describe("userCommand authorization", function () {
       "assign set of reviewers",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => true,
         addPrCommentFn: async (_pr, body) => {
@@ -223,7 +218,6 @@ describe("userCommand authorization", function () {
       "Assigning reviewers:\n\nR: @alice for label Python.",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => true,
       }
@@ -235,7 +229,7 @@ describe("userCommand authorization", function () {
     );
   });
 
-  it("refunds opting-out reviewer quota on assign to next reviewer and respects cap", async function () {
+  it("refunds opting-out reviewer quota on assign to next reviewer, removes GitHub review request, and respects cap", async function () {
     const NOW = Date.parse("2026-12-10T12:00:00Z");
     const stateClient = new FakeStateClient({
       206: { reviewersAssignedForLabels: { Python: "alice" } },
@@ -254,34 +248,168 @@ describe("userCommand authorization", function () {
       }),
     };
 
+    const payload = makePayload(206, "alice");
+    payload.issue.labels.push({ name: "Next Action: Reviewers" });
     const addedLabels: string[] = [];
+    const removedLabels: string[] = [];
+    const removedReviewers: string[][] = [];
     const comments: string[] = [];
     await processCommand(
-      makePayload(206, "alice"),
+      payload,
       "alice",
       "assign to next reviewer",
       stateClient,
       limitedConfig,
-      undefined,
       {
         nowMs: NOW,
         addPrCommentFn: async (_pr, body) => {
           comments.push(body);
         },
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removedReviewers.push(reviewers);
+        },
         addLabelsFn: async (_pr, labels) => {
           addedLabels.push(...labels);
+        },
+        removeLabelFn: async (_pr, labelName) => {
+          removedLabels.push(labelName);
         },
       }
     );
 
-    // alice's quota slot for PR 206 is refunded; bob is already at 1/1 cap so PR queues.
+    // alice's quota slot and GitHub review request for PR 206 are removed;
+    // bob is already at 1/1 cap so PR queues and Next Action: Reviewers is cleared.
     assert.equal(
       stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW),
       0
     );
+    assert.deepEqual(removedReviewers, [["alice"]]);
+    assert.deepEqual(removedLabels, ["Next Action: Reviewers"]);
     assert.deepEqual(addedLabels, ["pending-review-queue"]);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("pending-review-queue"));
+    const saved = await stateClient.getPrState(206);
+    assert.deepEqual(saved.reviewersAssignedForLabels, {});
+  });
+
+  it("replaces opting-out reviewer when another reviewer has capacity and clears pending-review-queue", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      207: { reviewersAssignedForLabels: { Python: "alice" } },
+    });
+    stateClient.reviewerAssignments.recordAssignment("alice", 207, NOW - 1000);
+
+    const config = {
+      ...fakeReviewerConfig,
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["alice", "bob", "ooo-dev"].filter((r) => !exclude.includes(r)),
+      getFallbackReviewers: (_exclude: string[]) => ["carol"],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: { "ooo-dev": 0 },
+      }),
+    };
+
+    const payload = makePayload(207, "alice");
+    payload.issue.labels.push({ name: "pending-review-queue" });
+    const removedReviewers: string[][] = [];
+    const requestedReviewers: string[][] = [];
+    const removedLabels: string[] = [];
+    const comments: string[] = [];
+
+    await processCommand(
+      payload,
+      "alice",
+      "assign to next reviewer",
+      stateClient,
+      config,
+      {
+        nowMs: NOW,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removedReviewers.push(reviewers);
+        },
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requestedReviewers.push(reviewers);
+        },
+        removeLabelFn: async (_pr, labelName) => {
+          removedLabels.push(labelName);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.equal(
+      stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW),
+      0
+    );
+    assert.equal(
+      stateClient.reviewerAssignments.getRecentCount("bob", 10, NOW),
+      1
+    );
+    assert.deepEqual(removedReviewers, [["alice"]]);
+    assert.deepEqual(requestedReviewers, [["bob"]]);
+    assert.deepEqual(removedLabels, ["pending-review-queue"]);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("Backup reviewer: carol"));
+    assert(!comments[0].includes("ooo-dev"));
+    const saved = await stateClient.getPrState(207);
+    assert.equal(saved.reviewersAssignedForLabels["Python"], "bob");
+    assert.equal(saved.queuedAt, 0);
+  });
+
+  it("queues PR on assign set of reviewers when all eligible reviewers are at capacity", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({});
+    stateClient.reviewerAssignments.recordAssignment("alice", 101, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("bob", 102, NOW - 1000);
+
+    const limitedConfig = {
+      ...fakeReviewerConfig,
+      getReviewersForLabels: () => ({ Python: ["alice", "bob"] }),
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+
+    const addedLabels: string[] = [];
+    const requestedReviewers: string[][] = [];
+    const comments: string[] = [];
+
+    await processCommand(
+      makePayload(208, "committer1"),
+      "committer1",
+      "assign set of reviewers",
+      stateClient,
+      limitedConfig,
+      {
+        nowMs: NOW,
+        isAuthorizedActorFn: async () => true,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requestedReviewers.push(reviewers);
+        },
+        addLabelsFn: async (_pr, labels) => {
+          addedLabels.push(...labels);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(requestedReviewers, []);
+    assert.deepEqual(addedLabels, ["pending-review-queue"]);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("pending-review-queue"));
+    const saved = await stateClient.getPrState(208);
+    assert.equal(saved.queuedAt, NOW);
+    assert.equal(saved.commentedAboutQueue, true);
   });
 });
 

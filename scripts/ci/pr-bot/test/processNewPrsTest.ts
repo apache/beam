@@ -23,6 +23,7 @@ const { ReviewerRateLimiter } = require("../shared/reviewerRateLimiter");
 const {
   getPrPriorityTier,
   hasAuthorReviewAttestation,
+  hasAutomatedReviewBeenPosted,
   processOpenPulls,
   processPull,
   sortPullsByPriority,
@@ -104,6 +105,33 @@ describe("processNewPrs gating", function () {
     );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
+  });
+
+  it("matches automated reviews only for the current head commit SHA", async function () {
+    const mockClient = {
+      rest: { pulls: { listReviews: "listReviews" } },
+      paginate: async () => [
+        {
+          user: { login: "github-actions[bot]" },
+          commit_id: "oldsha",
+        },
+      ],
+    };
+
+    assert.equal(
+      await hasAutomatedReviewBeenPosted(
+        makePull({ head: { sha: "newsha" } }),
+        mockClient
+      ),
+      false
+    );
+    assert.equal(
+      await hasAutomatedReviewBeenPosted(
+        makePull({ head: { sha: "oldsha" } }),
+        mockClient
+      ),
+      true
+    );
   });
 
   it("holds human PRs (committers and non-committers) without attestation and posts one-time notice", async function () {
@@ -450,6 +478,136 @@ describe("processNewPrs gating", function () {
       ordered.map((e: any) => e.pull.number),
       [11, 12]
     );
+  });
+
+  it("defers committer escalation without recursing when all committers are at cap while non-committers remain under cap", async function () {
+    const stateClient = new FakeStateClient({
+      406: {
+        reviewersAssignedForLabels: { Python: "non-committer-approver" },
+        committerAssigned: false,
+      },
+    });
+    stateClient.reviewerAssignments.recordAssignment("committer1", 900, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("fallback-committer", 901, NOW - 1000);
+
+    const config = {
+      getReviewersForLabel: () => ["non-committer-1", "committer1"],
+      getFallbackReviewers: () => ["fallback-committer"],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const pull = makePull({
+      number: 406,
+      user: { login: "ext-author", type: "User" },
+      requested_reviewers: [{ login: "non-committer-approver", type: "User" }],
+    });
+    const mockClient = {
+      rest: {
+        pulls: {
+          listReviews: async () => ({
+            data: [{ state: "APPROVED", user: { login: "non-committer-approver" } }],
+          }),
+        },
+      },
+    };
+    const requested: string[][] = [];
+    const comments: string[] = [];
+
+    await processPull(pull, config, stateClient, {
+      nowMs: NOW,
+      githubClient: mockClient,
+      isCommitterFn: async (u: string) =>
+        u === "committer1" || u === "fallback-committer",
+      addPrCommentFn: async (_pr: number, body: string) => {
+        comments.push(body);
+      },
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(requested, []);
+    assert.deepEqual(comments, []);
+    const saved = await stateClient.getPrState(406);
+    assert.equal(saved.committerAssigned, false);
+    assert.equal(saved.reviewersAssignedForLabels["Python"], "non-committer-approver");
+  });
+
+  it("omits OOO and at-capacity label reviewers from backup selection and falls back to eligible fallback reviewers", async function () {
+    const stateClient = new FakeStateClient({});
+    const config = {
+      getReviewersForLabels: () => ({ Python: ["alice", "ooo-reviewer"] }),
+      getFallbackReviewers: () => ["carol"],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 5,
+        windowDays: 10,
+        reviewerOverrides: { "ooo-reviewer": 0 },
+      }),
+    };
+    const comments: string[] = [];
+    const pull = makePull({ number: 407 });
+
+    await processPull(pull, config, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async (_pr: number, body: string) => {
+        comments.push(body);
+      },
+      requestPrReviewersFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("Backup reviewer: carol"));
+    assert(!comments[0].includes("ooo-reviewer"));
+  });
+
+  it("skips priority tier committer API lookups for already-assigned PRs in processOpenPulls", async function () {
+    const stateClient = new FakeStateClient({
+      408: {
+        reviewersAssignedForLabels: { Python: "alice" },
+        committerAssigned: true,
+      },
+      409: {
+        reviewersAssignedForLabels: { Python: "bob" },
+        committerAssigned: false,
+      },
+    });
+    const committerChecks: string[] = [];
+    const pr408 = makePull({
+      number: 408,
+      user: { login: "author-408", type: "User" },
+      requested_reviewers: [{ login: "alice", type: "User" }],
+    });
+    const pr409 = makePull({
+      number: 409,
+      user: { login: "author-409", type: "User" },
+      requested_reviewers: [{ login: "bob", type: "User" }],
+    });
+    const mockClient = {
+      rest: {
+        pulls: {
+          listReviews: async () => ({ data: [] }),
+        },
+      },
+    };
+
+    await processOpenPulls([pr408, pr409], fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      githubClient: mockClient,
+      isCommitterFn: async (u: string) => {
+        committerChecks.push(u);
+        return false;
+      },
+    });
+
+    assert.deepEqual(committerChecks, []);
   });
 });
 

@@ -20,6 +20,7 @@ const github = require("./githubUtils");
 const commentStrings = require("./commentStrings");
 const {
   BOT_NAME,
+  NEXT_ACTION_REVIEWERS_LABEL,
   PENDING_REVIEW_QUEUE_LABEL,
   DEFAULT_MAX_REVIEWS_PER_WINDOW,
   DEFAULT_RATE_LIMIT_WINDOW_DAYS,
@@ -32,6 +33,10 @@ export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
   requestPrReviewersFn?: (
+    pullNumber: number,
+    reviewers: string[]
+  ) => Promise<void>;
+  removeRequestedReviewersFn?: (
     pullNumber: number,
     reviewers: string[]
   ) => Promise<void>;
@@ -78,7 +83,6 @@ export async function processCommand(
   commentText: string,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   // Don't process any commands from our bot or other automated bot accounts.
@@ -112,7 +116,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else {
@@ -135,7 +138,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else if (commentText.indexOf("stop reviewer notifications") > -1) {
@@ -157,7 +159,7 @@ export async function processCommand(
     } else if (commentText.indexOf("remind me after tests pass") > -1) {
       await remindAfterTestsPass(pullNumber, commentAuthor, stateClient, deps);
     } else if (commentText.indexOf("waiting on author") > -1) {
-      await waitOnAuthor(payload, pullNumber, stateClient, pull, deps);
+      await waitOnAuthor(payload, pullNumber, stateClient, deps);
     } else if (commentText.indexOf("assign set of reviewers") > -1) {
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
@@ -171,7 +173,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else {
@@ -187,13 +188,14 @@ async function assignToNextReviewer(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const nowMs = deps.nowMs ?? Date.now();
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const removeRequestedReviewers =
+    deps.removeRequestedReviewersFn ?? github.removeRequestedReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
   const addLabels = deps.addLabelsFn ?? github.addLabels;
@@ -209,8 +211,9 @@ async function assignToNextReviewer(
       deps.reviewerAssignments
     );
     const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
-    // Refund the opting-out reviewer's quota slot.
+    // Refund the opting-out reviewer's quota slot and remove their GitHub review request.
     reviewerAssignments.removeAssignment(commentAuthor, pullNumber);
+    await removeRequestedReviewers(pullNumber, [commentAuthor]);
 
     const pullAuthor = github.getPullAuthorFromPayload(payload);
     const exclusionList = [commentAuthor, pullAuthor];
@@ -230,7 +233,18 @@ async function assignToNextReviewer(
     );
     if (!chosenReviewer) {
       delete prState.reviewersAssignedForLabels[labelOfReviewer];
-      if (!github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)) {
+      if (
+        Object.keys(prState.reviewersAssignedForLabels).length === 0 &&
+        github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
+      ) {
+        await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+      }
+      if (Object.keys(prState.reviewersAssignedForLabels).length === 0) {
+        prState.nextAction = "";
+      }
+      if (
+        !github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)
+      ) {
         await addLabels(pullNumber, [PENDING_REVIEW_QUEUE_LABEL]);
       }
       prState.queuedAt = prState.queuedAt || nowMs;
@@ -252,10 +266,20 @@ async function assignToNextReviewer(
 
     reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
     reviewerAssignments.recordAssignment(chosenReviewer, pullNumber, nowMs);
-    let backupReviewer = reviewersState.getBackupReviewer(
+    const eligibleBackups = reviewerAssignments.filterEligibleReviewers(
       availableReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    const eligibleFallbackBackups = reviewerAssignments.filterEligibleReviewers(
+      fallbackReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    let backupReviewer = reviewersState.getBackupReviewer(
+      eligibleBackups,
       chosenReviewer,
-      fallbackReviewers
+      eligibleFallbackBackups
     );
     prState.reviewersAssignedForLabels[labelOfReviewer] = chosenReviewer;
     const backupReviewersForLabels: { [key: string]: string } = backupReviewer
@@ -288,10 +312,6 @@ async function assignToNextReviewer(
     prState.nextAction = "Reviewers";
     prState.queuedAt = 0;
     prState.commentedAboutQueue = false;
-    if (pull?.head?.sha) {
-      prState.lastHeadSha = pull.head.sha;
-    }
-    prState.lastActionAt = nowMs;
 
     // Persist state
     await stateClient.writePrState(pullNumber, prState);
@@ -357,7 +377,6 @@ async function waitOnAuthor(
   payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const nextActionAuthor = deps.nextActionAuthorFn ?? github.nextActionAuthor;
@@ -365,10 +384,6 @@ async function waitOnAuthor(
   await nextActionAuthor(pullNumber, existingLabels);
   let prState = await stateClient.getPrState(pullNumber);
   prState.nextAction = "Author";
-  if (pull?.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = Date.now();
   await stateClient.writePrState(pullNumber, prState);
 }
 
@@ -377,13 +392,14 @@ async function assignReviewerSet(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const nowMs = deps.nowMs ?? Date.now();
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const removeRequestedReviewers =
+    deps.removeRequestedReviewersFn ?? github.removeRequestedReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
   const addLabels = deps.addLabelsFn ?? github.addLabels;
@@ -457,10 +473,20 @@ async function assignReviewerSet(
       return;
     }
     reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
-    let backupReviewer = reviewersState.getBackupReviewer(
+    const eligibleBackups = reviewerAssignments.filterEligibleReviewers(
       availableReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    const eligibleFallbackBackups = reviewerAssignments.filterEligibleReviewers(
+      fallbackReviewers,
+      rateLimitConfig,
+      nowMs
+    );
+    let backupReviewer = reviewersState.getBackupReviewer(
+      eligibleBackups,
       chosenReviewer,
-      fallbackReviewers
+      eligibleFallbackBackups
     );
     reviewerStateToUpdate[label] = reviewersState;
     prState.reviewersAssignedForLabels[label] = chosenReviewer;
@@ -500,10 +526,6 @@ async function assignReviewerSet(
   prState.nextAction = "Reviewers";
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
-  if (pull?.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = nowMs;
 
   await stateClient.writePrState(pullNumber, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);

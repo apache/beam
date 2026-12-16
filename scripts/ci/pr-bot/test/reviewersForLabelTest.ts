@@ -178,4 +178,14 @@ describe("ReviewersForLabel", function () {
       );
     });
   });
+
+  describe("assignNextCommitter()", function () {
+    it("returns empty string without recursing when no candidates or fallbacks exist", async function () {
+      const reviewersForGo = new ReviewersForLabel("Go", {
+        dateOfLastReviewAssignment: {},
+      });
+      const chosen = await reviewersForGo.assignNextCommitter([], []);
+      assert.equal(chosen, "");
+    });
+  });
 });

@@ -127,6 +127,56 @@ describe("ReviewerRateLimiter", function () {
     assert.equal(limiter.assignments["alice"].length, 1);
     assert.equal(limiter.assignments["alice"][0].prNumber, 2);
   });
+
+  it("selectCommitterWithCapacity picks lowest-count committer, falls back once, and returns empty when all committers are capped", async function () {
+    const limiter = new ReviewerRateLimiter({});
+    const cfg = {
+      maxReviewsPerWindow: 2,
+      windowDays: 10,
+      reviewerOverrides: {},
+    };
+    limiter.recordAssignment("committer1", 1, NOW - 1000);
+    const isCommitter = async (u: string) =>
+      u === "committer1" || u === "committer2" || u === "fallback-committer";
+
+    // Picks committer2 (0 assignments) over committer1 (1 assignment) and skips non-committer.
+    const chosen = await limiter.selectCommitterWithCapacity(
+      ["non-committer", "committer1", "committer2"],
+      ["fallback-committer"],
+      {},
+      cfg,
+      isCommitter,
+      NOW
+    );
+    assert.equal(chosen, "committer2");
+
+    // When primary committers are capped, falls back to fallback-committer.
+    limiter.recordAssignment("committer1", 2, NOW - 1000);
+    limiter.recordAssignment("committer2", 3, NOW - 1000);
+    limiter.recordAssignment("committer2", 4, NOW - 1000);
+    const fallbackChosen = await limiter.selectCommitterWithCapacity(
+      ["non-committer", "committer1", "committer2"],
+      ["fallback-committer"],
+      {},
+      cfg,
+      isCommitter,
+      NOW
+    );
+    assert.equal(fallbackChosen, "fallback-committer");
+
+    // When all committers are capped (even with non-committer still under cap), returns "".
+    limiter.recordAssignment("fallback-committer", 5, NOW - 1000);
+    limiter.recordAssignment("fallback-committer", 6, NOW - 1000);
+    const noneChosen = await limiter.selectCommitterWithCapacity(
+      ["non-committer", "committer1", "committer2"],
+      ["fallback-committer"],
+      {},
+      cfg,
+      isCommitter,
+      NOW
+    );
+    assert.equal(noneChosen, "");
+  });
 });
 
 export {};

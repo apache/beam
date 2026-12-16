@@ -73,7 +73,11 @@ async function isSlowReview(pull: any): Promise<boolean> {
     })
   ).data;
   for (const comment of comments) {
-    if (comment.user.login !== pullAuthor && comment.user.login !== BOT_NAME) {
+    if (
+      comment.user.login !== pullAuthor &&
+      comment.user.login !== BOT_NAME &&
+      !github.isBotLogin(comment.user.login)
+    ) {
       return false;
     }
   }
@@ -86,7 +90,11 @@ async function isSlowReview(pull: any): Promise<boolean> {
     })
   ).data;
   for (const comment of reviewComments) {
-    if (comment.user.login !== pullAuthor && comment.user.login !== BOT_NAME) {
+    if (
+      comment.user.login !== pullAuthor &&
+      comment.user.login !== BOT_NAME &&
+      !github.isBotLogin(comment.user.login)
+    ) {
       return false;
     }
   }
@@ -123,7 +131,23 @@ async function assignToNewReviewers(
   let backupReviewersForLabels: { [key: string]: string } = {};
   const newReviewersAssigned: { [key: string]: string } = {};
   for (const label of Object.keys(reviewersForLabels)) {
-    let availableReviewers = assignmentsState.filterEligibleReviewers(
+    let reviewersState = await stateClient.getReviewersForLabelState(label);
+    let chosenReviewer = await assignmentsState.selectCommitterWithCapacity(
+      reviewersForLabels[label],
+      fallbackReviewers,
+      reviewersState.dateOfLastReviewAssignment,
+      rateLimitConfig,
+      github.checkIfCommitter,
+      nowMs
+    );
+    if (!chosenReviewer) {
+      console.log(
+        `PR ${pull.number}: no eligible committers under rolling capacity for '${label}'; deferring reassignment`
+      );
+      return false;
+    }
+    reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
+    let eligibleBackups = assignmentsState.filterEligibleReviewers(
       reviewersForLabels[label],
       rateLimitConfig,
       nowMs
@@ -133,24 +157,10 @@ async function assignToNewReviewers(
       rateLimitConfig,
       nowMs
     );
-    if (availableReviewers.length === 0 && eligibleFallback.length === 0) {
-      console.log(
-        `PR ${pull.number}: no eligible committers under rolling capacity for '${label}'; deferring reassignment`
-      );
-      return false;
-    }
-    let reviewersState = await stateClient.getReviewersForLabelState(label);
-    let chosenReviewer = await reviewersState.assignNextCommitter(
-      availableReviewers,
-      eligibleFallback
-    );
-    if (!chosenReviewer) {
-      return false;
-    }
     let backupReviewer = reviewersState.getBackupReviewer(
-      reviewersForLabels[label],
+      eligibleBackups,
       chosenReviewer,
-      fallbackReviewers
+      eligibleFallback
     );
     reviewerStateToUpdate[label] = reviewersState;
     newReviewersAssigned[label] = chosenReviewer;

@@ -143,6 +143,41 @@ export class ReviewerRateLimiter {
     return bestReviewer;
   }
 
+  // Selects an eligible committer under rolling cap with the lowest assignment
+  // count (breaking ties by least-recently-assigned), trying primary candidates
+  // first and falling back once to fallbackCandidates. Returns "" when no
+  // committer has capacity (never recurses or bypasses the rolling cap).
+  async selectCommitterWithCapacity(
+    candidates: string[],
+    fallbackCandidates: string[],
+    dateOfLastReviewAssignment: { [key: string]: number } = {},
+    config: RateLimitConfig,
+    isCommitterFn: (username: string) => Promise<boolean>,
+    nowMs: number = Date.now()
+  ): Promise<string> {
+    const pickFromPool = async (pool: string[]): Promise<string> => {
+      const eligible = this.filterEligibleReviewers(pool, config, nowMs);
+      const eligibleCommitters: string[] = [];
+      for (const candidate of eligible) {
+        if (await isCommitterFn(candidate)) {
+          eligibleCommitters.push(candidate);
+        }
+      }
+      return this.selectReviewerWithCapacity(
+        eligibleCommitters,
+        dateOfLastReviewAssignment,
+        config,
+        nowMs
+      );
+    };
+
+    const primary = await pickFromPool(candidates);
+    if (primary) {
+      return primary;
+    }
+    return await pickFromPool(fallbackCandidates);
+  }
+
   // Records a review assignment for `(reviewer, prNumber)`, deduplicating if
   // the same PR was already recorded for this reviewer.
   recordAssignment(

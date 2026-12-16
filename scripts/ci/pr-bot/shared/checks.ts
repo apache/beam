@@ -36,6 +36,8 @@ export interface CheckRunSummary {
 const EXCLUDED_EXACT_CHECK_NAMES = new Set([
   // Job name emitted by .github/workflows/pr_signal.yml (workflow name "PR Signal").
   "signal",
+  // Job name emitted by .github/workflows/label_prs.yml (workflow name "LabelPrs").
+  "label",
 ]);
 
 const EXCLUDED_CHECK_SUBSTRINGS = [
@@ -278,20 +280,40 @@ export async function retryFailedPreCommitRuns(
   }
   prState.autoRetriedRuns = pruned;
 
-  const paginatedRuns = await client.paginate(
-    client.rest.actions.listWorkflowRunsForRepo,
-    {
-      owner,
-      repo,
-      head_sha: headSha,
-      per_page: 100,
-    }
-  );
-  const runs: any[] = Array.isArray(paginatedRuns)
-    ? paginatedRuns
-    : paginatedRuns?.workflow_runs || [];
+  let runs: any[] = [];
+  try {
+    const paginatedRuns = await client.paginate(
+      client.rest.actions.listWorkflowRunsForRepo,
+      {
+        owner,
+        repo,
+        head_sha: headSha,
+        per_page: 100,
+      }
+    );
+    runs = Array.isArray(paginatedRuns)
+      ? paginatedRuns
+      : paginatedRuns?.workflow_runs || [];
+  } catch (err) {
+    console.log(
+      `Unable to list workflow runs for ${headSha} (best effort): ${err}`
+    );
+    return { retriedRunIds };
+  }
 
+  const newestRunByWorkflow = new Map<string | number, any>();
   for (const run of runs) {
+    const workflowKey = run?.workflow_id ?? run?.name;
+    if (!workflowKey) {
+      continue;
+    }
+    const existingRun = newestRunByWorkflow.get(workflowKey);
+    if (!existingRun || (run.id || 0) > (existingRun.id || 0)) {
+      newestRunByWorkflow.set(workflowKey, run);
+    }
+  }
+
+  for (const run of newestRunByWorkflow.values()) {
     if (!run?.id || !isAutoRetryableWorkflowRun(run)) {
       continue;
     }

@@ -177,8 +177,11 @@ export async function hasAutomatedReviewBeenPosted(
       pull_number: pull.number,
       per_page: 100,
     });
-    return reviews.some((review: any) =>
-      AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase())
+    const headSha = pull?.head?.sha;
+    return reviews.some(
+      (review: any) =>
+        AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase()) &&
+        (!headSha || !review?.commit_id || review.commit_id === headSha)
     );
   } catch (err) {
     console.log(
@@ -316,8 +319,12 @@ async function notifyChecksFailed(
   await stateClient.writePrState(pull.number, prState);
 }
 
-async function approvedBy(pull: any): Promise<string[]> {
-  const reviews = await github.getGitHubClient().rest.pulls.listReviews({
+async function approvedBy(
+  pull: any,
+  githubClient?: any
+): Promise<string[]> {
+  const client = githubClient || github.getGitHubClient();
+  const reviews = await client.rest.pulls.listReviews({
     owner: REPO_OWNER,
     repo: REPO,
     pull_number: pull.number,
@@ -336,7 +343,10 @@ async function approvedBy(pull: any): Promise<string[]> {
  * 4) Adding "Next Action: Reviewers label"
  * 5) Storing the state of the pull request/reviewers in a dedicated branch.
  */
-async function isAnyGithubReviewerCommitter(pull: any): Promise<boolean> {
+async function isAnyGithubReviewerCommitter(
+  pull: any,
+  isCommitterFn: (username: string) => Promise<boolean> = github.checkIfCommitter
+): Promise<boolean> {
   let reviewers: string[] = [];
   if (pull.requested_reviewers && pull.requested_reviewers.length > 0) {
     reviewers = reviewers.concat(
@@ -344,7 +354,7 @@ async function isAnyGithubReviewerCommitter(pull: any): Promise<boolean> {
     );
   }
   for (const reviewer of reviewers) {
-    if (await github.checkIfCommitter(reviewer)) {
+    if (await isCommitterFn(reviewer)) {
       return true;
     }
   }
@@ -378,6 +388,7 @@ export async function processPull(
     ((prNum: number, labelName: string) =>
       github.removeLabelSafe(prNum, labelName, deps.githubClient));
   const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
+  const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
 
   if (pull.user.login === "dependabot[bot]") {
     const files = await github.getPrFiles(pull.number);
@@ -421,7 +432,7 @@ export async function processPull(
       return;
     }
 
-    const approvers = await approvedBy(pull);
+    const approvers = await approvedBy(pull, deps.githubClient);
     if (!approvers || approvers.length == 0) {
       console.log(
         `Skipping PR ${pull.number} because reviewers are assigned but haven't approved`
@@ -455,11 +466,20 @@ export async function processPull(
       }
 
       if (labelOfReviewer) {
+        let anyAssignedCommitter = false;
+        for (const assigned of Object.values(
+          prState.reviewersAssignedForLabels || {}
+        ) as string[]) {
+          if (await isCommitter(assigned)) {
+            anyAssignedCommitter = true;
+            break;
+          }
+        }
         if (
-          (await github.checkIfCommitter(pull.user.login)) ||
-          (await prState.isAnyAssignedReviewerCommitter()) ||
-          (await github.checkIfCommitter(approver)) ||
-          (await isAnyGithubReviewerCommitter(pull))
+          (await isCommitter(pull.user.login)) ||
+          anyAssignedCommitter ||
+          (await isCommitter(approver)) ||
+          (await isAnyGithubReviewerCommitter(pull, isCommitter))
         ) {
           console.log(
             "Author or reviewer is committer, not forwarding to another committer"
@@ -478,26 +498,29 @@ export async function processPull(
           stateClient,
           deps.reviewerAssignments
         );
-        const availableReviewers = reviewerAssignments.filterEligibleReviewers(
-          reviewerConfig.getReviewersForLabel(labelOfReviewer),
-          rateLimitConfig,
-          nowMs
+        const candidateReviewers = reviewerConfig.getReviewersForLabel(
+          labelOfReviewer,
+          [pull.user.login]
         );
-        const fallbackReviewers = reviewerAssignments.filterEligibleReviewers(
-          reviewerConfig.getFallbackReviewers(),
-          rateLimitConfig,
-          nowMs
-        );
-        if (availableReviewers.length === 0 && fallbackReviewers.length === 0) {
+        const fallbackReviewers = reviewerConfig.getFallbackReviewers([
+          pull.user.login,
+        ]);
+        const chosenCommitter =
+          await reviewerAssignments.selectCommitterWithCapacity(
+            candidateReviewers,
+            fallbackReviewers,
+            reviewersState.dateOfLastReviewAssignment,
+            rateLimitConfig,
+            isCommitter,
+            nowMs
+          );
+        if (!chosenCommitter) {
           console.log(
             `PR ${pull.number}: all candidate committers for ${labelOfReviewer} are at rolling review capacity; deferring final-approval assignment`
           );
           return;
         }
-        const chosenCommitter = await reviewersState.assignNextCommitter(
-          availableReviewers,
-          fallbackReviewers
-        );
+        reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
         prState.reviewersAssignedForLabels[labelOfReviewer] = chosenCommitter;
         prState.committerAssigned = true;
         reviewerAssignments.recordAssignment(
@@ -569,7 +592,7 @@ export async function processPull(
   prState.commentedAboutMissingAttestation = false;
 
   // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
-  // 0 Critical/High findings remain, or by a committer) for all human PRs.
+  // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
   if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
@@ -686,11 +709,9 @@ export async function processPull(
       nowMs
     );
     let backupReviewer = reviewersState.getBackupReviewer(
-      eligibleBackups.length > 1 ? eligibleBackups : availableReviewers,
+      eligibleBackups,
       chosenReviewer,
-      eligibleFallbackBackups.length > 0
-        ? eligibleFallbackBackups
-        : fallbackReviewers
+      eligibleFallbackBackups
     );
     reviewerStateToUpdate[label] = reviewersState;
     prState.reviewersAssignedForLabels[label] = chosenReviewer;
@@ -751,6 +772,7 @@ export async function processOpenPulls(
 ): Promise<void> {
   const nowMs = deps.nowMs ?? Date.now();
   const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
+  const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
   const reviewerAssignments = await loadReviewerAssignments(
     stateClient,
     deps.reviewerAssignments
@@ -773,11 +795,19 @@ export async function processOpenPulls(
     if (!needsProcessed(pull, prState, nowMs)) {
       continue;
     }
-    const tier = await getPrPriorityTier(
-      pull,
-      reviewerConfig,
-      cachedIsCommitter
-    );
+    const hasReviewersAssignedForLabels =
+      Object.keys(prState.reviewersAssignedForLabels || {}).length > 0;
+    const hasGithubReviewers =
+      pull.requested_reviewers &&
+      pull.requested_reviewers.some((r: any) => !github.isBotUser(r));
+    const alreadyAssigned =
+      hasReviewersAssignedForLabels || hasGithubReviewers;
+    if (alreadyAssigned && prState.committerAssigned) {
+      continue;
+    }
+    const tier = alreadyAssigned
+      ? 0
+      : await getPrPriorityTier(pull, reviewerConfig, cachedIsCommitter);
     candidates.push({
       pull,
       tier,

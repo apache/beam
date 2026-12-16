@@ -131,6 +131,7 @@ describe("checks", function () {
     assert.equal(shouldExcludeCheck({ name: "PostCommit Java" }), true);
     assert.equal(shouldExcludeCheck({ name: "PR Signal" }), true);
     assert.equal(shouldExcludeCheck({ name: "signal" }), true);
+    assert.equal(shouldExcludeCheck({ name: "label" }), true);
     assert.equal(shouldExcludeCheck({ name: "PreCommit RAT" }), false);
     assert.equal(shouldExcludeCheck({ name: "PreCommit Python" }), false);
   });
@@ -227,6 +228,67 @@ describe("checks", function () {
     );
     assert.deepEqual(second.retriedRunIds, []);
     assert.deepEqual(retried, [501]);
+  });
+
+  it("ignores superseded failed runs for a workflow and handles listWorkflowRunsForRepo errors best-effort", async function () {
+    const retried: number[] = [];
+    const mockClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            retried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 601,
+          workflow_id: 42,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 602,
+          workflow_id: 42,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "success",
+        },
+      ],
+    };
+
+    const prState = { autoRetriedRuns: {} };
+    const result = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-superseded",
+      prState,
+      mockClient
+    );
+    assert.deepEqual(result.retriedRunIds, []);
+    assert.deepEqual(retried, []);
+
+    const errorClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async () => {},
+        },
+      },
+      paginate: async () => {
+        throw new Error("HTTP 403");
+      },
+    };
+    const errorResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-error",
+      { autoRetriedRuns: {} },
+      errorClient
+    );
+    assert.deepEqual(errorResult.retriedRunIds, []);
   });
 });
 
