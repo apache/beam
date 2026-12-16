@@ -23,6 +23,7 @@ const {
   addPrComment,
   getGitHubClient,
   isBotLogin,
+  isBotUser,
   nextActionAuthor,
   nextActionReviewers,
   getPullAuthorFromPayload,
@@ -235,7 +236,7 @@ async function processPrUpdate() {
       } else if (action === "review_requested") {
         console.log("Processing review_requested action");
         const requestedReviewer = getRequestedReviewerFromPayload(payload);
-        if (requestedReviewer?.login && requestedReviewer?.type !== "Bot") {
+        if (requestedReviewer?.login && !isBotUser(requestedReviewer)) {
           let prState = await stateClient.getPrState(pull.number);
           const reviewersForLabels = reviewerConfig.getReviewersForLabels(
             pull.labels,
