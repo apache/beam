@@ -929,6 +929,14 @@ class DoFnTest(unittest.TestCase):
       assert_that(pcoll, equal_to([(1, 'a', 'b', 'c'), (2, 'a', 'b', 'c')]))
     self.assertEqual(_TestContext.live_contexts, 0)
 
+  def test_context_param_requires_constructor(self):
+    with self.assertRaisesRegex(
+        TypeError,
+        r'write BundleContextParam\(tempfile\.TemporaryDirectory, '
+        r'args=\(\.\.\.\)\) rather than '
+        r'BundleContextParam\(tempfile\.TemporaryDirectory\(\.\.\.\)\)'):
+      DoFn.BundleContextParam(_TestContext('a'))
+
   def test_incomparable_default(self):
     class IncomparableType(object):
       def __eq__(self, other):

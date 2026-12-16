@@ -100,8 +100,25 @@ class DataSamplerTest(unittest.TestCase):
   def test_not_initialized(self):
     """Tests that transforms fail gracefully if not properly initialized."""
     with self.assertLogs() as cm:
-      self.data_sampler.sampler_for_output(MAIN_TRANSFORM_ID, 0)
-    self.assertRegex(cm.output[0], 'Out-of-bounds access.*')
+      sampler = self.data_sampler.sampler_for_output(MAIN_TRANSFORM_ID, 0)
+    self.assertIsNone(sampler)
+    self.assertRegex(
+        cm.output[0],
+        f'Out-of-bounds access for transform "{MAIN_TRANSFORM_ID}" '
+        'and output "0" OutputSampler')
+
+  def test_out_of_bounds_output_index(self):
+    """Tests that an out-of-bounds output index fails gracefully."""
+    descriptor = self.make_test_descriptor()
+    self.data_sampler.initialize_samplers(
+        MAIN_TRANSFORM_ID, descriptor, self.primitives_coder_factory)
+    with self.assertLogs() as cm:
+      sampler = self.data_sampler.sampler_for_output(MAIN_TRANSFORM_ID, 5)
+    self.assertIsNone(sampler)
+    self.assertRegex(
+        cm.output[0],
+        f'Out-of-bounds access for transform "{MAIN_TRANSFORM_ID}" '
+        'and output "5" OutputSampler')
 
   def map_outputs_to_indices(
       self, outputs, descriptor, transform_id=MAIN_TRANSFORM_ID):

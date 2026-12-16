@@ -271,10 +271,10 @@ class DataSampler:
       with self._samplers_lock:
         outputs = self._samplers_by_output[transform_id]
         return outputs[output_index]
-    except KeyError:
+    except (KeyError, IndexError):
       _LOGGER.warning(
           f'Out-of-bounds access for transform "{transform_id}" ' +
-          'and output "{output_index}" OutputSampler. This may ' +
+          f'and output "{output_index}" OutputSampler. This may ' +
           'indicate that the transform was improperly ' +
           'initialized with the DataSampler.')
       return None
