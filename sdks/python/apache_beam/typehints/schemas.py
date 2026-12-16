@@ -34,6 +34,7 @@ Imposes a mapping between common Python types and Beam portable schemas
   bytes         <-----> BYTES
   Buffer        ------> BYTES
   Timestamp     <-----> LogicalType(urn="beam:logical_type:micros_instant:v1")
+  DateTime      <-----> LogicalType(urn="beam:logical_type:datetime:v1")
   datetime.date <-----> LogicalType(urn="beam:logical_type:date:v1")
   datetime.time <-----> LogicalType(urn="beam:logical_type:time:v1")
   Decimal       <-----> LogicalType(urn="beam:logical_type:fixed_decimal:v1")
@@ -49,6 +50,8 @@ One direction mapping of Python types from Beam portable schemas::
   bytes
     <------ LogicalType(urn="beam:logical_type:fixed_bytes:v1")
     <------ LogicalType(urn="beam:logical_type:var_bytes:v1")
+    <------ LogicalType(urn="beam:logical_type:geometry:v1")
+    <------ LogicalType(urn="beam:logical_type:geography:v1")
   str
     <------ LogicalType(urn="beam:logical_type:fixed_char:v1")
     <------ LogicalType(urn="beam:logical_type:var_char:v1")
@@ -104,6 +107,7 @@ from apache_beam.typehints.schema_registry import SCHEMA_REGISTRY
 from apache_beam.typehints.schema_registry import SchemaTypeRegistry
 from apache_beam.utils import proto_utils
 from apache_beam.utils.python_callable import PythonCallableWithSource
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
 # Simplify to collections.abc implementation once Python 3.11 is deprecated.
@@ -542,9 +546,17 @@ class SchemaTranslation(object):
                   self.value_to_runner_api(element_type, element)
                   for element in value
               ]))
+    elif type_info == "row_type":
+      fields = typing_proto.row_type.schema.fields
+      return schema_pb2.FieldValue(
+          row_value=schema_pb2.Row(
+              values=[
+                  self.value_to_runner_api(field.type, field_value)
+                  for field, field_value in zip(fields, value)
+              ]))
     else:
       raise ValueError(
-          "Only atomic_type and array_type option values are currently "
+          "Only atomic_type, array_type and row_type values are currently "
           f"supported in Python. Got {value!r}, which maps to fieldtype "
           f"{typing_proto!r}.")
 
@@ -965,9 +977,21 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
       # logical type_proto without argument
       return cls()
     else:
+      argument_type = logical_type_proto.argument_type
+      args, kwargs = [], {}
       try:
-        argument = value_from_runner_api(
-            logical_type_proto.argument_type, logical_type_proto.argument)
+        if argument_type.WhichOneof("type_info") == "row_type":
+          # Each field of a row argument is a keyword argument
+          kwargs = {
+              field.name: value_from_runner_api(field.type, value)
+              for field, value in zip(
+                  argument_type.row_type.schema.fields,
+                  logical_type_proto.argument.row_value.values)
+          }
+        else:
+          args = [
+              value_from_runner_api(argument_type, logical_type_proto.argument)
+          ]
       except ValueError:
         # TODO(https://github.com/apache/beam/issues/23373): Complete support
         # for logical types that require arguments beyond atomic type.
@@ -977,7 +1001,7 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
             'Argument values are omitted',
             logical_type_proto.urn)
         return cls()
-      return cls(argument)
+      return cls(*args, **kwargs)
 
   @classmethod
   def from_runner_api(cls, logical_type_proto):
@@ -1239,6 +1263,98 @@ class Date(NoArgumentLogicalType[datetime.date, np.int64]):
     return self.EPOCH + datetime.timedelta(days=value)
 
 
+DateTimeRepresentation = NamedTuple(
+    'DateTimeRepresentation', [('Date', np.int64), ('Time', np.int64)])
+
+_NANOS_PER_DAY = 86400 * 10**9
+
+
+@LogicalType._register_internal
+class DateTimeLogicalType(LogicalType[DateTime,
+                                      DateTimeRepresentation,
+                                      np.int32]):
+  """Logical type for ``DateTime``, a date and wall-clock time with no zone.
+
+  ``Date`` counts days since 1970-01-01. ``Time`` counts nanoseconds since
+  midnight, whatever the precision.
+
+  The argument is an optional precision from 0 to 9. With one, a value with
+  finer digits is refused. Without one, like Java's ``SqlTypes.DATETIME``, every
+  digit is kept, and a value reads as nanos only if it has digits finer than a
+  microsecond.
+  """
+  def __init__(
+      self, precision: Optional[Union[int, np.integer, str]] = None) -> None:
+    self._precision: Optional[int] = None
+    # A STRING "" argument, or none, means no precision.
+    if precision is None or precision == '':
+      return
+    # The argument arrives as np.int32 when decoded from a schema proto.
+    if not isinstance(precision, (int, np.integer)):
+      raise ValueError(
+          'DateTime precision must be an integer, but was %r.' % (precision, ))
+    precision = int(precision)
+    if not 0 <= precision <= DateTime.NANOS_PRECISION:
+      raise ValueError(
+          'DateTime precision must be between 0 and %d (inclusive), '
+          'but was %d.' % (DateTime.NANOS_PRECISION, precision))
+    self._precision = precision
+
+  @classmethod
+  def urn(cls):
+    return common_urns.datetime.urn
+
+  @classmethod
+  def language_type(cls):
+    return DateTime
+
+  @classmethod
+  def representation_type(cls):
+    return DateTimeRepresentation
+
+  # An instance method, because the argument's type depends on whether there is
+  # a precision. Without one, it stays the unused STRING that Java always sent.
+  def argument_type(self):
+    return str if self._precision is None else np.int32
+
+  def argument(self):
+    return '' if self._precision is None else self._precision
+
+  @classmethod
+  def _from_typing(cls, typ):
+    return cls()
+
+  def to_representation_type(self, value: DateTime) -> DateTimeRepresentation:
+    if not isinstance(value, DateTime):
+      raise TypeError(
+          'Expected a DateTime, but got %r. Use DateTime.from_datetime to '
+          'convert a datetime.datetime.' % (value, ))
+    if self._precision is not None:
+      value = value.to_precision(self._precision)
+    return DateTimeRepresentation(
+        value.epoch_day(),
+        value.to_precision(DateTime.NANOS_PRECISION).time_of_day())
+
+  def to_language_type(self, value) -> DateTime:
+    nanos = int(value.Time)
+    if not 0 <= nanos < _NANOS_PER_DAY:
+      raise ValueError(
+          'Invalid Time %d for DateTime: it must count nanoseconds within a '
+          'day.' % nanos)
+    precision = self._precision
+    if precision is None:
+      # Micros hold the value unless it has finer digits.
+      precision = DateTime.MICROS_PRECISION
+      if nanos % 1000:
+        precision = DateTime.NANOS_PRECISION
+    scale = 10**(DateTime.NANOS_PRECISION - precision)
+    if nanos % scale:
+      raise ValueError(
+          'Invalid Time %d for DateTime with precision %d.' %
+          (nanos, precision))
+    return DateTime(int(value.Date), nanos // scale, precision)
+
+
 @LogicalType._register_internal
 class PythonCallable(NoArgumentLogicalType[PythonCallableWithSource, str]):
   """A logical type for PythonCallableSource objects."""
@@ -1476,6 +1592,95 @@ class VariableString(PassThroughLogicalType[str, np.int32]):
     return self.max_length
 
 
+@LogicalType._register_internal
+class Geometry(PassThroughLogicalType[bytes, str]):
+  """A geometry, like a point or a polygon, as ISO well-known binary (WKB).
+
+  The argument is the coordinate reference system (CRS). Edges are straight
+  lines in the CRS's coordinates.
+  """
+  def __init__(self, crs: str = 'OGC:CRS84'):
+    if not crs:
+      raise ValueError("A geometry's CRS can't be None or empty.")
+    self.crs = crs
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.crs == other.crs
+
+  def __hash__(self):
+    return hash((type(self), self.crs))
+
+  def __repr__(self):
+    return f'Geometry({self.crs!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geometry.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return str
+
+  def argument(self):
+    return self.crs
+
+
+GeographyArgumentRepresentation = NamedTuple(
+    'GeographyArgumentRepresentation', [('crs', str), ('algorithm', str)])
+
+
+@LogicalType._register_internal
+class Geography(PassThroughLogicalType[bytes, GeographyArgumentRepresentation]):
+  """A geography, like a point or a polygon on the Earth, as ISO WKB.
+
+  The arguments are the coordinate reference system (CRS) and the edge
+  algorithm. The algorithm says how to draw the edge between two points:
+  'spherical' (the default), 'vincenty', 'thomas', 'andoyer' or 'karney'.
+  These are the edge interpolation algorithms from the Parquet spec, which
+  Iceberg also uses:
+  https://github.com/apache/parquet-format/blob/master/Geospatial.md#edge-interpolation-algorithm
+  """
+  _ALGORITHMS = ('spherical', 'vincenty', 'thomas', 'andoyer', 'karney')
+
+  def __init__(self, crs: str = 'OGC:CRS84', algorithm: str = 'spherical'):
+    if not crs:
+      raise ValueError("A geography's CRS can't be None or empty.")
+    if algorithm is None or algorithm.lower() not in self._ALGORITHMS:
+      raise ValueError(
+          f'Unknown edge algorithm {algorithm!r}, expected one of '
+          f'{self._ALGORITHMS}')
+    self.crs = crs
+    self.algorithm = algorithm.lower()
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.argument() == other.argument()
+
+  def __hash__(self):
+    return hash((type(self), self.argument()))
+
+  def __repr__(self):
+    return f'Geography({self.crs!r}, {self.algorithm!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geography.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return GeographyArgumentRepresentation
+
+  def argument(self):
+    return GeographyArgumentRepresentation(self.crs, self.algorithm)
+
+
 # TODO: A temporary fix for missing jdbc logical types.
 # See the discussion in https://github.com/apache/beam/issues/35738 for
 # more detail.
@@ -1547,9 +1752,7 @@ class JdbcTimeType(LogicalType[datetime.time, MillisInstant, str]):
   def to_representation_type(self, value: datetime.time) -> Timestamp:
     return Timestamp.from_utc_datetime(
         datetime.datetime.combine(
-            datetime.datetime.utcfromtimestamp(0),
-            value,
-            tzinfo=datetime.timezone.utc))
+            datetime.datetime(1970, 1, 1), value, tzinfo=datetime.timezone.utc))
 
   def to_language_type(self, value: Timestamp) -> datetime.time:
     return value.to_utc_datetime().time()

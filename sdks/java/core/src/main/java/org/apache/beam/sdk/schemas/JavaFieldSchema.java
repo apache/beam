@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Lists;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -33,9 +36,6 @@ import org.apache.beam.sdk.schemas.utils.JavaBeanUtils;
 import org.apache.beam.sdk.schemas.utils.POJOUtils;
 import org.apache.beam.sdk.schemas.utils.ReflectUtils;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
 /**
@@ -122,7 +122,7 @@ public class JavaFieldSchema extends GetterBasedSchemaProviderV2 {
         targetTypeDescriptor,
         schema,
         JavaFieldTypeSupplier.INSTANCE,
-        new DefaultTypeConversionsFactory());
+        DefaultTypeConversionsFactory.INSTANCE);
   }
 
   @Override
@@ -142,7 +142,7 @@ public class JavaFieldSchema extends GetterBasedSchemaProviderV2 {
           annotated,
           schema,
           JavaFieldTypeSupplier.INSTANCE,
-          new DefaultTypeConversionsFactory());
+          DefaultTypeConversionsFactory.INSTANCE);
     }
 
     // If a Constructor was tagged with @SchemaCreate, invoke that constructor.
@@ -154,13 +154,13 @@ public class JavaFieldSchema extends GetterBasedSchemaProviderV2 {
           constructor,
           schema,
           JavaFieldTypeSupplier.INSTANCE,
-          new DefaultTypeConversionsFactory());
+          DefaultTypeConversionsFactory.INSTANCE);
     }
 
     return POJOUtils.getSetFieldCreator(
         targetTypeDescriptor,
         schema,
         JavaFieldTypeSupplier.INSTANCE,
-        new DefaultTypeConversionsFactory());
+        DefaultTypeConversionsFactory.INSTANCE);
   }
 }

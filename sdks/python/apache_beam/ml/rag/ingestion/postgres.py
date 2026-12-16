@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import re
 from typing import Callable
 from typing import NamedTuple
 from typing import Optional
@@ -59,7 +60,8 @@ class _PostgresQueryBuilder:
 
     # Create NamedTuple type
     fields = [(col.column_name, col.python_type) for col in self.column_specs]
-    type_name = f"VectorRecord_{table_name}"
+    safe_table_name = re.sub(r"\W+", "_", table_name)
+    type_name = f"VectorRecord_{safe_table_name}"
     self.record_type = NamedTuple(type_name, fields)  # type: ignore
 
     # Register coder

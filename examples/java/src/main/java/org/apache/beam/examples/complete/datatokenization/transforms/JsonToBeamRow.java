@@ -19,6 +19,7 @@ package org.apache.beam.examples.complete.datatokenization.transforms;
 
 import static org.apache.beam.examples.complete.datatokenization.DataTokenization.FAILSAFE_ELEMENT_CODER;
 
+import com.google.common.base.Strings;
 import org.apache.beam.examples.complete.datatokenization.utils.ErrorConverters;
 import org.apache.beam.examples.complete.datatokenization.utils.FailsafeElement;
 import org.apache.beam.examples.complete.datatokenization.utils.SchemasUtils;
@@ -28,7 +29,6 @@ import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** The {@link JsonToBeamRow} converts jsons string to beam rows. */
 public class JsonToBeamRow extends PTransform<PCollection<String>, PCollection<Row>> {
