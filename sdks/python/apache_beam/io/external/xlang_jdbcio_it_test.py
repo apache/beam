@@ -25,6 +25,7 @@ import sys
 import time
 import typing
 import unittest
+import uuid
 from decimal import Decimal
 
 import pytest
@@ -155,24 +156,28 @@ class CrossLanguageJdbcIOTest(unittest.TestCase):
             'GOOGLE_CLOUD_PROJECT', 'apache-beam-testing')
         cls.secret_client = secretmanager.SecretManagerServiceClient()
         py_version = f'_py{sys.version_info.major}{sys.version_info.minor}'
+        # The random part keeps concurrent runs that start in the same second
+        # from sharing, and deleting, each other's secrets.
         secret_postfix = (
-            datetime.datetime.now().strftime('%m%d_%H%M%S') + py_version)
+            datetime.datetime.now().strftime('%m%d_%H%M%S') + py_version +
+            '_' + uuid.uuid4().hex[:8])
         cls.secret_id = 'xlang_jdbc_test_secret_' + secret_postfix
         cls.project_path = f'projects/{cls.project_id}'
         cls.secret_path = f'{cls.project_path}/secrets/{cls.secret_id}'
-        try:
-          cls.secret_client.get_secret(request={'name': cls.secret_path})
-        except Exception:
-          cls.secret_client.create_secret(
-              request={
-                  'parent': cls.project_path,
-                  'secret_id': cls.secret_id,
-                  'secret': {
-                      'replication': {
-                          'automatic': {}
-                      }
-                  }
-              })
+        cls.secret_client.create_secret(
+            request={
+                'parent': cls.project_path,
+                'secret_id': cls.secret_id,
+                'secret': {
+                    'replication': {
+                        'automatic': {}
+                    }
+                }
+            })
+        # Unlike tearDownClass, class cleanups also run if setUpClass raises
+        # later (e.g. while starting the DB containers), so the secret is not
+        # leaked on a partial setup.
+        cls.addClassCleanup(cls._delete_secret, cls.secret_path)
         cls.secret_client.add_secret_version(
             request={
                 'parent': cls.secret_path, 'payload': {
@@ -207,14 +212,14 @@ class CrossLanguageJdbcIOTest(unittest.TestCase):
       }
 
   @classmethod
-  def tearDownClass(cls):
-    if getattr(cls, 'secret_manager_available',
-               False) and secretmanager is not None:
-      try:
-        cls.secret_client.delete_secret(request={'name': cls.secret_path})
-      except Exception:  # pylint: disable=broad-except
-        logging.warning("Could not delete GCP secret: %s", cls.secret_path)
+  def _delete_secret(cls, secret_path):
+    try:
+      cls.secret_client.delete_secret(request={'name': secret_path})
+    except Exception:  # pylint: disable=broad-except
+      logging.warning("Could not delete GCP secret: %s", secret_path)
 
+  @classmethod
+  def tearDownClass(cls):
     for db_type, container in cls.containers.items():
       if container:
         # Sometimes stopping the container raises ReadTimeout. We can ignore it

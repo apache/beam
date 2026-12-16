@@ -68,6 +68,8 @@ public class GcpGroupByKeyIT {
   private static String gcpSecretVersionName;
   private static String gcpHsmSecretOption;
   private static String secretId;
+  // Set as soon as the secret exists so tearDown deletes it even if later setup steps fail.
+  private static boolean secretCreated = false;
   private static final String KEY_RING_ID = "gbek-it-key-ring";
   private static final String KEY_ID = "gbek-it-key";
   private static final String LOCATION_ID = "global";
@@ -98,6 +100,7 @@ public class GcpGroupByKeyIT {
                       .build())
               .build();
       client.createSecret(projectName, secretId, secret);
+      secretCreated = true;
       byte[] secretBytes = new byte[32];
       new SecureRandom().nextBytes(secretBytes);
       client.addSecretVersion(
@@ -139,10 +142,25 @@ public class GcpGroupByKeyIT {
 
   @AfterClass
   public static void tearDown() throws IOException {
-    if (gcpSecretVersionName != null) {
-      SecretManagerServiceClient client = SecretManagerServiceClient.create();
-      SecretName secretName = SecretName.of(PROJECT_ID, secretId);
-      client.deleteSecret(secretName);
+    if (!secretCreated && gcpHsmSecretOption == null) {
+      return;
+    }
+    try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
+      try {
+        if (secretCreated) {
+          client.deleteSecret(SecretName.of(PROJECT_ID, secretId));
+        }
+      } finally {
+        if (gcpHsmSecretOption != null) {
+          // The HSM tests use secretId as the job_name, so GcpHsmGeneratedSecret creates this
+          // secret in Secret Manager when the pipeline runs.
+          try {
+            client.deleteSecret(SecretName.of(PROJECT_ID, "HsmGeneratedSecret_" + secretId));
+          } catch (Exception e) {
+            // Secret may not exist if the HSM tests did not run.
+          }
+        }
+      }
     }
   }
 
