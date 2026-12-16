@@ -172,6 +172,9 @@ public final class StreamingDataflowWorker {
   /** Maximum total byte budget distributed across GetWork streams in DirectPath mode. */
   private static final long MAX_DIRECT_PATH_GET_WORK_FETCH_BYTES = 120L << 20; // 120m
 
+  // Upper bound on the default bytes target when GetWork budgeting is enabled.
+  private static final long MAX_BUDGETED_TARGET_BYTES = 2L << 30; // 2g
+
   /** Maximum number of failure stacktraces to report in each update sent to backend. */
   private static final int MAX_FAILURES_TO_REPORT_IN_UPDATE = 1000;
 
@@ -1302,8 +1305,9 @@ public final class StreamingDataflowWorker {
     if (!isGetWorkBudgetingEnabled(options)) {
       return maxHeapBytes / 2;
     }
-    // Never budget less than a single GetWork fetch.
-    return Math.max(MAX_GET_WORK_FETCH_BYTES, maxHeapBytes / 10);
+    // Never budget less than a single GetWork fetch, or more than MAX_BUDGETED_TARGET_BYTES.
+    return Math.max(
+        MAX_GET_WORK_FETCH_BYTES, Math.min(maxHeapBytes / 10, MAX_BUDGETED_TARGET_BYTES));
   }
 
   private static void enableBigQueryMetrics() {

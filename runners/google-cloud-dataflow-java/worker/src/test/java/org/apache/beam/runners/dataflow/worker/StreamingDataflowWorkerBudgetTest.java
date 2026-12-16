@@ -480,18 +480,21 @@ public class StreamingDataflowWorkerBudgetTest {
 
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
     int expectedTargetElements = 4 + 100;
-    long expectedTargetBytes = Math.max(64L << 20, Runtime.getRuntime().maxMemory() / 10);
+    long expectedTargetBytes =
+        Math.max(64L << 20, Math.min(Runtime.getRuntime().maxMemory() / 10, 2L << 30));
 
     assertThat(executor.targetElementsOutstanding()).isEqualTo(expectedTargetElements);
     assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(expectedTargetElements * 2);
     assertThat(executor.targetBytesOutstanding()).isEqualTo(expectedTargetBytes);
     assertThat(executor.hardMaxBytesOutstanding()).isEqualTo(expectedTargetBytes * 2);
 
-    // Small heaps never budget less than one 64 MiB GetWork fetch; large heaps use 10%.
+    // Never below one 64 MiB GetWork fetch; otherwise 10% of the heap, up to 2 GiB.
     assertThat(StreamingDataflowWorker.chooseMaxBytesOutstanding(options, 100L << 20))
         .isEqualTo(64L << 20);
     assertThat(StreamingDataflowWorker.chooseMaxBytesOutstanding(options, 10L << 30))
         .isEqualTo(1L << 30);
+    assertThat(StreamingDataflowWorker.chooseMaxBytesOutstanding(options, 100L << 30))
+        .isEqualTo(2L << 30);
     // Budget refreshes replace the per-response auto-extension.
     assertThat(
             StreamingDataflowWorker.createGrpcwindmillStreamFactoryBuilder(options, 1)
