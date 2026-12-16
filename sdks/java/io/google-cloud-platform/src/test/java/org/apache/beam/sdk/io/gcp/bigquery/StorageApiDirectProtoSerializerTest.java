@@ -569,37 +569,43 @@ public class StorageApiDirectProtoSerializerTest {
   }
 
   @Test
-  public void testUtcTimestampFastParserAndOversizedBufferShrink() throws Exception {
-    assertEquals(
-        0L, StorageApiDirectProtoSerializer.tryParseUtcTimestampMicros("1970-01-01T00:00:00Z"));
-    assertEquals(
-        253402300799999999L,
-        StorageApiDirectProtoSerializer.tryParseUtcTimestampMicros(
-            "9999-12-31 23:59:59.999999 UTC"));
-    assertEquals(
-        Long.MIN_VALUE,
-        StorageApiDirectProtoSerializer.tryParseUtcTimestampMicros("1969-12-31T23:59:59Z"));
-    assertEquals(
-        Long.MIN_VALUE,
-        StorageApiDirectProtoSerializer.tryParseUtcTimestampMicros("2023-02-29T00:00:00Z"));
-    assertEquals(
-        Instant.parse("2024-02-29T12:34:56.123456Z").getEpochSecond() * 1_000_000L + 123456L,
-        StorageApiDirectProtoSerializer.tryParseUtcTimestampMicros(
-            "2024-02-29 12:34:56.123456789 UTC"));
-
-    // Oversized record (> 1 MiB) should serialize cleanly and shrink retained buffer afterward.
-    TableSchema schema =
+  public void testTemporalDelegationAndOversizedPayload() throws Exception {
+    TableSchema tsSchema =
         new TableSchema()
-            .setFields(ImmutableList.of(new TableFieldSchema().setName("big").setType("STRING")));
-    SchemaInformation info = SchemaInformation.fromTableSchema(schema);
-    Descriptor desc = TableRowToStorageApiProto.getDescriptorFromTableSchema(schema, true, false);
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("ts").setType("TIMESTAMP"),
+                    new TableFieldSchema().setName("d").setType("DATE"),
+                    new TableFieldSchema().setName("dt").setType("DATETIME"),
+                    new TableFieldSchema().setName("t").setType("TIME"),
+                    new TableFieldSchema().setName("big").setType("STRING")));
+    SchemaInformation info = SchemaInformation.fromTableSchema(tsSchema);
+    Descriptor desc = TableRowToStorageApiProto.getDescriptorFromTableSchema(tsSchema, true, false);
     CompiledTableRowSerializer ser = CompiledTableRowSerializer.compile(info, desc, false, false);
+
+    // Verify pre-1970, leap-day, epoch-millis, and large (>1 MiB) payloads match reference path.
     char[] chars = new char[1_200_000];
     Arrays.fill(chars, 'a');
     String payload = new String(chars);
-    byte[] bytes = ser.serialize(new TableRow().set("big", payload), null, null);
-    assertEquals(
-        payload, DynamicMessage.parseFrom(desc, bytes).getField(desc.findFieldByName("big")));
+    for (String ts :
+        ImmutableList.of(
+            "1970-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "2024-02-29 12:34:56.123456789 UTC",
+            "1718454840000")) {
+      TableRow row =
+          new TableRow()
+              .set("ts", ts)
+              .set("d", "2024-02-29")
+              .set("dt", "2024-02-29 12:34:56.123456")
+              .set("t", "12:34:56.123456")
+              .set("big", payload);
+      byte[] bytes = ser.serialize(row, null, null);
+      DynamicMessage reference =
+          TableRowToStorageApiProto.messageFromTableRow(
+              info, desc, row, false, false, null, null, null, ErrorCollector.DONT_COLLECT);
+      assertEquals(reference, DynamicMessage.parseFrom(desc, bytes));
+    }
   }
 
   @Test
@@ -616,9 +622,16 @@ public class StorageApiDirectProtoSerializerTest {
     @SuppressWarnings("unchecked")
     StorageApiDynamicDestinations.MessageConverter<TableRow> second =
         mock(StorageApiDynamicDestinations.MessageConverter.class);
+    @SuppressWarnings("unchecked")
+    StorageApiDynamicDestinations.MessageConverter<TableRow> otherDest =
+        mock(StorageApiDynamicDestinations.MessageConverter.class);
     when(dynDest.getMessageConverter("dest1", null, null, null)).thenReturn(first, second);
+    when(dynDest.getMessageConverter("dest2", null, null, null)).thenReturn(otherDest);
 
     assertSame(first, cache.get("dest1", dynDest, null, null, null));
+    assertSame(first, cache.get("dest1", dynDest, null, null, null));
+    assertSame(otherDest, cache.get("dest2", dynDest, null, null, null));
+    // Switching back to dest1 should hit localMessageConverters.getIfPresent without recreating.
     assertSame(first, cache.get("dest1", dynDest, null, null, null));
 
     TwoLevelMessageConverterCache.clear();
