@@ -22,9 +22,12 @@ import static com.google.common.base.Preconditions.checkArgument;
 import com.google.common.collect.Lists;
 import java.util.List;
 import java.util.stream.Collectors;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.RecognitionException;
+import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.TokenStream;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
@@ -53,10 +56,43 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 public class FieldAccessDescriptorParser {
   public static FieldAccessDescriptor parse(String expr) {
     CharStream charStream = CharStreams.fromString(expr);
+    ThrowingErrorListener errorListener = new ThrowingErrorListener(expr);
     FieldSpecifierNotationLexer lexer = new FieldSpecifierNotationLexer(charStream);
+    lexer.removeErrorListeners();
+    lexer.addErrorListener(errorListener);
     TokenStream tokens = new CommonTokenStream(lexer);
     FieldSpecifierNotationParser parser = new FieldSpecifierNotationParser(tokens);
+    parser.removeErrorListeners();
+    parser.addErrorListener(errorListener);
     return new BuildFieldAccessDescriptor().visit(parser.dotExpression());
+  }
+
+  /**
+   * Fails the parse on the first syntax error. ANTLR's default listener only logs syntax errors and
+   * recovers, which left a partial parse tree that later failed with a {@link
+   * NullPointerException}.
+   */
+  private static class ThrowingErrorListener extends BaseErrorListener {
+    private final String expr;
+
+    ThrowingErrorListener(String expr) {
+      this.expr = expr;
+    }
+
+    @Override
+    public void syntaxError(
+        Recognizer<?, ?> recognizer,
+        @Nullable Object offendingSymbol,
+        int line,
+        int charPositionInLine,
+        String msg,
+        @Nullable RecognitionException e) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Invalid field access expression '%s' at position %d: %s",
+              expr, charPositionInLine, msg),
+          e);
+    }
   }
 
   private static class BuildFieldAccessDescriptor

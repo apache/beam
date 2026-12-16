@@ -358,6 +358,25 @@ public class IcebergEncryptionTest implements Serializable {
     assertEquals(ImmutableList.of(0L, 3L), idsOf(records));
   }
 
+  @Test
+  public void testReadAppliesEncryptedEqualityDeletes() throws IOException {
+    Table table = createEncryptedTable(CDC_SCHEMA);
+    DataFile dataFile =
+        writeDataFileWithIceberg(
+            table, cdcRecord(0L, "keep-0"), cdcRecord(1L, "drop"), cdcRecord(2L, "keep-2"));
+    table.newAppend().appendFile(dataFile).commit();
+    table.newRowDelta().addDeletes(writeEqualityDelete(table, dataFile, "drop")).commit();
+
+    PCollection<Row> rows =
+        readPipeline.apply("Read encrypted table", IcebergIO.readRows(catalogConfig).from(tableId));
+
+    PAssert.that(rows)
+        .containsInAnyOrder(
+            TestFixtures.asRows(
+                ImmutableList.of(cdcRecord(0L, "keep-0"), cdcRecord(2L, "keep-2"))));
+    readPipeline.run().waitUntilFinish();
+  }
+
   /** Creates a v3 table with a table encryption key, i.e. an encrypted table. */
   private Table createEncryptedTable(Schema schema) {
     return catalog()

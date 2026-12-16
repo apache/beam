@@ -17,8 +17,11 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.cloud.bigquery.storage.v1.TableFieldSchema;
@@ -40,9 +43,13 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -747,5 +754,517 @@ public class BeamRowToStorageApiProtoTest {
     assertEquals(
         TEST_INSTANT_NANOS.getNano() * 1000L,
         picos.getField(picosDesc.findFieldByName("picoseconds")));
+  }
+
+  @Test
+  public void testCompiledRowSerializerMatchesDynamicMessage() throws Exception {
+    // Base schema (all primitive types, logical types, arrays)
+    Descriptor baseDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(BASE_SCHEMA), true, false);
+    CompiledBeamRowSerializer baseSerializer =
+        CompiledBeamRowSerializer.compile(BASE_SCHEMA, baseDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(baseDescriptor, BASE_ROW, null, -1),
+        DynamicMessage.parseFrom(baseDescriptor, baseSerializer.serialize(BASE_ROW, null, null)));
+
+    // Nested schema
+    Descriptor nestedDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(NESTED_SCHEMA), true, false);
+    CompiledBeamRowSerializer nestedSerializer =
+        CompiledBeamRowSerializer.compile(NESTED_SCHEMA, nestedDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(nestedDescriptor, NESTED_ROW, null, -1),
+        DynamicMessage.parseFrom(
+            nestedDescriptor, nestedSerializer.serialize(NESTED_ROW, null, null)));
+
+    // Nested arrays and maps (including map of iterables)
+    Schema nestedMapSchemaVariations =
+        Schema.builder()
+            .addField("nestedArrayNullable", FieldType.array(FieldType.STRING).withNullable(true))
+            .addField("nestedMap", FieldType.map(FieldType.STRING, FieldType.STRING))
+            .addField(
+                "nestedMultiMap",
+                FieldType.map(FieldType.STRING, FieldType.iterable(FieldType.STRING)))
+            .addField(
+                "nestedMapNullable",
+                FieldType.map(FieldType.STRING, FieldType.DOUBLE).withNullable(true))
+            .build();
+    Row nestedMapRow =
+        Row.withSchema(nestedMapSchemaVariations)
+            .withFieldValue("nestedArrayNullable", null)
+            .withFieldValue("nestedMap", ImmutableMap.of("key1", "value1"))
+            .withFieldValue(
+                "nestedMultiMap",
+                ImmutableMap.of("multikey1", ImmutableList.of("multivalue1", "multivalue2")))
+            .withFieldValue("nestedMapNullable", null)
+            .build();
+    Descriptor mapDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(nestedMapSchemaVariations),
+            true,
+            false);
+    CompiledBeamRowSerializer mapSerializer =
+        CompiledBeamRowSerializer.compile(nestedMapSchemaVariations, mapDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(mapDescriptor, nestedMapRow, null, -1),
+        DynamicMessage.parseFrom(mapDescriptor, mapSerializer.serialize(nestedMapRow, null, null)));
+
+    // CDC columns
+    Descriptor cdcDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(NESTED_SCHEMA), true, true);
+    CompiledBeamRowSerializer cdcSerializer =
+        CompiledBeamRowSerializer.compile(NESTED_SCHEMA, cdcDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(cdcDescriptor, NESTED_ROW, "UPDATE", 42),
+        DynamicMessage.parseFrom(
+            cdcDescriptor, cdcSerializer.serialize(NESTED_ROW, "UPDATE", Long.toHexString(42L))));
+
+    // Timestamp.NANOS and NanosInstant
+    Descriptor picosDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(TIMESTAMP_NANOS_SCHEMA),
+            true,
+            false);
+    Row picosRow =
+        Row.withSchema(TIMESTAMP_NANOS_SCHEMA)
+            .withFieldValue("timestampNanos", TEST_INSTANT_NANOS)
+            .build();
+    CompiledBeamRowSerializer picosSerializer =
+        CompiledBeamRowSerializer.compile(TIMESTAMP_NANOS_SCHEMA, picosDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(picosDescriptor, picosRow, null, -1),
+        DynamicMessage.parseFrom(picosDescriptor, picosSerializer.serialize(picosRow, null, null)));
+
+    Descriptor nanosInstantDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(NANOS_INSTANT_SCHEMA),
+            true,
+            false);
+    Row nanosInstantRow =
+        Row.withSchema(NANOS_INSTANT_SCHEMA)
+            .withFieldValue("nanosInstant", TEST_INSTANT_NANOS)
+            .build();
+    CompiledBeamRowSerializer nanosInstantSerializer =
+        CompiledBeamRowSerializer.compile(NANOS_INSTANT_SCHEMA, nanosInstantDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(
+            nanosInstantDescriptor, nanosInstantRow, null, -1),
+        DynamicMessage.parseFrom(
+            nanosInstantDescriptor, nanosInstantSerializer.serialize(nanosInstantRow, null, null)));
+
+    // ARRAY<ROW> (Collection<Row>)
+    Schema arrayOfRowSchema =
+        Schema.builder().addArrayField("rows", FieldType.row(BASE_SCHEMA)).build();
+    Row arrayOfRow =
+        Row.withSchema(arrayOfRowSchema)
+            .withFieldValue("rows", ImmutableList.of(BASE_ROW, BASE_ROW))
+            .build();
+    Descriptor arrayOfRowDescriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(arrayOfRowSchema), true, false);
+    CompiledBeamRowSerializer arrayOfRowSerializer =
+        CompiledBeamRowSerializer.compile(arrayOfRowSchema, arrayOfRowDescriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(arrayOfRowDescriptor, arrayOfRow, null, -1),
+        DynamicMessage.parseFrom(
+            arrayOfRowDescriptor, arrayOfRowSerializer.serialize(arrayOfRow, null, null)));
+  }
+
+  @Test
+  public void testCompiledRowSerializerTypeExhaustiveness() {
+    for (Schema.TypeName typeName : BeamRowToStorageApiProto.PRIMITIVE_TYPES.keySet()) {
+      assertTrue(
+          "BASE_SCHEMA must cover primitive type " + typeName,
+          BASE_SCHEMA.getFields().stream()
+              .anyMatch(f -> f.getType().getTypeName().equals(typeName)));
+    }
+    for (String logicalId : BeamRowToStorageApiProto.LOGICAL_TYPES.keySet()) {
+      assertTrue(
+          "BASE_SCHEMA must cover logical type " + logicalId,
+          BASE_SCHEMA.getFields().stream()
+              .anyMatch(
+                  f ->
+                      f.getType().getLogicalType() != null
+                          && f.getType().getLogicalType().getIdentifier().equals(logicalId)));
+    }
+  }
+
+  @Test
+  public void testCompiledRowSerializerAllNullableOmittedFields() throws Exception {
+    Schema allNullable =
+        Schema.builder()
+            .addNullableField("a", FieldType.STRING)
+            .addNullableField("b", FieldType.INT64)
+            .build();
+    Row emptyRow = Row.withSchema(allNullable).build();
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(allNullable), true, false);
+    CompiledBeamRowSerializer serializer =
+        CompiledBeamRowSerializer.compile(allNullable, descriptor);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, emptyRow, null, -1),
+        DynamicMessage.parseFrom(descriptor, serializer.serialize(emptyRow, null, null)));
+  }
+
+  @Test
+  @SuppressWarnings("JdkObsolete")
+  public void testCompiledRowSerializerEdgeCases() throws Exception {
+    // ByteBuffer non-destructive, LinkedList (non-RandomAccess), single-use Iterable, negative
+    // Instant
+    Schema edgeSchema =
+        Schema.builder()
+            .addField("buf", FieldType.BYTES)
+            .addField("linked", FieldType.array(FieldType.STRING))
+            .addField("singleUse", FieldType.iterable(FieldType.STRING))
+            .addField("negTs", FieldType.logicalType(SqlTypes.TIMESTAMP))
+            .build();
+    ByteBuffer buf = ByteBuffer.wrap(BYTES);
+    List<String> linked = new LinkedList<>(Arrays.asList("a", "b", "c"));
+    AtomicBoolean consumed = new AtomicBoolean(false);
+    Iterable<String> singleUse =
+        () -> {
+          if (!consumed.compareAndSet(false, true)) {
+            throw new IllegalStateException("Iterable iterated more than once!");
+          }
+          return Arrays.asList("x", "y").iterator();
+        };
+    java.time.Instant negTs = java.time.Instant.parse("1969-12-31T23:59:59.123456Z");
+    Row edgeRow =
+        Row.withSchema(edgeSchema).attachValues(Arrays.asList(buf, linked, singleUse, negTs));
+
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(edgeSchema), true, false);
+    CompiledBeamRowSerializer serializer =
+        CompiledBeamRowSerializer.compile(edgeSchema, descriptor);
+
+    byte[] serialized = serializer.serialize(edgeRow, null, null);
+    assertEquals(BYTES.length, buf.remaining());
+
+    // Re-create single-use iterable for baseline comparison
+    Row expectedRow =
+        Row.withSchema(edgeSchema)
+            .withFieldValue("buf", ByteBuffer.wrap(BYTES))
+            .withFieldValue("linked", linked)
+            .withFieldValue("singleUse", Arrays.asList("x", "y"))
+            .withFieldValue("negTs", negTs)
+            .build();
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, expectedRow, null, -1),
+        DynamicMessage.parseFrom(descriptor, serialized));
+  }
+
+  @Test
+  public void testCompiledRowSerializerNullValidation() throws Exception {
+    // Non-nullable field null
+    Schema reqSchema = Schema.builder().addField("req", FieldType.STRING).build();
+    Row nullReqRow = Row.withSchema(reqSchema).attachValues(Collections.singletonList(null));
+    Descriptor reqDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(reqSchema), true, false);
+    CompiledBeamRowSerializer reqSer = CompiledBeamRowSerializer.compile(reqSchema, reqDesc);
+    assertThrows(IllegalArgumentException.class, () -> reqSer.serialize(nullReqRow, null, null));
+
+    // Null element in repeated field
+    Schema arrSchema = Schema.builder().addArrayField("arr", FieldType.STRING).build();
+    Row nullElemRow =
+        Row.withSchema(arrSchema)
+            .attachValues(Collections.singletonList(Arrays.asList("ok", null)));
+    Descriptor arrDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(arrSchema), true, false);
+    CompiledBeamRowSerializer arrSer = CompiledBeamRowSerializer.compile(arrSchema, arrDesc);
+    assertThrows(NullPointerException.class, () -> arrSer.serialize(nullElemRow, null, null));
+
+    // Null value in non-nullable map
+    Schema mapSchema =
+        Schema.builder().addMapField("mp", FieldType.STRING, FieldType.STRING).build();
+    Map<String, String> mapWithNull = Collections.singletonMap("k", null);
+    Row nullMapValRow =
+        Row.withSchema(mapSchema).attachValues(Collections.singletonList(mapWithNull));
+    Descriptor mapDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(mapSchema), true, false);
+    CompiledBeamRowSerializer mapSer = CompiledBeamRowSerializer.compile(mapSchema, mapDesc);
+    assertThrows(IllegalArgumentException.class, () -> mapSer.serialize(nullMapValRow, null, null));
+
+    // Null key in non-nullable map
+    Map<String, String> mapWithNullKey = Collections.singletonMap(null, "v");
+    Row nullMapKeyRow =
+        Row.withSchema(mapSchema).attachValues(Collections.singletonList(mapWithNullKey));
+    assertThrows(IllegalArgumentException.class, () -> mapSer.serialize(nullMapKeyRow, null, null));
+
+    // CDC error branches: missing CDC columns on non-CDC descriptor, and null changeSequenceNum
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            reqSer.serialize(
+                Row.withSchema(reqSchema).attachValues(Collections.singletonList("ok")),
+                "UPDATE",
+                "01"));
+    Descriptor cdcDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(reqSchema), true, true);
+    CompiledBeamRowSerializer cdcSer = CompiledBeamRowSerializer.compile(reqSchema, cdcDesc);
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            cdcSer.serialize(
+                Row.withSchema(reqSchema).attachValues(Collections.singletonList("ok")),
+                "UPDATE",
+                null));
+  }
+
+  @Test
+  public void testCompiledRowSerializerNestedNonCollectionIterables() throws Exception {
+    Schema innerSchema =
+        Schema.builder().addField("innerItems", FieldType.iterable(FieldType.STRING)).build();
+    Schema outerSchema =
+        Schema.builder()
+            .addField("outerRows", FieldType.iterable(FieldType.row(innerSchema)))
+            .build();
+
+    Iterable<String> inner1 = () -> Arrays.asList("a", "b").iterator();
+    Iterable<String> inner2 = () -> Arrays.asList("c").iterator();
+    Row r1 = Row.withSchema(innerSchema).attachValues(Collections.singletonList(inner1));
+    Row r2 = Row.withSchema(innerSchema).attachValues(Collections.singletonList(inner2));
+    Iterable<Row> outer = () -> Arrays.asList(r1, r2).iterator();
+    Row outerRow = Row.withSchema(outerSchema).attachValues(Collections.singletonList(outer));
+
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(outerSchema), true, false);
+    CompiledBeamRowSerializer serializer =
+        CompiledBeamRowSerializer.compile(outerSchema, descriptor);
+
+    byte[] bytes = serializer.serialize(outerRow, null, null);
+
+    Row expectedR1 =
+        Row.withSchema(innerSchema).withFieldValue("innerItems", Arrays.asList("a", "b")).build();
+    Row expectedR2 =
+        Row.withSchema(innerSchema).withFieldValue("innerItems", Arrays.asList("c")).build();
+    Row expectedOuter =
+        Row.withSchema(outerSchema)
+            .withFieldValue("outerRows", Arrays.asList(expectedR1, expectedR2))
+            .build();
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, expectedOuter, null, -1),
+        DynamicMessage.parseFrom(descriptor, bytes));
+  }
+
+  @Test
+  public void testCompiledRowSerializerManyNestedRowsDecimalsAndIterables() throws Exception {
+    Schema childSchema =
+        Schema.builder().addField("v", FieldType.INT64).addField("pad", FieldType.STRING).build();
+    // >128-byte nested ROW exercises ProtoWireBuffer.endSubMessage multi-byte length varint shift
+    StringBuilder longPad = new StringBuilder();
+    for (int i = 0; i < 150; i++) {
+      longPad.append('x');
+    }
+    Row childRow =
+        Row.withSchema(childSchema)
+            .withFieldValue("v", 123L)
+            .withFieldValue("pad", longPad.toString())
+            .build();
+
+    // >8 nested ROW/MAP entries (10 nested ROWs + 2 MAP entries = 12), >4 DECIMALs (6), and >4
+    // non-Collection Iterables (6)
+    Schema.Builder builder = Schema.builder();
+    List<Object> values = new java.util.ArrayList<>();
+    List<Object> expectedValues = new java.util.ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      builder.addField("r" + i, FieldType.row(childSchema));
+      values.add(childRow);
+      expectedValues.add(childRow);
+    }
+    builder.addField("mp", FieldType.map(FieldType.STRING, FieldType.INT64));
+    Map<String, Long> mp = ImmutableMap.of("a", 1L, "b", 2L);
+    values.add(mp);
+    expectedValues.add(mp);
+
+    for (int i = 0; i < 6; i++) {
+      builder.addField("d" + i, FieldType.DECIMAL);
+      BigDecimal bd = BigDecimal.valueOf(100 + i);
+      values.add(bd);
+      expectedValues.add(bd);
+    }
+    for (int i = 0; i < 6; i++) {
+      builder.addField("it" + i, FieldType.iterable(FieldType.STRING));
+      List<String> items = Arrays.asList("s" + i, "t" + i);
+      Iterable<String> singleUse = () -> items.iterator();
+      values.add(singleUse);
+      expectedValues.add(items);
+    }
+
+    Schema bigSchema = builder.build();
+    Row bigRow = Row.withSchema(bigSchema).attachValues(values);
+    Row expectedBigRow = Row.withSchema(bigSchema).attachValues(expectedValues);
+
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(bigSchema), true, false);
+    CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(bigSchema, descriptor);
+
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, expectedBigRow, null, -1),
+        DynamicMessage.parseFrom(descriptor, serializer.serialize(bigRow, null, null)));
+  }
+
+  @Test
+  public void testCompiledRowSerializerBytesStringAndUnsupportedType() throws Exception {
+    Schema bytesSchema = Schema.builder().addField("b", FieldType.BYTES).build();
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(bytesSchema), true, false);
+    CompiledBeamRowSerializer serializer =
+        CompiledBeamRowSerializer.compile(bytesSchema, descriptor);
+
+    Row stringBytesRow =
+        Row.withSchema(bytesSchema).attachValues(Collections.singletonList("hello-bytes"));
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, stringBytesRow, null, -1),
+        DynamicMessage.parseFrom(descriptor, serializer.serialize(stringBytesRow, null, null)));
+
+    Row badBytesRow = Row.withSchema(bytesSchema).attachValues(Collections.singletonList(42));
+    assertThrows(ClassCastException.class, () -> serializer.serialize(badBytesRow, null, null));
+  }
+
+  @Test
+  public void testCompiledRowSerializerEmptyCollectionsNullableMapAndPartialRow() throws Exception {
+    Schema schema =
+        Schema.builder()
+            .addArrayField("emptyArr", FieldType.STRING)
+            .addIterableField("emptyIter", FieldType.INT64)
+            .addMapField("emptyMap", FieldType.STRING, FieldType.INT64)
+            .addMapField("nullableValMap", FieldType.STRING, FieldType.STRING.withNullable(true))
+            .build();
+    Map<String, String> mapWithNullVal = new HashMap<>();
+    mapWithNullVal.put("k1", null);
+    mapWithNullVal.put("k2", "v2");
+    Row row =
+        Row.withSchema(schema)
+            .withFieldValue("emptyArr", Collections.emptyList())
+            .withFieldValue("emptyIter", Collections.emptyList())
+            .withFieldValue("emptyMap", Collections.emptyMap())
+            .withFieldValue("nullableValMap", mapWithNullVal)
+            .build();
+
+    Descriptor descriptor =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema), true, false);
+    CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(schema, descriptor);
+    assertNotNull(serializer);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, row, null, -1),
+        DynamicMessage.parseFrom(descriptor, serializer.serialize(row, null, null)));
+
+    // Partial Row (row.getFieldCount() < fields.length) hitting trailing non-nullable check
+    Schema partialTargetSchema =
+        Schema.builder()
+            .addNullableField("opt", FieldType.STRING)
+            .addField("req", FieldType.INT64)
+            .build();
+    Schema shorterSchema = Schema.builder().addNullableField("opt", FieldType.STRING).build();
+    Row partialRow = Row.withSchema(shorterSchema).withFieldValue("opt", "ok").build();
+    Descriptor partialDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(partialTargetSchema),
+            true,
+            false);
+    CompiledBeamRowSerializer partialSerializer =
+        CompiledBeamRowSerializer.compile(partialTargetSchema, partialDesc);
+    assertNotNull(partialSerializer);
+    assertThrows(
+        IllegalArgumentException.class, () -> partialSerializer.serialize(partialRow, null, null));
+
+    // Non-proto-compatible field name returns null from compile() rather than throwing
+    Schema nonProtoSchema = Schema.builder().addField("bad-name!", FieldType.STRING).build();
+    Descriptor nonProtoDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(nonProtoSchema), true, false);
+    assertNull(CompiledBeamRowSerializer.compile(nonProtoSchema, nonProtoDesc));
+
+    // Nested ROW, ARRAY, ITERABLE, MAP key, and MAP value with incompatible nested fields also
+    // return null from compile()
+    List<Schema> nestedIncompatibleSchemas =
+        Arrays.asList(
+            Schema.builder().addField("nested", FieldType.row(nonProtoSchema)).build(),
+            Schema.builder().addArrayField("arr", FieldType.row(nonProtoSchema)).build(),
+            Schema.builder().addIterableField("iter", FieldType.row(nonProtoSchema)).build(),
+            Schema.builder()
+                .addMapField("mapKey", FieldType.row(nonProtoSchema), FieldType.STRING)
+                .build(),
+            Schema.builder()
+                .addMapField("mapVal", FieldType.STRING, FieldType.row(nonProtoSchema))
+                .build());
+    for (Schema nestedIncompatible : nestedIncompatibleSchemas) {
+      Descriptor desc =
+          TableRowToStorageApiProto.getDescriptorFromTableSchema(
+              BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(nestedIncompatible),
+              true,
+              false);
+      assertNull(
+          "Expected compile() to return null for " + nestedIncompatible,
+          CompiledBeamRowSerializer.compile(nestedIncompatible, desc));
+    }
+  }
+
+  @Test
+  public void testCompiledRowSerializerNegativeIntegersAndNullableMapKey() throws Exception {
+    Schema intSchema =
+        Schema.builder()
+            .addField("b", FieldType.BYTE)
+            .addField("s", FieldType.INT16)
+            .addField("i", FieldType.INT32)
+            .addField("l", FieldType.INT64)
+            .build();
+    Descriptor intDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(intSchema), true, false);
+    CompiledBeamRowSerializer intSerializer = CompiledBeamRowSerializer.compile(intSchema, intDesc);
+    assertNotNull(intSerializer);
+
+    for (Row negRow :
+        Arrays.asList(
+            Row.withSchema(intSchema).attachValues((byte) -1, (short) -1, -1, -1L),
+            Row.withSchema(intSchema)
+                .attachValues(
+                    Byte.MIN_VALUE, Short.MIN_VALUE, Integer.MIN_VALUE, Long.MIN_VALUE))) {
+      byte[] serialized = intSerializer.serialize(negRow, null, null);
+      DynamicMessage expectedMsg =
+          BeamRowToStorageApiProto.messageFromBeamRow(intDesc, negRow, null, -1);
+      // Each negative int64 encodes as 1-byte tag + 10-byte two's-complement varint = 44 bytes
+      assertEquals(44, serialized.length);
+      assertArrayEquals(expectedMsg.toByteArray(), serialized);
+      assertEquals(expectedMsg, DynamicMessage.parseFrom(intDesc, serialized));
+    }
+
+    // MAP entry with a null key when keyField.isOptional
+    Schema nullableKeyMapSchema =
+        Schema.builder()
+            .addMapField("nullableKeyMap", FieldType.STRING.withNullable(true), FieldType.STRING)
+            .build();
+    Map<String, String> mapWithNullKey = new HashMap<>();
+    mapWithNullKey.put(null, "v1");
+    mapWithNullKey.put("k2", "v2");
+    Row mapRow =
+        Row.withSchema(nullableKeyMapSchema)
+            .withFieldValue("nullableKeyMap", mapWithNullKey)
+            .build();
+    Descriptor mapDesc =
+        TableRowToStorageApiProto.getDescriptorFromTableSchema(
+            BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(nullableKeyMapSchema),
+            true,
+            false);
+    CompiledBeamRowSerializer mapSerializer =
+        CompiledBeamRowSerializer.compile(nullableKeyMapSchema, mapDesc);
+    assertNotNull(mapSerializer);
+    assertEquals(
+        BeamRowToStorageApiProto.messageFromBeamRow(mapDesc, mapRow, null, -1),
+        DynamicMessage.parseFrom(mapDesc, mapSerializer.serialize(mapRow, null, null)));
   }
 }

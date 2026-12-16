@@ -195,13 +195,15 @@ to the sink's `dead_letter` output, so watch the `deadLetterRecords` counter. Ch
 ## Try it
 
 You can use the CDC sink feature starting with the Beam SDK 2.79.0 version, in Java, Python, YAML
-and Beam SQL. Java also has `IcebergIO.writeCdcRows`. This works for table format v2 or v3.
+and Beam SQL. This works for table format v2 or v3.
 Equality deletes are not allowed in v4, and the sink will later be updated to accommodate that.
 
 Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. Before you go
 to production, read its
 [production notes](/documentation/io/built-in/iceberg-cdc/#what-to-know-before-production). For
-the design details, see the [design doc](https://s.apache.org/beam-iceberg-cdc-sink).
+the design details, see the [design doc](https://s.apache.org/beam-iceberg-cdc-sink). To see the
+sink and Beam's CDC source working together, read
+[Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/).
 
 We'd love to hear how you use this feature. Tell us on the
 [user mailing list](/community/contact-us/) or open an issue on
