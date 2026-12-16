@@ -178,6 +178,40 @@ public class SecretTest {
   }
 
   @Test
+  public void testResolvePlaceholdersWithoutCacheFetchesEachTime() {
+    String secret = "uncached-" + System.nanoTime();
+    String placeholder = "${type:CountingTestSecret;secret:" + secret + "}";
+    for (int i = 0; i < 3; i++) {
+      assertEquals(secret, Secret.resolvePlaceholders(placeholder));
+      assertEquals(secret, Secret.resolvePlaceholders(placeholder, false));
+    }
+    assertEquals(6, TestSecretRegistrar.fetches(secret));
+  }
+
+  @Test
+  public void testResolvePlaceholdersWithCacheFetchesOnce() {
+    String secret = "cached-" + System.nanoTime();
+    String placeholder = "${type:CountingTestSecret;secret:" + secret + "}";
+    for (int i = 0; i < 3; i++) {
+      assertEquals(secret, Secret.resolvePlaceholders(placeholder, true));
+      // Other strings with the same secret option share the cached secret.
+      assertEquals("Bearer " + secret, Secret.resolvePlaceholders("Bearer " + placeholder, true));
+    }
+    assertEquals(1, TestSecretRegistrar.fetches(secret));
+  }
+
+  @Test
+  public void testResolvePlaceholdersWithCacheAndInvalidSecretThrows() {
+    // Invalid secret options are not cached, so they fail each time.
+    for (int i = 0; i < 2; i++) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> Secret.resolvePlaceholders("${type:UnknownSecretType;secret:foo}", true));
+    }
+    assertEquals("${env.HOME}", Secret.resolvePlaceholders("${env.HOME}", true));
+  }
+
+  @Test
   public void testRawSecretStr() {
     Secret secret = new RawSecret("STATIC_SECRET_");
     assertEquals("STATIC_SECRET_", secret.getString(true));
