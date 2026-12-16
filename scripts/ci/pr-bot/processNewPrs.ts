@@ -82,8 +82,11 @@ export async function hasAutomatedReviewBeenPosted(
       pull_number: pull.number,
       per_page: 100,
     });
-    return reviews.some((review: any) =>
-      AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase())
+    const headSha = pull?.head?.sha;
+    return reviews.some(
+      (review: any) =>
+        AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase()) &&
+        (!headSha || !review?.commit_id || review.commit_id === headSha)
     );
   } catch (err) {
     console.log(
@@ -440,7 +443,7 @@ export async function processPull(
   prState.commentedAboutMissingAttestation = false;
 
   // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
-  // 0 Critical/High findings remain, or by a committer) for all human PRs.
+  // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
   if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`

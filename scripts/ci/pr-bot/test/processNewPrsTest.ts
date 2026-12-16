@@ -21,6 +21,7 @@ const { Pr } = require("../shared/pr");
 const { ReviewersForLabel } = require("../shared/reviewersForLabel");
 const {
   hasAuthorReviewAttestation,
+  hasAutomatedReviewBeenPosted,
   processPull,
 } = require("../processNewPrs");
 
@@ -91,6 +92,33 @@ describe("processNewPrs gating", function () {
     );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
+  });
+
+  it("matches automated reviews only for the current head commit SHA", async function () {
+    const mockClient = {
+      rest: { pulls: { listReviews: "listReviews" } },
+      paginate: async () => [
+        {
+          user: { login: "github-actions[bot]" },
+          commit_id: "oldsha",
+        },
+      ],
+    };
+
+    assert.equal(
+      await hasAutomatedReviewBeenPosted(
+        makePull({ head: { sha: "newsha" } }),
+        mockClient
+      ),
+      false
+    );
+    assert.equal(
+      await hasAutomatedReviewBeenPosted(
+        makePull({ head: { sha: "oldsha" } }),
+        mockClient
+      ),
+      true
+    );
   });
 
   it("holds human PRs (committers and non-committers) without attestation and posts one-time notice", async function () {

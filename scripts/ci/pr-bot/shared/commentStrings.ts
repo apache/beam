@@ -223,6 +223,6 @@ export function missingAuthorAttestation(): string {
 export function awaitingAutomatedReview(): string {
   return (
     `Holding human reviewer assignment while automated review findings remain open (this PR does not yet have the \`ready-for-human\` label). ` +
-    `Please address the Critical/High findings posted by the automated review and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
+    `Please address the Critical/High/Medium findings posted by the automated review (and mark addressed review threads as resolved) and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
   );
 }
