@@ -176,25 +176,19 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
       final Future<?> submissionFuture =
           executorService.submit(
               () -> {
-                GlobalWatermarkHolder.clear();
-                try {
-                  translator.translate(fusedPipeline, context);
-                  LOG.info(
-                      "Job {}: Pipeline translated successfully. Computing outputs",
-                      jobInfo.jobId());
-                  context.computeOutputs();
+                translator.translate(fusedPipeline, context);
+                LOG.info(
+                    "Job {}: Pipeline translated successfully. Computing outputs", jobInfo.jobId());
+                context.computeOutputs();
 
-                  jssc.start();
-                  try {
-                    jssc.awaitTerminationOrTimeout(timeout);
-                  } catch (InterruptedException e) {
-                    LOG.warn("Streaming context interrupted, shutting down.", e);
-                  }
-                  jssc.stop();
-                  LOG.info("Job {} finished.", jobInfo.jobId());
-                } finally {
-                  GlobalWatermarkHolder.clear();
+                jssc.start();
+                try {
+                  jssc.awaitTerminationOrTimeout(timeout);
+                } catch (InterruptedException e) {
+                  LOG.warn("Streaming context interrupted, shutting down.", e);
                 }
+                jssc.stop();
+                LOG.info("Job {} finished.", jobInfo.jobId());
               });
       result = new SparkPipelineResult.PortableStreamingMode(submissionFuture, jssc);
     } else {
@@ -210,7 +204,13 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
       result = new SparkPipelineResult.PortableBatchMode(submissionFuture, jsc);
     }
     executorService.shutdown();
-    result.waitUntilFinish();
+    try {
+      result.waitUntilFinish();
+    } finally {
+      if (useDStreams) {
+        GlobalWatermarkHolder.clear();
+      }
+    }
 
     MetricsPusher metricsPusher =
         new MetricsPusher(

@@ -20,17 +20,29 @@ package org.apache.beam.runners.spark;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.IsEqual.equalTo;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.beam.runners.spark.util.GlobalWatermarkHolder;
 import org.apache.beam.runners.spark.util.GlobalWatermarkHolder.SparkWatermarks;
+import org.apache.beam.runners.spark.util.GlobalWatermarkHolder.WatermarkAdvancingStreamingListener;
 import org.apache.beam.sdk.testing.RegexMatcher;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.spark.SparkEnv;
+import org.apache.spark.storage.BlockId;
+import org.apache.spark.storage.StorageLevel;
+import org.apache.spark.streaming.Time;
+import org.apache.spark.streaming.api.java.JavaBatchInfo;
+import org.apache.spark.streaming.api.java.JavaStreamingListenerBatchCompleted;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
+import scala.reflect.ClassTag;
 
 /** A test suite for the propagation of watermarks in the Spark runner. */
 public class GlobalWatermarkHolderTest {
@@ -205,5 +217,80 @@ public class GlobalWatermarkHolderTest {
     // a completed source is dropped so its last low watermark stops pinning the minimum.
     assertThat(GlobalWatermarkHolder.get(0L).containsKey(1), equalTo(false));
     assertThat(GlobalWatermarkHolder.get(0L).get(2), notNullValue());
+  }
+
+  @Test
+  public void testHasWatermarksLifecycle() {
+    assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
+
+    Instant instant = new Instant(0);
+    GlobalWatermarkHolder.add(
+        1,
+        new SparkWatermarks(
+            instant.plus(Duration.millis(5)), instant.plus(Duration.millis(10)), instant));
+    assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(true));
+
+    GlobalWatermarkHolder.advance();
+    assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(true));
+
+    GlobalWatermarkHolder.clear();
+    assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
+  }
+
+  @Test
+  @SuppressWarnings("rawtypes")
+  public void testClearInvalidatesWatermarkCache() {
+    // Populate watermarkCache with an empty map and a long TTL (30s).
+    assertThat(GlobalWatermarkHolder.get(60_000L).isEmpty(), equalTo(true));
+
+    Instant instant = new Instant(0);
+    Map<Integer, SparkWatermarks> expected = new HashMap<>();
+    expected.put(
+        1,
+        new SparkWatermarks(
+            instant.plus(Duration.millis(5)), instant.plus(Duration.millis(10)), instant));
+    BlockId blockId = BlockId.apply("broadcast_0WATERMARKS");
+    ClassTag<Map> tag = scala.reflect.ClassManifestFactory.fromClass(Map.class);
+    SparkEnv.get()
+        .blockManager()
+        .putSingle(blockId, expected, StorageLevel.MEMORY_ONLY(), true, tag);
+
+    // Before clear(), watermarkCache still returns the stale cached empty map.
+    assertThat(GlobalWatermarkHolder.get(60_000L).isEmpty(), equalTo(true));
+
+    // clear() must invalidate/reset watermarkCache so a subsequent get() reloads from BlockManager.
+    GlobalWatermarkHolder.clear();
+    SparkEnv.get()
+        .blockManager()
+        .putSingle(blockId, expected, StorageLevel.MEMORY_ONLY(), true, tag);
+
+    SparkWatermarks reloaded = GlobalWatermarkHolder.get(60_000L).get(1);
+    assertThat(reloaded, notNullValue());
+    assertThat(reloaded.getLowWatermark(), equalTo(instant.plus(Duration.millis(5))));
+    assertThat(reloaded.getHighWatermark(), equalTo(instant.plus(Duration.millis(10))));
+  }
+
+  @Test
+  public void testWatermarkAdvancingListenerUpdatesAndClearResetsLastBatchTime() {
+    Instant instant = new Instant(0);
+    GlobalWatermarkHolder.add(
+        1,
+        new SparkWatermarks(
+            instant.plus(Duration.millis(5)), instant.plus(Duration.millis(10)), instant));
+
+    JavaBatchInfo batchInfo = mock(JavaBatchInfo.class);
+    when(batchInfo.batchTime()).thenReturn(new Time(1000L));
+    JavaStreamingListenerBatchCompleted event = mock(JavaStreamingListenerBatchCompleted.class);
+    when(event.batchInfo()).thenReturn(batchInfo);
+
+    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(1000L));
+    assertThat(GlobalWatermarkHolder.get(0L).get(1), notNullValue());
+
+    GlobalWatermarkHolder.clear();
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(0L));
+    assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
+    assertThat(GlobalWatermarkHolder.get(0L).isEmpty(), equalTo(true));
   }
 }

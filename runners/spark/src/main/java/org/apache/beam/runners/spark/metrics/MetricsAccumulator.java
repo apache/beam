@@ -17,7 +17,6 @@
  */
 package org.apache.beam.runners.spark.metrics;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
@@ -125,16 +124,20 @@ public class MetricsAccumulator {
     return Optional.absent();
   }
 
-  @VisibleForTesting
   public static void clear() {
     synchronized (MetricsAccumulator.class) {
       instance = null;
+      checkpointFilePath = null;
+      fileSystem = null;
     }
   }
 
   private static void checkpoint() throws IOException {
-    if (checkpointFilePath != null) {
-      Checkpoint.writeObject(fileSystem, checkpointFilePath, instance.value());
+    FileSystem fs = fileSystem;
+    Path path = checkpointFilePath;
+    MetricsContainerStepMapAccumulator accum = instance;
+    if (path != null && fs != null && accum != null) {
+      Checkpoint.writeObject(fs, path, accum.value());
     }
   }
 
