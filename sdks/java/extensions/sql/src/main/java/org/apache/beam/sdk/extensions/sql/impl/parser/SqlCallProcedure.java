@@ -17,20 +17,27 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.parser;
 
+import static com.google.common.base.Preconditions.checkState;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Static.RESOURCE;
 
 import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import org.apache.beam.sdk.extensions.sql.impl.CatalogManagerSchema;
+import org.apache.beam.sdk.extensions.sql.impl.utils.CalciteUtils;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.Catalog;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.Procedure;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.CalcitePrepare;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.CalciteSchema;
@@ -42,28 +49,35 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlNode;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlOperator;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlSpecialOperator;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlUnknownLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlUtil;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlWriter;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.DateString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Pair;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.TimestampString;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 
 /**
  * A {@code CALL} statement invoking a stored {@link Procedure}:
  *
  * <pre>{@code
- * CALL [catalog_name.][system.]procedure_name(arg1, arg2, ...)
- * CALL [catalog_name.][system.]procedure_name(param2 => arg2, param1 => arg1, ...)
+ * CALL [catalog_name.][namespace.]procedure_name(arg1, arg2, ...)
+ * CALL [catalog_name.][namespace.]procedure_name(param2 => arg2, param1 => arg1, ...)
  * }</pre>
  *
- * <p>Arguments are passed either by position or by name, the namespace component (if any) must be
- * {@code system}, and procedure names resolve case-insensitively. Procedures are provided by the
- * target {@link Catalog} via {@link Catalog#loadProcedure(String)}.
+ * <p>Arguments are passed either by position or by name, and procedure names resolve
+ * case-insensitively. Procedures are provided by the target {@link Catalog} via {@link
+ * Catalog#loadProcedure}, which receives the namespace and decides which namespaces hold its
+ * procedures, as catalogs do in Spark and Flink. Iceberg's, for example, live in {@code system}.
+ *
+ * <p>Like other DDL, the statement runs when it's executed, at submission time, and never inside a
+ * pipeline. See {@link Procedure#execute}.
  */
 public class SqlCallProcedure extends SqlCall implements BeamSqlParser.ExecutableStatement {
   private static final SqlOperator OPERATOR = new SqlSpecialOperator("CALL", SqlKind.OTHER_DDL);
-  private static final String SYSTEM_NAMESPACE = "system";
 
   private final SqlIdentifier procedureName;
   private final List<SqlNode> args;
@@ -105,46 +119,54 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
 
   @Override
   public void execute(CalcitePrepare.Context context) {
-    List<String> path = procedureName.names;
-    @Nullable String catalogName = null;
-    String procName;
-    switch (path.size()) {
-      case 1:
-        procName = path.get(0);
-        break;
-      case 2:
-        checkSystemNamespace(path.get(0));
-        procName = path.get(1);
-        break;
-      case 3:
-        catalogName = path.get(0);
-        checkSystemNamespace(path.get(1));
-        procName = path.get(2);
-        break;
-      default:
-        throw invalidProcedureNameException();
-    }
+    call(context);
+  }
 
-    Catalog catalog = resolveCatalog(context, catalogName, procName);
+  /** Runs the procedure and returns its output schema and rows. */
+  public Pair<Schema, List<Row>> call(CalcitePrepare.Context context) {
+    // [catalog_name.][namespace.]procedure_name
+    List<String> path = procedureName.names;
+    if (path.size() > 3) {
+      throw invalidProcedureNameException();
+    }
+    String procName = path.get(path.size() - 1);
+    @Nullable String namespace = path.size() >= 2 ? path.get(path.size() - 2) : null;
+    @Nullable String catalogName = path.size() == 3 ? path.get(0) : null;
+
+    CatalogManagerSchema catalogManagerSchema = catalogManagerSchema(context, procName);
+    Catalog catalog = resolveCatalog(catalogManagerSchema, catalogName);
 
     // Procedure resolution is case-insensitive
     String lookupName = procName.toLowerCase(Locale.ROOT);
-    @Nullable Procedure procedure = catalog.loadProcedure(lookupName);
+    @Nullable Procedure procedure = catalog.loadProcedure(namespace, lookupName);
     if (procedure == null) {
       throw SqlUtil.newContextException(
           procedureName.getParserPosition(),
           RESOURCE.internal(
               String.format(
                   "Procedure '%s' not found in catalog '%s' (type '%s').",
-                  lookupName, catalog.name(), catalog.type())));
+                  namespace == null ? lookupName : namespace + "." + lookupName,
+                  catalog.name(),
+                  catalog.type())));
     }
 
-    procedure.execute(bindArguments(procedure));
+    List<Row> rows =
+        procedure.execute(bindArguments(procedure), catalogManagerSchema.pipelineOptions());
+    Schema outputSchema = procedure.outputSchema();
+    for (Row row : rows) {
+      checkState(
+          row.getSchema().equals(outputSchema),
+          "Procedure '%s' returned a row that doesn't match its output schema. "
+              + "Expected %s, but got %s.",
+          procedure.name(),
+          outputSchema,
+          row.getSchema());
+    }
+    return Pair.of(outputSchema, rows);
   }
 
-  /** Resolves the target {@link Catalog}, defaulting to the currently active one. */
-  private Catalog resolveCatalog(
-      CalcitePrepare.Context context, @Nullable String catalogName, String procName) {
+  private CatalogManagerSchema catalogManagerSchema(
+      CalcitePrepare.Context context, String procName) {
     final Pair<CalciteSchema, String> pair =
         SqlDdlNodes.schema(
             context, true, new SqlIdentifier(procName, procedureName.getParserPosition()));
@@ -157,8 +179,12 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
               "Attempting to execute 'CALL' with unexpected Calcite Schema of type "
                   + schema.getClass()));
     }
-    CatalogManagerSchema catalogManagerSchema = (CatalogManagerSchema) schema;
+    return (CatalogManagerSchema) schema;
+  }
 
+  /** Resolves the target {@link Catalog}, defaulting to the currently active one. */
+  private Catalog resolveCatalog(
+      CatalogManagerSchema catalogManagerSchema, @Nullable String catalogName) {
     if (catalogName == null) {
       return catalogManagerSchema.getCurrentCatalogSchema().getCatalog();
     }
@@ -172,19 +198,13 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
         RESOURCE.internal(String.format("Catalog '%s' not found.", catalogName)));
   }
 
-  private void checkSystemNamespace(String namespace) {
-    if (!namespace.equalsIgnoreCase(SYSTEM_NAMESPACE)) {
-      throw invalidProcedureNameException();
-    }
-  }
-
   private RuntimeException invalidProcedureNameException() {
     return SqlUtil.newContextException(
         procedureName.getParserPosition(),
         RESOURCE.internal(
             String.format(
                 "Invalid procedure name '%s': expected 'procedure_name', "
-                    + "'system.procedure_name', or 'catalog.system.procedure_name'.",
+                    + "'namespace.procedure_name', or 'catalog.namespace.procedure_name'.",
                 String.join(".", procedureName.names))));
   }
 
@@ -212,9 +232,13 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
         SqlCall assignment = (SqlCall) arg;
         SqlNode value = assignment.operand(0);
         SqlIdentifier nameId = assignment.operand(1);
-        // Parameter names resolve case-insensitively; parameters are declared in lower_snake_case.
-        String name = nameId.getSimple().toLowerCase(Locale.ROOT);
-        if (!parameters.hasField(name)) {
+        // Argument names match parameter names in any case.
+        String name =
+            parameters.getFieldNames().stream()
+                .filter(nameId.getSimple()::equalsIgnoreCase)
+                .findFirst()
+                .orElse(null);
+        if (name == null) {
           throw SqlUtil.newContextException(
               nameId.getParserPosition(),
               RESOURCE.internal(
@@ -256,16 +280,18 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
         }
         continue;
       }
-      @Nullable Object value = convertLiteral(procName, field, valueNode);
-      if (value == null && !field.getType().getNullable()) {
-        throw SqlUtil.newContextException(
-            valueNode.getParserPosition(),
-            RESOURCE.internal(
-                String.format(
-                    "Argument '%s' of procedure '%s' is required and cannot be NULL.",
-                    field.getName(), procName)));
+      if (isNullLiteral(valueNode)) {
+        if (!field.getType().getNullable()) {
+          throw SqlUtil.newContextException(
+              valueNode.getParserPosition(),
+              RESOURCE.internal(
+                  String.format(
+                      "Argument '%s' of procedure '%s' is required and cannot be NULL.",
+                      field.getName(), procName)));
+        }
+        continue;
       }
-      values[i] = value;
+      values[i] = convertArgument(procName, field.getName(), field.getType(), valueNode);
     }
     if (!missingRequired.isEmpty()) {
       throw SqlUtil.newContextException(
@@ -279,84 +305,203 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
     return Row.withSchema(parameters).addValues(Arrays.asList(values)).build();
   }
 
-  /** Converts a literal argument node to a Java value of the parameter's declared type. */
-  private @Nullable Object convertLiteral(String procName, Schema.Field field, SqlNode node) {
+  /** Whether the node is {@code NULL}, or {@code UNKNOWN} (the NULL boolean). */
+  private static boolean isNullLiteral(SqlNode node) {
+    return node instanceof SqlLiteral && ((SqlLiteral) node).getValue() == null;
+  }
+
+  /** Converts a non-NULL argument to a Java value of the parameter's declared type. */
+  private Object convertArgument(String procName, String argName, FieldType type, SqlNode node) {
+    switch (type.getTypeName()) {
+      case ARRAY:
+      case ITERABLE:
+        {
+          FieldType elementType = checkStateNotNull(type.getCollectionElementType());
+          List<@Nullable Object> elements = new ArrayList<>();
+          for (SqlNode element :
+              constructorOperands(procName, argName, type, node, SqlKind.ARRAY_VALUE_CONSTRUCTOR)) {
+            elements.add(convertElement(procName, argName, elementType, element));
+          }
+          return elements;
+        }
+      case MAP:
+        {
+          List<SqlNode> entries =
+              constructorOperands(procName, argName, type, node, SqlKind.MAP_VALUE_CONSTRUCTOR);
+          if (entries.size() % 2 != 0) {
+            throw SqlUtil.newContextException(
+                node.getParserPosition(),
+                RESOURCE.internal(
+                    String.format(
+                        "Argument '%s' of procedure '%s' expects a MAP with a value for every key.",
+                        argName, procName)));
+          }
+          FieldType keyType = checkStateNotNull(type.getMapKeyType());
+          FieldType valueType = checkStateNotNull(type.getMapValueType());
+          Map<@Nullable Object, @Nullable Object> map = new LinkedHashMap<>();
+          for (int i = 0; i < entries.size(); i += 2) {
+            map.put(
+                convertElement(procName, argName, keyType, entries.get(i)),
+                convertElement(procName, argName, valueType, entries.get(i + 1)));
+          }
+          return map;
+        }
+      case ROW:
+        {
+          Schema rowSchema = checkStateNotNull(type.getRowSchema());
+          List<SqlNode> fields = constructorOperands(procName, argName, type, node, SqlKind.ROW);
+          if (fields.size() != rowSchema.getFieldCount()) {
+            throw SqlUtil.newContextException(
+                node.getParserPosition(),
+                RESOURCE.internal(
+                    String.format(
+                        "Argument '%s' of procedure '%s' expects a row with %s fields, but got %s.",
+                        argName, procName, rowSchema.getFieldCount(), fields.size())));
+          }
+          List<@Nullable Object> fieldValues = new ArrayList<>();
+          for (int i = 0; i < fields.size(); i++) {
+            fieldValues.add(
+                convertElement(procName, argName, rowSchema.getField(i).getType(), fields.get(i)));
+          }
+          return Row.withSchema(rowSchema).addValues(fieldValues).build();
+        }
+      default:
+        return convertLiteral(procName, argName, type, node);
+    }
+  }
+
+  /** Converts a value nested in an ARRAY, MAP, or ROW argument, which may be NULL. */
+  private @Nullable Object convertElement(
+      String procName, String argName, FieldType type, SqlNode node) {
+    if (isNullLiteral(node)) {
+      if (!type.getNullable()) {
+        throw SqlUtil.newContextException(
+            node.getParserPosition(),
+            RESOURCE.internal(
+                String.format(
+                    "Argument '%s' of procedure '%s' cannot contain NULL values.",
+                    argName, procName)));
+      }
+      return null;
+    }
+    return convertArgument(procName, argName, type, node);
+  }
+
+  /** Returns the operands of an {@code ARRAY[...]}, {@code MAP[...]}, or {@code ROW(...)}. */
+  private List<SqlNode> constructorOperands(
+      String procName, String argName, FieldType type, SqlNode node, SqlKind constructor) {
+    if (node.getKind() != constructor) {
+      throw typeMismatchException(procName, argName, type, node);
+    }
+    return ((SqlCall) node).getOperandList();
+  }
+
+  /** Converts a literal argument to a Java value of the parameter's declared type. */
+  private Object convertLiteral(String procName, String argName, FieldType type, SqlNode node) {
     if (!(node instanceof SqlLiteral)) {
       throw SqlUtil.newContextException(
           node.getParserPosition(),
           RESOURCE.internal(
               String.format(
-                  "Argument '%s' of procedure '%s' must be a literal value.",
-                  field.getName(), procName)));
+                  "Argument '%s' of procedure '%s' must be a literal value.", argName, procName)));
     }
     SqlLiteral literal = (SqlLiteral) node;
-    if (literal.getTypeName() == SqlTypeName.NULL) {
-      return null;
-    }
-
-    Schema.TypeName typeName = field.getType().getTypeName();
     try {
-      switch (typeName) {
+      switch (type.getTypeName()) {
         case STRING:
-          checkLiteralType(procName, field, literal, literal.getTypeName() == SqlTypeName.CHAR);
+          checkLiteralType(
+              procName, argName, type, literal, literal.getTypeName() == SqlTypeName.CHAR);
           return literal.getValueAs(String.class);
         case BOOLEAN:
-          checkLiteralType(procName, field, literal, literal.getTypeName() == SqlTypeName.BOOLEAN);
+          checkLiteralType(
+              procName, argName, type, literal, literal.getTypeName() == SqlTypeName.BOOLEAN);
           return literal.getValueAs(Boolean.class);
         case BYTE:
-          return exactNumeric(procName, field, literal).byteValueExact();
+          return exactNumeric(procName, argName, type, literal).byteValueExact();
         case INT16:
-          return exactNumeric(procName, field, literal).shortValueExact();
+          return exactNumeric(procName, argName, type, literal).shortValueExact();
         case INT32:
-          return exactNumeric(procName, field, literal).intValueExact();
+          return exactNumeric(procName, argName, type, literal).intValueExact();
         case INT64:
-          return exactNumeric(procName, field, literal).longValueExact();
+          return exactNumeric(procName, argName, type, literal).longValueExact();
         case FLOAT:
-          checkLiteralType(procName, field, literal, literal instanceof SqlNumericLiteral);
+          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
           return literal.getValueAs(BigDecimal.class).floatValue();
         case DOUBLE:
-          checkLiteralType(procName, field, literal, literal instanceof SqlNumericLiteral);
+          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
           return literal.getValueAs(BigDecimal.class).doubleValue();
         case DECIMAL:
-          checkLiteralType(procName, field, literal, literal instanceof SqlNumericLiteral);
+          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
           return literal.getValueAs(BigDecimal.class);
+        case DATETIME:
+          return new Instant(
+              dateTimeLiteral(procName, argName, type, literal, SqlTypeName.TIMESTAMP)
+                  .getValueAs(TimestampString.class)
+                  .getMillisSinceEpoch());
+        case LOGICAL_TYPE:
+          if (SqlTypes.DATE
+              .getIdentifier()
+              .equals(checkStateNotNull(type.getLogicalType()).getIdentifier())) {
+            return LocalDate.ofEpochDay(
+                dateTimeLiteral(procName, argName, type, literal, SqlTypeName.DATE)
+                    .getValueAs(DateString.class)
+                    .getDaysSinceEpoch());
+          }
+          break;
         default:
-          throw SqlUtil.newContextException(
-              node.getParserPosition(),
-              RESOURCE.internal(
-                  String.format(
-                      "Parameter '%s' of procedure '%s' has type %s, which is not yet supported "
-                          + "for CALL arguments.",
-                      field.getName(), procName, typeName)));
+          break;
       }
     } catch (ArithmeticException e) {
-      throw typeMismatchException(procName, field, literal);
+      throw typeMismatchException(procName, argName, type, literal);
     }
+    throw SqlUtil.newContextException(
+        node.getParserPosition(),
+        RESOURCE.internal(
+            String.format(
+                "Parameter '%s' of procedure '%s' has type %s, which is not yet supported "
+                    + "for CALL arguments.",
+                argName, procName, type.getTypeName())));
   }
 
-  private BigDecimal exactNumeric(String procName, Schema.Field field, SqlLiteral literal) {
+  /**
+   * Returns a typed DATE or TIMESTAMP literal. The parser leaves these untyped until validation,
+   * which CALL statements don't go through.
+   */
+  private SqlLiteral dateTimeLiteral(
+      String procName, String argName, FieldType type, SqlLiteral literal, SqlTypeName typeName) {
+    if (literal instanceof SqlUnknownLiteral
+        && ((SqlUnknownLiteral) literal).tag.equalsIgnoreCase(typeName.getName())) {
+      return ((SqlUnknownLiteral) literal).resolve(typeName);
+    }
+    checkLiteralType(procName, argName, type, literal, literal.getTypeName() == typeName);
+    return literal;
+  }
+
+  private BigDecimal exactNumeric(
+      String procName, String argName, FieldType type, SqlLiteral literal) {
     checkLiteralType(
         procName,
-        field,
+        argName,
+        type,
         literal,
         literal instanceof SqlNumericLiteral && ((SqlNumericLiteral) literal).isExact());
     return literal.getValueAs(BigDecimal.class);
   }
 
   private void checkLiteralType(
-      String procName, Schema.Field field, SqlLiteral literal, boolean typeMatches) {
+      String procName, String argName, FieldType type, SqlLiteral literal, boolean typeMatches) {
     if (!typeMatches) {
-      throw typeMismatchException(procName, field, literal);
+      throw typeMismatchException(procName, argName, type, literal);
     }
   }
 
   private RuntimeException typeMismatchException(
-      String procName, Schema.Field field, SqlLiteral literal) {
+      String procName, String argName, FieldType type, SqlNode node) {
     return SqlUtil.newContextException(
-        literal.getParserPosition(),
+        node.getParserPosition(),
         RESOURCE.internal(
             String.format(
                 "Argument '%s' of procedure '%s' expects type %s, but got: %s",
-                field.getName(), procName, field.getType().getTypeName(), literal)));
+                argName, procName, CalciteUtils.toSqlTypeName(type), node)));
   }
 }

@@ -914,10 +914,11 @@ Schema.FieldType SimpleType() :
 }
 
 /**
- * CALL ( catalog_name '.' )? ( 'system' '.' )? procedure_name
+ * CALL ( catalog_name '.' )? ( namespace '.' )? procedure_name
  *   '(' ( arg ( ',' arg )* )? ')'
  *
- * where arg := literal | param_name '=>' literal
+ * where arg := ( param_name '=>' )? value, and a value is a literal or an
+ * ARRAY[...], MAP[...] or ROW(...) of values
  */
 SqlCall SqlCallProcedure(Span s) :
 {
@@ -931,18 +932,64 @@ SqlCall SqlCallProcedure(Span s) :
     procedureName = CompoundIdentifier()
     <LPAREN>
     [
-        AddArg0(args, ExprContext.ACCEPT_NONCURSOR)
-        (
-            <COMMA> {
-                checkNonQueryExpression(ExprContext.ACCEPT_NONCURSOR);
-            }
-            AddArg(args, ExprContext.ACCEPT_NONCURSOR)
-        )*
+        LOOKAHEAD({ getToken(1).kind != RPAREN })
+        CallProcedureArg(args)
+        // A comma always starts another argument, so don't look past it.
+        ( LOOKAHEAD(1) <COMMA> CallProcedureArg(args) )*
     ]
     <RPAREN>
     {
         return new SqlCallProcedure(s.end(this), procedureName, args);
     }
+}
+
+/**
+ * A CALL argument: ( param_name '=>' )? expression
+ */
+void CallProcedureArg(List<SqlNode> list) :
+{
+    SqlIdentifier name = null;
+    SqlNode e;
+}
+{
+    [
+        LOOKAHEAD({ getToken(2).kind == NAMED_ARGUMENT_ASSIGNMENT })
+        name = CallProcedureArgName()
+        <NAMED_ARGUMENT_ASSIGNMENT>
+    ]
+    e = Expression(ExprContext.ACCEPT_NON_QUERY)
+    {
+        if (name != null) {
+            e = SqlStdOperatorTable.ARGUMENT_ASSIGNMENT.createCall(
+                Span.of(name, e).pos(), e, name);
+        }
+        list.add(e);
+    }
+}
+
+/**
+ * The name of a named CALL argument. Unlike a function argument's name, it may
+ * be a reserved word, since Iceberg's procedures use names like TABLE and WHERE.
+ */
+SqlIdentifier CallProcedureArgName() :
+{
+    final SqlIdentifier name;
+}
+{
+    (
+        LOOKAHEAD(1) name = SimpleIdentifier()
+    |
+        LOOKAHEAD({ Character.isLetter(getToken(1).image.charAt(0)) })
+        name = ReservedWordAsIdentifier()
+    )
+    {
+        return name;
+    }
+}
+
+JAVACODE SqlIdentifier ReservedWordAsIdentifier() {
+    getNextToken();
+    return new SqlIdentifier(token.image, getPos());
 }
 
 SqlSetOptionBeam SqlSetOptionBeam(Span s, String scope) :

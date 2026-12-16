@@ -524,7 +524,8 @@ public class BeamEnumerableConverter extends ConverterImpl implements Enumerable
     }
   }
 
-  private static Object[] rowToAvatica(Row row) {
+  /** Converts a {@link Row} to the column values of a JDBC result set row. */
+  public static Object[] rowToAvatica(Row row) {
     Schema schema = row.getSchema();
     Object[] convertedColumns = new Object[schema.getFields().size()];
     int i = 0;
