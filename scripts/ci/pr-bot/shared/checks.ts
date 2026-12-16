@@ -50,8 +50,14 @@ const EXCLUDED_CHECK_SUBSTRINGS = [
   "pr-signal",
   "postcommit",
   "loadtests",
+  "load_tests",
+  "load tests",
   "performancetests",
+  "performance_tests",
+  "performance tests",
   "stresstests",
+  "stress_tests",
+  "stress tests",
 ];
 
 // Deterministic lint, format, license, and workflow checks should not be
@@ -94,15 +100,20 @@ export function compareCheckRunsNewestFirst(
     return aCompleted ? 1 : -1;
   }
 
-  const aTime = aCompleted
-    ? parseTimeMs(a.completionTime) || parseTimeMs(a.startedAt)
-    : parseTimeMs(a.startedAt);
-  const bTime = bCompleted
-    ? parseTimeMs(b.completionTime) || parseTimeMs(b.startedAt)
-    : parseTimeMs(b.startedAt);
+  if ((a.id || 0) > 0 && (b.id || 0) > 0 && a.id !== b.id) {
+    return b.id - a.id;
+  }
 
-  if (aTime !== bTime) {
-    return bTime - aTime;
+  const aStart = parseTimeMs(a.startedAt);
+  const bStart = parseTimeMs(b.startedAt);
+  if (aStart !== bStart) {
+    return bStart - aStart;
+  }
+
+  const aComplete = parseTimeMs(a.completionTime);
+  const bComplete = parseTimeMs(b.completionTime);
+  if (aComplete !== bComplete) {
+    return bComplete - aComplete;
   }
   return (b.id || 0) - (a.id || 0);
 }

@@ -24,6 +24,7 @@ const {
   getPrPriorityTier,
   hasAuthorReviewAttestation,
   hasAutomatedReviewBeenPosted,
+  needsProcessed,
   processOpenPulls,
   processPull,
   sortPullsByPriority,
@@ -120,6 +121,11 @@ describe("processNewPrs gating", function () {
           user: { login: "github-actions[bot]" },
           commit_id: "newsha",
           body: "Unrelated bot workflow review",
+        },
+        {
+          user: { login: "gemini-code-assist[bot]" },
+          commit_id: "newsha",
+          body: "Marketplace app review",
         },
         {
           user: { login: "github-actions[bot]" },
@@ -619,6 +625,87 @@ describe("processNewPrs gating", function () {
     });
 
     assert.deepEqual(committerChecks, []);
+  });
+
+  it("persists cleared gate flags before early return and ignores bot-only requested_reviewers", async function () {
+    const stateClient = new FakeStateClient({
+      305: {
+        commentedAboutMissingAttestation: true,
+        commentedAboutAutomatedReview: true,
+      },
+    });
+    const requested: string[][] = [];
+    const pull = makePull({
+      number: 305,
+      labels: [{ name: "Python" }],
+      requested_reviewers: [{ login: "gemini-code-assist[bot]", type: "Bot" }],
+    });
+
+    // Gate 1 clears commentedAboutMissingAttestation and persists even though Gate 2 returns early.
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+    assert.equal(
+      (await stateClient.getPrState(305)).commentedAboutMissingAttestation,
+      false
+    );
+    assert.equal(
+      (await stateClient.getPrState(305)).commentedAboutAutomatedReview,
+      true
+    );
+
+    // Gate 2 clears commentedAboutAutomatedReview and persists even though CI checks are still in_progress.
+    pull.labels.push({ name: "ready-for-human" });
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+    assert.equal(
+      (await stateClient.getPrState(305)).commentedAboutAutomatedReview,
+      false
+    );
+    assert.deepEqual(requested, []);
+
+    // Once CI succeeds, bot-only requested_reviewers must not block human reviewer assignment.
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+    assert.equal(requested.length, 1);
+  });
+
+  it("keeps 20-minute LabelPrs grace period when ready-for-human is the only label", function () {
+    const recentPull = makePull({
+      number: 306,
+      created_at: new Date(NOW - 5 * 60000).toISOString(),
+      labels: [{ name: "ready-for-human" }],
+    });
+    assert.equal(needsProcessed(recentPull, new Pr({}), NOW), false);
+
+    recentPull.labels.push({ name: "Python" });
+    assert.equal(needsProcessed(recentPull, new Pr({}), NOW), true);
   });
 });
 

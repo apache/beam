@@ -47,10 +47,10 @@ import { RateLimitConfig } from "./shared/reviewerConfig";
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
   /^\s*-\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
 
-const AUTOMATED_REVIEW_BOTS = new Set([
-  "github-actions[bot]",
-  "gemini-code-assist[bot]",
-]);
+// Only the repo-managed Gemini Enterprise Code Review workflow (`github-actions[bot]`)
+// manages the `ready-for-human` label; exclude `gemini-code-assist[bot]` so it cannot
+// trigger premature `awaitingAutomatedReview` notices while the workflow is still running.
+const AUTOMATED_REVIEW_BOTS = new Set(["github-actions[bot]"]);
 
 export interface ProcessPullDeps {
   githubClient?: any;
@@ -254,10 +254,12 @@ export function needsProcessed(
   // Wait 20 minutes before processing unlabeled PRs so the LabelPrs workflow
   // has time to apply path-based labels before falling back to no-matching-label.
   let timeCutoff = new Date(nowMs - 20 * 60000);
-  if (
-    (!pull.labels || pull.labels.length === 0) &&
-    new Date(pull.created_at) > timeCutoff
-  ) {
+  const hasNonGateLabel = (pull.labels || []).some(
+    (l: any) =>
+      (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+      READY_FOR_HUMAN_LABEL.toLowerCase()
+  );
+  if (!hasNonGateLabel && new Date(pull.created_at) > timeCutoff) {
     console.log(
       `Skipping PR ${pull.number} because it was created less than 20 minutes ago`
     );

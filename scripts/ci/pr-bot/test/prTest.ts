@@ -55,4 +55,27 @@ describe("Pr", function () {
       assert.equal(testPr.reviewersAssignedAt, timestamp);
     });
   });
+
+  describe("gating and auto-retry fields", function () {
+    it("should default gating flags and autoRetriedRuns cleanly", function () {
+      const testPr = new Pr({});
+      assert.equal(testPr.commentedAboutMissingAttestation, false);
+      assert.equal(testPr.commentedAboutAutomatedReview, false);
+      assert.deepEqual(testPr.autoRetriedRuns, {});
+    });
+
+    it("should deserialize gating flags and copy autoRetriedRuns without aliasing", function () {
+      const sourceRetries = { "sha1:100": 1 };
+      const testPr = new Pr({
+        commentedAboutMissingAttestation: true,
+        commentedAboutAutomatedReview: true,
+        autoRetriedRuns: sourceRetries,
+      });
+      assert.equal(testPr.commentedAboutMissingAttestation, true);
+      assert.equal(testPr.commentedAboutAutomatedReview, true);
+      assert.deepEqual(testPr.autoRetriedRuns, { "sha1:100": 1 });
+      testPr.autoRetriedRuns["sha1:200"] = 1;
+      assert.deepEqual(sourceRetries, { "sha1:100": 1 });
+    });
+  });
 });
