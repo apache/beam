@@ -280,7 +280,10 @@ public abstract class SerializableTableSpec implements Serializable {
         if (local == null) {
           KV<String, @Nullable List<String>> key =
               KV.of(getFileIoJson(), getStorageCredentialJsons());
-          SharedFileIO shared = acquireSharedFileIO(key, conf);
+          // The FileIO JSON may have secret placeholders (see fromTable). Resolve them before
+          // taking the SHARED_FILE_IOS lock, since fetching a secret can call a secret manager.
+          String resolvedFileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
+          SharedFileIO shared = acquireSharedFileIO(key, resolvedFileIoJson, conf);
           CLEANER.register(this, () -> release(key, shared));
           cachedFileIO = local = shared.fileIO;
         }
@@ -293,11 +296,13 @@ public abstract class SerializableTableSpec implements Serializable {
   }
 
   private SharedFileIO acquireSharedFileIO(
-      KV<String, @Nullable List<String>> key, @Nullable Configuration conf) {
+      KV<String, @Nullable List<String>> key,
+      String resolvedFileIoJson,
+      @Nullable Configuration conf) {
     synchronized (SHARED_FILE_IOS) {
       SharedFileIO shared = SHARED_FILE_IOS.get(key);
       if (shared == null) {
-        shared = new SharedFileIO(newFileIO(conf));
+        shared = new SharedFileIO(newFileIO(resolvedFileIoJson, conf));
         SHARED_FILE_IOS.put(key, shared);
       }
       shared.specs++;
@@ -305,10 +310,7 @@ public abstract class SerializableTableSpec implements Serializable {
     }
   }
 
-  private FileIO newFileIO(@Nullable Configuration conf) {
-    // The FileIO JSON may have secret placeholders (see fromTable), resolved only here. Each secret
-    // is fetched once per JVM.
-    String fileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
+  private FileIO newFileIO(String fileIoJson, @Nullable Configuration conf) {
     FileIO fileIO =
         conf != null ? FileIOParser.fromJson(fileIoJson, conf) : FileIOParser.fromJson(fileIoJson);
     List<String> credentialJsons = getStorageCredentialJsons();

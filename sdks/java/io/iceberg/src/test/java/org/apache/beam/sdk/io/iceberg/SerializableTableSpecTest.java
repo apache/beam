@@ -48,6 +48,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.util.CoderUtils;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -364,6 +365,27 @@ public class SerializableTableSpecTest {
 
     // Without the catalog config, the FileIO JSON has the resolved value.
     assertTrue(SerializableTableSpec.fromTable(table).getFileIoJson().contains("SPEC-TOKEN"));
+  }
+
+  @Test
+  public void testFileIOFetchesEachSecretOnce() throws Exception {
+    String secret = "spec-fetch-once-" + System.nanoTime();
+    InMemoryFileIO fileIO = new InMemoryFileIO();
+    fileIO.initialize(
+        ImmutableMap.of("custom.token", "${type:CountingTestSecret;secret:" + secret + "}"));
+    Table table =
+        catalog.createTable(TableIdentifier.of("default", "fetch_once"), TestFixtures.SCHEMA);
+    SerializableTableSpec spec =
+        SerializableTableSpec.fromTable(table).toBuilder()
+            .setFileIoJson(FileIOParser.toJson(fileIO))
+            .build();
+
+    // Each side input update decodes new copies of the spec, and each copy resolves its FileIO.
+    for (int i = 0; i < 3; i++) {
+      SerializableTableSpec decoded = CoderUtils.clone(SerializableTableSpec.getCoder(), spec);
+      assertEquals(secret, decoded.getFileIO(new Configuration()).properties().get("custom.token"));
+    }
+    assertEquals(1, TestSecretRegistrar.fetches(secret));
   }
 
   @Test

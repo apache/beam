@@ -24,6 +24,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableMap;
+import java.util.HashMap;
 import java.util.Map;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
@@ -121,7 +122,7 @@ public class CatalogSecretsTest {
     assertTrue(resolvedJson.contains("tok"));
 
     String restoredJson =
-        CatalogSecrets.restorePlaceholdersInFileIoJson(resolvedJson, raw, resolved);
+        CatalogSecrets.restorePlaceholdersInFileIoJson(resolvedJson, raw, () -> resolved);
     assertFalse(restoredJson.contains("\"tok\""));
     assertEquals(raw, FileIOParser.fromJson(restoredJson).properties());
 
@@ -135,9 +136,36 @@ public class CatalogSecretsTest {
     fileIO.initialize(ImmutableMap.of("other", "value"));
     String json = FileIOParser.toJson(fileIO);
     assertSame(json, CatalogSecrets.resolveFileIoJson(json));
+    // Without placeholders in the raw properties, the resolved properties are not computed.
     assertSame(
         json,
         CatalogSecrets.restorePlaceholdersInFileIoJson(
-            json, ImmutableMap.of("other", "value"), ImmutableMap.of("other", "value")));
+            json,
+            ImmutableMap.of("other", "value"),
+            () -> {
+              throw new AssertionError("resolved properties should not be computed");
+            }));
+  }
+
+  @Test
+  public void testRestorePlaceholdersWithNullValues() {
+    Map<String, String> raw = new HashMap<>();
+    raw.put("token", TOKEN);
+    raw.put("empty", null);
+    Map<String, String> properties = new HashMap<>();
+    properties.put("token", null);
+    properties.put("empty", null);
+    // A null value, or a key without a resolved value, is never replaced.
+    assertSame(
+        properties,
+        CatalogSecrets.restorePlaceholders(properties, raw, ImmutableMap.of("token", "tok")));
+    assertSame(properties, CatalogSecrets.restorePlaceholders(properties, raw, ImmutableMap.of()));
+  }
+
+  @Test
+  public void testHasPlaceholders() {
+    assertFalse(CatalogSecrets.hasPlaceholders(null));
+    assertFalse(CatalogSecrets.hasPlaceholders(ImmutableMap.of("uri", "https://example.com")));
+    assertTrue(CatalogSecrets.hasPlaceholders(ImmutableMap.of("token", TOKEN)));
   }
 }

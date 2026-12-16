@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 import org.apache.beam.sdk.util.Secret;
 import org.apache.iceberg.util.JsonUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -82,7 +83,10 @@ class CatalogSecrets {
       String key = entry.getKey();
       String raw = rawProperties.get(key);
       String resolved = resolvedProperties.get(key);
-      if (raw != null && !raw.equals(resolved) && entry.getValue().equals(resolved)) {
+      if (raw != null
+          && resolved != null
+          && !raw.equals(resolved)
+          && resolved.equals(entry.getValue())) {
         restored.put(key, raw);
         changed = true;
       }
@@ -92,22 +96,25 @@ class CatalogSecrets {
 
   /**
    * Applies {@link #restorePlaceholders} to the properties of {@link
-   * org.apache.iceberg.io.FileIOParser} JSON.
+   * org.apache.iceberg.io.FileIOParser} JSON. {@code resolvedProperties} is only called if a value
+   * of {@code rawProperties} may have a secret placeholder.
    */
   static String restorePlaceholdersInFileIoJson(
       String fileIoJson,
       @Nullable Map<String, String> rawProperties,
-      Map<String, String> resolvedProperties) {
-    if (rawProperties == null || rawProperties.isEmpty()) {
-      return fileIoJson;
-    }
-    // Skip parsing the JSON if no catalog property has a secret placeholder.
-    if (rawProperties.values().stream().noneMatch(v -> v != null && v.contains("${"))) {
+      Supplier<Map<String, String>> resolvedProperties) {
+    if (!hasPlaceholders(rawProperties)) {
       return fileIoJson;
     }
     Map<String, String> raw = rawProperties;
     return transformFileIoProperties(
-        fileIoJson, props -> restorePlaceholders(props, raw, resolvedProperties));
+        fileIoJson, props -> restorePlaceholders(props, raw, resolvedProperties.get()));
+  }
+
+  /** Whether any value may have a secret placeholder, i.e. contains a dollar sign and a brace. */
+  static boolean hasPlaceholders(@Nullable Map<String, String> properties) {
+    return properties != null
+        && properties.values().stream().anyMatch(v -> v != null && v.contains("${"));
   }
 
   /**

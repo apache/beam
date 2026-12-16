@@ -90,7 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
-* (Java) IcebergIO (including Managed `ICEBERG`, `ICEBERG_CDC` and `ICEBERG_ADD_FILES`, YAML and Python) resolves secret placeholders such as `${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest}` in `catalog_properties` and `config_properties` only when the catalog is created, so secrets like REST catalog tokens, JDBC catalog passwords and storage keys are not stored in the pipeline ([#42255](https://github.com/apache/beam/pull/42255)).
+* (Java) IcebergIO (including Managed `ICEBERG`, `ICEBERG_CDC` and `ICEBERG_ADD_FILES`, YAML and Python) resolves secret placeholders such as `${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest}` in `catalog_properties` and `config_properties` only when a catalog, `FileIO` or Hadoop configuration is created, so secrets like REST catalog tokens, JDBC catalog passwords and storage keys are not stored in the pipeline ([#42255](https://github.com/apache/beam/pull/42255)).
 
 ## Improvements
 

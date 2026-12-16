@@ -72,7 +72,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
   static final String SECRET_PLACEHOLDERS_DESCRIPTION =
       " Values can reference secrets with placeholders such as"
           + " ${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest},"
-          + " which are only resolved when the catalog is created.";
+          + " which are only resolved when a catalog, FileIO or Hadoop configuration is created.";
 
   private static final ConcurrentHashMap<IcebergCatalogConfig, Catalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
@@ -135,7 +135,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
    */
   String restoreSecretPlaceholdersInFileIoJson(String fileIoJson) {
     return CatalogSecrets.restorePlaceholdersInFileIoJson(
-        fileIoJson, getCatalogProperties(), getResolvedCatalogProperties());
+        fileIoJson, getCatalogProperties(), this::getResolvedCatalogProperties);
   }
 
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
