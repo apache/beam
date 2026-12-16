@@ -862,6 +862,26 @@ public class DeleteOrphanFilesTest {
             IllegalArgumentException.class,
             () -> transform.equalAuthorities(ImmutableMap.of("a,b", "x", "b", "y")));
     assertTrue(e.getMessage().contains("b is mapped to both"));
+    // Mappings that would not make the values equal fail when the option is set.
+    e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> transform.equalSchemes(ImmutableMap.of("s3", "s3a")));
+    assertTrue(e.getMessage(), e.getMessage().contains("Equal schemes"));
+    e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> transform.equalAuthorities(ImmutableMap.of("a", "b", "b", "c")));
+    assertTrue(e.getMessage(), e.getMessage().contains("Equal authorities"));
+    e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> transform.equalSchemes(ImmutableMap.of(" , ", "s3")));
+    assertTrue(e.getMessage(), e.getMessage().contains("must not be blank"));
+    // Mapping every equal value directly to one target is allowed.
+    transform
+        .equalSchemes(ImmutableMap.of("s3,s3a,s3n", "s3a"))
+        .equalAuthorities(ImmutableMap.of("a,b,c", "c"));
   }
 
   @Test

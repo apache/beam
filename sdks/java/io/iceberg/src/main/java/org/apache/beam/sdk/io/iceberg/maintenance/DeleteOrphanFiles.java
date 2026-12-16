@@ -281,32 +281,38 @@ public abstract class DeleteOrphanFiles
    * {@code s3}. A key may list several schemes separated by commas, as in Spark (for example {@code
    * "s3a,s3n" -> "s3"}). Replaces any schemes set before.
    *
-   * @throws IllegalArgumentException if a key or value is null, or if a scheme is mapped to two
-   *     different values
+   * <p>Each scheme is mapped only once, so every equal scheme must be mapped directly to the same
+   * final scheme: a scheme may not be mapped to a scheme that is itself mapped to another one,
+   * including through the defaults (for example, {@code "s3" -> "s3a"} would swap {@code s3} and
+   * {@code s3a}; map {@code "s3,s3a,s3n" -> "s3a"} instead). Unlike Spark, such mappings, and other
+   * invalid ones, are rejected rather than silently making the schemes differ.
+   *
+   * @throws IllegalArgumentException if a key or value is null or blank, if a scheme is mapped to
+   *     two different values, or if a scheme is mapped to a scheme that is itself mapped to another
    */
   public DeleteOrphanFiles equalSchemes(Map<String, String> equalSchemes) {
-    return toBuilder()
-        .setEqualSchemes(ImmutableMap.copyOf(validated(equalSchemes, "equalSchemes")))
-        .build();
+    checkArgumentNotNull(equalSchemes, "equalSchemes must not be null");
+    validate(equalSchemes, getEqualAuthorities());
+    return toBuilder().setEqualSchemes(ImmutableMap.copyOf(equalSchemes)).build();
   }
 
   /**
-   * Authorities to treat as equal, in the same form as {@link #equalSchemes}. Replaces any
-   * authorities set before.
+   * Authorities to treat as equal, in the same form and with the same rules as {@link
+   * #equalSchemes}, without defaults. Replaces any authorities set before.
    *
-   * @throws IllegalArgumentException if a key or value is null, or if an authority is mapped to two
-   *     different values
+   * @throws IllegalArgumentException if a key or value is null or blank, if an authority is mapped
+   *     to two different values, or if an authority is mapped to an authority that is itself mapped
+   *     to another
    */
   public DeleteOrphanFiles equalAuthorities(Map<String, String> equalAuthorities) {
-    return toBuilder()
-        .setEqualAuthorities(ImmutableMap.copyOf(validated(equalAuthorities, "equalAuthorities")))
-        .build();
+    checkArgumentNotNull(equalAuthorities, "equalAuthorities must not be null");
+    validate(getEqualSchemes(), equalAuthorities);
+    return toBuilder().setEqualAuthorities(ImmutableMap.copyOf(equalAuthorities)).build();
   }
 
-  private static Map<String, String> validated(Map<String, String> map, String name) {
-    checkArgumentNotNull(map, "%s must not be null", name);
-    OrphanLocationPolicy.flatten(map);
-    return map;
+  /** Validates the maps as the policy that {@link #expand} builds from them would. */
+  private void validate(Map<String, String> equalSchemes, Map<String, String> equalAuthorities) {
+    OrphanLocationPolicy.of(getPrefixMismatchMode(), equalSchemes, equalAuthorities);
   }
 
   /**
