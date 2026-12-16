@@ -20,8 +20,8 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.BIGQUERY_JOB_TEMPLATE;
 
 import com.google.api.services.bigquery.model.TableReference;
+import com.google.common.hash.Hashing;
 import java.util.Optional;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**

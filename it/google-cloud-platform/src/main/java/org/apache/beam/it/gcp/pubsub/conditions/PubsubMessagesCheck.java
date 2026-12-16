@@ -18,6 +18,7 @@
 package org.apache.beam.it.gcp.pubsub.conditions;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.MoreObjects;
 import com.google.pubsub.v1.PullResponse;
 import com.google.pubsub.v1.ReceivedMessage;
 import com.google.pubsub.v1.SubscriptionName;
@@ -25,7 +26,6 @@ import java.util.ArrayList;
 import java.util.List;
 import org.apache.beam.it.conditions.ConditionCheck;
 import org.apache.beam.it.gcp.pubsub.PubsubResourceManager;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** ConditionCheck to validate if Pub/Sub has received a certain amount of messages. */

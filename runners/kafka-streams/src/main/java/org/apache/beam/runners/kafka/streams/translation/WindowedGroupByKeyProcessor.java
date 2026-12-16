@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.kafka.streams.translation;
 
+import com.google.common.io.BaseEncoding;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -40,7 +41,6 @@ import org.apache.beam.sdk.util.construction.TriggerTranslation;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.apache.kafka.streams.processor.api.Processor;
 import org.apache.kafka.streams.processor.api.ProcessorContext;
 import org.apache.kafka.streams.processor.api.Record;
@@ -67,8 +67,8 @@ import org.slf4j.LoggerFactory;
  * in the stores — so a fresh one per record is correct, mirroring {@code
  * GroupAlsoByWindowViaWindowSetNewDoFn}.
  *
- * <p>This first version supports the default trigger and non-merging windows well; richer triggers,
- * processing-time timers and session (merging) windows build on the same machinery in a follow-up.
+ * <p>This first version supports the default trigger well, over both non-merging and session
+ * windows; richer triggers and processing-time timers build on the same machinery in a follow-up.
  */
 class WindowedGroupByKeyProcessor<K, V, W extends BoundedWindow>
     implements Processor<byte[], KStreamsPayload<?>, byte[], KStreamsPayload<?>> {

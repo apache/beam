@@ -82,7 +82,7 @@ abstract class StoragePayloadWithDeadline {
       Instant deadline = INSTANT_CODER.decode(inStream);
 
       StorageApiWritePayload payload =
-          StorageApiWritePayload.of(
+          StorageApiWritePayload.ofEncoded(
               innerPayload, timestamp, unknownFieldsPayload, failsafeTableRowPayload, schemaHash);
       return new AutoValue_StoragePayloadWithDeadline(payload, deadline);
     }

@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.options;
 
+import com.google.common.collect.Lists;
 import java.util.List;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
