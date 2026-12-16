@@ -385,6 +385,24 @@ class WindowTest(unittest.TestCase):
     self.assertEqual(u.start, Timestamp(10))
     self.assertEqual(u.end, Timestamp(40))
 
+  def test_interval_window_intersects(self):
+    w1 = IntervalWindow(10, 20)
+    w2 = IntervalWindow(15, 25)
+    w3 = IntervalWindow(30, 40)
+    adjacent = IntervalWindow(20, 30)
+    contained = IntervalWindow(12, 18)
+
+    self.assertTrue(w1.intersects(w1))
+    self.assertTrue(w1.intersects(w2))
+    self.assertTrue(w2.intersects(w1))
+    self.assertTrue(w1.intersects(contained))
+    self.assertTrue(contained.intersects(w1))
+
+    self.assertFalse(w1.intersects(w3))
+    self.assertFalse(w3.intersects(w1))
+    self.assertFalse(w1.intersects(adjacent))
+    self.assertFalse(adjacent.intersects(w1))
+
 
 class RunnerApiTest(unittest.TestCase):
   def test_windowfn_encoding(self):
