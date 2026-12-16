@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -32,7 +33,6 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.streaming.ComputationState;
@@ -59,32 +59,33 @@ import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudge
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 /**
- * End-to-end verification tests for unified GetWork budget replenishment across Active, Queued, and
- * In-Flight work in {@link StreamingDataflowWorker}.
+ * End-to-end verification tests for GetWork budget replenishment against active and queued work in
+ * {@link StreamingDataflowWorker}.
  */
 @RunWith(JUnit4.class)
 public class StreamingDataflowWorkerBudgetTest {
+  // Disables the Windmill health check timer, whose non-daemon thread would outlive the test.
+  private static final int NO_HEALTH_CHECKS = -1;
 
+  @Rule public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
+
+  /** Single-stream harness that records every budget the worker's distributor assigns to it. */
   private static class FakeStreamingWorkerHarness
       implements StreamingWorkerHarness, GetWorkBudgetSpender {
-    private final AtomicReference<GetWorkBudget> inFlightBudget;
-    private final List<GetWorkBudget> sentExtensions =
-        Collections.synchronizedList(new ArrayList<>());
+    private final List<GetWorkBudget> budgets = Collections.synchronizedList(new ArrayList<>());
     private final GetWorkBudgetDistributor distributor;
     private final GetWorkBudget totalGetWorkBudget;
 
-    FakeStreamingWorkerHarness(
-        GetWorkBudget initialInFlight,
-        GetWorkBudget totalGetWorkBudget,
-        StreamingDataflowWorker worker) {
-      this.inFlightBudget = new AtomicReference<>(initialInFlight);
+    FakeStreamingWorkerHarness(GetWorkBudget totalGetWorkBudget, StreamingDataflowWorker worker) {
       this.totalGetWorkBudget = totalGetWorkBudget;
       this.distributor = worker.createActiveWorkAwareBudgetDistributor();
     }
@@ -102,32 +103,7 @@ public class StreamingDataflowWorkerBudgetTest {
 
     @Override
     public void setBudget(long items, long bytes) {
-      GetWorkBudget current = inFlightBudget.get();
-      long diffItems = Math.max(0, items - current.items());
-      long diffBytes = Math.max(0, bytes - current.bytes());
-      // Mirrors GrpcDirectGetWorkStream.computeAndRecordBudgetExtension() hysteresis.
-      if (current.items() > diffItems / 2 && current.bytes() > diffBytes / 2) {
-        return;
-      }
-      if (diffItems > 0 || diffBytes > 0) {
-        GetWorkBudget extension =
-            GetWorkBudget.builder().setItems(diffItems).setBytes(diffBytes).build();
-        sentExtensions.add(extension);
-        inFlightBudget.set(current.apply(extension));
-      }
-    }
-
-    GetWorkBudget inFlightBudget() {
-      return inFlightBudget.get();
-    }
-
-    void recordWorkArrival(long items, long bytes) {
-      inFlightBudget.updateAndGet(
-          current ->
-              GetWorkBudget.builder()
-                  .setItems(Math.max(0, current.items() - items))
-                  .setBytes(Math.max(0, current.bytes() - bytes))
-                  .build());
+      budgets.add(GetWorkBudget.builder().setItems(items).setBytes(bytes).build());
     }
   }
 
@@ -151,6 +127,7 @@ public class StreamingDataflowWorkerBudgetTest {
     options.setStreaming(true);
     options.setEnableStreamingEngine(true);
     options.setIsWindmillServiceDirectPathEnabled(true);
+    options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
 
     MapTask mapTask =
         new MapTask()
@@ -177,37 +154,16 @@ public class StreamingDataflowWorkerBudgetTest {
         new FakeWindmillStubFactoryFactory(
             new FakeWindmillStubFactory(
                 () ->
-                    WindmillChannels.inProcessChannel("StreamingDataflowWorkerBudgetTestChannel"))),
+                    grpcCleanup.register(
+                        WindmillChannels.inProcessChannel(
+                            "StreamingDataflowWorkerBudgetTestChannel")))),
         memoryMonitor != null ? memoryMonitor : MemoryMonitor.fromOptions(options));
   }
 
   private static ExecutableWork createBlockingWork(
-      long token,
-      CountDownLatch latch,
-      ComputationState computationState,
-      StreamingDataflowWorker worker) {
-    Windmill.WorkItem workItem =
-        Windmill.WorkItem.newBuilder()
-            .setKey(ByteString.copyFromUtf8("key_" + token))
-            .setWorkToken(token)
-            .setShardingKey(token)
-            .setCacheToken(token)
-            .build();
-    Work work =
-        Work.create(
-            workItem,
-            (long) workItem.getSerializedSize(),
-            Watermarks.builder().setInputDataWatermark(Instant.EPOCH).build(),
-            Work.createProcessingContext(
-                "computation_1",
-                mock(GetDataClient.class),
-                ignored -> {},
-                mock(HeartbeatSender.class)),
-            /* drainMode= */ false,
-            Instant::now,
-            ImmutableList.of());
+      long token, CountDownLatch latch, ComputationState computationState) {
     return ExecutableWork.create(
-        work,
+        createWork("key_" + token, token, token),
         (w, handle) -> {
           try {
             latch.await(30, TimeUnit.SECONDS);
@@ -215,7 +171,6 @@ public class StreamingDataflowWorkerBudgetTest {
             Thread.currentThread().interrupt();
           } finally {
             computationState.completeWorkAndScheduleNextWorkForKey(w.getShardedKey(), w.id());
-            worker.refreshGetWorkBudget();
           }
         });
   }
@@ -239,10 +194,30 @@ public class StreamingDataflowWorkerBudgetTest {
         ImmutableList.of());
   }
 
-  private static void awaitElementsOutstanding(BoundedQueueExecutor executor, int expected)
-      throws InterruptedException {
-    long deadline = System.currentTimeMillis() + 5000;
-    while (executor.elementsOutstanding() > expected && System.currentTimeMillis() < deadline) {
+  private static long totalBytes(List<ExecutableWork> works) {
+    return works.stream().mapToLong(work -> work.work().getSerializedWorkItemSize()).sum();
+  }
+
+  /**
+   * Waits until exactly {@code remaining} is outstanding in the executor. Bytes are read without
+   * the executor lock and drop after elements, so both counters are checked.
+   */
+  private static void awaitOutstanding(
+      BoundedQueueExecutor executor, List<ExecutableWork> remaining) throws InterruptedException {
+    int expectedElements = remaining.size();
+    long expectedBytes = totalBytes(remaining);
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (executor.elementsOutstanding() != expectedElements
+        || executor.bytesOutstanding() != expectedBytes) {
+      if (System.nanoTime() - deadlineNanos > 0) {
+        fail(
+            String.format(
+                "Timed out waiting for %d elements and %d bytes outstanding, found %d and %d.",
+                expectedElements,
+                expectedBytes,
+                executor.elementsOutstanding(),
+                executor.bytesOutstanding()));
+      }
       Thread.sleep(5);
     }
   }
@@ -259,94 +234,80 @@ public class StreamingDataflowWorkerBudgetTest {
     ComputationState computationState =
         worker.getComputationStateCache().get("computation_1").get();
 
-    // Simulate 20 items arriving from Windmill on the GetWork stream.
-    // Before delivery, the stream holds 20 items of item budget and 100,000 bytes of byte budget.
     FakeStreamingWorkerHarness fakeHarness =
         new FakeStreamingWorkerHarness(
-            GetWorkBudget.builder().setItems(20).setBytes(100_000L).build(),
-            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(),
-            worker);
+            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(), worker);
     worker.setStreamingWorkerHarnessForTesting(fakeHarness);
 
-    // Deliver 20 items up to hardMax = 20.
-    // As each item arrives on the stream (consumeAssembledWorkItem), inFlightBudget decrements
-    // and tryActivateWork increments elementsOutstanding, keeping totalOutstanding = 20 items /
-    // 100,000 bytes.
     List<CountDownLatch> itemLatches = new ArrayList<>();
     List<ExecutableWork> admittedWorkItems = new ArrayList<>();
-    long totalAdmittedBytes = 0;
-    for (int i = 0; i < 20; i++) {
-      CountDownLatch latch = new CountDownLatch(1);
-      itemLatches.add(latch);
-      ExecutableWork work = createBlockingWork(i + 1L, latch, computationState, worker);
-      admittedWorkItems.add(work);
-      long itemBytes = work.work().getSerializedWorkItemSize();
-      totalAdmittedBytes += itemBytes;
-      fakeHarness.recordWorkArrival(1, itemBytes);
-      boolean admitted = computationState.tryActivateWork(work);
-      assertThat(admitted).isTrue();
-    }
+    try {
+      // Simulate 20 items arriving from Windmill, up to hardMax = 20.
+      for (int i = 0; i < 20; i++) {
+        CountDownLatch latch = new CountDownLatch(1);
+        itemLatches.add(latch);
+        ExecutableWork work = createBlockingWork(i + 1L, latch, computationState);
+        admittedWorkItems.add(work);
+        boolean admitted = computationState.tryActivateWork(work);
+        assertThat(admitted).isTrue();
+      }
 
-    // Verify all 20 items are in the executor (1 active thread + 19 queued = 20 outstanding)
-    // and inFlightBudget items is now 0 (while remaining unspent bytes remain in-flight on stream).
-    assertThat(executor.elementsOutstanding()).isEqualTo(20);
-    assertThat(fakeHarness.inFlightBudget().items()).isEqualTo(0);
-    assertThat(fakeHarness.inFlightBudget().bytes()).isEqualTo(100_000L - totalAdmittedBytes);
-    // Because totalOutstanding = 20 items (>= 5) and 100,000 bytes (>= 50,000) throughout arrival,
-    // zero extensions were sent.
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+      // Verify all 20 items are in the executor (1 active thread + 19 queued = 20 outstanding).
+      // The load is at or above the refill threshold (5), so a refresh clamps the stream.
+      assertThat(executor.elementsOutstanding()).isEqualTo(20);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // 21st item arrives when queue is at hardMax (20) -> must be dropped without blocking!
-    CountDownLatch droppedLatch = new CountDownLatch(1);
-    ExecutableWork droppedWork = createBlockingWork(21L, droppedLatch, computationState, worker);
-    boolean admittedAtHardMax = computationState.tryActivateWork(droppedWork);
+      // 21st item arrives when queue is at hardMax (20) -> must be dropped without blocking!
+      ExecutableWork droppedWork = createBlockingWork(21L, new CountDownLatch(1), computationState);
+      boolean admittedAtHardMax = computationState.tryActivateWork(droppedWork);
 
-    // 1. Must be rejected (dropped).
-    assertThat(admittedAtHardMax).isFalse();
-    // 2. Must NOT be present in ActiveWorkState (will not be heartbeated).
-    assertThat(computationState.getRefreshableWork(Instant.now().plus(Duration.millis(100000))))
-        .doesNotContain(droppedWork.work());
-    // 3. Must NOT trigger any budget extension on drop.
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+      // 1. Must be rejected (dropped).
+      assertThat(admittedAtHardMax).isFalse();
+      // 2. Must NOT be present in ActiveWorkState (will not be heartbeated).
+      assertThat(computationState.getRefreshableWork(Instant.now().plus(Duration.millis(100000))))
+          .doesNotContain(droppedWork.work());
+      // 3. Must NOT change the load, so the stream stays clamped.
+      assertThat(executor.elementsOutstanding()).isEqualTo(20);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // Now drain items from 20 down to 5 (releasing 15 items).
-    // At totalOutstanding = 5 (not strictly < refill threshold 5), zero extensions should be sent.
-    long completedBytes = 0;
-    for (int i = 0; i < 15; i++) {
-      completedBytes += admittedWorkItems.get(i).work().getSerializedWorkItemSize();
-      itemLatches.get(i).countDown();
-    }
-    awaitElementsOutstanding(executor, 5);
-    assertThat(executor.elementsOutstanding()).isEqualTo(5);
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+      // Now drain items from 20 down to 5 (releasing 15 items).
+      // At a load of 5 (not strictly < refill threshold 5), the stream stays clamped.
+      for (int i = 0; i < 15; i++) {
+        itemLatches.get(i).countDown();
+      }
+      awaitOutstanding(executor, admittedWorkItems.subList(15, 20));
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // Release the 16th item -> elementsOutstanding drops from 5 to 4 (strictly below refill
-    // threshold 5).
-    completedBytes += admittedWorkItems.get(15).work().getSerializedWorkItemSize();
-    itemLatches.get(15).countDown();
-    awaitElementsOutstanding(executor, 4);
-    assertThat(executor.elementsOutstanding()).isEqualTo(4);
-    worker.refreshGetWorkBudget();
+      // Release the 16th item -> the load drops from 5 to 4 (strictly below refill threshold 5),
+      // so the stream gets (target - activeAndQueued) = (10 - 4) = 6 items and the unused bytes.
+      itemLatches.get(15).countDown();
+      List<ExecutableWork> remainingWork = admittedWorkItems.subList(16, 20);
+      awaitOutstanding(executor, remainingWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets))
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(6)
+                  .setBytes(100_000L - totalBytes(remainingWork))
+                  .build());
 
-    // Exactly ONE extension of size (target - activeAndQueued) = (10 - 4) = 6 items
-    // and completedBytes bytes must be sent!
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-    assertThat(fakeHarness.sentExtensions.get(0).items()).isEqualTo(6);
-    assertThat(fakeHarness.sentExtensions.get(0).bytes()).isEqualTo(completedBytes);
-
-    // Because setBudget synchronously updated inFlightBudget to 6 items,
-    // totalOutstanding is now 4 (active/queued) + 6 (in-flight) = 10.
-    // Releasing another item (elementsOutstanding drops from 4 to 3, totalOutstanding = 3 + 6 = 9
-    // >= 5)
-    // must NOT trigger a duplicate extension!
-    itemLatches.get(16).countDown();
-    awaitElementsOutstanding(executor, 3);
-    assertThat(executor.elementsOutstanding()).isEqualTo(3);
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-
-    // Clean up remaining blocked items.
-    for (int i = 17; i < 20; i++) {
-      itemLatches.get(i).countDown();
+      // Releasing another item (load 3) raises the budget to (10 - 3) = 7 items. The stream only
+      // requests the part that is not already in flight (see GrpcDirectGetWorkStreamTest).
+      itemLatches.get(16).countDown();
+      remainingWork = admittedWorkItems.subList(17, 20);
+      awaitOutstanding(executor, remainingWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets))
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(7)
+                  .setBytes(100_000L - totalBytes(remainingWork))
+                  .build());
+    } finally {
+      itemLatches.forEach(CountDownLatch::countDown);
     }
   }
 
@@ -364,92 +325,118 @@ public class StreamingDataflowWorkerBudgetTest {
 
     FakeStreamingWorkerHarness fakeHarness =
         new FakeStreamingWorkerHarness(
-            GetWorkBudget.builder().setItems(20).setBytes(500_000L).build(),
-            GetWorkBudget.builder().setItems(20).setBytes(500_000L).build(),
-            worker);
+            GetWorkBudget.builder().setItems(20).setBytes(500_000L).build(), worker);
     worker.setStreamingWorkerHarnessForTesting(fakeHarness);
 
+    // Outstanding work in executor order, with the latch that releases each item.
+    List<ExecutableWork> activeWork = new ArrayList<>();
     List<CountDownLatch> activeLatches = new ArrayList<>();
     long nextToken = 1L;
+    try {
+      // Phase 1: Deliver initial 20 items; the load is at target, so the stream is clamped.
+      for (int i = 0; i < 20; i++) {
+        CountDownLatch latch = new CountDownLatch(1);
+        ExecutableWork work = createBlockingWork(nextToken++, latch, computationState);
+        assertThat(computationState.tryActivateWork(work)).isTrue();
+        activeWork.add(work);
+        activeLatches.add(latch);
+      }
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // Phase 1: Deliver initial 20 items; total outstanding remains at target, so 0 extensions.
-    for (int i = 0; i < 20; i++) {
-      CountDownLatch latch = new CountDownLatch(1);
-      ExecutableWork work = createBlockingWork(nextToken++, latch, computationState, worker);
-      fakeHarness.recordWorkArrival(1, work.work().getSerializedWorkItemSize());
-      assertThat(computationState.tryActivateWork(work)).isTrue();
-      activeLatches.add(latch);
-    }
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+      // Drain 10 items (20 -> 10, at threshold 10) -> still clamped.
+      for (int i = 0; i < 10; i++) {
+        activeWork.remove(0);
+        activeLatches.remove(0).countDown();
+      }
+      awaitOutstanding(executor, activeWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // Drain 10 items (20 -> 10, at threshold 10) -> still 0 extensions.
-    for (int i = 0; i < 10; i++) {
+      // Drain 11th item (10 -> 9, strictly below threshold 10) -> refill #1 of (20 - 9) = 11 items.
+      activeWork.remove(0);
       activeLatches.remove(0).countDown();
-    }
-    awaitElementsOutstanding(executor, 10);
-    assertThat(executor.elementsOutstanding()).isEqualTo(10);
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+      awaitOutstanding(executor, activeWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets))
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(11)
+                  .setBytes(500_000L - totalBytes(activeWork))
+                  .build());
 
-    // Drain 11th item (10 -> 9, strictly below threshold 10) -> sends extension #1 (+11 items).
-    activeLatches.remove(0).countDown();
-    awaitElementsOutstanding(executor, 9);
-    worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-    assertThat(fakeHarness.sentExtensions.get(0).items()).isEqualTo(11);
+      // Drain 3 more items (9 -> 6) -> the budget grows to (20 - 6) = 14 items. The stream only
+      // requests the part that is not already in flight.
+      for (int i = 0; i < 3; i++) {
+        activeWork.remove(0);
+        activeLatches.remove(0).countDown();
+      }
+      awaitOutstanding(executor, activeWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets))
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(14)
+                  .setBytes(500_000L - totalBytes(activeWork))
+                  .build());
 
-    // Drain 3 more items (9 -> 6). In-flight=11 keeps committed=17 >= 10 -> no duplicate refill.
-    for (int i = 0; i < 3; i++) {
+      // Phase 2: Burst of 34 items (in-flight refills + retry/skew) fills queue up to hardMax = 40.
+      for (int i = 0; i < 34; i++) {
+        CountDownLatch latch = new CountDownLatch(1);
+        ExecutableWork work = createBlockingWork(nextToken++, latch, computationState);
+        assertThat(computationState.tryActivateWork(work)).isTrue();
+        activeWork.add(work);
+        activeLatches.add(latch);
+      }
+      assertThat(executor.elementsOutstanding()).isEqualTo(40);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
+
+      // Phase 3: Overload items at hardMax = 40 are rejected and excluded from heartbeats.
+      List<ExecutableWork> droppedWorks = new ArrayList<>();
+      for (int i = 0; i < 8; i++) {
+        ExecutableWork droppedWork =
+            createBlockingWork(1000L + i, new CountDownLatch(1), computationState);
+        assertThat(computationState.tryActivateWork(droppedWork)).isFalse();
+        droppedWorks.add(droppedWork);
+      }
+      ImmutableList<RefreshableWork> refreshable =
+          computationState.getRefreshableWork(Instant.now().plus(Duration.millis(100000)));
+      assertThat(refreshable).hasSize(40);
+      for (ExecutableWork dropped : droppedWorks) {
+        assertThat(refreshable).doesNotContain(dropped.work());
+      }
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
+
+      // Phase 4: Drain from hardMax (40) to threshold (10) -> clamped; drop to 9 -> refill #2.
+      for (int i = 0; i < 30; i++) {
+        activeWork.remove(0);
+        activeLatches.remove(0).countDown();
+      }
+      awaitOutstanding(executor, activeWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
+
+      activeWork.remove(0);
       activeLatches.remove(0).countDown();
-    }
-    awaitElementsOutstanding(executor, 6);
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
+      awaitOutstanding(executor, activeWork);
+      worker.refreshGetWorkBudget();
+      assertThat(Iterables.getLast(fakeHarness.budgets))
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(11)
+                  .setBytes(500_000L - totalBytes(activeWork))
+                  .build());
 
-    // Phase 2: Burst of 34 items (11 in-flight + 23 retry/skew) fills queue up to hardMax = 40.
-    for (int i = 0; i < 34; i++) {
-      CountDownLatch latch = new CountDownLatch(1);
-      ExecutableWork work = createBlockingWork(nextToken++, latch, computationState, worker);
-      fakeHarness.recordWorkArrival(1, work.work().getSerializedWorkItemSize());
-      assertThat(computationState.tryActivateWork(work)).isTrue();
-      activeLatches.add(latch);
+      while (!activeLatches.isEmpty()) {
+        activeWork.remove(0);
+        activeLatches.remove(0).countDown();
+      }
+      awaitOutstanding(executor, ImmutableList.of());
+    } finally {
+      activeLatches.forEach(CountDownLatch::countDown);
     }
-    assertThat(executor.elementsOutstanding()).isEqualTo(40);
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-
-    // Phase 3: Overload items at hardMax = 40 are rejected and excluded from heartbeats.
-    List<ExecutableWork> droppedWorks = new ArrayList<>();
-    for (int i = 0; i < 8; i++) {
-      ExecutableWork droppedWork =
-          createBlockingWork(1000L + i, new CountDownLatch(1), computationState, worker);
-      assertThat(computationState.tryActivateWork(droppedWork)).isFalse();
-      droppedWorks.add(droppedWork);
-    }
-    ImmutableList<RefreshableWork> refreshable =
-        computationState.getRefreshableWork(Instant.now().plus(Duration.millis(100000)));
-    assertThat(refreshable).hasSize(40);
-    for (ExecutableWork dropped : droppedWorks) {
-      assertThat(refreshable).doesNotContain(dropped.work());
-    }
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-
-    // Phase 4: Drain from hardMax (40) to threshold (10) -> 0 extensions; drop to 9 -> refill #2.
-    for (int i = 0; i < 30; i++) {
-      activeLatches.remove(0).countDown();
-    }
-    awaitElementsOutstanding(executor, 10);
-    assertThat(executor.elementsOutstanding()).isEqualTo(10);
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-
-    activeLatches.remove(0).countDown();
-    awaitElementsOutstanding(executor, 9);
-    worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).hasSize(2);
-    assertThat(fakeHarness.sentExtensions.get(1).items()).isEqualTo(11);
-
-    while (!activeLatches.isEmpty()) {
-      activeLatches.remove(0).countDown();
-    }
-    awaitElementsOutstanding(executor, 0);
-    assertThat(executor.elementsOutstanding()).isEqualTo(0);
   }
 
   @Test
@@ -466,6 +453,7 @@ public class StreamingDataflowWorkerBudgetTest {
     options.setStreaming(true);
     options.setEnableStreamingEngine(true);
     options.setIsWindmillServiceDirectPathEnabled(true);
+    options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
 
     StreamingDataflowWorker worker =
         StreamingDataflowWorker.forTesting(
@@ -485,8 +473,9 @@ public class StreamingDataflowWorkerBudgetTest {
             new FakeWindmillStubFactoryFactory(
                 new FakeWindmillStubFactory(
                     () ->
-                        WindmillChannels.inProcessChannel(
-                            "StreamingDataflowWorkerDefaultSizingChannel"))),
+                        grpcCleanup.register(
+                            WindmillChannels.inProcessChannel(
+                                "StreamingDataflowWorkerDefaultSizingChannel")))),
             mock(MemoryMonitor.class));
 
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
@@ -565,6 +554,7 @@ public class StreamingDataflowWorkerBudgetTest {
     options.setStreaming(true);
     options.setEnableStreamingEngine(true);
     options.setIsWindmillServiceDirectPathEnabled(true);
+    options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
 
     StreamingDataflowWorker worker =
         StreamingDataflowWorker.forTesting(
@@ -584,8 +574,9 @@ public class StreamingDataflowWorkerBudgetTest {
             new FakeWindmillStubFactoryFactory(
                 new FakeWindmillStubFactory(
                     () ->
-                        WindmillChannels.inProcessChannel(
-                            "StreamingDataflowWorkerLegacySizingChannel"))),
+                        grpcCleanup.register(
+                            WindmillChannels.inProcessChannel(
+                                "StreamingDataflowWorkerLegacySizingChannel")))),
             mock(MemoryMonitor.class));
 
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
@@ -599,12 +590,10 @@ public class StreamingDataflowWorkerBudgetTest {
 
     FakeStreamingWorkerHarness fakeHarness =
         new FakeStreamingWorkerHarness(
-            GetWorkBudget.noBudget(),
-            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(),
-            worker);
+            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(), worker);
     worker.setStreamingWorkerHarnessForTesting(fakeHarness);
     worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+    assertThat(fakeHarness.budgets).isEmpty();
     assertThat(worker.getWorkBudgetRefresher()).isNull();
     assertThat(StreamingDataflowWorker.chooseMaxBytesOutstanding(options, 1000L)).isEqualTo(500L);
     // Without budgeting, DirectPath keeps the fixed legacy total budget even after a resize.
@@ -633,6 +622,7 @@ public class StreamingDataflowWorkerBudgetTest {
     options.setStreaming(true);
     options.setEnableStreamingEngine(true);
     options.setIsWindmillServiceDirectPathEnabled(false);
+    options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
 
     StreamingDataflowWorker worker =
         StreamingDataflowWorker.forTesting(
@@ -652,8 +642,9 @@ public class StreamingDataflowWorkerBudgetTest {
             new FakeWindmillStubFactoryFactory(
                 new FakeWindmillStubFactory(
                     () ->
-                        WindmillChannels.inProcessChannel(
-                            "StreamingDataflowWorkerCloudPathSizingChannel"))),
+                        grpcCleanup.register(
+                            WindmillChannels.inProcessChannel(
+                                "StreamingDataflowWorkerCloudPathSizingChannel")))),
             mock(MemoryMonitor.class));
 
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
@@ -667,12 +658,10 @@ public class StreamingDataflowWorkerBudgetTest {
 
     FakeStreamingWorkerHarness fakeHarness =
         new FakeStreamingWorkerHarness(
-            GetWorkBudget.noBudget(),
-            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(),
-            worker);
+            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(), worker);
     worker.setStreamingWorkerHarnessForTesting(fakeHarness);
     worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).isEmpty();
+    assertThat(fakeHarness.budgets).isEmpty();
     assertThat(worker.getWorkBudgetRefresher()).isNull();
     assertThat(StreamingDataflowWorker.chooseMaxBytesOutstanding(options, 1000L)).isEqualTo(500L);
     assertThat(
@@ -697,8 +686,7 @@ public class StreamingDataflowWorkerBudgetTest {
           .isTrue();
     }
 
-    awaitElementsOutstanding(executor, 0);
-    assertThat(executor.elementsOutstanding()).isEqualTo(0);
+    awaitOutstanding(executor, ImmutableList.of());
     // Both items remain active awaiting their commits, but they no longer count as load.
     assertThat(computationState.getActiveWorkBudget().items()).isEqualTo(2);
     assertThat(worker.activeAndQueuedGetWorkBudget()).isEqualTo(GetWorkBudget.noBudget());
@@ -760,7 +748,7 @@ public class StreamingDataflowWorkerBudgetTest {
     } finally {
       releaseFirst.countDown();
     }
-    awaitElementsOutstanding(executor, 0);
+    awaitOutstanding(executor, ImmutableList.of());
     assertThat(worker.activeAndQueuedGetWorkBudget()).isEqualTo(GetWorkBudget.noBudget());
   }
 
@@ -781,8 +769,8 @@ public class StreamingDataflowWorkerBudgetTest {
           .isTrue();
 
       // Releasing the executor slot requests a refresh without waiting for the commit.
-      long deadline = System.currentTimeMillis() + 5000;
-      while (refresher.refreshRequests() == 0 && System.currentTimeMillis() < deadline) {
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (refresher.refreshRequests() == 0 && System.nanoTime() - deadlineNanos < 0) {
         Thread.sleep(5);
       }
       assertThat(refresher.refreshRequests()).isEqualTo(1);
@@ -805,17 +793,14 @@ public class StreamingDataflowWorkerBudgetTest {
   }
 
   @Test
-  public void testMemoryMonitor_gcThrashingSuppressesBudgetRefillAndWakesUpOnClear()
+  public void testMemoryMonitor_gcThrashingSuppressesBudgetRefillAndRefillsAfterClear()
       throws Exception {
     MemoryMonitor mockMemoryMonitor = mock(MemoryMonitor.class);
     when(mockMemoryMonitor.isThrashing()).thenReturn(false);
     StreamingDataflowWorker worker = createTestWorker(10, 100_000L, mockMemoryMonitor);
 
-    FakeStreamingWorkerHarness fakeHarness =
-        new FakeStreamingWorkerHarness(
-            GetWorkBudget.noBudget(),
-            GetWorkBudget.builder().setItems(10).setBytes(100_000L).build(),
-            worker);
+    GetWorkBudget totalBudget = GetWorkBudget.builder().setItems(10).setBytes(100_000L).build();
+    FakeStreamingWorkerHarness fakeHarness = new FakeStreamingWorkerHarness(totalBudget, worker);
     worker.setStreamingWorkerHarnessForTesting(fakeHarness);
 
     // Initial state: no GC thrashing, worker is empty.
@@ -825,13 +810,7 @@ public class StreamingDataflowWorkerBudgetTest {
 
     // Refreshing budget grants the full target budget.
     worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).hasSize(1);
-    assertThat(fakeHarness.sentExtensions.get(0).items()).isEqualTo(10);
-    assertThat(fakeHarness.sentExtensions.get(0).bytes()).isEqualTo(100_000L);
-
-    // Simulate work items arriving off the wire and consuming stream budget.
-    fakeHarness.recordWorkArrival(5, 50_000L);
-    assertThat(fakeHarness.inFlightBudget().items()).isEqualTo(5);
+    assertThat(fakeHarness.budgets).containsExactly(totalBudget);
 
     // Trigger GC thrashing.
     when(mockMemoryMonitor.isThrashing()).thenReturn(true);
@@ -841,24 +820,14 @@ public class StreamingDataflowWorkerBudgetTest {
     assertThat(thrashingBudget.items()).isEqualTo(10L);
     assertThat(thrashingBudget.bytes()).isEqualTo(100_000L);
 
-    // Refreshing budget while thrashing should clamp to in-flight and send 0 new extensions.
-    int extensionsBefore = fakeHarness.sentExtensions.size();
+    // Refreshing budget while thrashing clamps the stream to no budget.
     worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).hasSize(extensionsBefore);
+    assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(GetWorkBudget.noBudget());
 
-    // Draining more in-flight work while thrashing still yields 0 refills.
-    fakeHarness.recordWorkArrival(5, 50_000L);
-    worker.refreshGetWorkBudget();
-    assertThat(fakeHarness.sentExtensions).hasSize(extensionsBefore);
-
-    // Clear GC thrashing: refreshing budget unblocks and sends the refill extension!
+    // Clear GC thrashing: the next refresh grants the full target budget again.
     when(mockMemoryMonitor.isThrashing()).thenReturn(false);
     worker.refreshGetWorkBudget();
-
-    assertThat(fakeHarness.sentExtensions).hasSize(extensionsBefore + 1);
-    GetWorkBudget refillExtension = Iterables.getLast(fakeHarness.sentExtensions);
-    assertThat(refillExtension.items()).isEqualTo(10);
-    assertThat(refillExtension.bytes()).isEqualTo(100_000L);
+    assertThat(Iterables.getLast(fakeHarness.budgets)).isEqualTo(totalBudget);
   }
 
   @Test
@@ -879,17 +848,17 @@ public class StreamingDataflowWorkerBudgetTest {
         (items, bytes) ->
             streamBBudgets.add(GetWorkBudget.builder().setItems(items).setBytes(bytes).build());
 
-    // Activate 5 items (== 50% threshold): both streams clamped to (0, 0).
     List<CountDownLatch> latches = new ArrayList<>();
-    long totalBytes = 0;
-    for (int i = 0; i < 5; i++) {
-      CountDownLatch latch = new CountDownLatch(1);
-      latches.add(latch);
-      ExecutableWork work = createBlockingWork(i + 1L, latch, computationState, worker);
-      totalBytes += work.work().getSerializedWorkItemSize();
-      assertThat(computationState.tryActivateWork(work)).isTrue();
-    }
+    List<ExecutableWork> works = new ArrayList<>();
     try {
+      // Activate 5 items (== 50% threshold): both streams clamped to (0, 0).
+      for (int i = 0; i < 5; i++) {
+        CountDownLatch latch = new CountDownLatch(1);
+        latches.add(latch);
+        ExecutableWork work = createBlockingWork(i + 1L, latch, computationState);
+        works.add(work);
+        assertThat(computationState.tryActivateWork(work)).isTrue();
+      }
       distributor.distributeBudget(ImmutableList.of(streamA, streamB), totalBudget);
       assertThat(Iterables.getLast(streamABudgets)).isEqualTo(GetWorkBudget.noBudget());
       assertThat(Iterables.getLast(streamBBudgets)).isEqualTo(GetWorkBudget.noBudget());
@@ -897,8 +866,9 @@ public class StreamingDataflowWorkerBudgetTest {
       // Release 2 items (active = 3 < 5): remaining 7 items split evenly -> ceil(7 / 2) = 4 each.
       latches.get(0).countDown();
       latches.get(1).countDown();
-      awaitElementsOutstanding(worker.getWorkUnitExecutor(), 3);
-      long remainingBytes = totalBudget.bytes() - worker.activeAndQueuedGetWorkBudget().bytes();
+      List<ExecutableWork> remainingWork = works.subList(2, 5);
+      awaitOutstanding(worker.getWorkUnitExecutor(), remainingWork);
+      long remainingBytes = totalBudget.bytes() - totalBytes(remainingWork);
       long expectedPerStreamBytes = (remainingBytes + 1) / 2;
 
       distributor.distributeBudget(ImmutableList.of(streamA, streamB), totalBudget);
@@ -906,7 +876,60 @@ public class StreamingDataflowWorkerBudgetTest {
           GetWorkBudget.builder().setItems(4).setBytes(expectedPerStreamBytes).build();
       assertThat(Iterables.getLast(streamABudgets)).isEqualTo(expected);
       assertThat(Iterables.getLast(streamBBudgets)).isEqualTo(expected);
-      assertThat(totalBytes).isGreaterThan(0L);
+    } finally {
+      for (CountDownLatch latch : latches) {
+        latch.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void testActiveWorkAwareDistributor_clampsOnBytesAloneAndSplitsAfterBytesDrain()
+      throws Exception {
+    // Items with single-digit tokens have equal sizes. With a byte target of 8 items, 4 items reach
+    // half the byte target while staying below half the item target (5).
+    long itemBytes = createWork("key_1", 1, 1).getSerializedWorkItemSize();
+    StreamingDataflowWorker worker = createTestWorker(10, 8 * itemBytes);
+    ComputationState computationState =
+        worker.getComputationStateCache().get("computation_1").get();
+    GetWorkBudgetDistributor distributor = worker.createActiveWorkAwareBudgetDistributor();
+    GetWorkBudget totalBudget =
+        GetWorkBudget.builder().setItems(10).setBytes(8 * itemBytes).build();
+
+    List<GetWorkBudget> streamABudgets = new ArrayList<>();
+    List<GetWorkBudget> streamBBudgets = new ArrayList<>();
+    GetWorkBudgetSpender streamA =
+        (items, bytes) ->
+            streamABudgets.add(GetWorkBudget.builder().setItems(items).setBytes(bytes).build());
+    GetWorkBudgetSpender streamB =
+        (items, bytes) ->
+            streamBBudgets.add(GetWorkBudget.builder().setItems(items).setBytes(bytes).build());
+
+    List<CountDownLatch> latches = new ArrayList<>();
+    List<ExecutableWork> works = new ArrayList<>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        CountDownLatch latch = new CountDownLatch(1);
+        latches.add(latch);
+        ExecutableWork work = createBlockingWork(i + 1L, latch, computationState);
+        assertThat(work.work().getSerializedWorkItemSize()).isEqualTo(itemBytes);
+        works.add(work);
+        assertThat(computationState.tryActivateWork(work)).isTrue();
+      }
+      // 4 items are below half the items (5) but reach half the bytes: both streams are clamped.
+      distributor.distributeBudget(ImmutableList.of(streamA, streamB), totalBudget);
+      assertThat(Iterables.getLast(streamABudgets)).isEqualTo(GetWorkBudget.noBudget());
+      assertThat(Iterables.getLast(streamBBudgets)).isEqualTo(GetWorkBudget.noBudget());
+
+      // Draining one item drops the bytes below half, so the remaining (10 - 3) = 7 items and
+      // (8 - 3) = 5 items' worth of bytes are split evenly.
+      latches.get(0).countDown();
+      awaitOutstanding(worker.getWorkUnitExecutor(), works.subList(1, 4));
+      distributor.distributeBudget(ImmutableList.of(streamA, streamB), totalBudget);
+      GetWorkBudget expected =
+          GetWorkBudget.builder().setItems(4).setBytes((5 * itemBytes + 1) / 2).build();
+      assertThat(Iterables.getLast(streamABudgets)).isEqualTo(expected);
+      assertThat(Iterables.getLast(streamBBudgets)).isEqualTo(expected);
     } finally {
       for (CountDownLatch latch : latches) {
         latch.countDown();

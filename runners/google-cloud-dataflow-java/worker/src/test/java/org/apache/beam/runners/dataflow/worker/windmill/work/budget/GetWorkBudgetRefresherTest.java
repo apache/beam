@@ -27,9 +27,12 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -142,6 +145,39 @@ public class GetWorkBudgetRefresherTest {
     periodicTask.get().run();
     periodicTask.get().run();
     assertThat(runs.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void testPeriodicRefresh_errorReachesUncaughtHandlerAndRefreshContinues()
+      throws InterruptedException {
+    Error error = new Error("boom");
+    AtomicReference<Throwable> uncaught = new AtomicReference<>();
+    ScheduledExecutorService executor =
+        Executors.newSingleThreadScheduledExecutor(
+            new ThreadFactoryBuilder()
+                .setDaemon(true)
+                .setUncaughtExceptionHandler((thread, e) -> uncaught.set(e))
+                .build());
+    AtomicInteger runs = new AtomicInteger();
+    CountDownLatch ranAfterError = new CountDownLatch(1);
+    GetWorkBudgetRefresher refresher =
+        new GetWorkBudgetRefresher(
+            executor,
+            () -> {
+              if (runs.incrementAndGet() == 1) {
+                throw error;
+              }
+              ranAfterError.countDown();
+            },
+            Duration.ofMillis(1));
+    refresher.start();
+    try {
+      // The periodic refresh runs again after the Error, which went to the thread's handler.
+      assertThat(ranAfterError.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(uncaught.get()).isSameInstanceAs(error);
+    } finally {
+      refresher.stop();
+    }
   }
 
   @Test
