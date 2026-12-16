@@ -56,6 +56,7 @@ import com.google.cloud.storage.StorageRetryStrategy;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Closeable;
@@ -152,7 +153,7 @@ class GcsUtilV2 {
    * Maximum number of batch requests that one {@link #getBlobs} or {@link #remove} call sends
    * concurrently. Same as in {@code GcsUtilV1}.
    */
-  @VisibleForTesting static final int MAX_CONCURRENT_BATCHES = 256;
+  private static final int MAX_CONCURRENT_BATCHES = 256;
 
   /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
@@ -540,7 +541,7 @@ class GcsUtilV2 {
   /** Looks up {@code gcsPaths}, returning one result per path in the same order. */
   public List<BlobResult> getBlobs(Iterable<GcsPath> gcsPaths, BlobGetOption... options)
       throws IOException {
-    List<IOCallable<List<BlobResult>>> batches = new ArrayList<>();
+    List<Callable<List<BlobResult>>> batches = new ArrayList<>();
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(gcsPaths), MAX_REQUESTS_PER_BATCH)) {
       batches.add(() -> getBatch(pathPartition, options));
@@ -708,7 +709,7 @@ class GcsUtilV2 {
   }
 
   public void remove(Iterable<GcsPath> paths, MissingStrategy strategy) throws IOException {
-    List<IOCallable<Void>> batches = new ArrayList<>();
+    List<Callable<Void>> batches = new ArrayList<>();
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(paths), MAX_REQUESTS_PER_BATCH)) {
       batches.add(
@@ -802,7 +803,7 @@ class GcsUtilV2 {
 
     // Each file costs up to three dependent round trips (target lookup, rewrite, source delete),
     // and java-storage cannot batch rewrites, so issue the files concurrently instead.
-    List<IOCallable<Void>> rewrites = new ArrayList<>(srcList.size());
+    List<Callable<Void>> rewrites = new ArrayList<>(srcList.size());
     for (int i = 0; i < srcList.size(); i++) {
       GcsPath srcPath = srcList.get(i);
       GcsPath dstPath = dstList.get(i);
@@ -815,12 +816,6 @@ class GcsUtilV2 {
     runConcurrently("rewrite", maxConcurrentRewrites, rewrites);
   }
 
-  /** A {@link Callable} that only throws {@link IOException} or unchecked exceptions. */
-  private interface IOCallable<T> extends Callable<T> {
-    @Override
-    T call() throws IOException;
-  }
-
   /**
    * Runs {@code tasks} on at most {@code maxThreads} threads and returns their results in the order
    * of {@code tasks}.
@@ -831,29 +826,23 @@ class GcsUtilV2 {
    * @param operation what a task does (e.g. {@code rewrite}), for thread names and messages.
    */
   private static <T> List<T> runConcurrently(
-      String operation, int maxThreads, List<IOCallable<T>> tasks) throws IOException {
-    List<T> results = new ArrayList<>(tasks.size());
-    if (tasks.isEmpty()) {
-      return results;
-    }
-    if (tasks.size() == 1) {
-      // Nothing to overlap, so skip the thread pool.
-      results.add(tasks.get(0).call());
-      return results;
-    }
-
+      String operation, int maxThreads, List<Callable<T>> tasks) throws IOException {
+    // A single task has nothing to overlap with, so run it on the caller's thread.
     ExecutorService executor =
-        Executors.newFixedThreadPool(
-            Math.min(tasks.size(), maxThreads),
-            new ThreadFactoryBuilder()
-                .setDaemon(true)
-                .setNameFormat("gcsutil-v2-" + operation + "-%d")
-                .build());
+        tasks.size() <= 1
+            ? MoreExecutors.newDirectExecutorService()
+            : Executors.newFixedThreadPool(
+                Math.min(tasks.size(), maxThreads),
+                new ThreadFactoryBuilder()
+                    .setDaemon(true)
+                    .setNameFormat("gcsutil-v2-" + operation + "-%d")
+                    .build());
     // Requests run on the pool's threads, so carry the caller's container over to them.
     MetricsContainer container = MetricsEnvironment.getCurrentContainer();
     List<Future<T>> futures = new ArrayList<>(tasks.size());
+    List<T> results = new ArrayList<>(tasks.size());
     try {
-      for (IOCallable<T> task : tasks) {
+      for (Callable<T> task : tasks) {
         futures.add(
             executor.submit(
                 () -> {

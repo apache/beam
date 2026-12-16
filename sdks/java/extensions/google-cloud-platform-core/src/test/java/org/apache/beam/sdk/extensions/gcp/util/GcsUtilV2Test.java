@@ -1368,39 +1368,6 @@ public class GcsUtilV2Test {
   }
 
   /**
-   * When a batch fails, the failure keeps its type, the batches that have not started are never
-   * sent, and the ones in flight finish before the call returns.
-   */
-  @Test
-  public void testV2RemoveStopsAtFirstFailedBatch() {
-    int numBatches = GcsUtilV2.MAX_CONCURRENT_BATCHES + 50;
-    CountDownLatch poolFull = new CountDownLatch(GcsUtilV2.MAX_CONCURRENT_BATCHES);
-    AtomicInteger submitted = new AtomicInteger();
-    AtomicInteger finished = new AtomicInteger();
-    Storage storage =
-        storageWithBatches(
-            objects -> {
-              submitted.incrementAndGet();
-              poolFull.countDown();
-              awaitOtherBatches(poolFull);
-              if (objects.contains("object0")) {
-                throw new StorageException(403, "Forbidden");
-              }
-              // Occupy the pool until the failure has been noticed.
-              Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
-              finished.incrementAndGet();
-            });
-
-    assertThrows(
-        AccessDeniedException.class,
-        () ->
-            gcsUtilWithV2Storage(storage)
-                .remove(testPaths(numBatches * 100), GcsUtilV2.MissingStrategy.SKIP_IF_MISSING));
-    assertTrue("all batches were submitted", submitted.get() < numBatches);
-    assertEquals(submitted.get() - 1, finished.get());
-  }
-
-  /**
    * A transient failure of the whole batch request is retried per object, unless a missing object
    * must be reported: the failed request may itself have deleted it.
    */
@@ -1491,5 +1458,37 @@ public class GcsUtilV2Test {
                 ImmutableList.of("gs://testbucket/ok", "gs://testbucket/forbidden"),
                 ImmutableList.of("gs://testbucket/ok.bak", "gs://testbucket/forbidden.bak"),
                 StandardMoveOptions.IGNORE_MISSING_FILES));
+  }
+
+  /**
+   * When a file fails, the ones that have not started are cancelled, and the ones in flight finish
+   * before the call returns. Batches of gets and deletes run through the same code.
+   */
+  @Test
+  public void testV2RenameStopsAtFirstFailure() {
+    AtomicInteger started = new AtomicInteger();
+    AtomicInteger finished = new AtomicInteger();
+    Storage storage = Mockito.mock(Storage.class);
+    when(storage.copy(any(CopyRequest.class)))
+        .thenAnswer(
+            invocation -> {
+              started.incrementAndGet();
+              if (invocation.<CopyRequest>getArgument(0).getSource().getName().equals("object0")) {
+                throw new StorageException(403, "Forbidden");
+              }
+              Thread.sleep(50);
+              finished.incrementAndGet();
+              return Mockito.mock(CopyWriter.class);
+            });
+    GcsOptions options = gcsOptions();
+    options.setGcsMaxConcurrentRewrites(2);
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(options, storage);
+    List<String> srcs = testPaths(100).stream().map(GcsPath::toString).collect(Collectors.toList());
+    List<String> dsts = srcs.stream().map(src -> src + ".bak").collect(Collectors.toList());
+
+    assertThrows(AccessDeniedException.class, () -> gcsUtil.rename(srcs, dsts));
+
+    assertTrue("all files were started", started.get() < srcs.size());
+    assertEquals(started.get() - 1, finished.get());
   }
 }
