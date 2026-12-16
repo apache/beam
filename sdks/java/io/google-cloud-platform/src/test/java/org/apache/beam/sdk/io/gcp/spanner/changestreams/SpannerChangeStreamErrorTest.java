@@ -55,6 +55,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import org.apache.beam.runners.direct.DirectOptions;
 import org.apache.beam.runners.direct.DirectRunner;
 import org.apache.beam.sdk.Pipeline;
@@ -80,7 +81,6 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class SpannerChangeStreamErrorTest implements Serializable {
 
-  public static final String SPANNER_HOST = "my-host";
   private static final String TEST_PROJECT = "my-project";
   private static final String TEST_INSTANCE = "my-instance";
   private static final String TEST_DATABASE = "my-database";
@@ -95,14 +95,19 @@ public class SpannerChangeStreamErrorTest implements Serializable {
 
   @Rule public final transient ExpectedException thrown = ExpectedException.none();
 
+  private String spannerHost;
   private MockSpannerServiceImpl mockSpannerService;
   private MockServiceHelper serviceHelper;
 
   @Before
   public void setUp() throws Exception {
+    // Use a unique in-process server name per test so background DirectRunner threads from a
+    // previous test (e.g. DetectNewPartitionsDoFn after pipeline failure) cannot route late
+    // requests to the next test's MockSpannerServiceImpl or share SpannerAccessor cache entries.
+    spannerHost = "my-host-" + UUID.randomUUID();
     mockSpannerService = new MockSpannerServiceImpl();
     serviceHelper =
-        new MockServiceHelper(SPANNER_HOST, Collections.singletonList(mockSpannerService));
+        new MockServiceHelper(spannerHost, Collections.singletonList(mockSpannerService));
     serviceHelper.start();
     serviceHelper.reset();
   }
@@ -258,7 +263,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
         Timestamp.ofTimeSecondsAndNanos(startTimestamp.getSeconds(), startTimestamp.getNanos() + 1);
     final SpannerConfig changeStreamConfig =
         SpannerConfig.create()
-            .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+            .withEmulatorHost(StaticValueProvider.of(spannerHost))
             .withIsLocalChannelProvider(StaticValueProvider.of(true))
             .withCommitRetrySettings(null)
             .withExecuteStreamingSqlRetrySettings(null)
@@ -362,7 +367,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
               .build();
       final SpannerConfig changeStreamConfig =
           SpannerConfig.create()
-              .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+              .withEmulatorHost(StaticValueProvider.of(spannerHost))
               .withIsLocalChannelProvider(StaticValueProvider.of(true))
               .withCommitRetrySettings(quickRetrySettings)
               .withExecuteStreamingSqlRetrySettings(null)
@@ -707,7 +712,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
             .setTotalTimeout(org.threeten.bp.Duration.ofSeconds(1))
             .build();
     return SpannerConfig.create()
-        .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+        .withEmulatorHost(StaticValueProvider.of(spannerHost))
         .withIsLocalChannelProvider(StaticValueProvider.of(true))
         .withCommitRetrySettings(quickRetrySettings)
         .withExecuteStreamingSqlRetrySettings(quickRetrySettings)
