@@ -91,7 +91,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Dataflow_Streaming_test_arguments_1 }} --job_name=load-tests-python-dataflow-streaming-cogbk-1-${{ steps.datetime.outputs.datetime }}' \
-      - name: run CoGBK 2GB of 100B records with multiple keys
+      - name: run CoGBK 8GB of 100B records with multiple keys
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -100,7 +100,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Dataflow_Streaming_test_arguments_2 }} --job_name=load-tests-python-dataflow-streaming-cogbk-2-${{ steps.datetime.outputs.datetime }}' \
-      - name: run CoGBK reiterate 4 times 10kB values
+      - name: run CoGBK reiterate 4 times (6GB main input, 600MB co-input)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -109,7 +109,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Dataflow_Streaming_test_arguments_3 }} --job_name=load-tests-python-dataflow-streaming-cogbk-3-${{ steps.datetime.outputs.datetime }}' \
-      - name: run CoGBK reiterate 4 times 2MB values
+      - name: run CoGBK reiterate 4 times (14GB main input, 1.4GB co-input)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run

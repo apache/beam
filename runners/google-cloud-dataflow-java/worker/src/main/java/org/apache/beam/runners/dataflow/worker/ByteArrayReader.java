@@ -17,9 +17,9 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
+import com.google.common.primitives.Ints;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.UnsafeByteOperations;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 
 class ByteArrayReader {
 

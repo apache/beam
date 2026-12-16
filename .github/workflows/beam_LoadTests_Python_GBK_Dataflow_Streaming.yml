@@ -77,7 +77,7 @@ jobs:
       - name: get current time
         run: echo "NOW_UTC=$(date '+%m%d%H%M%S' --utc)" >> $GITHUB_ENV
         # The env variable is created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
-      - name: run 2GB of 100kB records test
+      - name: run GBK 20GB of 100kB records test
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -86,7 +86,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Dataflow_Streaming_test_arguments_1 }} --job_name=load-tests-python-dataflow-streaming-gbk-3-${{env.NOW_UTC}}' \
-            
+
           # // TODO(https://github.com/apache/beam/issues/20403). Skipping some cases because they are too slow:
           # load-tests-python-dataflow-streaming-gbk-1
           # load-tests-python-dataflow-streaming-gbk-2

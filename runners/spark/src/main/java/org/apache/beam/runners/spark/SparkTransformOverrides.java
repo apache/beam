@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.spark;
 
+import com.google.common.collect.ImmutableList;
 import java.util.List;
 import org.apache.beam.runners.spark.translation.streaming.CreateStreamingSparkView;
 import org.apache.beam.sdk.runners.AppliedPTransform;
@@ -28,7 +29,6 @@ import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.util.construction.SplittableParDoNaiveBounded;
 import org.apache.beam.sdk.util.construction.UnsupportedOverrideFactory;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** {@link PTransform} overrides for Spark runner. */
 @SuppressWarnings({

@@ -17,9 +17,10 @@
  */
 package org.apache.beam.sdk.schemas.logicaltypes;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.firstNonNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.MoreObjects.firstNonNull;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
@@ -27,6 +28,7 @@ import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.values.Row;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Fixed precision numeric types used to represent jdbc NUMERIC and DECIMAL types. */
 public class FixedPrecisionNumeric extends PassThroughLogicalType<BigDecimal> {
@@ -45,6 +47,7 @@ public class FixedPrecisionNumeric extends PassThroughLogicalType<BigDecimal> {
   public static final String BASE_IDENTIFIER;
 
   private static final Schema SCHEMA;
+  private static final FieldType ARGUMENT_TYPE;
 
   static {
     BASE_IDENTIFIER =
@@ -53,10 +56,14 @@ public class FixedPrecisionNumeric extends PassThroughLogicalType<BigDecimal> {
             .getOptions()
             .getExtension(RunnerApi.beamUrn);
     SCHEMA = Schema.builder().addInt32Field("precision").addInt32Field("scale").build();
+    ARGUMENT_TYPE = FieldType.row(SCHEMA);
   }
 
   private final int precision;
   private final int scale;
+
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient @Nullable MathContext mathContext;
 
   /**
    * Create a FixedPrecisionNumeric instance with specified precision and scale. ``precision=-1``
@@ -88,29 +95,31 @@ public class FixedPrecisionNumeric extends PassThroughLogicalType<BigDecimal> {
   }
 
   private FixedPrecisionNumeric(int precision, int scale) {
-    super(
-        IDENTIFIER,
-        FieldType.row(SCHEMA),
-        Row.withSchema(SCHEMA).addValues(precision, scale).build(),
-        FieldType.DECIMAL);
+    super(IDENTIFIER, ARGUMENT_TYPE, Row.attachValues(SCHEMA, precision, scale), FieldType.DECIMAL);
     this.precision = precision;
     this.scale = scale;
   }
 
   @Override
   public BigDecimal toInputType(BigDecimal base) {
-    if (precision != -1) {
-      // check value not causing overflow when precision is fixed.
-      checkArgument(
-          base == null
-              || (base.precision() <= precision && base.scale() <= scale)
-              || base.round(new MathContext(precision)).compareTo(base) == 0,
-          "Expected BigDecimal base to be null or have precision <= %s (was %s), scale <= %s (was %s)",
-          precision,
-          (base == null) ? null : base.precision(),
-          scale,
-          (base == null) ? null : base.scale());
+    if (precision != -1 && base != null && base.precision() > precision) {
+      // Check value does not cause overflow when precision is fixed.
+      MathContext mc = mathContext;
+      if (mc == null) {
+        mc = new MathContext(precision);
+        mathContext = mc;
+      }
+      if (base.round(mc).compareTo(base) != 0) {
+        throw precisionOverflow(base);
+      }
     }
     return base;
+  }
+
+  private IllegalArgumentException precisionOverflow(BigDecimal base) {
+    return new IllegalArgumentException(
+        String.format(
+            "Expected BigDecimal base to be null or have precision <= %s (was %s), scale <= %s (was %s)",
+            precision, base.precision(), scale, base.scale()));
   }
 }
