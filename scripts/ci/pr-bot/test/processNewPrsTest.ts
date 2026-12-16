@@ -95,29 +95,51 @@ describe("processNewPrs gating", function () {
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
 
-  it("matches automated reviews only for the current head commit SHA and Gemini marker", async function () {
+  it("matches automated blocking reviews only for the current head commit SHA and newest Gemini review", async function () {
     const mockClient = {
       rest: { pulls: { listReviews: "listReviews" } },
       paginate: async () => [
         {
+          id: 1,
           user: { login: "github-actions[bot]" },
           commit_id: "oldsha",
-          body: "Review summary\nTip: Comment `/gemini review`",
+          submitted_at: "2026-12-03T10:00:00Z",
+          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
         },
         {
+          id: 2,
           user: { login: "github-actions[bot]" },
           commit_id: "newsha",
+          submitted_at: "2026-12-03T11:00:00Z",
           body: "Unrelated bot workflow review",
         },
         {
+          id: 3,
           user: { login: "gemini-code-assist[bot]" },
           commit_id: "newsha",
+          submitted_at: "2026-12-03T11:05:00Z",
           body: "Marketplace app review",
         },
         {
+          id: 4,
+          user: { login: "github-actions[bot]" },
+          commit_id: "cleansha",
+          submitted_at: "2026-12-03T11:10:00Z",
+          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
+        },
+        {
+          id: 5,
+          user: { login: "github-actions[bot]" },
+          commit_id: "cleansha",
+          submitted_at: "2026-12-03T11:20:00Z",
+          body: "Looks good!\n*Tip: Comment `/gemini review`*",
+        },
+        {
+          id: 6,
           user: { login: "github-actions[bot]" },
           commit_id: null,
-          body: "Review summary\nTip: Comment `/gemini review`",
+          submitted_at: "2026-12-03T11:30:00Z",
+          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
         },
       ],
     };
@@ -125,6 +147,14 @@ describe("processNewPrs gating", function () {
     assert.equal(
       await hasAutomatedReviewBeenPosted(
         makePull({ head: { sha: "newsha" } }),
+        mockClient
+      ),
+      false
+    );
+    // Latest review on cleansha has no blocking footer (e.g. clean re-review racing with stale labels).
+    assert.equal(
+      await hasAutomatedReviewBeenPosted(
+        makePull({ head: { sha: "cleansha" } }),
         mockClient
       ),
       false

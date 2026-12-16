@@ -70,6 +70,10 @@ export function hasAuthorReviewAttestation(body?: string): boolean {
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(body || "");
 }
 
+// Marker emitted by infra/gemini_code_review/post_review.js exclusively when
+// Critical/High/Medium findings remain blocking (never on clean reviews).
+const AUTOMATED_REVIEW_BLOCKING_MARKER = "Action required before human review:";
+
 export async function hasAutomatedReviewBeenPosted(
   pull: any,
   githubClient?: any
@@ -83,7 +87,7 @@ export async function hasAutomatedReviewBeenPosted(
       per_page: 100,
     });
     const headSha = pull?.head?.sha;
-    return reviews.some((review: any) => {
+    const matchingReviews = reviews.filter((review: any) => {
       const login = (review?.user?.login || "").toLowerCase();
       if (!AUTOMATED_REVIEW_BOTS.has(login)) {
         return false;
@@ -91,15 +95,27 @@ export async function hasAutomatedReviewBeenPosted(
       if (headSha && review?.commit_id !== headSha) {
         return false;
       }
-      if (
-        login === "github-actions[bot]" &&
-        (typeof review?.body !== "string" ||
-          !review.body.includes("/gemini review"))
-      ) {
-        return false;
-      }
-      return true;
+      return (
+        typeof review?.body === "string" &&
+        review.body.includes("/gemini review")
+      );
     });
+    if (matchingReviews.length === 0) {
+      return false;
+    }
+    // Inspect only the newest Gemini review on headSha so a clean re-review
+    // posted on the same SHA (or racing with stale pull.labels) does not
+    // trigger a false-positive awaitingAutomatedReview notice.
+    matchingReviews.sort((a: any, b: any) => {
+      const aTime = Date.parse(a?.submitted_at || "") || 0;
+      const bTime = Date.parse(b?.submitted_at || "") || 0;
+      if (aTime !== bTime) {
+        return aTime - bTime;
+      }
+      return (a?.id || 0) - (b?.id || 0);
+    });
+    const latestReview = matchingReviews[matchingReviews.length - 1];
+    return latestReview.body.includes(AUTOMATED_REVIEW_BLOCKING_MARKER);
   } catch (err) {
     console.log(
       `Unable to check automated reviews for PR ${pull.number}: ${err}`
