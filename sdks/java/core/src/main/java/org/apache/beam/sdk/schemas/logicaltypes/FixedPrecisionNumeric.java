@@ -63,7 +63,7 @@ public class FixedPrecisionNumeric extends PassThroughLogicalType<BigDecimal> {
   private final int scale;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient @Nullable MathContext mathContext;
+  private transient volatile @Nullable MathContext mathContext;
 
   /**
    * Create a FixedPrecisionNumeric instance with specified precision and scale. ``precision=-1``

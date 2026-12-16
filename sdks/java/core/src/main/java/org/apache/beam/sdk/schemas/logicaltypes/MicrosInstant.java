@@ -52,7 +52,7 @@ public class MicrosInstant implements Schema.LogicalType<Instant, Row> {
   private final Schema schema;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient Schema.@Nullable FieldType cachedBaseType;
+  private transient volatile Schema.@Nullable FieldType cachedBaseType;
 
   public MicrosInstant() {
     this.schema = SCHEMA;
