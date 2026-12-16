@@ -83,11 +83,23 @@ export async function hasAutomatedReviewBeenPosted(
       per_page: 100,
     });
     const headSha = pull?.head?.sha;
-    return reviews.some(
-      (review: any) =>
-        AUTOMATED_REVIEW_BOTS.has((review?.user?.login || "").toLowerCase()) &&
-        (!headSha || review?.commit_id === headSha)
-    );
+    return reviews.some((review: any) => {
+      const login = (review?.user?.login || "").toLowerCase();
+      if (!AUTOMATED_REVIEW_BOTS.has(login)) {
+        return false;
+      }
+      if (headSha && review?.commit_id !== headSha) {
+        return false;
+      }
+      if (
+        login === "github-actions[bot]" &&
+        (typeof review?.body !== "string" ||
+          !review.body.includes("/gemini review"))
+      ) {
+        return false;
+      }
+      return true;
+    });
   } catch (err) {
     console.log(
       `Unable to check automated reviews for PR ${pull.number}: ${err}`
@@ -440,7 +452,10 @@ export async function processPull(
     }
     return;
   }
-  prState.commentedAboutMissingAttestation = false;
+  if (prState.commentedAboutMissingAttestation) {
+    prState.commentedAboutMissingAttestation = false;
+    await stateClient.writePrState(pull.number, prState);
+  }
 
   // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
   // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
@@ -461,7 +476,10 @@ export async function processPull(
     }
     return;
   }
-  prState.commentedAboutAutomatedReview = false;
+  if (prState.commentedAboutAutomatedReview) {
+    prState.commentedAboutAutomatedReview = false;
+    await stateClient.writePrState(pull.number, prState);
+  }
 
   // Gate 3: Require passing CI checks, with bounded auto-retry (max 1 per
   // commit SHA + workflow run) for non-lint PreCommit failures.
