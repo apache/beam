@@ -231,7 +231,9 @@ export async function processPull(
     Object.keys(prState.reviewersAssignedForLabels).length > 0;
   const hasGithubReviewers =
     pull.requested_reviewers &&
-    pull.requested_reviewers.some((r: any) => !github.isBotUser(r));
+    pull.requested_reviewers.some(
+      (r: any) => Boolean(r?.login) && !github.isBotUser(r)
+    );
 
   if (hasReviewersAssignedForLabels || hasGithubReviewers) {
     if (prState.committerAssigned) {

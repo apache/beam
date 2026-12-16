@@ -22,7 +22,7 @@ const { BOT_NAME } = require("./constants");
 const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 
-const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:\s*@[a-z0-9]/;
+const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:[ \t]*@[a-z0-9]/;
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
@@ -69,7 +69,10 @@ export async function processCommand(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
-  commentText = (commentText || "").replace(/^\s*>.*$/gm, "").toLowerCase();
+  commentText = (commentText || "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/^\s*>.*$/gm, "")
+    .toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
   const assignedByLower = new Map<string, string>();
