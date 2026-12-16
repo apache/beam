@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java) Added `IcebergIO.deleteOrphanFiles`, which deletes the files under Iceberg table locations that table metadata does not reference, like Iceberg's Spark `DeleteOrphanFiles` action, with a dry-run mode. Failed tables can be sent to an error handler ([#XXXXX](https://github.com/apache/beam/pull/XXXXX)).
 
 ## Improvements
 
