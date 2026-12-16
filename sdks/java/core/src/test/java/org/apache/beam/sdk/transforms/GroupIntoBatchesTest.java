@@ -77,6 +77,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
+import org.apache.beam.sdk.transforms.windowing.Sessions;
 import org.apache.beam.sdk.transforms.windowing.SlidingWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.util.CoderUtils;
@@ -1071,6 +1072,30 @@ public class GroupIntoBatchesTest implements Serializable {
         });
     assertEquals(2, nonOverlappingSteps.size());
     assertTrue(nonOverlappingSteps.stream().anyMatch(name -> name.contains("PreBatch")));
+
+    Pipeline mergingPipeline = Pipeline.create();
+    ExperimentalOptions.addExperiment(
+        mergingPipeline.getOptions().as(ExperimentalOptions.class),
+        GroupIntoBatches.PRE_BATCHING_EXPERIMENT);
+    mergingPipeline
+        .apply(Create.of(KV.of("k", "v")))
+        .apply(Window.into(Sessions.withGapDuration(Duration.standardSeconds(10))))
+        .apply("GIB", GroupIntoBatches.ofSize(5));
+
+    List<String> mergingSteps = new ArrayList<>();
+    mergingPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("GIB/")) {
+              mergingSteps.add(node.getFullName());
+            }
+          }
+        });
+    assertEquals(1, mergingSteps.size());
+    assertFalse(
+        "Merging windows must fall back to non-pre-batched GroupIntoBatches",
+        mergingSteps.stream().anyMatch(name -> name.contains("PreBatch")));
   }
 
   private static List<String> decodeStrings(List<byte[]> encodedList) throws Exception {

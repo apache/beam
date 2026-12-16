@@ -431,7 +431,8 @@ public class GroupIntoBatches<K, InputT>
     SerializableFunction<InputT, Long> weigher = params.getWeigher(valueCoder);
     long maxInBundleBufferBytes = resolveMaxInBundleBufferBytes(input.getPipeline().getOptions());
     if (maxInBundleBufferBytes > 0
-        && input.getWindowingStrategy().getWindowFn().assignsToOneWindow()) {
+        && input.getWindowingStrategy().getWindowFn().assignsToOneWindow()
+        && input.getWindowingStrategy().getWindowFn().isNonMerging()) {
       return input
           .apply(
               "PreBatch",
