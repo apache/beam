@@ -18,6 +18,8 @@
 
 var assert = require("assert");
 var fs = require("fs");
+const os = require("os");
+const path = require("path");
 const { ReviewerConfig } = require("../shared/reviewerConfig");
 const configPath = "test-config.yml";
 const configContents = `labels:
@@ -272,6 +274,53 @@ describe("ReviewerConfig", function () {
       assert.equal(config.isTrustedContributor("TRUSTEDUSER2"), true);
       assert.equal(config.isTrustedContributor("externalUser"), false);
       assert.equal(config.isTrustedContributor(""), false);
+    });
+
+    it("should handle missing or malformed trustedContributors entries safely", function () {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-cfg-"));
+      try {
+        const missingPath = path.join(tmpDir, "missing.yml");
+        fs.writeFileSync(missingPath, "labels: []\nfallbackReviewers: []\n");
+        const missingCfg = new ReviewerConfig(missingPath);
+        assert.deepEqual(missingCfg.getTrustedContributors(), []);
+        assert.equal(missingCfg.isTrustedContributor("anyone"), false);
+
+        const malformedPath = path.join(tmpDir, "malformed.yml");
+        fs.writeFileSync(
+          malformedPath,
+          "labels: []\nfallbackReviewers: []\ntrustedContributors:\n  -\n  - 123\n  - ValidUser\n"
+        );
+        const malformedCfg = new ReviewerConfig(malformedPath);
+        assert.deepEqual(malformedCfg.getTrustedContributors(), ["ValidUser"]);
+        assert.equal(malformedCfg.isTrustedContributor("validuser"), true);
+        assert.equal(malformedCfg.isTrustedContributor("other"), false);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("should preserve trustedContributors and its header comment on updateReviewerForLabel()", function () {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-cfg-"));
+      try {
+        const tmpPath = path.join(tmpDir, "REVIEWERS.yml");
+        fs.writeFileSync(tmpPath, configContents);
+        const config = new ReviewerConfig(tmpPath);
+        config.updateReviewerForLabel("Go", ["testReviewer1", "newReviewer"]);
+
+        const written = fs.readFileSync(tmpPath, "utf-8");
+        assert(written.includes("trustedContributors lists trusted external contributors"));
+        const reloaded = new ReviewerConfig(tmpPath);
+        assert.deepEqual(reloaded.getTrustedContributors(), [
+          "TrustedUser1",
+          "trustedUser2",
+        ]);
+        assert.deepEqual(reloaded.getReviewersForLabel("Go", []), [
+          "testReviewer1",
+          "newReviewer",
+        ]);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 

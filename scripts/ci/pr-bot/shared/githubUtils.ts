@@ -250,10 +250,13 @@ export async function isCommitterOrTrustedContributor(
   try {
     return await checkIfCommitterFn(username);
   } catch (err) {
-    console.log(
-      `Unable to verify committer status for ${username}, treating as non-committer: ${err}`
-    );
-    return false;
+    if ((err as any)?.status === 404) {
+      console.log(
+        `User ${username} not found when checking committer status, treating as non-committer: ${err}`
+      );
+      return false;
+    }
+    throw err;
   }
 }
 

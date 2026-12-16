@@ -74,9 +74,9 @@ async function isSlowReview(pull: any): Promise<boolean> {
   ).data;
   for (const comment of comments) {
     if (
+      comment.user &&
       comment.user.login !== pullAuthor &&
-      comment.user.login !== BOT_NAME &&
-      !github.isBotLogin(comment.user.login)
+      !github.isBotUser(comment.user)
     ) {
       return false;
     }
@@ -91,9 +91,9 @@ async function isSlowReview(pull: any): Promise<boolean> {
   ).data;
   for (const comment of reviewComments) {
     if (
+      comment.user &&
       comment.user.login !== pullAuthor &&
-      comment.user.login !== BOT_NAME &&
-      !github.isBotLogin(comment.user.login)
+      !github.isBotUser(comment.user)
     ) {
       return false;
     }

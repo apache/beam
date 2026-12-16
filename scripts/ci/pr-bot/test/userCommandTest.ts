@@ -122,6 +122,7 @@ describe("userCommand authorization", function () {
       stateClient,
       fakeReviewerConfig,
       {
+        requestedReviewers: ["ui-reviewer", "alice"],
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
           comments.push(body);
@@ -135,6 +136,49 @@ describe("userCommand authorization", function () {
     assert.equal(comments.length, 1);
     assert(comments[0].includes("Reviewers are already assigned to this PR"));
     assert(comments[0].includes("`alice`"));
+    assert(comments[0].includes("`ui-reviewer`"));
+  });
+
+  it("ignores non-command prose ending in r: @ and Markdown blockquotes", async function () {
+    const stateClient = new FakeStateClient({});
+    const comments: string[] = [];
+    let waitedOnAuthor = false;
+
+    const proseProcessed = await processCommand(
+      makePayload(210, "external-author"),
+      "external-author",
+      "Reviewer: @alice and author: @bob please see error: @carol",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+      }
+    );
+    assert.equal(proseProcessed, false);
+    assert.deepEqual(comments, []);
+
+    const quoteProcessed = await processCommand(
+      makePayload(210, "external-author"),
+      "external-author",
+      "> Assigning reviewers:\n> R: @alice for label Python.\n\nwaiting on author",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        nextActionAuthorFn: async () => {
+          waitedOnAuthor = true;
+        },
+      }
+    );
+    assert.equal(quoteProcessed, true);
+    assert.deepEqual(comments, []);
+    assert.equal(waitedOnAuthor, true);
   });
 
   it("rejects assign set of reviewers and stop reviewer notifications from non-committers", async function () {
@@ -167,6 +211,9 @@ describe("userCommand authorization", function () {
       (await stateClient.getPrState(202)).stopReviewerNotifications,
       true
     );
+    assert(
+      comments[0].includes("Automated reviewer notifications are currently stopped")
+    );
 
     const stateClient2 = new FakeStateClient({});
     const processedStop = await processCommand(
@@ -188,7 +235,27 @@ describe("userCommand authorization", function () {
       (await stateClient2.getPrState(203)).stopReviewerNotifications,
       false
     );
-    assert.equal(comments.length, 2);
+
+    const processedAssignActive = await processCommand(
+      makePayload(203, "external-author"),
+      "external-author",
+      "assign set of reviewers",
+      stateClient2,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requested.push(reviewers);
+        },
+      }
+    );
+
+    assert.equal(processedAssignActive, false);
+    assert.deepEqual(requested, []);
+    assert.equal(comments.length, 3);
   });
 
   it("allows committers and trusted contributors to run R: @, stop, and assign set of reviewers", async function () {
@@ -237,6 +304,116 @@ describe("userCommand authorization", function () {
     assert.equal(saved.stopReviewerNotifications, false);
     assert.equal(requested.length, 1);
     assert.equal(Object.values(saved.reviewersAssignedForLabels).length, 1);
+
+    // Authorized stop reviewer notifications
+    await processCommand(
+      makePayload(204, "committer1"),
+      "committer1",
+      "stop reviewer notifications",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => true,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+      }
+    );
+    assert.equal(
+      (await stateClient.getPrState(204)).stopReviewerNotifications,
+      true
+    );
+
+    // Authorized assign set of reviewers when notifications are active
+    const stateClientActive = new FakeStateClient({});
+    await processCommand(
+      makePayload(211, "committer1"),
+      "committer1",
+      "assign set of reviewers",
+      stateClientActive,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => true,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requested.push(reviewers);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+    assert.equal(
+      Object.values(
+        (await stateClientActive.getPrState(211)).reviewersAssignedForLabels
+      ).length,
+      1
+    );
+  });
+
+  it("allows non-restricted commands from external users", async function () {
+    const stateClient = new FakeStateClient({
+      212: { reviewersAssignedForLabels: { Python: "ext-reviewer" } },
+    });
+    const comments: string[] = [];
+    const requested: string[][] = [];
+    let waitedOnAuthor = false;
+
+    const remindProcessed = await processCommand(
+      makePayload(212, "external-author"),
+      "external-author",
+      "remind me after tests pass",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+      }
+    );
+    assert.equal(remindProcessed, true);
+    assert.deepEqual(
+      (await stateClient.getPrState(212)).remindAfterTestsPass,
+      ["external-author"]
+    );
+
+    const waitProcessed = await processCommand(
+      makePayload(212, "external-author"),
+      "external-author",
+      "waiting on author",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        nextActionAuthorFn: async () => {
+          waitedOnAuthor = true;
+        },
+      }
+    );
+    assert.equal(waitProcessed, true);
+    assert.equal(waitedOnAuthor, true);
+
+    const nextProcessed = await processCommand(
+      makePayload(212, "ext-reviewer"),
+      "ext-reviewer",
+      "assign to next reviewer",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        removeRequestedReviewersFn: async () => {},
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requested.push(reviewers);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+    assert.equal(nextProcessed, true);
+    assert.equal(requested.length, 1);
   });
 
   it("ignores commands from bot accounts including github-actions[bot]", async function () {

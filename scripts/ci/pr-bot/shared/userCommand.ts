@@ -29,6 +29,8 @@ const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
 
+const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:\s*@/;
+
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
@@ -51,6 +53,7 @@ export interface UserCommandDeps {
   addLabelsFn?: (pullNumber: number, labels: string[]) => Promise<void>;
   removeLabelFn?: (pullNumber: number, labelName: string) => Promise<void>;
   reviewerAssignments?: any;
+  requestedReviewers?: string[];
   nowMs?: number;
 }
 
@@ -86,7 +89,11 @@ export async function processCommand(
   deps: UserCommandDeps = {}
 ) {
   // Don't process any commands from our bot or other automated bot accounts.
-  if (commentAuthor === BOT_NAME || github.isBotLogin(commentAuthor)) {
+  if (
+    commentAuthor === BOT_NAME ||
+    github.isBotUser(payload?.sender) ||
+    github.isBotLogin(commentAuthor)
+  ) {
     return false;
   }
   console.log(commentAuthor);
@@ -98,12 +105,19 @@ export async function processCommand(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
-  commentText = commentText.toLowerCase();
+  commentText = (commentText || "").replace(/^\s*>.*$/gm, "").toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
-  const assignedReviewers = Object.values(
-    prState.reviewersAssignedForLabels || {}
-  ) as string[];
+  const assignedByLower = new Map<string, string>();
+  for (const reviewer of [
+    ...(Object.values(prState.reviewersAssignedForLabels || {}) as string[]),
+    ...(deps.requestedReviewers || []),
+  ]) {
+    if (reviewer && !assignedByLower.has(reviewer.toLowerCase())) {
+      assignedByLower.set(reviewer.toLowerCase(), reviewer);
+    }
+  }
+  const assignedReviewers = Array.from(assignedByLower.values());
   if (prState.stopReviewerNotifications) {
     // Notifications stopped, only allow "assign set of reviewers"
     if (commentText.indexOf("assign set of reviewers") > -1) {
@@ -112,7 +126,8 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
             "assign set of reviewers",
-            assignedReviewers
+            assignedReviewers,
+            true
           )
         );
         return false;
@@ -128,13 +143,14 @@ export async function processCommand(
       return false;
     }
   } else {
-    if (commentText.indexOf("r: @") > -1) {
+    if (MANUAL_REVIEW_REQUEST_REGEX.test(commentText)) {
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
             "r: @username",
-            assignedReviewers
+            assignedReviewers,
+            false
           )
         );
         return false;
@@ -155,7 +171,8 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
             "stop reviewer notifications",
-            assignedReviewers
+            assignedReviewers,
+            false
           )
         );
         return false;
@@ -176,7 +193,8 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
             "assign set of reviewers",
-            assignedReviewers
+            assignedReviewers,
+            false
           )
         );
         return false;
