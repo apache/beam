@@ -26,6 +26,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -36,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.FileSystems;
 import org.apache.beam.sdk.io.fs.MatchResult;
@@ -72,9 +75,10 @@ public class ManagedSchemaTransformProvider
   private @Nullable Collection<String> supportedIdentifiers;
 
   public ManagedSchemaTransformProvider() {
-    this(null);
+    this(Managed.SUPPORTED_TRANSFORM_IDENTIFIERS);
   }
 
+  @VisibleForTesting
   ManagedSchemaTransformProvider(@Nullable Collection<String> supportedIdentifiers) {
     this.supportedIdentifiers = supportedIdentifiers;
   }
@@ -225,7 +229,81 @@ public class ManagedSchemaTransformProvider
       configMap = remappedConfig;
     }
 
+    // Filter out configuration parameters explicitly denied in available_configs.yaml.
+    @Nullable Set<String> deniedParams = getDeniedConfigs().get(config.getTransformIdentifier());
+    if (deniedParams != null && !deniedParams.isEmpty() && configMap != null) {
+      Map<String, Object> filteredConfig = new HashMap<>(configMap);
+      for (String deniedParam : deniedParams) {
+        if (filteredConfig.containsKey(deniedParam)) {
+          @Nullable Object value = filteredConfig.remove(deniedParam);
+          if (!isEmptyConfigValue(value)) {
+            LOG.warn(
+                "Configuration parameter '{}' is not allowed for Managed transform '{}' and will be ignored.",
+                deniedParam,
+                config.getTransformIdentifier());
+          }
+        }
+      }
+      configMap = filteredConfig;
+    }
+
     return YamlUtils.toBeamRow(configMap, transformSchema, false);
+  }
+
+  private static boolean isEmptyConfigValue(@Nullable Object value) {
+    if (value == null) {
+      return true;
+    }
+    if (value instanceof String) {
+      return ((String) value).isEmpty();
+    }
+    if (value instanceof Collection) {
+      return ((Collection<?>) value).isEmpty();
+    }
+    if (value instanceof Map) {
+      return ((Map<?, ?>) value).isEmpty();
+    }
+    return false;
+  }
+
+  private static class DeniedConfigsHolder {
+    private static final Map<String, Set<String>> INSTANCE = loadDeniedConfigs();
+  }
+
+  @VisibleForTesting
+  static Map<String, Set<String>> getDeniedConfigs() {
+    return DeniedConfigsHolder.INSTANCE;
+  }
+
+  private static Map<String, Set<String>> loadDeniedConfigs() {
+    try (InputStream inputStream =
+        checkStateNotNull(
+            checkStateNotNull(ManagedSchemaTransformProvider.class.getClassLoader())
+                .getResourceAsStream("available_configs.yaml"))) {
+      @Nullable Map<String, Object> rawConfigs = YamlUtils.loadFromStream(inputStream);
+      ImmutableMap.Builder<String, Set<String>> deniedConfigs = ImmutableMap.builder();
+      if (rawConfigs != null) {
+        for (Map.Entry<String, Object> entry : rawConfigs.entrySet()) {
+          if (entry.getValue() instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> transformConfig = (Map<String, Object>) entry.getValue();
+            @Nullable Object denied = transformConfig.get("denied");
+            if (denied instanceof Collection) {
+              ImmutableSet.Builder<String> deniedSet = ImmutableSet.builder();
+              for (Object field : (Collection<?>) denied) {
+                if (field != null) {
+                  deniedSet.add(field.toString());
+                }
+              }
+              deniedConfigs.put(entry.getKey(), deniedSet.build());
+            }
+          }
+        }
+      }
+      return deniedConfigs.build();
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to load available_configs.yaml", e);
+    }
   }
 
   public static Map<String, Map<String, String>> getAliases() {
