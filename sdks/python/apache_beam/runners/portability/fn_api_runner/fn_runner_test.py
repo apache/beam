@@ -33,6 +33,7 @@ import uuid
 from typing import Any
 from typing import Iterator
 from typing import no_type_check
+from unittest import mock
 
 import hamcrest  # pylint: disable=ungrouped-imports
 import numpy as np
@@ -46,6 +47,7 @@ import apache_beam as beam
 from apache_beam.coders import coders
 from apache_beam.coders.coders import StrUtf8Coder
 from apache_beam.io import restriction_trackers
+from apache_beam.io.concat_source_test import RangeSource
 from apache_beam.io.unbounded_source import UnboundedCountingSource
 from apache_beam.io.watermark_estimators import ManualWatermarkEstimator
 from apache_beam.metrics import monitoring_infos
@@ -2574,6 +2576,83 @@ class FnApiRunnerSplitTest(unittest.TestCase):
         first_residual - last_primary - 1,
         len(split_result.residual_roots),
         split_result.residual_roots)
+
+
+class FnApiRunnerProgressTest(unittest.TestCase):
+  def reported_fraction_done(self, read):
+    """Returns the fraction done that the SDK worker reports for a read.
+
+    Runs a pipeline that applies the read transform, and samples the progress
+    reported for the element being read while its second output is held in a
+    downstream transform.
+    """
+    progress_urns = (
+        monitoring_infos.WORK_COMPLETED_URN,
+        monitoring_infos.WORK_REMAINING_URN)
+    progress_coder = coders.IterableCoder(coders.FloatCoder())
+    element_counter = ElementCounter()
+    reported = []
+    in_flight = []
+
+    def record(response):
+      work = {
+          info.urn: sum(progress_coder.decode(info.payload))
+          for info in response.monitoring_infos if info.urn in progress_urns
+      }
+      if work:
+        reported.append(work)
+
+    class RecordingProgressRequester(fn_runner.ProgressRequester):
+      def __init__(self, worker_handler, instruction_id, frequency):
+        super().__init__(
+            worker_handler, instruction_id, frequency, callback=record)
+
+    def split_manager(num_elements):
+      breakpoint = element_counter.set_breakpoint(2)
+      try:
+        # Cede control back to the runner so data can be sent.
+        yield
+        breakpoint.wait()
+        # The second output is now held in the Map below. Skip one report, as
+        # it may have been requested before that.
+        index = len(reported) + 1
+        deadline = time.time() + 10
+        while len(reported) <= index:
+          if time.time() > deadline:
+            raise RuntimeError('Timed out waiting for a progress report')
+          time.sleep(0.01)
+        in_flight.append(reported[index])
+      finally:
+        breakpoint.clear()
+
+    with mock.patch.object(fn_runner,
+                           'ProgressRequester',
+                           RecordingProgressRequester):
+      with fn_runner.split_manager('Hold', split_manager):
+        # Must be GRPC so the progress requests are concurrent to the bundle
+        # process request.
+        with beam.Pipeline(runner=fn_api_runner.FnApiRunner(
+            default_environment=environments.EmbeddedPythonGrpcEnvironment.
+            default(),
+            progress_request_frequency=0.01)) as p:
+          _ = (
+              p
+              | read
+              | 'Hold' >> beam.Map(lambda x: element_counter.increment() or x))
+
+    work, = in_flight
+    completed = work[monitoring_infos.WORK_COMPLETED_URN]
+    remaining = work[monitoring_infos.WORK_REMAINING_URN]
+    return completed / (completed + remaining)
+
+  def test_bounded_source_first_claim_past_range_start(self):
+    # Regression test for https://github.com/apache/beam/issues/42267.
+    # With split_freq=10 the source claims positions 10, 20, ... of the range
+    # [1, 100) and emits ten records per claim, like a file with a header
+    # followed by blocks of records. The second record is in the first block,
+    # which starts 9 positions into the range of 99.
+    read = beam.io.Read(RangeSource(1, 100, split_freq=10))
+    self.assertAlmostEqual(self.reported_fraction_done(read), 9 / 99)
 
 
 class ElementCounter(object):
