@@ -23,6 +23,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -45,9 +46,12 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosDuration;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PythonCallable;
 import org.apache.beam.sdk.schemas.logicaltypes.SchemaLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
@@ -55,9 +59,9 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UnknownLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.experimental.runners.Enclosed;
@@ -444,6 +448,44 @@ public class SchemaTranslationTest {
     }
   }
 
+  /** Tests exchanging a DateTime with SDKs from before it was standard, up to Beam 2.78. */
+  @RunWith(JUnit4.class)
+  public static class LegacyDateTimeTest {
+
+    @Test
+    public void readsArgument() {
+      // Those SDKs send this argument.
+      FieldType type = FieldType.logicalType(SqlTypes.DATETIME);
+      SchemaApi.FieldType proto =
+          SchemaApi.FieldType.newBuilder()
+              .setLogicalType(
+                  LogicalType.newBuilder()
+                      .setUrn(type.getLogicalType().getIdentifier())
+                      .setRepresentation(
+                          SchemaTranslation.fieldTypeToProto(
+                              type.getLogicalType().getBaseType(), false, false))
+                      .setArgumentType(
+                          SchemaTranslation.fieldTypeToProto(FieldType.STRING, false, false))
+                      .setArgument(SchemaTranslation.fieldValueToProto(FieldType.STRING, "")))
+              .build();
+
+      assertThat(SchemaTranslation.fieldTypeFromProto(proto), equalTo(type));
+    }
+
+    @Test
+    public void writesPayload() {
+      // Those SDKs rebuild the type from its payload.
+      SchemaApi.FieldType proto =
+          SchemaTranslation.fieldTypeToProto(FieldType.logicalType(SqlTypes.DATETIME), true, false);
+
+      DateTime payload =
+          (DateTime)
+              SerializableUtils.deserializeFromByteArray(
+                  proto.getLogicalType().getPayload().toByteArray(), "DateTime");
+      assertThat(payload.getArgument(), equalTo((Object) ""));
+    }
+  }
+
   /** Test schema translation of logical types. */
   @RunWith(Parameterized.class)
   public static class LogicalTypesTest {
@@ -467,6 +509,13 @@ public class SchemaTranslationTest {
           // INT16/INT32 subseconds representation boundary.
           .add(FieldType.logicalType(Timestamp.of(4)))
           .add(FieldType.logicalType(Timestamp.of(5)))
+          .add(FieldType.logicalType(DateTime.MILLIS))
+          .add(FieldType.logicalType(DateTime.MICROS))
+          .add(FieldType.logicalType(DateTime.NANOS))
+          .add(FieldType.logicalType(Geometry.of("EPSG:3857")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326", Geography.EdgeAlgorithm.VINCENTY)))
+          .add(FieldType.logicalType(new NullType()))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();

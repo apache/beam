@@ -737,17 +737,18 @@ def _get_arg_placeholders(
   if default_arg_values:
     for a, d in zip(arg_names[-len(default_arg_values):], default_arg_values):
       if core.DoFn.ElementParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.ElementParam))
       elif core.DoFn.KeyParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.KeyParam))
       elif core.DoFn.WindowParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.WindowParam))
       elif core.DoFn.WindowedValueParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(
+            ArgPlaceholder(core.DoFn.WindowedValueParam))
       elif core.DoFn.TimestampParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.TimestampParam))
       elif core.DoFn.PaneInfoParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(ArgPlaceholder(core.DoFn.PaneInfoParam))
       elif core.DoFn.SideInputParam == d:
         # If no more args are present then the value must be passed via kwarg
         try:
@@ -760,7 +761,8 @@ def _get_arg_placeholders(
       elif isinstance(d, core.DoFn.TimerParam):
         args_with_placeholders.append(ArgPlaceholder(d))
       elif isinstance(d, type) and core.DoFn.BundleFinalizerParam == d:
-        args_with_placeholders.append(ArgPlaceholder(d))
+        args_with_placeholders.append(
+            ArgPlaceholder(core.DoFn.BundleFinalizerParam))
       elif isinstance(d, core.DoFn.BundleContextParam):
         args_with_placeholders.append(ArgPlaceholder(d))
       elif isinstance(d, core.DoFn.SetupContextParam):
@@ -907,6 +909,7 @@ class PerWindowInvoker(DoFnInvoker):
           self.restriction = None
           self.watermark_estimator_state = None
           self.current_window_index = None
+          self.stop_window_index = None
           self.threadsafe_restriction_tracker = None
           self.threadsafe_watermark_estimator = None
       return residuals
@@ -961,7 +964,7 @@ class PerWindowInvoker(DoFnInvoker):
     watermark_estimator = self.invoke_create_watermark_estimator(
         self.watermark_estimator_state)
     with self.splitting_lock:
-      if window_index:
+      if window_index is not None:
         self.current_window_index = window_index
         if window_index == 0:
           self.stop_window_index = len(windowed_value.windows)
@@ -1027,17 +1030,17 @@ class PerWindowInvoker(DoFnInvoker):
             'instead, got \'%s\'.') % (windowed_value.value, ))
 
     for i, p in self.placeholders_for_process:
-      if core.DoFn.ElementParam == p:
+      if p is core.DoFn.ElementParam:
         args_for_process[i] = windowed_value.value
-      elif core.DoFn.KeyParam == p:
+      elif p is core.DoFn.KeyParam:
         args_for_process[i] = key
-      elif core.DoFn.WindowParam == p:
+      elif p is core.DoFn.WindowParam:
         args_for_process[i] = window
-      elif core.DoFn.WindowedValueParam == p:
+      elif p is core.DoFn.WindowedValueParam:
         args_for_process[i] = windowed_value
-      elif core.DoFn.TimestampParam == p:
+      elif p is core.DoFn.TimestampParam:
         args_for_process[i] = windowed_value.timestamp
-      elif core.DoFn.PaneInfoParam == p:
+      elif p is core.DoFn.PaneInfoParam:
         args_for_process[i] = windowed_value.pane_info
       elif isinstance(p, core.DoFn.StateParam):
         assert self.user_state_context is not None
@@ -1052,12 +1055,14 @@ class PerWindowInvoker(DoFnInvoker):
                 window,
                 windowed_value.timestamp,
                 windowed_value.pane_info))
-      elif core.DoFn.BundleFinalizerParam == p:
+      elif p is core.DoFn.BundleFinalizerParam:
         args_for_process[i] = self.bundle_finalizer_param
       elif isinstance(p, core.DoFn.BundleContextParam):
         args_for_process[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process = kwargs_for_process or {}
 
@@ -1125,17 +1130,17 @@ class PerWindowInvoker(DoFnInvoker):
         self.has_cached_window_batch_args = True
 
     for i, p in self.placeholders_for_process_batch:
-      if core.DoFn.ElementParam == p:
+      if p is core.DoFn.ElementParam:
         args_for_process_batch[i] = windowed_batch.values
-      elif core.DoFn.KeyParam == p:
+      elif p is core.DoFn.KeyParam:
         raise NotImplementedError(
             'https://github.com/apache/beam/issues/21653: Per-key process_batch'
         )
-      elif core.DoFn.WindowParam == p:
+      elif p is core.DoFn.WindowParam:
         args_for_process_batch[i] = window
-      elif core.DoFn.TimestampParam == p:
+      elif p is core.DoFn.TimestampParam:
         args_for_process_batch[i] = windowed_batch.timestamp
-      elif core.DoFn.PaneInfoParam == p:
+      elif p is core.DoFn.PaneInfoParam:
         assert isinstance(windowed_batch, HomogeneousWindowedBatch)
         args_for_process_batch[i] = windowed_batch.pane_info
       elif isinstance(p, core.DoFn.StateParam):
@@ -1150,6 +1155,8 @@ class PerWindowInvoker(DoFnInvoker):
         args_for_process_batch[i] = self._bundle_context_values[p][1]
       elif isinstance(p, core.DoFn.SetupContextParam):
         args_for_process_batch[i] = self._setup_context_values[p][1]
+      else:
+        raise ValueError(f'Unexpected DoFn parameter placeholder: {p!r}')
 
     kwargs_for_process_batch = kwargs_for_process_batch or {}
 
@@ -1210,7 +1217,7 @@ class PerWindowInvoker(DoFnInvoker):
     """
     def compute_whole_window_split(to_index, from_index):
       restriction_size = restriction_provider.restriction_size(
-          windowed_value, restriction)
+          windowed_value.value, restriction)
       if restriction_size < 0:
         raise ValueError(
             'Expected size >= 0 but received %s.' % restriction_size)
@@ -1398,7 +1405,7 @@ class PerWindowInvoker(DoFnInvoker):
       return None
 
     progress = threadsafe_restriction_tracker.current_progress()
-    if not current_window_index or not progress:
+    if current_window_index is None or not progress:
       return progress
 
     # stop_window_index should always be set if current_window_index is set,

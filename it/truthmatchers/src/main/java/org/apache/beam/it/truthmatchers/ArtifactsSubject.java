@@ -21,6 +21,7 @@ import static org.apache.beam.it.truthmatchers.ArtifactAsserts.assertThatGeneric
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.hash.Hashing;
 import com.google.common.truth.FailureMetadata;
 import com.google.common.truth.Subject;
 import java.nio.charset.StandardCharsets;
@@ -33,7 +34,6 @@ import org.apache.beam.it.common.artifacts.Artifact;
 import org.apache.beam.it.common.artifacts.utils.AvroTestUtil;
 import org.apache.beam.it.common.artifacts.utils.JsonTestUtil;
 import org.apache.beam.it.common.artifacts.utils.ParquetTestUtil;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing;
 
 /**
  * Subject that has assertion operations for artifact lists (GCS files), usually coming from the

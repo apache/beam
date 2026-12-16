@@ -21,6 +21,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Sets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -29,8 +31,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionSpec;
@@ -95,7 +95,7 @@ public class DeleteReaderTest {
       super(
           "/test/data.parquet",
           deletes,
-          TABLE_SCHEMA,
+          TABLE_SCHEMA::findField,
           TABLE_SCHEMA,
           true,
           PreloadedDeletes.empty());
@@ -106,7 +106,13 @@ public class DeleteReaderTest {
         List<DeleteFile> deletes,
         DeleteLoader stub,
         DeleteReader.PreloadedDeletes preloadedDeletes) {
-      super("/test/data.parquet", deletes, TABLE_SCHEMA, TABLE_SCHEMA, true, preloadedDeletes);
+      super(
+          "/test/data.parquet",
+          deletes,
+          TABLE_SCHEMA::findField,
+          TABLE_SCHEMA,
+          true,
+          preloadedDeletes);
       this.stub = stub;
     }
 
@@ -118,7 +124,7 @@ public class DeleteReaderTest {
       super(
           "/test/data.parquet",
           deletes,
-          TABLE_SCHEMA,
+          TABLE_SCHEMA::findField,
           requestedSchema,
           needRowPosCol,
           PreloadedDeletes.empty());

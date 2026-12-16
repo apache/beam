@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Lists;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
@@ -28,9 +31,6 @@ import org.apache.beam.sdk.schemas.utils.FieldValueTypeSupplier;
 import org.apache.beam.sdk.schemas.utils.JavaBeanUtils;
 import org.apache.beam.sdk.schemas.utils.ReflectUtils;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -48,7 +48,7 @@ public class AutoValueSchema extends GetterBasedSchemaProviderV2 {
       TypeDescriptor<?> targetTypeDescriptor =
           Preconditions.checkNotNull(
               AutoValueUtils.getBaseAutoValueClass(typeDescriptor),
-              "unable to determine base AutoValue class for type {}",
+              "unable to determine base AutoValue class for type %s",
               typeDescriptor);
 
       List<Method> methods =
@@ -93,7 +93,7 @@ public class AutoValueSchema extends GetterBasedSchemaProviderV2 {
         targetTypeDescriptor,
         schema,
         AbstractGetterTypeSupplier.INSTANCE,
-        new DefaultTypeConversionsFactory());
+        DefaultTypeConversionsFactory.INSTANCE);
   }
 
   @Override
@@ -114,7 +114,7 @@ public class AutoValueSchema extends GetterBasedSchemaProviderV2 {
           annotated,
           schema,
           AbstractGetterTypeSupplier.INSTANCE,
-          new DefaultTypeConversionsFactory());
+          DefaultTypeConversionsFactory.INSTANCE);
     }
 
     // Try to find a generated builder class. If one exists, use that to generate a

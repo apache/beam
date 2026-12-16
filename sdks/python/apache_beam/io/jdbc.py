@@ -365,7 +365,10 @@ class ReadFromJdbc(ExternalTransform):
     :param query: sql query to be executed
     :param disable_autocommit: disable autocommit on read
     :param output_parallelization: is output parallelization on
-    :param fetch_size: how many rows to fetch
+    :param fetch_size: how many rows to fetch. The MySQL driver ignores it
+                       and loads the whole result into memory unless the
+                       connection sets useCursorFetch=true, for example with
+                       connection_properties='useCursorFetch=true'.
     :param partition_column: enable partitioned reads by splitting on this
                              column
     :param partitions: override the default number of splits when using

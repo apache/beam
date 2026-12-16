@@ -187,9 +187,9 @@ Topics the pipeline itself reads or writes are never created implicitly.
 * **Reading** — bounded and unbounded sources, through the primitive `Read`.
 * **ParDo** — stateless, including multiple outputs.
 * **GroupByKey**, and `Combine` through its GroupByKey expansion.
-* **Windowing** — global, fixed and sliding windows, with the default trigger, allowed lateness, and
-  timestamp combiners. Windowing and triggering run through Beam's own `ReduceFnRunner`, backed by
-  Kafka Streams state and timers.
+* **Windowing** — global, fixed, sliding and session windows, with the default trigger, allowed
+  lateness, and timestamp combiners. Windowing and triggering run through Beam's own
+  `ReduceFnRunner`, backed by Kafka Streams state and timers.
 * **Flatten**, **Redistribute**.
 * **Metrics** — user counters and distributions reported by the SDK harness surface as
   `MetricResults`.
@@ -208,10 +208,9 @@ than a decision, and each is tracked:
 * **Stateful `ParDo` and user timers** ([#39629](https://github.com/apache/beam/issues/39629)) —
   including timer families, looping timers
   and processing-time timers.
-* **Merging windows**, so session windows do not work, and **custom `WindowFn`s**
-    ([#39630](https://github.com/apache/beam/issues/39630)). The standard windows travel as URNs the
-  runner interprets directly; one the
-  user wrote themselves would have to run in the SDK harness, which is not wired up.
+* **Custom `WindowFn`s** ([#39630](https://github.com/apache/beam/issues/39630)). The standard
+  windows travel as URNs the runner interprets directly; one the user wrote themselves would have to
+  run in the SDK harness, which is not wired up.
 * **Splittable `DoFn`**, bounded or unbounded
   ([#39631](https://github.com/apache/beam/issues/39631)).
 * **`TestStream`** ([#39632](https://github.com/apache/beam/issues/39632)).

@@ -76,4 +76,10 @@ if [[ $exit_code == 245 ]]; then
   tox -c tox.ini run --recreate -e "$TOX_ENVIRONMENT"
   exit_code=$?
 fi
+
+# Remove the recreated tox workdir when requested (e.g. multi-env dependency
+# suites) so sequential ML virtualenvs do not exhaust pod ephemeral storage.
+if [[ "${CLEANUP_TOX_ENV:-0}" == "1" && -n "${ENV_NAME:-}" ]]; then
+  rm -rf "target/${ENV_NAME}"
+fi
 exit $exit_code

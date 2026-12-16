@@ -30,6 +30,11 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.primitives.Ints;
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -48,11 +53,6 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.beam.sdk.io.iceberg.SerializableDataFile;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -911,6 +911,7 @@ public class RecordDeltaTaskWriterTest {
             ImmutableSet.of(1),
             true,
             TARGET_FILE_SIZE,
+            TARGET_FILE_SIZE,
             OutputFileFactory.builderFor(t, 1, 1).ioSupplier(() -> io).build(),
             format,
             RecordDeltaTaskWriter.deleteFileFormat(t, format));
@@ -936,6 +937,52 @@ public class RecordDeltaTaskWriterTest {
     t.updateProperties().set(TableProperties.DELETE_DEFAULT_FILE_FORMAT, "avro").commit();
     assertThat(
         RecordDeltaTaskWriter.deleteFileFormat(t, FileFormat.PARQUET), equalTo(FileFormat.AVRO));
+  }
+
+  // Target file size resolution: write.target-file-size-bytes and
+  // write.delete.target-file-size-bytes.
+  @Test
+  public void resolvesDataAndDeleteTargetFileSizes() {
+    Table t = v2Table();
+    assertThat(
+        RecordDeltaTaskWriter.targetDataFileSize(t),
+        equalTo(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT));
+    assertThat(
+        RecordDeltaTaskWriter.targetDeleteFileSize(t),
+        equalTo(TableProperties.DELETE_TARGET_FILE_SIZE_BYTES_DEFAULT));
+
+    t.updateProperties()
+        .set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "123456")
+        .set(TableProperties.DELETE_TARGET_FILE_SIZE_BYTES, "7890")
+        .commit();
+    assertThat(RecordDeltaTaskWriter.targetDataFileSize(t), equalTo(123456L));
+    assertThat(RecordDeltaTaskWriter.targetDeleteFileSize(t), equalTo(7890L));
+  }
+
+  // Rolling uses targetDataFileSize for data files and targetDeleteFileSize for equality deletes
+  // independently. Iceberg's RollingFileWriter checks length every 1000 rows, so 2001 upserts
+  // triggers two rolls (3 files) for a 1-byte target while leaving a 512 MiB target at 1 file.
+  @Test
+  public void dataAndDeleteWritersRollIndependently() throws Exception {
+    Table t1 = v2Table();
+    RecordDeltaTaskWriter rollDeletesOnly =
+        CdcSinkTestUtils.deltaWriter(t1, ImmutableSet.of(1), true, TARGET_FILE_SIZE, 1L);
+    for (int i = 1; i <= 2001; i++) {
+      write(rollDeletesOnly, rec(t1, i, "n" + i, "d" + i), i, ValueKind.INSERT);
+    }
+    WriteResult r1 = rollDeletesOnly.complete();
+    assertThat(r1.dataFiles(), arrayWithSize(1));
+    assertThat(r1.deleteFiles(), arrayWithSize(3));
+
+    Table t2 = v2Table();
+    RecordDeltaTaskWriter rollDataOnly =
+        CdcSinkTestUtils.deltaWriter(t2, ImmutableSet.of(1), true, 1L, TARGET_FILE_SIZE);
+    for (int i = 1; i <= 2001; i++) {
+      write(rollDataOnly, rec(t2, i, "n" + i, "d" + i), i, ValueKind.INSERT);
+    }
+    WriteResult r2 = rollDataOnly.complete();
+    assertThat(r2.dataFiles(), arrayWithSize(3));
+    assertThat(r2.deleteFiles(), arrayWithSize(1));
   }
 
   /**

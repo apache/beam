@@ -28,6 +28,14 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
+import com.google.common.io.BaseEncoding;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -65,6 +73,7 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -72,14 +81,6 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SerializableFunctions;
 import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
@@ -343,6 +344,7 @@ public class BigQueryUtils {
           .put(SqlTypes.TIME.getIdentifier(), StandardSQLTypeName.TIME)
           .put(SqlTypes.DATETIME.getIdentifier(), StandardSQLTypeName.DATETIME)
           .put(SqlTypes.TIMESTAMP.getIdentifier(), StandardSQLTypeName.TIMESTAMP)
+          .put(NanosInstant.IDENTIFIER, StandardSQLTypeName.TIMESTAMP)
           .put("SqlTimeWithLocalTzType", StandardSQLTypeName.TIME)
           .put("Enum", StandardSQLTypeName.STRING)
           .build();
@@ -585,12 +587,18 @@ public class BigQueryUtils {
         field.setMode(Mode.REPEATED.toString());
       }
       Schema.LogicalType<?, ?> logicalType = type.getLogicalType();
-      if (logicalType != null && Timestamp.IDENTIFIER.equals(logicalType.getIdentifier())) {
-        int precision = Preconditions.checkArgumentNotNull(logicalType.getArgument());
-        if (precision != 9) {
-          throw new IllegalArgumentException(
-              "Unsupported precision for Timestamp logical type " + precision);
+      if (logicalType != null
+          && (Timestamp.IDENTIFIER.equals(logicalType.getIdentifier())
+              || NanosInstant.IDENTIFIER.equals(logicalType.getIdentifier()))) {
+        if (Timestamp.IDENTIFIER.equals(logicalType.getIdentifier())) {
+          int precision = Preconditions.checkArgumentNotNull(logicalType.getArgument());
+          if (precision != 9) {
+            throw new IllegalArgumentException(
+                "Unsupported precision for Timestamp logical type " + precision);
+          }
         }
+        // Both Timestamp.NANOS and NanosInstant carry nanosecond values, which BigQuery
+        // stores in TIMESTAMP(12) columns.
         field.setType(StandardSQLTypeName.TIMESTAMP.toString()).setTimestampPrecision(12L);
       } else {
         field.setType(toStandardSQLTypeName(type).toString());
@@ -835,7 +843,8 @@ public class BigQueryUtils {
           java.time.format.DateTimeFormatter localDateTimeFormatter =
               (0 == localDateTime.getNano()) ? ISO_LOCAL_DATE_TIME : BIGQUERY_DATETIME_FORMATTER;
           return localDateTimeFormatter.format(localDateTime);
-        } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+        } else if (Timestamp.IDENTIFIER.equals(identifier)
+            || NanosInstant.IDENTIFIER.equals(identifier)) {
           return BigQueryAvroUtils.formatTimestamp((java.time.Instant) fieldValue);
         } else if ("Enum".equals(identifier)) {
           return fieldType
@@ -938,7 +947,8 @@ public class BigQueryUtils {
         } catch (NumberFormatException e) {
           return java.time.Instant.parse(jsonBQString);
         }
-      } else if (fieldType.isLogicalType(Timestamp.IDENTIFIER)) {
+      } else if (fieldType.isLogicalType(Timestamp.IDENTIFIER)
+          || fieldType.isLogicalType(NanosInstant.IDENTIFIER)) {
         if (!jsonBQString.contains("UTC")) {
           BigDecimal bd = new BigDecimal(jsonBQString);
           long seconds = bd.longValue();
