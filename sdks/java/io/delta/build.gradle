@@ -33,6 +33,9 @@ def bigdataoss_gcs_connector_version = "4.0.4"
 
 def parquet_version = "1.16.0"
 
+// Delta requires the Hadoop Subject compatibility fix for Java 25 (#42051).
+def delta_hadoop_version = "3.4.3"
+
 dependencies {
     implementation project(path: ":sdks:java:core", configuration: "shadow")
     implementation project(path: ":model:pipeline", configuration: "shadow")
@@ -42,7 +45,14 @@ dependencies {
     permitUnusedDeclared library.java.delta_kernel_api
     permitUnusedDeclared library.java.delta_kernel_defaults
 
-    implementation library.java.hadoop_common
+    implementation "org.apache.hadoop:hadoop-common:$delta_hadoop_version"
+    // Declare these explicitly so Maven consumers receive the aligned runtime too.
+    implementation "org.apache.hadoop:hadoop-auth:$delta_hadoop_version"
+    implementation "org.apache.hadoop:hadoop-client-api:$delta_hadoop_version"
+    implementation "org.apache.hadoop:hadoop-client-runtime:$delta_hadoop_version"
+    permitUnusedDeclared "org.apache.hadoop:hadoop-auth:$delta_hadoop_version"
+    permitUnusedDeclared "org.apache.hadoop:hadoop-client-api:$delta_hadoop_version"
+    permitUnusedDeclared "org.apache.hadoop:hadoop-client-runtime:$delta_hadoop_version"
     // implementation library.java.slf4j_api
     implementation "org.apache.parquet:parquet-column:$parquet_version"
     implementation "org.apache.parquet:parquet-hadoop:$parquet_version"
@@ -58,7 +68,7 @@ dependencies {
     permitUnusedDeclared "com.google.cloud.bigdataoss:gcsio:$bigdataoss_gcs_connector_version"
     permitUnusedDeclared "com.google.cloud.bigdataoss:util:$bigdataoss_gcs_connector_version"
 
-    runtimeOnly library.java.hadoop_aws
+    runtimeOnly "org.apache.hadoop:hadoop-aws:$delta_hadoop_version"
 
     // For Avro conversions
     testImplementation project(":sdks:java:extensions:avro")
@@ -81,6 +91,13 @@ dependencies {
 }
 
 configurations.all {
+    // Override the shared catalog only for this connector's Hadoop family.
+    resolutionStrategy.force(['hadoop-common', 'hadoop-auth', 'hadoop-client-api', 'hadoop-client-runtime',
+      'hadoop-aws', 'hadoop-client', 'hadoop-hdfs', 'hadoop-hdfs-client',
+      'hadoop-mapreduce-client-core'].collect {
+        "org.apache.hadoop:$it:$delta_hadoop_version"
+    })
+
     // Exclude conflicting logging frameworks
     exclude group: "org.apache.logging.log4j", module: "log4j-slf4j2-impl"
     exclude group: "org.apache.logging.log4j", module: "log4j-slf4j-impl"
