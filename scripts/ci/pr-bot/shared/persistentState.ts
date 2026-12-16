@@ -53,18 +53,24 @@ export async function commitStateToRepo(
 
   await exec.exec("git", ["commit", "-m", "Updating config from bot"]);
 
-  for (let attempt = 1; attempt <= maxPushAttempts; attempt++) {
+  const attempts = Math.max(1, maxPushAttempts);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       await exec.exec("git", ["push", "origin", "pr-bot-state"]);
       return true;
     } catch (pushErr) {
-      if (attempt >= maxPushAttempts) {
+      if (attempt >= attempts) {
         throw pushErr;
       }
       console.log(
-        `Push to pr-bot-state failed (attempt ${attempt}/${maxPushAttempts}), rebasing and retrying: ${pushErr}`
+        `Push to pr-bot-state failed (attempt ${attempt}/${attempts}), rebasing and retrying: ${pushErr}`
       );
-      await exec.exec("git", ["fetch", "origin", "pr-bot-state"]);
+      await exec.exec("git", [
+        "fetch",
+        "--deepen=50",
+        "origin",
+        "pr-bot-state",
+      ]);
       try {
         await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
       } catch (rebaseErr) {
