@@ -1644,9 +1644,19 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def var(self, axis, skipna, level, ddof, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.var(ddof=ddof))
+    self = self.dropna()  # pylint: disable=self-cls-assignment
     return self._var(ddof)
+
+  def _nan_if_any_na(self, result):
+    """Returns NaN instead of the deferred scalar result if this Series has
+    any NaN, like pandas does for skipna=False. The moments computed for
+    var, skew and kurtosis skip NaN, so they can't give that themselves."""
+    return result.apply(
+        lambda result, has_na: float('nan') if has_na else result,
+        name='nan_if_any_na',
+        args=[self.isna().any()])
 
   def _var(self, ddof=1, min_periods=None):
     # See the online, numerically stable formulae at
@@ -1656,9 +1666,19 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     def compute_moments(x):
       n = len(x)
       m = x.std(ddof=0)**2 * n
+      if m is pd.NA:
+        m = float('nan')
       s = x.sum()
+      lo, hi = x.min(), x.max()
+      # Check before constructing the frame, which can narrow float128 extrema.
+      # Empty partitions must not affect the finite-constant check.
+      try:
+        finite = n == 0 or (np.isfinite(lo) and np.isfinite(hi))
+      except TypeError:
+        # NumPy does not accept some numeric objects, e.g. Fraction or big ints.
+        finite = math.isfinite(lo) and math.isfinite(hi)
       return pd.DataFrame(
-          dict(m=[m], s=[s], n=[n], min=[x.min()], max=[x.max()]))
+          dict(m=[m], s=[s], n=[n], min=[lo], max=[hi], finite=[finite]))
 
     def combine_moments(data):
       m = s = n = 0.0
@@ -1677,9 +1697,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           lo, hi = min(lo, datum.min), max(hi, datum.max)
       if n <= ddof or n < (min_periods or 0):
         return float('nan')
-      elif lo == hi:
-        # Combining partitions can leave rounding error in m for a constant
-        # series, e.g. one of 0.1s, so return exactly 0.
+      elif lo == hi and data['finite'].all():
+        # Combining partitions can leave rounding error in m for a finite
+        # constant series, e.g. one of 0.1s, so return exactly 0.
         return 0.0
       else:
         return m / (n - ddof)
@@ -1725,8 +1745,10 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def skew(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.skew())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
+
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
     # Note that we are calculating the unbias (sample) version of skew here.
@@ -1787,8 +1809,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def kurtosis(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.kurtosis())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
 
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
@@ -4714,9 +4737,12 @@ def _liftable_agg(meth, postagg_meth=None):
       return _unliftable_agg(meth)(self, *args, **kwargs)
 
     to_group = self._ungrouped.proxy().index
-    is_categorical_grouping = any(
+    # With observed=True a partition emits only the categories it holds, so the
+    # aggregation is parallelizable like any other grouping.
+    only_observed_categories = self._kwargs.get('observed') is True
+    is_categorical_grouping = not only_observed_categories and any(
         isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
-        for i in self._grouping_indexes)
+        for i in range(to_group.nlevels))
     groupby_kwargs = self._kwargs
     group_keys = self._group_keys
 
@@ -4768,9 +4794,10 @@ def _unliftable_agg(meth):
 
     to_group = self._ungrouped.proxy().index
     group_keys = self._group_keys
-    is_categorical_grouping = any(
+    only_observed_categories = self._kwargs.get('observed') is True
+    is_categorical_grouping = not only_observed_categories and any(
         isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
-        for i in self._grouping_indexes)
+        for i in range(to_group.nlevels))
 
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)

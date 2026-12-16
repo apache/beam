@@ -88,7 +88,7 @@ jobs:
         run: |
           echo "datetime=$(date '+%m%d%H%M%S' --utc)" >> $GITHUB_OUTPUT
       # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
-      - name: run SideInput Dataflow Batch Python Load Test 1 (1gb-1kb-10workers-1window-1key-percent-dict)
+      - name: run SideInput Dataflow Batch Python Load Test 1 (2gb-1kb-10workers-1window-1key-percent-dict)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -106,7 +106,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_SideInput_Dataflow_Batch_test_arguments_2 }} --job_name=load-tests-python-dataflow-batch-sideinput-2-${{ steps.datetime.outputs.datetime }}' \
-      - name: run SideInput Dataflow Batch Python Load Test 3 (10gb-1kb-10workers-1window-first-iterable)
+      - name: run SideInput Dataflow Batch Python Load Test 3 (10gb-1kb-10workers-1window-10-percent-iterable)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -115,7 +115,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_SideInput_Dataflow_Batch_test_arguments_3 }} --job_name=load-tests-python-dataflow-batch-sideinput-3-${{ steps.datetime.outputs.datetime }}' \
-      - name: run SideInput Dataflow Batch Python Load Test 4 (10gb-1kb-10workers-1window-iterable)
+      - name: run SideInput Dataflow Batch Python Load Test 4 (15gb-1kb-10workers-1window-iterable)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -160,7 +160,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_SideInput_Dataflow_Batch_test_arguments_8 }} --job_name=load-tests-python-dataflow-batch-sideinput-8-${{ steps.datetime.outputs.datetime }}' \
-      - name: run SideInput Dataflow Batch Python Load Test 9 (10gb-1kb-10workers-1000window-first-iterable)
+      - name: run SideInput Dataflow Batch Python Load Test 9 (2gb-1kb-10workers-200window-first-iterable)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -169,7 +169,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_SideInput_Dataflow_Batch_test_arguments_9 }} --job_name=load-tests-python-dataflow-batch-sideinput-9-${{ steps.datetime.outputs.datetime }}' \
-      - name: run SideInput Dataflow Batch Python Load Test 10 (10gb-1kb-10workers-1000window-iterable)
+      - name: run SideInput Dataflow Batch Python Load Test 10 (2gb-1kb-10workers-200window-iterable)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run

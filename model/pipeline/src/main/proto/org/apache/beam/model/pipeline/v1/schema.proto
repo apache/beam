@@ -247,6 +247,47 @@ message LogicalTypes {
     //     e.g. -1.5s at precision 6 is {seconds: -2, subseconds: 500000}.
     TIMESTAMP = 9 [(org.apache.beam.model.pipeline.v1.beam_urn) =
       "beam:logical_type:timestamp:v1"];
+
+    // A URN for DateTime type
+    //   - Representation type: ROW<Date: INT64, Time: INT64>
+    //   - Argument type: INT32, the precision, which is optional. An SDK may
+    //     send no argument, or an empty STRING, when there is none.
+    //     A date and wall-clock time without a timezone. Date counts days
+    //     since the epoch, and Time counts nanoseconds since midnight at every
+    //     precision. The precision is the number of decimal digits of the
+    //     fraction of a second, and every finer digit is zero. Without a
+    //     precision, a value can have any digits.
+    DATETIME = 10 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:datetime:v1"];
+
+    // A URN for Geometry type
+    //   - Representation type: BYTES
+    //   - Argument type: STRING, the coordinate reference system (CRS), such
+    //     as "OGC:CRS84". It's always set.
+    //     A geometry in ISO well-known binary (WKB). Its edges are straight
+    //     lines in the CRS's coordinates.
+    GEOMETRY = 11 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:geometry:v1"];
+
+    // A URN for Geography type
+    //   - Representation type: BYTES
+    //   - Argument type: ROW<crs: STRING, algorithm: STRING>, both always set.
+    //     crs is the coordinate reference system (CRS), such as "OGC:CRS84".
+    //     algorithm says how to draw the edge between two points. It's one of
+    //     "spherical" (great-circle arcs), "vincenty", "thomas", "andoyer" or
+    //     "karney". These are the edge interpolation algorithms from the
+    //     Parquet spec:
+    //     https://github.com/apache/parquet-format/blob/master/Geospatial.md#edge-interpolation-algorithm
+    //     A geography in ISO well-known binary (WKB).
+    GEOGRAPHY = 12 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:geography:v1"];
+
+    // A URN for Null type
+    //   - Representation type: STRING
+    //     A field that is always null. Since null is its only value, nothing
+    //     is ever encoded with the representation.
+    NULL = 13 [(org.apache.beam.model.pipeline.v1.beam_urn) =
+      "beam:logical_type:null:v1"];
   }
 }
 

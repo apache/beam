@@ -257,12 +257,15 @@ class FakeSecret(beam.Secret):
 class MockNoOpDecrypt(beam.transforms.util._DecryptMessage):
   def __init__(self, hmac_key_secret, key_coder, value_coder):
     hmac_key = hmac_key_secret.get_secret_bytes()
-    self.fernet_tester = Fernet(hmac_key)
     self.known_hmacs = []
     for key in ['a', 'b', 'c']:
       self.known_hmacs.append(
           hmac.new(hmac_key, key_coder.encode(key), hashlib.sha256).digest())
     super().__init__(hmac_key_secret, key_coder, value_coder)
+
+  def setup(self):
+    super().setup()
+    self.fernet_tester = Fernet(self.hmac_key_secret.get_secret_bytes())
 
   def process(self, element):
     final_elements = list(super().process(element))

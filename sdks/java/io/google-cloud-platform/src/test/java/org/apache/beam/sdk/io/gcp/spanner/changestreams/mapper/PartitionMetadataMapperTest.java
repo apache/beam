@@ -32,11 +32,11 @@ import static org.junit.Assert.assertEquals;
 
 import com.google.cloud.Timestamp;
 import com.google.cloud.spanner.Struct;
+import com.google.common.collect.Sets;
 import java.util.Collections;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.dao.PartitionMetadataDao;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.PartitionMetadata;
 import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.PartitionMetadata.State;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.junit.Before;
 import org.junit.Test;
 

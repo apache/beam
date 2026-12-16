@@ -86,7 +86,7 @@ dependencies {
   shadow project(path: ":model:job-management", configuration: "shadow")
   shadow project(path: ":sdks:java:transform-service:launcher")
   shadow library.java.vendored_grpc_1_69_0
-  shadow library.java.vendored_guava_32_1_2_jre
+  shadow library.java.guava
   shadow library.java.byte_buddy
   shadow library.java.commons_compress
   shadow library.java.commons_lang3
@@ -105,7 +105,6 @@ dependencies {
   shadow library.java.joda_time
   provided library.java.json_org
   implementation library.java.everit_json_schema
-  implementation library.java.guava
   implementation library.java.snake_yaml
   shadowTest library.java.everit_json_schema
   provided library.java.junit

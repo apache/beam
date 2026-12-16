@@ -17,6 +17,9 @@
  */
 package org.apache.beam.runners.spark.translation;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.Maps;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Serializable;
 import java.util.HashMap;
@@ -49,9 +52,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.api.java.function.FlatMapFunction;
 import org.apache.spark.api.java.function.Function;
@@ -157,8 +157,7 @@ public final class TranslationUtils {
   /** A pair to {@link KV} function . */
   static class FromPairFunction<K, V>
       implements Function<Tuple2<K, V>, KV<K, V>>,
-          org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Function<
-              Tuple2<K, V>, KV<K, V>> {
+          com.google.common.base.Function<Tuple2<K, V>, KV<K, V>> {
     @Override
     public KV<K, V> call(Tuple2<K, V> t2) {
       return KV.of(t2._1(), t2._2());
@@ -191,8 +190,7 @@ public final class TranslationUtils {
   /** Extract window from a {@link KV} with {@link WindowedValue} value. */
   static class ToKVByWindowInValueFunction<K, V>
       implements Function<KV<K, WindowedValue<V>>, WindowedValue<KV<K, V>>>,
-          org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Function<
-              KV<K, WindowedValue<V>>, WindowedValue<KV<K, V>>> {
+          com.google.common.base.Function<KV<K, WindowedValue<V>>, WindowedValue<KV<K, V>>> {
 
     @Override
     public WindowedValue<KV<K, V>> call(KV<K, WindowedValue<V>> kv) {

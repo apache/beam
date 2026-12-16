@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.flink.adapter;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
@@ -42,8 +45,6 @@ import org.apache.beam.sdk.values.PInput;
 import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.flink.api.java.DataSet;
 import org.apache.flink.api.java.ExecutionEnvironment;
 import org.apache.flink.api.java.operators.MapOperator;
@@ -193,7 +194,9 @@ public class BeamFlinkDataSetAdapter {
           FlinkBatchPortablePipelineTranslator.BatchTranslationContext context =
               FlinkBatchPortablePipelineTranslator.createTranslationContext(
                   JobInfo.create(
-                      "unusedJobId",
+                      // Unique per translation so sequential adapter jobs on the same TaskManager
+                      // do not share cached FlinkExecutableStageContextFactory entries.
+                      UUID.randomUUID().toString(),
                       "unusedJobName",
                       "unusedRetrievalToken",
                       PipelineOptionsTranslation.toProto(pipelineOptions)),
