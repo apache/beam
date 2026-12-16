@@ -66,7 +66,11 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       DatasetService datasetService,
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
-    // Lookup first in the local cache, and fall back to the static cache if necessary.
+    // Lookup first in the local cache without allocating a Callable lambda on cache hits.
+    MessageConverter<ElementT> local = localMessageConverters.getIfPresent(destination);
+    if (local != null) {
+      return local;
+    }
     return localMessageConverters.get(
         destination,
         () ->

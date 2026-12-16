@@ -26,7 +26,7 @@ const {
 } = require("../shared/persistentState");
 
 describe("PersistentState", function () {
-  it("batches multiple writes into a single commit and push on flush()", async function () {
+  it("writes PR state JSON and commits/pushes immediately", async function () {
     const origCwd = process.cwd();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-bot-state-test-"));
     try {
@@ -41,27 +41,14 @@ describe("PersistentState", function () {
       };
 
       const state = new PersistentState({ execFn, skipBranchSwitch: true });
-      state.beginBatch();
-
       await state.writePrState(101, { nextAction: "Reviewers" });
-      await state.writePrState(102, { nextAction: "Author" });
 
-      assert.equal(calls.length, 0, "Should not commit/push before flush()");
       assert.equal(fs.existsSync("state/pr-state/pr-101.json"), true);
-      assert.equal(fs.existsSync("state/pr-state/pr-102.json"), true);
-
-      const flushed = await state.flush();
-      assert.equal(flushed, true);
       assert.equal(
         calls.filter((c) => c.startsWith("git push")).length,
         1,
-        "Expected a single git push for all batched writes"
+        "Expected writePrState to push immediately"
       );
-
-      // Subsequent flush with no new writes is a no-op
-      const secondFlush = await state.flush();
-      assert.equal(secondFlush, false);
-      assert.equal(calls.filter((c) => c.startsWith("git push")).length, 1);
     } finally {
       process.chdir(origCwd);
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -92,6 +79,55 @@ describe("PersistentState", function () {
       calls.some((c) => c === "git rebase origin/pr-bot-state"),
       "Expected git rebase origin/pr-bot-state before retry"
     );
+  });
+
+  it("falls back to merge with -X ours when rebase conflicts and retries push", async function () {
+    const calls: string[] = [];
+    let pushAttempts = 0;
+    const execFn = async (cmd: string, args: string[] = []) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "diff") {
+        return 1;
+      }
+      if (args[0] === "push") {
+        pushAttempts += 1;
+        if (pushAttempts === 1) {
+          throw new Error("non-fast-forward");
+        }
+      }
+      if (args[0] === "rebase" && args[1] === "origin/pr-bot-state") {
+        throw new Error("merge conflict");
+      }
+      return 0;
+    };
+
+    const pushed = await commitStateToRepo(execFn, 3);
+    assert.equal(pushed, true);
+    assert.equal(pushAttempts, 2);
+    assert.ok(calls.includes("git rebase --abort"));
+    assert.ok(
+      calls.includes("git pull --no-rebase -X ours origin pr-bot-state")
+    );
+  });
+
+  it("rethrows after exhausting maxPushAttempts", async function () {
+    let pushAttempts = 0;
+    const execFn = async (_cmd: string, args: string[] = []) => {
+      if (args[0] === "diff") {
+        return 1;
+      }
+      if (args[0] === "push") {
+        pushAttempts += 1;
+        throw new Error("non-fast-forward");
+      }
+      return 0;
+    };
+
+    await assert.rejects(
+      () => commitStateToRepo(execFn, 2),
+      /non-fast-forward/
+    );
+    assert.equal(pushAttempts, 2);
   });
 });
 
