@@ -77,14 +77,6 @@ public abstract class IcebergCatalogConfig implements Serializable {
   private static final ConcurrentHashMap<IcebergCatalogConfig, Catalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
 
-  /**
-   * Catalog and Hadoop configuration properties with their secret placeholders resolved, cached per
-   * JVM like {@link #CATALOG_CACHE}, so secrets are fetched once and not for every Hadoop
-   * configuration that is created. A rotated secret is picked up by new worker processes.
-   */
-  private static final ConcurrentHashMap<IcebergCatalogConfig, ResolvedProperties>
-      RESOLVED_PROPERTIES_CACHE = new ConcurrentHashMap<>();
-
   /** The name of the catalog. */
   @Pure
   @Nullable
@@ -113,23 +105,27 @@ public abstract class IcebergCatalogConfig implements Serializable {
 
   /**
    * Constructs and returns a new {@link Configuration} populated with properties from {@link
-   * #getConfigProperties()}, with their secret placeholders resolved.
+   * #getConfigProperties()}, with their secret placeholders resolved. Each secret is fetched once
+   * per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String, boolean)}).
    */
   public Configuration getHadoopConfiguration() {
     Configuration config = new Configuration();
-    for (Map.Entry<String, String> prop : resolvedProperties().configProperties.entrySet()) {
+    for (Map.Entry<String, String> prop :
+        CatalogSecrets.resolve(getConfigProperties()).entrySet()) {
       config.set(prop.getKey(), prop.getValue());
     }
     return config;
   }
 
   /**
-   * Returns {@link #getCatalogProperties()} with their secret placeholders resolved.
+   * Returns {@link #getCatalogProperties()} with their secret placeholders resolved. Each secret is
+   * fetched once per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String,
+   * boolean)}).
    *
    * <p>The returned map can contain secret values, so it must not be serialized or logged.
    */
   public Map<String, String> getResolvedCatalogProperties() {
-    return resolvedProperties().catalogProperties;
+    return CatalogSecrets.resolve(getCatalogProperties());
   }
 
   /**
@@ -140,27 +136,6 @@ public abstract class IcebergCatalogConfig implements Serializable {
   String restoreSecretPlaceholdersInFileIoJson(String fileIoJson) {
     return CatalogSecrets.restorePlaceholdersInFileIoJson(
         fileIoJson, getCatalogProperties(), getResolvedCatalogProperties());
-  }
-
-  private ResolvedProperties resolvedProperties() {
-    return RESOLVED_PROPERTIES_CACHE.computeIfAbsent(
-        this,
-        config ->
-            new ResolvedProperties(
-                CatalogSecrets.resolve(config.getCatalogProperties()),
-                CatalogSecrets.resolve(config.getConfigProperties())));
-  }
-
-  /** Resolved properties. Not serializable, so secret values stay in memory. */
-  private static final class ResolvedProperties {
-    final Map<String, String> catalogProperties;
-    final Map<String, String> configProperties;
-
-    ResolvedProperties(
-        Map<String, String> catalogProperties, Map<String, String> configProperties) {
-      this.catalogProperties = catalogProperties;
-      this.configProperties = configProperties;
-    }
   }
 
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {

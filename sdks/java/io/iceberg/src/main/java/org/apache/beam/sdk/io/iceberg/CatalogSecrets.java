@@ -42,7 +42,10 @@ class CatalogSecrets {
 
   private CatalogSecrets() {}
 
-  /** Returns {@code properties} with the secret placeholders in each value resolved. */
+  /**
+   * Returns {@code properties} with the secret placeholders in each value resolved. Each secret is
+   * fetched once per JVM (see {@link Secret#resolvePlaceholders(String, boolean)}).
+   */
   static Map<String, String> resolve(@Nullable Map<String, String> properties) {
     if (properties == null || properties.isEmpty()) {
       return ImmutableMap.of();
@@ -51,7 +54,7 @@ class CatalogSecrets {
     for (Map.Entry<String, String> entry : properties.entrySet()) {
       String value = entry.getValue();
       if (entry.getKey() != null && value != null) {
-        resolved.put(entry.getKey(), Secret.resolvePlaceholders(value));
+        resolved.put(entry.getKey(), Secret.resolvePlaceholders(value, /* cacheSecrets= */ true));
       }
     }
     return ImmutableMap.copyOf(resolved);

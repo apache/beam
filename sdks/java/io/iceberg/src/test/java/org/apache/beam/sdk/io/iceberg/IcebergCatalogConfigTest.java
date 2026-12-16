@@ -30,6 +30,7 @@ import java.io.ObjectOutputStream;
 import java.nio.charset.StandardCharsets;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -148,12 +149,12 @@ public class IcebergCatalogConfigTest {
       assertEquals(secret, config.getResolvedCatalogProperties().get("token"));
       assertEquals(secret, config.getHadoopConfiguration().get("fs.s3a.secret.key"));
     }
-    // A deserialized copy is equal, so it uses the same cached values.
+    // A deserialized copy shares the cached secrets.
     IcebergCatalogConfig copy = SerializableUtils.clone(config);
     assertEquals(secret, copy.getHadoopConfiguration().get("fs.s3a.secret.key"));
 
-    // Once for the catalog properties and once for the Hadoop configuration properties.
-    assertEquals(2, IcebergTestSecretRegistrar.fetches(secret));
+    // The catalog and Hadoop configuration properties use the same secret, which is fetched once.
+    assertEquals(1, TestSecretRegistrar.fetches(secret));
   }
 
   @Test

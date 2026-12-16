@@ -29,7 +29,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
@@ -132,14 +131,6 @@ public abstract class SerializableTableSpec implements Serializable {
   /** The {@link FileIO}s that specs share, keyed by FileIO JSON and storage credentials. */
   private static final Map<KV<String, @Nullable List<String>>, SharedFileIO> SHARED_FILE_IOS =
       new HashMap<>();
-
-  /**
-   * FileIO JSON with secret placeholders, mapped to the JSON with the placeholders resolved, so
-   * secrets are fetched once per JVM and not each time a shared {@link FileIO} is created. Only the
-   * few distinct FileIO JSONs of the pipeline's catalogs are cached; storage credentials are not
-   * part of the key.
-   */
-  private static final Map<String, String> RESOLVED_FILE_IO_JSONS = new ConcurrentHashMap<>();
 
   /** Releases a spec's shared {@link FileIO} once the spec is unreachable. */
   private static final Cleaner CLEANER = Cleaner.create();
@@ -315,9 +306,9 @@ public abstract class SerializableTableSpec implements Serializable {
   }
 
   private FileIO newFileIO(@Nullable Configuration conf) {
-    // The FileIO JSON may have secret placeholders (see fromTable), resolved only here.
-    String fileIoJson =
-        RESOLVED_FILE_IO_JSONS.computeIfAbsent(getFileIoJson(), CatalogSecrets::resolveFileIoJson);
+    // The FileIO JSON may have secret placeholders (see fromTable), resolved only here. Each secret
+    // is fetched once per JVM.
+    String fileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
     FileIO fileIO =
         conf != null ? FileIOParser.fromJson(fileIoJson, conf) : FileIOParser.fromJson(fileIoJson);
     List<String> credentialJsons = getStorageCredentialJsons();
