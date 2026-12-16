@@ -132,6 +132,10 @@ class CatalogSecrets {
     if (rawProperties == null || rawProperties.isEmpty()) {
       return fileIoJson;
     }
+    // Skip parsing the JSON if no catalog property has a secret placeholder.
+    if (rawProperties.values().stream().noneMatch(v -> v != null && v.contains("${"))) {
+      return fileIoJson;
+    }
     Map<String, String> raw = rawProperties;
     return transformFileIoProperties(
         fileIoJson, props -> restorePlaceholders(props, raw, resolvedProperties));
@@ -175,6 +179,24 @@ class CatalogSecrets {
       return JsonUtil.mapper().writeValueAsString(root);
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to parse FileIO JSON", e);
+    }
+  }
+
+  /**
+   * Returns {@link org.apache.iceberg.io.FileIOParser} JSON with the values of {@link #isSensitive}
+   * properties hidden, for {@code toString()} and logs.
+   */
+  static String redactFileIoJson(String fileIoJson) {
+    try {
+      return transformFileIoProperties(
+          fileIoJson,
+          props -> {
+            Map<String, String> redacted = new LinkedHashMap<>(props);
+            redacted.replaceAll((key, value) -> isSensitive(key) ? REDACTED : value);
+            return redacted;
+          });
+    } catch (UncheckedIOException e) {
+      return REDACTED;
     }
   }
 

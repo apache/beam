@@ -505,7 +505,7 @@ public abstract class SerializableTableSpec implements Serializable {
       sortOrdersJson.put(entry.getKey(), SortOrderParser.toJson(entry.getValue()));
     }
 
-    SerializableTableSpec.Builder builder =
+    SerializableTableSpec spec =
         builder()
             .setTableIdentifierString(tableIdentifierString)
             .setName(table.name())
@@ -519,12 +519,54 @@ public abstract class SerializableTableSpec implements Serializable {
             .setProperties(table.properties())
             .setFileIO(table.io())
             .setEncryptedKeyJsons(encryptedKeyJsons)
-            .setLastUpdatedMillis(lastUpdatedMillis);
-    if (catalogConfig != null) {
-      builder.setFileIoJson(
-          catalogConfig.restoreSecretPlaceholdersInFileIoJson(FileIOParser.toJson(table.io())));
+            .setLastUpdatedMillis(lastUpdatedMillis)
+            .build();
+    if (catalogConfig == null) {
+      return spec;
     }
-    return builder.build();
+    String fileIoJson = spec.getFileIoJson();
+    String restoredFileIoJson = catalogConfig.restoreSecretPlaceholdersInFileIoJson(fileIoJson);
+    return restoredFileIoJson.equals(fileIoJson)
+        ? spec
+        : spec.toBuilder().setFileIoJson(restoredFileIoJson).build();
+  }
+
+  /**
+   * Like the AutoValue {@code toString()}, but hides the values of sensitive {@link FileIO}
+   * properties and the storage credentials, which can hold secrets.
+   */
+  @Override
+  public final String toString() {
+    List<String> credentialJsons = getStorageCredentialJsons();
+    return "SerializableTableSpec{tableIdentifierString="
+        + getTableIdentifierString()
+        + ", name="
+        + getName()
+        + ", location="
+        + getLocation()
+        + ", schemaId="
+        + getSchemaId()
+        + ", schemasJson="
+        + getSchemasJson()
+        + ", specId="
+        + getSpecId()
+        + ", partitionSpecsJson="
+        + getPartitionSpecsJson()
+        + ", orderId="
+        + getOrderId()
+        + ", sortOrdersJson="
+        + getSortOrdersJson()
+        + ", properties="
+        + getProperties()
+        + ", fileIoJson="
+        + CatalogSecrets.redactFileIoJson(getFileIoJson())
+        + ", encryptedKeyJsons="
+        + getEncryptedKeyJsons()
+        + ", lastUpdatedMillis="
+        + getLastUpdatedMillis()
+        + ", storageCredentialJsons="
+        + (credentialJsons == null ? "null" : "<" + credentialJsons.size() + " redacted>")
+        + "}";
   }
 
   /** Returns the cached {@link SchemaCoder} for {@link SerializableTableSpec}. */

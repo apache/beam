@@ -142,6 +142,19 @@ public class CatalogSecretsTest {
   }
 
   @Test
+  public void testRedactFileIoJson() {
+    FileIO fileIO = new InMemoryFileIO();
+    fileIO.initialize(
+        ImmutableMap.of("s3.secret-access-key", "plain-key", "s3.endpoint", "https://s3"));
+    String redacted = CatalogSecrets.redactFileIoJson(FileIOParser.toJson(fileIO));
+    assertFalse(redacted, redacted.contains("plain-key"));
+    assertEquals(
+        ImmutableMap.of("s3.secret-access-key", "<redacted>", "s3.endpoint", "https://s3"),
+        FileIOParser.fromJson(redacted).properties());
+    assertEquals("<redacted>", CatalogSecrets.redactFileIoJson("not json"));
+  }
+
+  @Test
   public void testIsSensitive() {
     for (String name :
         new String[] {
