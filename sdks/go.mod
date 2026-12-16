@@ -25,7 +25,7 @@ go 1.26.0
 toolchain go1.26.10
 
 require (
-	cloud.google.com/go/bigquery v1.86.4
+	cloud.google.com/go/bigquery v1.86.5
 	cloud.google.com/go/bigtable v1.60.0
 	cloud.google.com/go/datastore v1.28.1
 	cloud.google.com/go/profiler v0.7.2
