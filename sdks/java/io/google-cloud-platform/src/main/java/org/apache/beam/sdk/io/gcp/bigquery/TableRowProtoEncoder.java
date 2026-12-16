@@ -621,16 +621,20 @@ final class TableRowProtoEncoder {
         && field.kind == CompiledMessageSchema.FieldKind.STRUCT) {
       @Nullable TableRow savedParent = lazyUnknownOut.row;
       lazyUnknownOut.row = null;
-      encodeSingularValue(
-          field,
-          writer,
-          bqValue,
-          ignoreUnknownValues,
-          allowMissingRequiredFields,
-          lazyUnknownOut,
-          collectedExceptions);
-      @Nullable TableRow nestedUnknown = lazyUnknownOut.row;
-      lazyUnknownOut.row = savedParent;
+      @Nullable TableRow nestedUnknown;
+      try {
+        encodeSingularValue(
+            field,
+            writer,
+            bqValue,
+            ignoreUnknownValues,
+            allowMissingRequiredFields,
+            lazyUnknownOut,
+            collectedExceptions);
+        nestedUnknown = lazyUnknownOut.row;
+      } finally {
+        lazyUnknownOut.row = savedParent;
+      }
       if (nestedUnknown != null) {
         TableRow parentRow = lazyUnknownOut.row;
         if (parentRow == null) {
