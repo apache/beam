@@ -22,7 +22,7 @@ const { BOT_NAME } = require("./constants");
 const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 
-const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:\s*@/;
+const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:\s*@[a-z0-9]/;
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;

@@ -262,7 +262,9 @@ async function isAnyGithubReviewerCommitter(pull: any): Promise<boolean> {
   let reviewers: string[] = [];
   if (pull.requested_reviewers && pull.requested_reviewers.length > 0) {
     reviewers = reviewers.concat(
-      pull.requested_reviewers.map((r: any) => r.login)
+      pull.requested_reviewers
+        .filter((r: any) => r?.login && !github.isBotUser(r))
+        .map((r: any) => r.login)
     );
   }
   for (const reviewer of reviewers) {
