@@ -571,11 +571,16 @@ public class GroupIntoBatches<K, InputT>
       boolean needsNewTimer = num == 1 || currentMinBufferedTs != oldOutputTs;
       if (needsNewTimer) {
         if (shouldCareAboutMaxBufferingDuration) {
-          long targetTs =
-              MoreObjects.firstNonNull(
-                  timerTs.read(),
-                  bufferingTimer.getCurrentRelativeTime().getMillis()
-                      + maxBufferingDuration.getMillis());
+          @Nullable Long existingTimerTs = num == 1 ? null : timerTs.read();
+          long targetTs;
+          if (existingTimerTs != null) {
+            targetTs = existingTimerTs;
+          } else {
+            targetTs =
+                bufferingTimer.getCurrentRelativeTime().getMillis()
+                    + maxBufferingDuration.getMillis();
+            timerTs.write(targetTs);
+          }
           bufferingTimer
               .withOutputTimestamp(Instant.ofEpochMilli(currentMinBufferedTs))
               .set(Instant.ofEpochMilli(targetTs));
