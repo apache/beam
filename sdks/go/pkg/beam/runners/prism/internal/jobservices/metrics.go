@@ -502,7 +502,7 @@ func boundedTrieNodeFromProto(p *pipepb.BoundedTrieNode) *boundedTrieNode {
 	}
 	return &boundedTrieNode{
 		children: children,
-		size:     ordMax(1, size),
+		size:     size,
 	}
 }
 
