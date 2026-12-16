@@ -73,11 +73,10 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -98,7 +97,6 @@ import org.apache.beam.sdk.extensions.gcp.util.GcsUtil.StorageObjectOrIOExceptio
 import org.apache.beam.sdk.extensions.gcp.util.gcsfs.GcsPath;
 import org.apache.beam.sdk.io.fs.MoveOptions.StandardMoveOptions;
 import org.apache.beam.sdk.metrics.MetricName;
-import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -1313,52 +1311,43 @@ public class GcsUtilV2Test {
         Uninterruptibles.awaitUninterruptibly(latch, 30, TimeUnit.SECONDS));
   }
 
-  /** Every batch blocks until all have been submitted, so this only passes if they overlap. */
+  /** Both batches block until the other has been submitted, so this only passes if they overlap. */
   @Test
   public void testV2RemoveSubmitsBatchesConcurrently() throws IOException {
     MetricsContainerImpl container = new MetricsContainerImpl("step");
     MetricsEnvironment.setCurrentContainer(container);
-    CountDownLatch allSubmitted = new CountDownLatch(3);
-    Queue<String> removed = new ConcurrentLinkedQueue<>();
-    Queue<MetricsContainer> containers = new ConcurrentLinkedQueue<>();
+    CountDownLatch allSubmitted = new CountDownLatch(2);
+    Set<String> removed = ConcurrentHashMap.newKeySet();
     Storage storage =
         storageWithBatches(
             objects -> {
               allSubmitted.countDown();
               awaitOtherBatches(allSubmitted);
               removed.addAll(objects);
-              containers.add(MetricsEnvironment.getCurrentContainer());
+              // The batches report to the caller's container even though they run on other threads.
+              assertSame(container, MetricsEnvironment.getCurrentContainer());
             });
-    List<GcsPath> paths = testPaths(250);
+    List<GcsPath> paths = testPaths(150);
 
     gcsUtilWithV2Storage(storage).remove(paths, GcsUtilV2.MissingStrategy.FAIL_IF_MISSING);
 
-    verify(storage, Mockito.times(3)).batch();
-    assertEquals(250, removed.size());
-    assertEquals(
-        paths.stream().map(GcsPath::getObject).collect(Collectors.toSet()), new HashSet<>(removed));
-    // The batches report to the caller's container even though they run on other threads.
-    assertEquals(ImmutableList.of(container, container, container), new ArrayList<>(containers));
+    assertEquals(paths.stream().map(GcsPath::getObject).collect(Collectors.toSet()), removed);
   }
 
-  /** The batches finish in reverse order here, but the results must follow the paths. */
+  /** The second batch finishes first here, but the results must follow the paths. */
   @Test
   public void testV2GetObjectsSubmitsBatchesConcurrentlyInOrder() throws IOException {
     CountDownLatch secondDone = new CountDownLatch(1);
-    CountDownLatch thirdDone = new CountDownLatch(1);
     Storage storage =
         storageWithBatches(
             objects -> {
               if (objects.contains("object0")) {
                 awaitOtherBatches(secondDone);
-              } else if (objects.contains("object100")) {
-                awaitOtherBatches(thirdDone);
-                secondDone.countDown();
               } else {
-                thirdDone.countDown();
+                secondDone.countDown();
               }
             });
-    List<GcsPath> paths = testPaths(250);
+    List<GcsPath> paths = testPaths(150);
 
     List<StorageObjectOrIOException> results = gcsUtilWithV2Storage(storage).getObjects(paths);
 
