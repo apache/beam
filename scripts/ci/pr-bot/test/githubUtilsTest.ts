@@ -22,6 +22,7 @@ const {
   isBotLogin,
   isBotUser,
   isCommitterOrTrustedContributor,
+  removeRequestedReviewers,
   requestPrReviewers,
   getPullNumberFromPayload,
   getPrActionFromPayload,
@@ -114,6 +115,34 @@ describe("githubUtils", function () {
         mockClient
       );
       assert.deepEqual(requested, [["collaboratorReviewer"]]);
+    });
+  });
+
+  describe("removeRequestedReviewers()", function () {
+    it("should remove each reviewer best-effort via the GitHub client", async function () {
+      const removed: string[][] = [];
+      const mockClient = {
+        rest: {
+          pulls: {
+            removeRequestedReviewers: async ({
+              reviewers,
+            }: {
+              reviewers: string[];
+            }) => {
+              if (reviewers[0] === "alreadyRemoved") {
+                throw new Error("Not found");
+              }
+              removed.push(reviewers);
+            },
+          },
+        },
+      };
+      await removeRequestedReviewers(
+        123,
+        ["alreadyRemoved", "carol"],
+        mockClient
+      );
+      assert.deepEqual(removed, [["carol"]]);
     });
   });
 
