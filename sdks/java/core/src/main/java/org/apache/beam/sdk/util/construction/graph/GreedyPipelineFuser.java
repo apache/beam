@@ -59,14 +59,12 @@ public class GreedyPipelineFuser {
   private static final Logger LOG = LoggerFactory.getLogger(GreedyPipelineFuser.class);
 
   private final QueryablePipeline pipeline;
-  private final boolean breakBeforeStableInput;
   private final FusedPipeline fusedPipeline;
 
   private GreedyPipelineFuser(Pipeline p, boolean breakBeforeStableInput) {
-    this.breakBeforeStableInput = breakBeforeStableInput;
     // Validate that the original pipeline is well-formed.
     PipelineValidator.validate(p);
-    this.pipeline = QueryablePipeline.forPrimitivesIn(p.getComponents());
+    this.pipeline = QueryablePipeline.forPrimitivesIn(p.getComponents(), breakBeforeStableInput);
     Set<PipelineNode.PTransformNode> unfusedRootNodes = new LinkedHashSet<>();
     NavigableSet<CollectionConsumer> rootConsumers = new TreeSet<>();
     for (PipelineNode.PTransformNode pTransformNode : pipeline.getRootTransforms()) {
@@ -338,8 +336,7 @@ public class GreedyPipelineFuser {
                     GreedyPCollectionFusers.isCompatible(
                         collectionConsumer.consumingTransform(),
                         newConsumer.consumingTransform(),
-                        pipeline,
-                        breakBeforeStableInput))) {
+                        pipeline))) {
           existingConsumers.add(newConsumer);
           foundSiblings = true;
           break;
@@ -363,7 +360,7 @@ public class GreedyPipelineFuser {
   private ExecutableStage fuseSiblings(Set<CollectionConsumer> mutuallyCompatible) {
     PipelineNode.PCollectionNode rootCollection =
         mutuallyCompatible.iterator().next().consumedCollection();
-    if (breakBeforeStableInput) {
+    if (pipeline.breakBeforeStableInput()) {
       for (CollectionConsumer sibling : mutuallyCompatible) {
         if (GreedyPCollectionFusers.requiresStableInput(sibling.consumingTransform())) {
           LOG.info(
@@ -379,8 +376,7 @@ public class GreedyPipelineFuser {
         rootCollection,
         mutuallyCompatible.stream()
             .map(CollectionConsumer::consumingTransform)
-            .collect(Collectors.toSet()),
-        breakBeforeStableInput);
+            .collect(Collectors.toSet()));
   }
 
   private static ExecutableStage sanitizeDanglingPTransformInputs(ExecutableStage stage) {

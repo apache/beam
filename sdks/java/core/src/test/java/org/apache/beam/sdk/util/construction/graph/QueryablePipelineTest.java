@@ -89,6 +89,17 @@ public class QueryablePipelineTest {
   }
 
   @Test
+  public void breakBeforeStableInputIsFalseUnlessSet() {
+    Components components = Components.getDefaultInstance();
+    assertThat(QueryablePipeline.forPrimitivesIn(components).breakBeforeStableInput(), is(false));
+    assertThat(
+        QueryablePipeline.forTransforms(ImmutableSet.of(), components).breakBeforeStableInput(),
+        is(false));
+    assertThat(
+        QueryablePipeline.forPrimitivesIn(components, true).breakBeforeStableInput(), is(true));
+  }
+
+  @Test
   public void fromComponentsWithMalformedComponents() {
     Components components =
         Components.newBuilder()

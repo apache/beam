@@ -129,17 +129,10 @@ class GreedyPCollectionFusers {
       Environment environment,
       PipelineNode.PCollectionNode candidate,
       Collection<PipelineNode.PCollectionNode> stagePCollections,
-      QueryablePipeline pipeline,
-      boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     return URN_FUSIBILITY_CHECKERS
         .getOrDefault(transformNode.getTransform().getSpec().getUrn(), DEFAULT_FUSIBILITY_CHECKER)
-        .canFuse(
-            transformNode,
-            environment,
-            candidate,
-            stagePCollections,
-            pipeline,
-            breakBeforeStableInput);
+        .canFuse(transformNode, environment, candidate, stagePCollections, pipeline);
   }
 
   /**
@@ -149,8 +142,7 @@ class GreedyPCollectionFusers {
   public static boolean isCompatible(
       PipelineNode.PTransformNode left,
       PipelineNode.PTransformNode right,
-      QueryablePipeline pipeline,
-      boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     CompatibilityChecker leftChecker =
         URN_COMPATIBILITY_CHECKERS.getOrDefault(
             left.getTransform().getSpec().getUrn(), DEFAULT_COMPATIBILITY_CHECKER);
@@ -158,8 +150,8 @@ class GreedyPCollectionFusers {
         URN_COMPATIBILITY_CHECKERS.getOrDefault(
             right.getTransform().getSpec().getUrn(), DEFAULT_COMPATIBILITY_CHECKER);
     // The nodes are mutually compatible
-    return leftChecker.isCompatible(left, right, pipeline, breakBeforeStableInput)
-        && rightChecker.isCompatible(right, left, pipeline, breakBeforeStableInput);
+    return leftChecker.isCompatible(left, right, pipeline)
+        && rightChecker.isCompatible(right, left, pipeline);
   }
 
   // For the following methods, these should be called if the ptransform is consumed by a
@@ -176,8 +168,7 @@ class GreedyPCollectionFusers {
         Environment environment,
         @SuppressWarnings("unused") PipelineNode.PCollectionNode candidate,
         Collection<PipelineNode.PCollectionNode> stagePCollections,
-        QueryablePipeline pipeline,
-        boolean breakBeforeStableInput);
+        QueryablePipeline pipeline);
   }
 
   private interface CompatibilityChecker {
@@ -188,8 +179,7 @@ class GreedyPCollectionFusers {
     boolean isCompatible(
         PipelineNode.PTransformNode newNode,
         PipelineNode.PTransformNode otherNode,
-        QueryablePipeline pipeline,
-        boolean breakBeforeStableInput);
+        QueryablePipeline pipeline);
   }
 
   /**
@@ -204,8 +194,7 @@ class GreedyPCollectionFusers {
       Environment environment,
       PipelineNode.PCollectionNode candidate,
       Collection<PipelineNode.PCollectionNode> stagePCollections,
-      QueryablePipeline pipeline,
-      boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     Optional<Environment> env = pipeline.getEnvironment(parDo);
     checkArgument(
         env.isPresent(),
@@ -226,7 +215,7 @@ class GreedyPCollectionFusers {
           .contains(candidate.getId())) {
         // Allow fusion across timer PCollections because they are a self loop.
         return true;
-      } else if (breakBeforeStableInput && requiresStableInput(parDo)) {
+      } else if (pipeline.breakBeforeStableInput() && requiresStableInput(parDo)) {
         // A ParDo that requires stable input starts a new stage, so that its input is the
         // materialized output of the upstream stage rather than the output of transforms that may
         // produce different elements when the stage is retried.
@@ -254,14 +243,13 @@ class GreedyPCollectionFusers {
   private static boolean parDoCompatibility(
       PipelineNode.PTransformNode parDo,
       PipelineNode.PTransformNode other,
-      QueryablePipeline pipeline,
-      boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     // Implicitly true if we are attempting to fuse against oneself. This case comes up for
     // PCollections representing timers since they create a self-loop in the graph.
     return parDo.equals(other)
         // A ParDo that requires stable input gets a stage of its own, so that transforms
         // consuming the same input are not delayed until the input is stable.
-        || (!(breakBeforeStableInput && requiresStableInput(parDo))
+        || (!(pipeline.breakBeforeStableInput() && requiresStableInput(parDo))
             // This is a convenience rather than a strict requirement. In general, a ParDo that
             // consumes side inputs can be fused with other transforms in the same environment which
             // are not upstream of any of the side inputs.
@@ -280,7 +268,7 @@ class GreedyPCollectionFusers {
             // key preserving or if runners could execute ParDos containing timers in a distributed
             // fashion for a single key.
             && pipeline.getTimers(parDo).isEmpty()
-            && compatibleEnvironments(parDo, other, pipeline, breakBeforeStableInput));
+            && compatibleEnvironments(parDo, other, pipeline));
   }
 
   /**
@@ -311,8 +299,7 @@ class GreedyPCollectionFusers {
       Environment environment,
       @SuppressWarnings("unused") PipelineNode.PCollectionNode candidate,
       @SuppressWarnings("unused") Collection<PipelineNode.PCollectionNode> stagePCollections,
-      QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     // WindowInto transforms may not have an environment
     Optional<Environment> operationEnvironment = pipeline.getEnvironment(operation);
     return environment.equals(operationEnvironment.orElse(null));
@@ -321,8 +308,7 @@ class GreedyPCollectionFusers {
   private static boolean compatibleEnvironments(
       PipelineNode.PTransformNode left,
       PipelineNode.PTransformNode right,
-      QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      QueryablePipeline pipeline) {
     return pipeline.getEnvironment(left).equals(pipeline.getEnvironment(right));
   }
 
@@ -379,8 +365,7 @@ class GreedyPCollectionFusers {
       @SuppressWarnings("unused") Environment environment,
       @SuppressWarnings("unused") PipelineNode.PCollectionNode candidate,
       @SuppressWarnings("unused") Collection<PipelineNode.PCollectionNode> stagePCollections,
-      @SuppressWarnings("unused") QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      @SuppressWarnings("unused") QueryablePipeline pipeline) {
     return true;
   }
 
@@ -389,16 +374,14 @@ class GreedyPCollectionFusers {
       @SuppressWarnings("unused") Environment environment,
       @SuppressWarnings("unused") PipelineNode.PCollectionNode candidate,
       @SuppressWarnings("unused") Collection<PipelineNode.PCollectionNode> stagePCollections,
-      @SuppressWarnings("unused") QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      @SuppressWarnings("unused") QueryablePipeline pipeline) {
     return false;
   }
 
   private static boolean noCompatibility(
       @SuppressWarnings("unused") PipelineNode.PTransformNode self,
       @SuppressWarnings("unused") PipelineNode.PTransformNode other,
-      @SuppressWarnings("unused") QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      @SuppressWarnings("unused") QueryablePipeline pipeline) {
     // TODO: There is performance to be gained if the output of a flatten is fused into a stage
     // where its output is wholly consumed after a fusion break. This requires slightly more
     // lookahead.
@@ -412,8 +395,7 @@ class GreedyPCollectionFusers {
       @SuppressWarnings("unused") Environment environment,
       @SuppressWarnings("unused") PipelineNode.PCollectionNode candidate,
       @SuppressWarnings("unused") Collection<PipelineNode.PCollectionNode> stagePCollections,
-      @SuppressWarnings("unused") QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      @SuppressWarnings("unused") QueryablePipeline pipeline) {
     LOG.debug(
         "Unknown {} {} will not fuse into an existing {}",
         PTransform.class.getSimpleName(),
@@ -427,8 +409,7 @@ class GreedyPCollectionFusers {
   private static boolean unknownTransformCompatibility(
       PipelineNode.PTransformNode transform,
       @SuppressWarnings("unused") PipelineNode.PTransformNode other,
-      @SuppressWarnings("unused") QueryablePipeline pipeline,
-      @SuppressWarnings("unused") boolean breakBeforeStableInput) {
+      @SuppressWarnings("unused") QueryablePipeline pipeline) {
     LOG.debug(
         "Unknown {} {} will not root a {} with other {}",
         PTransform.class.getSimpleName(),

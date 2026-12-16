@@ -341,22 +341,22 @@ public class GreedyStageFuserTest {
             .setEnvironmentId("common")
             .build();
 
-    QueryablePipeline p =
-        QueryablePipeline.forPrimitivesIn(
-            partialComponents.toBuilder()
-                .putTransforms("parDo", parDoTransform)
-                .putPcollections(
-                    "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
-                .putTransforms("stable", stableTransform)
-                .putPcollections(
-                    "stable.out", PCollection.newBuilder().setUniqueName("stable.out").build())
-                .putEnvironments("common", Environments.createDockerEnvironment("common"))
-                .build());
+    Components components =
+        partialComponents.toBuilder()
+            .putTransforms("parDo", parDoTransform)
+            .putPcollections(
+                "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
+            .putTransforms("stable", stableTransform)
+            .putPcollections(
+                "stable.out", PCollection.newBuilder().setUniqueName("stable.out").build())
+            .putEnvironments("common", Environments.createDockerEnvironment("common"))
+            .build();
     Set<PTransformNode> initialNodes =
         ImmutableSet.of(PipelineNode.pTransform("parDo", parDoTransform));
 
     ExecutableStage withBreak =
-        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes, true);
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components, true), impulseOutputNode, initialNodes);
     assertThat(
         withBreak.getOutputPCollections(),
         contains(
@@ -365,12 +365,14 @@ public class GreedyStageFuserTest {
     assertThat(withBreak, hasSubtransforms("parDo"));
 
     ExecutableStage withoutBreak =
-        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes, false);
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components, false), impulseOutputNode, initialNodes);
     assertThat(withoutBreak.getOutputPCollections(), emptyIterable());
     assertThat(withoutBreak, hasSubtransforms("parDo", "stable"));
 
     ExecutableStage defaultFusion =
-        GreedyStageFuser.forGrpcPortRead(p, impulseOutputNode, initialNodes);
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components), impulseOutputNode, initialNodes);
     assertThat(defaultFusion.getOutputPCollections(), emptyIterable());
     assertThat(defaultFusion, hasSubtransforms("parDo", "stable"));
   }
