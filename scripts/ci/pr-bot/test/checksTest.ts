@@ -164,6 +164,16 @@ describe("checks", function () {
       true
     );
     assert.equal(
+      shouldExcludeCheck({ name: "beam_PerfTests_xlang_KafkaIO_Python" }),
+      true
+    );
+    assert.equal(
+      shouldExcludeCheck({ name: "beam_CloudML_Benchmarks_Dataflow" }),
+      true
+    );
+    assert.equal(shouldExcludeCheck({ name: "beam_Java_JMH" }), true);
+    assert.equal(shouldExcludeCheck({ name: "Analyze (java-kotlin)" }), true);
+    assert.equal(
       shouldExcludeCheck({
         name: "PreCommit Integration and Load Test Framework",
       }),
@@ -229,12 +239,6 @@ describe("checks", function () {
           conclusion: "failure",
         },
         {
-          id: 502,
-          name: "PreCommit RAT",
-          status: "completed",
-          conclusion: "failure",
-        },
-        {
           id: 503,
           name: "PreCommit Go",
           status: "completed",
@@ -268,6 +272,83 @@ describe("checks", function () {
     );
     assert.deepEqual(second.retriedRunIds, []);
     assert.deepEqual(retried, [501]);
+  });
+
+  it("skips auto-retrying when a deterministic lint failure or retry-exhausted PreCommit failure is also present", async function () {
+    const retried: number[] = [];
+    const lintPlusFlakeClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            retried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 511,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 512,
+          workflow_id: 2,
+          name: "PreCommit RAT",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+
+    const lintResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-lint",
+      { autoRetriedRuns: {} },
+      lintPlusFlakeClient
+    );
+    assert.deepEqual(lintResult.retriedRunIds, []);
+    assert.deepEqual(retried, []);
+
+    const exhaustedPlusFreshClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            retried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 521,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 522,
+          workflow_id: 2,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+
+    const exhaustedResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-exhausted",
+      { autoRetriedRuns: { "sha-exhausted:521": 1 } },
+      exhaustedPlusFreshClient
+    );
+    assert.deepEqual(exhaustedResult.retriedRunIds, []);
+    assert.deepEqual(retried, []);
   });
 
   it("ignores superseded failed runs for a workflow and handles listWorkflowRunsForRepo errors best-effort", async function () {

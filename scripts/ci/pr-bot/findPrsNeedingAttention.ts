@@ -21,7 +21,6 @@ const commentStrings = require("./shared/commentStrings");
 const { ReviewerConfig } = require("./shared/reviewerConfig");
 const { PersistentState } = require("./shared/persistentState");
 const {
-  BOT_NAME,
   REPO_OWNER,
   REPO,
   PATH_TO_CONFIG_FILE,
@@ -337,7 +336,7 @@ export async function processPull(
     if (pull.requested_reviewers) {
       reviewersToPing = reviewersToPing.concat(
         pull.requested_reviewers
-          .filter((r: any) => !github.isBotUser(r))
+          .filter((r: any) => r?.login && !github.isBotUser(r))
           .map((r: any) => r.login)
       );
     }

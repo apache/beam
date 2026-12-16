@@ -122,7 +122,7 @@ describe("userCommand authorization", function () {
       stateClient,
       fakeReviewerConfig,
       {
-        requestedReviewers: ["ui-reviewer", "alice"],
+        requestedReviewers: ["ui-reviewer", "Alice"],
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
           comments.push(body);
@@ -137,9 +137,10 @@ describe("userCommand authorization", function () {
     assert(comments[0].includes("Reviewers are already assigned to this PR"));
     assert(comments[0].includes("`alice`"));
     assert(comments[0].includes("`ui-reviewer`"));
+    assert.equal((comments[0].match(/`alice`/gi) || []).length, 1);
   });
 
-  it("ignores non-command prose ending in r: @ and Markdown blockquotes", async function () {
+  it("ignores non-command prose ending in r: @, bare r: @ mentions, and Markdown blockquotes", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     let waitedOnAuthor = false;
@@ -147,7 +148,7 @@ describe("userCommand authorization", function () {
     const proseProcessed = await processCommand(
       makePayload(210, "external-author"),
       "external-author",
-      "Reviewer: @alice and author: @bob please see error: @carol",
+      "Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username",
       stateClient,
       fakeReviewerConfig,
       {
@@ -195,6 +196,7 @@ describe("userCommand authorization", function () {
       stateClient,
       fakeReviewerConfig,
       {
+        requestedReviewers: ["alice"],
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
           comments.push(body);
@@ -214,8 +216,11 @@ describe("userCommand authorization", function () {
     assert(
       comments[0].includes("Automated reviewer notifications are currently stopped")
     );
+    assert(comments[0].includes("Reviewers currently assigned to this PR: `alice`."));
 
-    const stateClient2 = new FakeStateClient({});
+    const stateClient2 = new FakeStateClient({
+      203: { reviewersAssignedForLabels: { Python: "bob" } },
+    });
     const processedStop = await processCommand(
       makePayload(203, "external-author"),
       "external-author",
@@ -235,12 +240,16 @@ describe("userCommand authorization", function () {
       (await stateClient2.getPrState(203)).stopReviewerNotifications,
       false
     );
+    assert(
+      comments[1].includes("Reviewers are already assigned to this PR: `bob`.")
+    );
 
+    const stateClientUnassigned = new FakeStateClient({});
     const processedAssignActive = await processCommand(
-      makePayload(203, "external-author"),
+      makePayload(208, "external-author"),
       "external-author",
       "assign set of reviewers",
-      stateClient2,
+      stateClientUnassigned,
       fakeReviewerConfig,
       {
         isAuthorizedActorFn: async () => false,
@@ -256,6 +265,9 @@ describe("userCommand authorization", function () {
     assert.equal(processedAssignActive, false);
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 3);
+    assert(
+      comments[2].includes("Reviewers will be assigned automatically by `pr-bot`")
+    );
   });
 
   it("allows committers and trusted contributors to run R: @, stop, and assign set of reviewers", async function () {

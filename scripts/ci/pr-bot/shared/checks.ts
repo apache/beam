@@ -55,9 +55,13 @@ const EXCLUDED_CHECK_SUBSTRINGS = [
   "performancetests",
   "performance_tests",
   "performance tests",
+  "perftests",
   "stresstests",
   "stress_tests",
   "stress tests",
+  "benchmarks",
+  "beam_java_jmh",
+  "analyze (",
 ];
 
 // Deterministic lint, format, license, and workflow checks should not be
@@ -325,15 +329,36 @@ export async function retryFailedPreCommitRuns(
     }
   }
 
+  // Pre-scan newest runs per workflow: if any non-excluded completed failing
+  // workflow on headSha cannot be auto-retried (e.g., deterministic lint/format
+  // failure or a workflow whose retry budget is already exhausted), skip
+  // retrying other PreCommit runs so we don't waste runner capacity or delay
+  // notifyChecksFailed on a commit that already requires author action.
+  const retryableRuns: { run: any; retryKey: string; attempts: number }[] = [];
   for (const run of newestRunByWorkflow.values()) {
-    if (!run?.id || !isAutoRetryableWorkflowRun(run)) {
+    if (!run?.id || shouldExcludeCheck({ name: run?.name || "" })) {
       continue;
+    }
+    if (
+      run.status !== "completed" ||
+      run.conclusion === "success" ||
+      run.conclusion === "skipped" ||
+      run.conclusion === "neutral"
+    ) {
+      continue;
+    }
+    if (!isAutoRetryableWorkflowRun(run)) {
+      return { retriedRunIds };
     }
     const retryKey = `${headSha}:${run.id}`;
     const attempts = prState.autoRetriedRuns[retryKey] || 0;
     if (attempts >= maxRetriesPerRun) {
-      continue;
+      return { retriedRunIds };
     }
+    retryableRuns.push({ run, retryKey, attempts });
+  }
+
+  for (const { run, retryKey, attempts } of retryableRuns) {
     try {
       await client.rest.actions.reRunWorkflowFailedJobs({
         owner,
