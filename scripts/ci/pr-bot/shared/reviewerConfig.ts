@@ -155,8 +155,11 @@ ${yaml.dump(this.config)}`;
   }
 
   getTrustedContributors(): string[] {
-    return Array.isArray(this.config.trustedContributors)
-      ? this.config.trustedContributors
+    return Array.isArray(this.config?.trustedContributors)
+      ? this.config.trustedContributors.filter(
+          (contributor: unknown): contributor is string =>
+            typeof contributor === "string"
+        )
       : [];
   }
 

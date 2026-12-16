@@ -195,19 +195,53 @@ export function slowReview(reviewers: string[]): string {
 
 export function externalCommandNotAllowed(
   command: string,
-  assignedReviewers: string[] = []
+  assignedReviewers: string[] = [],
+  stopReviewerNotifications: boolean = false
 ): string {
-  const reviewers = Array.from(new Set((assignedReviewers || []).filter(Boolean)));
-  if (reviewers.length > 0) {
-    const formatted = reviewers.map((r) => `\`${r}\``).join(", ");
+  const seen = new Set<string>();
+  const reviewers: string[] = [];
+  for (const reviewer of assignedReviewers || []) {
+    if (reviewer && !seen.has(reviewer.toLowerCase())) {
+      seen.add(reviewer.toLowerCase());
+      reviewers.push(reviewer);
+    }
+  }
+  const formatted = reviewers.map((r) => `\`${r}\``).join(", ");
+
+  if (stopReviewerNotifications) {
+    const assignedNote =
+      reviewers.length > 0
+        ? ` Reviewers currently assigned to this PR: ${formatted}.`
+        : "";
     return (
       `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
-      `Please do not manually request reviewers so \`pr-bot\` can keep managing reviewer assignment. ` +
+      `Automated reviewer notifications are currently stopped for this PR and can only be restarted by a Beam committer or trusted contributor.${assignedNote}`
+    );
+  }
+
+  if (command === "r: @username") {
+    if (reviewers.length > 0) {
+      return (
+        `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+        `Please do not manually request reviewers so \`pr-bot\` can keep managing reviewer assignment. ` +
+        `Reviewers are already assigned to this PR: ${formatted}.`
+      );
+    }
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `Please do not manually request reviewers so \`pr-bot\` can manage reviewer assignment once checks and prerequisites are ready.`
+    );
+  }
+
+  if (reviewers.length > 0) {
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `\`pr-bot\` is already managing reviewer assignment for this PR. ` +
       `Reviewers are already assigned to this PR: ${formatted}.`
     );
   }
   return (
     `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
-    `Please do not manually request reviewers so \`pr-bot\` can manage reviewer assignment once checks and prerequisites are ready.`
+    `Reviewers will be assigned automatically by \`pr-bot\` once checks and prerequisites are ready.`
   );
 }

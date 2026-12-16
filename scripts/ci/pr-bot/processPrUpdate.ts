@@ -75,7 +75,10 @@ async function areReviewersAssigned(
   if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
     return true;
   }
-  if (pull.requested_reviewers && pull.requested_reviewers.length > 0) {
+  if (
+    pull.requested_reviewers &&
+    pull.requested_reviewers.some((r: any) => !isBotUser(r))
+  ) {
     return true;
   }
   return false;
@@ -91,12 +94,16 @@ async function processPrComment(
   const commentAuthor = payload.sender.login;
   const pullAuthor = getPullAuthorFromPayload(payload);
   console.log(commentContents);
+  const requestedReviewers = (pull?.requested_reviewers || [])
+    .filter((r: any) => r?.login && !isBotUser(r))
+    .map((r: any) => r.login);
   const processedCommand = await processCommand(
     payload,
     commentAuthor,
     commentContents,
     stateClient,
-    reviewerConfig
+    reviewerConfig,
+    { requestedReviewers }
   );
 
   // Check to see if notifications have been stopped before processing further.
@@ -114,6 +121,7 @@ async function processPrComment(
   if (
     commentAuthor !== pullAuthor &&
     commentAuthor !== BOT_NAME &&
+    !isBotUser(payload.sender) &&
     !isBotLogin(commentAuthor)
   ) {
     await removeSlowReviewLabel(payload);
@@ -236,19 +244,27 @@ async function processPrUpdate() {
       } else if (action === "review_requested") {
         console.log("Processing review_requested action");
         const requestedReviewer = getRequestedReviewerFromPayload(payload);
-        if (requestedReviewer?.login && !isBotUser(requestedReviewer)) {
-          let prState = await stateClient.getPrState(pull.number);
-          const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-            pull.labels,
-            [pull.user.login]
+        if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
+          console.log(
+            `Ignoring bot reviewer request for ${requestedReviewer.login}`
           );
-          const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-          if (!prState.reviewersAssignedForLabels[label]) {
-            prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
-            await stateClient.writePrState(pull.number, prState);
+        } else {
+          if (requestedReviewer?.login) {
+            let prState = await stateClient.getPrState(pull.number);
+            const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+              pull.labels,
+              [pull.user.login]
+            );
+            const label =
+              Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+            if (!prState.reviewersAssignedForLabels[label]) {
+              prState.reviewersAssignedForLabels[label] =
+                requestedReviewer.login;
+              await stateClient.writePrState(pull.number, prState);
+            }
           }
+          await setNextActionReviewers(payload, pull, stateClient);
         }
-        await setNextActionReviewers(payload, pull, stateClient);
       } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
         await setNextActionAuthor(payload, pull, stateClient);
