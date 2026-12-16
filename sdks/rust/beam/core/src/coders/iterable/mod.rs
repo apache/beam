@@ -30,6 +30,7 @@ pub(super) use state::skip_iterable;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::sync::Mutex;
+use std::vec;
 
 use state::{open_beam_iterable_suffix, read_iterable_prefix};
 
@@ -38,6 +39,7 @@ use crate::coders::composite::{IterableCoder, encode_iterable_elements};
 use crate::coders::traits::{
     CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap, FieldMapState,
 };
+use crate::schema::{Schema, SchemaError};
 
 /// Iterator over raw byte pages from runner state.
 pub type PageStream = Box<dyn Iterator<Item = Result<Vec<u8>, CoderError>> + Send>;
@@ -51,16 +53,17 @@ pub trait StateStreamReader: Send + Sync {
     /// Opens the state pages for `token`.
     ///
     /// Pages concatenate into one byte stream of nested-context elements, and an element may
-    /// span pages. Implementations must allow repeated calls for the same token when a sibling
-    /// element spans pages.
+    /// span pages. [`BeamIterable`] calls this method during decode, so defer page fetches until
+    /// the returned [`PageStream`] advances. Implementations must allow repeated calls for the
+    /// same token when a sibling element spans pages.
     fn stream_runner_pages(&self, token: &[u8]) -> Result<PageStream, CoderError>;
 }
 
 /// Iterable with an in-memory prefix and an optional lazy runner-state suffix.
 ///
 /// You can read the suffix once, so `BeamIterable` is not `Clone`. For two passes, collect
-/// the elements with [`into_vec`](Self::into_vec). Encoding a state-backed iterable returns
-/// an error until you collect it with [`into_vec`](Self::into_vec).
+/// the elements with [`into_vec`](Self::into_vec). To encode a state-backed iterable, collect it
+/// with [`into_vec`](Self::into_vec) first.
 pub struct BeamIterable<T> {
     prefix: Vec<T>,
     suffix: Option<OwnedSuffix<T>>,
@@ -174,7 +177,7 @@ fn poisoned() -> CoderError {
 /// A state fetch or decode failure yields an `Err` item, so `for v in values { let v = v?; .. }`
 /// fails the bundle for runner retry.
 pub struct BeamIterableIntoIter<T> {
-    prefix: std::vec::IntoIter<T>,
+    prefix: vec::IntoIter<T>,
     suffix: Option<OwnedSuffix<T>>,
 }
 
@@ -279,15 +282,11 @@ impl<T: DefaultCoder> DefaultCoder for BeamIterable<T> {
         )
     }
 
-    fn resolve_field_map(
-        schema: &crate::schema::Schema,
-    ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
+    fn resolve_field_map(schema: &Schema) -> Result<Option<FieldMap>, SchemaError> {
         T::resolve_field_map(schema)
     }
 
-    fn resolve_field_map_state(
-        schema: &crate::schema::Schema,
-    ) -> Result<FieldMapState, crate::schema::SchemaError> {
+    fn resolve_field_map_state(schema: &Schema) -> Result<FieldMapState, SchemaError> {
         T::resolve_field_map_state(schema)
     }
 

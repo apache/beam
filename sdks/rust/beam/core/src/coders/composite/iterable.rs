@@ -33,6 +33,7 @@ use crate::schema::{Schema, SchemaError};
 /// Coder for `Vec<T>` and `BeamIterable<T>` (`beam:coder:iterable:v1`).
 ///
 /// Writes a 32-bit big-endian count and nested elements, and decodes fixed or chunked forms.
+/// Decoding rejects more than 1,024 zero-byte elements per iterable to bound hostile counts.
 pub struct IterableCoder<T, C> {
     element_coder: C,
     _marker: PhantomData<T>,

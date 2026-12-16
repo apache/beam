@@ -242,9 +242,9 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
 
     /// Builds a [`FieldMap`] for decoding rows written with `schema`.
     ///
-    /// Returns `Ok(None)` when the type does not map row fields by name. Composite wrappers
-    /// that delegate to inner [`DefaultCoder`] types must also override `resolve_field_map_state`
-    /// so nested conflicts propagate.
+    /// Returns `Ok(None)` when the type does not map row fields by name.
+    // Composite wrappers that delegate to inner `DefaultCoder` types must also override
+    // `resolve_field_map_state` so nested conflicts propagate.
     fn resolve_field_map(
         _schema: &crate::schema::Schema,
     ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
@@ -253,6 +253,9 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
 
     /// Recursive helper behind [`Self::resolve_field_map`] that preserves conflicts across
     /// nested composites.
+    ///
+    /// Composite wrappers that delegate to inner [`DefaultCoder`] types must override this
+    /// method alongside [`Self::resolve_field_map`] so nested conflicts propagate.
     #[doc(hidden)]
     fn resolve_field_map_state(
         schema: &crate::schema::Schema,

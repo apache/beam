@@ -45,7 +45,7 @@ fn walk_elements<A>(
     acc: &mut A,
     mut on_element: impl FnMut(&mut A, &mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
-    for i in 0..count {
+    for _ in 0..count {
         let before = reader.len();
         on_element(acc, reader)?;
         let after = reader.len();
@@ -55,13 +55,12 @@ fn walk_elements<A>(
             ));
         }
         if after == before {
-            let remaining = count - i;
-            if remaining > MAX_ZERO_BYTE_ELEMENTS.saturating_sub(*zero_byte_elements) {
+            *zero_byte_elements += 1;
+            if *zero_byte_elements > MAX_ZERO_BYTE_ELEMENTS {
                 return Err(CoderError::Format(format!(
                     "zero-byte iterable element count exceeds limit {MAX_ZERO_BYTE_ELEMENTS}"
                 )));
             }
-            *zero_byte_elements += 1;
         }
     }
     Ok(())
@@ -187,8 +186,9 @@ pub(super) fn open_beam_iterable_suffix<T: 'static>(
 /// Decodes an iterable into a `Vec<T>` and fetches all state suffix elements.
 ///
 /// `decode_element` decodes elements in [`Context::Nested`](crate::coders::Context::Nested) and
-/// must advance `reader` by at least one byte on non-empty state pages. Returns an error if a
-/// token arrives and `state_reader` is `None`.
+/// must advance `reader` by at least one byte on non-empty state pages. Decoding rejects more
+/// than 1,024 zero-byte elements per iterable and fails if a token arrives when `state_reader`
+/// is `None`.
 #[doc(hidden)]
 pub fn decode_iterable_with_state<T>(
     reader: &mut &[u8],
@@ -214,6 +214,7 @@ struct PageStreamReader {
     /// Bytes not yet decoded, from `pos` on.
     buf: Vec<u8>,
     pos: usize,
+    last_element_len: usize,
 }
 
 impl PageStreamReader {
@@ -222,6 +223,7 @@ impl PageStreamReader {
             page_iter: Some(page_iter),
             buf: Vec::new(),
             pos: 0,
+            last_element_len: 0,
         }
     }
 
@@ -230,6 +232,7 @@ impl PageStreamReader {
         self.page_iter = None;
         self.buf = Vec::new();
         self.pos = 0;
+        self.last_element_len = 0;
     }
 
     /// Appends the next non-empty page to the undecoded bytes. Returns `false` at the end of
@@ -249,8 +252,23 @@ impl PageStreamReader {
                     if self.pos == self.buf.len() {
                         self.buf = page;
                     } else {
-                        self.buf.drain(..self.pos);
-                        self.buf.extend_from_slice(&page);
+                        let leftover = self.buf.len() - self.pos;
+                        let needed = leftover.saturating_add(page.len());
+                        let baseline = needed.max(self.last_element_len);
+                        // Release peak capacity after an outlier element once a smaller element
+                        // decodes, with 4x->2x hysteresis. Keep geometric growth while
+                        // `self.pos == 0` so multi-page elements stay amortized O(N).
+                        if self.pos > 0 && self.buf.capacity() > baseline.saturating_mul(4) {
+                            let mut next = Vec::with_capacity(baseline.saturating_mul(2));
+                            next.extend_from_slice(&self.buf[self.pos..]);
+                            next.extend_from_slice(&page);
+                            self.buf = next;
+                        } else {
+                            if self.pos > 0 {
+                                self.buf.drain(..self.pos);
+                            }
+                            self.buf.extend_from_slice(&page);
+                        }
                     }
                     self.pos = 0;
                     return Ok(true);
@@ -298,6 +316,7 @@ impl PageStreamReader {
                         )));
                     };
                     self.pos += consumed;
+                    self.last_element_len = consumed;
                     if self.pos == self.buf.len() {
                         self.buf = Vec::new();
                         self.pos = 0;
