@@ -21,6 +21,7 @@
 
 import sys
 import unittest
+import uuid
 from datetime import datetime
 
 import pytest
@@ -47,44 +48,63 @@ except ImportError:
 
 class GbekIT(unittest.TestCase):
   @classmethod
+  def _delete_secret_if_exists(cls, secret_path):
+    try:
+      cls.client.delete_secret(request={'name': secret_path})
+    except NotFound:
+      pass
+
+  @classmethod
   def setUpClass(cls):
+    # Cleanups are registered with addClassCleanup right after each resource is
+    # created. Unlike tearDownClass, class cleanups also run when setUpClass
+    # raises part way through, so a failure below (e.g. in the KMS setup) no
+    # longer leaks the secrets created earlier.
+    cls.project_id = 'apache-beam-testing'
+    py_version = f'_py{sys.version_info.major}{sys.version_info.minor}'
+    # The random part keeps concurrent runs (other suites, xdist workers) that
+    # start in the same second from sharing, and deleting, each other's secrets.
+    secret_postfix = (
+        datetime.now().strftime('%m%d_%H%M%S') + py_version + '_' +
+        uuid.uuid4().hex[:8])
+
     if secretmanager is not None:
-      cls.project_id = 'apache-beam-testing'
-      py_version = f'_py{sys.version_info.major}{sys.version_info.minor}'
-      secret_postfix = datetime.now().strftime('%m%d_%H%M%S') + py_version
       cls.secret_id = 'gbekit_secret_tests_' + secret_postfix
       cls.client = secretmanager.SecretManagerServiceClient()
       cls.project_path = f'projects/{cls.project_id}'
       cls.secret_path = f'{cls.project_path}/secrets/{cls.secret_id}'
-      try:
-        cls.client.get_secret(request={'name': cls.secret_path})
-      except Exception:
-        cls.client.create_secret(
-            request={
-                'parent': cls.project_path,
-                'secret_id': cls.secret_id,
-                'secret': {
-                    'replication': {
-                        'automatic': {}
-                    }
-                }
-            })
-        cls.client.add_secret_version(
-            request={
-                'parent': cls.secret_path,
-                'payload': {
-                    'data': Secret.generate_secret_bytes()
-                }
-            })
+      cls.client.create_secret(
+          request={
+              'parent': cls.project_path,
+              'secret_id': cls.secret_id,
+              'secret': {
+                  'replication': {
+                      'automatic': {}
+                  }
+              }
+          })
+      cls.addClassCleanup(cls._delete_secret_if_exists, cls.secret_path)
+      cls.client.add_secret_version(
+          request={
+              'parent': cls.secret_path,
+              'payload': {
+                  'data': Secret.generate_secret_bytes()
+              }
+          })
       version_name = f'{cls.secret_path}/versions/latest'
       cls.gcp_secret = GcpSecret(version_name)
       cls.secret_option = f'type:GcpSecret;version_name:{version_name}'
 
-    if kms is not None:
+    if secretmanager is not None and kms is not None:
+      # GcpHsmGeneratedSecret creates this secret in Secret Manager the first
+      # time the secret bytes are requested. Register its cleanup up front.
+      cls.hsm_secret_path = (
+          f'projects/{cls.project_id}/secrets/'
+          f'HsmGeneratedSecret_{secret_postfix}')
+      cls.addClassCleanup(cls._delete_secret_if_exists, cls.hsm_secret_path)
+
       cls.kms_client = kms.KeyManagementServiceClient()
       cls.location_id = 'global'
-      py_version = f'_py{sys.version_info.major}{sys.version_info.minor}'
-      secret_postfix = datetime.now().strftime('%m%d_%H%M%S') + py_version
       cls.key_ring_id = 'gbekit_key_ring_tests'
       cls.key_ring_path = cls.kms_client.key_ring_path(
           cls.project_id, cls.location_id, cls.key_ring_id)
@@ -115,26 +135,6 @@ class GbekIT(unittest.TestCase):
           f'type:GcpHsmGeneratedSecret;project_id:{cls.project_id};'
           f'location_id:{cls.location_id};key_ring_id:{cls.key_ring_id};'
           f'key_id:{cls.key_id};job_name:{secret_postfix}')
-      # GcpHsmGeneratedSecret creates this secret in Secret Manager the first
-      # time the secret bytes are requested. Track it so it can be cleaned up.
-      cls.hsm_secret_path = (
-          f'projects/{cls.project_id}/secrets/'
-          f'HsmGeneratedSecret_{secret_postfix}')
-
-  @classmethod
-  def tearDownClass(cls):
-    if secretmanager is None:
-      return
-    try:
-      cls.client.delete_secret(request={'name': cls.secret_path})
-    finally:
-      hsm_secret_path = getattr(cls, 'hsm_secret_path', None)
-      if hsm_secret_path:
-        try:
-          cls.client.delete_secret(request={'name': hsm_secret_path})
-        except NotFound:
-          # The HSM test did not run (or failed before creating the secret).
-          pass
 
   @pytest.mark.it_postcommit
   @unittest.skipIf(secretmanager is None, 'GCP dependencies are not installed')
