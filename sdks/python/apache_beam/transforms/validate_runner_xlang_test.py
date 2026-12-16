@@ -54,6 +54,7 @@ import logging
 import os
 import sys
 import unittest
+import uuid
 from datetime import datetime
 
 import pytest
@@ -68,6 +69,7 @@ from apache_beam.transforms.util import GcpSecret
 from apache_beam.transforms.util import Secret
 
 try:
+  from google.api_core.exceptions import NotFound
   from google.cloud import secretmanager
 except ImportError:
   secretmanager = None  # type: ignore[assignment]
@@ -331,43 +333,50 @@ class ValidateRunnerXlangTest(unittest.TestCase):
 @unittest.skipIf(secretmanager is None, 'secretmanager not installed')
 class ValidateRunnerGBEKTest(unittest.TestCase):
   @classmethod
+  def _delete_secret_if_exists(cls, secret_path):
+    try:
+      cls.client.delete_secret(request={'name': secret_path})
+    except NotFound:
+      pass
+
+  @classmethod
   def setUpClass(cls):
     if secretmanager is not None:
       cls.project_id = 'apache-beam-testing'
       py_version = f'_py{sys.version_info.major}{sys.version_info.minor}'
-      secret_postfix = datetime.now().strftime('%m%d_%H%M%S') + py_version
+      # The random part keeps concurrent runs (e.g. different runners or xdist
+      # workers) that start in the same second from sharing, and deleting,
+      # each other's secrets.
+      secret_postfix = (
+          datetime.now().strftime('%m%d_%H%M%S') + py_version + '_' +
+          uuid.uuid4().hex[:8])
       cls.secret_id = 'gbek_validaterunner_secret_tests_' + secret_postfix
       cls.client = secretmanager.SecretManagerServiceClient()
       cls.project_path = f'projects/{cls.project_id}'
       cls.secret_path = f'{cls.project_path}/secrets/{cls.secret_id}'
-      try:
-        cls.client.get_secret(request={'name': cls.secret_path})
-      except Exception:
-        cls.client.create_secret(
-            request={
-                'parent': cls.project_path,
-                'secret_id': cls.secret_id,
-                'secret': {
-                    'replication': {
-                        'automatic': {}
-                    }
-                }
-            })
-        cls.client.add_secret_version(
-            request={
-                'parent': cls.secret_path,
-                'payload': {
-                    'data': Secret.generate_secret_bytes()
-                }
-            })
+      cls.client.create_secret(
+          request={
+              'parent': cls.project_path,
+              'secret_id': cls.secret_id,
+              'secret': {
+                  'replication': {
+                      'automatic': {}
+                  }
+              }
+          })
+      # Unlike tearDownClass, class cleanups also run if setUpClass raises
+      # after this point, so the secret is not leaked on a partial setup.
+      cls.addClassCleanup(cls._delete_secret_if_exists, cls.secret_path)
+      cls.client.add_secret_version(
+          request={
+              'parent': cls.secret_path,
+              'payload': {
+                  'data': Secret.generate_secret_bytes()
+              }
+          })
       version_name = f'{cls.secret_path}/versions/latest'
       cls.gcp_secret = GcpSecret(version_name)
       cls.secret_option = f'type:GcpSecret;version_name:{version_name}'
-
-  @classmethod
-  def tearDownClass(cls):
-    if secretmanager is not None:
-      cls.client.delete_secret(request={'name': cls.secret_path})
 
   def create_pipeline(self):
     test_pipeline = TestPipeline()
