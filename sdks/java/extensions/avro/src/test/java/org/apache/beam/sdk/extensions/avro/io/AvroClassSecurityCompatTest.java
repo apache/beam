@@ -17,8 +17,14 @@
  */
 package org.apache.beam.sdk.extensions.avro.io;
 
+import static org.apache.beam.sdk.testing.CoderProperties.coderDecodeEncodeEqual;
+
+import java.util.Objects;
 import org.apache.avro.Schema;
 import org.apache.avro.reflect.ReflectData;
+import org.apache.beam.sdk.extensions.avro.coders.AvroCoder;
+import org.apache.beam.sdk.util.SerializableUtils;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -34,7 +40,33 @@ import org.junit.runners.JUnit4;
 public class AvroClassSecurityCompatTest {
 
   private static class Outer {
-    private static class Inner {}
+    private static class Inner {
+      public String value;
+
+      // Empty constructor required for Avro's reflective decoding.
+      @SuppressWarnings("unused")
+      public Inner() {}
+
+      public Inner(String value) {
+        this.value = value;
+      }
+
+      @Override
+      public boolean equals(@Nullable Object other) {
+        if (this == other) {
+          return true;
+        }
+        if (!(other instanceof Inner)) {
+          return false;
+        }
+        return Objects.equals(this.value, ((Inner) other).value);
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(value);
+      }
+    }
   }
 
   /**
@@ -48,7 +80,8 @@ public class AvroClassSecurityCompatTest {
     AvroClassSecurityCompat.trustSchema(schema);
     // No assertion beyond "did not throw": on pre-1.12.2 Avro this is a no-op, and on 1.12.2+
     // the real effect (no SecurityException on subsequent encode/decode) is covered end-to-end
-    // by AvroCoderTest/AvroSourceTest under the avroVersion1122Test task.
+    // by AvroCoderTest/AvroSourceTest under the avroVersion1122Test task, and directly below by
+    // roundTripThroughAvroCoderSurvivesWorkerDeserialization.
   }
 
   @Test
@@ -64,5 +97,27 @@ public class AvroClassSecurityCompatTest {
         Schema.createRecord("R", null, "org.apache.beam.sdk.extensions.avro.io", false);
     recordSchema.setFields(java.util.Collections.emptyList());
     AvroClassSecurityCompat.trustSchema(recordSchema);
+  }
+
+  /**
+   * End-to-end regression test for the nested-class naming mismatch and the worker-JVM
+   * deserialization gap: {@link ReflectData} reports {@code Outer.Inner} (dotted) while Avro's
+   * {@code ClassSecurityValidator} checks the real binary name {@code Outer$Inner}, and Java
+   * deserialization of {@link AvroCoder} on a worker bypasses its constructor entirely, so {@code
+   * REGISTERED} would be empty there unless {@code readObject} re-trusts the schema. Unlike {@link
+   * #trustSchemaNeverThrows()} and {@link #trustNeverThrows()}, which only assert the shim itself
+   * does not throw, this drives a real {@code ReflectDatumReader}/{@code ReflectDatumWriter} round
+   * trip through Avro's actual validation path: on a broken shim this fails with {@code
+   * SecurityException: Forbidden ...} on Avro 1.12.2+, not just an assertion mismatch.
+   */
+  @Test
+  public void roundTripThroughAvroCoderSurvivesWorkerDeserialization() throws Exception {
+    Outer.Inner value = new Outer.Inner("round-tripped");
+    AvroCoder<Outer.Inner> coder = AvroCoder.of(Outer.Inner.class);
+
+    // Simulates shipping the coder to a worker JVM: readObject runs instead of the constructor.
+    AvroCoder<Outer.Inner> onWorker = SerializableUtils.clone(coder);
+
+    coderDecodeEncodeEqual(onWorker, value);
   }
 }
