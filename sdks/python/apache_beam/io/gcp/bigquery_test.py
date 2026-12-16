@@ -796,6 +796,32 @@ class TestReadFromBigQuery(unittest.TestCase):
         'projects/project/datasets/catalog.namespace/tables/table')
 
   @parameterized.expand([
+      param(argv=['--project=billing'], expected_parent='projects/billing'),
+      param(argv=[], expected_parent='projects/data'),
+  ])
+  def test_direct_read_bills_the_pipeline_project(self, argv, expected_parent):
+    class DummyTable:
+      numBytes = 5
+
+    with mock.patch.object(BigQueryWrapper, '_bigquery_client'), \
+        mock.patch.object(BigQueryWrapper, 'get_table',
+                          return_value=DummyTable()), \
+        mock.patch.object(bq_storage.BigQueryReadClient,
+                          'create_read_session') as mock_create_session:
+      mock_create_session.return_value = mock.Mock(streams=[])
+      source = beam_bq._CustomBigQueryStorageSource(
+          method=ReadFromBigQuery.Method.DIRECT_READ,
+          table='data:dataset.table',
+          pipeline_options=PipelineOptions(argv))
+      self.assertEqual(list(source.split(desired_bundle_size=1 << 20)), [])
+
+    _, kwargs = mock_create_session.call_args
+    self.assertEqual(kwargs['parent'], expected_parent)
+    self.assertEqual(
+        kwargs['read_session'].table,
+        'projects/data/datasets/dataset/tables/table')
+
+  @parameterized.expand([
       # A table without storage statistics has an unknown size, not a size
       # of zero.
       param(num_bytes=None, expected_size=None),
