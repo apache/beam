@@ -1107,6 +1107,20 @@ class LatestTest(unittest.TestCase):
       latest = pc | combine.Latest.PerKey()
       assert_that(latest, equal_to([]))
 
+  def test_per_key_type_hints(self):
+    p = beam.Pipeline()
+    pc = p | Create([('a', 1),
+                     ('b', 2)]).with_output_types(typehints.Tuple[str, int])
+    latest_per_key = pc | combine.Latest.PerKey()
+    self.assertEqual(latest_per_key.element_type, typehints.Tuple[str, int])
+
+    latest_globally = pc | combine.Latest.Globally()
+    self.assertEqual(latest_globally.element_type, typehints.Tuple[str, int])
+
+    bad_pc = p | 'BadCreate' >> Create([1, 2]).with_output_types(int)
+    with self.assertRaises(TypeCheckError):
+      _ = bad_pc | 'BadPerKey' >> combine.Latest.PerKey()
+
 
 class LatestCombineFnTest(unittest.TestCase):
   def setUp(self):

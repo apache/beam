@@ -238,6 +238,8 @@ class _LargestUnique(object):
       return round(est)
 
 
+@typehints.with_input_types(Any)
+@typehints.with_output_types(int)
 class ApproximateUniqueCombineFn(CombineFn):
   """
   ApproximateUniqueCombineFn computes an estimate of the number of
@@ -830,6 +832,26 @@ class ApproximateQuantilesCombineFn(CombineFn):
     self._input_batched = input_batched
     if self._input_batched:
       setattr(self, 'add_input', self._add_inputs)
+
+  def default_type_hints(self):
+    t = typehints.TypeVariable('T')
+    if self._input_batched and self._spec.weighted:
+      input_type = typehints.Union[
+          typehints.Tuple[typehints.Iterable[t], typehints.Iterable[float]],
+          typehints.List[typehints.Iterable[Any]],
+      ]
+      output_type = typehints.List[t]
+    elif self._input_batched:
+      input_type = typehints.Iterable[t]
+      output_type = typehints.List[t]
+    elif self._spec.weighted:
+      input_type = typehints.Tuple[t, float]
+      output_type = typehints.List[t]
+    else:
+      input_type = t
+      output_type = typehints.List[t]
+    return typehints.decorators.IOTypeHints.empty().with_input_types(
+        input_type).with_output_types(output_type)
 
   def __reduce__(self):
     return (
