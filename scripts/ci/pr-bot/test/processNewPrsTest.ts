@@ -415,6 +415,41 @@ describe("processNewPrs gating", function () {
     recentPull.labels.push({ name: "Python" });
     assert.equal(needsProcessed(recentPull, new Pr({}), NOW), true);
   });
+
+  it("reminds reviewers subscribed to remindAfterTestsPass even before attestation or ready-for-human gates pass", async function () {
+    const stateClient = new FakeStateClient({
+      307: { remindAfterTestsPass: ["reviewer1"] },
+    });
+    const comments: string[] = [];
+    const requested: string[][] = [];
+    const pull = makePull({
+      number: 307,
+      body: UNATTESTED_BODY,
+      labels: [{ name: "Python" }], // No ready-for-human label
+    });
+
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async (_pr: number, body: string) => {
+        comments.push(body);
+      },
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("@reviewer1"));
+    assert.deepEqual(requested, []);
+    assert.deepEqual(
+      (await stateClient.getPrState(307)).remindAfterTestsPass,
+      []
+    );
+  });
 });
 
 export {};
