@@ -46,8 +46,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -756,6 +758,37 @@ public class BeamRowToStorageApiProtoTest {
         picos.getField(picosDesc.findFieldByName("picoseconds")));
   }
 
+  private static void assertMessagesEqualIgnoringMapOrder(
+      Schema schema, DynamicMessage expected, DynamicMessage actual) {
+    assertEquals(expected.getDescriptorForType(), actual.getDescriptorForType());
+    Map<String, Field> beamFieldsByLowerName = new HashMap<>();
+    for (Field f : schema.getFields()) {
+      beamFieldsByLowerName.put(f.getName().toLowerCase(Locale.ROOT), f);
+    }
+    assertEquals(expected.getAllFields().keySet(), actual.getAllFields().keySet());
+    for (Map.Entry<FieldDescriptor, Object> entry : expected.getAllFields().entrySet()) {
+      FieldDescriptor fd = entry.getKey();
+      Object expectedVal = entry.getValue();
+      Object actualVal = actual.getField(fd);
+      Field beamField = beamFieldsByLowerName.get(fd.getName().toLowerCase(Locale.ROOT));
+      if (beamField != null && beamField.getType().getTypeName() == Schema.TypeName.MAP) {
+        List<?> expectedEntries = (List<?>) expectedVal;
+        List<?> actualEntries = (List<?>) actualVal;
+        assertEquals(expectedEntries.size(), actualEntries.size());
+        assertEquals(new HashSet<>(expectedEntries), new HashSet<>(actualEntries));
+      } else if (beamField != null
+          && beamField.getType().getTypeName() == Schema.TypeName.ROW
+          && beamField.getType().getRowSchema() != null) {
+        assertMessagesEqualIgnoringMapOrder(
+            beamField.getType().getRowSchema(),
+            (DynamicMessage) expectedVal,
+            (DynamicMessage) actualVal);
+      } else {
+        assertEquals("Mismatch for field " + fd.getName(), expectedVal, actualVal);
+      }
+    }
+  }
+
   @Test
   public void testCompiledRowSerializerMatchesDynamicMessage() throws Exception {
     // Base schema (all primitive types, logical types, arrays)
@@ -774,7 +807,8 @@ public class BeamRowToStorageApiProtoTest {
             BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(NESTED_SCHEMA), true, false);
     CompiledBeamRowSerializer nestedSerializer =
         CompiledBeamRowSerializer.compile(NESTED_SCHEMA, nestedDescriptor);
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        NESTED_SCHEMA,
         BeamRowToStorageApiProto.messageFromBeamRow(nestedDescriptor, NESTED_ROW, null, -1),
         DynamicMessage.parseFrom(
             nestedDescriptor, nestedSerializer.serialize(NESTED_ROW, null, null)));
@@ -807,7 +841,8 @@ public class BeamRowToStorageApiProtoTest {
             false);
     CompiledBeamRowSerializer mapSerializer =
         CompiledBeamRowSerializer.compile(nestedMapSchemaVariations, mapDescriptor);
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        nestedMapSchemaVariations,
         BeamRowToStorageApiProto.messageFromBeamRow(mapDescriptor, nestedMapRow, null, -1),
         DynamicMessage.parseFrom(mapDescriptor, mapSerializer.serialize(nestedMapRow, null, null)));
 
@@ -817,7 +852,8 @@ public class BeamRowToStorageApiProtoTest {
             BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(NESTED_SCHEMA), true, true);
     CompiledBeamRowSerializer cdcSerializer =
         CompiledBeamRowSerializer.compile(NESTED_SCHEMA, cdcDescriptor);
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        NESTED_SCHEMA,
         BeamRowToStorageApiProto.messageFromBeamRow(cdcDescriptor, NESTED_ROW, "UPDATE", 42),
         DynamicMessage.parseFrom(
             cdcDescriptor, cdcSerializer.serialize(NESTED_ROW, "UPDATE", Long.toHexString(42L))));
@@ -1109,7 +1145,8 @@ public class BeamRowToStorageApiProtoTest {
             BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(bigSchema), true, false);
     CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(bigSchema, descriptor);
 
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        bigSchema,
         BeamRowToStorageApiProto.messageFromBeamRow(descriptor, expectedBigRow, null, -1),
         DynamicMessage.parseFrom(descriptor, serializer.serialize(bigRow, null, null)));
   }
@@ -1158,7 +1195,8 @@ public class BeamRowToStorageApiProtoTest {
             BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema), true, false);
     CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(schema, descriptor);
     assertNotNull(serializer);
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        schema,
         BeamRowToStorageApiProto.messageFromBeamRow(descriptor, row, null, -1),
         DynamicMessage.parseFrom(descriptor, serializer.serialize(row, null, null)));
 
@@ -1263,7 +1301,8 @@ public class BeamRowToStorageApiProtoTest {
     CompiledBeamRowSerializer mapSerializer =
         CompiledBeamRowSerializer.compile(nullableKeyMapSchema, mapDesc);
     assertNotNull(mapSerializer);
-    assertEquals(
+    assertMessagesEqualIgnoringMapOrder(
+        nullableKeyMapSchema,
         BeamRowToStorageApiProto.messageFromBeamRow(mapDesc, mapRow, null, -1),
         DynamicMessage.parseFrom(mapDesc, mapSerializer.serialize(mapRow, null, null)));
   }

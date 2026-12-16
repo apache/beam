@@ -18,7 +18,12 @@
 
 'use strict';
 
-const AUTO_REVIEW_ACTIONS = new Set(['opened', 'reopened', 'ready_for_review']);
+const AUTO_REVIEW_ACTIONS = new Set([
+  'opened',
+  'reopened',
+  'ready_for_review',
+  'synchronize',
+]);
 const READY_FOR_HUMAN_LABEL = 'ready-for-human';
 
 function isGeminiReview(review) {
@@ -46,10 +51,11 @@ function isValidPrNumber(val) {
  *
  * For `workflow_run` (from PR Signal), reads the validated `PR_SIGNAL_*`
  * environment variables populated from the signal artifact, restricts automatic
- * review to non-draft `opened`/`reopened`/`ready_for_review` events, and skips
- * `ready_for_review` only when the PR already passed Gemini review at its
- * current `head.sha` while in draft (`ready-for-human` label and matching
- * Gemini review present).
+ * review to non-draft `opened`/`reopened`/`ready_for_review`/`synchronize`
+ * events, skips `ready_for_review` only when the PR already passed Gemini
+ * review at its current `head.sha` while in draft (`ready-for-human` label and
+ * matching Gemini review present), and skips `synchronize` when the current
+ * `head.sha` has already been reviewed by Gemini.
  */
 async function resolveGeminiReviewPr({
   github,
@@ -108,6 +114,38 @@ async function resolveGeminiReviewPr({
       core.setOutput('pr_number', prNumber);
       core.setOutput('should_review', 'false');
       return { prNumber, shouldReview: false };
+    }
+
+    if (action === 'synchronize') {
+      let headSha = '';
+      if (
+        github.rest &&
+        github.rest.pulls &&
+        typeof github.rest.pulls.get === 'function'
+      ) {
+        const { data: pull } = await github.rest.pulls.get({
+          owner,
+          repo,
+          pull_number: Number(prNumber),
+        });
+        headSha = (pull && pull.head && pull.head.sha) || '';
+      }
+      if (headSha) {
+        const reviews = await github.paginate(github.rest.pulls.listReviews, {
+          owner,
+          repo,
+          pull_number: Number(prNumber),
+          per_page: 100,
+        });
+        if (reviews.some((r) => isGeminiReview(r) && r.commit_id === headSha)) {
+          core.info(
+            `PR #${prNumber} was already reviewed by Gemini for ${headSha}; skipping automatic review on synchronize.`
+          );
+          core.setOutput('pr_number', prNumber);
+          core.setOutput('should_review', 'false');
+          return { prNumber, shouldReview: false };
+        }
+      }
     }
 
     if (action === 'ready_for_review') {

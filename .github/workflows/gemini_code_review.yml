@@ -37,8 +37,8 @@ on:
 permissions: {}
 
 jobs:
-  # Lightweight pre-check on ubuntu-latest so synchronize/draft/already-reviewed
-  # PR Signal events never spin up a self-hosted runner.
+  # Lightweight pre-check on ubuntu-latest so draft, unsupported, or
+  # already-reviewed PR Signal events never spin up a self-hosted runner.
   resolve:
     name: Resolve PR for Gemini Review
     if: >-
