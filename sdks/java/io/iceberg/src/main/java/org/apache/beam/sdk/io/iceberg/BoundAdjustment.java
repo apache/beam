@@ -85,8 +85,10 @@ enum BoundAdjustment {
   /** A 32-bit float under a double column: widened from 4 bytes to 8. */
   FLOAT_TO_DOUBLE,
   /**
-   * WKB under a geometry or geography column: dropped. For a plain binary column, Iceberg would
-   * store the binary min and max, but geo bounds are bounding-box corners.
+   * WKB under a geometry or geography column: bounds dropped, as Iceberg does for a geo file
+   * column. Iceberg reads a geo column's bounds as the corners of a bounding box. A plain binary
+   * file column's min and max are just the first and last WKB values in byte order. Read as
+   * corners, they give wrong coordinates or fail to decode.
    */
   BINARY_TO_GEO;
 

@@ -207,23 +207,20 @@ import org.joda.time.Duration;
  * <h3>Note on geometry and geography</h3>
  *
  * <p>A geometry or geography value is a {@code byte[]} holding ISO well-known binary (WKB). Beam
- * doesn't check that it's valid.
+ * doesn't check the validity of geo values.
  *
- * <p>The column's coordinate reference system (CRS) is the logical type's argument. {@code
+ * <p>The logical type takes a coordinate reference system (CRS) as an argument. {@code
  * Geometry.of("EPSG:3857")} creates a {@code geometry(EPSG:3857)} column, and reading that column
  * gives you the same type back. A geography also keeps the column's edge algorithm, so {@code
  * Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY)} creates a {@code geography(OGC:CRS84,
- * karney)} column. Geo columns need {@code format-version} 3.
- *
- * <p>Iceberg can't read some CRSs back from its own type strings: a geometry CRS with a {@code )},
- * a geography CRS with a comma, and any CRS with leading or trailing spaces. IcebergIO rejects
- * those, with an error that names the CRS.
+ * karney)} column. Geo columns need {@code format-version} 3+.
  *
  * <p>The append sink doesn't compare geo types. It writes each value's bytes into the column with
  * the same name, whatever that column's CRS or edge algorithm. A plain {@code BYTES} field works
- * too. The CDC sink does compare them, so it won't write a geometry in {@code OGC:CRS84} into an
- * {@code EPSG:4326} column, or a {@code BYTES} field into a geo column. It also refuses a geo
- * column as a primary key or an equality column.
+ * too. The CDC sink does compare them, so it requires that the column CRS and edge algorithm match
+ * exactly. For example, it won't write a geometry in {@code OGC:CRS84} into an {@code EPSG:4326}
+ * column, or a {@code BYTES} field into a geo column. It also refuses a geo column as a primary key
+ * or an equality column.
  *
  * <h2>Writing to Tables</h2>
  *

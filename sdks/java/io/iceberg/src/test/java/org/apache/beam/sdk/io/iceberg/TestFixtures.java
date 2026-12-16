@@ -23,8 +23,6 @@ import static org.apache.iceberg.types.Types.NestedField.required;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +30,10 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Types;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.io.ByteOrderValues;
+import org.locationtech.jts.io.WKBWriter;
 
 public class TestFixtures {
   public static final Schema SCHEMA =
@@ -155,12 +157,7 @@ public class TestFixtures {
 
   /** {@code POINT (x y)} in little-endian ISO WKB. */
   public static byte[] wkbPoint(double x, double y) {
-    return ByteBuffer.allocate(21)
-        .order(ByteOrder.LITTLE_ENDIAN)
-        .put((byte) 1)
-        .putInt(1)
-        .putDouble(x)
-        .putDouble(y)
-        .array();
+    return new WKBWriter(2, ByteOrderValues.LITTLE_ENDIAN)
+        .write(new GeometryFactory().createPoint(new Coordinate(x, y)));
   }
 }
