@@ -55,6 +55,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import org.apache.beam.runners.direct.DirectOptions;
 import org.apache.beam.runners.direct.DirectRunner;
 import org.apache.beam.sdk.Pipeline;
@@ -70,7 +71,6 @@ import org.hamcrest.Matchers;
 import org.joda.time.Duration;
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
@@ -81,7 +81,6 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class SpannerChangeStreamErrorTest implements Serializable {
 
-  public static final String SPANNER_HOST = "my-host";
   private static final String TEST_PROJECT = "my-project";
   private static final String TEST_INSTANCE = "my-instance";
   private static final String TEST_DATABASE = "my-database";
@@ -96,14 +95,19 @@ public class SpannerChangeStreamErrorTest implements Serializable {
 
   @Rule public final transient ExpectedException thrown = ExpectedException.none();
 
+  private String spannerHost;
   private MockSpannerServiceImpl mockSpannerService;
   private MockServiceHelper serviceHelper;
 
   @Before
   public void setUp() throws Exception {
+    // Use a unique in-process server name per test so background DirectRunner threads from a
+    // previous test (e.g. DetectNewPartitionsDoFn after pipeline failure) cannot route late
+    // requests to the next test's MockSpannerServiceImpl or share SpannerAccessor cache entries.
+    spannerHost = "my-host-" + UUID.randomUUID();
     mockSpannerService = new MockSpannerServiceImpl();
     serviceHelper =
-        new MockServiceHelper(SPANNER_HOST, Collections.singletonList(mockSpannerService));
+        new MockServiceHelper(spannerHost, Collections.singletonList(mockSpannerService));
     serviceHelper.start();
     serviceHelper.reset();
   }
@@ -116,7 +120,6 @@ public class SpannerChangeStreamErrorTest implements Serializable {
   }
 
   @Test
-  @Ignore("https://github.com/apache/beam/issues/37002 Re-enable skipped tests.")
   // Error code UNAVAILABLE is retried repeatedly until the RPC times out.
   public void testUnavailableExceptionRetries() throws InterruptedException {
     DirectOptions options = PipelineOptionsFactory.as(DirectOptions.class);
@@ -147,17 +150,16 @@ public class SpannerChangeStreamErrorTest implements Serializable {
       // The pipeline continues making requests to Spanner to retry the Unavailable errors.
       assertNull(result.waitUntilFinish(Duration.millis(500)));
     } finally {
-      // databaseClient.getDialect does not currently bubble up the correct message.
-      // Instead, the error returned is: "DEADLINE_EXCEEDED: Operation did not complete "
-      // "in the given time"
-      thrown.expectMessage("DEADLINE_EXCEEDED");
+      // readChangeStream() reads the database dialect while the pipeline is constructed, so the
+      // sticky error fails that query and the client surfaces the UNAVAILABLE error.
+      thrown.expect(SpannerException.class);
+      thrown.expectMessage("UNAVAILABLE");
       assertThat(
           mockSpannerService.countRequestsOfType(ExecuteSqlRequest.class), Matchers.equalTo(0));
     }
   }
 
   @Test
-  @Ignore("https://github.com/apache/beam/issues/37002 Re-enable skipped tests.")
   // Error code ABORTED is retried repeatedly until it times out.
   public void testAbortedExceptionRetries() throws InterruptedException {
     mockSpannerService.setExecuteStreamingSqlExecutionTime(
@@ -187,7 +189,9 @@ public class SpannerChangeStreamErrorTest implements Serializable {
       // The pipeline continues making requests to Spanner to retry the Aborted errors.
       assertNull(result.waitUntilFinish(Duration.millis(500)));
     } finally {
-      thrown.expectMessage("DEADLINE_EXCEEDED");
+      // As above, the sticky error fails the dialect query during pipeline construction.
+      thrown.expect(SpannerException.class);
+      thrown.expectMessage("ABORTED");
       assertThat(
           mockSpannerService.countRequestsOfType(ExecuteSqlRequest.class), Matchers.equalTo(0));
     }
@@ -221,7 +225,6 @@ public class SpannerChangeStreamErrorTest implements Serializable {
   }
 
   @Test
-  @Ignore("https://github.com/apache/beam/issues/37002 Re-enable skipped tests.")
   // Error code RESOURCE_EXHAUSTED is retried repeatedly.
   public void testResourceExhaustedRetry() {
     mockSpannerService.setExecuteStreamingSqlExecutionTime(
@@ -242,7 +245,9 @@ public class SpannerChangeStreamErrorTest implements Serializable {
               .withInclusiveEndAt(endTimestamp));
       pipeline.run().waitUntilFinish();
     } finally {
-      thrown.expectMessage("DEADLINE_EXCEEDED");
+      // As above, the sticky error fails the dialect query during pipeline construction.
+      thrown.expect(SpannerException.class);
+      thrown.expectMessage("RESOURCE_EXHAUSTED");
       assertThat(
           mockSpannerService.countRequestsOfType(ExecuteSqlRequest.class), Matchers.equalTo(0));
     }
@@ -258,7 +263,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
         Timestamp.ofTimeSecondsAndNanos(startTimestamp.getSeconds(), startTimestamp.getNanos() + 1);
     final SpannerConfig changeStreamConfig =
         SpannerConfig.create()
-            .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+            .withEmulatorHost(StaticValueProvider.of(spannerHost))
             .withIsLocalChannelProvider(StaticValueProvider.of(true))
             .withCommitRetrySettings(null)
             .withExecuteStreamingSqlRetrySettings(null)
@@ -285,16 +290,19 @@ public class SpannerChangeStreamErrorTest implements Serializable {
   }
 
   @Test
-  @Ignore("https://github.com/apache/beam/issues/37002 Re-enable skipped tests.")
   public void testInvalidRecordReceived() {
     final Timestamp startTimestamp = Timestamp.ofTimeSecondsAndNanos(0, 1000);
     final Timestamp endTimestamp =
         Timestamp.ofTimeSecondsAndNanos(startTimestamp.getSeconds(), startTimestamp.getNanos() + 1);
 
     mockGetDialect();
+    mockChangeStreamOptions();
     mockTableExists();
     mockGetWatermark(startTimestamp);
+    mockGetPartitionSize(endTimestamp, 0);
     ResultSet getPartitionResultSet = mockGetParentPartition(startTimestamp, endTimestamp);
+    mockChangePartitionState(startTimestamp, endTimestamp, "CREATED");
+    mockChangePartitionState(startTimestamp, endTimestamp, "SCHEDULED");
     mockGetPartitionsAfter(
         Timestamp.ofTimeSecondsAndNanos(startTimestamp.getSeconds(), startTimestamp.getNanos() - 1),
         getPartitionResultSet);
@@ -317,10 +325,10 @@ public class SpannerChangeStreamErrorTest implements Serializable {
               .withInclusiveEndAt(endTimestamp));
       pipeline.run().waitUntilFinish();
     } finally {
-      thrown.expect(SpannerException.class);
-      // DatabaseClient.getDialect returns "DEADLINE_EXCEEDED: Operation did not complete in the "
-      // given time" even though we mocked it out.
-      thrown.expectMessage("DEADLINE_EXCEEDED");
+      thrown.expect(PipelineExecutionException.class);
+      thrown.expectMessage("Field not found");
+      assertThat(
+          mockSpannerService.countRequestsOfType(ExecuteSqlRequest.class), Matchers.greaterThan(0));
     }
   }
 
@@ -359,7 +367,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
               .build();
       final SpannerConfig changeStreamConfig =
           SpannerConfig.create()
-              .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+              .withEmulatorHost(StaticValueProvider.of(spannerHost))
               .withIsLocalChannelProvider(StaticValueProvider.of(true))
               .withCommitRetrySettings(quickRetrySettings)
               .withExecuteStreamingSqlRetrySettings(null)
@@ -704,7 +712,7 @@ public class SpannerChangeStreamErrorTest implements Serializable {
             .setTotalTimeout(org.threeten.bp.Duration.ofSeconds(1))
             .build();
     return SpannerConfig.create()
-        .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+        .withEmulatorHost(StaticValueProvider.of(spannerHost))
         .withIsLocalChannelProvider(StaticValueProvider.of(true))
         .withCommitRetrySettings(quickRetrySettings)
         .withExecuteStreamingSqlRetrySettings(quickRetrySettings)

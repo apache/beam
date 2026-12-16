@@ -370,6 +370,46 @@ public class DatastoreV1Test {
     }
 
     @Test
+    public void testWriteDatabaseIdRetainedAfterChainedWither() {
+      // Regression: databaseId must survive a wither called after withDatabaseId().
+      // Before the fix, withHintNumWorkers() (and the other non-databaseId withers)
+      // routed through a constructor that dropped databaseId, silently targeting the
+      // default Datastore database.
+      Write write =
+          DatastoreIO.v1()
+              .write()
+              .withProjectId(PROJECT_ID)
+              .withDatabaseId("test-db-id")
+              .withHintNumWorkers(17);
+
+      assertThat(DisplayData.from(write), hasDisplayItem("databaseId", "test-db-id"));
+    }
+
+    @Test
+    public void testDeleteEntityDatabaseIdRetainedAfterChainedWither() {
+      DeleteEntity deleteEntity =
+          DatastoreIO.v1()
+              .deleteEntity()
+              .withProjectId(PROJECT_ID)
+              .withDatabaseId("test-db-id")
+              .withHintNumWorkers(17);
+
+      assertThat(DisplayData.from(deleteEntity), hasDisplayItem("databaseId", "test-db-id"));
+    }
+
+    @Test
+    public void testDeleteKeyDatabaseIdRetainedAfterChainedWither() {
+      DeleteKey deleteKey =
+          DatastoreIO.v1()
+              .deleteKey()
+              .withProjectId(PROJECT_ID)
+              .withDatabaseId("test-db-id")
+              .withHintNumWorkers(17);
+
+      assertThat(DisplayData.from(deleteKey), hasDisplayItem("databaseId", "test-db-id"));
+    }
+
+    @Test
     public void testWritePrimitiveDisplayData() {
       int hintNumWorkers = 10;
       DisplayDataEvaluator evaluator = DisplayDataEvaluator.create();

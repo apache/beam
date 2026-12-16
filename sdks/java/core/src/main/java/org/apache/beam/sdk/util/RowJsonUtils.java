@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.RowJson.UnsupportedRowJsonException;
 import org.apache.beam.sdk.values.Row;
@@ -83,6 +84,8 @@ public class RowJsonUtils {
               .maxStringLength(sizeLimit)
               .build();
       jsonFactory.setStreamReadConstraints(streamReadConstraints);
+      jsonFactory.enable(
+          com.fasterxml.jackson.core.StreamReadFeature.USE_FAST_DOUBLE_PARSER.mappedFeature());
     }
   }
 
@@ -141,9 +144,28 @@ public class RowJsonUtils {
     }
   }
 
+  public static Row jsonToRow(ObjectMapper objectMapper, byte[] jsonBytes) {
+    try {
+      return objectMapper.readValue(jsonBytes, Row.class);
+    } catch (JsonParseException | JsonMappingException jsonException) {
+      throw new UnsupportedRowJsonException("Unable to parse Row", jsonException);
+    } catch (IOException e) {
+      throw new IllegalArgumentException(
+          "Unable to parse json object: " + new String(jsonBytes, StandardCharsets.UTF_8), e);
+    }
+  }
+
   public static String rowToJson(ObjectMapper objectMapper, Row row) {
     try {
       return objectMapper.writeValueAsString(row);
+    } catch (JsonProcessingException e) {
+      throw new IllegalArgumentException("Unable to serialize row: " + row, e);
+    }
+  }
+
+  public static byte[] rowToJsonAsBytes(ObjectMapper objectMapper, Row row) {
+    try {
+      return objectMapper.writeValueAsBytes(row);
     } catch (JsonProcessingException e) {
       throw new IllegalArgumentException("Unable to serialize row: " + row, e);
     }

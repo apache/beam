@@ -19,8 +19,10 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming;
 
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import org.apache.beam.runners.spark.StreamingTest;
 import org.apache.beam.runners.spark.structuredstreaming.SparkSessionRule;
@@ -29,11 +31,20 @@ import org.apache.beam.runners.spark.structuredstreaming.io.streaming.TestUnboun
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
+import org.apache.beam.sdk.values.PCollectionView;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
@@ -106,5 +117,135 @@ public class StatelessParDoStreamingTest implements Serializable {
     expected.addAll(TestUnboundedSource.elements(tagA, 1, 5));
     expected.addAll(TestUnboundedSource.elements(tagB, 1, 5));
     assertEquals("pipeline state=" + result.getState(), expected, collected);
+  }
+
+  @Test
+  public void statelessParDoJoinsUnboundedMainWithBoundedMapSideInput() throws Exception {
+    String tag = "stateless-side-map";
+    String collectorId = StreamingTestUtils.newCollectorId(tag);
+    StreamingTestUtils.clear(collectorId);
+
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(checkpointDir);
+    Pipeline pipeline = Pipeline.create(options);
+
+    PCollectionView<Map<Integer, String>> sideMap =
+        pipeline
+            .apply("CreateSide", Create.of(KV.of(0, "even"), KV.of(1, "odd")))
+            .apply("CountViewBranch", ParDo.of(new CountViewElementsFn()))
+            .apply("AsMap", View.asMap());
+
+    pipeline
+        .apply("ReadMain", Read.from(new TestUnboundedSource(tag, 1, 6)))
+        .apply("JoinSide", ParDo.of(new JoinMapFn(sideMap)).withSideInputs(sideMap))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    PipelineResult result = StreamingTestUtils.run(pipeline);
+
+    Set<String> expected = new HashSet<>();
+    for (String element : TestUnboundedSource.elements(tag, 1, 6)) {
+      String label = TestUnboundedSource.indexOf(element) % 2 == 0 ? "even" : "odd";
+      expected.add(element + ":" + label);
+    }
+    assertEquals(
+        "pipeline state=" + result.getState(), expected, StreamingTestUtils.collected(collectorId));
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(MetricNameFilter.named(CountViewElementsFn.class, "seen"))
+                    .build());
+    assertEquals(2L, (long) Iterables.getOnlyElement(metrics.getCounters()).getAttempted());
+  }
+
+  @Test
+  public void statelessParDoSharesBoundedAncestorBetweenViewAndMainInput() throws Exception {
+    String tag = "stateless-shared-ancestor";
+    String collectorId = StreamingTestUtils.newCollectorId(tag);
+    StreamingTestUtils.clear(collectorId);
+
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(checkpointDir);
+    Pipeline pipeline = Pipeline.create(options);
+
+    PCollection<String> sharedBounded =
+        pipeline.apply("CreateShared", Create.of("seed-a", "seed-b"));
+    PCollectionView<Iterable<String>> sideView =
+        sharedBounded
+            .apply("FormatSide", ParDo.of(new PrefixFn("side:")))
+            .apply("AsIterable", View.asIterable());
+    PCollection<String> unboundedMain =
+        pipeline.apply("ReadMain", Read.from(new TestUnboundedSource(tag, 1, 4)));
+
+    PCollectionList.of(unboundedMain)
+        .and(sharedBounded)
+        .apply("FlattenMain", Flatten.pCollections())
+        .apply("TagWithSideSize", ParDo.of(new AppendViewSizeFn(sideView)).withSideInputs(sideView))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    PipelineResult result = StreamingTestUtils.run(pipeline);
+
+    Set<String> expected = new HashSet<>();
+    expected.add("seed-a#2");
+    expected.add("seed-b#2");
+    for (String element : TestUnboundedSource.elements(tag, 1, 4)) {
+      expected.add(element + "#2");
+    }
+    assertEquals(
+        "pipeline state=" + result.getState(), expected, StreamingTestUtils.collected(collectorId));
+  }
+
+  private static final class CountViewElementsFn
+      extends DoFn<KV<Integer, String>, KV<Integer, String>> {
+    private final Counter seen = Metrics.counter(CountViewElementsFn.class, "seen");
+
+    @ProcessElement
+    public void process(
+        @Element KV<Integer, String> element, OutputReceiver<KV<Integer, String>> out) {
+      seen.inc();
+      out.output(element);
+    }
+  }
+
+  private static final class JoinMapFn extends DoFn<String, String> {
+    private final PCollectionView<Map<Integer, String>> sideMap;
+
+    JoinMapFn(PCollectionView<Map<Integer, String>> sideMap) {
+      this.sideMap = sideMap;
+    }
+
+    @ProcessElement
+    public void process(ProcessContext c) {
+      String elem = c.element();
+      String label = c.sideInput(sideMap).get(TestUnboundedSource.indexOf(elem) % 2);
+      c.output(elem + ":" + label);
+    }
+  }
+
+  private static final class PrefixFn extends DoFn<String, String> {
+    private final String prefix;
+
+    PrefixFn(String prefix) {
+      this.prefix = prefix;
+    }
+
+    @ProcessElement
+    public void process(@Element String element, OutputReceiver<String> out) {
+      out.output(prefix + element);
+    }
+  }
+
+  private static final class AppendViewSizeFn extends DoFn<String, String> {
+    private final PCollectionView<Iterable<String>> sideView;
+
+    AppendViewSizeFn(PCollectionView<Iterable<String>> sideView) {
+      this.sideView = sideView;
+    }
+
+    @ProcessElement
+    public void process(ProcessContext c) {
+      c.output(c.element() + "#" + Iterables.size(c.sideInput(sideView)));
+    }
   }
 }
