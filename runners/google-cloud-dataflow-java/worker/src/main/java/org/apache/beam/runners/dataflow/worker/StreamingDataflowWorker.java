@@ -638,7 +638,7 @@ public final class StreamingDataflowWorker {
     GetWorkBudgetDistributor evenDistributor = GetWorkBudgetDistributors.distributeEvenly();
     return new GetWorkBudgetDistributor() {
       @Override
-      public synchronized <T extends GetWorkBudgetSpender> void distributeBudget(
+      public <T extends GetWorkBudgetSpender> void distributeBudget(
           ImmutableCollection<T> budgetSpenders, GetWorkBudget totalGetWorkBudget) {
         if (budgetSpenders.isEmpty() || totalGetWorkBudget.equals(GetWorkBudget.noBudget())) {
           return;
@@ -652,12 +652,7 @@ public final class StreamingDataflowWorker {
           budgetSpenders.forEach(spender -> spender.setBudget(GetWorkBudget.noBudget()));
           return;
         }
-        GetWorkBudget remaining =
-            GetWorkBudget.builder()
-                .setItems(Math.max(0L, totalGetWorkBudget.items() - active.items()))
-                .setBytes(Math.max(0L, totalGetWorkBudget.bytes() - active.bytes()))
-                .build();
-        evenDistributor.distributeBudget(budgetSpenders, remaining);
+        evenDistributor.distributeBudget(budgetSpenders, totalGetWorkBudget.subtract(active));
       }
     };
   }
@@ -1191,7 +1186,7 @@ public final class StreamingDataflowWorker {
                 || DataflowRunner.hasExperiment(
                     options, "streaming_engine_disable_new_heartbeat_requests"))
         .setRequestBatchedGetWorkResponse(options.getWindmillRequestBatchedGetWorkResponse())
-        .setAutoExtendGetWorkBudgetOnReceive(!isGetWorkBudgetingEnabled(options));
+        .setAutoExtendDirectGetWorkBudgetOnReceive(!isGetWorkBudgetingEnabled(options));
   }
 
   private static JobHeader createJobHeader(DataflowWorkerHarnessOptions options, long clientId) {

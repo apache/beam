@@ -507,7 +507,7 @@ public class StreamingDataflowWorkerBudgetTest {
     assertThat(
             StreamingDataflowWorker.createGrpcwindmillStreamFactoryBuilder(options, 1)
                 .build()
-                .autoExtendGetWorkBudgetOnReceive())
+                .autoExtendDirectGetWorkBudgetOnReceive())
         .isFalse();
     // The DirectPath total budget tracks the executor's current targets, including resizes.
     assertThat(StreamingDataflowWorker.totalDirectPathGetWorkBudget(options, executor))
@@ -615,7 +615,7 @@ public class StreamingDataflowWorkerBudgetTest {
     assertThat(
             StreamingDataflowWorker.createGrpcwindmillStreamFactoryBuilder(options, 1)
                 .build()
-                .autoExtendGetWorkBudgetOnReceive())
+                .autoExtendDirectGetWorkBudgetOnReceive())
         .isTrue();
   }
 
@@ -678,7 +678,7 @@ public class StreamingDataflowWorkerBudgetTest {
     assertThat(
             StreamingDataflowWorker.createGrpcwindmillStreamFactoryBuilder(options, 1)
                 .build()
-                .autoExtendGetWorkBudgetOnReceive())
+                .autoExtendDirectGetWorkBudgetOnReceive())
         .isTrue();
   }
 

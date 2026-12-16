@@ -147,42 +147,6 @@ final class GrpcDirectGetWorkStream
       Set<AbstractWindmillStream<?, ?>> streamRegistry,
       int logEveryNStreamFailures,
       boolean requestBatchedGetWorkResponse,
-      HeartbeatSender heartbeatSender,
-      GetDataClient getDataClient,
-      WorkCommitter workCommitter,
-      WorkItemScheduler workItemScheduler,
-      Duration halfClosePhysicalStreamAfter,
-      ScheduledExecutorService executor) {
-    return create(
-        backendWorkerToken,
-        startGetWorkRpcFn,
-        request,
-        backoff,
-        streamObserverFactory,
-        streamRegistry,
-        logEveryNStreamFailures,
-        requestBatchedGetWorkResponse,
-        /* autoExtendOnReceive= */ true,
-        heartbeatSender,
-        getDataClient,
-        workCommitter,
-        workItemScheduler,
-        halfClosePhysicalStreamAfter,
-        executor);
-  }
-
-  static GrpcDirectGetWorkStream create(
-      String backendWorkerToken,
-      Function<
-              StreamObserver<StreamingGetWorkResponseChunk>,
-              StreamObserver<StreamingGetWorkRequest>>
-          startGetWorkRpcFn,
-      GetWorkRequest request,
-      BackOff backoff,
-      StreamObserverFactory streamObserverFactory,
-      Set<AbstractWindmillStream<?, ?>> streamRegistry,
-      int logEveryNStreamFailures,
-      boolean requestBatchedGetWorkResponse,
       boolean autoExtendOnReceive,
       HeartbeatSender heartbeatSender,
       GetDataClient getDataClient,
@@ -453,11 +417,6 @@ final class GrpcDirectGetWorkStream
       return new BudgetExtension(stream, computeAndRecordBudgetExtension());
     }
 
-    private synchronized void recordBudgetRequested(GetWorkBudget budgetRequested) {
-      itemsRequested = LongMath.saturatedAdd(itemsRequested, budgetRequested.items());
-      bytesRequested = LongMath.saturatedAdd(bytesRequested, budgetRequested.bytes());
-    }
-
     @SuppressWarnings("ReferenceEquality")
     private synchronized GetWorkBudget recordReceivedAndComputeExtension(
         long receivedItems, long receivedBytes, DirectGetWorkPhysicalStreamHandler responseStream) {
@@ -507,10 +466,10 @@ final class GrpcDirectGetWorkStream
       long requestBytes = topUp(maxGetWorkBudget.bytes(), inFlightBytes);
       GetWorkBudget extension =
           GetWorkBudget.builder().setItems(requestItems).setBytes(requestBytes).build();
-      if (extension.items() > 0 || extension.bytes() > 0) {
-        // Record synchronously before returning so queued sends cannot cause duplicate extensions.
-        recordBudgetRequested(extension);
-      }
+      // Record synchronously before returning so queued sends cannot cause duplicate extensions.
+      // Plain (wrapping) addition keeps requested - received exact even past Long.MAX_VALUE.
+      itemsRequested += extension.items();
+      bytesRequested += extension.bytes();
       return extension;
     }
 
@@ -527,8 +486,8 @@ final class GrpcDirectGetWorkStream
 
     private synchronized GetWorkBudget inFlightBudget() {
       return GetWorkBudget.builder()
-          .setItems(Math.max(0, itemsRequested - itemsReceived))
-          .setBytes(Math.max(0, bytesRequested - bytesReceived))
+          .setItems(itemsRequested - itemsReceived)
+          .setBytes(bytesRequested - bytesReceived)
           .build();
     }
 

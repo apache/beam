@@ -759,6 +759,7 @@ public class GrpcDirectGetWorkStreamTest {
               Collections.newSetFromMap(new ConcurrentHashMap<>()),
               1,
               false,
+              /* autoExtendOnReceive= */ true,
               mock(HeartbeatSender.class),
               mock(GetDataClient.class),
               mock(WorkCommitter.class),
@@ -1022,7 +1023,7 @@ public class GrpcDirectGetWorkStreamTest {
     stream =
         (GrpcDirectGetWorkStream)
             GrpcWindmillStreamFactory.of(TEST_JOB_HEADER)
-                .setAutoExtendGetWorkBudgetOnReceive(false)
+                .setAutoExtendDirectGetWorkBudgetOnReceive(false)
                 .build()
                 .createDirectGetWorkStream(
                     WindmillConnection.builder()

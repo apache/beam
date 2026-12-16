@@ -159,6 +159,14 @@ public final class GetWorkBudgetRefresher {
       refreshBudget.run();
     } catch (RuntimeException e) {
       LOG.warn("Failed to refresh GetWork budget.", e);
+    } catch (Error e) {
+      // A periodic task that throws is silently never run again, so report the Error instead.
+      Thread.UncaughtExceptionHandler handler =
+          Thread.currentThread().getUncaughtExceptionHandler();
+      if (handler == null) {
+        throw e;
+      }
+      handler.uncaughtException(Thread.currentThread(), e);
     }
   }
 

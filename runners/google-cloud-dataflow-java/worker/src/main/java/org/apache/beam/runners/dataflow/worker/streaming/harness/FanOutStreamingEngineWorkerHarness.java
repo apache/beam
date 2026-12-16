@@ -101,6 +101,12 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private final ExecutorService workerMetadataConsumer;
   private final Object metadataLock = new Object();
 
+  /**
+   * Serializes budget distribution so a refresh cannot distribute a stale backend set after an
+   * endpoint update. Never acquire {@code this} or {@link #metadataLock} while holding it.
+   */
+  private final Object budgetDistributionLock = new Object();
+
   /** Writes are guarded by synchronization, reads are lock free. */
   private final AtomicReference<StreamingEngineBackends> backends;
 
@@ -350,9 +356,11 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     // Publish the new work and global data senders and distribute budget before closing displaced
     // streams so concurrent callers do not hit closed streams and replacement streams are not
     // stalled waiting on old stream teardown.
-    backends.set(newBackends);
-    getWorkBudgetDistributor.distributeBudget(
-        newStreams.values(), totalGetWorkBudgetSupplier.get());
+    synchronized (budgetDistributionLock) {
+      backends.set(newBackends);
+      getWorkBudgetDistributor.distributeBudget(
+          newStreams.values(), totalGetWorkBudgetSupplier.get());
+    }
     activeMetadataVersion = newWindmillEndpoints.version();
     activeMetadataType = newWindmillEndpoints.type();
     closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
@@ -519,7 +527,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
 
   @Override
   public void refreshBudget() {
-    getWorkBudgetDistributor.distributeBudget(
-        backends.get().windmillStreams().values(), totalGetWorkBudgetSupplier.get());
+    synchronized (budgetDistributionLock) {
+      getWorkBudgetDistributor.distributeBudget(
+          backends.get().windmillStreams().values(), totalGetWorkBudgetSupplier.get());
+    }
   }
 }
