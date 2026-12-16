@@ -291,15 +291,18 @@ def should_document(public_config: dict, field_name: str) -> bool:
     return True
 
   ignored = public_config.get("ignored", [])
+  denied = public_config.get("denied", [])
   documented = public_config.get("available", [])
 
-  if not ignored and not documented:
+  if not ignored and not documented and not denied:
     raise RuntimeError(
-        "Documented config should set only one of 'ignored' or 'documented'. "
-        "Check " + _DOCUMENTED_MANAGED_CONFIGS)
+        "Documented config should set at least one of 'ignored', 'denied', "
+        "or 'available'. Check " + _DOCUMENTED_MANAGED_CONFIGS)
+  if field_name in denied:
+    return False
   if documented:
     return field_name in documented
-  else:  # ignored
+  else:  # ignored / denied
     return field_name not in ignored
 
 
