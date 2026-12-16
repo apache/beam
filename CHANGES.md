@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java) IcebergIO reads and writes Iceberg v3 `geometry` and `geography` columns as `Geometry` and `Geography` fields, keeping each column's CRS and edge algorithm.
 
 ## Improvements
 

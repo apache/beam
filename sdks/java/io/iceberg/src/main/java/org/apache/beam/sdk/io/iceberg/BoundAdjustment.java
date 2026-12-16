@@ -83,7 +83,12 @@ enum BoundAdjustment {
   /** A signed 32-bit int under a long column: widened from 4 bytes to 8. */
   INT32_TO_LONG,
   /** A 32-bit float under a double column: widened from 4 bytes to 8. */
-  FLOAT_TO_DOUBLE;
+  FLOAT_TO_DOUBLE,
+  /**
+   * WKB under a geometry or geography column: dropped. For a plain binary column, Iceberg would
+   * store the binary min and max, but geo bounds are bounding-box corners.
+   */
+  BINARY_TO_GEO;
 
   static final String UNSIGNED_RANGE_ERROR =
       "Iceberg readers return unsigned 32-bit values of 2^31 or more as negative numbers, and"
@@ -175,20 +180,24 @@ enum BoundAdjustment {
   }
 
   /**
-   * The conversion that puts this file column's bounds into the table column's unit. There are
-   * three cases:
+   * The conversion that puts this file column's bounds into the table column's unit. There are four
+   * cases:
    *
    * <ul>
    *   <li>a millis or nanos timestamp under a micros timestamp column, or a millis or micros one
    *       under a nanos column;
    *   <li>a millis or nanos time under a time column;
-   *   <li>an unsigned 32-bit int under a long or int column.
+   *   <li>an unsigned 32-bit int under a long or int column;
+   *   <li>WKB under a geometry or geography column, whose bounds are dropped.
    * </ul>
    *
    * <p>Null for anything else, including units that already match: those bounds stay as Iceberg
    * computes them.
    */
   private static @Nullable BoundAdjustment forPrimitive(PrimitiveType primitive, TypeID tableType) {
+    if (tableType == TypeID.GEOMETRY || tableType == TypeID.GEOGRAPHY) {
+      return BINARY_TO_GEO;
+    }
     LogicalTypeAnnotation annotation = primitive.getLogicalTypeAnnotation();
     if (annotation instanceof TimestampLogicalTypeAnnotation) {
       TimeUnit fileUnit = ((TimestampLogicalTypeAnnotation) annotation).getUnit();
@@ -376,6 +385,10 @@ enum BoundAdjustment {
     for (Map.Entry<Integer, BoundAdjustment> entry : adjustments.entrySet()) {
       ByteBuffer bytes = bounds.get(entry.getKey());
       if (bytes == null || entry.getValue() == UINT32_TO_INT) {
+        continue;
+      }
+      if (entry.getValue() == BINARY_TO_GEO) {
+        adjusted.remove(entry.getKey());
         continue;
       }
       if (entry.getValue() == FLOAT_TO_DOUBLE) {

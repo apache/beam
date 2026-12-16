@@ -39,6 +39,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
@@ -55,6 +56,8 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -740,6 +743,73 @@ public class IcebergIOReadTest {
         .containsInAnyOrder(
             Row.withSchema(beamSchema).addValues(2L, ts.toInstant(), local.plusNanos(1)).build(),
             Row.withSchema(beamSchema).addValues(3L, beforeEpoch.toInstant(), max).build());
+    testPipeline.run();
+  }
+
+  /** Geo values read back with their CRS, also inside a list and a map. */
+  @Test
+  public void testGeoScan() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        schemaForMode(
+            new org.apache.iceberg.Schema(
+                required(1, "id", Types.LongType.get()),
+                required(2, "shape", Types.GeometryType.of("EPSG:3857")),
+                required(3, "place", Types.GeographyType.crs84()),
+                required(4, "shapes", Types.ListType.ofRequired(6, Types.GeometryType.crs84())),
+                required(
+                    5,
+                    "places",
+                    Types.MapType.ofRequired(
+                        7, 8, Types.StringType.get(), Types.GeographyType.crs84()))),
+            1);
+    Table table =
+        warehouse.createTable(
+            tableId,
+            schema,
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+    Record record =
+        createRecord(
+            schema,
+            ImmutableMap.of(
+                "id",
+                1L,
+                "shape",
+                ByteBuffer.wrap(point),
+                "place",
+                ByteBuffer.wrap(other),
+                "shapes",
+                Arrays.asList(ByteBuffer.wrap(point)),
+                "places",
+                ImmutableMap.of("a", ByteBuffer.wrap(other))));
+    table
+        .newFastAppend()
+        .appendFile(warehouse.writeRecords("geo.parquet", schema, Arrays.asList(record)))
+        .commit();
+
+    Schema beamSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("place", Geography.of())
+            .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
+            .addMapField(
+                "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
+            .build();
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig()).from(tableId);
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+    }
+    PAssert.that(testPipeline.apply(read))
+        .containsInAnyOrder(
+            Row.withSchema(beamSchema)
+                .addValues(
+                    1L, point, other, Collections.singletonList(point), ImmutableMap.of("a", other))
+                .build());
     testPipeline.run();
   }
 

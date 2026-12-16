@@ -49,6 +49,8 @@ import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NullType;
@@ -64,8 +66,10 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ByteBuffers;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.UUIDUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -106,6 +110,8 @@ public class IcebergUtils {
           .put(SqlTypes.TIME.getIdentifier(), LocalTime.class)
           .put(SqlTypes.DATETIME.getIdentifier(), LocalDateTime.class)
           .put(Timestamp.IDENTIFIER, java.time.Instant.class)
+          .put(Geometry.IDENTIFIER, byte[].class)
+          .put(Geography.IDENTIFIER, byte[].class)
           .build();
 
   private static final DateTimeFormatter TIMESTAMP_SPACE_FORMATTER =
@@ -199,6 +205,13 @@ public class IcebergUtils {
       case UNKNOWN:
         // always nullable, also as a list element or map value
         return Schema.FieldType.logicalType(new NullType()).withNullable(true);
+      case GEOMETRY:
+        return Schema.FieldType.logicalType(Geometry.of(((Types.GeometryType) type).crs()));
+      case GEOGRAPHY:
+        Types.GeographyType geography = (Types.GeographyType) type;
+        return Schema.FieldType.logicalType(
+            Geography.of(
+                geography.crs(), Geography.EdgeAlgorithm.valueOf(geography.algorithm().name())));
       case STRUCT:
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));
@@ -331,6 +344,25 @@ public class IcebergUtils {
           } else {
             type = withZone ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
           }
+        } else if (beamType.isLogicalType(Geometry.IDENTIFIER)) {
+          String crs = checkArgumentNotNull(logicalType.getArgument());
+          // Iceberg can't read a ')' back from geometry(<crs>), and trims spaces
+          checkArgument(
+              !crs.contains(")") && crs.equals(crs.trim()),
+              "Iceberg doesn't support a geometry CRS with ')' or leading or trailing spaces: '%s'",
+              crs);
+          type = Types.GeometryType.of(crs);
+        } else if (beamType.isLogicalType(Geography.IDENTIFIER)) {
+          Geography geography = (Geography) logicalType;
+          String crs = geography.getCrs();
+          // Iceberg can't read a comma back from geography(<crs>, <algorithm>), and trims spaces
+          checkArgument(
+              !crs.contains(",") && crs.equals(crs.trim()),
+              "Iceberg doesn't support a geography CRS with a comma"
+                  + " or leading or trailing spaces: '%s'",
+              crs);
+          type =
+              Types.GeographyType.of(crs, EdgeAlgorithm.valueOf(geography.getAlgorithm().name()));
         } else {
           throw new RuntimeException("Unsupported Beam logical type " + logicalTypeIdentifier);
         }
@@ -507,6 +539,8 @@ public class IcebergUtils {
         Optional.ofNullable(value.getBytes(name)).ifPresent(v -> rec.setField(name, v));
         break;
       case BINARY:
+      case GEOMETRY:
+      case GEOGRAPHY:
         Optional.ofNullable(value.getBytes(name))
             .ifPresent(v -> rec.setField(name, ByteBuffer.wrap(v)));
         break;
@@ -551,6 +585,8 @@ public class IcebergUtils {
       case UUID:
         return beamValue instanceof UUID ? beamValue : UUIDUtil.convert((byte[]) beamValue);
       case BINARY:
+      case GEOMETRY:
+      case GEOGRAPHY:
         return ByteBuffer.wrap((byte[]) beamValue);
       case STRUCT:
         return beamRowToIcebergRecord(type.asStructType().asSchema(), (Row) beamValue);
@@ -612,7 +648,9 @@ public class IcebergUtils {
         || id == Type.TypeID.TIMESTAMP
         || id == Type.TypeID.TIMESTAMP_NANO
         || id == Type.TypeID.UUID
-        || id == Type.TypeID.BINARY;
+        || id == Type.TypeID.BINARY
+        || id == Type.TypeID.GEOMETRY
+        || id == Type.TypeID.GEOGRAPHY;
   }
 
   /** A Beam value for a nanos timestamp field, as Iceberg's internal nanos from the epoch. */
@@ -955,6 +993,8 @@ public class IcebergUtils {
     } else if (icebergValue instanceof Integer
         && type.isLogicalType(SqlTypes.DATE.getIdentifier())) {
       return DateTimeUtil.dateFromDays((Integer) icebergValue);
+    } else if (icebergValue instanceof ByteBuffer) {
+      return ByteBuffers.toByteArray((ByteBuffer) icebergValue);
     } else if (icebergValue instanceof OffsetDateTime) {
       OffsetDateTime odt = (OffsetDateTime) icebergValue;
       if (type.isLogicalType(SqlTypes.DATETIME.getIdentifier())) {

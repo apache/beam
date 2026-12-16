@@ -54,6 +54,8 @@ import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -100,6 +102,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.StructLikeSet;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
@@ -554,6 +557,50 @@ public class IcebergIOWriteTest implements Serializable {
       tasks.forEach(task -> written.add(task.file().partition()));
     }
     assertEquals(expected, written);
+  }
+
+  /** A created table keeps each geo type's CRS, and geo values reach Parquet, also nested. */
+  @Test
+  public void testGeoTypes() {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("place", Geography.of())
+            .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
+            .addMapField(
+                "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
+            .build();
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+    Row row =
+        Row.withSchema(schema)
+            .addValues(point, other, Arrays.asList(point, other), ImmutableMap.of("a", other))
+            .build();
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    "table-default.format-version",
+                    "3"))
+            .build();
+
+    testPipeline
+        .apply(Create.of(row).withRowSchema(schema))
+        .apply(writeTransform(catalog, tableId));
+    testPipeline.run().waitUntilFinish();
+
+    Table table = warehouse.loadTable(tableId);
+    assertEquals(Types.GeometryType.of("EPSG:3857"), table.schema().findType("shape"));
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(table).build()),
+        Matchers.contains(beamRowToIcebergRecord(table.schema(), row)));
   }
 
   @Test

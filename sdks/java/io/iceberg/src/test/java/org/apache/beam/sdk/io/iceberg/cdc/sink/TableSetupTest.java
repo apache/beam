@@ -31,6 +31,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -49,6 +50,8 @@ import org.apache.beam.sdk.io.iceberg.IcebergTableCreateConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -840,6 +843,96 @@ public class TableSetupTest {
         .addLogicalTypeField("local", local)
         .addArrayField("times", Schema.FieldType.logicalType(times))
         .build();
+  }
+
+  /** A geo column takes only the same type with the same CRS, also inside a list. */
+  @Test
+  public void geoColumnTakesOnlyTheSameCrs() {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "shape", Types.GeometryType.of("EPSG:4326")),
+            Types.NestedField.optional(
+                3, "places", Types.ListType.ofRequired(4, Types.GeographyType.crs84())));
+    TableIdentifier id = uniqueId("geo_crs");
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+
+    Schema same = geoInput(Geometry.of("EPSG:4326"), Geography.of());
+    tableSetup(cfg().build(), new TestDestinations(same, null, null)).get(id.toString(), same);
+
+    Schema crs84 = geoInput(Geometry.of(), Geography.of());
+    TableSetup.TableConfigException crs84Error =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(crs84, null, null))
+                    .get(id.toString(), crs84));
+    assertThat(crs84Error.getMessage(), containsString("'shape'"));
+    assertThat(crs84Error.getMessage(), containsString("geometry(OGC:CRS84)"));
+    assertThat(crs84Error.getMessage(), containsString("geometry(EPSG:4326)"));
+    Schema nested = geoInput(Geometry.of("EPSG:4326"), Geography.of("EPSG:4326"));
+    TableSetup.TableConfigException nestedError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(nested, null, null))
+                    .get(id.toString(), nested));
+    assertThat(nestedError.getMessage(), containsString("'places'"));
+    assertThat(nestedError.getMessage(), containsString("geography(EPSG:4326, spherical)"));
+
+    Schema unsupported = geoInput(Geometry.of("WGS 84 (G1762)"), Geography.of());
+    TableSetup.TableConfigException crsError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(unsupported, null, null))
+                    .get(id.toString(), unsupported));
+    assertThat(crsError.getCause().getMessage(), containsString("'WGS 84 (G1762)'"));
+  }
+
+  private static Schema geoInput(Geometry shape, Geography places) {
+    return Schema.builder()
+        .addInt32Field("id")
+        .addLogicalTypeField("shape", shape)
+        .addArrayField("places", Schema.FieldType.logicalType(places))
+        .build();
+  }
+
+  /** Geo columns can't be equality columns, refused before auto-create and on existing tables. */
+  @Test
+  public void rejectsGeoEqualityColumns() {
+    Schema input =
+        Schema.builder().addInt32Field("id").addLogicalTypeField("shape", Geometry.of()).build();
+    TableIdentifier missing = uniqueId("geo_key_create");
+    CdcWriteConfig config = cfg().setEqualityColumns(ImmutableList.of("shape")).build();
+    TableSetup.TableConfigException createError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(
+                        config,
+                        new TestDestinations(
+                            input, null, null, ImmutableMap.of("format-version", "3")))
+                    .get(missing.toString(), input));
+    assertThat(createError.getMessage(), containsString("'shape'"));
+    assertFalse(catalog.tableExists(missing));
+
+    // Iceberg lets a geo column be an identifier field
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.required(2, "shape", Types.GeometryType.crs84()));
+    TableIdentifier existing = uniqueId("geo_key");
+    CdcSinkTestUtils.createTable(
+        catalog, existing, schema, ImmutableSet.of(2), 3, PartitionSpec.unpartitioned());
+    TableSetup.TableConfigException resolveError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(input, null, null))
+                    .get(existing.toString(), input));
+    assertThat(resolveError.getMessage(), containsString("'shape'"));
   }
 
   /** A nullable-declared input column against a required table column is rejected. */

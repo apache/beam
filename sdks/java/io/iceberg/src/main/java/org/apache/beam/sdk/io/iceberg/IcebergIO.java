@@ -148,6 +148,12 @@ import org.joda.time.Duration;
  *     <td> NullType </td> <td> UNKNOWN </td>
  *   </tr>
  *   <tr>
+ *     <td> Geometry </td> <td> GEOMETRY </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Geography </td> <td> GEOGRAPHY </td>
+ *   </tr>
+ *   <tr>
  *     <td> ITERABLE </td> <td> LIST </td>
  *   </tr>
  *   <tr>
@@ -161,8 +167,8 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp} and {@code NullType} are
- * Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp}, {@code NullType}, {@code
+ * Geometry} and {@code Geography} are Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *
@@ -197,6 +203,27 @@ import org.joda.time.Duration;
  * <p>Optional list elements and map values read as nullable Beam types. With {@code
  * --updateCompatibilityVersion} below 2.80.0 they read as non-nullable types, and a null element or
  * value fails the read.
+ *
+ * <h3>Note on geometry and geography</h3>
+ *
+ * <p>A geometry or geography value is a {@code byte[]} holding ISO well-known binary (WKB). Beam
+ * doesn't check that it's valid.
+ *
+ * <p>The column's coordinate reference system (CRS) is the logical type's argument. {@code
+ * Geometry.of("EPSG:3857")} creates a {@code geometry(EPSG:3857)} column, and reading that column
+ * gives you the same type back. A geography also keeps the column's edge algorithm, so {@code
+ * Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY)} creates a {@code geography(OGC:CRS84,
+ * karney)} column. Geo columns need {@code format-version} 3.
+ *
+ * <p>Iceberg can't read some CRSs back from its own type strings: a geometry CRS with a {@code )},
+ * a geography CRS with a comma, and any CRS with leading or trailing spaces. IcebergIO rejects
+ * those, with an error that names the CRS.
+ *
+ * <p>The append sink doesn't compare geo types. It writes each value's bytes into the column with
+ * the same name, whatever that column's CRS or edge algorithm. A plain {@code BYTES} field works
+ * too. The CDC sink does compare them, so it won't write a geometry in {@code OGC:CRS84} into an
+ * {@code EPSG:4326} column, or a {@code BYTES} field into a geo column. It also refuses a geo
+ * column as a primary key or an equality column.
  *
  * <h2>Writing to Tables</h2>
  *
