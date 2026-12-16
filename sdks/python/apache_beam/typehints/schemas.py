@@ -50,6 +50,8 @@ One direction mapping of Python types from Beam portable schemas::
   bytes
     <------ LogicalType(urn="beam:logical_type:fixed_bytes:v1")
     <------ LogicalType(urn="beam:logical_type:var_bytes:v1")
+    <------ LogicalType(urn="beam:logical_type:geometry:v1")
+    <------ LogicalType(urn="beam:logical_type:geography:v1")
   str
     <------ LogicalType(urn="beam:logical_type:fixed_char:v1")
     <------ LogicalType(urn="beam:logical_type:var_char:v1")
@@ -544,9 +546,17 @@ class SchemaTranslation(object):
                   self.value_to_runner_api(element_type, element)
                   for element in value
               ]))
+    elif type_info == "row_type":
+      fields = typing_proto.row_type.schema.fields
+      return schema_pb2.FieldValue(
+          row_value=schema_pb2.Row(
+              values=[
+                  self.value_to_runner_api(field.type, field_value)
+                  for field, field_value in zip(fields, value)
+              ]))
     else:
       raise ValueError(
-          "Only atomic_type and array_type option values are currently "
+          "Only atomic_type, array_type and row_type values are currently "
           f"supported in Python. Got {value!r}, which maps to fieldtype "
           f"{typing_proto!r}.")
 
@@ -967,9 +977,21 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
       # logical type_proto without argument
       return cls()
     else:
+      argument_type = logical_type_proto.argument_type
+      args, kwargs = [], {}
       try:
-        argument = value_from_runner_api(
-            logical_type_proto.argument_type, logical_type_proto.argument)
+        if argument_type.WhichOneof("type_info") == "row_type":
+          # Each field of a row argument is a keyword argument
+          kwargs = {
+              field.name: value_from_runner_api(field.type, value)
+              for field, value in zip(
+                  argument_type.row_type.schema.fields,
+                  logical_type_proto.argument.row_value.values)
+          }
+        else:
+          args = [
+              value_from_runner_api(argument_type, logical_type_proto.argument)
+          ]
       except ValueError:
         # TODO(https://github.com/apache/beam/issues/23373): Complete support
         # for logical types that require arguments beyond atomic type.
@@ -979,7 +1001,7 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
             'Argument values are omitted',
             logical_type_proto.urn)
         return cls()
-      return cls(argument)
+      return cls(*args, **kwargs)
 
   @classmethod
   def from_runner_api(cls, logical_type_proto):
@@ -1570,6 +1592,95 @@ class VariableString(PassThroughLogicalType[str, np.int32]):
     return self.max_length
 
 
+@LogicalType._register_internal
+class Geometry(PassThroughLogicalType[bytes, str]):
+  """A geometry, like a point or a polygon, as ISO well-known binary (WKB).
+
+  The argument is the coordinate reference system (CRS). Edges are straight
+  lines in the CRS's coordinates.
+  """
+  def __init__(self, crs: str = 'OGC:CRS84'):
+    if not crs:
+      raise ValueError("A geometry's CRS can't be None or empty.")
+    self.crs = crs
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.crs == other.crs
+
+  def __hash__(self):
+    return hash((type(self), self.crs))
+
+  def __repr__(self):
+    return f'Geometry({self.crs!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geometry.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return str
+
+  def argument(self):
+    return self.crs
+
+
+GeographyArgumentRepresentation = NamedTuple(
+    'GeographyArgumentRepresentation', [('crs', str), ('algorithm', str)])
+
+
+@LogicalType._register_internal
+class Geography(PassThroughLogicalType[bytes, GeographyArgumentRepresentation]):
+  """A geography, like a point or a polygon on the Earth, as ISO WKB.
+
+  The arguments are the coordinate reference system (CRS) and the edge
+  algorithm. The algorithm says how to draw the edge between two points:
+  'spherical' (the default), 'vincenty', 'thomas', 'andoyer' or 'karney'.
+  These are the edge interpolation algorithms from the Parquet spec, which
+  Iceberg also uses:
+  https://github.com/apache/parquet-format/blob/master/Geospatial.md#edge-interpolation-algorithm
+  """
+  _ALGORITHMS = ('spherical', 'vincenty', 'thomas', 'andoyer', 'karney')
+
+  def __init__(self, crs: str = 'OGC:CRS84', algorithm: str = 'spherical'):
+    if not crs:
+      raise ValueError("A geography's CRS can't be None or empty.")
+    if algorithm is None or algorithm.lower() not in self._ALGORITHMS:
+      raise ValueError(
+          f'Unknown edge algorithm {algorithm!r}, expected one of '
+          f'{self._ALGORITHMS}')
+    self.crs = crs
+    self.algorithm = algorithm.lower()
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.argument() == other.argument()
+
+  def __hash__(self):
+    return hash((type(self), self.argument()))
+
+  def __repr__(self):
+    return f'Geography({self.crs!r}, {self.algorithm!r})'
+
+  @classmethod
+  def urn(cls):
+    return common_urns.geography.urn
+
+  @classmethod
+  def language_type(cls) -> type:
+    return bytes
+
+  @classmethod
+  def argument_type(cls):
+    return GeographyArgumentRepresentation
+
+  def argument(self):
+    return GeographyArgumentRepresentation(self.crs, self.algorithm)
+
+
 # TODO: A temporary fix for missing jdbc logical types.
 # See the discussion in https://github.com/apache/beam/issues/35738 for
 # more detail.
@@ -1641,9 +1752,7 @@ class JdbcTimeType(LogicalType[datetime.time, MillisInstant, str]):
   def to_representation_type(self, value: datetime.time) -> Timestamp:
     return Timestamp.from_utc_datetime(
         datetime.datetime.combine(
-            datetime.datetime.utcfromtimestamp(0),
-            value,
-            tzinfo=datetime.timezone.utc))
+            datetime.datetime(1970, 1, 1), value, tzinfo=datetime.timezone.utc))
 
   def to_language_type(self, value: Timestamp) -> datetime.time:
     return value.to_utc_datetime().time()

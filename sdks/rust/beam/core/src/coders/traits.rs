@@ -64,6 +64,25 @@ pub enum FieldMap {
     ByName(Arc<[Option<usize>]>),
 }
 
+/// Three-state result behind [`DefaultCoder::resolve_field_map_state`], keeping component
+/// conflicts distinct from types with no field map.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldMapState {
+    Unused,
+    Single(FieldMap),
+    Conflict,
+}
+
+impl FieldMapState {
+    pub(crate) fn into_option(self) -> Option<FieldMap> {
+        match self {
+            Self::Single(map) => Some(map),
+            Self::Unused | Self::Conflict => None,
+        }
+    }
+}
+
 /// Optional schema, field map and state stream reader passed during decoding.
 #[derive(Clone, Copy, Default)]
 pub struct DecodeContext<'a> {
@@ -192,6 +211,18 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
         _schema: &crate::schema::Schema,
     ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
         Ok(None)
+    }
+
+    /// Recursive helper behind [`Self::resolve_field_map`] that preserves conflicts across
+    /// nested composites.
+    #[doc(hidden)]
+    fn resolve_field_map_state(
+        schema: &crate::schema::Schema,
+    ) -> Result<FieldMapState, crate::schema::SchemaError> {
+        Ok(match Self::resolve_field_map(schema)? {
+            Some(map) => FieldMapState::Single(map),
+            None => FieldMapState::Unused,
+        })
     }
 
     /// Registers the coder for this type in `registry` and returns its coder ID.

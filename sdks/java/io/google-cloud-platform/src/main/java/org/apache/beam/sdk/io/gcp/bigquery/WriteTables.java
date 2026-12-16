@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.services.bigquery.model.Clustering;
 import com.google.api.services.bigquery.model.EncryptionConfiguration;
@@ -27,6 +27,10 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.api.services.bigquery.model.TimePartitioning;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -72,10 +76,6 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -137,6 +137,7 @@ class WriteTables<DestinationT extends @NonNull Object>
   private final TupleTag<KV<DestinationT, WriteTables.Result>> mainOutputTag;
   private final TupleTag<String> temporaryFilesTag;
   private final @Nullable ValueProvider<String> loadJobProjectId;
+  private final @Nullable ValueProvider<String> loadJobReservation;
   private final int maxRetryJobs;
   private final boolean ignoreUnknownValues;
   private final @Nullable String kmsKey;
@@ -406,6 +407,7 @@ class WriteTables<DestinationT extends @NonNull Object>
       List<PCollectionView<?>> sideInputs,
       DynamicDestinations<?, DestinationT> dynamicDestinations,
       @Nullable ValueProvider<String> loadJobProjectId,
+      @Nullable ValueProvider<String> loadJobReservation,
       int maxRetryJobs,
       boolean ignoreUnknownValues,
       @Nullable String kmsKey,
@@ -424,6 +426,7 @@ class WriteTables<DestinationT extends @NonNull Object>
     this.mainOutputTag = new TupleTag<>("WriteTablesMainOutput");
     this.temporaryFilesTag = new TupleTag<>("TemporaryFiles");
     this.loadJobProjectId = loadJobProjectId;
+    this.loadJobReservation = loadJobReservation;
     this.maxRetryJobs = maxRetryJobs;
     this.ignoreUnknownValues = ignoreUnknownValues;
     this.kmsKey = kmsKey;
@@ -512,6 +515,9 @@ class WriteTables<DestinationT extends @NonNull Object>
             : loadJobProjectId.get();
     String bqLocation =
         BigQueryHelpers.getDatasetLocation(datasetService, ref.getProjectId(), ref.getDatasetId());
+    String reservation = loadJobReservation == null ? null : loadJobReservation.get();
+    checkArgument(
+        reservation == null || !reservation.isEmpty(), "loadJobReservation cannot be empty");
 
     PendingJob retryJob =
         new PendingJob(
@@ -529,7 +535,11 @@ class WriteTables<DestinationT extends @NonNull Object>
                   jobRef,
                   jobId.getRetryIndex());
               try {
-                jobService.startLoadJob(jobRef, loadConfig);
+                if (reservation == null) {
+                  jobService.startLoadJob(jobRef, loadConfig);
+                } else {
+                  jobService.startLoadJob(jobRef, loadConfig, reservation);
+                }
               } catch (IOException | InterruptedException e) {
                 LOG.warn("Load job {} failed with {}", jobRef, e.toString());
                 throw new RuntimeException(e);

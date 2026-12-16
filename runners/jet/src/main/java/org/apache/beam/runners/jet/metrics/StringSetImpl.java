@@ -17,10 +17,10 @@
  */
 package org.apache.beam.runners.jet.metrics;
 
+import com.google.common.collect.ImmutableSet;
 import org.apache.beam.runners.core.metrics.StringSetData;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.metrics.StringSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 /** Implementation of {@link StringSet}. */
 public class StringSetImpl extends AbstractMetric<StringSetData> implements StringSet {

@@ -21,8 +21,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Set;
 import org.apache.beam.runners.spark.StreamingTest;
 import org.apache.beam.runners.spark.structuredstreaming.SparkSessionRule;
@@ -49,9 +51,11 @@ import org.apache.beam.sdk.state.TimerSpecs;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
@@ -59,9 +63,9 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionTuple;
+import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.After;
@@ -90,6 +94,7 @@ public class StatefulParDoStreamingTest implements Serializable {
   private static final String TAG_MULTI_LEAF = "stateful-multi-leaf";
   private static final String TAG_TAGGED_OUTPUT = "stateful-tagged-output";
   private static final String TAG_ADDITIONAL_ONLY = "stateful-additional-only";
+  private static final String TAG_SIDE_INPUT = "stateful-side-input";
 
   @After
   public void tearDown() {
@@ -101,6 +106,7 @@ public class StatefulParDoStreamingTest implements Serializable {
     TestUnboundedSource.forget(TAG_MULTI_LEAF);
     TestUnboundedSource.forget(TAG_TAGGED_OUTPUT);
     TestUnboundedSource.forget(TAG_ADDITIONAL_ONLY);
+    TestUnboundedSource.forget(TAG_SIDE_INPUT);
   }
 
   private static Pipeline pipeline(
@@ -338,6 +344,35 @@ public class StatefulParDoStreamingTest implements Serializable {
     assertEquals(4L, (long) Iterables.getOnlyElement(metrics.getCounters()).getAttempted());
   }
 
+  @Test
+  public void statefulParDoReadsBoundedSingletonSideInput() throws Exception {
+    String collectorId = StreamingTestUtils.newCollectorId(TAG_SIDE_INPUT);
+    StreamingTestUtils.clear(collectorId);
+
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(tempFolder);
+    options.setMaxRecordsPerBatch(2L);
+    Pipeline pipeline = Pipeline.create(options);
+
+    PCollectionView<Integer> multiplier =
+        pipeline.apply("CreateMultiplier", Create.of(10)).apply("AsSingleton", View.asSingleton());
+
+    pipeline
+        .apply("ReadMain", Read.from(new TestUnboundedSource(TAG_SIDE_INPUT, 1, 5)))
+        .apply("WithKey", WithKeys.of("k"))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+        .apply(
+            "StatefulScale",
+            ParDo.of(new StatefulScaleCountFn(multiplier)).withSideInputs(multiplier))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    PipelineResult result = StreamingTestUtils.run(pipeline);
+
+    Set<Integer> expected = new HashSet<>(Arrays.asList(10, 20, 30, 40, 50));
+    assertEquals(
+        "pipeline state=" + result.getState(), expected, StreamingTestUtils.collected(collectorId));
+  }
+
   private static final class KeySelectorFn extends DoFn<String, KV<String, String>> {
     @ProcessElement
     public void process(@Element String element, OutputReceiver<KV<String, String>> out) {
@@ -537,6 +572,25 @@ public class StatefulParDoStreamingTest implements Serializable {
         @StateId("count") ValueState<Integer> countState,
         MultiOutputReceiver out) {
       out.get(additionalTag).output(key + "-timer-" + countState.read());
+    }
+  }
+
+  private static final class StatefulScaleCountFn extends DoFn<KV<String, String>, Integer> {
+    private final PCollectionView<Integer> multiplier;
+
+    @StateId("count")
+    private final StateSpec<ValueState<Integer>> countSpec = StateSpecs.value();
+
+    StatefulScaleCountFn(PCollectionView<Integer> multiplier) {
+      this.multiplier = multiplier;
+    }
+
+    @ProcessElement
+    public void process(ProcessContext c, @StateId("count") ValueState<Integer> countState) {
+      Integer prev = countState.read();
+      int next = (prev == null ? 0 : prev) + 1;
+      countState.write(next);
+      c.output(next * c.sideInput(multiplier));
     }
   }
 }

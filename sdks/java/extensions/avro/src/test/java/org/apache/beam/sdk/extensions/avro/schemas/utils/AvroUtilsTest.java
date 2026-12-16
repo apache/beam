@@ -24,6 +24,10 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.pholser.junit.quickcheck.From;
 import com.pholser.junit.quickcheck.Property;
 import com.pholser.junit.quickcheck.runner.JUnitQuickcheck;
@@ -54,6 +58,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -63,10 +68,6 @@ import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.DateTime;
@@ -680,6 +681,68 @@ public class AvroUtilsTest {
   }
 
   @Test
+  public void testBeamNanosInstantLogicalTypeToAvroSchema() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    // Expected Avro schema with timestamp-nanos
+    String expectedJson =
+        "{\"type\": \"record\", \"name\": \"topLevelRecord\", "
+            + "\"fields\": [{\"name\": \"nanosInstant\", "
+            + "\"type\": {\"type\": \"long\", \"logicalType\": \"timestamp-nanos\"}}]}";
+
+    org.apache.avro.Schema expectedAvroSchema =
+        new org.apache.avro.Schema.Parser().parse(expectedJson);
+
+    assertEquals(expectedAvroSchema, AvroUtils.toAvroSchema(beamSchema));
+  }
+
+  @Test
+  public void testBeamNanosInstantToGenericRecord() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    java.time.Instant instant = java.time.Instant.parse("2000-01-01T01:02:03.123456789Z");
+    Row beamRow = Row.withSchema(beamSchema).addValue(instant).build();
+
+    // Expected nanos since epoch
+    long expectedNanos = TimeUnit.SECONDS.toNanos(instant.getEpochSecond()) + instant.getNano();
+
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+    GenericRecord avroRecord = AvroUtils.toGenericRecord(beamRow, avroSchema);
+
+    assertEquals(expectedNanos, avroRecord.get("nanosInstant"));
+  }
+
+  @Test
+  public void testNanosInstantRoundTrip() {
+    Schema beamSchema =
+        Schema.builder().addLogicalTypeField("nanosInstant", new NanosInstant()).build();
+
+    // Test various nanosecond precisions
+    java.time.Instant[] testInstants = {
+      java.time.Instant.parse("2000-01-01T00:00:00.000000001Z"), // 1 nano
+      java.time.Instant.parse("2000-01-01T00:00:00.123456789Z"), // full nanos
+      java.time.Instant.parse("2000-01-01T00:00:00.999999999Z"), // max nanos
+      java.time.Instant.ofEpochSecond(0L, Long.MAX_VALUE), // max supported
+      java.time.Instant.parse("1677-09-21T00:12:43.145224192Z"), // min supported by an int64
+    };
+
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+
+    for (java.time.Instant instant : testInstants) {
+      Row originalRow = Row.withSchema(beamSchema).addValue(instant).build();
+      GenericRecord avroRecord = AvroUtils.toGenericRecord(originalRow, avroSchema);
+      Row roundTripRow = AvroUtils.toBeamRowStrict(avroRecord, beamSchema);
+
+      assertEquals(originalRow, roundTripRow);
+      java.time.Instant roundTripInstant =
+          (java.time.Instant) roundTripRow.getValue("nanosInstant");
+      assertEquals(instant, roundTripInstant);
+    }
+  }
+
+  @Test
   public void testAvroSchemaFromBeamSchemaCanBeParsed() {
     org.apache.avro.Schema convertedSchema = AvroUtils.toAvroSchema(getBeamSchema());
     org.apache.avro.Schema validatedSchema =
@@ -1084,6 +1147,92 @@ public class AvroUtilsTest {
             .build();
 
     assertEquals(expectedRecord, AvroUtils.toGenericRecord(rowData, avroSchema));
+  }
+
+  @Test
+  public void testSqlTimeToAvroSchema() {
+    String expectedAvroSchemaJson =
+        "{ "
+            + " \"name\": \"topLevelRecord\", "
+            + " \"type\": \"record\", "
+            + " \"fields\": [{ "
+            + "   \"name\": \"local_time\", "
+            + "   \"type\": { \"type\": \"long\", \"logicalType\": \"time-micros\" }"
+            + " }] "
+            + "}";
+
+    Schema beamSchema =
+        Schema.builder()
+            .addField(Field.of("local_time", FieldType.logicalType(SqlTypes.TIME)))
+            .build();
+
+    assertEquals(
+        new org.apache.avro.Schema.Parser().parse(expectedAvroSchemaJson),
+        AvroUtils.toAvroSchema(beamSchema));
+  }
+
+  @Test
+  public void testSqlTimeToGenericRecord() {
+    java.time.LocalTime localTime = java.time.LocalTime.of(12, 34, 56, 123_456_000);
+
+    Schema beamSchema =
+        Schema.builder()
+            .addField(Field.of("local_time", FieldType.logicalType(SqlTypes.TIME)))
+            .build();
+
+    Row rowData = Row.withSchema(beamSchema).addValue(localTime).build();
+
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+    GenericRecord expectedRecord =
+        new GenericRecordBuilder(avroSchema)
+            .set("local_time", localTime.toNanoOfDay() / 1000)
+            .build();
+
+    assertEquals(expectedRecord, AvroUtils.toGenericRecord(rowData, avroSchema));
+  }
+
+  @Test
+  public void testGenericRecordToSqlTime() {
+    java.time.LocalTime localTime = java.time.LocalTime.of(12, 34, 56, 123_456_000);
+    Schema beamSchema =
+        Schema.builder()
+            .addField(Field.of("local_time", FieldType.logicalType(SqlTypes.TIME)))
+            .build();
+    org.apache.avro.Schema avroSchema = AvroUtils.toAvroSchema(beamSchema);
+    GenericRecord record =
+        new GenericRecordBuilder(avroSchema)
+            .set("local_time", localTime.toNanoOfDay() / 1000)
+            .build();
+
+    Row expected = Row.withSchema(beamSchema).addValue(localTime).build();
+
+    assertEquals(expected, AvroUtils.toBeamRowStrict(record, beamSchema));
+  }
+
+  @Test
+  public void testGenericRecordTimeMicrosToInt64() {
+    long timeMicros = 45_296_123_456L;
+    org.apache.avro.Schema avroSchema =
+        org.apache.avro.Schema.createRecord(
+            "topLevelRecord",
+            null,
+            null,
+            false,
+            ImmutableList.of(
+                new org.apache.avro.Schema.Field(
+                    "local_time",
+                    LogicalTypes.timeMicros()
+                        .addToSchema(
+                            org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG)),
+                    null,
+                    (Object) null)));
+    GenericRecord record =
+        new GenericRecordBuilder(avroSchema).set("local_time", timeMicros).build();
+    Schema beamSchema = Schema.builder().addInt64Field("local_time").build();
+
+    Row expected = Row.withSchema(beamSchema).addValue(timeMicros).build();
+
+    assertEquals(expected, AvroUtils.toBeamRowStrict(record, beamSchema));
   }
 
   @Test
