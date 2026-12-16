@@ -498,13 +498,22 @@ export async function processPull(
           stateClient,
           deps.reviewerAssignments
         );
+        const exclusionList = [
+          pull.user.login,
+          approver,
+          ...(Object.values(
+            prState.reviewersAssignedForLabels || {}
+          ) as string[]),
+          ...((pull.requested_reviewers || [])
+            .map((r: any) => r?.login)
+            .filter(Boolean) as string[]),
+        ];
         const candidateReviewers = reviewerConfig.getReviewersForLabel(
           labelOfReviewer,
-          [pull.user.login]
+          exclusionList
         );
-        const fallbackReviewers = reviewerConfig.getFallbackReviewers([
-          pull.user.login,
-        ]);
+        const fallbackReviewers =
+          reviewerConfig.getFallbackReviewers(exclusionList);
         const chosenCommitter =
           await reviewerAssignments.selectCommitterWithCapacity(
             candidateReviewers,
@@ -772,7 +781,6 @@ export async function processOpenPulls(
 ): Promise<void> {
   const nowMs = deps.nowMs ?? Date.now();
   const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
-  const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
   const reviewerAssignments = await loadReviewerAssignments(
     stateClient,
     deps.reviewerAssignments

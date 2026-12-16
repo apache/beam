@@ -122,14 +122,27 @@ export class ReviewerRateLimiter {
       return "";
     }
 
+    const lastAssignedByLower = new Map<string, number>();
+    for (const [reviewer, ts] of Object.entries(
+      dateOfLastReviewAssignment || {}
+    )) {
+      const key = reviewer.toLowerCase();
+      const prev = lastAssignedByLower.get(key) || 0;
+      if (typeof ts === "number" && ts > prev) {
+        lastAssignedByLower.set(key, ts);
+      }
+    }
+
     let bestReviewer = eligible[0];
     let bestCount = this.getRecentCount(bestReviewer, config.windowDays, nowMs);
-    let bestLastAssigned = dateOfLastReviewAssignment[bestReviewer] || 0;
+    let bestLastAssigned =
+      lastAssignedByLower.get(bestReviewer.toLowerCase()) || 0;
 
     for (let i = 1; i < eligible.length; i++) {
       const candidate = eligible[i];
       const count = this.getRecentCount(candidate, config.windowDays, nowMs);
-      const lastAssigned = dateOfLastReviewAssignment[candidate] || 0;
+      const lastAssigned =
+        lastAssignedByLower.get(candidate.toLowerCase()) || 0;
       if (
         count < bestCount ||
         (count === bestCount && lastAssigned < bestLastAssigned)

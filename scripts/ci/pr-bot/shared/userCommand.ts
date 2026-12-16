@@ -194,8 +194,6 @@ async function assignToNextReviewer(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
-  const removeRequestedReviewers =
-    deps.removeRequestedReviewersFn ?? github.removeRequestedReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
   const addLabels = deps.addLabelsFn ?? github.addLabels;
@@ -398,8 +396,6 @@ async function assignReviewerSet(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
-  const removeRequestedReviewers =
-    deps.removeRequestedReviewersFn ?? github.removeRequestedReviewers;
   const nextActionReviewers =
     deps.nextActionReviewersFn ?? github.nextActionReviewers;
   const addLabels = deps.addLabelsFn ?? github.addLabels;
@@ -456,7 +452,15 @@ async function assignReviewerSet(
       nowMs
     );
     if (!chosenReviewer) {
-      if (!github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)) {
+      if (
+        github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
+      ) {
+        await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+      }
+      prState.nextAction = "";
+      if (
+        !github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)
+      ) {
         await addLabels(pullNumber, [PENDING_REVIEW_QUEUE_LABEL]);
       }
       prState.queuedAt = prState.queuedAt || nowMs;

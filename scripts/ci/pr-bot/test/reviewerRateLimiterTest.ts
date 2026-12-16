@@ -86,6 +86,18 @@ describe("ReviewerRateLimiter", function () {
       NOW
     );
     assert.equal(chosen, "carol");
+
+    // Case-insensitive lookup against dateOfLastReviewAssignment keys.
+    const chosenMixedCase = limiter.selectReviewerWithCapacity(
+      ["Bob", "Carol"],
+      {
+        bob: NOW - 1 * ONE_DAY_MS,
+        CAROL: NOW - 3 * ONE_DAY_MS,
+      },
+      cfg,
+      NOW
+    );
+    assert.equal(chosenMixedCase, "Carol");
   });
 
   it("respects per-reviewer overrides including 0 when OOO (case-insensitive)", function () {

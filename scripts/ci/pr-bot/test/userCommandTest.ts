@@ -377,12 +377,15 @@ describe("userCommand authorization", function () {
       }),
     };
 
+    const payload = makePayload(208, "committer1");
+    payload.issue.labels.push({ name: "Next Action: Reviewers" });
     const addedLabels: string[] = [];
+    const removedLabels: string[] = [];
     const requestedReviewers: string[][] = [];
     const comments: string[] = [];
 
     await processCommand(
-      makePayload(208, "committer1"),
+      payload,
       "committer1",
       "assign set of reviewers",
       stateClient,
@@ -399,15 +402,20 @@ describe("userCommand authorization", function () {
         addLabelsFn: async (_pr, labels) => {
           addedLabels.push(...labels);
         },
+        removeLabelFn: async (_pr, labelName) => {
+          removedLabels.push(labelName);
+        },
         nextActionReviewersFn: async () => {},
       }
     );
 
     assert.deepEqual(requestedReviewers, []);
+    assert.deepEqual(removedLabels, ["Next Action: Reviewers"]);
     assert.deepEqual(addedLabels, ["pending-review-queue"]);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("pending-review-queue"));
     const saved = await stateClient.getPrState(208);
+    assert.equal(saved.nextAction, "");
     assert.equal(saved.queuedAt, NOW);
     assert.equal(saved.commentedAboutQueue, true);
   });
