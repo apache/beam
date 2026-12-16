@@ -91,7 +91,7 @@ public class StreamingWorkScheduler {
   private final DataflowExecutionStateSampler sampler;
   private final BoundedQueueExecutor workExecutor;
   private final MultiKeyBundleOptions multiKeyBundleOptions;
-  private volatile boolean useWorkReservation;
+  private final boolean useWorkReservation;
 
   private StreamingWorkScheduler(
       Supplier<Instant> clock,
@@ -219,16 +219,22 @@ public class StreamingWorkScheduler {
                 clock,
                 getWorkStreamLatencies),
             (work, handle) -> processWork(computationState, work, handle));
-    if (useWorkReservation) {
+    if (usesWorkReservation(processingContext)) {
       computationState.tryActivateWork(executableWork);
     } else {
       computationState.activateWork(executableWork);
     }
   }
 
-  /** Enables or disables non-blocking work reservation (e.g. on DirectPath/CloudPath switch). */
-  public void setUseWorkReservation(boolean useWorkReservation) {
-    this.useWorkReservation = useWorkReservation;
+  /**
+   * Returns whether work is admitted with a non-blocking executor reservation rather than the
+   * blocking path. Only work from a DirectPath backend stream is, and those streams always carry a
+   * backend worker token. Work fetched through the dispatcher (CloudPath, or DirectPath falling
+   * back to the dispatcher endpoint) has no token. The dispatcher splits and resets budgets across
+   * backends, so that work keeps the blocking path.
+   */
+  public boolean usesWorkReservation(Work.ProcessingContext processingContext) {
+    return useWorkReservation && !processingContext.backendWorkerToken().isEmpty();
   }
 
   /** Adds any applied finalize ids to the commit finalizer to have their callbacks executed. */

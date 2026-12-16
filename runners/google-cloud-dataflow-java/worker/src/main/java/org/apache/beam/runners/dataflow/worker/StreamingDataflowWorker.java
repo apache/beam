@@ -440,7 +440,7 @@ public final class StreamingDataflowWorker {
               Optional<ComputationState> computationState =
                   checkNotNull(computationStateCache).get(processingContext.computationId());
               if (computationState.isPresent()) {
-                if (!getWorkBudgetingEnabled) {
+                if (!streamingWorkScheduler.usesWorkReservation(processingContext)) {
                   memoryMonitor.waitForResources("GetWork");
                 }
                 streamingWorkScheduler.queueAppliedFinalizeIds(appliedFinalizeIds);
@@ -574,7 +574,6 @@ public final class StreamingDataflowWorker {
       LOG.info("Switching connectivity type from CLOUDPATH to DIRECTPATH");
       LOG.debug("Shutting down to SingleSourceWorkerHarness");
       this.streamingWorkerHarness.get().shutdown();
-      this.streamingWorkScheduler.setUseWorkReservation(isGetWorkBudgetingEnabled(this.options));
       newHarnessFactoryOutput =
           createFanOutStreamingEngineWorkerHarness(
               this.clientId,
@@ -597,7 +596,6 @@ public final class StreamingDataflowWorker {
         getWorkBudgetRefresher.pause();
       }
       streamingWorkerHarness.get().shutdown();
-      this.streamingWorkScheduler.setUseWorkReservation(false);
       newHarnessFactoryOutput =
           createSingleSourceWorkerHarness(
               this.clientId,
