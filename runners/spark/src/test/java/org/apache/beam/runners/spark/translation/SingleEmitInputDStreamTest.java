@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.Lists;
 import java.io.IOException;
+import java.io.ObjectStreamClass;
 import java.io.Serializable;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -221,6 +222,20 @@ public class SingleEmitInputDStreamTest implements Serializable {
     List<String> secondCollect =
         JavaRDD.fromRDD(secondRef.get().get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect();
     assertThat(secondCollect, empty());
+
+    // Subsequent batches (Batch 2+) must not block JobGenerator even while
+    // lastWatermarkedBatchTime (1000) < previous batch time (2000).
+    Option<RDD<String>> third = dstream.compute(new Time(3000L));
+    List<String> thirdCollect =
+        JavaRDD.fromRDD(third.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect();
+    assertThat(thirdCollect, empty());
+  }
+
+  @Test
+  public void singleEmitInputDStreamPreservesSerialVersionUid() {
+    assertThat(
+        ObjectStreamClass.lookup(SingleEmitInputDStream.class).getSerialVersionUID(),
+        is(-5142818036475991641L));
   }
 
   @Test
@@ -381,32 +396,16 @@ public class SingleEmitInputDStreamTest implements Serializable {
       GlobalWatermarkHolder.add(
           1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
 
-      // First tick after recovery records lastValidTimeMs = 1000 and returns empty RDD.
+      // Recovered DStream has already emitted before checkpointing, so subsequent batches return
+      // empty RDDs immediately without blocking even when GlobalWatermarkHolder has watermarks.
       Option<RDD<String>> recoveredFirst = recoveredDStream.compute(new Time(1000L));
       assertThat(
           JavaRDD.fromRDD(recoveredFirst.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
           empty());
 
-      // Second tick must still enforce forceWatermarkSync = true after checkpoint recovery.
-      CountDownLatch started = new CountDownLatch(1);
-      CountDownLatch finished = new CountDownLatch(1);
-      AtomicReference<Option<RDD<String>>> recoveredSecondRef = new AtomicReference<>();
-      Thread worker =
-          new Thread(
-              () -> {
-                started.countDown();
-                recoveredSecondRef.set(recoveredDStream.compute(new Time(2000L)));
-                finished.countDown();
-              });
-      worker.start();
-      assertTrue(started.await(5, TimeUnit.SECONDS));
-      assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
-
-      completeBatch(1000L);
-      assertTrue(finished.await(5, TimeUnit.SECONDS));
-      worker.join(5000);
+      Option<RDD<String>> recoveredSecond = recoveredDStream.compute(new Time(2000L));
       assertThat(
-          JavaRDD.fromRDD(recoveredSecondRef.get().get(), JavaSparkContext$.MODULE$.fakeClassTag())
+          JavaRDD.fromRDD(recoveredSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag())
               .collect(),
           empty());
     } finally {

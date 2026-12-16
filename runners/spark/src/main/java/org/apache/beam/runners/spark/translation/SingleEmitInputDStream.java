@@ -46,13 +46,18 @@ import scala.Option;
  */
 public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
 
+  // Matches the pre-existing default serialVersionUID so Spark checkpoints written prior to
+  // adding forceWatermarkSync deserialize cleanly with forceWatermarkSync defaulting to false.
+  private static final long serialVersionUID = -5142818036475991641L;
+
   private static final Logger LOG = LoggerFactory.getLogger(SingleEmitInputDStream.class);
   private static final long DEFAULT_WATERMARK_SYNC_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(60);
 
   private boolean emitted = false;
   private final boolean forceWatermarkSync;
   private final long watermarkSyncTimeoutMs;
-  private transient long lastValidTimeMs = 0;
+  private transient boolean pendingWatermarkSync = false;
+  private transient long emittedBatchTimeMs = 0L;
   private transient volatile boolean stopped = false;
 
   public SingleEmitInputDStream(StreamingContext ssc, RDD<T> rdd) {
@@ -64,9 +69,11 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
    *
    * <p>When {@code forceWatermarkSync} is {@code true}, {@link
    * GlobalWatermarkHolder.WatermarkAdvancingStreamingListener} must be registered on {@code ssc} so
-   * {@link GlobalWatermarkHolder#getLastWatermarkedBatchTime()} advances as batches complete. Each
-   * wait is bounded by a timeout and aborted on stream or context shutdown to prevent deadlocking
-   * Spark's {@code JobGenerator} if a prior batch fails to advance watermarks.
+   * {@link GlobalWatermarkHolder#getLastWatermarkedBatchTime()} advances after the initial emitted
+   * batch completes. Synchronization occurs once between the initial emitted batch and the
+   * following batch (subsequent batches return an empty RDD without blocking Spark's {@code
+   * JobGenerator}), and is guarded by a bounded timeout and shutdown checks to prevent deadlocking
+   * {@code JobGenerator} if the initial batch fails to advance watermarks.
    */
   public SingleEmitInputDStream(StreamingContext ssc, RDD<T> rdd, boolean forceWatermarkSync) {
     this(ssc, rdd, forceWatermarkSync, DEFAULT_WATERMARK_SYNC_TIMEOUT_MS);
@@ -88,31 +95,38 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
 
   @Override
   public Option<RDD<T>> compute(Time validTime) {
-    if (forceWatermarkSync && validTime != null && validTime.milliseconds() > lastValidTimeMs) {
-      waitForLastBatch(validTime);
-    }
     if (this.emitted) {
+      if (pendingWatermarkSync
+          && validTime != null
+          && validTime.milliseconds() > emittedBatchTimeMs) {
+        waitForEmittedBatch(validTime);
+        pendingWatermarkSync = false;
+      }
       return Option.apply(this.emptyRDD());
     } else {
       this.emitted = true;
+      if (forceWatermarkSync && validTime != null) {
+        emittedBatchTimeMs = validTime.milliseconds();
+        pendingWatermarkSync = true;
+      }
       return super.compute(validTime);
     }
   }
 
-  private void waitForLastBatch(Time validTime) {
+  private void waitForEmittedBatch(Time validTime) {
     long timeoutMs =
         watermarkSyncTimeoutMs > 0 ? watermarkSyncTimeoutMs : DEFAULT_WATERMARK_SYNC_TIMEOUT_MS;
     long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
     while (!stopped
         && !isContextStopped()
         && GlobalWatermarkHolder.hasWatermarks()
-        && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < lastValidTimeMs) {
+        && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < emittedBatchTimeMs) {
       if (System.nanoTime() >= deadlineNanos) {
         LOG.warn(
-            "Timed out after {} ms waiting for watermark to advance to batch time {} "
+            "Timed out after {} ms waiting for watermark to advance to emitted batch time {} "
                 + "(lastWatermarkedBatchTime={}); continuing batch {}.",
             timeoutMs,
-            lastValidTimeMs,
+            emittedBatchTimeMs,
             GlobalWatermarkHolder.getLastWatermarkedBatchTime(),
             validTime.milliseconds());
         break;
@@ -124,7 +138,6 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
         break;
       }
     }
-    lastValidTimeMs = validTime.milliseconds();
   }
 
   private boolean isContextStopped() {
