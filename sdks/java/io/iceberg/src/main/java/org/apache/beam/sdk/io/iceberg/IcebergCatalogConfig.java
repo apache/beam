@@ -61,14 +61,17 @@ public abstract class IcebergCatalogConfig implements Serializable {
   private static final ConcurrentHashMap<IcebergCatalogConfig, Catalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
 
+  /** The name of the catalog. */
   @Pure
   @Nullable
   public abstract String getCatalogName();
 
+  /** The catalog properties, which may contain secret placeholders. */
   @Pure
   @Nullable
   public abstract Map<String, String> getCatalogProperties();
 
+  /** The Hadoop configuration properties, which may contain secret placeholders. */
   @Pure
   @Nullable
   public abstract Map<String, String> getConfigProperties();
@@ -97,6 +100,27 @@ public abstract class IcebergCatalogConfig implements Serializable {
       }
     }
     return config;
+  }
+
+  /**
+   * Returns {@link #getCatalogProperties()} with their secret placeholders resolved. Each secret is
+   * fetched once per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String,
+   * boolean)}).
+   *
+   * <p>The returned map can contain secret values, so it must not be serialized or logged.
+   */
+  public Map<String, String> getResolvedCatalogProperties() {
+    return CatalogSecrets.resolve(getCatalogProperties());
+  }
+
+  /**
+   * Puts the secret placeholders of {@link #getCatalogProperties()} back into the properties of
+   * {@link org.apache.iceberg.io.FileIOParser} JSON, e.g. of a {@link org.apache.iceberg.io.FileIO}
+   * created by the catalog, so the JSON can be serialized without secret values.
+   */
+  String restoreSecretPlaceholdersInFileIoJson(String fileIoJson) {
+    return CatalogSecrets.restorePlaceholdersInFileIoJson(
+        fileIoJson, getCatalogProperties(), this::getResolvedCatalogProperties);
   }
 
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
