@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.transforms.windowing;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import org.apache.beam.sdk.transforms.windowing.Trigger.OnceTrigger;
@@ -32,7 +33,7 @@ public class AfterPane extends OnceTrigger {
   private final int countElems;
 
   private AfterPane(int countElems) {
-    super(null);
+    super(Collections.emptyList());
     this.countElems = countElems;
   }
 

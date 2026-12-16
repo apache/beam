@@ -237,7 +237,7 @@ public abstract class Trigger implements Serializable {
    */
   @Internal
   public abstract static class OnceTrigger extends Trigger {
-    protected OnceTrigger(@Nullable List<Trigger> subTriggers) {
+    protected OnceTrigger(List<Trigger> subTriggers) {
       super(subTriggers);
     }
 
