@@ -24,7 +24,7 @@ description = "Apache Beam :: SDKs :: Java :: Extensions :: Python"
 evaluationDependsOn(":sdks:java:core")
 
 dependencies {
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation library.java.vendored_grpc_1_69_0
     implementation library.java.slf4j_api
     implementation project(path: ":model:pipeline", configuration: "shadow")

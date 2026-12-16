@@ -29,6 +29,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.schemas.Schema;
@@ -192,6 +194,57 @@ public class BeamRowWrapperTest {
   @Test
   public void testTimestampLogicalTypeConversion() {
     assertEquals(1_609_459_200_123_456L, (long) WRAPPER.get(14, Long.class));
+  }
+
+  /** A nanos column partitions on nanos, whichever Beam type feeds it. */
+  @Test
+  public void testNanosColumnConversion() {
+    Instant nanos = Instant.parse("2024-01-01T00:00:00.123456789Z");
+    Instant micros = nanos.truncatedTo(ChronoUnit.MICROS);
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("timestamp", Timestamp.NANOS)
+            .addLogicalTypeField("date_time", DateTime.NANOS)
+            .addLogicalTypeField("micros_instant", new MicrosInstant())
+            .addLogicalTypeField("micros_date_time", new DateTime())
+            .addDateTimeField("joda")
+            .build();
+    Types.StructType struct =
+        Types.StructType.of(
+            Types.NestedField.required(1, "timestamp", Types.TimestampNanoType.withZone()),
+            Types.NestedField.required(2, "date_time", Types.TimestampNanoType.withoutZone()),
+            Types.NestedField.required(3, "micros_instant", Types.TimestampNanoType.withZone()),
+            Types.NestedField.required(
+                4, "micros_date_time", Types.TimestampNanoType.withoutZone()),
+            Types.NestedField.required(5, "joda", Types.TimestampNanoType.withZone()));
+    Row row =
+        Row.withSchema(schema)
+            .addValues(
+                nanos,
+                LocalDateTime.ofInstant(nanos, ZoneOffset.UTC),
+                micros,
+                LocalDateTime.ofInstant(micros, ZoneOffset.UTC),
+                new org.joda.time.Instant(nanos.toEpochMilli()))
+            .build();
+    BeamRowWrapper wrapper = new BeamRowWrapper(schema, struct).wrap(row);
+
+    assertEquals(1_704_067_200_123_456_789L, (long) wrapper.get(0, Long.class));
+    assertEquals(1_704_067_200_123_456_789L, (long) wrapper.get(1, Long.class));
+    assertEquals(1_704_067_200_123_456_000L, (long) wrapper.get(2, Long.class));
+    assertEquals(1_704_067_200_123_456_000L, (long) wrapper.get(3, Long.class));
+    assertEquals(1_704_067_200_123_000_000L, (long) wrapper.get(4, Long.class));
+
+    // out of the nanos range fails instead of wrapping
+    Row late =
+        Row.withSchema(schema)
+            .addValues(
+                Instant.parse("3000-01-01T00:00:00Z"),
+                LocalDateTime.ofInstant(nanos, ZoneOffset.UTC),
+                micros,
+                LocalDateTime.ofInstant(micros, ZoneOffset.UTC),
+                new org.joda.time.Instant(nanos.toEpochMilli()))
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> wrapper.wrap(late).get(0, Long.class));
   }
 
   @Test

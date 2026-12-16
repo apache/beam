@@ -28,6 +28,8 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -42,6 +44,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import javax.management.MBeanServer;
+import javax.management.ObjectName;
+import javax.management.openmbean.CompositeData;
 import org.apache.beam.fn.harness.Cache.Shrinkable;
 import org.apache.beam.fn.harness.Caches.ClearableCache;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -52,7 +57,6 @@ import org.apache.beam.sdk.util.WeightedValue;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.github.jamm.MemoryMeter;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
@@ -936,6 +940,11 @@ public class CachesTest {
     assertEquals(
         64L + (1L << 30) * 4L + 32L * Integer.MAX_VALUE, Caches.hashMapOverhead(Integer.MAX_VALUE));
 
+    // Under -XX:+UseCompactObjectHeaders (JEP 450/519, 8B object headers), HashMap (40B vs 48B)
+    // and each HashMap.Node (24B vs 32B) are 8B smaller, while Node[] is unchanged for even
+    // capacities >= 16 due to 8B alignment. Caches.hashMapOverhead intentionally uses the
+    // conservative 12B-header estimate to match the other fast paths in Caches.
+    long headerSavingsPerObject = useCompactObjectHeaders() ? 8L : 0L;
     MemoryMeter meter = MemoryMeter.builder().build();
     long keySize = meter.measure(new Object());
     int[] sizes = {0, 1, 12, 13, 24, 25, 48, 49, 100, 1000};
@@ -945,7 +954,28 @@ public class CachesTest {
         map.put(new Object(), null);
       }
       long jammOverhead = meter.measureDeep(map) - size * keySize;
-      assertEquals("size=" + size, jammOverhead, Caches.hashMapOverhead(size));
+      assertEquals(
+          "size=" + size,
+          jammOverhead,
+          Caches.hashMapOverhead(size) - headerSavingsPerObject * (1L + size));
+    }
+  }
+
+  private static boolean useCompactObjectHeaders() {
+    try {
+      MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+      ObjectName mbean = new ObjectName("com.sun.management:type=HotSpotDiagnostic");
+      CompositeData data =
+          (CompositeData)
+              server.invoke(
+                  mbean,
+                  "getVMOption",
+                  new Object[] {"UseCompactObjectHeaders"},
+                  new String[] {"java.lang.String"});
+      Object value = data == null ? null : data.get("value");
+      return value != null && Boolean.parseBoolean(value.toString());
+    } catch (Exception e) {
+      return false;
     }
   }
 }

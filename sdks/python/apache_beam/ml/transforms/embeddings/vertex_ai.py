@@ -108,6 +108,9 @@ class _VertexAITextEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     if task_type not in TASK_TYPE_INPUTS:
       raise ValueError(
@@ -139,6 +142,11 @@ class _VertexAITextEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self) -> TextEmbeddingModel:
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = TextEmbeddingModel.from_pretrained(self.model_name)
     return model
 
@@ -216,6 +224,9 @@ class _VertexAIImageEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     self.dimension = dimension
 
@@ -237,6 +248,11 @@ class _VertexAIImageEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self):
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = MultiModalEmbeddingModel.from_pretrained(self.model_name)
     return model
 
@@ -331,6 +347,9 @@ class _VertexAIMultiModalEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     self.dimension = dimension
 
@@ -370,6 +389,11 @@ class _VertexAIMultiModalEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self) -> MultiModalEmbeddingModel:
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = MultiModalEmbeddingModel.from_pretrained(self.model_name)
     return model
 

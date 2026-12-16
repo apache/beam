@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.spark.util;
 
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.Iterators;
 import io.opentelemetry.context.Context;
 import java.io.Serializable;
 import java.util.Collection;
@@ -39,8 +41,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
 import org.apache.spark.api.java.JavaPairRDD;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext$;
