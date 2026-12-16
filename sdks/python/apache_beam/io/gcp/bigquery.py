@@ -1503,37 +1503,21 @@ class _ReadReadRowsResponsesWithFastAvro():
         json.loads(self.read_rows_response.avro_schema.schema))
     self.bytes_reader = io.BytesIO(
         self.read_rows_response.avro_rows.serialized_binary_rows)
-    self._gen = self._iter_rows()
-
-  def _iter_rows(self):
-    schemaless_reader = fastavro.schemaless_reader
-    schema = self.avro_schema
-    resp = self.read_rows_response
-    buf = self.bytes_reader
-    while resp is not None:
-      avro_rows = resp.avro_rows
-      row_count = (
-          getattr(avro_rows, 'row_count', 0) or getattr(resp, 'row_count', 0))
-      if isinstance(row_count, int) and row_count > 0:
-        for _ in range(row_count):
-          yield schemaless_reader(buf, schema)
-      else:
-        while True:
-          try:
-            yield schemaless_reader(buf, schema)
-          except (StopIteration, EOFError):
-            break
-      resp = next(self.read_rows_iterator, None)
-      self.read_rows_response = resp
-      if resp is not None:
-        buf = io.BytesIO(resp.avro_rows.serialized_binary_rows)
-        self.bytes_reader = buf
 
   def __iter__(self):
-    return self._gen
+    return self
 
   def __next__(self):
-    return next(self._gen)
+    try:
+      return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
+    except (StopIteration, EOFError):
+      self.read_rows_response = next(self.read_rows_iterator, None)
+      if self.read_rows_response is not None:
+        self.bytes_reader = io.BytesIO(
+            self.read_rows_response.avro_rows.serialized_binary_rows)
+        return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
+      else:
+        raise StopIteration
 
 
 @deprecated(since='2.11.0', current="WriteToBigQuery")
