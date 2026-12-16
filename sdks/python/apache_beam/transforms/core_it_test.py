@@ -34,6 +34,7 @@ from apache_beam.transforms.util import GcpSecret
 from apache_beam.transforms.util import Secret
 
 try:
+  from google.api_core.exceptions import NotFound
   from google.cloud import secretmanager
 except ImportError:
   secretmanager = None  # type: ignore[assignment]
@@ -114,11 +115,26 @@ class GbekIT(unittest.TestCase):
           f'type:GcpHsmGeneratedSecret;project_id:{cls.project_id};'
           f'location_id:{cls.location_id};key_ring_id:{cls.key_ring_id};'
           f'key_id:{cls.key_id};job_name:{secret_postfix}')
+      # GcpHsmGeneratedSecret creates this secret in Secret Manager the first
+      # time the secret bytes are requested. Track it so it can be cleaned up.
+      cls.hsm_secret_path = (
+          f'projects/{cls.project_id}/secrets/'
+          f'HsmGeneratedSecret_{secret_postfix}')
 
   @classmethod
   def tearDownClass(cls):
-    if secretmanager is not None:
+    if secretmanager is None:
+      return
+    try:
       cls.client.delete_secret(request={'name': cls.secret_path})
+    finally:
+      hsm_secret_path = getattr(cls, 'hsm_secret_path', None)
+      if hsm_secret_path:
+        try:
+          cls.client.delete_secret(request={'name': hsm_secret_path})
+        except NotFound:
+          # The HSM test did not run (or failed before creating the secret).
+          pass
 
   @pytest.mark.it_postcommit
   @unittest.skipIf(secretmanager is None, 'GCP dependencies are not installed')

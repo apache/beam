@@ -69,6 +69,8 @@ public class GcpGroupByEncryptedKeyTest implements Serializable {
   private static Secret gcpSecret;
   private static String gcpSecretVersionName;
   private static Secret gcpHsmGeneratedSecret;
+  // Secret Manager secret created by GcpHsmGeneratedSecret; deleted in tearDown.
+  private static @Nullable String gcpHsmGeneratedSecretId;
   private static final String KEY_RING_ID = "gbek-test-key-ring";
   private static final String KEY_ID = "gbek-test-key";
 
@@ -134,13 +136,17 @@ public class GcpGroupByEncryptedKeyTest implements Serializable {
                 .build();
         kmsClient.createCryptoKey(keyRingName, KEY_ID, key);
       }
-      gcpHsmGeneratedSecret =
+      GcpHsmGeneratedSecret hsmSecret =
           new GcpHsmGeneratedSecret(
               PROJECT_ID,
               locationId,
               KEY_RING_ID,
               KEY_ID,
               String.format("gbek-test-job-%d", new SecureRandom().nextInt(10000)));
+      // Record the secret id before getSecretBytes() creates it, so tearDown can delete it
+      // even if creation only partially succeeds.
+      gcpHsmGeneratedSecretId = hsmSecret.getSecretId();
+      gcpHsmGeneratedSecret = hsmSecret;
       // Validate we have crypto permissions or skip these tests.
       gcpHsmGeneratedSecret.getSecretBytes();
     } catch (Exception e) {
@@ -150,10 +156,23 @@ public class GcpGroupByEncryptedKeyTest implements Serializable {
 
   @AfterClass
   public static void tearDown() throws IOException {
-    if (gcpSecretVersionName != null) {
-      SecretManagerServiceClient client = SecretManagerServiceClient.create();
-      SecretName secretName = SecretName.of(PROJECT_ID, SECRET_ID);
-      client.deleteSecret(secretName);
+    if (gcpSecretVersionName == null && gcpHsmGeneratedSecretId == null) {
+      return;
+    }
+    try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
+      try {
+        if (gcpSecretVersionName != null) {
+          client.deleteSecret(SecretName.of(PROJECT_ID, SECRET_ID));
+        }
+      } finally {
+        if (gcpHsmGeneratedSecretId != null) {
+          try {
+            client.deleteSecret(SecretName.of(PROJECT_ID, gcpHsmGeneratedSecretId));
+          } catch (Exception e) {
+            // Secret may not exist if the HSM setup failed before creating it.
+          }
+        }
+      }
     }
   }
 
