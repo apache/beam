@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 
 ## Improvements
 
@@ -96,7 +97,9 @@
 
 ### New Feature
 
+* (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 
 ### Performance
 
@@ -108,6 +111,7 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+* (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 
 ### Package upgrades
 
@@ -116,6 +120,8 @@
 ### API changes
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
+
+* (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#42226](https://github.com/apache/beam/pull/42226)).
 
 ### Upgrade compatibility
 
@@ -129,8 +135,14 @@
 
 ## Bugfixes
 
+* (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
+* (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
+* (Java) Fixed `MongoDbIO` reads with `withBucketAuto(true)` or an `AggregationQuery` failing on large collections with `Sort exceeded memory limit of 104857600 bytes` on MongoDB servers older than 6.0. The connector now sets `allowDiskUse` on its aggregations, as the Python and Go connectors do ([#26495](https://github.com/apache/beam/issues/26495)).
+* (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
+* (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
+* (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -161,6 +173,7 @@
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.
+* pgvector enrichment handler added (Python) ([#41713](https://github.com/apache/beam/issues/41713)). `PostgresVectorSearchEnrichmentHandler` runs vector similarity search (cosine, L2 or inner product) with optional filters on PostgreSQL, AlloyDB and Cloud SQL for PostgreSQL, and reads tables written by `PostgresVectorWriterConfig`.
 * Upgraded Iceberg dependency to 1.12.0 ([#40971](https://github.com/apache/beam/issues/40971)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` now emits Debezium transaction metadata with `provide.transaction.metadata=true` (Python/Go via `connection_properties`) ([#40784](https://github.com/apache/beam/issues/40784)).
 * (Python) Made `beam.managed.ICEBERG_CDC` public, for reading an Iceberg table's inserts, updates and deletes with `beam.managed.Read` ([#41654](https://github.com/apache/beam/pull/41654)).
@@ -247,6 +260,7 @@
 
 ## Bugfixes
 
+* (Python) Local filesystem copies reject ancestor/descendant paths before deleting an existing destination, preserving source and neighboring data (Python) ([#41747](https://github.com/apache/beam/issues/41747)).
 * (Java) Fixed `DatastoreV1` `Write`/`DeleteEntity`/`DeleteKey` silently dropping the configured `databaseId` when any builder method was chained after `withDatabaseId()`, so mutations targeted the default database ([#41956](https://github.com/apache/beam/pull/41956)).
 * [Beam SQL] Fixed host lookups failing on Java 18+ when the Beam SQL JDBC JAR is used directly ([#41872](https://github.com/apache/beam/pull/41872)).
 * (Java/Python/YAML) Fixed `JdbcIO.readWithPartitions` (also used by `ReadFromJdbc` and Beam YAML JDBC reads) failing or reading a bogus range when the partition column is empty or all NULL. Rows whose partition column is NULL can now be read in Java with `withIncludeNullPartitionColumn(true)` ([#41843](https://github.com/apache/beam/issues/41843)).
@@ -288,6 +302,7 @@
 * (Java/Python) The SQL `SqlTransformSchemaTransformProvider` configuration schema (`schematransform:org.apache.beam:sql_transform:v1`) now uses only portable types so it can be discovered from Python: `dialect` is a string, `tableproviders` is an array of strings, and the unused `parameters` field was removed. Invalid dialects and unknown table providers are rejected with a clear error ([#34613](https://github.com/apache/beam/issues/34613)).
 * (Python) An unknown pipeline option is no longer given the value of a later argument that does not directly follow it, which made `Pipeline.run()` and `get_all_options(retain_unknown_options=True)` fail with `expected one argument` for flags like `--unknown_flag --job_name=foo bar` ([#22434](https://github.com/apache/beam/issues/22434)).
 * (Python) Fixed `WriteToJson` silently rounding floats to 10 decimal places: it now defaults pandas' `double_precision` to 15, so values such as `0.1234567890123` and `1e-11` are written correctly. Floats that need 16-17 significant digits may still be rounded ([#41102](https://github.com/apache/beam/issues/41102)).
+* (Python) DataFrame API: grouping by a categorical column with `observed=False` no longer returns duplicate groups with null values. Like grouping by a categorical index level, it now requires Singleton partitioning, so it raises `NonParallelOperation` unless non-parallel operations are allowed ([#41321](https://github.com/apache/beam/issues/41321)).
 * (Java) [IcebergIO] Writes that use the side input table cache now preserve vended storage credentials instead of default to worker credentials ([#41248](https://github.com/apache/beam/issues/41248)).
 * (Java) Fixed IcebergIO's `filter` truncating a value more precise than a microsecond, such as `ts < '2025-05-03T10:30:05.123456789'`, on a `timestamp` or `timestamptz` column, which could return the wrong rows. The comparison is now exact ([#41912](https://github.com/apache/beam/pull/41912)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).

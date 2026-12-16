@@ -800,7 +800,6 @@ async function processNewPrs() {
   const githubClient = github.getGitHubClient();
   let reviewerConfig = new ReviewerConfig(PATH_TO_CONFIG_FILE);
   let stateClient = new PersistentState();
-  stateClient.beginBatch();
 
   let openPulls = await githubClient.paginate(
     "GET /repos/{owner}/{repo}/pulls",
@@ -810,13 +809,9 @@ async function processNewPrs() {
     }
   );
 
-  try {
-    await processOpenPulls(openPulls, reviewerConfig, stateClient, {
-      githubClient,
-    });
-  } finally {
-    await stateClient.flush();
-  }
+  await processOpenPulls(openPulls, reviewerConfig, stateClient, {
+    githubClient,
+  });
 }
 
 // Only run processNewPrs() when executed directly so other modules (e.g. processPrUpdate)

@@ -320,7 +320,6 @@ async function processOldPrs() {
   const githubClient = github.getGitHubClient();
   let reviewerConfig = new ReviewerConfig(PATH_TO_CONFIG_FILE);
   let stateClient = new PersistentState();
-  stateClient.beginBatch();
 
   let openPulls = await githubClient.paginate(
     "GET /repos/{owner}/{repo}/pulls",
@@ -330,21 +329,17 @@ async function processOldPrs() {
     }
   );
 
-  try {
-    const reviewerAssignments = await stateClient.getReviewerAssignmentsState();
-    for (const pull of openPulls) {
-      await processPull(
-        pull,
-        reviewerConfig,
-        stateClient,
-        reviewerAssignments
-      );
-    }
-
-    await stateClient.deleteStalePrStates(openPulls, 100);
-  } finally {
-    await stateClient.flush();
+  const reviewerAssignments = await stateClient.getReviewerAssignmentsState();
+  for (const pull of openPulls) {
+    await processPull(
+      pull,
+      reviewerConfig,
+      stateClient,
+      reviewerAssignments
+    );
   }
+
+  await stateClient.deleteStalePrStates(openPulls, 100);
 }
 
 if (require.main === module) {
