@@ -259,13 +259,16 @@ public class RewriteChunkFnTest {
   }
 
   /**
-   * A Parquet file without field ids has its columns in another order than the table's. The chunk
-   * reads it through the table's name mapping. AddFiles registers files like this, since files
-   * written outside Iceberg usually lack field ids.
+   * A Parquet file without field ids has its columns in another order than the table's. It also
+   * lacks the table's identity partition column, since a Hive layout keeps that value in the path.
+   * The chunk reads the file through the table's name mapping and fills the missing column from the
+   * file's partition. The outputs land in that partition. AddFiles registers files like this.
    */
   @Test
   public void testReadsFileWithoutFieldIdsByNameMapping() throws Exception {
     Table table = createTable("mapped", 2, null);
+    table.updateSchema().addColumn("region", Types.StringType.get()).commit();
+    table.updateSpec().addField("region").commit();
     table
         .updateProperties()
         .set(
@@ -280,7 +283,8 @@ public class RewriteChunkFnTest {
             .endRecord();
     List<Map<String, Object>> rows =
         ImmutableList.of(
-            ImmutableMap.of("id", 0L, "data", "a"), ImmutableMap.of("id", 1L, "data", "b"));
+            ImmutableMap.of("id", 0L, "data", "a", "region", "x"),
+            ImmutableMap.of("id", 1L, "data", "b", "region", "x"));
     String path =
         IcebergIOReadTest.createParquetFile(
             fileSchema,
@@ -294,16 +298,22 @@ public class RewriteChunkFnTest {
                 .withFormat(FileFormat.PARQUET)
                 .withInputFile(Files.localInput(path))
                 .withRecordCount(rows.size())
+                .withPartitionPath("region=x")
                 .build())
         .commit();
 
     PlanRewriteFn.Planned planned = plan("mapped", REWRITE_ALL);
     PlannedChunk chunk = Iterables.getOnlyElement(planned.chunks);
-    commit(table, planned, ImmutableList.of(rewrite(chunk, planned.spec, REWRITE_ALL)));
+    RewriteResult result = rewrite(chunk, planned.spec, REWRITE_ALL);
+    DataFile output = Iterables.getOnlyElement(result.getOutputs());
+    assertEquals(
+        Arrays.asList(table.spec().specId(), "x"),
+        Arrays.asList(output.specId(), output.partition().get(0, String.class)));
+    commit(table, planned, ImmutableList.of(result));
     try (CloseableIterable<Record> read = IcebergGenerics.read(table).build()) {
       assertEquals(
           rows.stream()
-              .map(row -> TestFixtures.createRecord(SCHEMA, row))
+              .map(row -> TestFixtures.createRecord(table.schema(), row))
               .collect(Collectors.toSet()),
           ImmutableSet.copyOf(read));
     }
