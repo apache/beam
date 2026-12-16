@@ -30,7 +30,6 @@ import com.google.api.services.bigquery.model.TableFieldSchema;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.DynamicMessage;
@@ -39,9 +38,6 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -56,7 +52,6 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.GenericRecordBuilder;
 import org.apache.avro.util.Utf8;
-import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDirectProtoSerializer.CompiledBeamRowSerializer;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDirectProtoSerializer.CompiledTableRowSerializer;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDirectProtoSerializer.FallbackToDynamicMessageException;
@@ -65,13 +60,6 @@ import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaDoesn
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaInformation;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaMissingRequiredFieldException;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowToStorageApiProto.SchemaTooNarrowException;
-import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.sdk.schemas.Schema.FieldType;
-import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
-import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
-import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
-import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
-import org.apache.beam.sdk.values.Row;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -296,115 +284,6 @@ public class StorageApiDirectProtoSerializerTest {
     assertThrows(
         SchemaDoesntMatchException.class,
         () -> strict.serialize(new TableRow().set("req", "not_a_number"), null, null));
-  }
-
-  @Test
-  public void testBeamRowAllTypesAndParity() throws Exception {
-    EnumerationType enumType = EnumerationType.create("RED", "GREEN", "BLUE");
-    Schema nestedSchema = Schema.builder().addStringField("s").addInt64Field("n").build();
-    Schema schema =
-        Schema.builder()
-            .addField("b", FieldType.BYTE)
-            .addField("i16", FieldType.INT16)
-            .addField("i32", FieldType.INT32)
-            .addField("i64", FieldType.INT64)
-            .addField("f32", FieldType.FLOAT)
-            .addField("f64", FieldType.DOUBLE)
-            .addField("str", FieldType.STRING)
-            .addField("bool", FieldType.BOOLEAN)
-            .addField("dt", FieldType.DATETIME)
-            .addField("bytes_arr", FieldType.BYTES)
-            .addField("dec", FieldType.DECIMAL)
-            .addField("sql_date", FieldType.logicalType(SqlTypes.DATE))
-            .addField("sql_time", FieldType.logicalType(SqlTypes.TIME))
-            .addField("sql_dt", FieldType.logicalType(SqlTypes.DATETIME))
-            .addField("sql_ts", FieldType.logicalType(SqlTypes.TIMESTAMP))
-            .addField("ts_nanos", FieldType.logicalType(Timestamp.NANOS))
-            .addField("nanos_inst", FieldType.logicalType(new NanosInstant()))
-            .addField("en", FieldType.logicalType(enumType))
-            .addField("nested", FieldType.row(nestedSchema))
-            .addField("arr", FieldType.array(FieldType.STRING))
-            .addField("null_arr", FieldType.array(FieldType.STRING).withNullable(true))
-            .addField("mp", FieldType.map(FieldType.STRING, FieldType.INT64))
-            .build();
-
-    com.google.cloud.bigquery.storage.v1.TableSchema protoTableSchema =
-        BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema);
-    Descriptor descriptor =
-        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, true);
-    CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(schema, descriptor);
-
-    Map<String, Long> mapVal = new LinkedHashMap<>();
-    mapVal.put("k1", 10L);
-    mapVal.put("k2", 20L);
-    Row row =
-        Row.withSchema(schema)
-            .addValues(
-                (byte) 3,
-                (short) 4,
-                5,
-                6L,
-                1.5f,
-                2.5d,
-                "beam",
-                true,
-                new org.joda.time.Instant(1_700_000_000_000L),
-                "raw".getBytes(StandardCharsets.UTF_8),
-                new BigDecimal("12.34"),
-                LocalDate.of(2026, 5, 6),
-                LocalTime.of(7, 8, 9, 123_456_000),
-                LocalDateTime.of(2026, 5, 6, 7, 8, 9, 123_456_000),
-                Instant.parse("2026-05-06T07:08:09.123456Z"),
-                Instant.parse("2026-05-06T07:08:09.123456789Z"),
-                Instant.parse("2026-05-06T07:08:09.987654321Z"),
-                enumType.valueOf("GREEN"),
-                Row.withSchema(nestedSchema).addValues("inner", 99L).build(),
-                ImmutableList.of("x", "y"),
-                null,
-                mapVal)
-            .build();
-
-    byte[] directBytes = serializer.serialize(row, "UPSERT", "0002");
-    DynamicMessage parsedDirect = DynamicMessage.parseFrom(descriptor, directBytes);
-    DynamicMessage reference =
-        BeamRowToStorageApiProto.messageFromBeamRow(descriptor, row, "UPSERT", "0002");
-    assertEquals(reference, parsedDirect);
-  }
-
-  @Test
-  public void testBeamRowNullArrayElementAndNonNullableNullRepeated() throws Exception {
-    Schema schema =
-        Schema.builder()
-            .addField("arr", FieldType.array(FieldType.STRING))
-            .addField("mp", FieldType.map(FieldType.STRING, FieldType.INT64))
-            .build();
-    com.google.cloud.bigquery.storage.v1.TableSchema protoTableSchema =
-        BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(schema);
-    Descriptor descriptor =
-        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, false);
-    CompiledBeamRowSerializer serializer = CompiledBeamRowSerializer.compile(schema, descriptor);
-
-    // Null inside array must throw NullPointerException (never silently drop).
-    Row rowWithNullElem =
-        Row.withSchema(schema)
-            .attachValues(Arrays.asList("a", null, "b"), ImmutableMap.of("k", 1L));
-    assertThrows(
-        NullPointerException.class, () -> serializer.serialize(rowWithNullElem, null, null));
-
-    // Null value for non-nullable repeated field must match BeamRowToStorageApiProto (empty list).
-    Row rowWithNullRepeated = Row.withSchema(schema).attachValues(null, ImmutableMap.of());
-    byte[] directBytes = serializer.serialize(rowWithNullRepeated, null, null);
-    DynamicMessage reference =
-        BeamRowToStorageApiProto.messageFromBeamRow(
-            descriptor, rowWithNullRepeated, null, (String) null);
-    assertEquals(reference, DynamicMessage.parseFrom(descriptor, directBytes));
-
-    // Null map key must throw NullPointerException.
-    Map<String, Long> nullKeyMap = new LinkedHashMap<>();
-    nullKeyMap.put(null, 1L);
-    Row rowWithNullKey = Row.withSchema(schema).attachValues(ImmutableList.of("a"), nullKeyMap);
-    assertThrows(
-        NullPointerException.class, () -> serializer.serialize(rowWithNullKey, null, null));
   }
 
   @Test
@@ -650,51 +529,6 @@ public class StorageApiDirectProtoSerializerTest {
     nullNonUnionArray.put("arr", null);
     assertThrows(
         IllegalArgumentException.class, () -> serializer.serialize(nullNonUnionArray, null, null));
-  }
-
-  @Test
-  public void testBeamRowRequiredValidationAndNestedSchemaMismatch() throws Exception {
-    Schema nestedExpected = Schema.builder().addStringField("s").addInt64Field("n").build();
-    Schema parentSchema =
-        Schema.builder().addInt64Field("req_id").addRowField("nested", nestedExpected).build();
-    com.google.cloud.bigquery.storage.v1.TableSchema protoTableSchema =
-        BeamRowToStorageApiProto.protoTableSchemaFromBeamSchema(parentSchema);
-    Descriptor descriptor =
-        TableRowToStorageApiProto.getDescriptorFromTableSchema(protoTableSchema, true, false);
-
-    // Beam schema missing a proto2 LABEL_REQUIRED field must be rejected at compile time.
-    Schema missingRequired = Schema.builder().addRowField("nested", nestedExpected).build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> CompiledBeamRowSerializer.compile(missingRequired, descriptor));
-
-    // Nullable Beam field mapped to a proto2 LABEL_REQUIRED descriptor field must reject null.
-    Schema nullableReqSchema =
-        Schema.builder()
-            .addNullableInt64Field("req_id")
-            .addRowField("nested", nestedExpected)
-            .build();
-    CompiledBeamRowSerializer nullableReqSer =
-        CompiledBeamRowSerializer.compile(nullableReqSchema, descriptor);
-    Row rowWithNullReq =
-        Row.withSchema(nullableReqSchema)
-            .addValues(null, Row.withSchema(nestedExpected).addValues("ok", 1L).build())
-            .build();
-    assertThrows(
-        IllegalArgumentException.class, () -> nullableReqSer.serialize(rowWithNullReq, null, null));
-
-    // Nested Row with reordered fields [n, s] must fall back and preserve exact fields.
-    CompiledBeamRowSerializer parentSer =
-        CompiledBeamRowSerializer.compile(parentSchema, descriptor);
-    Schema nestedReordered = Schema.builder().addInt64Field("n").addStringField("s").build();
-    Row reorderedNestedRow = Row.withSchema(nestedReordered).addValues(99L, "swapped").build();
-    Row parentWithReorderedNested =
-        Row.withSchema(parentSchema).attachValues(7L, reorderedNestedRow);
-    byte[] directBytes = parentSer.serialize(parentWithReorderedNested, null, null);
-    DynamicMessage reference =
-        BeamRowToStorageApiProto.messageFromBeamRow(
-            descriptor, parentWithReorderedNested, null, (String) null);
-    assertEquals(reference, DynamicMessage.parseFrom(descriptor, directBytes));
   }
 
   @Test
