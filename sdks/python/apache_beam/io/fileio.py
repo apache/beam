@@ -155,8 +155,8 @@ class EmptyMatchTreatment(object):
   def allow_empty_match(pattern, setting):
     if setting == EmptyMatchTreatment.ALLOW:
       return True
-    elif setting == EmptyMatchTreatment.ALLOW_IF_WILDCARD and '*' in pattern:
-      return True
+    elif setting == EmptyMatchTreatment.ALLOW_IF_WILDCARD:
+      return '*' in pattern
     elif setting == EmptyMatchTreatment.DISALLOW:
       return False
     else:
