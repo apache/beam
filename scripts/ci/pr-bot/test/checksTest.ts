@@ -95,6 +95,33 @@ describe("checks", function () {
 
     const status = await getChecksStatus("apache", "beam", "sha2", mockClient);
     assert.deepEqual(status, { completed: true, succeeded: true });
+
+    // Overlapping runs: older hung run completes later than newer passing rerun; newer id wins.
+    const overlapClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async () => [
+        {
+          id: 10,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-12-03T10:00:00Z",
+          completed_at: "2026-12-03T11:00:00Z",
+        },
+        {
+          id: 11,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-12-03T10:10:00Z",
+          completed_at: "2026-12-03T10:25:00Z",
+        },
+      ],
+    };
+    assert.deepEqual(
+      await getChecksStatus("apache", "beam", "sha-overlap", overlapClient),
+      { completed: true, succeeded: true }
+    );
   });
 
   it("treats an active in_progress rerun with null completed_at as newest", async function () {
@@ -132,6 +159,16 @@ describe("checks", function () {
     assert.equal(shouldExcludeCheck({ name: "PR Signal" }), true);
     assert.equal(shouldExcludeCheck({ name: "signal" }), true);
     assert.equal(shouldExcludeCheck({ name: "label" }), true);
+    assert.equal(
+      shouldExcludeCheck({ name: "IO_Iceberg_Performance_Tests" }),
+      true
+    );
+    assert.equal(
+      shouldExcludeCheck({
+        name: "PreCommit Integration and Load Test Framework",
+      }),
+      false
+    );
     assert.equal(shouldExcludeCheck({ name: "PreCommit RAT" }), false);
     assert.equal(shouldExcludeCheck({ name: "PreCommit Python" }), false);
   });
@@ -292,6 +329,51 @@ describe("checks", function () {
       errorClient
     );
     assert.deepEqual(errorResult.retriedRunIds, []);
+
+    // If reRunWorkflowFailedJobs fails for one run, continue retrying other failed runs.
+    const partialRetried: number[] = [];
+    const partialErrorClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            if (run_id === 701) {
+              throw new Error("HTTP 403");
+            }
+            partialRetried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 701,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 702,
+          workflow_id: 2,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+    const partialState: { autoRetriedRuns: { [key: string]: number } } = {
+      autoRetriedRuns: {},
+    };
+    const partialResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-partial",
+      partialState,
+      partialErrorClient
+    );
+    assert.deepEqual(partialResult.retriedRunIds, [702]);
+    assert.deepEqual(partialRetried, [702]);
+    assert.deepEqual(partialState.autoRetriedRuns, { "sha-partial:702": 1 });
   });
 });
 
