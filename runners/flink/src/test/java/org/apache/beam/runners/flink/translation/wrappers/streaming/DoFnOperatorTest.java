@@ -23,8 +23,10 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.collection.IsIterableContainingInOrder.contains;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
@@ -32,6 +34,11 @@ import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.type.TypeFactory;
 import com.fasterxml.jackson.databind.util.LRUMap;
+import com.google.common.base.Function;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -54,12 +61,18 @@ import org.apache.beam.runners.flink.FlinkPipelineOptions;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.runners.flink.metrics.FlinkMetricContainer;
 import org.apache.beam.runners.flink.translation.types.CoderTypeSerializer;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.state.FlinkStateInternals;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
+import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
+import org.apache.beam.sdk.state.MapState;
+import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.TimeDomain;
@@ -90,15 +103,18 @@ import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Function;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
+import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeutils.base.BooleanSerializer;
 import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.typeutils.ValueTypeInfo;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.StateBackendOptions;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
+import org.apache.flink.runtime.state.StateBackend;
+import org.apache.flink.runtime.state.StateBackendLoader;
+import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
+import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
@@ -2324,6 +2340,438 @@ public class DoFnOperatorTest {
     testHarness.close();
   }
 
+  /**
+   * Ensures that the output watermark does not pass the output timestamp of an event-time timer
+   * which has fired but is still buffered because of {@code @RequiresStableInput}.
+   *
+   * <p>Uses bundles with several elements and lets elements arrive between checkpoints, so that the
+   * stable-input buffer holds data elements and a fired timer at the same time. A single key is
+   * used on purpose: this test is about the watermark hold only.
+   */
+  @Test
+  public void testExactlyOnceBufferingOutputWatermarkHoldsForBufferedTimers() throws Exception {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(true);
+    // Large enough that bundles are finished by time or by checkpoints, not by element count.
+    options.setMaxBundleSize(10L);
+    options.setMaxBundleTimeMills(1000L);
+    // Only needs to be positive for @RequiresStableInput. The test harness does not trigger
+    // checkpoints by itself; they are triggered manually via snapshot() and
+    // notifyCheckpointComplete() below.
+    options.setCheckpointingInterval(100L);
+    options.setCheckpointingMode("EXACTLY_ONCE");
+    options.setNumConcurrentCheckpoints(1);
+
+    TupleTag<KV<String, String>> outputTag = new TupleTag<>("main-output");
+
+    StringUtf8Coder keyCoder = StringUtf8Coder.of();
+    KvToFlinkKeyKeySelector<String, String> keySelector = new KvToFlinkKeyKeySelector<>(keyCoder);
+    KvCoder<String, String> kvCoder = KvCoder.of(keyCoder, StringUtf8Coder.of());
+    WindowedValues.FullWindowedValueCoder<KV<String, String>> windowedValueCoder =
+        WindowedValues.getFullCoder(kvCoder, GlobalWindow.Coder.INSTANCE);
+
+    final String timerId = "timer";
+    final Instant timerTimestamp = new Instant(50);
+    DoFn<KV<String, String>, KV<String, String>> doFn =
+        new DoFn<KV<String, String>, KV<String, String>>() {
+          @TimerId(timerId)
+          private final TimerSpec timerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+          @ProcessElement
+          // Use RequiresStableInput to force buffering elements and fired timers
+          @RequiresStableInput
+          public void processElement(
+              @Element KV<String, String> element,
+              @Timestamp Instant timestamp,
+              OutputReceiver<KV<String, String>> out,
+              @TimerId(timerId) Timer timer) {
+            out.output(element);
+            // Only elements before the timer timestamp (re)set the per-key timer.
+            if (timestamp.isBefore(timerTimestamp)) {
+              timer.set(timerTimestamp);
+            }
+          }
+
+          @OnTimer(timerId)
+          public void onTimer(@Key String key, OutputReceiver<KV<String, String>> out) {
+            out.output(KV.of(key, "timer"));
+          }
+        };
+
+    DoFnOperator.MultiOutputOutputManagerFactory<KV<String, String>> outputManagerFactory =
+        new DoFnOperator.MultiOutputOutputManagerFactory<>(
+            outputTag, windowedValueCoder, new SerializablePipelineOptions(options));
+
+    DoFnOperator<KV<String, String>, KV<String, String>, KV<String, String>> doFnOperator =
+        new DoFnOperator<>(
+            doFn,
+            "stepName",
+            windowedValueCoder,
+            Collections.emptyMap(),
+            outputTag,
+            Collections.emptyList(),
+            outputManagerFactory,
+            WindowingStrategy.globalDefault(),
+            new HashMap<>(), /* side-input mapping */
+            Collections.emptyList(), /* side inputs */
+            options,
+            keyCoder,
+            keySelector,
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+
+    OneInputStreamOperatorTestHarness<
+            WindowedValue<KV<String, String>>, WindowedValue<KV<String, String>>>
+        testHarness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                doFnOperator, keySelector, keySelector.getProducedType());
+
+    testHarness.open();
+
+    // Stage 1: several elements in one bundle, buffered until checkpoint 1 completes.
+    testHarness.processElement(kvRecord("a", 10));
+    testHarness.processElement(kvRecord("b", 15));
+    testHarness.processElement(kvRecord("c", 20));
+    testHarness.processWatermark(new Watermark(30));
+    assertThat(
+        "Elements are buffered; nothing may be emitted yet",
+        testHarness.getOutput(),
+        emptyIterable());
+
+    testHarness.snapshot(1L, 0L);
+
+    // Stage 2: elements arriving between checkpoint 1 and checkpoint 2 go to a new buffer.
+    testHarness.processElement(kvRecord("d", 35));
+    testHarness.processElement(kvRecord("e", 40));
+
+    // Releases a, b, c, which set the event-time timer @50. d@35 is still buffered.
+    doFnOperator.notifyCheckpointComplete(1L);
+    testHarness.processWatermark(new Watermark(45));
+    // Finish the bundle by time, which then advances the output watermark.
+    testHarness.setProcessingTime(10_000L);
+    assertThat(
+        "Buffered element d@35 must hold the output watermark",
+        doFnOperator.getCurrentOutputWatermark(),
+        is(35L));
+    assertWatermarksHeldAndNoLateOutput(testHarness.getOutput(), timerTimestamp.getMillis());
+
+    // Releases d and e. Only the pending timer @50 holds the output watermark now.
+    testHarness.snapshot(2L, 0L);
+    doFnOperator.notifyCheckpointComplete(2L);
+    assertThat(
+        "Input watermark 45 is below the pending timer @50",
+        doFnOperator.getCurrentOutputWatermark(),
+        is(45L));
+    assertWatermarksHeldAndNoLateOutput(testHarness.getOutput(), timerTimestamp.getMillis());
+
+    // Stage 3: new elements and the fired timer end up in the same buffer and the same bundle.
+    testHarness.processElement(kvRecord("f", 60));
+    testHarness.processElement(kvRecord("g", 70));
+    // The effective input watermark is 60 (held by buffered f@60), which fires the timer @50.
+    // The fired timer is buffered until the next checkpoint completes.
+    testHarness.processWatermark(new Watermark(100));
+    testHarness.setProcessingTime(20_000L);
+    assertThat(
+        "The fired timer @50 is still buffered; output watermark must be held at 50",
+        doFnOperator.getCurrentOutputWatermark(),
+        is(timerTimestamp.getMillis()));
+    assertWatermarksHeldAndNoLateOutput(testHarness.getOutput(), timerTimestamp.getMillis());
+
+    testHarness.snapshot(3L, 0L);
+    doFnOperator.notifyCheckpointComplete(3L);
+    assertThat(
+        "All buffered data has been processed; output watermark must advance to input watermark",
+        doFnOperator.getCurrentOutputWatermark(),
+        is(100L));
+    assertWatermarksHeldAndNoLateOutput(testHarness.getOutput(), Long.MAX_VALUE);
+
+    List<Long> watermarks = new ArrayList<>();
+    List<WindowedValue<KV<String, String>>> records = new ArrayList<>();
+    for (Object record : testHarness.getOutput()) {
+      if (record instanceof Watermark) {
+        watermarks.add(((Watermark) record).getTimestamp());
+      } else {
+        @SuppressWarnings("unchecked")
+        WindowedValue<KV<String, String>> value =
+            ((StreamRecord<WindowedValue<KV<String, String>>>) record).getValue();
+        records.add(value);
+      }
+    }
+    assertThat(watermarks, contains(35L, 45L, 50L, 100L));
+    assertThat(
+        records,
+        containsInAnyOrder(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "a"), new Instant(10)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "b"), new Instant(15)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "c"), new Instant(20)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "d"), new Instant(35)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "e"), new Instant(40)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "f"), new Instant(60)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "g"), new Instant(70)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("key", "timer"), timerTimestamp)));
+
+    testHarness.close();
+  }
+
+  private static StreamRecord<WindowedValue<KV<String, String>>> kvRecord(
+      String value, long timestamp) {
+    return new StreamRecord<>(
+        WindowedValues.timestampedValueInGlobalWindow(KV.of("key", value), new Instant(timestamp)));
+  }
+
+  /**
+   * Asserts that no emitted watermark exceeds {@code maxWatermark} and that no record was emitted
+   * with a timestamp behind a previously emitted watermark.
+   */
+  private static void assertWatermarksHeldAndNoLateOutput(
+      Iterable<Object> output, long maxWatermark) {
+    long lastWatermark = Long.MIN_VALUE;
+    for (Object record : output) {
+      if (record instanceof Watermark) {
+        lastWatermark = ((Watermark) record).getTimestamp();
+        assertThat(
+            "Watermark " + record + " passed a held timestamp in " + output,
+            lastWatermark,
+            lessThanOrEqualTo(maxWatermark));
+      } else {
+        long timestamp =
+            ((WindowedValue<?>) ((StreamRecord<?>) record).getValue()).getTimestamp().getMillis();
+        assertThat(
+            "Record " + record + " is behind an earlier watermark in " + output,
+            timestamp,
+            greaterThanOrEqualTo(lastWatermark));
+      }
+    }
+  }
+
+  /**
+   * Ensures that elements buffered because of {@code @RequiresStableInput} are replayed under the
+   * key they were buffered for, also when several keys share a key group (heap state backend). See
+   * https://github.com/apache/beam/issues/41512.
+   */
+  @Test
+  public void testExactlyOnceBufferingKeepsKeyContextForKeysInSameKeyGroup() throws Exception {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(true);
+    options.setCheckpointingInterval(100L);
+    options.setCheckpointingMode("EXACTLY_ONCE");
+
+    TupleTag<KV<String, String>> outputTag = new TupleTag<>("main-output");
+
+    StringUtf8Coder keyCoder = StringUtf8Coder.of();
+    KvToFlinkKeyKeySelector<String, String> keySelector = new KvToFlinkKeyKeySelector<>(keyCoder);
+    KvCoder<String, String> kvCoder = KvCoder.of(keyCoder, StringUtf8Coder.of());
+    WindowedValues.FullWindowedValueCoder<KV<String, String>> windowedValueCoder =
+        WindowedValues.getFullCoder(kvCoder, GlobalWindow.Coder.INSTANCE);
+
+    final String timerId = "timer";
+    final Instant timerTimestamp = new Instant(50);
+    DoFn<KV<String, String>, KV<String, String>> doFn =
+        new DoFn<KV<String, String>, KV<String, String>>() {
+          @TimerId(timerId)
+          private final TimerSpec timerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+          @ProcessElement
+          // Use RequiresStableInput to force buffering elements and fired timers
+          @RequiresStableInput
+          public void processElement(
+              @Element KV<String, String> element,
+              OutputReceiver<KV<String, String>> out,
+              @TimerId(timerId) Timer timer) {
+            out.output(element);
+            // Registered for the current key of the keyed state backend.
+            timer.set(timerTimestamp);
+          }
+
+          @OnTimer(timerId)
+          public void onTimer(@Key String key, OutputReceiver<KV<String, String>> out) {
+            out.output(KV.of(key, "timer"));
+          }
+        };
+
+    DoFnOperator<KV<String, String>, KV<String, String>, KV<String, String>> doFnOperator =
+        new DoFnOperator<>(
+            doFn,
+            "stepName",
+            windowedValueCoder,
+            Collections.emptyMap(),
+            outputTag,
+            Collections.emptyList(),
+            new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                outputTag, windowedValueCoder, new SerializablePipelineOptions(options)),
+            WindowingStrategy.globalDefault(),
+            new HashMap<>(), /* side-input mapping */
+            Collections.emptyList(), /* side inputs */
+            options,
+            keyCoder,
+            keySelector,
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+
+    // maxParallelism 1: there is only one key group, so both keys are in the same key group.
+    OneInputStreamOperatorTestHarness<
+            WindowedValue<KV<String, String>>, WindowedValue<KV<String, String>>>
+        testHarness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                doFnOperator, keySelector, keySelector.getProducedType(), 1, 1, 0);
+
+    testHarness.open();
+
+    testHarness.processElement(
+        new StreamRecord<>(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k1", "a"), new Instant(10))));
+    testHarness.processElement(
+        new StreamRecord<>(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k2", "b"), new Instant(10))));
+
+    // Replays both buffered elements; each must set the timer for its own key.
+    testHarness.snapshot(1L, 0L);
+    doFnOperator.notifyCheckpointComplete(1L);
+
+    // Fires both timers, which are buffered until the next checkpoint completes.
+    testHarness.processWatermark(new Watermark(100));
+    testHarness.snapshot(2L, 0L);
+    doFnOperator.notifyCheckpointComplete(2L);
+
+    assertThat(
+        stripStreamRecordFromWindowedValue(testHarness.getOutput()),
+        containsInAnyOrder(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k1", "a"), new Instant(10)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k2", "b"), new Instant(10)),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k1", "timer"), timerTimestamp),
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k2", "timer"), timerTimestamp)));
+
+    testHarness.close();
+  }
+
+  /**
+   * Ensures that a timer buffered because of {@code @RequiresStableInput} keeps its key when the
+   * state backend serializes it (RocksDB). See https://github.com/apache/beam/issues/41513.
+   */
+  @Test
+  public void testExactlyOnceBufferingKeepsTimerKeyWithRocksDb() throws Exception {
+    testExactlyOnceBufferingKeepsTimerKey(true, false);
+  }
+
+  /**
+   * Ensures that a timer buffered because of {@code @RequiresStableInput} keeps its key when it is
+   * replayed after a restore (heap state backend). See https://github.com/apache/beam/issues/41513.
+   */
+  @Test
+  public void testExactlyOnceBufferingKeepsTimerKeyAfterRestore() throws Exception {
+    testExactlyOnceBufferingKeepsTimerKey(false, true);
+  }
+
+  private void testExactlyOnceBufferingKeepsTimerKey(boolean useRocksDb, boolean restore)
+      throws Exception {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(true);
+    options.setCheckpointingInterval(100L);
+    options.setCheckpointingMode("EXACTLY_ONCE");
+
+    TupleTag<KV<String, String>> outputTag = new TupleTag<>("main-output");
+
+    StringUtf8Coder keyCoder = StringUtf8Coder.of();
+    KvToFlinkKeyKeySelector<String, String> keySelector = new KvToFlinkKeyKeySelector<>(keyCoder);
+    KvCoder<String, String> kvCoder = KvCoder.of(keyCoder, StringUtf8Coder.of());
+    WindowedValues.FullWindowedValueCoder<KV<String, String>> windowedValueCoder =
+        WindowedValues.getFullCoder(kvCoder, GlobalWindow.Coder.INSTANCE);
+
+    final String timerId = "timer";
+    final Instant timerTimestamp = new Instant(50);
+    DoFn<KV<String, String>, KV<String, String>> doFn =
+        new DoFn<KV<String, String>, KV<String, String>>() {
+          @TimerId(timerId)
+          private final TimerSpec timerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+          @ProcessElement
+          // Use RequiresStableInput to force buffering elements and fired timers
+          @RequiresStableInput
+          public void processElement(@TimerId(timerId) Timer timer) {
+            timer.set(timerTimestamp);
+          }
+
+          @OnTimer(timerId)
+          public void onTimer(@Key String key, OutputReceiver<KV<String, String>> out) {
+            out.output(KV.of(key, "timer"));
+          }
+        };
+
+    Supplier<DoFnOperator<KV<String, String>, KV<String, String>, KV<String, String>>>
+        doFnOperatorSupplier =
+            () ->
+                new DoFnOperator<>(
+                    doFn,
+                    "stepName",
+                    windowedValueCoder,
+                    Collections.emptyMap(),
+                    outputTag,
+                    Collections.emptyList(),
+                    new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                        outputTag, windowedValueCoder, new SerializablePipelineOptions(options)),
+                    WindowingStrategy.globalDefault(),
+                    new HashMap<>(), /* side-input mapping */
+                    Collections.emptyList(), /* side inputs */
+                    options,
+                    keyCoder,
+                    keySelector,
+                    DoFnSchemaInformation.create(),
+                    Collections.emptyMap());
+
+    DoFnOperator<KV<String, String>, KV<String, String>, KV<String, String>> doFnOperator =
+        doFnOperatorSupplier.get();
+    OneInputStreamOperatorTestHarness<
+            WindowedValue<KV<String, String>>, WindowedValue<KV<String, String>>>
+        testHarness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                doFnOperator, keySelector, keySelector.getProducedType());
+    if (useRocksDb) {
+      testHarness.setStateBackend(newRocksDbStateBackend());
+    }
+    testHarness.open();
+
+    testHarness.processElement(
+        new StreamRecord<>(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k1", "a"), new Instant(10))));
+    // Replays the buffered element, which sets the timer.
+    testHarness.snapshot(1L, 0L);
+    doFnOperator.notifyCheckpointComplete(1L);
+    // Fires the timer, which is buffered until checkpoint 2 completes.
+    testHarness.processWatermark(new Watermark(100));
+    OperatorSubtaskState backup = testHarness.snapshot(2L, 0L);
+
+    if (restore) {
+      // Like a failure: the old operator is not closed; a new one is restored from the snapshot.
+      doFnOperator = doFnOperatorSupplier.get();
+      testHarness =
+          new KeyedOneInputStreamOperatorTestHarness<>(
+              doFnOperator, keySelector, keySelector.getProducedType());
+      if (useRocksDb) {
+        testHarness.setStateBackend(newRocksDbStateBackend());
+      }
+      testHarness.initializeState(backup);
+      testHarness.open();
+    }
+
+    // Replays the buffered timer.
+    doFnOperator.notifyCheckpointComplete(2L);
+
+    assertThat(
+        stripStreamRecordFromWindowedValue(testHarness.getOutput()),
+        contains(
+            WindowedValues.timestampedValueInGlobalWindow(KV.of("k1", "timer"), timerTimestamp)));
+
+    testHarness.close();
+  }
+
+  /** Creates the RocksDB state backend by name, which works for Flink 1.x and 2.x alike. */
+  private static StateBackend newRocksDbStateBackend() throws Exception {
+    return StateBackendLoader.loadStateBackendFromConfig(
+        new Configuration().set(StateBackendOptions.STATE_BACKEND, "rocksdb"),
+        DoFnOperatorTest.class.getClassLoader(),
+        null);
+  }
+
   @Test(expected = IllegalStateException.class)
   public void testFailOnRequiresStableInputAndDisabledCheckpointing() {
     TupleTag<KV<String, String>> outputTag = new TupleTag<>("main-output");
@@ -2462,6 +2910,360 @@ public class DoFnOperatorTest {
     testHarness.open();
     testHarness.close();
     assertThat(typeCache.size(), is(0));
+  }
+
+  @Test
+  public void testMapAndSetStateStructuralKeysAcrossSnapshotRestore() throws Exception {
+    DoFn<KV<String, KV<byte[], Integer>>, String> fn =
+        new DoFn<KV<String, KV<byte[], Integer>>, String>() {
+          @StateId("map")
+          private final StateSpec<MapState<byte[], Integer>> mapSpec =
+              StateSpecs.map(ByteArrayCoder.of(), VarIntCoder.of());
+
+          @StateId("set")
+          private final StateSpec<SetState<byte[]>> setSpec = StateSpecs.set(ByteArrayCoder.of());
+
+          @ProcessElement
+          public void processElement(
+              @Element KV<String, KV<byte[], Integer>> element,
+              @StateId("map") MapState<byte[], Integer> mapState,
+              @StateId("set") SetState<byte[]> setState,
+              OutputReceiver<String> out) {
+            byte[] itemKey = element.getValue().getKey();
+            int delta = element.getValue().getValue();
+            Integer prev = mapState.get(itemKey).read();
+            int next = (prev == null ? 0 : prev) + delta;
+            mapState.put(itemKey, next);
+            boolean added = Boolean.TRUE.equals(setState.addIfAbsent(itemKey).read());
+            out.output(Arrays.toString(itemKey) + ":" + next + ":" + added);
+          }
+        };
+
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(true);
+    Coder<WindowedValue<KV<String, KV<byte[], Integer>>>> inputCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(StringUtf8Coder.of(), KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())),
+            GlobalWindow.Coder.INSTANCE);
+    Coder<WindowedValue<String>> outputCoder =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE);
+    TupleTag<String> outputTag = new TupleTag<>("main-output");
+    KvToFlinkKeyKeySelector<String, KV<byte[], Integer>> keySelector =
+        new KvToFlinkKeyKeySelector<>(StringUtf8Coder.of());
+
+    Supplier<DoFnOperator<KV<String, KV<byte[], Integer>>, KV<String, KV<byte[], Integer>>, String>>
+        operatorFactory =
+            () ->
+                new DoFnOperator<>(
+                    fn,
+                    "stepName",
+                    inputCoder,
+                    Collections.emptyMap(),
+                    outputTag,
+                    Collections.emptyList(),
+                    new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                        outputTag, outputCoder, new SerializablePipelineOptions(options)),
+                    WindowingStrategy.globalDefault(),
+                    new HashMap<>(),
+                    Collections.emptyList(),
+                    options,
+                    StringUtf8Coder.of(),
+                    keySelector,
+                    DoFnSchemaInformation.create(),
+                    Collections.emptyMap());
+
+    OperatorSubtaskState snapshot;
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<byte[], Integer>>>, WindowedValue<String>>
+        harness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                operatorFactory.get(), keySelector, ValueTypeInfo.of(FlinkKey.class))) {
+      harness.open();
+      harness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("k", KV.of(new byte[] {1, 2}, 10)))));
+      harness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("k", KV.of(new byte[] {1, 2}, 5)))));
+
+      assertThat(
+          stripStreamRecordFromWindowedValue(harness.getOutput()),
+          contains(
+              WindowedValues.valueInGlobalWindow("[1, 2]:10:true"),
+              WindowedValues.valueInGlobalWindow("[1, 2]:15:false")));
+
+      snapshot = harness.snapshot(1L, 1L);
+    }
+
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<byte[], Integer>>>, WindowedValue<String>>
+        restored =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                operatorFactory.get(), keySelector, ValueTypeInfo.of(FlinkKey.class))) {
+      restored.initializeState(snapshot);
+      restored.open();
+      restored.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("k", KV.of(new byte[] {1, 2}, 7)))));
+
+      assertThat(
+          stripStreamRecordFromWindowedValue(restored.getOutput()),
+          contains(WindowedValues.valueInGlobalWindow("[1, 2]:22:false")));
+    }
+  }
+
+  private static final class LegacyRawKeyStateWriterOperator
+      extends AbstractStreamOperator<WindowedValue<String>>
+      implements OneInputStreamOperator<
+          WindowedValue<KV<String, KV<String, Integer>>>, WindowedValue<String>> {
+    private final MapStateDescriptor<String, Integer> mapDesc =
+        new MapStateDescriptor<>(
+            "legacy-map",
+            new CoderTypeSerializer<>(SerializableCoder.of(String.class), false),
+            new CoderTypeSerializer<>(VarIntCoder.of(), false));
+    private final MapStateDescriptor<byte[], Boolean> setDesc =
+        new MapStateDescriptor<>(
+            "legacy-set",
+            new CoderTypeSerializer<>(ByteArrayCoder.of(), false),
+            BooleanSerializer.INSTANCE);
+    private final MapStateDescriptor<String, Integer> nullableMapDesc =
+        new MapStateDescriptor<>(
+            "legacy-nullable-map",
+            new CoderTypeSerializer<>(NullableCoder.of(StringUtf8Coder.of()), false),
+            new CoderTypeSerializer<>(VarIntCoder.of(), false));
+    private final FlinkStateInternals.FlinkStateNamespaceKeySerializer namespaceSerializer =
+        new FlinkStateInternals.FlinkStateNamespaceKeySerializer(GlobalWindow.Coder.INSTANCE);
+    private final StateNamespace globalWindowNs =
+        StateNamespaces.window(GlobalWindow.Coder.INSTANCE, GlobalWindow.INSTANCE);
+
+    @Override
+    public void processElement(StreamRecord<WindowedValue<KV<String, KV<String, Integer>>>> element)
+        throws Exception {
+      KV<String, Integer> entry = element.getValue().getValue().getValue();
+      getKeyedStateBackend()
+          .getPartitionedState(globalWindowNs, namespaceSerializer, mapDesc)
+          .put(entry.getKey(), entry.getValue());
+      getKeyedStateBackend()
+          .getPartitionedState(globalWindowNs, namespaceSerializer, setDesc)
+          .put(new byte[] {1, 2}, true);
+      // Put a raw null key (lands in HashMap bucket 0) alongside a non-null key.
+      org.apache.flink.api.common.state.MapState<String, Integer> nullableMap =
+          getKeyedStateBackend()
+              .getPartitionedState(globalWindowNs, namespaceSerializer, nullableMapDesc);
+      nullableMap.put(null, 100);
+      nullableMap.put(entry.getKey(), entry.getValue());
+    }
+  }
+
+  @Test
+  public void testRestorePreStructuralKeySnapshot() throws Exception {
+    DoFn<KV<String, KV<String, Integer>>, String> fn =
+        new DoFn<KV<String, KV<String, Integer>>, String>() {
+          @StateId("legacy-map")
+          private final StateSpec<MapState<String, Integer>> mapSpec =
+              StateSpecs.map(SerializableCoder.of(String.class), VarIntCoder.of());
+
+          @StateId("legacy-set")
+          private final StateSpec<SetState<byte[]>> setSpec = StateSpecs.set(ByteArrayCoder.of());
+
+          @StateId("legacy-nullable-map")
+          private final StateSpec<MapState<String, Integer>> nullableMapSpec =
+              StateSpecs.map(NullableCoder.of(StringUtf8Coder.of()), VarIntCoder.of());
+
+          @ProcessElement
+          public void processElement(
+              @Element KV<String, KV<String, Integer>> element,
+              @StateId("legacy-map") MapState<String, Integer> mapState,
+              @StateId("legacy-set") SetState<byte[]> setState,
+              @StateId("legacy-nullable-map") MapState<String, Integer> nullableMapState,
+              OutputReceiver<String> out) {
+            String itemKey = element.getValue().getKey();
+            int delta = element.getValue().getValue();
+            Integer prev = mapState.get(itemKey).read();
+            int next = (prev == null ? 0 : prev) + delta;
+            mapState.put(itemKey, next);
+            boolean added = Boolean.TRUE.equals(setState.addIfAbsent(new byte[] {1, 2}).read());
+            Integer prevNull = nullableMapState.get(null).read();
+            int nextNull = (prevNull == null ? 0 : prevNull) + delta;
+            nullableMapState.put(null, nextNull);
+            out.output(
+                element.getKey() + ":" + itemKey + ":" + next + ":" + added + ":null=" + nextNull);
+          }
+        };
+
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(true);
+    Coder<WindowedValue<KV<String, KV<String, Integer>>>> inputCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(
+                StringUtf8Coder.of(),
+                KvCoder.of(SerializableCoder.of(String.class), VarIntCoder.of())),
+            GlobalWindow.Coder.INSTANCE);
+    Coder<WindowedValue<String>> outputCoder =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE);
+    TupleTag<String> outputTag = new TupleTag<>("main-output");
+    KvToFlinkKeyKeySelector<String, KV<String, Integer>> keySelector =
+        new KvToFlinkKeyKeySelector<>(StringUtf8Coder.of());
+
+    Supplier<DoFnOperator<KV<String, KV<String, Integer>>, KV<String, KV<String, Integer>>, String>>
+        operatorFactory =
+            () ->
+                new DoFnOperator<>(
+                    fn,
+                    "stepName",
+                    inputCoder,
+                    Collections.emptyMap(),
+                    outputTag,
+                    Collections.emptyList(),
+                    new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                        outputTag, outputCoder, new SerializablePipelineOptions(options)),
+                    WindowingStrategy.globalDefault(),
+                    new HashMap<>(),
+                    Collections.emptyList(),
+                    options,
+                    StringUtf8Coder.of(),
+                    keySelector,
+                    DoFnSchemaInformation.create(),
+                    Collections.emptyMap());
+
+    // 1. Write a pre-PR snapshot using raw CoderTypeSerializer(keyCoder).
+    OperatorSubtaskState legacySnapshot;
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<String, Integer>>>, WindowedValue<String>>
+        legacyHarness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                new LegacyRawKeyStateWriterOperator(),
+                keySelector,
+                ValueTypeInfo.of(FlinkKey.class))) {
+      legacyHarness.open();
+      legacyHarness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("touched", KV.of("k1", 10)))));
+      legacyHarness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("untouched", KV.of("k2", 20)))));
+      legacySnapshot = legacyHarness.snapshot(1L, 1L);
+    }
+
+    // 2. Restore into DoFnOperator (runs EarlyBinder migration), update "touched", and snapshot.
+    OperatorSubtaskState upgradedSnapshot;
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<String, Integer>>>, WindowedValue<String>>
+        upgraded =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                operatorFactory.get(), keySelector, ValueTypeInfo.of(FlinkKey.class))) {
+      upgraded.initializeState(legacySnapshot);
+      upgraded.open();
+      upgraded.processElement(
+          new StreamRecord<>(WindowedValues.valueInGlobalWindow(KV.of("touched", KV.of("k1", 5)))));
+
+      assertThat(
+          stripStreamRecordFromWindowedValue(upgraded.getOutput()),
+          contains(WindowedValues.valueInGlobalWindow("touched:k1:15:false:null=105")));
+
+      upgradedSnapshot = upgraded.snapshot(2L, 2L);
+    }
+
+    // 3. Restore the upgraded snapshot and verify both "touched" and "untouched" keys.
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<String, Integer>>>, WindowedValue<String>>
+        restored =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                operatorFactory.get(), keySelector, ValueTypeInfo.of(FlinkKey.class))) {
+      restored.initializeState(upgradedSnapshot);
+      restored.open();
+      restored.processElement(
+          new StreamRecord<>(WindowedValues.valueInGlobalWindow(KV.of("touched", KV.of("k1", 7)))));
+      restored.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("untouched", KV.of("k2", 5)))));
+
+      assertThat(
+          stripStreamRecordFromWindowedValue(restored.getOutput()),
+          contains(
+              WindowedValues.valueInGlobalWindow("touched:k1:22:false:null=112"),
+              WindowedValues.valueInGlobalWindow("untouched:k2:25:false:null=105")));
+    }
+  }
+
+  @Test
+  public void testMapAndSetStateStructuralKeysInBatchMode() throws Exception {
+    DoFn<KV<String, KV<byte[], Integer>>, String> fn =
+        new DoFn<KV<String, KV<byte[], Integer>>, String>() {
+          @StateId("map")
+          private final StateSpec<MapState<byte[], Integer>> mapSpec =
+              StateSpecs.map(ByteArrayCoder.of(), VarIntCoder.of());
+
+          @StateId("set")
+          private final StateSpec<SetState<byte[]>> setSpec = StateSpecs.set(ByteArrayCoder.of());
+
+          @ProcessElement
+          public void processElement(
+              @Element KV<String, KV<byte[], Integer>> element,
+              @StateId("map") MapState<byte[], Integer> mapState,
+              @StateId("set") SetState<byte[]> setState,
+              OutputReceiver<String> out) {
+            byte[] itemKey = element.getValue().getKey();
+            int delta = element.getValue().getValue();
+            Integer prev = mapState.get(itemKey).read();
+            int next = (prev == null ? 0 : prev) + delta;
+            mapState.put(itemKey, next);
+            boolean added = Boolean.TRUE.equals(setState.addIfAbsent(itemKey).read());
+            out.output(Arrays.toString(itemKey) + ":" + next + ":" + added);
+          }
+        };
+
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setStreaming(false);
+    Coder<WindowedValue<KV<String, KV<byte[], Integer>>>> inputCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(StringUtf8Coder.of(), KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())),
+            GlobalWindow.Coder.INSTANCE);
+    Coder<WindowedValue<String>> outputCoder =
+        WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE);
+    TupleTag<String> outputTag = new TupleTag<>("main-output");
+    KvToFlinkKeyKeySelector<String, KV<byte[], Integer>> keySelector =
+        new KvToFlinkKeyKeySelector<>(StringUtf8Coder.of());
+
+    DoFnOperator<KV<String, KV<byte[], Integer>>, KV<String, KV<byte[], Integer>>, String>
+        operator =
+            new DoFnOperator<>(
+                fn,
+                "stepName",
+                inputCoder,
+                Collections.emptyMap(),
+                outputTag,
+                Collections.emptyList(),
+                new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                    outputTag, outputCoder, new SerializablePipelineOptions(options)),
+                WindowingStrategy.globalDefault(),
+                new HashMap<>(),
+                Collections.emptyList(),
+                options,
+                StringUtf8Coder.of(),
+                keySelector,
+                DoFnSchemaInformation.create(),
+                Collections.emptyMap());
+
+    try (KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey, WindowedValue<KV<String, KV<byte[], Integer>>>, WindowedValue<String>>
+        harness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                operator, keySelector, ValueTypeInfo.of(FlinkKey.class))) {
+      harness.open();
+      harness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("k", KV.of(new byte[] {1, 2}, 10)))));
+      harness.processElement(
+          new StreamRecord<>(
+              WindowedValues.valueInGlobalWindow(KV.of("k", KV.of(new byte[] {1, 2}, 5)))));
+
+      assertThat(
+          stripStreamRecordFromWindowedValue(harness.getOutput()),
+          contains(
+              WindowedValues.valueInGlobalWindow("[1, 2]:10:true"),
+              WindowedValues.valueInGlobalWindow("[1, 2]:15:false")));
+    }
   }
 
   private static DoFnOperator<String, String, String> getOperatorForCleanupInspection() {

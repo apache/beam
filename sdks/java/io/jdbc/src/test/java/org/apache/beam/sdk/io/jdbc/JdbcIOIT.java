@@ -17,12 +17,13 @@
  */
 package org.apache.beam.sdk.io.jdbc;
 
+import static com.google.common.base.MoreObjects.firstNonNull;
 import static org.apache.beam.sdk.io.common.DatabaseTestHelper.assertRowCount;
 import static org.apache.beam.sdk.io.common.DatabaseTestHelper.getTestDataToWrite;
 import static org.apache.beam.sdk.io.common.IOITHelper.readIOTestPipelineOptions;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.firstNonNull;
 import static org.junit.Assert.assertNotEquals;
 
+import com.google.common.collect.Lists;
 import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.List;
@@ -61,7 +62,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.BeforeClass;
@@ -271,7 +271,11 @@ public class JdbcIOIT {
   @Test
   public void testWriteWithAutosharding() throws Exception {
     String firstTableName = DatabaseTestHelper.getTestTableName("JDBCIT_AUTOSHARD");
-    DatabaseTestHelper.createTable(dataSource, firstTableName);
+    // JdbcIO may replay committed writes when a bundle is retried.
+    DatabaseTestHelper.createTable(
+        dataSource,
+        firstTableName,
+        Lists.newArrayList(KV.of("id", "INT PRIMARY KEY"), KV.of("name", "VARCHAR(500)")));
     try {
       PCollection<TestRow> dataCollection =
           pipelineWrite.apply(
@@ -282,7 +286,10 @@ public class JdbcIOIT {
           .apply(
               JdbcIO.<TestRow>write()
                   .withDataSourceConfiguration(JdbcIO.DataSourceConfiguration.create(dataSource))
-                  .withStatement(String.format("insert into %s values(?, ?)", firstTableName))
+                  .withStatement(
+                      String.format(
+                          "insert into %s values(?, ?) on conflict (id) do nothing",
+                          firstTableName))
                   .withAutoSharding()
                   .withPreparedStatementSetter(new JdbcTestHelper.PrepareStatementFromTestRow()));
 

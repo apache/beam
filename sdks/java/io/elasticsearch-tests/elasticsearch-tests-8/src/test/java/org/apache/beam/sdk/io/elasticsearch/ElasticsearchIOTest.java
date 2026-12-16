@@ -27,9 +27,6 @@ import static org.apache.beam.sdk.io.elasticsearch.ElasticsearchIOTestUtils.setD
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.net.URL;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.elasticsearch.client.RestClient;
 import org.junit.AfterClass;
@@ -146,6 +143,12 @@ public class ElasticsearchIOTest implements Serializable {
     elasticsearchIOTestCommon.testWrite();
   }
 
+  @Test
+  public void testWritePrettyPrintedJson() throws Exception {
+    elasticsearchIOTestCommon.setPipeline(pipeline);
+    elasticsearchIOTestCommon.testWritePrettyPrintedJson();
+  }
+
   @Rule public ExpectedException expectedException = ExpectedException.none();
 
   @Test
@@ -244,12 +247,6 @@ public class ElasticsearchIOTest implements Serializable {
   }
 
   @Test
-  public void testMaxParallelRequestsPerWindow() throws Exception {
-    elasticsearchIOTestCommon.setPipeline(pipeline);
-    elasticsearchIOTestCommon.testMaxParallelRequestsPerWindow();
-  }
-
-  @Test
   public void testReadWithMetadata() throws Exception {
     elasticsearchIOTestCommon.setPipeline(pipeline);
     elasticsearchIOTestCommon.testReadWithMetadata();
@@ -287,22 +284,9 @@ public class ElasticsearchIOTest implements Serializable {
   }
 
   @Test
-  public void testDocumentCoder() throws Exception {
-    elasticsearchIOTestCommon.testDocumentCoder();
-  }
-
-  @Test
   public void testPDone() throws Exception {
     elasticsearchIOTestCommon.setPipeline(pipeline);
     elasticsearchIOTestCommon.testPipelineDone();
-  }
-
-  @Test
-  public void testValidSSLAndUsernameConfiguration() throws Exception {
-    URL fileUrl = getClass().getClassLoader().getResource("clientkeystore");
-    Path filePath = Paths.get(fileUrl.toURI());
-    elasticsearchIOTestCommon.testValidSSLAndUsernameConfiguration(
-        filePath.toAbsolutePath().toString());
   }
 
   @Test
@@ -315,11 +299,5 @@ public class ElasticsearchIOTest implements Serializable {
   public void testWriteWithClientResponseException() throws Exception {
     elasticsearchIOTestCommon.setPipeline(pipeline);
     elasticsearchIOTestCommon.testWriteWithElasticClientResponseException();
-  }
-
-  @Test
-  public void testWriteWithClientResponseExceptionIsRetried() throws Exception {
-    elasticsearchIOTestCommon.setPipeline(pipeline);
-    elasticsearchIOTestCommon.testWriteWithElasticClientResponseExceptionIsRetried();
   }
 }

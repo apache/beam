@@ -45,7 +45,7 @@ tasks.withType(Test).configureEach {
 }
 
 dependencies {
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation project(":sdks:java:io:hadoop-common")
   implementation library.java.slf4j_api

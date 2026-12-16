@@ -20,10 +20,10 @@ package org.apache.beam.it.jdbc;
 import static org.apache.beam.it.common.utils.ResourceManagerUtils.generatePassword;
 import static org.apache.beam.it.common.utils.ResourceManagerUtils.generateResourceId;
 
+import com.google.common.primitives.Chars;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.regex.Pattern;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Chars;
 
 /** Utilities for {@link JDBCResourceManager} implementations. */
 final class JDBCResourceManagerUtils {

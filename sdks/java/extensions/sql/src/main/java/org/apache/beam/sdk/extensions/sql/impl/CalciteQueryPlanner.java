@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.List;
@@ -72,8 +74,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.tools.RelConver
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.tools.RuleSet;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.tools.ValidationException;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.BuiltInMethod;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -199,7 +199,21 @@ public class CalciteQueryPlanner implements QueryPlanner {
     try {
       SqlNode parsed = planner.parse(sqlStatement);
       TableResolutionUtils.setupCustomTableResolution(connection, parsed);
-      SqlNode validated = planner.validate(parsed);
+      MetadataColumnResolver metadataColumns =
+          new MetadataColumnResolver(
+              new CalciteCatalogReader(
+                  CalciteSchema.from(connection.getRootSchema()),
+                  ImmutableList.of(connection.getCurrentSchemaPlus().getName()),
+                  connection.getTypeFactory(),
+                  connection.config()));
+      metadataColumns.resolve(parsed);
+      SqlNode validated;
+      try {
+        validated = planner.validate(parsed);
+      } catch (ValidationException e) {
+        String hinted = metadataColumns.explain(e);
+        throw hinted == null ? e : new ValidationException(hinted, e);
+      }
       LOG.info("SQL:\n{}", validated);
 
       // root of original logical plan

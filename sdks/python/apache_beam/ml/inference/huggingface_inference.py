@@ -89,6 +89,14 @@ class PipelineTask(str, Enum):
   PipelineTask defines all the tasks supported by the Hugging Face Pipelines
   listed at https://huggingface.co/docs/transformers/main_classes/pipelines.
   Only these tasks can be passed to HuggingFacePipelineModelHandler.
+
+  Note: ``transformers>=5.0`` removed several legacy pipeline tasks (including
+  ``question-answering``, ``summarization``, ``text2text-generation``,
+  ``translation`` / ``translation_XX_to_YY``, and
+  ``visual-question-answering`` / ``vqa``). Those enum members are retained for
+  compatibility with ``transformers<5.0``; on ``transformers>=5.0``, use
+  ``HuggingFaceModelHandlerKeyedTensor`` or ``HuggingFaceModelHandlerTensor``
+  with the corresponding ``AutoModelFor*`` class instead.
   """
   AudioClassification = 'audio-classification'
   AutomaticSpeechRecognition = 'automatic-speech-recognition'
@@ -621,8 +629,12 @@ class HuggingFaceModelHandlerTensor(ModelHandler[Union['tf.Tensor',
 
 def _default_pipeline_inference_fn(
     batch, pipeline, inference_args) -> Iterable[PredictionResult]:
-  predicitons = pipeline(batch, **inference_args)
-  return predicitons
+  predictions = pipeline(batch, **inference_args)
+  # Some Hugging Face pipelines (e.g. QuestionAnsweringPipeline) return a
+  # single dict instead of a list of dicts when given a single-element batch.
+  if isinstance(predictions, dict) and len(batch) == 1:
+    predictions = [predictions]
+  return predictions
 
 
 class HuggingFacePipelineModelHandler(ModelHandler[str,
@@ -776,6 +788,11 @@ class HuggingFacePipelineModelHandler(ModelHandler[str,
       An Iterable of type PredictionResult.
     """
     inference_args = {} if not inference_args else inference_args
+    # Hugging Face pipelines only treat a list as a batch of examples. A tuple,
+    # which is what KeyedModelHandler passes, would be processed as a single
+    # example.
+    if isinstance(batch, tuple):
+      batch = list(batch)
     predictions = self._inference_fn(batch, pipeline, inference_args)
     return utils._convert_to_result(batch, predictions)
 

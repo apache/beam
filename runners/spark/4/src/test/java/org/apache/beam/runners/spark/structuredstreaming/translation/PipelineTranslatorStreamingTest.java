@@ -28,15 +28,21 @@ import org.apache.beam.runners.spark.structuredstreaming.translation.streaming.S
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.io.range.OffsetRange;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.TimerSpec;
 import org.apache.beam.sdk.state.TimerSpecs;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Count;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.AfterWatermark;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
@@ -46,8 +52,7 @@ import org.apache.beam.sdk.transforms.windowing.Sessions;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.sdk.values.PCollectionView;
 import org.joda.time.Duration;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -148,6 +153,28 @@ public class PipelineTranslatorStreamingTest implements Serializable {
             .apply(Count.globally())
             .getPipeline(),
         "Combine.globally() with a default value (use withoutDefaults())"
+      },
+      {
+        unboundedSideInputPipeline("si"),
+        "Side input over an unbounded PCollection (" + StatelessDoFn.class.getName() + ")"
+      },
+      {
+        transitiveUnboundedSideInputPipeline("tsi"),
+        "Side input over an unbounded PCollection (" + PassIntDoFn.class.getName() + ")"
+      },
+      {
+        boundedBeforeUnboundedSideInputPipeline("bsi"),
+        "Side input over an unbounded PCollection (" + PassIntDoFn.class.getName() + ")"
+      },
+      {
+        splittableSideInputPipeline("sdfsi"),
+        "Splittable DoFn (" + BoundedSplittableDoFn.class.getName() + ")"
+      },
+      {
+        kv("hk")
+            .apply(Combine.<String, Integer, Integer>perKey(Sum.ofIntegers()).withHotKeyFanout(2))
+            .getPipeline(),
+        "withHotKeyFanout()"
       }
     };
 
@@ -156,15 +183,75 @@ public class PipelineTranslatorStreamingTest implements Serializable {
     }
   }
 
-  @Test
-  public void rejectsAdditionalOutputs() throws Exception {
-    TupleTag<Integer> main = new TupleTag<Integer>() {};
-    TupleTag<Integer> other = new TupleTag<Integer>() {};
-    assertUnsupported(
-        kv("o")
-            .apply(ParDo.of(new StatelessDoFn()).withOutputTags(main, TupleTagList.of(other)))
-            .getPipeline(),
-        "additional outputs");
+  private Pipeline unboundedSideInputPipeline(String tag) throws Exception {
+    PCollection<KV<String, Integer>> in = kv(tag);
+    PCollectionView<Iterable<KV<String, Integer>>> view = in.apply(View.asIterable());
+    in.apply(ParDo.of(new StatelessDoFn()).withSideInputs(view));
+    return in.getPipeline();
+  }
+
+  private Pipeline transitiveUnboundedSideInputPipeline(String tag) throws Exception {
+    PCollection<KV<String, Integer>> unbounded = kv(tag);
+    PCollectionView<Iterable<KV<String, Integer>>> unboundedView =
+        unbounded.apply(View.asIterable());
+    PCollectionView<Integer> derivedBoundedView =
+        unbounded
+            .getPipeline()
+            .apply(Create.of(1))
+            .apply(ParDo.of(new PassIntDoFn()).withSideInputs(unboundedView))
+            .apply(View.asSingleton());
+    unbounded.apply(ParDo.of(new StatelessDoFn()).withSideInputs(derivedBoundedView));
+    return unbounded.getPipeline();
+  }
+
+  private Pipeline boundedBeforeUnboundedSideInputPipeline(String tag) throws Exception {
+    PCollection<KV<String, Integer>> unbounded = kv(tag);
+    Pipeline p = unbounded.getPipeline();
+    PCollectionView<Integer> boundedView = p.apply(Create.of(1)).apply(View.asSingleton());
+    PCollectionView<Iterable<KV<String, Integer>>> unboundedView =
+        unbounded.apply(View.asIterable());
+    unbounded
+        .apply("ReadBoundedView", ParDo.of(new StatelessDoFn()).withSideInputs(boundedView))
+        .apply("ReadUnboundedView", ParDo.of(new PassIntDoFn()).withSideInputs(unboundedView));
+    return p;
+  }
+
+  private Pipeline splittableSideInputPipeline(String tag) throws Exception {
+    PCollection<KV<String, Integer>> unbounded = kv(tag);
+    PCollectionView<Integer> view =
+        unbounded
+            .getPipeline()
+            .apply(Create.of(1))
+            .apply(ParDo.of(new BoundedSplittableDoFn()))
+            .apply(View.asSingleton());
+    unbounded.apply(ParDo.of(new StatelessDoFn()).withSideInputs(view));
+    return unbounded.getPipeline();
+  }
+
+  private static final class BoundedSplittableDoFn extends DoFn<Integer, Integer> {
+    @ProcessElement
+    public void process(RestrictionTracker<OffsetRange, Long> tracker) {
+      tracker.tryClaim(0L);
+    }
+
+    @GetInitialRestriction
+    public OffsetRange initialRestriction() {
+      return new OffsetRange(0, 1);
+    }
+  }
+
+  private static final class StatelessDoFn extends DoFn<KV<String, Integer>, Integer> {
+    @ProcessElement
+    public void process(@Element KV<String, Integer> element, OutputReceiver<Integer> out) {
+      out.output(element.getValue());
+    }
+  }
+
+  private static final class PassIntDoFn extends DoFn<Integer, Integer> {
+    @ProcessElement
+    public void process(@Element Integer element, OutputReceiver<Integer> out) {
+      out.output(element);
+    }
   }
 
   private static final class ToKvFn extends DoFn<String, KV<String, Integer>> {
@@ -172,11 +259,6 @@ public class PipelineTranslatorStreamingTest implements Serializable {
     public void process(@Element String element, OutputReceiver<KV<String, Integer>> out) {
       out.output(KV.of(element, 1));
     }
-  }
-
-  private static final class StatelessDoFn extends DoFn<KV<String, Integer>, Integer> {
-    @ProcessElement
-    public void process() {}
   }
 
   private static final class StatefulDoFn extends DoFn<KV<String, Integer>, Integer> {

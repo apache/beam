@@ -17,8 +17,9 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.base.MoreObjects;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,7 +41,6 @@ import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimators.Manual;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableUtil;
@@ -219,7 +219,7 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
     @Nullable Snapshot current = table.currentSnapshot();
     if (current == null) {
       // no snapshots yet.
-      LOG.info("Skipping scan: table is empty with no snapshots yet");
+      LOG.debug("Skipping scan: table is empty with no snapshots yet");
       return endPassed ? finish(tracker) : pauseOrStop(watermark, bounded);
     }
 
@@ -242,14 +242,14 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
     long nextSeqInclusive = tracker.currentRestriction().getFrom();
     if (toSnapshotSeq < nextSeqInclusive) {
       // Nothing new since last poll.
-      LOG.info("Skipping scan: nothing new since last poll.");
+      LOG.debug("Skipping scan: nothing new since last poll.");
       return endPassed ? finish(tracker) : pauseOrStop(watermark, bounded);
     }
 
     // Collect snapshots in [nextSeqInclusive, toSnapshotSeq] chronologically
     String tableId = scanConfig.getTableIdentifier();
     List<SnapshotInfo> fresh = snapshotsAfter(table, tableId, nextSeqInclusive, toSnapshotId);
-    LOG.info("Collected snapshots: {}", fresh);
+    LOG.debug("Collected snapshots: {}", fresh);
 
     @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
     for (SnapshotInfo snap : fresh) {
@@ -310,7 +310,7 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
       ManualWatermarkEstimator<Instant> watermark, boolean bounded) {
     Instant idleWatermark = Instant.now().minus(pollInterval);
     if (watermark.currentWatermark().isBefore(idleWatermark)) {
-      LOG.info(
+      LOG.debug(
           "Sitting idle for {} seconds. Bumping watermark to {}",
           TimeUnit.MILLISECONDS.toSeconds(
               Instant.now().getMillis() - watermark.currentWatermark().getMillis()),

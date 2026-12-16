@@ -104,9 +104,15 @@ github_project_repo = "https://github.com/apache/beam"
 
 [params]
 description = "Apache Beam is an open source, unified model and set of language-specific SDKs for defining and executing data processing workflows, and also data ingestion and integration flows, supporting Enterprise Integration Patterns (EIPs) and Domain Specific Languages (DSLs). Dataflow pipelines simplify the mechanics of large-scale batch and streaming data processing and can run on a number of runtimes like Apache Flink, Apache Spark, and Google Cloud Dataflow (a cloud service). Beam also brings DSL in different languages, allowing users to easily implement their data integration processes."
-release_latest = "2.77.0"
+release_latest = "2.78.0"
 # The repository and branch where the files live in Github or Colab. This is used
 # to serve and stage from your local branch, but publish to the master branch.
 #   e.g. https://github.com/{{< param branch_repo >}}/path/to/notebook.ipynb
 #   e.g. https://colab.sandbox.google.com/github/{{< param branch_repo >}}/path/to/notebook.ipynb
 branch_repo = "apache/beam/blob/master"
+# Site ID on the ASF-hosted Matomo instance (https://privacy.apache.org/matomo/),
+# used for cookieless page analytics. Leave empty to disable page analytics.
+matomoSiteId = "19"
+# Link preview image for social sites. A page can set its own with `images`
+# in front matter.
+images = ["images/beam_social_card.png"]

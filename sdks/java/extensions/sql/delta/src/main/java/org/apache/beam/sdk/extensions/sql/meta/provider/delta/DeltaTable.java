@@ -22,6 +22,8 @@ import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,14 +34,13 @@ import org.apache.beam.sdk.extensions.sql.meta.ChangeRange;
 import org.apache.beam.sdk.extensions.sql.meta.DefaultTableFilter;
 import org.apache.beam.sdk.extensions.sql.meta.SchemaBaseBeamTable;
 import org.apache.beam.sdk.extensions.sql.meta.Table;
+import org.apache.beam.sdk.io.delta.DeltaIO;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 final class DeltaTable extends SchemaBaseBeamTable {
@@ -149,8 +150,15 @@ final class DeltaTable extends SchemaBaseBeamTable {
 
   /** Returns the table's changes for a {@code CHANGES(...)} call. */
   @Override
-  public BeamSqlTable forChanges(ChangeRange changes, Map<String, Object> options) {
-    return DeltaChangesTable.of(this, changes, options);
+  public BeamSqlTable forChanges(
+      ChangeRange changes, Map<String, Object> options, List<String> metadataColumns) {
+    return DeltaChangesTable.of(this, changes, options, metadataColumns);
+  }
+
+  /** The metadata columns of the Change Data Feed, such as {@code _change_type}. */
+  @Override
+  public List<String> getChangeMetadataColumns() {
+    return DeltaIO.METADATA_COLUMNS;
   }
 
   @Override
