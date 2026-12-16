@@ -33,6 +33,7 @@ const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:\s*@/;
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
+  isCommitterFn?: (username: string) => Promise<boolean>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
   requestPrReviewersFn?: (
     pullNumber: number,
@@ -155,7 +156,7 @@ export async function processCommand(
         );
         return false;
       }
-      await manuallyAssignedToReviewer(pullNumber, stateClient, deps);
+      await manuallyAssignedToReviewer(payload, pullNumber, stateClient, deps);
     } else if (commentText.indexOf("assign to next reviewer") > -1) {
       await assignToNextReviewer(
         payload,
@@ -178,6 +179,7 @@ export async function processCommand(
         return false;
       }
       await stopReviewerNotifications(
+        payload,
         pullNumber,
         stateClient,
         "requested by reviewer",
@@ -222,6 +224,7 @@ async function assignToNextReviewer(
   deps: UserCommandDeps = {}
 ) {
   const nowMs = deps.nowMs ?? Date.now();
+  const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
@@ -242,12 +245,52 @@ async function assignToNextReviewer(
       deps.reviewerAssignments
     );
     const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
-    // Refund the opting-out reviewer's quota slot and remove their GitHub review request.
+    // Record opt-out so the reviewer is not immediately re-selected on subsequent queue drains,
+    // refund their quota slot, and remove their GitHub review request.
+    if (!Array.isArray(prState.optedOutReviewers)) {
+      prState.optedOutReviewers = [];
+    }
+    if (
+      !prState.optedOutReviewers.some(
+        (r: string) => r.toLowerCase() === commentAuthor.toLowerCase()
+      )
+    ) {
+      prState.optedOutReviewers.push(commentAuthor);
+    }
     reviewerAssignments.removeAssignment(commentAuthor, pullNumber);
     await removeRequestedReviewers(pullNumber, [commentAuthor]);
 
     const pullAuthor = github.getPullAuthorFromPayload(payload);
-    const exclusionList = [commentAuthor, pullAuthor];
+    const remainingAssigned = Object.entries(
+      prState.reviewersAssignedForLabels || {}
+    )
+      .filter(([label]) => label !== labelOfReviewer)
+      .map(([, reviewer]) => reviewer as string);
+
+    // If a committer was previously recorded as assigned and neither the PR
+    // author nor any other remaining reviewer is a committer, the opting-out
+    // reviewer satisfied the committer requirement and must be replaced by
+    // another committer (or committerAssigned must be cleared if queued).
+    let needsCommitterReplacement = false;
+    if (prState.committerAssigned) {
+      let hasOtherCommitter = pullAuthor ? await isCommitter(pullAuthor) : false;
+      if (!hasOtherCommitter) {
+        for (const remaining of remainingAssigned) {
+          if (await isCommitter(remaining)) {
+            hasOtherCommitter = true;
+            break;
+          }
+        }
+      }
+      needsCommitterReplacement = !hasOtherCommitter;
+    }
+
+    const exclusionList = [
+      commentAuthor,
+      pullAuthor,
+      ...prState.optedOutReviewers,
+      ...remainingAssigned,
+    ].filter(Boolean);
     let availableReviewers = reviewerConfig.getReviewersForLabel(
       labelOfReviewer,
       exclusionList
@@ -256,21 +299,32 @@ async function assignToNextReviewer(
       reviewerConfig.getFallbackReviewers(exclusionList);
     const existingLabels =
       payload.issue?.labels || payload.pull_request?.labels || [];
-    let chosenReviewer =
-      reviewerAssignments.selectReviewerWithCapacity(
-        availableReviewers,
-        reviewersState.dateOfLastReviewAssignment,
-        rateLimitConfig,
-        nowMs
-      ) ||
-      reviewerAssignments.selectReviewerWithCapacity(
-        fallbackReviewers,
-        reviewersState.dateOfLastReviewAssignment,
-        rateLimitConfig,
-        nowMs
-      );
+    let chosenReviewer = needsCommitterReplacement
+      ? await reviewerAssignments.selectCommitterWithCapacity(
+          availableReviewers,
+          fallbackReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          isCommitter,
+          nowMs
+        )
+      : reviewerAssignments.selectReviewerWithCapacity(
+          availableReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          nowMs
+        ) ||
+        reviewerAssignments.selectReviewerWithCapacity(
+          fallbackReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          nowMs
+        );
     if (!chosenReviewer) {
       delete prState.reviewersAssignedForLabels[labelOfReviewer];
+      if (needsCommitterReplacement) {
+        prState.committerAssigned = false;
+      }
       if (
         Object.keys(prState.reviewersAssignedForLabels).length === 0 &&
         github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
@@ -367,11 +421,13 @@ async function assignToNextReviewer(
 // If they've manually assigned a reviewer, just silence notifications and ignore this pr going forward.
 // TODO(damccorm) - we could try to do something more intelligent here like figuring out which label that reviewer belongs to.
 async function manuallyAssignedToReviewer(
+  payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
   deps: UserCommandDeps = {}
 ) {
   await stopReviewerNotifications(
+    payload,
     pullNumber,
     stateClient,
     "review requested by someone other than the bot, ceding control",
@@ -380,14 +436,23 @@ async function manuallyAssignedToReviewer(
 }
 
 async function stopReviewerNotifications(
+  payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
   reason: string,
   deps: UserCommandDeps = {}
 ) {
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
+  const removeLabel = deps.removeLabelFn ?? github.removeLabelSafe;
+  const existingLabels =
+    payload?.issue?.labels || payload?.pull_request?.labels || [];
+  if (github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)) {
+    await removeLabel(pullNumber, PENDING_REVIEW_QUEUE_LABEL);
+  }
   let prState = await stateClient.getPrState(pullNumber);
   prState.stopReviewerNotifications = true;
+  prState.queuedAt = 0;
+  prState.commentedAboutQueue = false;
   await stateClient.writePrState(pullNumber, prState);
 
   // Comment acknowledging command
@@ -448,6 +513,7 @@ async function assignReviewerSet(
     // allow new reviewers to be assigned.
     prState.stopReviewerNotifications = false;
     prState.reviewersAssignedForLabels = {};
+    prState.committerAssigned = false;
     notificationsRestored = true;
   }
   if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
@@ -463,7 +529,10 @@ async function assignReviewerSet(
   const existingLabels =
     payload.issue?.labels || payload.pull_request?.labels || [];
   const pullAuthor = github.getPullAuthorFromPayload(payload);
-  const exclusionList = [pullAuthor];
+  const exclusionList = [
+    pullAuthor,
+    ...(prState.optedOutReviewers || []),
+  ].filter(Boolean);
   const reviewersForLabels = reviewerConfig.getReviewersForLabels(
     existingLabels,
     exclusionList

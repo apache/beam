@@ -189,6 +189,25 @@ describe("ReviewerRateLimiter", function () {
     );
     assert.equal(noneChosen, "");
   });
+
+  it("handles non-finite caps/windows and array reviewerOverrides safely", function () {
+    const limiter = new ReviewerRateLimiter({});
+    const badCfg: any = {
+      maxReviewsPerWindow: Number.NaN,
+      windowDays: Number.POSITIVE_INFINITY,
+      reviewerOverrides: [0, 1],
+    };
+    assert.equal(limiter.getCapForReviewer("alice", badCfg), 10);
+    assert.equal(limiter.getRecentCount("alice", Number.NaN, NOW), 0);
+
+    const nanOverrideCfg: any = {
+      maxReviewsPerWindow: 4,
+      windowDays: 10,
+      reviewerOverrides: { alice: Number.NaN, bob: Number.POSITIVE_INFINITY },
+    };
+    assert.equal(limiter.getCapForReviewer("alice", nanOverrideCfg), 4);
+    assert.equal(limiter.getCapForReviewer("bob", nanOverrideCfg), 4);
+  });
 });
 
 export {};

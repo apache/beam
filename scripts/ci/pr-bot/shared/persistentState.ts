@@ -25,8 +25,12 @@ const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
 const {
   BOT_NAME,
   PR_STATE_DIR,
-  REVIEWER_ASSIGNMENTS_FILE,
+  REVIEWER_ASSIGNMENTS_DIR,
 } = require("./constants");
+
+function getReviewerAssignmentsFileName(reviewerLower: string): string {
+  return `${reviewerLower.toLowerCase().replace(/[^a-z0-9-]/g, "_")}.json`;
+}
 
 const MAX_PUSH_ATTEMPTS = 3;
 
@@ -133,19 +137,83 @@ export class PersistentState {
   }
 
   // Returns the global rolling reviewer assignment log used for rate limiting.
+  // Stored as one file per reviewer under state/reviewer-assignments/<reviewer>.json
+  // so concurrent updates to different reviewers rebase cleanly without conflicts.
   async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
-    return new ReviewerRateLimiter(
-      await this.getState(REVIEWER_ASSIGNMENTS_FILE, "state")
-    );
+    await this.ensureCorrectBranch();
+    const assignments: { [reviewer: string]: any[] } = {};
+
+    if (fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
+      for (const file of fs.readdirSync(REVIEWER_ASSIGNMENTS_DIR)) {
+        if (!file.endsWith(".json")) {
+          continue;
+        }
+        const raw = JSON.parse(
+          fs.readFileSync(path.join(REVIEWER_ASSIGNMENTS_DIR, file), {
+            encoding: "utf-8",
+          })
+        );
+        const reviewerKey = (
+          raw?.reviewer || file.slice(0, -".json".length)
+        ).toLowerCase();
+        if (reviewerKey && Array.isArray(raw?.entries)) {
+          assignments[reviewerKey] = raw.entries;
+        }
+      }
+    }
+
+    return new ReviewerRateLimiter({ assignments });
   }
 
-  // Writes the global rolling reviewer assignment log to persistent storage.
+  // Persists only modified reviewers' assignment files under
+  // state/reviewer-assignments/<reviewer>.json so concurrent workflow runs
+  // mutating different reviewers do not overwrite each other during git rebase.
   async writeReviewerAssignmentsState(newState: any) {
-    await this.writeState(
-      REVIEWER_ASSIGNMENTS_FILE,
-      "state",
-      new ReviewerRateLimiter(newState)
-    );
+    await this.ensureCorrectBranch();
+    const hasDirtyTracking =
+      typeof newState?.getDirtyReviewers === "function";
+    const stateObj = hasDirtyTracking
+      ? newState
+      : new ReviewerRateLimiter(newState);
+    const reviewersToWrite: string[] = hasDirtyTracking
+      ? stateObj.getDirtyReviewers()
+      : Object.keys(stateObj.assignments || {});
+
+    if (reviewersToWrite.length === 0) {
+      return;
+    }
+
+    if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
+      fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
+    }
+
+    for (const reviewerKey of reviewersToWrite) {
+      const normalizedKey = (reviewerKey || "").toLowerCase();
+      if (!normalizedKey) {
+        continue;
+      }
+      const filePath = path.join(
+        REVIEWER_ASSIGNMENTS_DIR,
+        getReviewerAssignmentsFileName(normalizedKey)
+      );
+      const entries = stateObj.assignments[normalizedKey] || [];
+      if (entries.length === 0) {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      } else {
+        fs.writeFileSync(
+          filePath,
+          JSON.stringify({ reviewer: normalizedKey, entries }, null, 2),
+          { encoding: "utf-8" }
+        );
+      }
+    }
+
+    await commitStateToRepo();
+    if (typeof stateObj.clearDirtyReviewers === "function") {
+      stateObj.clearDirtyReviewers();
+    }
   }
 
   // Deletes up to maxToDelete state files for PRs that are no longer open, starting from the oldest PRs.

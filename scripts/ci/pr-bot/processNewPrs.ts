@@ -75,6 +75,8 @@ export interface ProcessPullDeps {
   ) => Promise<void>;
   addLabelsFn?: (pullNumber: number, labels: string[]) => Promise<void>;
   removeLabelFn?: (pullNumber: number, labelName: string) => Promise<void>;
+  getPrFilesFn?: (pullNumber: number) => Promise<string[]>;
+  closePrFn?: (pullNumber: number) => Promise<void>;
   nowMs?: number;
 }
 
@@ -143,8 +145,9 @@ export async function getPrPriorityTier(
   return 4;
 }
 
-// Orders PRs by priority tier ascending, then strict FIFO within each tier
-// (earliest queuedAt if previously queued, otherwise earliest created_at).
+// Orders PRs by priority tier ascending, then queued PRs ahead of unqueued PRs
+// within each tier (earliest queuedAt among queued PRs, earliest created_at among
+// unqueued PRs, tie-broken by PR number).
 export function sortPullsByPriority(
   entries: PrioritizedPullEntry[]
 ): PrioritizedPullEntry[] {
@@ -152,8 +155,17 @@ export function sortPullsByPriority(
     if (a.tier !== b.tier) {
       return a.tier - b.tier;
     }
-    const aTime = a.queuedAt || Date.parse(a.pull?.created_at || "") || 0;
-    const bTime = b.queuedAt || Date.parse(b.pull?.created_at || "") || 0;
+    const aQueued = a.queuedAt > 0;
+    const bQueued = b.queuedAt > 0;
+    if (aQueued !== bQueued) {
+      return aQueued ? -1 : 1;
+    }
+    const aTime = aQueued
+      ? a.queuedAt
+      : Date.parse(a.pull?.created_at || "") || 0;
+    const bTime = bQueued
+      ? b.queuedAt
+      : Date.parse(b.pull?.created_at || "") || 0;
     if (aTime !== bTime) {
       return aTime - bTime;
     }
@@ -375,6 +387,31 @@ async function isAnyGithubReviewerCommitter(
   return false;
 }
 
+async function clearPendingQueueLabelAndFields(
+  pull: any,
+  prState: typeof Pr,
+  removeLabel: (pullNumber: number, labelName: string) => Promise<void>
+): Promise<boolean> {
+  if (github.hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+    await removeLabel(pull.number, PENDING_REVIEW_QUEUE_LABEL);
+    pull.labels = (pull.labels || []).filter(
+      (l: any) =>
+        (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+        PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
+    );
+  }
+  let stateChanged = false;
+  if (prState.queuedAt) {
+    prState.queuedAt = 0;
+    stateChanged = true;
+  }
+  if (prState.commentedAboutQueue) {
+    prState.commentedAboutQueue = false;
+    stateChanged = true;
+  }
+  return stateChanged;
+}
+
 export async function processPull(
   pull: any,
   reviewerConfig: typeof ReviewerConfig,
@@ -401,11 +438,13 @@ export async function processPull(
     deps.removeLabelFn ??
     ((prNum: number, labelName: string) =>
       github.removeLabelSafe(prNum, labelName, deps.githubClient));
+  const getPrFiles = deps.getPrFilesFn ?? github.getPrFiles;
+  const closePr = deps.closePrFn ?? github.closePr;
   const rateLimitConfig = resolveRateLimitConfig(reviewerConfig);
   const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
 
   if (pull.user.login === "dependabot[bot]") {
-    const files = await github.getPrFiles(pull.number);
+    const files = await getPrFiles(pull.number);
     const touchesContainer = files.some((file: string) =>
       file.startsWith("sdks/python/container/")
     );
@@ -419,7 +458,7 @@ export async function processPull(
           "and excluded_paths is disabled due to dependabot/dependabot-core#14408. " +
           "Once issue is resolved, please remove this step."
       );
-      await github.closePr(pull.number);
+      await closePr(pull.number);
       return;
     }
   }
@@ -515,6 +554,7 @@ export async function processPull(
         const exclusionList = [
           pull.user.login,
           approver,
+          ...(prState.optedOutReviewers || []),
           ...(Object.values(
             prState.reviewersAssignedForLabels || {}
           ) as string[]),
@@ -602,12 +642,20 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
     );
+    let stateChanged = await clearPendingQueueLabelAndFields(
+      pull,
+      prState,
+      removeLabel
+    );
     if (!prState.commentedAboutMissingAttestation) {
       await addPrComment(
         pull.number,
         commentStrings.missingAuthorAttestation()
       );
       prState.commentedAboutMissingAttestation = true;
+      stateChanged = true;
+    }
+    if (stateChanged) {
       await stateClient.writePrState(pull.number, prState);
     }
     return;
@@ -623,6 +671,11 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
     );
+    let stateChanged = await clearPendingQueueLabelAndFields(
+      pull,
+      prState,
+      removeLabel
+    );
     if (!prState.commentedAboutAutomatedReview) {
       const automatedReviewPosted = await hasAutomatedReview(pull);
       if (automatedReviewPosted) {
@@ -631,8 +684,11 @@ export async function processPull(
           commentStrings.awaitingAutomatedReview()
         );
         prState.commentedAboutAutomatedReview = true;
-        await stateClient.writePrState(pull.number, prState);
+        stateChanged = true;
       }
+    }
+    if (stateChanged) {
+      await stateClient.writePrState(pull.number, prState);
     }
     return;
   }
@@ -651,7 +707,15 @@ export async function processPull(
   );
 
   if (!checkState.succeeded) {
+    const queueCleared = await clearPendingQueueLabelAndFields(
+      pull,
+      prState,
+      removeLabel
+    );
     if (!checkState.completed) {
+      if (queueCleared) {
+        await stateClient.writePrState(pull.number, prState);
+      }
       return;
     }
     const { retriedRunIds } = await retryFailedRunsFn(
@@ -681,7 +745,10 @@ export async function processPull(
   );
   let reviewerStateToUpdate: { [key: string]: any } = {};
   let backupReviewersForLabels: { [key: string]: string } = {};
-  const exclusionList = [pull.user.login];
+  const exclusionList = [
+    pull.user.login,
+    ...(prState.optedOutReviewers || []),
+  ].filter(Boolean);
   const reviewersForLabels: { [key: string]: string[] } =
     reviewerConfig.getReviewersForLabels(pull.labels, exclusionList);
   const fallbackReviewers = reviewerConfig.getFallbackReviewers(exclusionList);
@@ -827,7 +894,8 @@ export async function processOpenPulls(
   const candidates: PrioritizedPullEntry[] = [];
   for (const pull of openPulls) {
     const prState = await stateClient.getPrState(pull.number);
-    if (!needsProcessed(pull, prState, nowMs)) {
+    const isDependabotPr = pull?.user?.login === "dependabot[bot]";
+    if (!isDependabotPr && !needsProcessed(pull, prState, nowMs)) {
       continue;
     }
     const hasReviewersAssignedForLabels =
@@ -858,6 +926,14 @@ export async function processOpenPulls(
       isCommitterFn: cachedIsCommitter,
       nowMs,
     });
+  }
+
+  if (
+    typeof stateClient.writeReviewerAssignmentsState === "function" &&
+    typeof reviewerAssignments.getDirtyReviewers === "function" &&
+    reviewerAssignments.getDirtyReviewers().length > 0
+  ) {
+    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
   }
 }
 

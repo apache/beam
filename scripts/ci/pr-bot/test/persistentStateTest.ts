@@ -252,6 +252,66 @@ describe("PersistentState", function () {
       env.cleanup();
     }
   });
+
+  it("persists per-reviewer assignment files so concurrent disjoint reviewer updates rebase without clobbering", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      // Seed alice with one assignment so worker1 can refund it concurrently.
+      const seeder = env.cloneShallow("seeder");
+      process.chdir(seeder);
+      const seedState = new PersistentState();
+      const seededAssignments = await seedState.getReviewerAssignmentsState();
+      seededAssignments.recordAssignment("alice", 500, NOW - 1000);
+      await seedState.writeReviewerAssignmentsState(seededAssignments);
+
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Both workers read the initial state before either pushes.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 refunds alice's assignment and pushes first (deleting alice.json).
+      process.chdir(worker1);
+      assignments1.removeAssignment("alice", 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 assigns bob from the stale snapshot and pushes concurrently;
+      // per-reviewer files let git rebase preserve both alice's refund and bob's assignment.
+      process.chdir(worker2);
+      assignments2.recordAssignment("bob", 501, NOW);
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      const verifier = env.cloneShallow("verifier");
+      process.chdir(verifier);
+      const verifyState = new PersistentState();
+      const finalAssignments = await verifyState.getReviewerAssignmentsState();
+      assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 0);
+      assert.equal(finalAssignments.getRecentCount("bob", 10, NOW), 1);
+      assert.equal(
+        fs.existsSync(
+          path.join(verifier, "state", "reviewer-assignments", "alice.json")
+        ),
+        false
+      );
+      assert.equal(
+        fs.existsSync(
+          path.join(verifier, "state", "reviewer-assignments", "bob.json")
+        ),
+        true
+      );
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
 });
 
 export {};

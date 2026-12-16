@@ -707,6 +707,157 @@ describe("processNewPrs gating", function () {
     recentPull.labels.push({ name: "Python" });
     assert.equal(needsProcessed(recentPull, new Pr({}), NOW), true);
   });
+
+  it("prioritizes previously queued PRs ahead of newly ready unqueued PRs with earlier created_at", function () {
+    const ordered = sortPullsByPriority([
+      {
+        pull: { number: 20, created_at: "2026-12-01T00:00:00Z" },
+        tier: 1,
+        queuedAt: 0,
+      },
+      {
+        pull: { number: 21, created_at: "2026-12-05T00:00:00Z" },
+        tier: 1,
+        queuedAt: Date.parse("2026-12-10T10:00:00Z"),
+      },
+      {
+        pull: { number: 22, created_at: "2026-12-06T00:00:00Z" },
+        tier: 1,
+        queuedAt: Date.parse("2026-12-10T09:00:00Z"),
+      },
+    ]);
+    assert.deepEqual(
+      ordered.map((e: any) => e.pull.number),
+      [22, 21, 20]
+    );
+  });
+
+  it("excludes optedOutReviewers during queue drain so opting-out reviewer is not re-assigned", async function () {
+    const stateClient = new FakeStateClient({
+      410: {
+        optedOutReviewers: ["alice"],
+        queuedAt: NOW - 1000,
+        commentedAboutQueue: true,
+      },
+    });
+    // bob is capped; alice has 0 assignments (after refund) but opted out of PR 410.
+    stateClient.reviewerAssignments.recordAssignment("bob", 999, NOW - 1000);
+
+    const config = {
+      getReviewersForLabels: (_labels: any[], exclude: string[]) => ({
+        Python: ["alice", "bob"].filter((r) => !exclude.includes(r)),
+      }),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const requested: string[][] = [];
+    const pull = makePull({
+      number: 410,
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "pending-review-queue" },
+      ],
+    });
+
+    await processPull(pull, config, stateClient, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      addLabelsFn: async () => {},
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(requested, []);
+  });
+
+  it("strips pending-review-queue and clears queuedAt when a queued PR regresses on Gate 1, Gate 2, or Gate 3", async function () {
+    for (const scenario of ["gate1", "gate2", "gate3"]) {
+      const stateClient = new FakeStateClient({
+        411: { queuedAt: NOW - 5000, commentedAboutQueue: true },
+      });
+      const removedLabels: string[] = [];
+      const pull = makePull({
+        number: 411,
+        body:
+          scenario === "gate1"
+            ? "- [ ] I, the PR author, have personally reviewed every line of this PR."
+            : "- [x] I, the PR author, have personally reviewed every line of this PR.",
+        labels:
+          scenario === "gate2"
+            ? [{ name: "Python" }, { name: "pending-review-queue" }]
+            : [
+                { name: "Python" },
+                { name: "ready-for-human" },
+                { name: "pending-review-queue" },
+              ],
+      });
+
+      await processPull(pull, fakeReviewerConfig, stateClient, {
+        nowMs: NOW,
+        getChecksStatusFn: async () =>
+          scenario === "gate3"
+            ? { completed: false, succeeded: false }
+            : { completed: true, succeeded: true },
+        retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+        hasAutomatedReviewFn: async () => false,
+        addPrCommentFn: async () => {},
+        removeLabelFn: async (_pr: number, labelName: string) => {
+          removedLabels.push(labelName);
+        },
+        nextActionReviewersFn: async () => {},
+      });
+
+      assert.deepEqual(
+        removedLabels,
+        ["pending-review-queue"],
+        `expected pending-review-queue removed on ${scenario}`
+      );
+      const saved = await stateClient.getPrState(411);
+      assert.equal(saved.queuedAt, 0, `expected queuedAt cleared on ${scenario}`);
+      assert.equal(
+        saved.commentedAboutQueue,
+        false,
+        `expected commentedAboutQueue cleared on ${scenario}`
+      );
+    }
+  });
+
+  it("allows recent dependabot[bot] container PRs through processOpenPulls pre-filter for auto-close", async function () {
+    const stateClient = new FakeStateClient({});
+    const closedPrs: number[] = [];
+    const comments: string[] = [];
+    const dependabotPr = makePull({
+      number: 412,
+      user: { login: "dependabot[bot]", type: "Bot" },
+      labels: [],
+      created_at: new Date(NOW - 2 * 60000).toISOString(),
+    });
+
+    await processOpenPulls([dependabotPr], fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      getPrFilesFn: async () => ["sdks/python/container/base_image_requirements.txt"],
+      closePrFn: async (prNum: number) => {
+        closedPrs.push(prNum);
+      },
+      addPrCommentFn: async (_pr: number, body: string) => {
+        comments.push(body);
+      },
+    });
+
+    assert.deepEqual(closedPrs, [412]);
+    assert.equal(comments.length, 1);
+  });
 });
 
 export {};

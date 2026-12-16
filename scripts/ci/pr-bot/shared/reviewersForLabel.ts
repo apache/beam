@@ -68,6 +68,7 @@ export class ReviewersForLabel {
     return earliestReviewer;
   }
 
+  // @deprecated Production callers use ReviewerRateLimiter.selectReviewerWithCapacity.
   // Given a list of available reviewers,
   // returns the next reviewer up based on who has reviewed least recently.
   // Updates this object to reflect their assignment.
@@ -103,6 +104,7 @@ export class ReviewersForLabel {
     return this.findLeastRecentlyAssignedReviewer(remainingFallbackReviewers);
   }
 
+  // @deprecated Production callers use ReviewerRateLimiter.selectCommitterWithCapacity.
   // Given the up to date list of available reviewers (excluding the author),
   // returns the next reviewer up based on who has reviewed least recently.
   // Updates this object to reflect their assignment.

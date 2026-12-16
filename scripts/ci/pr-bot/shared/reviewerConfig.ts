@@ -187,18 +187,24 @@ ${yaml.dump(this.config)}`;
 
   getRateLimitConfig(): RateLimitConfig {
     const raw = this.config.rateLimit || {};
-    const maxReviewsPerWindow =
-      typeof raw.maxReviewsPerWindow === "number"
-        ? raw.maxReviewsPerWindow
-        : DEFAULT_MAX_REVIEWS_PER_WINDOW;
-    const windowDays =
-      typeof raw.windowDays === "number"
-        ? raw.windowDays
-        : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
-    const reviewerOverrides =
-      raw.reviewerOverrides && typeof raw.reviewerOverrides === "object"
-        ? raw.reviewerOverrides
-        : {};
+    const maxReviewsPerWindow = Number.isFinite(raw.maxReviewsPerWindow)
+      ? raw.maxReviewsPerWindow
+      : DEFAULT_MAX_REVIEWS_PER_WINDOW;
+    const windowDays = Number.isFinite(raw.windowDays)
+      ? raw.windowDays
+      : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
+    const reviewerOverrides: { [reviewer: string]: number } = {};
+    if (
+      raw.reviewerOverrides &&
+      typeof raw.reviewerOverrides === "object" &&
+      !Array.isArray(raw.reviewerOverrides)
+    ) {
+      for (const [reviewer, cap] of Object.entries(raw.reviewerOverrides)) {
+        if (Number.isFinite(cap)) {
+          reviewerOverrides[reviewer] = cap as number;
+        }
+      }
+    }
     return {
       maxReviewsPerWindow,
       windowDays,
@@ -210,12 +216,15 @@ ${yaml.dump(this.config)}`;
     reviewers: string[],
     exclusionList: string[]
   ): string[] {
-    if (!exclusionList) {
+    if (!exclusionList || exclusionList.length === 0) {
       return reviewers;
     }
 
+    const excludedLower = new Set(
+      exclusionList.filter(Boolean).map((reviewer) => reviewer.toLowerCase())
+    );
     return reviewers.filter(
-      (reviewer) => exclusionList.indexOf(reviewer) == -1
+      (reviewer) => !excludedLower.has((reviewer || "").toLowerCase())
     );
   }
 }

@@ -28,11 +28,13 @@ export interface ReviewerAssignmentEntry {
 
 export class ReviewerRateLimiter {
   public assignments: { [reviewerLower: string]: ReviewerAssignmentEntry[] };
+  private dirtyReviewers: Set<string>;
 
   constructor(propertyDictionary?: {
     assignments?: { [reviewer: string]: ReviewerAssignmentEntry[] };
   }) {
     this.assignments = {};
+    this.dirtyReviewers = new Set<string>();
     const raw = propertyDictionary?.assignments;
     if (!raw || typeof raw !== "object") {
       return;
@@ -63,13 +65,21 @@ export class ReviewerRateLimiter {
 
   getCapForReviewer(reviewer: string, config: RateLimitConfig): number {
     const lower = (reviewer || "").toLowerCase();
-    const overrides = config?.reviewerOverrides || {};
+    const overrides =
+      config?.reviewerOverrides &&
+      typeof config.reviewerOverrides === "object" &&
+      !Array.isArray(config.reviewerOverrides)
+        ? config.reviewerOverrides
+        : {};
     for (const [overrideUser, cap] of Object.entries(overrides)) {
-      if (overrideUser.toLowerCase() === lower && typeof cap === "number") {
+      if (overrideUser.toLowerCase() === lower && Number.isFinite(cap)) {
         return Math.max(0, cap);
       }
     }
-    return Math.max(0, config?.maxReviewsPerWindow ?? 10);
+    const defaultCap = Number.isFinite(config?.maxReviewsPerWindow)
+      ? config.maxReviewsPerWindow
+      : 10;
+    return Math.max(0, defaultCap);
   }
 
   // Returns the number of review assignments for this reviewer across ALL labels
@@ -81,7 +91,10 @@ export class ReviewerRateLimiter {
   ): number {
     const key = (reviewer || "").toLowerCase();
     const entries = this.assignments[key] || [];
-    const cutoffMs = nowMs - Math.max(0, windowDays) * ONE_DAY_MS;
+    const safeWindowDays = Number.isFinite(windowDays)
+      ? Math.max(0, windowDays)
+      : 10;
+    const cutoffMs = nowMs - safeWindowDays * ONE_DAY_MS;
     return entries.filter((entry) => entry.assignedAt >= cutoffMs).length;
   }
 
@@ -210,6 +223,7 @@ export class ReviewerRateLimiter {
       entries.push({ prNumber, assignedAt: nowMs });
     }
     this.assignments[key] = entries;
+    this.dirtyReviewers.add(key);
   }
 
   // Refunds a reviewer's assignment slot for `prNumber` (e.g., on opt-out via
@@ -232,24 +246,37 @@ export class ReviewerRateLimiter {
     } else {
       this.assignments[key] = remaining;
     }
+    this.dirtyReviewers.add(key);
     return true;
   }
 
   // Drops historical records older than max(windowDays, 30 days) so persisted
   // state stays bounded.
   prune(windowDays: number, nowMs: number = Date.now()): void {
-    const retentionDays = Math.max(windowDays || 0, MIN_RETENTION_DAYS);
+    const safeWindowDays = Number.isFinite(windowDays) ? windowDays : 0;
+    const retentionDays = Math.max(safeWindowDays, MIN_RETENTION_DAYS);
     const cutoffMs = nowMs - retentionDays * ONE_DAY_MS;
     for (const key of Object.keys(this.assignments)) {
       const kept = this.assignments[key].filter(
         (entry) => entry.assignedAt >= cutoffMs
       );
+      if (kept.length !== this.assignments[key].length) {
+        this.dirtyReviewers.add(key);
+      }
       if (kept.length === 0) {
         delete this.assignments[key];
       } else {
         this.assignments[key] = kept;
       }
     }
+  }
+
+  getDirtyReviewers(): string[] {
+    return Array.from(this.dirtyReviewers);
+  }
+
+  clearDirtyReviewers(): void {
+    this.dirtyReviewers.clear();
   }
 
   toJSON() {

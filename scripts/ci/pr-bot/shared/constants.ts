@@ -43,5 +43,5 @@ export const USER_IMPACT_FEATURE_LABEL = "user-impact: feature";
 export const MAX_AUTO_RETRIES_PER_RUN = 1;
 export const DEFAULT_MAX_REVIEWS_PER_WINDOW = 10;
 export const DEFAULT_RATE_LIMIT_WINDOW_DAYS = 10;
-export const REVIEWER_ASSIGNMENTS_FILE = "reviewer-assignments.json";
+export const REVIEWER_ASSIGNMENTS_DIR = "state/reviewer-assignments";
 export const PR_STATE_DIR = "state/pr-state";

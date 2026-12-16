@@ -22,10 +22,12 @@ const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
   getGitHubClient,
+  hasLabel,
   isBotLogin,
   isBotUser,
   nextActionAuthor,
   nextActionReviewers,
+  removeLabelSafe,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
   getPrActionFromPayload,
@@ -38,6 +40,7 @@ const {
   BOT_NAME,
   NO_MATCHING_LABEL,
   PATH_TO_CONFIG_FILE,
+  PENDING_REVIEW_QUEUE_LABEL,
   REPO_OWNER,
   REPO,
   SLOW_REVIEW_LABEL,
@@ -171,6 +174,76 @@ async function setNextActionReviewers(
 }
 
 /*
+ * Clears pending-review-queue label and queue metadata when a PR is manually
+ * assigned a reviewer or converted back to draft so it does not keep stale
+ * queue exemptions.
+ */
+export async function clearPendingQueueState(
+  pull: any,
+  stateClient: typeof PersistentState,
+  removeLabelFn: (
+    pullNumber: number,
+    labelName: string
+  ) => Promise<void> = removeLabelSafe
+) {
+  if (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+    await removeLabelFn(pull.number, PENDING_REVIEW_QUEUE_LABEL);
+    pull.labels = (pull.labels || []).filter(
+      (l: any) =>
+        (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+        PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
+    );
+  }
+  const prState = await stateClient.getPrState(pull.number);
+  if (prState.queuedAt || prState.commentedAboutQueue) {
+    prState.queuedAt = 0;
+    prState.commentedAboutQueue = false;
+    await stateClient.writePrState(pull.number, prState);
+  }
+}
+
+export interface ReadyForReviewDeps {
+  githubClient?: any;
+  processPullFn?: typeof processPull;
+  setNextActionReviewersFn?: typeof setNextActionReviewers;
+}
+
+export async function handleReadyForReview(
+  payload: any,
+  pull: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  deps: ReadyForReviewDeps = {}
+) {
+  const shiftToReviewers =
+    deps.setNextActionReviewersFn ?? setNextActionReviewers;
+  const runProcessPull = deps.processPullFn ?? processPull;
+  if (await areReviewersAssigned(pull, stateClient)) {
+    await shiftToReviewers(payload, pull, stateClient);
+    return;
+  }
+
+  const client = deps.githubClient || getGitHubClient();
+  const queuedPrs = (
+    await client.rest.issues.listForRepo({
+      owner: REPO_OWNER,
+      repo: REPO,
+      state: "open",
+      labels: PENDING_REVIEW_QUEUE_LABEL,
+      per_page: 1,
+    })
+  ).data;
+  if (queuedPrs.length > 0) {
+    console.log(
+      `PR ${pull.number}: PRs are waiting in '${PENDING_REVIEW_QUEUE_LABEL}'; deferring assignment to prioritized sweep`
+    );
+    return;
+  }
+
+  await runProcessPull(pull, reviewerConfig, stateClient);
+}
+
+/*
  * When a PR is marked as draft, set the next action state to Author
  */
 async function setNextActionAuthor(
@@ -263,21 +336,19 @@ async function processPrUpdate() {
               await stateClient.writePrState(pull.number, prState);
             }
           }
+          await clearPendingQueueState(pull, stateClient);
           await setNextActionReviewers(payload, pull, stateClient);
         }
       } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
+        await clearPendingQueueState(pull, stateClient);
         await setNextActionAuthor(payload, pull, stateClient);
       } else if (action === "ready_for_review") {
         console.log("Processing ready_for_review action");
         // If reviewers are already assigned, shift attention back to them.
-        // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
-        // PR with passing checks is marked ready for review) instead of waiting for cron.
-        if (await areReviewersAssigned(pull, stateClient)) {
-          await setNextActionReviewers(payload, pull, stateClient);
-        } else {
-          await processPull(pull, reviewerConfig, stateClient);
-        }
+        // Otherwise, try to assign initial reviewers immediately unless PRs are
+        // waiting in pending-review-queue (in which case defer to the prioritized sweep).
+        await handleReadyForReview(payload, pull, reviewerConfig, stateClient);
       }
       // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
       // review requested, assigned, label added, label removed

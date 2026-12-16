@@ -333,5 +333,54 @@ describe("ReviewerConfig", function () {
         reviewerOverrides: { testReviewer1: 5 },
       });
     });
+
+    it("should ignore non-finite or array rateLimit overrides and fall back to defaults", function () {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-rl-"));
+      try {
+        const badPath = path.join(tmpDir, "bad.yml");
+        fs.writeFileSync(
+          badPath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: .nan
+  windowDays: .inf
+  reviewerOverrides:
+    - 1
+    - 2
+`
+        );
+        const badCfg = new ReviewerConfig(badPath);
+        assert.deepEqual(badCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 10,
+          windowDays: 10,
+          reviewerOverrides: {},
+        });
+
+        const mixedOverridesPath = path.join(tmpDir, "mixed.yml");
+        fs.writeFileSync(
+          mixedOverridesPath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: 8
+  windowDays: 7
+  reviewerOverrides:
+    goodUser: 3
+    nanUser: .nan
+    infUser: .inf
+    strUser: "5"
+`
+        );
+        const mixedCfg = new ReviewerConfig(mixedOverridesPath);
+        assert.deepEqual(mixedCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 8,
+          windowDays: 7,
+          reviewerOverrides: { goodUser: 3 },
+        });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
   });
 });
