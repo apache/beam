@@ -88,31 +88,6 @@ export async function requestPrReviewers(
   }
 }
 
-export async function removeRequestedReviewers(
-  pullNumber: number,
-  reviewers: string[],
-  githubClient?: any
-) {
-  if (!reviewers || reviewers.length === 0) {
-    return;
-  }
-  const client = githubClient || getGitHubClient();
-  for (const reviewer of reviewers) {
-    try {
-      await client.rest.pulls.removeRequestedReviewers({
-        owner: REPO_OWNER,
-        repo: REPO,
-        pull_number: pullNumber,
-        reviewers: [reviewer],
-      });
-    } catch (err) {
-      console.log(
-        `Unable to remove requested reviewer ${reviewer} on PR ${pullNumber} (best effort): ${err}`
-      );
-    }
-  }
-}
-
 export async function nextActionReviewers(
   pullNumber: number,
   existingLabels: Label[]

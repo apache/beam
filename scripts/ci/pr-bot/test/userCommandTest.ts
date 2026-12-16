@@ -96,6 +96,35 @@ describe("userCommand authorization", function () {
     assert.equal(saved.stopReviewerNotifications, false);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("limited to Beam committers and trusted contributors"));
+    assert(comments[0].includes("do not manually request reviewers"));
+  });
+
+  it("tells external authors when reviewers are already assigned on rejected R: @username", async function () {
+    const stateClient = new FakeStateClient({
+      209: { reviewersAssignedForLabels: { Python: "alice" } },
+    });
+    const comments: string[] = [];
+
+    const processed = await processCommand(
+      makePayload(209, "external-author"),
+      "external-author",
+      "R: @bob please review",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+      }
+    );
+
+    assert.equal(processed, false);
+    const saved = await stateClient.getPrState(209);
+    assert.equal(saved.stopReviewerNotifications, false);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("Reviewers are already assigned to this PR"));
+    assert(comments[0].includes("`alice`"));
   });
 
   it("rejects assign set of reviewers and stop reviewer notifications from non-committers", async function () {
