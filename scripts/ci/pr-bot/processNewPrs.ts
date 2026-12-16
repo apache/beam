@@ -690,12 +690,19 @@ export async function processPull(
   for (const label of labels) {
     let availableReviewers = reviewersForLabels[label];
     let reviewersState = await stateClient.getReviewersForLabelState(label);
-    let chosenReviewer = reviewerAssignments.selectReviewerWithCapacity(
-      availableReviewers,
-      reviewersState.dateOfLastReviewAssignment,
-      rateLimitConfig,
-      nowMs
-    );
+    let chosenReviewer =
+      reviewerAssignments.selectReviewerWithCapacity(
+        availableReviewers,
+        reviewersState.dateOfLastReviewAssignment,
+        rateLimitConfig,
+        nowMs
+      ) ||
+      reviewerAssignments.selectReviewerWithCapacity(
+        fallbackReviewers,
+        reviewersState.dateOfLastReviewAssignment,
+        rateLimitConfig,
+        nowMs
+      );
     if (!chosenReviewer) {
       console.log(
         `PR ${pull.number}: all reviewers for label '${label}' are at rolling capacity (${rateLimitConfig.maxReviewsPerWindow}/${rateLimitConfig.windowDays}d); queueing in '${PENDING_REVIEW_QUEUE_LABEL}'`

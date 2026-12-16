@@ -265,6 +265,7 @@ describe("userCommand authorization", function () {
     });
     stateClient.reviewerAssignments.recordAssignment("alice", 206, NOW - 1000);
     stateClient.reviewerAssignments.recordAssignment("bob", 199, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("carol", 198, NOW - 1000);
 
     const limitedConfig = {
       ...fakeReviewerConfig,
@@ -387,7 +388,55 @@ describe("userCommand authorization", function () {
     assert(!comments[0].includes("ooo-dev"));
     const saved = await stateClient.getPrState(207);
     assert.equal(saved.reviewersAssignedForLabels["Python"], "bob");
+    assert.equal(saved.reviewersAssignedAt, NOW);
     assert.equal(saved.queuedAt, 0);
+  });
+
+  it("falls back to fallbackReviewers on assign to next reviewer when label pool has no remaining capacity", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      210: { reviewersAssignedForLabels: { spanner: "nielm" } },
+    });
+    stateClient.reviewerAssignments.recordAssignment("nielm", 210, NOW - 1000);
+
+    const singleReviewerConfig = {
+      ...fakeReviewerConfig,
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["nielm"].filter((r) => !exclude.includes(r)),
+      getFallbackReviewers: (_exclude: string[]) => ["carol"],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+
+    const requestedReviewers: string[][] = [];
+    const removedReviewers: string[][] = [];
+    await processCommand(
+      makePayload(210, "nielm"),
+      "nielm",
+      "assign to next reviewer",
+      stateClient,
+      singleReviewerConfig,
+      {
+        nowMs: NOW,
+        addPrCommentFn: async () => {},
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removedReviewers.push(reviewers);
+        },
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requestedReviewers.push(reviewers);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(removedReviewers, [["nielm"]]);
+    assert.deepEqual(requestedReviewers, [["carol"]]);
+    const saved = await stateClient.getPrState(210);
+    assert.equal(saved.reviewersAssignedForLabels["spanner"], "carol");
+    assert.equal(saved.reviewersAssignedAt, NOW);
   });
 
   it("queues PR on assign set of reviewers when all eligible reviewers are at capacity", async function () {
@@ -395,6 +444,7 @@ describe("userCommand authorization", function () {
     const stateClient = new FakeStateClient({});
     stateClient.reviewerAssignments.recordAssignment("alice", 101, NOW - 1000);
     stateClient.reviewerAssignments.recordAssignment("bob", 102, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("carol", 103, NOW - 1000);
 
     const limitedConfig = {
       ...fakeReviewerConfig,
