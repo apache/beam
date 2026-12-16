@@ -37,6 +37,7 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 
 public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonNull Object>
     extends StorageApiDynamicDestinations<T, DestinationT> {
@@ -145,25 +146,33 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         T element,
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions,
-        org.joda.time.@Nullable Instant timestamp)
+        @Nullable Instant timestamp)
         throws Exception {
       TableRowConverter converter = delegate.get();
-      StorageApiWritePayload payload =
-          converter.toMessage(element, rowMutationInformation, collectedExceptions, timestamp);
       // Set the schema hash on the payload so the next transform knows whether it has an
       // out-of-date schema.
-      payload = payload.toBuilder().setSchemaHash(converter.getSchemaHash()).build();
-
-      return payload;
+      return converter.toMessageInternal(
+          element,
+          rowMutationInformation,
+          collectedExceptions,
+          timestamp,
+          converter.getSchemaHash());
     }
 
     @Override
     public void updateSchemaFromTable() throws IOException, InterruptedException {
+      TableRowConverter current = delegate.get();
       SCHEMA_CACHE.refreshSchema(
-          delegate.get().tableReference, datasetService, writeStreamService, bigQueryOptions);
+          current.tableReference, datasetService, writeStreamService, bigQueryOptions);
+      @Nullable TableSchema refreshed =
+          SCHEMA_CACHE.getSchema(current.tableReference, datasetService);
+      if (refreshed != null
+          && current.tableSchema != null
+          && refreshed.equals(current.tableSchema)) {
+        return;
+      }
       // Recycle the internal MessageConverter so that we pick up the new schema from the cache.
-      // TODO: only do this if the schema has changed.
-      this.delegate.set(getConverter.apply(null));
+      this.delegate.set(getConverter.apply(refreshed));
     }
 
     @Override
@@ -241,7 +250,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       // This allows us to support field relaxation downstream.
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
-              Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, false);
+              protoTableSchema, !autoSchemaUpdates, false);
       this.directSerializer =
           autoSchemaUpdates
               ? null
@@ -250,7 +259,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
-                Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, true);
+                protoTableSchema, !autoSchemaUpdates, true);
         this.directCdcSerializer =
             autoSchemaUpdates
                 ? null
@@ -295,7 +304,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
-      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+      return toMessageInternal(element, rowMutationInformation, collectedExceptions, null, null);
     }
 
     @Override
@@ -303,7 +312,18 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         T element,
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions,
-        org.joda.time.@Nullable Instant timestamp)
+        @Nullable Instant timestamp)
+        throws Exception {
+      return toMessageInternal(
+          element, rowMutationInformation, collectedExceptions, timestamp, null);
+    }
+
+    StorageApiWritePayload toMessageInternal(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp,
+        byte @Nullable [] schemaHash)
         throws Exception {
       TableRow tableRow = formatFunction.apply(schemaInformation, element);
 
@@ -318,18 +338,21 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
         serializerToUse = directCdcSerializer;
       }
-      // Fast path: direct CodedOutputStream serialization when autoSchemaUpdates is off,
+      // Fast path: direct ProtoWireBuffer serialization when autoSchemaUpdates is off,
       // ErrorCollector is DONT_COLLECT, and the TableRow uses map representation (not cell list f).
       if (serializerToUse != null
           && collectedExceptions == TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT
-          && !(tableRow.get("f") instanceof java.util.List)) {
+          && (tableRow.getClass() == TableRow.class
+              ? tableRow.getF() == null
+              : !(tableRow.get("f") instanceof java.util.List))) {
         try {
           byte[] payloadBytes = serializerToUse.serialize(tableRow, changeType, changeSequenceNum);
           return StorageApiWritePayload.of(
               payloadBytes,
               null,
               formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
-              timestamp);
+              timestamp,
+              schemaHash);
         } catch (StorageApiDirectProtoSerializer.FallbackToDynamicMessageException fallback) {
           // Rare edge case (e.g. nested list-style TableRow inside a struct or duplicate
           // case-colliding keys): fall through to general DynamicMessage path.
@@ -360,7 +383,8 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
           msg == null ? new byte[0] : msg.toByteArray(),
           unknownFields,
           formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
-          timestamp);
+          timestamp,
+          schemaHash);
     }
   }
   ;

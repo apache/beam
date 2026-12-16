@@ -23,7 +23,6 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -329,7 +328,7 @@ public class RowCoderGeneratorTieredTest {
     Schema noScratchSchema = int64Builder.build();
     Coder<Row> coder = RowCoderGenerator.generate(noScratchSchema);
     Row row = Row.attachValues(noScratchSchema, vals);
-    assertTrue(coder.isRegisterByteSizeObserverCheap(row));
+    assertFalse(coder.isRegisterByteSizeObserverCheap(row));
     byte[] bytes = CoderUtils.encodeToByteArray(coder, row);
     assertRowMatches(noScratchSchema, vals, CoderUtils.decodeFromByteArray(coder, bytes), 70);
     RecordingObserver obs = new RecordingObserver();
@@ -498,7 +497,8 @@ public class RowCoderGeneratorTieredTest {
     assertThrows(
         CoderException.class, () -> CoderUtils.decodeFromByteArray(v2Coder, negNull.toByteArray()));
 
-    // isRegisterByteSizeObserverCheap for null, cheap, short string, >1024 string, and list fields.
+    // isRegisterByteSizeObserverCheap always returns false so callers sample rows instead of
+    // scanning every element (matching AvroCoder, ProtoCoder, and StringUtf8Coder).
     Schema mixed =
         Schema.builder()
             .addInt32Field("i")
@@ -507,15 +507,9 @@ public class RowCoderGeneratorTieredTest {
             .build();
     Coder<Row> mixedCoder = RowCoderGenerator.generate(mixed);
     assertFalse(mixedCoder.isRegisterByteSizeObserverCheap(null));
-    assertTrue(mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, null, null)));
-    assertTrue(mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, "abc", null)));
-    StringBuilder longStr = new StringBuilder();
-    for (int i = 0; i < 1100; i++) {
-      longStr.append('a');
-    }
+    assertFalse(mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, null, null)));
     assertFalse(
-        mixedCoder.isRegisterByteSizeObserverCheap(
-            Row.attachValues(mixed, 1, longStr.toString(), null)));
+        mixedCoder.isRegisterByteSizeObserverCheap(Row.attachValues(mixed, 1, "abc", null)));
     assertFalse(
         mixedCoder.isRegisterByteSizeObserverCheap(
             Row.attachValues(mixed, 1, null, Collections.singletonList("x"))));

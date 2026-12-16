@@ -20,7 +20,6 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.TableSchema;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.io.IOException;
@@ -181,25 +180,13 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
             pipelineOptions,
             getDatasetService(pipelineOptions),
             getWriteStreamService(pipelineOptions));
-    if (!hasSchemaUpdateOptions) {
-      // Single-element hot path: avoid allocating ImmutableList, TimestampedValue, and ArrayList.
-      processSingleElement(
-          messageConverter,
-          destination,
-          element.getValue(),
-          timestamp,
-          o,
-          TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT);
-      return;
-    }
     TableRowToStorageApiProto.ErrorCollector errorCollector =
-        UpgradeTableSchema.newErrorCollector();
-    Iterable<TimestampedValue<KV<DestinationT, ElementT>>> unProcessed =
-        handleProcessElements(
-            messageConverter,
-            ImmutableList.of(TimestampedValue.of(element, timestamp)),
-            o,
-            errorCollector);
+        hasSchemaUpdateOptions
+            ? UpgradeTableSchema.newErrorCollector()
+            : TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT;
+    boolean processed =
+        handleProcessElement(
+            messageConverter, destination, element.getValue(), timestamp, o, errorCollector);
     if (!errorCollector.isEmpty()) {
       com.google.common.base.Preconditions.checkState(hasSchemaUpdateOptions);
 
@@ -211,14 +198,54 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
       bufferedCollectorInformation.addCollector(errorCollector, timestamp);
 
       // Forward the message to the buffering stage to wait for the schema to be updated.
-      unProcessed.forEach(
-          tv ->
-              o.get(retryElementsWaitingForSchemaTag)
-                  .outputWithTimestamp(tv.getValue(), tv.getTimestamp()));
+      if (!processed) {
+        o.get(retryElementsWaitingForSchemaTag).outputWithTimestamp(element, timestamp);
+      }
     }
   }
 
-  private boolean processSingleElement(
+  @FinishBundle
+  public void finishBundle(FinishBundleContext c) throws Exception {
+    if (!errorCollectors.isEmpty()) {
+      for (Map.Entry<DestinationT, BufferedCollectorInformation> e : errorCollectors.entrySet()) {
+        if (e.getValue().collector != null) {
+          c.output(
+              patchTableSchemaTag,
+              KV.of(
+                  e.getKey(),
+                  UpgradeTableSchema.getIncrementalSchema(
+                      e.getValue().collector, e.getValue().schema)),
+              e.getValue().timestamp,
+              GlobalWindow.INSTANCE);
+        }
+      }
+    }
+    errorCollectors.clear();
+  }
+
+  public Iterable<TimestampedValue<KV<DestinationT, ElementT>>> handleProcessElements(
+      StorageApiDynamicDestinations.MessageConverter<ElementT> messageConverter,
+      Iterable<TimestampedValue<KV<DestinationT, ElementT>>> values,
+      MultiOutputReceiver o,
+      TableRowToStorageApiProto.ErrorCollector errorCollector)
+      throws Exception {
+    List<TimestampedValue<KV<DestinationT, ElementT>>> unprocessedElements = Lists.newArrayList();
+
+    for (TimestampedValue<KV<DestinationT, ElementT>> value : values) {
+      if (!handleProcessElement(
+          messageConverter,
+          value.getValue().getKey(),
+          value.getValue().getValue(),
+          value.getTimestamp(),
+          o,
+          errorCollector)) {
+        unprocessedElements.add(value);
+      }
+    }
+    return unprocessedElements;
+  }
+
+  private boolean handleProcessElement(
       StorageApiDynamicDestinations.MessageConverter<ElementT> messageConverter,
       DestinationT destination,
       ElementT element,
@@ -235,6 +262,8 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
       payload =
           messageConverter.toMessage(element, rowMutationInformation, errorCollector, timestamp);
     } catch (TableRowToStorageApiProto.SchemaConversionException conversionException) {
+      // If the user did not set schemaUpdateOptions or if we encounter an error we cannot address
+      // via schema update, the error is caught here.
       TableRow failsafeTableRow;
       try {
         failsafeTableRow = messageConverter.toFailsafeTableRow(element);
@@ -266,49 +295,9 @@ public class ConvertMessagesDoFn<DestinationT extends @NonNull Object, ElementT>
     if (errorCollector.isEmpty()) {
       o.get(successfulWritesTag).outputWithTimestamp(KV.of(destination, payload), timestamp);
       return true;
+    } else {
+      // This should only happen if the user sets schemaUpdateOptions.
+      return false;
     }
-    return false;
-  }
-
-  @FinishBundle
-  public void finishBundle(FinishBundleContext c) throws Exception {
-    if (!errorCollectors.isEmpty()) {
-      for (Map.Entry<DestinationT, BufferedCollectorInformation> e : errorCollectors.entrySet()) {
-        if (e.getValue().collector != null) {
-          c.output(
-              patchTableSchemaTag,
-              KV.of(
-                  e.getKey(),
-                  UpgradeTableSchema.getIncrementalSchema(
-                      e.getValue().collector, e.getValue().schema)),
-              e.getValue().timestamp,
-              GlobalWindow.INSTANCE);
-        }
-      }
-    }
-    errorCollectors.clear();
-  }
-
-  public Iterable<TimestampedValue<KV<DestinationT, ElementT>>> handleProcessElements(
-      StorageApiDynamicDestinations.MessageConverter<ElementT> messageConverter,
-      Iterable<TimestampedValue<KV<DestinationT, ElementT>>> values,
-      MultiOutputReceiver o,
-      TableRowToStorageApiProto.ErrorCollector errorCollector)
-      throws Exception {
-    List<TimestampedValue<KV<DestinationT, ElementT>>> unprocessedElements = Lists.newArrayList();
-
-    for (TimestampedValue<KV<DestinationT, ElementT>> value : values) {
-      if (!processSingleElement(
-          messageConverter,
-          value.getValue().getKey(),
-          value.getValue().getValue(),
-          value.getTimestamp(),
-          o,
-          errorCollector)) {
-        // This should only happen if the user sets schemaUpdateOptions.
-        unprocessedElements.add(value);
-      }
-    }
-    return unprocessedElements;
   }
 }

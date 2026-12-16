@@ -107,17 +107,23 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       localMessageConverters.invalidateAll();
       localGeneration = gen;
     }
-    // Lookup first in the local cache, and fall back to the static cache if necessary.
-    MessageConverter<ElementT> result =
-        localMessageConverters.get(
-            destination,
-            () ->
-                (MessageConverter<ElementT>)
-                    CACHED_MESSAGE_CONVERTERS.get(
-                        KV.of(operationName, destination),
-                        () ->
-                            dynamicDestinations.getMessageConverter(
-                                destination, pipelineOptions, datasetService, writeStreamService)));
+    // Lookup first in the local cache without allocating a Callable lambda on cache hits.
+    @Nullable MessageConverter<ElementT> result = localMessageConverters.getIfPresent(destination);
+    if (result == null) {
+      result =
+          localMessageConverters.get(
+              destination,
+              () ->
+                  (MessageConverter<ElementT>)
+                      CACHED_MESSAGE_CONVERTERS.get(
+                          KV.of(operationName, destination),
+                          () ->
+                              dynamicDestinations.getMessageConverter(
+                                  destination,
+                                  pipelineOptions,
+                                  datasetService,
+                                  writeStreamService)));
+    }
     lastEntry = new LastEntry<>(destination, result, gen, now + FAST_CACHE_TTL_NANOS);
     return result;
   }

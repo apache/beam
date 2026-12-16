@@ -34,6 +34,7 @@ import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.Preconditions;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 
 /** Storage API DynamicDestinations used when the input is a Beam Row. */
 class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNull Object>
@@ -128,7 +129,7 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
         T element,
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions,
-        org.joda.time.@Nullable Instant timestamp)
+        @Nullable Instant timestamp)
         throws Exception {
       String changeType = null;
       String changeSequenceNum = null;
@@ -181,7 +182,8 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
           payloadBytes,
           null,
           formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
-          timestamp);
+          timestamp,
+          null);
     }
 
     @Override
