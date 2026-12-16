@@ -220,8 +220,9 @@ export function shouldExcludeCheck(check: { name: string }): boolean {
 }
 
 export function isDeterministicLintWorkflow(workflowName: string): boolean {
+  const normalized = (workflowName || "").replace(/_/g, " ");
   return DETERMINISTIC_LINT_PATTERNS.some((pattern) =>
-    pattern.test(workflowName || "")
+    pattern.test(normalized)
   );
 }
 

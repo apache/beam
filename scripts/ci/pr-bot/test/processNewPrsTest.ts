@@ -115,6 +115,10 @@ describe("processNewPrs gating", function () {
           user: { login: "github-actions[bot]" },
           commit_id: "oldsha",
         },
+        {
+          user: { login: "github-actions[bot]" },
+          commit_id: null,
+        },
       ],
     };
 

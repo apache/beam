@@ -109,7 +109,7 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed("assign set of reviewers")
         );
-        return true;
+        return false;
       }
       await assignReviewerSet(
         payload,
@@ -128,7 +128,7 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed("r: @username")
         );
-        return true;
+        return false;
       }
       await manuallyAssignedToReviewer(pullNumber, stateClient, deps);
     } else if (commentText.indexOf("assign to next reviewer") > -1) {
@@ -148,7 +148,7 @@ export async function processCommand(
             "stop reviewer notifications"
           )
         );
-        return true;
+        return false;
       }
       await stopReviewerNotifications(
         pullNumber,
@@ -166,7 +166,7 @@ export async function processCommand(
           pullNumber,
           commentStrings.externalCommandNotAllowed("assign set of reviewers")
         );
-        return true;
+        return false;
       }
       await assignReviewerSet(
         payload,
