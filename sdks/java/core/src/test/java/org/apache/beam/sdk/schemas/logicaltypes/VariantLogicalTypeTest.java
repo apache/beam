@@ -90,8 +90,20 @@ public class VariantLogicalTypeTest {
             .addNullableField("metadata", FieldType.BYTES)
             .addNullableField("value", FieldType.BYTES)
             .build();
-    Row base = Row.withSchema(nullableBase).addValues(null, new byte[] {0x00}).build();
-    assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(base));
+    Row nullMetadata = Row.withSchema(nullableBase).addValues(null, new byte[] {0x00}).build();
+    assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullMetadata));
+    Row nullValue =
+        Row.withSchema(nullableBase).addValues(new byte[] {0x01, 0x00, 0x00}, null).build();
+    assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullValue));
+  }
+
+  @Test
+  public void testReadsRepresentationFieldsByNameWhenReordered() {
+    Schema reorderedBase =
+        Schema.builder().addByteArrayField("value").addByteArrayField("metadata").build();
+    Row reordered =
+        Row.withSchema(reorderedBase).addValues(PAYLOAD.value(), PAYLOAD.metadata()).build();
+    assertEquals(PAYLOAD, SqlTypes.VARIANT.toInputType(reordered));
   }
 
   @Test

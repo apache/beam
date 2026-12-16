@@ -56,6 +56,8 @@ public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
   public static final Schema BASE_SCHEMA =
       Schema.builder().addByteArrayField(METADATA_FIELD).addByteArrayField(VALUE_FIELD).build();
 
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(BASE_SCHEMA);
+
   @Override
   public String getIdentifier() {
     return IDENTIFIER;
@@ -68,18 +70,31 @@ public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
 
   @Override
   public Schema.FieldType getBaseType() {
-    return Schema.FieldType.row(BASE_SCHEMA);
+    return BASE_TYPE;
   }
 
   @Override
   public Row toBaseType(Variant input) {
-    return Row.withSchema(BASE_SCHEMA).addValues(input.metadata(), input.value()).build();
+    // metadata() and value() are never null, so the values can be attached without validation.
+    return Row.attachValues(BASE_SCHEMA, input.metadata(), input.value());
   }
 
+  /**
+   * Reads the fields by position when the row has the canonical {@code (metadata, value)} layout,
+   * and by name otherwise, so a row whose schema lists the fields in another order is still read
+   * correctly.
+   */
   @Override
+  @SuppressWarnings("ReferenceEquality")
   public Variant toInputType(Row base) {
-    byte[] metadata = base.getBytes(0);
-    byte[] value = base.getBytes(1);
+    Schema baseSchema = base.getSchema();
+    boolean positional =
+        baseSchema == BASE_SCHEMA
+            || (baseSchema.getFieldCount() == 2
+                && METADATA_FIELD.equals(baseSchema.getField(0).getName())
+                && VALUE_FIELD.equals(baseSchema.getField(1).getName()));
+    byte[] metadata = positional ? base.getBytes(0) : base.getBytes(METADATA_FIELD);
+    byte[] value = positional ? base.getBytes(1) : base.getBytes(VALUE_FIELD);
     if (metadata == null || value == null) {
       throw new IllegalArgumentException(
           "Variant representation row must have non-null metadata and value, got " + base);
