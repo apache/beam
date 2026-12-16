@@ -167,10 +167,21 @@ describe("githubUtils", function () {
           "unknown",
           fakeConfig,
           async () => {
-            throw new Error("404");
+            const err: any = new Error("Not Found");
+            err.status = 404;
+            throw err;
           }
         ),
         false
+      );
+      await assert.rejects(
+        () =>
+          isCommitterOrTrustedContributor("committer1", fakeConfig, async () => {
+            const err: any = new Error("Internal Server Error");
+            err.status = 500;
+            throw err;
+          }),
+        /Internal Server Error/
       );
     });
   });
