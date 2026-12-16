@@ -83,7 +83,6 @@ describe("userCommand authorization", function () {
       "R: @alice please review",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -112,7 +111,6 @@ describe("userCommand authorization", function () {
       "assign set of reviewers",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -138,7 +136,6 @@ describe("userCommand authorization", function () {
       "stop reviewer notifications",
       stateClient2,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => false,
         addPrCommentFn: async (_pr, body) => {
@@ -166,7 +163,6 @@ describe("userCommand authorization", function () {
       "R: @alice",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async (u) =>
           fakeReviewerConfig.isTrustedContributor(u),
@@ -186,7 +182,6 @@ describe("userCommand authorization", function () {
       "assign set of reviewers",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => true,
         addPrCommentFn: async (_pr, body) => {
@@ -213,7 +208,6 @@ describe("userCommand authorization", function () {
       "Assigning reviewers:\n\nR: @alice for label Python.",
       stateClient,
       fakeReviewerConfig,
-      undefined,
       {
         isAuthorizedActorFn: async () => true,
       }

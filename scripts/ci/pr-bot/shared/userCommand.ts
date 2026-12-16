@@ -47,7 +47,6 @@ export async function processCommand(
   commentText: string,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   // Don't process any commands from our bot or other automated bot accounts.
@@ -81,7 +80,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else {
@@ -104,7 +102,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else if (commentText.indexOf("stop reviewer notifications") > -1) {
@@ -126,7 +123,7 @@ export async function processCommand(
     } else if (commentText.indexOf("remind me after tests pass") > -1) {
       await remindAfterTestsPass(pullNumber, commentAuthor, stateClient, deps);
     } else if (commentText.indexOf("waiting on author") > -1) {
-      await waitOnAuthor(payload, pullNumber, stateClient, pull, deps);
+      await waitOnAuthor(payload, pullNumber, stateClient, deps);
     } else if (commentText.indexOf("assign set of reviewers") > -1) {
       if (!(await isAuthorizedActor(commentAuthor))) {
         await addPrComment(
@@ -140,7 +137,6 @@ export async function processCommand(
         pullNumber,
         stateClient,
         reviewerConfig,
-        pull,
         deps
       );
     } else {
@@ -156,7 +152,6 @@ async function assignToNextReviewer(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
@@ -205,10 +200,6 @@ async function assignToNextReviewer(
     // Set next action to reviewer
     await nextActionReviewers(pullNumber, existingLabels);
     prState.nextAction = "Reviewers";
-    if (pull?.head?.sha) {
-      prState.lastHeadSha = pull.head.sha;
-    }
-    prState.lastActionAt = Date.now();
 
     // Persist state
     await stateClient.writePrState(pullNumber, prState);
@@ -271,7 +262,6 @@ async function waitOnAuthor(
   payload: any,
   pullNumber: number,
   stateClient: typeof StateClient,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const nextActionAuthor = deps.nextActionAuthorFn ?? github.nextActionAuthor;
@@ -279,10 +269,6 @@ async function waitOnAuthor(
   await nextActionAuthor(pullNumber, existingLabels);
   let prState = await stateClient.getPrState(pullNumber);
   prState.nextAction = "Author";
-  if (pull?.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = Date.now();
   await stateClient.writePrState(pullNumber, prState);
 }
 
@@ -291,7 +277,6 @@ async function assignReviewerSet(
   pullNumber: number,
   stateClient: typeof StateClient,
   reviewerConfig: typeof ReviewerConfig,
-  pull?: any,
   deps: UserCommandDeps = {}
 ) {
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
@@ -365,10 +350,6 @@ async function assignReviewerSet(
 
   await nextActionReviewers(pullNumber, existingLabels);
   prState.nextAction = "Reviewers";
-  if (pull?.head?.sha) {
-    prState.lastHeadSha = pull.head.sha;
-  }
-  prState.lastActionAt = Date.now();
 
   await stateClient.writePrState(pullNumber, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
