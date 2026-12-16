@@ -107,17 +107,24 @@ describe("processNewPrs gating", function () {
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
 
-  it("matches automated reviews only for the current head commit SHA", async function () {
+  it("matches automated reviews only for the current head commit SHA and Gemini marker", async function () {
     const mockClient = {
       rest: { pulls: { listReviews: "listReviews" } },
       paginate: async () => [
         {
           user: { login: "github-actions[bot]" },
           commit_id: "oldsha",
+          body: "Review summary\nTip: Comment `/gemini review`",
+        },
+        {
+          user: { login: "github-actions[bot]" },
+          commit_id: "newsha",
+          body: "Unrelated bot workflow review",
         },
         {
           user: { login: "github-actions[bot]" },
           commit_id: null,
+          body: "Review summary\nTip: Comment `/gemini review`",
         },
       ],
     };
