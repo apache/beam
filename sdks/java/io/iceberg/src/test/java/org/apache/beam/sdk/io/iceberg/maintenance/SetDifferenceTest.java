@@ -269,6 +269,54 @@ public class SetDifferenceTest {
     assertTrue(e.getCause().getMessage().contains("s3://bucket/data/live.parquet"));
   }
 
+  /** A broken policy that reports a conflict without declaring {@code reportsConflicts()}. */
+  private static class UndeclaredConflictPolicy extends CollectingPolicy {
+    @Override
+    KV<String, String> key(FileInfo file) {
+      return KV.of(file.getTableIdentifier(), file.getPath());
+    }
+
+    @Override
+    List<FileInfo> choose(List<FileInfo> files) {
+      return ImmutableList.of();
+    }
+
+    @Override
+    public SetDifference.Decision extractOutput(List<FileInfo> files) {
+      return new SetDifference.Decision(
+          ImmutableList.of(), !files.isEmpty(), ImmutableList.of("(a, b)"));
+    }
+  }
+
+  @Test
+  public void testRejectsPolicyThatReportsUndeclaredConflicts() {
+    pipeline
+        .apply(Create.of(candidate("s3://bucket/data/x.parquet", TABLE_A)))
+        .apply(SetDifference.withPolicy(new UndeclaredConflictPolicy()));
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertTrue(e.getCause() instanceof IllegalStateException);
+    assertTrue(e.getCause().getMessage().contains("without declaring reportsConflicts()"));
+  }
+
+  @Test
+  public void testWithConflictsAcceptsUndeclaredConflicts() {
+    // withConflicts emits whatever conflicts a policy reports, declared or not.
+    SetDifference.Result result =
+        pipeline
+            .apply(Create.of(candidate("s3://bucket/data/x.parquet", TABLE_A)))
+            .apply(SetDifference.withConflicts(new UndeclaredConflictPolicy()));
+    PAssert.that(result.deletions()).empty();
+    PAssert.that(result.conflicts()).containsInAnyOrder(KV.of(TABLE_A, "(a, b)"));
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testRejectsNullPolicy() {
+    assertThrows(IllegalArgumentException.class, () -> SetDifference.withPolicy(null));
+    assertThrows(IllegalArgumentException.class, () -> SetDifference.withConflicts(null));
+  }
+
   @Test
   public void testExactLocationKeyIsTableAndLocation() {
     SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();

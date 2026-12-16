@@ -115,6 +115,9 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
    *     key may list several schemes separated by commas, as in Spark (for example {@code "s3a,s3n"
    *     -> "s3"})
    * @param equalAuthorities authorities to treat as equal, in the same form
+   * @throws IllegalArgumentException if a map is invalid ({@link #flatten}), or if a scheme or
+   *     authority is mapped to a value that is itself mapped to another value: each is mapped only
+   *     once, as in Iceberg's {@link FileURI}, so such chains would not make the values equal
    */
   static OrphanLocationPolicy of(
       PrefixMismatchMode prefixMismatchMode,
@@ -123,15 +126,38 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
     checkArgumentNotNull(prefixMismatchMode, "prefixMismatchMode must not be null");
     Map<String, String> schemes = new HashMap<>(flatten(DEFAULT_EQUAL_SCHEMES));
     schemes.putAll(flatten(equalSchemes));
-    return new OrphanLocationPolicy(
-        prefixMismatchMode, ImmutableMap.copyOf(schemes), flatten(equalAuthorities));
+    ImmutableMap<String, String> mergedSchemes = ImmutableMap.copyOf(schemes);
+    ImmutableMap<String, String> authorities = flatten(equalAuthorities);
+    checkMappedOnce(mergedSchemes, "Equal schemes (including the default s3a,s3n -> s3)");
+    checkMappedOnce(authorities, "Equal authorities");
+    return new OrphanLocationPolicy(prefixMismatchMode, mergedSchemes, authorities);
+  }
+
+  /**
+   * Checks that every target of {@code map} is mapped to itself or not at all. {@link FileURI} maps
+   * a scheme or authority once, so with {@code a -> b} and {@code b -> c}, {@code a} becomes {@code
+   * b} and {@code b} becomes {@code c}, and the two never match.
+   */
+  private static void checkMappedOnce(Map<String, String> map, String description) {
+    for (Map.Entry<String, String> entry : map.entrySet()) {
+      @Nullable String next = map.get(entry.getValue());
+      checkArgument(
+          next == null || next.equals(entry.getValue()),
+          "%s map %s to %s, but %s is mapped to %s. Each value is mapped only once, so map every"
+              + " equal value directly to the same final value.",
+          description,
+          entry.getKey(),
+          entry.getValue(),
+          entry.getValue(),
+          next);
+    }
   }
 
   /**
    * Splits keys that list several values separated by commas, as Spark's action does.
    *
-   * @throws IllegalArgumentException if a key or value is null, or if one split key is mapped to
-   *     two different values
+   * @throws IllegalArgumentException if a key or value is null or blank, or if one split key is
+   *     mapped to two different values
    */
   static ImmutableMap<String, String> flatten(Map<String, String> map) {
     checkArgumentNotNull(map, "map must not be null");
@@ -140,7 +166,10 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
       String keys = checkArgumentNotNull(entry.getKey(), "Keys must not be null: %s", map);
       String value =
           checkArgumentNotNull(entry.getValue(), "Values must not be null: %s", map).trim();
+      checkArgument(!value.isEmpty(), "Values must not be blank: %s", map);
+      boolean anyKey = false;
       for (String key : COMMA_SPLITTER.split(keys)) {
+        anyKey = true;
         @Nullable String previous = flattened.put(key, value);
         checkArgument(
             previous == null || previous.equals(value),
@@ -149,6 +178,7 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
             previous,
             value);
       }
+      checkArgument(anyKey, "Keys must not be blank: %s", map);
     }
     return ImmutableMap.copyOf(flattened);
   }

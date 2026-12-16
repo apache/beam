@@ -26,7 +26,9 @@ import static org.junit.Assert.assertTrue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
@@ -288,6 +290,18 @@ public class OrphanLocationPolicyTest {
     // Percent signs are kept literally, so an encoded and a decoded spelling differ.
     assertEquals(KV.of(TABLE_A, "/a%20b"), policy.key(listed("s3://bucket/a%20b")));
     assertNotEquals(policy.key(listed("s3://bucket/a%20b")), policy.key(listed("s3://bucket/a b")));
+    // Dot segments are removed.
+    assertEquals(
+        policy.key(listed("s3://bucket/data/x")),
+        policy.key(listed("s3://bucket/data/./tmp/../x")));
+  }
+
+  @Test
+  public void testKeyRejectsLocationsWithoutPath() {
+    // Such locations fail the pipeline rather than being matched or deleted.
+    OrphanLocationPolicy policy = policy(PrefixMismatchMode.ERROR);
+    assertThrows(IllegalArgumentException.class, () -> policy.key(listed("")));
+    assertThrows(IllegalArgumentException.class, () -> policy.key(listed("s3:")));
   }
 
   @Test
@@ -315,6 +329,68 @@ public class OrphanLocationPolicyTest {
             IllegalArgumentException.class,
             () -> OrphanLocationPolicy.flatten(ImmutableMap.of("a,b", "x", "b", "y")));
     assertTrue(e.getMessage().contains("b is mapped to both"));
+  }
+
+  @Test
+  public void testFlattenRejectsInvalidMaps() {
+    assertThrows(IllegalArgumentException.class, () -> OrphanLocationPolicy.flatten(null));
+    Map<String, String> nullKey = new HashMap<>();
+    nullKey.put(null, "s3");
+    assertThrows(IllegalArgumentException.class, () -> OrphanLocationPolicy.flatten(nullKey));
+    Map<String, String> nullValue = new HashMap<>();
+    nullValue.put("s3a", null);
+    assertThrows(IllegalArgumentException.class, () -> OrphanLocationPolicy.flatten(nullValue));
+    for (Map<String, String> blank :
+        ImmutableList.<Map<String, String>>of(
+            ImmutableMap.of("", "s3"), ImmutableMap.of(" , ", "s3"), ImmutableMap.of("s3a", " "))) {
+      IllegalArgumentException e =
+          assertThrows(IllegalArgumentException.class, () -> OrphanLocationPolicy.flatten(blank));
+      assertTrue(e.getMessage(), e.getMessage().contains("must not be blank"));
+    }
+  }
+
+  @Test
+  public void testRejectsNullMode() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> OrphanLocationPolicy.of(null, ImmutableMap.of(), ImmutableMap.of()));
+  }
+
+  @Test
+  public void testRejectsMappingsThatWouldNotMatch() {
+    // Each scheme or authority is mapped once, so mapping s3 to s3a would swap s3 and s3a, given
+    // the default s3a -> s3.
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                OrphanLocationPolicy.of(
+                    PrefixMismatchMode.ERROR, ImmutableMap.of("s3", "s3a"), ImmutableMap.of()));
+    assertTrue(e.getMessage(), e.getMessage().contains("Equal schemes"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            OrphanLocationPolicy.of(
+                PrefixMismatchMode.ERROR, ImmutableMap.of("s3,s3n", "s3a"), ImmutableMap.of()));
+    // Chains are rejected too.
+    e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                OrphanLocationPolicy.of(
+                    PrefixMismatchMode.ERROR,
+                    ImmutableMap.of(),
+                    ImmutableMap.of("a", "b", "b", "c")));
+    assertTrue(e.getMessage(), e.getMessage().contains("Equal authorities map a to b"));
+
+    // Mapping every equal value directly to one target, including itself, is allowed.
+    OrphanLocationPolicy policy =
+        OrphanLocationPolicy.of(
+            PrefixMismatchMode.ERROR,
+            ImmutableMap.of("s3,s3a,s3n", "s3a"),
+            ImmutableMap.of("a,b,c", "c"));
+    assertTrue(decide(policy, reachable("s3a://a/x"), listed("s3://c/x")).conflicts().isEmpty());
+    assertTrue(decide(policy, reachable("s3n://b/x"), listed("s3a://a/x")).conflicts().isEmpty());
   }
 
   /**
@@ -520,6 +596,45 @@ public class OrphanLocationPolicyTest {
                         listed("hdfs://nn2/warehouse/orphan.parquet")))
                 .apply(SetDifference.withPolicy(policy(PrefixMismatchMode.IGNORE))))
         .containsInAnyOrder(listed("hdfs://nn2/warehouse/orphan.parquet"));
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testSetDifferenceWithDeleteMode() {
+    PAssert.that(
+            pipeline
+                .apply(
+                    Create.of(
+                        reachable("hdfs://nn1/warehouse/x.parquet"),
+                        listed("hdfs://nn2/warehouse/x.parquet"),
+                        listed("hdfs://nn1/warehouse/x.parquet"),
+                        listed("hdfs://nn2/warehouse/orphan.parquet")))
+                .apply(SetDifference.withPolicy(policy(PrefixMismatchMode.DELETE))))
+        .containsInAnyOrder(
+            listed("hdfs://nn2/warehouse/x.parquet"),
+            listed("hdfs://nn2/warehouse/orphan.parquet"));
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testDistinctConflictsOfOneTableAreAllEmitted() {
+    SetDifference.Result result =
+        pipeline
+            .apply(
+                Create.of(
+                    reachable("hdfs://nn1/warehouse/x.parquet"),
+                    listed("hdfs://nn2/warehouse/x.parquet"),
+                    reachable("hdfs://nn1/warehouse/y.parquet"),
+                    listed("hdfs://nn3/warehouse/y.parquet"),
+                    reachable("hdfs://nn1/warehouse/z.parquet"),
+                    listed("webhdfs://nn2/warehouse/z.parquet")))
+            .apply(SetDifference.withConflicts(policy(PrefixMismatchMode.ERROR)));
+    PAssert.that(result.deletions()).empty();
+    PAssert.that(result.conflicts())
+        .containsInAnyOrder(
+            KV.of(TABLE_A, "(nn1, nn2)"),
+            KV.of(TABLE_A, "(nn1, nn3)"),
+            KV.of(TABLE_A, "(hdfs, webhdfs)"));
     pipeline.run().waitUntilFinish();
   }
 

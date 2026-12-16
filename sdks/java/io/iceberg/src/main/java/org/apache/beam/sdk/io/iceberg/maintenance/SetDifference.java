@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
@@ -229,7 +230,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
     @Override
     public Result expand(PCollection<FileInfo> files) {
-      Result result = SetDifference.expand(files, policy);
+      Result result = SetDifference.expand(files, policy, true);
       return new Result(
           files.getPipeline(),
           result.deletions(),
@@ -255,6 +256,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
    *     would drop; use {@link #withConflicts} for such a policy
    */
   static SetDifference withPolicy(Policy<?> policy) {
+    checkArgumentNotNull(policy, "policy must not be null");
     checkArgument(
         !policy.reportsConflicts(),
         "Policy %s reports conflicts; apply it with SetDifference.withConflicts",
@@ -264,15 +266,22 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
   /** Matches files with {@code policy}, and also emits the conflicts that it reports. */
   static WithConflicts withConflicts(Policy<?> policy) {
+    checkArgumentNotNull(policy, "policy must not be null");
     return new WithConflicts(policy);
   }
 
   @Override
   public PCollection<FileInfo> expand(PCollection<FileInfo> files) {
-    return expand(files, policy).deletions();
+    return expand(files, policy, false).deletions();
   }
 
-  private static Result expand(PCollection<FileInfo> files, Policy<?> policy) {
+  /**
+   * @param allowConflicts whether the policy may report conflicts; if not, a conflict fails the
+   *     bundle, as a policy that reports conflicts without declaring {@link
+   *     Policy#reportsConflicts()} would otherwise have them dropped
+   */
+  private static Result expand(
+      PCollection<FileInfo> files, Policy<?> policy, boolean allowConflicts) {
     Coder<FileInfo> fileInfoCoder = files.getCoder();
     PCollectionTuple emitted =
         files
@@ -286,7 +295,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
             .apply("Combine", Combine.perKey(policy))
             .apply(
                 "Emit",
-                ParDo.of(new EmitFn(policy.toString()))
+                ParDo.of(new EmitFn(policy.toString(), allowConflicts))
                     .withOutputTags(DELETIONS, TupleTagList.of(CONFLICTS)));
     return new Result(
         files.getPipeline(),
@@ -296,6 +305,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
 
   private static class EmitFn extends DoFn<KV<KV<String, String>, Decision>, FileInfo> {
     private final String policyName;
+    private final boolean allowConflicts;
     private final Counter candidatesProtected =
         Metrics.counter(SetDifference.class, CANDIDATES_PROTECTED);
     private final Counter candidatesEmitted =
@@ -303,13 +313,20 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
     private final Counter candidatesConflicting =
         Metrics.counter(SetDifference.class, CANDIDATES_CONFLICTING);
 
-    EmitFn(String policyName) {
+    EmitFn(String policyName, boolean allowConflicts) {
       this.policyName = policyName;
+      this.allowConflicts = allowConflicts;
     }
 
     @ProcessElement
     public void processElement(
         @Element KV<KV<String, String>, Decision> decision, MultiOutputReceiver output) {
+      List<String> conflicts = decision.getValue().conflicts();
+      checkState(
+          allowConflicts || conflicts.isEmpty(),
+          "Policy %s reported conflicts without declaring reportsConflicts(): %s",
+          policyName,
+          conflicts);
       List<FileInfo> toDelete = decision.getValue().toDelete();
       for (FileInfo file : toDelete) {
         checkState(
@@ -323,7 +340,6 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
       if (toDelete.isEmpty() && decision.getValue().hadCandidates()) {
         candidatesProtected.inc();
       }
-      List<String> conflicts = decision.getValue().conflicts();
       if (!conflicts.isEmpty()) {
         candidatesConflicting.inc();
         String tableIdentifier = decision.getKey().getKey();
