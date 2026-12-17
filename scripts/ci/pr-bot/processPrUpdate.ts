@@ -119,10 +119,17 @@ async function processPrComment(
     return;
   }
 
-  // If comment was from the author, we should shift attention back to the reviewers.
+  // If comment was from the author, we should shift attention back to the reviewers,
+  // unless it is a bot trigger (e.g. `/gemini review`) rather than a reply to human reviewers.
   console.log(
     "No command to be processed, checking if we should shift attention to reviewers"
   );
+  if (commentContents.toLowerCase().includes("/gemini review")) {
+    console.log(
+      "Comment is a /gemini review trigger; not shifting attention to reviewers"
+    );
+    return;
+  }
   if (pullAuthor === commentAuthor) {
     await setNextActionReviewers(payload, pull, stateClient);
   } else {

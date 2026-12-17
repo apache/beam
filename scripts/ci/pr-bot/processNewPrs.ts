@@ -27,8 +27,10 @@ const {
   REPO,
   PATH_TO_CONFIG_FILE,
   REVIEWERS_ACTION,
+  AUTHOR_ACTION,
   AWAITING_TRIAGE_LABEL,
   NO_MATCHING_LABEL,
+  NEXT_ACTION_AUTHOR_LABEL,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
 
@@ -307,8 +309,15 @@ export async function processPull(
           commentStrings.assignCommitter(chosenCommitter)
         );
         await github.requestPrReviewers(pull.number, [chosenCommitter]);
-        await github.nextActionReviewers(pull.number, pull.labels);
-        prState.nextAction = REVIEWERS_ACTION;
+        if (github.hasLabel(pull, NEXT_ACTION_AUTHOR_LABEL)) {
+          console.log(
+            `Preserving ${NEXT_ACTION_AUTHOR_LABEL} on PR ${pull.number}`
+          );
+          prState.nextAction = AUTHOR_ACTION;
+        } else {
+          await github.nextActionReviewers(pull.number, pull.labels);
+          prState.nextAction = REVIEWERS_ACTION;
+        }
 
         // Persist state
         await stateClient.writePrState(pull.number, prState);
@@ -383,8 +392,13 @@ export async function processPull(
     Object.values(prState.reviewersAssignedForLabels)
   );
 
-  await github.nextActionReviewers(pull.number, pull.labels);
-  prState.nextAction = "Reviewers";
+  if (github.hasLabel(pull, NEXT_ACTION_AUTHOR_LABEL)) {
+    console.log(`Preserving ${NEXT_ACTION_AUTHOR_LABEL} on PR ${pull.number}`);
+    prState.nextAction = AUTHOR_ACTION;
+  } else {
+    await github.nextActionReviewers(pull.number, pull.labels);
+    prState.nextAction = REVIEWERS_ACTION;
+  }
   prState.reviewersAssignedAt = Date.now();
 
   await stateClient.writePrState(pull.number, prState);
