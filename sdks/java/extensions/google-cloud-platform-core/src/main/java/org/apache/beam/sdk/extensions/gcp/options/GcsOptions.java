@@ -161,12 +161,27 @@ public interface GcsOptions extends ApplicationNameOptions, GcpOptions, Pipeline
 
   void setGcsPerformanceMetrics(Boolean reportPerformanceMetrics);
 
-  @Description("Read timeout for gcs http requests")
+  /**
+   * Read timeout for GCS HTTP requests, in milliseconds. If unset, 80 seconds is used. Zero means
+   * no timeout.
+   */
+  @Description(
+      "Read timeout for gcs http requests, in milliseconds. If unset, defaults to 80000."
+          + " Zero means no timeout.")
   @Nullable Integer getGcsHttpRequestReadTimeout();
 
   void setGcsHttpRequestReadTimeout(@Nullable Integer timeoutMs);
 
-  @Description("Write timeout for gcs http requests.")
+  /**
+   * Write timeout for GCS HTTP requests, in milliseconds.
+   *
+   * <p>Only applicable to GcsUtil V1 (selected with the {@code disable_gcsutil_v2} experiment).
+   * GcsUtil V2 (the default) does not apply a write timeout.
+   */
+  @Description(
+      "Write timeout for gcs http requests, in milliseconds. Only applicable to GcsUtil V1"
+          + " (selected with the disable_gcsutil_v2 experiment); GcsUtil V2 (the default) does"
+          + " not apply a write timeout.")
   @Nullable Integer getGcsHttpRequestWriteTimeout();
 
   void setGcsHttpRequestWriteTimeout(@Nullable Integer timeoutMs);

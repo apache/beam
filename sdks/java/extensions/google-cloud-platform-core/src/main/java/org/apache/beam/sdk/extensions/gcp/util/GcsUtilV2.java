@@ -148,6 +148,18 @@ class GcsUtilV2 {
   private static final int MAX_REQUESTS_PER_BATCH = 100;
 
   /**
+   * HTTP read timeout applied when {@link GcsOptions#getGcsHttpRequestReadTimeout} is unset.
+   * Mirrors the default of {@code GcsUtilV1} (see {@link RetryHttpRequestInitializer}), which
+   * java-storage does not share: it leaves the timeout to google-http-client, whose 20 seconds is
+   * too short for rewrites. When Cloud Storage has to copy an object's bytes, one rewrite call can
+   * take up to about 30 seconds, and a call that times out is started again from the beginning.
+   *
+   * <p>Only the timeout matches {@code GcsUtilV1}. An attempt that runs into it has used up
+   * java-storage's default retry budget of 50 seconds, so it is not retried.
+   */
+  @VisibleForTesting static final int DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 80 * 1000;
+
+  /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
    * AsyncWriteChannelOptions} default, which java-storage does not share. Reference link:
    * https://github.com/GoogleCloudDataproc/hadoop-connectors/blob/v3.1.14/util/src/main/java/com/google/cloud/hadoop/util/AsyncWriteChannelOptions.java#L72
@@ -224,11 +236,22 @@ class GcsUtilV2 {
       }
     }
 
+    // Set the read timeout explicitly rather than inheriting google-http-client's 20 seconds, which
+    // fails rewrites that have to copy an object's bytes. Zero means no timeout.
+    @Nullable Integer configuredReadTimeout = gcsOptions.getGcsHttpRequestReadTimeout();
+    checkArgument(
+        configuredReadTimeout == null || configuredReadTimeout >= 0,
+        "gcsHttpRequestReadTimeout must not be negative, but was %s",
+        configuredReadTimeout);
+    int readTimeoutMillis =
+        configuredReadTimeout != null ? configuredReadTimeout : DEFAULT_HTTP_READ_TIMEOUT_MILLIS;
+
     // Use the process-wide shared HTTP transport rather than letting each client create its own, so
     // a new client reuses established connections instead of opening new ones on its first request.
     storageOptionsBuilder.setTransportOptions(
         StorageOptions.getDefaultHttpTransportOptions().toBuilder()
             .setHttpTransportFactory(Transport::getTransport)
+            .setReadTimeout(readTimeoutMillis)
             .build());
     // Use the uniform retry strategy so that unconditional deletes and overwrites (such as in
     // rewriteOne, remove, and removeBucket) also retry transient 5xx/429/408 storage errors,

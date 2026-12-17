@@ -106,8 +106,8 @@ import org.mockito.Mockito;
  * <p>Covers three things without making any request to GCS:
  *
  * <ul>
- *   <li>The storage client is configured from the pipeline options (project, credentials,
- *       endpoint), matching what {@link GcsUtilV1} honors.
+ *   <li>The storage client is configured from the pipeline options (project, credentials, endpoint,
+ *       read timeout), matching what {@link GcsUtilV1} honors.
  *   <li>HTTP metrics and byte counters are installed only when their flags ask for them, and only
  *       when there is a container to report into. The counting logic itself is covered by {@link
  *       TransportTest}.
@@ -296,6 +296,80 @@ public class GcsUtilV2Test {
     options.setGcsEndpoint("https://storage.example.com/storage/v1/");
 
     assertEquals("https://storage.example.com", storageOptionsOf(new GcsUtilV2(options)).getHost());
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // HTTP read timeout
+  // ---------------------------------------------------------------------------------------------
+
+  /** The read timeout, in milliseconds, of a request set up by {@code initializer}. */
+  private static int readTimeoutMillisOf(HttpRequestInitializer initializer) throws IOException {
+    return new MockHttpTransport()
+        .createRequestFactory(initializer)
+        .buildGetRequest(new GenericUrl("https://storage.googleapis.com/test"))
+        .getReadTimeout();
+  }
+
+  /** The read timeout, in milliseconds, of the requests of {@link GcsUtilV1}. */
+  private static int v1ReadTimeoutMillis(GcsOptions options) throws IOException {
+    return readTimeoutMillisOf(Transport.newStorageClient(options).getHttpRequestInitializer());
+  }
+
+  /** The read timeout, in milliseconds, of the requests of {@link GcsUtilV2}. */
+  private static int v2ReadTimeoutMillis(GcsOptions options) throws IOException {
+    return readTimeoutMillisOf(
+        initializerOf(new GcsUtilV2(options).storageWithHttpMetrics(null, false)));
+  }
+
+  /**
+   * java-storage leaves the read timeout to google-http-client, whose 20 seconds is less than a
+   * rewrite that copies the object's bytes can take. V2 must keep the longer timeout of V1.
+   */
+  @Test
+  public void testDefaultHttpReadTimeoutMatchesV1() throws IOException {
+    GcsOptions options = gcsOptions();
+
+    assertEquals(80_000, v2ReadTimeoutMillis(options));
+    assertEquals(v1ReadTimeoutMillis(options), v2ReadTimeoutMillis(options));
+  }
+
+  @Test
+  public void testGcsHttpRequestReadTimeoutIsHonored() throws IOException {
+    GcsOptions options = gcsOptions();
+    options.setGcsHttpRequestReadTimeout(123_000);
+
+    assertEquals(123_000, v2ReadTimeoutMillis(options));
+  }
+
+  /** Zero disables the timeout, as it does for {@link GcsUtilV1}. */
+  @Test
+  public void testZeroGcsHttpRequestReadTimeoutIsAccepted() throws IOException {
+    GcsOptions options = gcsOptions();
+    options.setGcsHttpRequestReadTimeout(0);
+
+    assertEquals(0, v2ReadTimeoutMillis(options));
+    assertEquals(v1ReadTimeoutMillis(options), v2ReadTimeoutMillis(options));
+  }
+
+  /** The client built per operation for HTTP metrics must not fall back to the default timeout. */
+  @Test
+  public void testScopedClientKeepsHttpReadTimeout() throws IOException {
+    GcsOptions options = gcsOptions();
+    options.setGcsPerformanceMetrics(true);
+    options.setGcsHttpRequestReadTimeout(123_000);
+    MetricsContainerImpl container = new MetricsContainerImpl(null);
+
+    Storage scoped = new GcsUtilV2(options).storageWithHttpMetrics(container, false);
+
+    assertEquals(123_000, readTimeoutMillisOf(initializerOf(scoped)));
+  }
+
+  @Test
+  public void testNegativeGcsHttpRequestReadTimeoutIsRejected() {
+    GcsOptions options = gcsOptions();
+    options.setGcsHttpRequestReadTimeout(-1);
+
+    assertThrows(IllegalArgumentException.class, () -> new GcsUtilV2(options));
   }
 
   // ---------------------------------------------------------------------------------------------
