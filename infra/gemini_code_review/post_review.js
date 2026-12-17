@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 
 const READY_FOR_HUMAN_LABEL = 'ready-for-human';
+const REVIEWED_BY_GEMINI_LABEL = 'reviewed-by-gemini';
 const BOT_LOGIN = 'github-actions[bot]';
 const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
 const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
@@ -405,6 +406,21 @@ async function postReview({ github, context, core, env = process.env }) {
   }
 
   if (!parseFailed) {
+    if (!dryRun) {
+      await github.rest.issues.addLabels({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        labels: [REVIEWED_BY_GEMINI_LABEL],
+      });
+      core.info(
+        `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
+      );
+    } else {
+      core.info(
+        `[DRY RUN] Would add label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
+      );
+    }
     await syncReadyForHumanLabel({
       github,
       context,
@@ -417,6 +433,7 @@ async function postReview({ github, context, core, env = process.env }) {
 }
 
 postReview.READY_FOR_HUMAN_LABEL = READY_FOR_HUMAN_LABEL;
+postReview.REVIEWED_BY_GEMINI_LABEL = REVIEWED_BY_GEMINI_LABEL;
 postReview.isBlockingSeverity = isBlockingSeverity;
 postReview.isPriorBlockingBotComment = isPriorBlockingBotComment;
 postReview.countPriorUnresolvedBlockingThreads =

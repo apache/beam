@@ -26,8 +26,8 @@ export class Pr {
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
   public reviewersAssignedAt: number;
-  public commentedAboutMissingAttestation: boolean;
-  public commentedAboutAutomatedReview: boolean;
+  public lastMissingAttestationCommentAt: number;
+  public lastAutomatedReviewCommentAt: number;
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -37,8 +37,8 @@ export class Pr {
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
     this.reviewersAssignedAt = 0;
-    this.commentedAboutMissingAttestation = false;
-    this.commentedAboutAutomatedReview = false;
+    this.lastMissingAttestationCommentAt = 0;
+    this.lastAutomatedReviewCommentAt = 0;
 
     if (!propertyDictionary) {
       return;
@@ -68,13 +68,13 @@ export class Pr {
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
       }
-      if ("commentedAboutMissingAttestation" in propertyDictionary) {
-        this.commentedAboutMissingAttestation =
-          propertyDictionary["commentedAboutMissingAttestation"];
+      if ("lastMissingAttestationCommentAt" in propertyDictionary) {
+        this.lastMissingAttestationCommentAt =
+          Number(propertyDictionary["lastMissingAttestationCommentAt"]) || 0;
       }
-      if ("commentedAboutAutomatedReview" in propertyDictionary) {
-        this.commentedAboutAutomatedReview =
-          propertyDictionary["commentedAboutAutomatedReview"];
+      if ("lastAutomatedReviewCommentAt" in propertyDictionary) {
+        this.lastAutomatedReviewCommentAt =
+          Number(propertyDictionary["lastAutomatedReviewCommentAt"]) || 0;
       }
     }
   }

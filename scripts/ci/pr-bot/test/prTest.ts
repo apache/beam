@@ -57,19 +57,21 @@ describe("Pr", function () {
   });
 
   describe("gating fields", function () {
-    it("should default gating flags cleanly", function () {
+    it("should default gating reminder timestamps to 0", function () {
       const testPr = new Pr({});
-      assert.equal(testPr.commentedAboutMissingAttestation, false);
-      assert.equal(testPr.commentedAboutAutomatedReview, false);
+      assert.equal(testPr.lastMissingAttestationCommentAt, 0);
+      assert.equal(testPr.lastAutomatedReviewCommentAt, 0);
     });
 
-    it("should deserialize gating flags", function () {
+    it("should deserialize gating reminder timestamps", function () {
+      const ts1 = 1700000000000;
+      const ts2 = 1700000100000;
       const testPr = new Pr({
-        commentedAboutMissingAttestation: true,
-        commentedAboutAutomatedReview: true,
+        lastMissingAttestationCommentAt: ts1,
+        lastAutomatedReviewCommentAt: ts2,
       });
-      assert.equal(testPr.commentedAboutMissingAttestation, true);
-      assert.equal(testPr.commentedAboutAutomatedReview, true);
+      assert.equal(testPr.lastMissingAttestationCommentAt, ts1);
+      assert.equal(testPr.lastAutomatedReviewCommentAt, ts2);
     });
   });
 });

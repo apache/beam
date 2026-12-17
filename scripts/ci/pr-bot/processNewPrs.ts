@@ -30,16 +30,14 @@ const {
   AWAITING_TRIAGE_LABEL,
   NO_MATCHING_LABEL,
   READY_FOR_HUMAN_LABEL,
+  REVIEWED_BY_GEMINI_LABEL,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
 
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
   /^\s*-\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
 
-// Only the repo-managed Gemini Enterprise Code Review workflow (`github-actions[bot]`)
-// manages the `ready-for-human` label; exclude `gemini-code-assist[bot]` so it cannot
-// trigger premature `awaitingAutomatedReview` notices while the workflow is still running.
-const AUTOMATED_REVIEW_BOTS = new Set(["github-actions[bot]"]);
+const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface ProcessPullDeps {
   githubClient?: any;
@@ -48,7 +46,6 @@ export interface ProcessPullDeps {
     repo: string,
     checkSha: string
   ) => Promise<CheckStatus>;
-  hasAutomatedReviewFn?: (pull: any) => Promise<boolean>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
   requestPrReviewersFn?: (
     pullNumber: number,
@@ -63,60 +60,6 @@ export interface ProcessPullDeps {
 
 export function hasAuthorReviewAttestation(body?: string): boolean {
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(body || "");
-}
-
-// Marker emitted by infra/gemini_code_review/post_review.js exclusively when
-// Critical/High/Medium findings remain blocking (never on clean reviews).
-const AUTOMATED_REVIEW_BLOCKING_MARKER = "Action required before human review:";
-
-export async function hasAutomatedReviewBeenPosted(
-  pull: any,
-  githubClient?: any
-): Promise<boolean> {
-  const client = githubClient || github.getGitHubClient();
-  try {
-    const reviews = await client.paginate(client.rest.pulls.listReviews, {
-      owner: REPO_OWNER,
-      repo: REPO,
-      pull_number: pull.number,
-      per_page: 100,
-    });
-    const headSha = pull?.head?.sha;
-    const matchingReviews = reviews.filter((review: any) => {
-      const login = (review?.user?.login || "").toLowerCase();
-      if (!AUTOMATED_REVIEW_BOTS.has(login)) {
-        return false;
-      }
-      if (headSha && review?.commit_id !== headSha) {
-        return false;
-      }
-      return (
-        typeof review?.body === "string" &&
-        review.body.includes("/gemini review")
-      );
-    });
-    if (matchingReviews.length === 0) {
-      return false;
-    }
-    // Inspect only the newest Gemini review on headSha so a clean re-review
-    // posted on the same SHA (or racing with stale pull.labels) does not
-    // trigger a false-positive awaitingAutomatedReview notice.
-    matchingReviews.sort((a: any, b: any) => {
-      const aTime = Date.parse(a?.submitted_at || "") || 0;
-      const bTime = Date.parse(b?.submitted_at || "") || 0;
-      if (aTime !== bTime) {
-        return aTime - bTime;
-      }
-      return (a?.id || 0) - (b?.id || 0);
-    });
-    const latestReview = matchingReviews[matchingReviews.length - 1];
-    return latestReview.body.includes(AUTOMATED_REVIEW_BLOCKING_MARKER);
-  } catch (err) {
-    console.log(
-      `Unable to check automated reviews for PR ${pull.number}: ${err}`
-    );
-    return false;
-  }
 }
 
 /*
@@ -177,6 +120,7 @@ export function needsProcessed(
     return (
       name.length > 0 &&
       name !== READY_FOR_HUMAN_LABEL.toLowerCase() &&
+      name !== REVIEWED_BY_GEMINI_LABEL.toLowerCase() &&
       !name.startsWith("next action:")
     );
   });
@@ -299,9 +243,6 @@ export async function processPull(
 ) {
   const nowMs = deps.nowMs ?? Date.now();
   const getChecksStatusFn = deps.getChecksStatusFn ?? getChecksStatus;
-  const hasAutomatedReview =
-    deps.hasAutomatedReviewFn ??
-    ((p: any) => hasAutomatedReviewBeenPosted(p, deps.githubClient));
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
@@ -462,18 +403,22 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
     );
-    if (!prState.commentedAboutMissingAttestation) {
+    if (
+      !prState.lastMissingAttestationCommentAt ||
+      nowMs - prState.lastMissingAttestationCommentAt >=
+        GATE_REMINDER_INTERVAL_MS
+    ) {
       await addPrComment(
         pull.number,
         commentStrings.missingAuthorAttestation()
       );
-      prState.commentedAboutMissingAttestation = true;
+      prState.lastMissingAttestationCommentAt = nowMs;
       await stateClient.writePrState(pull.number, prState);
     }
     return;
   }
-  if (prState.commentedAboutMissingAttestation) {
-    prState.commentedAboutMissingAttestation = false;
+  if (prState.lastMissingAttestationCommentAt) {
+    prState.lastMissingAttestationCommentAt = 0;
     await stateClient.writePrState(pull.number, prState);
   }
 
@@ -483,21 +428,23 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
     );
-    if (!prState.commentedAboutAutomatedReview) {
-      const automatedReviewPosted = await hasAutomatedReview(pull);
-      if (automatedReviewPosted) {
-        await addPrComment(
-          pull.number,
-          commentStrings.awaitingAutomatedReview()
-        );
-        prState.commentedAboutAutomatedReview = true;
-        await stateClient.writePrState(pull.number, prState);
-      }
+    if (
+      github.hasLabel(pull, REVIEWED_BY_GEMINI_LABEL) &&
+      (!prState.lastAutomatedReviewCommentAt ||
+        nowMs - prState.lastAutomatedReviewCommentAt >=
+          GATE_REMINDER_INTERVAL_MS)
+    ) {
+      await addPrComment(
+        pull.number,
+        commentStrings.awaitingAutomatedReview()
+      );
+      prState.lastAutomatedReviewCommentAt = nowMs;
+      await stateClient.writePrState(pull.number, prState);
     }
     return;
   }
-  if (prState.commentedAboutAutomatedReview) {
-    prState.commentedAboutAutomatedReview = false;
+  if (prState.lastAutomatedReviewCommentAt) {
+    prState.lastAutomatedReviewCommentAt = 0;
     await stateClient.writePrState(pull.number, prState);
   }
 
