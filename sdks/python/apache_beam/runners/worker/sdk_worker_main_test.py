@@ -245,6 +245,50 @@ class SdkWorkerMainTest(unittest.TestCase):
     load_session.assert_called_once_with(session_file)
     self.assertEqual(records, [])
 
+  def _load_main_session_record(self, dill, session=None):
+    """Runs the session loader in a temporary worker directory.
+
+    Stages session as the main session file unless it is None. Selects the
+    dill or cloudpickle message without changing the pickler library. Returns
+    the session file path and the single record the loader logs.
+    """
+    import tempfile
+
+    with contextlib.ExitStack() as stack:
+      for predicate, value in (('is_currently_dill', dill),
+                               ('is_currently_cloudpickle', not dill)):
+        stack.enter_context(
+            unittest.mock.patch.object(
+                sdk_worker_main.pickler, predicate, return_value=value))
+      temp_dir = stack.enter_context(tempfile.TemporaryDirectory())
+      staged_dir = os.path.join(temp_dir, sdk_worker_main._STAGED_DIRECTORY)
+      session_file = os.path.join(staged_dir, names.PICKLED_MAIN_SESSION_FILE)
+      if session is not None:
+        os.mkdir(staged_dir)
+        with open(session_file, 'wb') as f:
+          f.write(session)
+      with self.assertLogs(sdk_worker_main.__name__, level='INFO') as logs:
+        sdk_worker_main._load_main_session(temp_dir)
+    self.assertEqual(len(logs.records), 1)
+    return session_file, logs.records[0]
+
+  def test_missing_main_session_file_message_with_dill(self):
+    session_file, record = self._load_main_session_record(dill=True)
+    message = record.getMessage()
+    prefix = f'No session file found: {session_file}. '
+    self.assertTrue(message.startswith(prefix), message)
+    for fragment in ("pipeline's main script", 'notebook', 'fail to unpickle'):
+      self.assertIn(fragment, message)
+
+  def test_empty_main_session_file_message_with_cloudpickle(self):
+    session_file, record = self._load_main_session_record(
+        dill=False, session=b'')
+    message = record.getMessage()
+    prefix = f'Empty session file: {session_file}. '
+    self.assertEqual(record.levelname, 'WARNING')
+    self.assertTrue(message.startswith(prefix), message)
+    self.assertIn('through registries', message)
+
   @staticmethod
   def _overrides_case_to_option_dict(case):
     """
