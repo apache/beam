@@ -17,7 +17,10 @@
  */
 
 const github = require("./shared/githubUtils");
-const { getChecksStatus } = require("./shared/checks");
+const {
+  getChecksStatus,
+  retryFailedPreCommitRuns,
+} = require("./shared/checks");
 const commentStrings = require("./shared/commentStrings");
 const { ReviewerConfig } = require("./shared/reviewerConfig");
 const { PersistentState } = require("./shared/persistentState");
@@ -31,6 +34,18 @@ const {
   NO_MATCHING_LABEL,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
+
+export interface ProcessPullDeps {
+  githubClient?: any;
+  getChecksStatusFn?: (
+    owner: string,
+    repo: string,
+    checkSha: string,
+    githubClient?: any
+  ) => Promise<CheckStatus>;
+  retryFailedPreCommitRunsFn?: typeof retryFailedPreCommitRuns;
+  addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
+}
 
 /*
  * Returns true if the pr needs to be processed or false otherwise.
@@ -142,13 +157,14 @@ async function remindIfChecksCompleted(
 async function notifyChecksFailed(
   pull: any,
   stateClient: typeof PersistentState,
-  prState: typeof Pr
+  prState: typeof Pr,
+  addPrCommentFn: (pullNumber: number, body: string) => Promise<void> = github.addPrComment
 ) {
   console.log(
     `Checks are failing for PR ${pull.number}. Commenting if we haven't already and skipping.`
   );
   if (!prState.commentedAboutFailingChecks) {
-    await github.addPrComment(
+    await addPrCommentFn(
       pull.number,
       commentStrings.failingChecksCantAssign()
     );
@@ -195,8 +211,13 @@ async function isAnyGithubReviewerCommitter(pull: any): Promise<boolean> {
 export async function processPull(
   pull: any,
   reviewerConfig: typeof ReviewerConfig,
-  stateClient: typeof PersistentState
+  stateClient: typeof PersistentState,
+  deps: ProcessPullDeps = {}
 ) {
+  const getChecksStatusFn = deps.getChecksStatusFn ?? getChecksStatus;
+  const retryFailedRunsFn =
+    deps.retryFailedPreCommitRunsFn ?? retryFailedPreCommitRuns;
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   if (pull.user.login === "dependabot[bot]") {
     const files = await github.getPrFiles(pull.number);
     const touchesContainer = files.some((file: string) =>
@@ -324,7 +345,12 @@ export async function processPull(
     return;
   }
 
-  let checkState = await getChecksStatus(REPO_OWNER, REPO, pull.head.sha);
+  let checkState = await getChecksStatusFn(
+    REPO_OWNER,
+    REPO,
+    pull.head.sha,
+    deps.githubClient
+  );
 
   if (prState.remindAfterTestsPass && prState.remindAfterTestsPass.length > 0) {
     return await remindIfChecksCompleted(
@@ -339,7 +365,27 @@ export async function processPull(
     if (!checkState.completed) {
       return;
     }
-    return await notifyChecksFailed(pull, stateClient, prState);
+    const { retriedRunIds, deferredRetry } = await retryFailedRunsFn(
+      REPO_OWNER,
+      REPO,
+      pull.head.sha,
+      prState,
+      deps.githubClient
+    );
+    if (retriedRunIds.length > 0) {
+      console.log(
+        `PR ${pull.number}: auto-retried failed PreCommit workflow run(s): ${retriedRunIds.join(", ")}`
+      );
+      await stateClient.writePrState(pull.number, prState);
+      return;
+    }
+    if (deferredRetry) {
+      console.log(
+        `PR ${pull.number}: PreCommit runs are still active or encountered a transient retry error; deferring failing-checks notice`
+      );
+      return;
+    }
+    return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
   }
   prState.commentedAboutFailingChecks = false;
 

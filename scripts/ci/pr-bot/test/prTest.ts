@@ -55,4 +55,19 @@ describe("Pr", function () {
       assert.equal(testPr.reviewersAssignedAt, timestamp);
     });
   });
+
+  describe("autoRetriedRuns", function () {
+    it("should default autoRetriedRuns to an empty object", function () {
+      const testPr = new Pr({});
+      assert.deepEqual(testPr.autoRetriedRuns, {});
+    });
+
+    it("should deserialize and copy autoRetriedRuns without aliasing", function () {
+      const sourceRetries = { "sha1:100": 1 };
+      const testPr = new Pr({ autoRetriedRuns: sourceRetries });
+      assert.deepEqual(testPr.autoRetriedRuns, { "sha1:100": 1 });
+      testPr.autoRetriedRuns["sha1:200"] = 1;
+      assert.deepEqual(sourceRetries, { "sha1:100": 1 });
+    });
+  });
 });

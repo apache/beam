@@ -101,8 +101,9 @@ jobs:
     concurrency:
       group: pr-bot-labels-${{ needs.resolve.outputs.pr_number }}
       cancel-in-progress: false
-    # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, and read PR related info
+    # Give GITHUB_TOKEN permissions to write pull request comments and to the state branch, re-run failed PreCommit jobs, and read PR related info
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       checks: read

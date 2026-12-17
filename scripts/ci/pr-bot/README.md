@@ -30,7 +30,7 @@ The bot consists of three core workflows and a persistent state tracking system:
 ### 1. New PR Processing (`processNewPrs.ts`)
 * Runs periodically on a schedule (every 30 minutes).
 * Checks eligible open PRs (skips WIP, drafts, closed, PRs < 20 minutes old, PRs with notifications silenced, or PRs labeled `awaiting triage`).
-* Once CI checks pass, assigns reviewers based on configured label mappings in `.github/REVIEWERS.yml` (prioritizing least-recently-assigned reviewers).
+* Once CI checks pass, assigns reviewers based on configured label mappings in `.github/REVIEWERS.yml` (prioritizing least-recently-assigned reviewers). Failed or timed-out non-lint PreCommit workflows are automatically retried at most once per commit SHA + workflow run before posting a failing-checks notice.
 * If a non-committer reviewer approves, automatically assigns a committer for final review and merge.
 * Sets `Next Action: Reviewers` label.
 

@@ -26,6 +26,7 @@ export class Pr {
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
   public reviewersAssignedAt: number;
+  public autoRetriedRuns: { [key: string]: number };
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -35,6 +36,7 @@ export class Pr {
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
     this.reviewersAssignedAt = 0;
+    this.autoRetriedRuns = {};
 
     if (!propertyDictionary) {
       return;
@@ -63,6 +65,9 @@ export class Pr {
       }
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
+      }
+      if ("autoRetriedRuns" in propertyDictionary) {
+        this.autoRetriedRuns = { ...propertyDictionary["autoRetriedRuns"] };
       }
     }
   }
