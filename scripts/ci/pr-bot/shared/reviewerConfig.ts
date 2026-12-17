@@ -187,12 +187,14 @@ ${yaml.dump(this.config)}`;
 
   getRateLimitConfig(): RateLimitConfig {
     const raw = this.config.rateLimit || {};
-    const maxReviewsPerWindow = Number.isFinite(raw.maxReviewsPerWindow)
-      ? raw.maxReviewsPerWindow
-      : DEFAULT_MAX_REVIEWS_PER_WINDOW;
-    const windowDays = Number.isFinite(raw.windowDays)
-      ? raw.windowDays
-      : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
+    const maxReviewsPerWindow =
+      Number.isFinite(raw.maxReviewsPerWindow) && raw.maxReviewsPerWindow >= 0
+        ? raw.maxReviewsPerWindow
+        : DEFAULT_MAX_REVIEWS_PER_WINDOW;
+    const windowDays =
+      Number.isFinite(raw.windowDays) && raw.windowDays > 0
+        ? raw.windowDays
+        : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
     const reviewerOverrides: { [reviewer: string]: number } = {};
     if (
       raw.reviewerOverrides &&
@@ -201,7 +203,7 @@ ${yaml.dump(this.config)}`;
     ) {
       for (const [reviewer, cap] of Object.entries(raw.reviewerOverrides)) {
         if (Number.isFinite(cap)) {
-          reviewerOverrides[reviewer] = cap as number;
+          reviewerOverrides[reviewer] = Math.max(0, cap as number);
         }
       }
     }

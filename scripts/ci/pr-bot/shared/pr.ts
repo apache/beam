@@ -25,6 +25,7 @@ export class Pr {
   public stopReviewerNotifications: boolean;
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
+  public needsCommitter: boolean;
   public reviewersAssignedAt: number;
   public commentedAboutMissingAttestation: boolean;
   public commentedAboutAutomatedReview: boolean;
@@ -40,6 +41,7 @@ export class Pr {
     this.stopReviewerNotifications = false;
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
+    this.needsCommitter = false;
     this.reviewersAssignedAt = 0;
     this.commentedAboutMissingAttestation = false;
     this.commentedAboutAutomatedReview = false;
@@ -73,6 +75,9 @@ export class Pr {
       if ("committerAssigned" in propertyDictionary) {
         this.committerAssigned = propertyDictionary["committerAssigned"];
       }
+      if ("needsCommitter" in propertyDictionary) {
+        this.needsCommitter = Boolean(propertyDictionary["needsCommitter"]);
+      }
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
       }
@@ -99,13 +104,18 @@ export class Pr {
     }
   }
 
-  // Returns a label that the reviewer is assigned for.
+  // Returns a label that the reviewer is assigned for (case-insensitive).
   // If none, returns an empty string
   getLabelForReviewer(reviewer: string): string {
+    if (!reviewer) {
+      return "";
+    }
+    const target = reviewer.toLowerCase();
     const labels = Object.keys(this.reviewersAssignedForLabels);
     for (let i = 0; i < labels.length; i++) {
       let label = labels[i];
-      if (this.reviewersAssignedForLabels[label] === reviewer) {
+      const assigned = this.reviewersAssignedForLabels[label];
+      if (assigned && assigned.toLowerCase() === target) {
         return label;
       }
     }

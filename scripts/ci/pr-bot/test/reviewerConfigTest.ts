@@ -378,6 +378,25 @@ rateLimit:
           windowDays: 7,
           reviewerOverrides: { goodUser: 3 },
         });
+
+        const negativePath = path.join(tmpDir, "negative.yml");
+        fs.writeFileSync(
+          negativePath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: -2
+  windowDays: 0
+  reviewerOverrides:
+    negUser: -5
+`
+        );
+        const negativeCfg = new ReviewerConfig(negativePath);
+        assert.deepEqual(negativeCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 10,
+          windowDays: 10,
+          reviewerOverrides: { negUser: 0 },
+        });
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

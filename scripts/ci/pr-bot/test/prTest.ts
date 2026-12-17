@@ -28,6 +28,7 @@ describe("Pr", function () {
         Python: "testReviewer3",
       };
       assert.equal("Go", testPr.getLabelForReviewer("testReviewer1"));
+      assert.equal("Go", testPr.getLabelForReviewer("TESTREVIEWER1"));
       assert.equal("Java", testPr.getLabelForReviewer("testReviewer2"));
       assert.equal("Python", testPr.getLabelForReviewer("testReviewer3"));
     });
@@ -61,6 +62,7 @@ describe("Pr", function () {
       const testPr = new Pr({});
       assert.equal(testPr.commentedAboutMissingAttestation, false);
       assert.equal(testPr.commentedAboutAutomatedReview, false);
+      assert.equal(testPr.needsCommitter, false);
       assert.deepEqual(testPr.autoRetriedRuns, {});
     });
 
@@ -69,10 +71,12 @@ describe("Pr", function () {
       const testPr = new Pr({
         commentedAboutMissingAttestation: true,
         commentedAboutAutomatedReview: true,
+        needsCommitter: true,
         autoRetriedRuns: sourceRetries,
       });
       assert.equal(testPr.commentedAboutMissingAttestation, true);
       assert.equal(testPr.commentedAboutAutomatedReview, true);
+      assert.equal(testPr.needsCommitter, true);
       assert.deepEqual(testPr.autoRetriedRuns, { "sha1:100": 1 });
       testPr.autoRetriedRuns["sha1:200"] = 1;
       assert.deepEqual(sourceRetries, { "sha1:100": 1 });

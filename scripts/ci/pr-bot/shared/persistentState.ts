@@ -166,16 +166,23 @@ export class PersistentState {
   }
 
   // Persists only modified reviewers' assignment files under
-  // state/reviewer-assignments/<reviewer>.json so concurrent workflow runs
-  // mutating different reviewers do not overwrite each other during git rebase.
-  async writeReviewerAssignmentsState(newState: any) {
+  // state/reviewer-assignments/<reviewer>.json. Each attempt re-reads the
+  // latest file on disk and merges pending deltas on top (writing empty arrays
+  // instead of deleting files to avoid Git modify/delete conflicts), and on
+  // push rejection resets our single commit, fetches/rebases origin/pr-bot-state,
+  // and replays deltas so concurrent updates to the same reviewer are preserved.
+  async writeReviewerAssignmentsState(
+    newState: any,
+    maxPushAttempts: number = MAX_PUSH_ATTEMPTS
+  ) {
     await this.ensureCorrectBranch();
-    const hasDirtyTracking =
-      typeof newState?.getDirtyReviewers === "function";
-    const stateObj = hasDirtyTracking
+    const hasDeltaTracking =
+      typeof newState?.getDirtyReviewers === "function" &&
+      typeof newState?.mergeReviewerEntries === "function";
+    const stateObj = hasDeltaTracking
       ? newState
       : new ReviewerRateLimiter(newState);
-    const reviewersToWrite: string[] = hasDirtyTracking
+    const reviewersToWrite: string[] = hasDeltaTracking
       ? stateObj.getDirtyReviewers()
       : Object.keys(stateObj.assignments || {});
 
@@ -183,36 +190,99 @@ export class PersistentState {
       return;
     }
 
-    if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
-      fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
-    }
-
-    for (const reviewerKey of reviewersToWrite) {
-      const normalizedKey = (reviewerKey || "").toLowerCase();
-      if (!normalizedKey) {
-        continue;
+    const readDiskEntries = (filePath: string): any[] => {
+      if (!fs.existsSync(filePath)) {
+        return [];
       }
-      const filePath = path.join(
-        REVIEWER_ASSIGNMENTS_DIR,
-        getReviewerAssignmentsFileName(normalizedKey)
-      );
-      const entries = stateObj.assignments[normalizedKey] || [];
-      if (entries.length === 0) {
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
+      const raw = JSON.parse(fs.readFileSync(filePath, { encoding: "utf-8" }));
+      return Array.isArray(raw?.entries) ? raw.entries : [];
+    };
+
+    const attempts = Math.max(1, maxPushAttempts);
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
+        fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
+      }
+
+      const mergedByReviewer = new Map<string, any[]>();
+      for (const reviewerKey of reviewersToWrite) {
+        const normalizedKey = (reviewerKey || "").toLowerCase();
+        if (!normalizedKey) {
+          continue;
         }
-      } else {
+        const filePath = path.join(
+          REVIEWER_ASSIGNMENTS_DIR,
+          getReviewerAssignmentsFileName(normalizedKey)
+        );
+        const entries = hasDeltaTracking
+          ? stateObj.mergeReviewerEntries(
+              normalizedKey,
+              readDiskEntries(filePath)
+            )
+          : stateObj.assignments[normalizedKey] || [];
+        mergedByReviewer.set(normalizedKey, entries);
         fs.writeFileSync(
           filePath,
           JSON.stringify({ reviewer: normalizedKey, entries }, null, 2),
           { encoding: "utf-8" }
         );
       }
-    }
 
-    await commitStateToRepo();
-    if (typeof stateObj.clearDirtyReviewers === "function") {
-      stateObj.clearDirtyReviewers();
+      await exec.exec("git", ["add", "-A", REVIEWER_ASSIGNMENTS_DIR]);
+      const changes = await exec.exec(
+        "git",
+        ["diff", "--quiet", "--cached", "--", REVIEWER_ASSIGNMENTS_DIR],
+        { ignoreReturnCode: true }
+      );
+      if (changes !== 1) {
+        for (const [key, entries] of mergedByReviewer.entries()) {
+          if (entries.length === 0) {
+            delete stateObj.assignments[key];
+          } else {
+            stateObj.assignments[key] = entries;
+          }
+        }
+        if (typeof stateObj.clearDirtyReviewers === "function") {
+          stateObj.clearDirtyReviewers();
+        }
+        return;
+      }
+
+      await exec.exec("git", [
+        "commit",
+        "-m",
+        "Updating reviewer assignments from bot",
+      ]);
+
+      try {
+        await exec.exec("git", ["push", "origin", "pr-bot-state"]);
+        for (const [key, entries] of mergedByReviewer.entries()) {
+          if (entries.length === 0) {
+            delete stateObj.assignments[key];
+          } else {
+            stateObj.assignments[key] = entries;
+          }
+        }
+        if (typeof stateObj.clearDirtyReviewers === "function") {
+          stateObj.clearDirtyReviewers();
+        }
+        return;
+      } catch (pushErr) {
+        if (attempt >= attempts) {
+          throw pushErr;
+        }
+        console.log(
+          `Push of reviewer assignments to pr-bot-state failed (attempt ${attempt}/${attempts}), resetting and replaying deltas onto origin/pr-bot-state: ${pushErr}`
+        );
+        await exec.exec("git", ["reset", "--hard", "HEAD~1"]);
+        await exec.exec("git", [
+          "fetch",
+          "--deepen=50",
+          "origin",
+          "pr-bot-state",
+        ]);
+        await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+      }
     }
   }
 

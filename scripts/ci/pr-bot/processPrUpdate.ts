@@ -227,16 +227,16 @@ export async function handleReadyForReview(
   }
 
   const client = deps.githubClient || getGitHubClient();
-  const queuedPrs = (
-    await client.rest.issues.listForRepo({
-      owner: REPO_OWNER,
-      repo: REPO,
-      state: "open",
-      labels: PENDING_REVIEW_QUEUE_LABEL,
+  const queuedSearch = (
+    await client.rest.search.issuesAndPullRequests({
+      q: `repo:${REPO_OWNER}/${REPO} is:pr is:open is:unmerged -is:draft label:"${PENDING_REVIEW_QUEUE_LABEL}"`,
       per_page: 1,
     })
   ).data;
-  if (queuedPrs.length > 0) {
+  if (
+    (queuedSearch?.total_count || 0) > 0 ||
+    (queuedSearch?.items || []).length > 0
+  ) {
     console.log(
       `PR ${pull.number}: PRs are waiting in '${PENDING_REVIEW_QUEUE_LABEL}'; deferring assignment to prioritized sweep`
     );
@@ -244,6 +244,35 @@ export async function handleReadyForReview(
   }
 
   await runProcessPull(pull, reviewerConfig, stateClient);
+}
+
+export async function recordManualReviewRequest(
+  pull: any,
+  requestedReviewer: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  nowMs: number = Date.now()
+) {
+  if (!requestedReviewer?.login) {
+    return;
+  }
+  let prState = await stateClient.getPrState(pull.number);
+  const reviewersForLabels = reviewerConfig.getReviewersForLabels(pull.labels, [
+    pull.user.login,
+  ]);
+  const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+  let stateChanged = false;
+  if (!prState.reviewersAssignedForLabels[label]) {
+    prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
+    stateChanged = true;
+  }
+  if (!prState.reviewersAssignedAt) {
+    prState.reviewersAssignedAt = nowMs;
+    stateChanged = true;
+  }
+  if (stateChanged) {
+    await stateClient.writePrState(pull.number, prState);
+  }
 }
 
 /*
@@ -325,20 +354,12 @@ async function processPrUpdate() {
             `Ignoring bot reviewer request for ${requestedReviewer.login}`
           );
         } else {
-          if (requestedReviewer?.login) {
-            let prState = await stateClient.getPrState(pull.number);
-            const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-              pull.labels,
-              [pull.user.login]
-            );
-            const label =
-              Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-            if (!prState.reviewersAssignedForLabels[label]) {
-              prState.reviewersAssignedForLabels[label] =
-                requestedReviewer.login;
-              await stateClient.writePrState(pull.number, prState);
-            }
-          }
+          await recordManualReviewRequest(
+            pull,
+            requestedReviewer,
+            reviewerConfig,
+            stateClient
+          );
           await clearPendingQueueState(pull, stateClient);
           await setNextActionReviewers(payload, pull, stateClient);
         }

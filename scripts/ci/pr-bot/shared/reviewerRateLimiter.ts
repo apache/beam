@@ -29,12 +29,18 @@ export interface ReviewerAssignmentEntry {
 export class ReviewerRateLimiter {
   public assignments: { [reviewerLower: string]: ReviewerAssignmentEntry[] };
   private dirtyReviewers: Set<string>;
+  private pendingRecorded: Map<string, Map<number, number>>;
+  private pendingRemoved: Map<string, Set<number>>;
+  private pendingPruneCutoffMs: number;
 
   constructor(propertyDictionary?: {
     assignments?: { [reviewer: string]: ReviewerAssignmentEntry[] };
   }) {
     this.assignments = {};
     this.dirtyReviewers = new Set<string>();
+    this.pendingRecorded = new Map<string, Map<number, number>>();
+    this.pendingRemoved = new Map<string, Set<number>>();
+    this.pendingPruneCutoffMs = 0;
     const raw = propertyDictionary?.assignments;
     if (!raw || typeof raw !== "object") {
       return;
@@ -224,6 +230,13 @@ export class ReviewerRateLimiter {
     }
     this.assignments[key] = entries;
     this.dirtyReviewers.add(key);
+    this.pendingRemoved.get(key)?.delete(prNumber);
+    let recorded = this.pendingRecorded.get(key);
+    if (!recorded) {
+      recorded = new Map<number, number>();
+      this.pendingRecorded.set(key, recorded);
+    }
+    recorded.set(prNumber, nowMs);
   }
 
   // Refunds a reviewer's assignment slot for `prNumber` (e.g., on opt-out via
@@ -247,6 +260,13 @@ export class ReviewerRateLimiter {
       this.assignments[key] = remaining;
     }
     this.dirtyReviewers.add(key);
+    this.pendingRecorded.get(key)?.delete(prNumber);
+    let removed = this.pendingRemoved.get(key);
+    if (!removed) {
+      removed = new Set<number>();
+      this.pendingRemoved.set(key, removed);
+    }
+    removed.add(prNumber);
     return true;
   }
 
@@ -256,6 +276,9 @@ export class ReviewerRateLimiter {
     const safeWindowDays = Number.isFinite(windowDays) ? windowDays : 0;
     const retentionDays = Math.max(safeWindowDays, MIN_RETENTION_DAYS);
     const cutoffMs = nowMs - retentionDays * ONE_DAY_MS;
+    if (cutoffMs > this.pendingPruneCutoffMs) {
+      this.pendingPruneCutoffMs = cutoffMs;
+    }
     for (const key of Object.keys(this.assignments)) {
       const kept = this.assignments[key].filter(
         (entry) => entry.assignedAt >= cutoffMs
@@ -271,12 +294,63 @@ export class ReviewerRateLimiter {
     }
   }
 
+  // Merges this limiter's pending delta operations (additions, refunds, and
+  // prune cutoff) on top of fresh entries read from disk for `reviewerKey`.
+  mergeReviewerEntries(
+    reviewerKey: string,
+    diskEntries: ReviewerAssignmentEntry[]
+  ): ReviewerAssignmentEntry[] {
+    const key = (reviewerKey || "").toLowerCase();
+    const removed = this.pendingRemoved.get(key);
+    const recorded = this.pendingRecorded.get(key);
+    const byPr = new Map<number, number>();
+
+    for (const entry of diskEntries || []) {
+      if (
+        entry &&
+        typeof entry.prNumber === "number" &&
+        typeof entry.assignedAt === "number" &&
+        (!removed || !removed.has(entry.prNumber))
+      ) {
+        const prev = byPr.get(entry.prNumber);
+        if (prev === undefined || entry.assignedAt > prev) {
+          byPr.set(entry.prNumber, entry.assignedAt);
+        }
+      }
+    }
+
+    if (recorded) {
+      for (const [prNumber, assignedAt] of recorded.entries()) {
+        const prev = byPr.get(prNumber);
+        if (prev === undefined || assignedAt > prev) {
+          byPr.set(prNumber, assignedAt);
+        }
+      }
+    }
+
+    const merged: ReviewerAssignmentEntry[] = [];
+    for (const [prNumber, assignedAt] of byPr.entries()) {
+      if (
+        this.pendingPruneCutoffMs > 0 &&
+        assignedAt < this.pendingPruneCutoffMs
+      ) {
+        continue;
+      }
+      merged.push({ prNumber, assignedAt });
+    }
+    merged.sort((a, b) => a.prNumber - b.prNumber);
+    return merged;
+  }
+
   getDirtyReviewers(): string[] {
     return Array.from(this.dirtyReviewers);
   }
 
   clearDirtyReviewers(): void {
     this.dirtyReviewers.clear();
+    this.pendingRecorded.clear();
+    this.pendingRemoved.clear();
+    this.pendingPruneCutoffMs = 0;
   }
 
   toJSON() {

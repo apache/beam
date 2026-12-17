@@ -886,6 +886,117 @@ describe("userCommand authorization", function () {
     assert.equal(saved.queuedAt, 0);
     assert.equal(saved.commentedAboutQueue, false);
   });
+
+  it("matches opting-out reviewer case-insensitively via commentAuthor and does not queue when another reviewer remains assigned", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      217: {
+        reviewersAssignedForLabels: { Python: "Alice", Go: "other-reviewer" },
+      },
+    });
+    stateClient.reviewerAssignments.recordAssignment("Alice", 217, NOW - 1000);
+    stateClient.reviewerAssignments.recordAssignment("bob", 199, NOW - 1000);
+
+    const limitedConfig = {
+      ...fakeReviewerConfig,
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["Alice", "bob"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+
+    const payload = makePayload(217, "other-sender");
+    const addedLabels: string[] = [];
+    const removedReviewers: string[][] = [];
+    await processCommand(
+      payload,
+      "alice",
+      "assign to next reviewer",
+      stateClient,
+      limitedConfig,
+      {
+        nowMs: NOW,
+        addPrCommentFn: async () => {},
+        removeRequestedReviewersFn: async (_pr, reviewers) => {
+          removedReviewers.push(reviewers);
+        },
+        addLabelsFn: async (_pr, labels) => {
+          addedLabels.push(...labels);
+        },
+        removeLabelFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(removedReviewers, [["alice"]]);
+    assert.equal(
+      stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW),
+      0
+    );
+    // Go still has other-reviewer assigned, so pending-review-queue must NOT be stranded.
+    assert.deepEqual(addedLabels, []);
+    const saved = await stateClient.getPrState(217);
+    assert.deepEqual(saved.reviewersAssignedForLabels, { Go: "other-reviewer" });
+    assert.equal(saved.queuedAt, 0);
+  });
+
+  it("honors needsCommitter on assign set of reviewers after a queued committer opt-out", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      218: {
+        reviewersAssignedForLabels: {},
+        committerAssigned: false,
+        needsCommitter: true,
+        optedOutReviewers: ["committer1"],
+        queuedAt: NOW - 1000,
+      },
+    });
+    const config = {
+      ...fakeReviewerConfig,
+      getReviewersForLabels: (_labels: any[], exclude: string[]) => ({
+        Python: ["committer1", "prior-approver", "non-committer", "committer2"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      }),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const requested: string[][] = [];
+
+    await processCommand(
+      makePayload(218, "committer1"),
+      "committer1",
+      "assign set of reviewers",
+      stateClient,
+      config,
+      {
+        nowMs: NOW,
+        isAuthorizedActorFn: async () => true,
+        isCommitterFn: async (u) => u === "committer1" || u === "committer2",
+        approvedByFn: async () => ["prior-approver"],
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requested.push(reviewers);
+        },
+        removeLabelFn: async () => {},
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(requested, [["committer2"]]);
+    const saved = await stateClient.getPrState(218);
+    assert.equal(saved.committerAssigned, true);
+    assert.equal(saved.needsCommitter, false);
+  });
 });
 
 export {};

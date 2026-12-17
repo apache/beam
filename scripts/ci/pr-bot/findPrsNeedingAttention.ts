@@ -267,6 +267,32 @@ export async function processPull(
     console.log(`Skipping PR ${pull.number} - awaiting triage`);
     return;
   }
+  if (pull.draft) {
+    let stateChanged = false;
+    if (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+      await removeLabel(pull.number, PENDING_REVIEW_QUEUE_LABEL);
+      pull.labels = (pull.labels || []).filter(
+        (l: any) =>
+          (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+          PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
+      );
+    }
+    if (prState.queuedAt || prState.commentedAboutQueue) {
+      prState.queuedAt = 0;
+      prState.commentedAboutQueue = false;
+      stateChanged = true;
+    }
+    if (hasLabel(pull, NEXT_ACTION_REVIEWERS_LABEL)) {
+      await nextActionAuthor(pull.number, pull.labels);
+      prState.nextAction = AUTHOR_ACTION;
+      stateChanged = true;
+    }
+    if (stateChanged) {
+      await stateClient.writePrState(pull.number, prState);
+    }
+    console.log(`Skipping PR ${pull.number} - draft`);
+    return;
+  }
   const hasAssignedReviewer =
     Object.keys(prState.reviewersAssignedForLabels || {}).length > 0 ||
     (pull.requested_reviewers || []).some(
@@ -274,15 +300,6 @@ export async function processPull(
     );
   if (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL) && !hasAssignedReviewer) {
     console.log(`Skipping PR ${pull.number} - in pending-review-queue`);
-    return;
-  }
-  if (pull.draft) {
-    if (hasLabel(pull, NEXT_ACTION_REVIEWERS_LABEL)) {
-      await nextActionAuthor(pull.number, pull.labels);
-      prState.nextAction = AUTHOR_ACTION;
-      await stateClient.writePrState(pull.number, prState);
-    }
-    console.log(`Skipping PR ${pull.number} - draft`);
     return;
   }
 

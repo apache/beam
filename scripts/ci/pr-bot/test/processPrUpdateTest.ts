@@ -21,6 +21,7 @@ const { Pr } = require("../shared/pr");
 const {
   clearPendingQueueState,
   handleReadyForReview,
+  recordManualReviewRequest,
 } = require("../processPrUpdate");
 
 class FakeStateClient {
@@ -63,9 +64,10 @@ describe("processPrUpdate queue handling", function () {
     assert.equal(saved.commentedAboutQueue, false);
   });
 
-  it("handleReadyForReview defers to prioritized sweep when PRs are waiting in pending-review-queue", async function () {
+  it("handleReadyForReview defers to prioritized sweep when open non-draft PRs are waiting in pending-review-queue", async function () {
     const stateClient = new FakeStateClient({});
     let processPullCalled = false;
+    let seenQuery = "";
     const pull = {
       number: 602,
       draft: false,
@@ -74,8 +76,11 @@ describe("processPrUpdate queue handling", function () {
     };
     const mockClient = {
       rest: {
-        issues: {
-          listForRepo: async () => ({ data: [{ number: 599 }] }),
+        search: {
+          issuesAndPullRequests: async ({ q }: { q: string }) => {
+            seenQuery = q;
+            return { data: { total_count: 1, items: [{ number: 599 }] } };
+          },
         },
       },
     };
@@ -88,9 +93,11 @@ describe("processPrUpdate queue handling", function () {
     });
 
     assert.equal(processPullCalled, false);
+    assert(seenQuery.includes("is:pr is:open is:unmerged -is:draft"));
+    assert(seenQuery.includes('label:"pending-review-queue"'));
   });
 
-  it("handleReadyForReview processes PR immediately when pending-review-queue is empty", async function () {
+  it("handleReadyForReview processes PR immediately when no non-draft PRs are in pending-review-queue", async function () {
     const stateClient = new FakeStateClient({});
     let processPullCalled = false;
     const pull = {
@@ -101,8 +108,10 @@ describe("processPrUpdate queue handling", function () {
     };
     const mockClient = {
       rest: {
-        issues: {
-          listForRepo: async () => ({ data: [] }),
+        search: {
+          issuesAndPullRequests: async () => ({
+            data: { total_count: 0, items: [] },
+          }),
         },
       },
     };
@@ -115,6 +124,31 @@ describe("processPrUpdate queue handling", function () {
     });
 
     assert.equal(processPullCalled, true);
+  });
+
+  it("recordManualReviewRequest stamps reviewersAssignedAt when recording the first reviewer", async function () {
+    const NOW = Date.parse("2026-12-16T12:00:00Z");
+    const stateClient = new FakeStateClient({});
+    const pull = {
+      number: 604,
+      user: { login: "author1" },
+      labels: [{ name: "Python" }],
+    };
+    const fakeReviewerConfig = {
+      getReviewersForLabels: () => ({ Python: ["alice"] }),
+    };
+
+    await recordManualReviewRequest(
+      pull,
+      { login: "alice" },
+      fakeReviewerConfig,
+      stateClient,
+      NOW
+    );
+
+    const saved = await stateClient.getPrState(604);
+    assert.equal(saved.reviewersAssignedForLabels["Python"], "alice");
+    assert.equal(saved.reviewersAssignedAt, NOW);
   });
 });
 

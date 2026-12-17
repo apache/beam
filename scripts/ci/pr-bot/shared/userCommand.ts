@@ -20,6 +20,8 @@ const github = require("./githubUtils");
 const commentStrings = require("./commentStrings");
 const {
   BOT_NAME,
+  REPO_OWNER,
+  REPO,
   NEXT_ACTION_REVIEWERS_LABEL,
   PENDING_REVIEW_QUEUE_LABEL,
   DEFAULT_MAX_REVIEWS_PER_WINDOW,
@@ -34,6 +36,7 @@ const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{])r:[ \t]*@[a-z0-9]/;
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
   isCommitterFn?: (username: string) => Promise<boolean>;
+  approvedByFn?: (pullNumber: number) => Promise<string[]>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
   requestPrReviewersFn?: (
     pullNumber: number,
@@ -218,6 +221,33 @@ export async function processCommand(
   return true;
 }
 
+async function getApprovedReviewers(
+  pullNumber: number,
+  deps: UserCommandDeps = {}
+): Promise<string[]> {
+  if (deps.approvedByFn) {
+    return await deps.approvedByFn(pullNumber);
+  }
+  try {
+    const reviews = await github
+      .getGitHubClient()
+      .paginate(github.getGitHubClient().rest.pulls.listReviews, {
+        owner: REPO_OWNER,
+        repo: REPO,
+        pull_number: pullNumber,
+        per_page: 100,
+      });
+    return reviews
+      .filter((review: any) => review?.state === "APPROVED" && review?.user?.login)
+      .map((review: any) => review.user.login);
+  } catch (err) {
+    console.log(
+      `Unable to list existing approvals for PR ${pullNumber} (best effort): ${err}`
+    );
+    return [];
+  }
+}
+
 async function assignToNextReviewer(
   payload: any,
   commentAuthor: string,
@@ -238,7 +268,7 @@ async function assignToNextReviewer(
   const addLabels = deps.addLabelsFn ?? github.addLabels;
   const removeLabel = deps.removeLabelFn ?? github.removeLabelSafe;
   let prState = await stateClient.getPrState(pullNumber);
-  let labelOfReviewer = prState.getLabelForReviewer(payload.sender.login);
+  let labelOfReviewer = prState.getLabelForReviewer(commentAuthor);
   if (labelOfReviewer) {
     let reviewersState = await stateClient.getReviewersForLabelState(
       labelOfReviewer
@@ -327,31 +357,45 @@ async function assignToNextReviewer(
       delete prState.reviewersAssignedForLabels[labelOfReviewer];
       if (needsCommitterReplacement) {
         prState.committerAssigned = false;
+        prState.needsCommitter = true;
       }
-      if (
-        Object.keys(prState.reviewersAssignedForLabels).length === 0 &&
-        github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
-      ) {
-        await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
-      }
-      if (Object.keys(prState.reviewersAssignedForLabels).length === 0) {
+      const hasRemainingHumanReviewers =
+        Object.keys(prState.reviewersAssignedForLabels).length > 0 ||
+        (deps.requestedReviewers || []).some(
+          (r: string) =>
+            Boolean(r) &&
+            !github.isBotLogin(r) &&
+            r.toLowerCase() !== commentAuthor.toLowerCase()
+        );
+      if (!hasRemainingHumanReviewers) {
+        if (
+          github.hasLabel(
+            { labels: existingLabels },
+            NEXT_ACTION_REVIEWERS_LABEL
+          )
+        ) {
+          await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+        }
         prState.nextAction = "";
+        if (
+          !github.hasLabel(
+            { labels: existingLabels },
+            PENDING_REVIEW_QUEUE_LABEL
+          )
+        ) {
+          await addLabels(pullNumber, [PENDING_REVIEW_QUEUE_LABEL]);
+        }
+        prState.queuedAt = prState.queuedAt || nowMs;
+        prState.commentedAboutQueue = true;
+        await addPrComment(
+          pullNumber,
+          commentStrings.queuedForReview(
+            labelOfReviewer,
+            rateLimitConfig.maxReviewsPerWindow,
+            rateLimitConfig.windowDays
+          )
+        );
       }
-      if (
-        !github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)
-      ) {
-        await addLabels(pullNumber, [PENDING_REVIEW_QUEUE_LABEL]);
-      }
-      prState.queuedAt = prState.queuedAt || nowMs;
-      prState.commentedAboutQueue = true;
-      await addPrComment(
-        pullNumber,
-        commentStrings.queuedForReview(
-          labelOfReviewer,
-          rateLimitConfig.maxReviewsPerWindow,
-          rateLimitConfig.windowDays
-        )
-      );
       await stateClient.writePrState(pullNumber, prState);
       if (typeof stateClient.writeReviewerAssignmentsState === "function") {
         await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
@@ -377,6 +421,10 @@ async function assignToNextReviewer(
       eligibleFallbackBackups
     );
     prState.reviewersAssignedForLabels[labelOfReviewer] = chosenReviewer;
+    if (needsCommitterReplacement) {
+      prState.committerAssigned = true;
+      prState.needsCommitter = false;
+    }
     const backupReviewersForLabels: { [key: string]: string } = backupReviewer
       ? { [labelOfReviewer]: backupReviewer }
       : {};
@@ -502,6 +550,7 @@ async function assignReviewerSet(
   deps: UserCommandDeps = {}
 ) {
   const nowMs = deps.nowMs ?? Date.now();
+  const isCommitter = deps.isCommitterFn ?? github.checkIfCommitter;
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
   const requestPrReviewers =
     deps.requestPrReviewersFn ?? github.requestPrReviewers;
@@ -517,6 +566,7 @@ async function assignReviewerSet(
     prState.stopReviewerNotifications = false;
     prState.reviewersAssignedForLabels = {};
     prState.committerAssigned = false;
+    prState.needsCommitter = false;
     notificationsRestored = true;
   }
   if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
@@ -532,9 +582,13 @@ async function assignReviewerSet(
   const existingLabels =
     payload.issue?.labels || payload.pull_request?.labels || [];
   const pullAuthor = github.getPullAuthorFromPayload(payload);
+  const priorApprovers = prState.needsCommitter
+    ? await getApprovedReviewers(pullNumber, deps)
+    : [];
   const exclusionList = [
     pullAuthor,
     ...(prState.optedOutReviewers || []),
+    ...priorApprovers,
   ].filter(Boolean);
   const reviewersForLabels = reviewerConfig.getReviewersForLabels(
     existingLabels,
@@ -563,19 +617,27 @@ async function assignReviewerSet(
     let label = labels[i];
     let availableReviewers = reviewersForLabels[label];
     let reviewersState = await stateClient.getReviewersForLabelState(label);
-    let chosenReviewer =
-      reviewerAssignments.selectReviewerWithCapacity(
-        availableReviewers,
-        reviewersState.dateOfLastReviewAssignment,
-        rateLimitConfig,
-        nowMs
-      ) ||
-      reviewerAssignments.selectReviewerWithCapacity(
-        fallbackReviewers,
-        reviewersState.dateOfLastReviewAssignment,
-        rateLimitConfig,
-        nowMs
-      );
+    let chosenReviewer = prState.needsCommitter
+      ? await reviewerAssignments.selectCommitterWithCapacity(
+          availableReviewers,
+          fallbackReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          isCommitter,
+          nowMs
+        )
+      : reviewerAssignments.selectReviewerWithCapacity(
+          availableReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          nowMs
+        ) ||
+        reviewerAssignments.selectReviewerWithCapacity(
+          fallbackReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          nowMs
+        );
     if (!chosenReviewer) {
       if (
         github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
@@ -656,6 +718,10 @@ async function assignReviewerSet(
   prState.reviewersAssignedAt = nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
+  if (prState.needsCommitter) {
+    prState.committerAssigned = true;
+    prState.needsCommitter = false;
+  }
 
   await stateClient.writePrState(pullNumber, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);

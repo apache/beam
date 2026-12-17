@@ -278,13 +278,13 @@ describe("PersistentState", function () {
       const state2 = new PersistentState();
       const assignments2 = await state2.getReviewerAssignmentsState();
 
-      // Worker 1 refunds alice's assignment and pushes first (deleting alice.json).
+      // Worker 1 refunds alice's assignment and pushes first (leaving empty entries array).
       process.chdir(worker1);
       assignments1.removeAssignment("alice", 500);
       await state1.writeReviewerAssignmentsState(assignments1);
 
       // Worker 2 assigns bob from the stale snapshot and pushes concurrently;
-      // per-reviewer files let git rebase preserve both alice's refund and bob's assignment.
+      // per-reviewer files + delta replay preserve both alice's refund and bob's assignment.
       process.chdir(worker2);
       assignments2.recordAssignment("bob", 501, NOW);
       await state2.writeReviewerAssignmentsState(assignments2);
@@ -295,17 +295,109 @@ describe("PersistentState", function () {
       const finalAssignments = await verifyState.getReviewerAssignmentsState();
       assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 0);
       assert.equal(finalAssignments.getRecentCount("bob", 10, NOW), 1);
-      assert.equal(
-        fs.existsSync(
-          path.join(verifier, "state", "reviewer-assignments", "alice.json")
-        ),
-        false
+      const aliceJson = JSON.parse(
+        fs.readFileSync(
+          path.join(verifier, "state", "reviewer-assignments", "alice.json"),
+          "utf-8"
+        )
       );
+      assert.deepEqual(aliceJson, { reviewer: "alice", entries: [] });
       assert.equal(
         fs.existsSync(
           path.join(verifier, "state", "reviewer-assignments", "bob.json")
         ),
         true
+      );
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
+
+  it("preserves concurrent refund and new assignment on the same reviewer without modify/delete or clobber", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const seeder = env.cloneShallow("seeder");
+      process.chdir(seeder);
+      const seedState = new PersistentState();
+      const seededAssignments = await seedState.getReviewerAssignmentsState();
+      seededAssignments.recordAssignment("alice", 500, NOW - 1000);
+      await seedState.writeReviewerAssignmentsState(seededAssignments);
+
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Both workers read the same initial snapshot with alice assigned to PR 500.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 refunds PR 500 on alice (emptying alice.json) and pushes first.
+      process.chdir(worker1);
+      assignments1.removeAssignment("alice", 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 assigns PR 501 to alice concurrently and pushes; delta replay must
+      // preserve both Worker 1's refund of PR 500 and Worker 2's assignment of PR 501.
+      process.chdir(worker2);
+      assignments2.recordAssignment("alice", 501, NOW);
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      const verifier = env.cloneShallow("verifier");
+      process.chdir(verifier);
+      const verifyState = new PersistentState();
+      const finalAssignments = await verifyState.getReviewerAssignmentsState();
+      assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 1);
+      assert.deepEqual(finalAssignments.assignments["alice"], [
+        { prNumber: 501, assignedAt: NOW },
+      ]);
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
+
+  it("merges pending deltas onto disk after an intervening writePrState rebase brings concurrent reviewer updates", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Worker 2 loads empty reviewer assignments before Worker 1 pushes.
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 assigns alice to PR 601 and pushes.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+      assignments1.recordAssignment("alice", 601, NOW - 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 writes PR state first (which rebases Worker 1's alice.json onto disk),
+      // then writes its own assignment of alice to PR 602; both 601 and 602 must survive.
+      process.chdir(worker2);
+      await state2.writePrState(602, { nextAction: "Reviewers" });
+      assignments2.recordAssignment("alice", 602, NOW);
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      const verifier = env.cloneShallow("verifier");
+      process.chdir(verifier);
+      const verifyState = new PersistentState();
+      const finalAssignments = await verifyState.getReviewerAssignmentsState();
+      assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 2);
+      assert.deepEqual(
+        finalAssignments.assignments["alice"].map((e: any) => e.prNumber),
+        [601, 602]
       );
     } finally {
       process.chdir(origCwd);

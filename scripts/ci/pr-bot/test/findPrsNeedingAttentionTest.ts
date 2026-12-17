@@ -274,6 +274,45 @@ describe("findPrsNeedingAttention", function () {
     assert.equal(saved.reviewersAssignedForLabels["Python"], "committer2");
     assert.equal(saved.committerAssigned, true);
   });
+
+  it("clears pending-review-queue and shifts Next Action to Author for draft PRs carrying queue label", async function () {
+    const stateClient = new FakeStateClient({
+      505: { queuedAt: NOW - 1000, commentedAboutQueue: true },
+    });
+    const removedLabels: string[] = [];
+    let nextActionAuthorCalled = false;
+
+    const pull = {
+      number: 505,
+      draft: true,
+      user: { login: "author1", type: "User" },
+      labels: [
+        { name: "Python" },
+        { name: "pending-review-queue" },
+        { name: "Next Action: Reviewers" },
+      ],
+      requested_reviewers: [],
+      created_at: new Date(NOW - 10 * ONE_DAY_MS).toISOString(),
+      updated_at: new Date(NOW - 10 * ONE_DAY_MS).toISOString(),
+    };
+
+    await processPull(pull, makeConfig(), stateClient, stateClient.reviewerAssignments, {
+      nowMs: NOW,
+      removeLabelFn: async (_pr, labelName) => {
+        removedLabels.push(labelName);
+      },
+      nextActionAuthorFn: async () => {
+        nextActionAuthorCalled = true;
+      },
+    });
+
+    assert.deepEqual(removedLabels, ["pending-review-queue"]);
+    assert.equal(nextActionAuthorCalled, true);
+    const saved = await stateClient.getPrState(505);
+    assert.equal(saved.queuedAt, 0);
+    assert.equal(saved.commentedAboutQueue, false);
+    assert.equal(saved.nextAction, "Author");
+  });
 });
 
 export {};
