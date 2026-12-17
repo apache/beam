@@ -136,13 +136,8 @@ export class PersistentState {
     );
   }
 
-  // Returns the global rolling reviewer assignment log used for rate limiting.
-  // Stored as one file per reviewer under state/reviewer-assignments/<reviewer>.json
-  // so concurrent updates to different reviewers rebase cleanly without conflicts.
-  async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
-    await this.ensureCorrectBranch();
+  private readAllReviewerAssignmentsFromDisk(): { [reviewer: string]: any[] } {
     const assignments: { [reviewer: string]: any[] } = {};
-
     if (fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
       for (const file of fs.readdirSync(REVIEWER_ASSIGNMENTS_DIR)) {
         if (!file.endsWith(".json")) {
@@ -156,13 +151,22 @@ export class PersistentState {
         const reviewerKey = (
           raw?.reviewer || file.slice(0, -".json".length)
         ).toLowerCase();
-        if (reviewerKey && Array.isArray(raw?.entries)) {
+        if (reviewerKey && Array.isArray(raw?.entries) && raw.entries.length > 0) {
           assignments[reviewerKey] = raw.entries;
         }
       }
     }
+    return assignments;
+  }
 
-    return new ReviewerRateLimiter({ assignments });
+  // Returns the global rolling reviewer assignment log used for rate limiting.
+  // Stored as one file per reviewer under state/reviewer-assignments/<reviewer>.json
+  // so concurrent updates to different reviewers rebase cleanly without conflicts.
+  async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
+    await this.ensureCorrectBranch();
+    return new ReviewerRateLimiter({
+      assignments: this.readAllReviewerAssignmentsFromDisk(),
+    });
   }
 
   // Persists only modified reviewers' assignment files under
@@ -198,8 +202,28 @@ export class PersistentState {
       return Array.isArray(raw?.entries) ? raw.entries : [];
     };
 
+    const syncInMemoryState = (
+      mergedByReviewer: Map<string, any[]>,
+      rebased: boolean
+    ) => {
+      if (rebased) {
+        stateObj.assignments = this.readAllReviewerAssignmentsFromDisk();
+      }
+      for (const [key, entries] of mergedByReviewer.entries()) {
+        if (entries.length === 0) {
+          delete stateObj.assignments[key];
+        } else {
+          stateObj.assignments[key] = entries;
+        }
+      }
+      if (typeof stateObj.clearDirtyReviewers === "function") {
+        stateObj.clearDirtyReviewers();
+      }
+    };
+
     const attempts = Math.max(1, maxPushAttempts);
     let syncedRemoteBeforeNoOp = false;
+    let didRebase = false;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
         fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
@@ -252,19 +276,11 @@ export class PersistentState {
             "pr-bot-state",
           ]);
           await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          didRebase = true;
           attempt--;
           continue;
         }
-        for (const [key, entries] of mergedByReviewer.entries()) {
-          if (entries.length === 0) {
-            delete stateObj.assignments[key];
-          } else {
-            stateObj.assignments[key] = entries;
-          }
-        }
-        if (typeof stateObj.clearDirtyReviewers === "function") {
-          stateObj.clearDirtyReviewers();
-        }
+        syncInMemoryState(mergedByReviewer, didRebase);
         return;
       }
 
@@ -276,25 +292,16 @@ export class PersistentState {
 
       try {
         await exec.exec("git", ["push", "origin", "pr-bot-state"]);
-        for (const [key, entries] of mergedByReviewer.entries()) {
-          if (entries.length === 0) {
-            delete stateObj.assignments[key];
-          } else {
-            stateObj.assignments[key] = entries;
-          }
-        }
-        if (typeof stateObj.clearDirtyReviewers === "function") {
-          stateObj.clearDirtyReviewers();
-        }
+        syncInMemoryState(mergedByReviewer, didRebase);
         return;
       } catch (pushErr) {
+        await exec.exec("git", ["reset", "--hard", "HEAD~1"]);
         if (attempt >= attempts) {
           throw pushErr;
         }
         console.log(
           `Push of reviewer assignments to pr-bot-state failed (attempt ${attempt}/${attempts}), resetting and replaying deltas onto origin/pr-bot-state: ${pushErr}`
         );
-        await exec.exec("git", ["reset", "--hard", "HEAD~1"]);
         await exec.exec("git", [
           "fetch",
           "--deepen=50",
@@ -302,6 +309,7 @@ export class PersistentState {
           "pr-bot-state",
         ]);
         await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+        didRebase = true;
       }
     }
   }

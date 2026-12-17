@@ -1259,6 +1259,67 @@ describe("userCommand authorization", function () {
     assert.equal(requested.length, 0);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("All configured committers"));
+    const saved223 = await stateClient.getPrState(223);
+    assert.equal(saved223.bypassGatesForQueue, true);
+  });
+
+  it("allows assign set of reviewers on needsCommitter PRs with an existing non-committer and only requests/charges the new committer", async function () {
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      224: {
+        reviewersAssignedForLabels: { Go: "alice" },
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: NOW - 1000,
+      },
+    });
+    const requested: string[][] = [];
+    const comments: string[] = [];
+    const payload = makePayload(224, "committer1");
+    payload.issue.labels = [{ name: "Python" }, { name: "pending-review-queue" }];
+
+    await processCommand(
+      payload,
+      "committer1",
+      "assign set of reviewers",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getOrderedReviewersForLabels: (_labels: any, exclusionList: string[]) => [
+          {
+            label: "Python",
+            reviewers: ["alice", "committer2"].filter(
+              (r) => !exclusionList.includes(r)
+            ),
+          },
+        ],
+        getFallbackReviewers: () => [],
+      },
+      {
+        nowMs: NOW,
+        isAuthorizedActorFn: async () => true,
+        isCommitterFn: async (u) => u.startsWith("committer"),
+        approvedByFn: async () => ["alice"],
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        requestPrReviewersFn: async (_pr, revs) => {
+          requested.push(revs);
+        },
+        removeLabelFn: async () => {},
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(requested, [["committer2"]]);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("@committer2"));
+    assert.equal(stateClient.reviewerAssignments.getRecentCount("committer2", 10, NOW), 1);
+    assert.equal(stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW), 0);
+    const saved224 = await stateClient.getPrState(224);
+    assert.equal(saved224.committerAssigned, true);
+    assert.equal(saved224.needsCommitter, false);
+    assert.equal(saved224.queuedAt, 0);
   });
 });
 

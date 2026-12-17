@@ -492,6 +492,40 @@ describe("PersistentState", function () {
       env.cleanup();
     }
   });
+
+  it("reloads non-dirty reviewers into memory after a push-retry rebase so subsequent sweep checks see remote assignments", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Both workers start with empty snapshots (alice: 0, bob: 0).
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 assigns bob to PR 801 and pushes.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+      assignments1.recordAssignment("bob", 801, NOW - 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 assigns alice to PR 802 and pushes; push rejects and rebases bob.json onto disk.
+      process.chdir(worker2);
+      assignments2.recordAssignment("alice", 802, NOW - 100);
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      // Non-dirty reviewer bob must now reflect PR 801 in worker 2's in-memory limiter.
+      assert.equal(assignments2.getRecentCount("bob", 10, NOW), 1);
+      assert.equal(assignments2.getRecentCount("alice", 10, NOW), 1);
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
 });
 
 export {};

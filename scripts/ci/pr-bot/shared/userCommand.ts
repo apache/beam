@@ -233,14 +233,13 @@ async function getApprovedReviewers(
     return await deps.approvedByFn(pullNumber);
   }
   try {
-    const reviews = await github
-      .getGitHubClient()
-      .paginate(github.getGitHubClient().rest.pulls.listReviews, {
-        owner: REPO_OWNER,
-        repo: REPO,
-        pull_number: pullNumber,
-        per_page: 100,
-      });
+    const client = github.getGitHubClient();
+    const reviews = await client.paginate(client.rest.pulls.listReviews, {
+      owner: REPO_OWNER,
+      repo: REPO,
+      pull_number: pullNumber,
+      per_page: 100,
+    });
     return reviews
       .filter((review: any) => review?.state === "APPROVED" && review?.user?.login)
       .map((review: any) => review.user.login);
@@ -458,6 +457,7 @@ async function assignToNextReviewer(
         }
         prState.queuedAt = prState.queuedAt || nowMs;
         prState.commentedAboutQueue = true;
+        prState.bypassGatesForQueue = true;
         await addPrComment(
           pullNumber,
           commentStrings.queuedForReview(
@@ -671,7 +671,10 @@ async function assignReviewerSet(
     prState.needsCommitter = false;
     notificationsRestored = true;
   }
-  if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
+  if (
+    !prState.needsCommitter &&
+    Object.values(prState.reviewersAssignedForLabels).length > 0
+  ) {
     await addPrComment(
       pullNumber,
       commentStrings.reviewersAlreadyAssigned(
@@ -687,10 +690,20 @@ async function assignReviewerSet(
   const priorApprovers = prState.needsCommitter
     ? await getApprovedReviewers(pullNumber, deps)
     : [];
+  const existingAssignedReviewers = prState.needsCommitter
+    ? (Object.values(prState.reviewersAssignedForLabels || {}) as string[])
+    : [];
+  const existingRequestedReviewers = prState.needsCommitter
+    ? (deps.requestedReviewers || []).filter(
+        (r: string) => Boolean(r) && !github.isBotLogin(r)
+      )
+    : [];
   const exclusionList = [
     pullAuthor,
     ...(prState.optedOutReviewers || []),
     ...priorApprovers,
+    ...existingAssignedReviewers,
+    ...existingRequestedReviewers,
   ].filter(Boolean);
   const orderedCandidates: { label: string; reviewers: string[] }[] =
     typeof reviewerConfig.getOrderedReviewersForLabels === "function"
@@ -836,18 +849,18 @@ async function assignReviewerSet(
     backupReviewersForLabels[chosenLabel] = backupReviewer;
   }
 
-  const assignedReviewers = Object.values(
-    prState.reviewersAssignedForLabels
-  ) as string[];
-  for (const reviewer of assignedReviewers) {
+  const newlyAssignedReviewers = prState.needsCommitter
+    ? [chosenReviewer]
+    : (Object.values(prState.reviewersAssignedForLabels) as string[]);
+  for (const reviewer of newlyAssignedReviewers) {
     reviewerAssignments.recordAssignment(reviewer, pullNumber, nowMs);
   }
 
   console.log(`Assigning reviewers for pr ${pullNumber}`);
-  if (prState.needsCommitter && assignedReviewers.length === 1) {
+  if (prState.needsCommitter) {
     await addPrComment(
       pullNumber,
-      commentStrings.assignCommitter(assignedReviewers[0])
+      commentStrings.assignCommitter(chosenReviewer)
     );
   } else {
     await addPrComment(
@@ -858,7 +871,7 @@ async function assignReviewerSet(
       })
     );
   }
-  await requestPrReviewers(pullNumber, assignedReviewers);
+  await requestPrReviewers(pullNumber, newlyAssignedReviewers);
 
   let labelsForNextAction = existingLabels;
   if (github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)) {
