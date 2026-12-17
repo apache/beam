@@ -493,6 +493,23 @@ class ModelHandler(Generic[ExampleT, PredictionT, ModelT]):
     https://beam.apache.org/releases/pydoc/current/apache_beam.utils.multi_process_shared.html"""
     return getattr(self, '_share_across_processes', False)
 
+  def should_spawn_model_process(self) -> bool:
+    """Whether a shared model should be hosted in a dedicated spawned process.
+
+    Only impacts model handlers where ``share_model_across_processes`` returns
+    ``True``. By default, ``RunInference`` spawns a dedicated process to host
+    the shared model so self-proxying cannot deadlock the worker's
+    ``MultiProcessShared`` server.
+
+    Override to return ``False`` for handlers whose ``load_model`` returns a
+    lightweight coordinator for an out-of-process model server (e.g. vLLM) and
+    publishes process-wide metrics (such as ``num_loaded_models_<tag>``) that
+    must live in an SDK worker process for the runner to read them. In that
+    mode the owning SDK worker accesses the coordinator directly without
+    self-proxying while sibling SDK workers connect over the shared proxy.
+    """
+    return self.share_model_across_processes()
+
   def model_copies(self) -> int:
     """Returns the maximum number of model copies that should be loaded at one
     time. This only impacts model handlers that are using
@@ -1234,6 +1251,11 @@ class KeyedModelHandler(Generic[KeyT, ExampleT, PredictionT, ModelT],
       return self._unkeyed.share_model_across_processes()
     return True
 
+  def should_spawn_model_process(self) -> bool:
+    if self._single_model:
+      return self._unkeyed.should_spawn_model_process()
+    return True
+
   def model_copies(self) -> int:
     if self._single_model:
       return self._unkeyed.model_copies()
@@ -1344,6 +1366,9 @@ class _DelegatingModelHandler(Generic[ExampleT, PredictionT, ModelT],
 
   def share_model_across_processes(self) -> bool:
     return self._base.share_model_across_processes()
+
+  def should_spawn_model_process(self) -> bool:
+    return self._base.should_spawn_model_process()
 
   def model_copies(self) -> int:
     return self._base.model_copies()
@@ -2263,6 +2288,7 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
     elif self._model_handler.share_model_across_processes():
       if isinstance(side_input_model_path, str):
         self._model_handler.update_model_path(side_input_model_path)
+      spawn_process = self._model_handler.should_spawn_model_process()
       models = []
       for copy_tag in _get_tags_for_copies(self._cur_tag,
                                            self._model_handler.model_copies()):
@@ -2270,8 +2296,8 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
             multi_process_shared.MultiProcessShared(
                 self._model_handler.load_model,
                 tag=copy_tag,
-                always_proxy=True,
-                spawn_process=True).acquire())
+                always_proxy=spawn_process,
+                spawn_process=spawn_process).acquire())
       model_wrapper = _SharedModelWrapper(models, self._cur_tag)
     else:
 
@@ -2433,11 +2459,13 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
     # Do garbage collection of old models
     tags_to_gc = self._model_metadata.get_tags_for_garbage_collection()
     if len(tags_to_gc) > 0:
+      spawn_process = self._model_handler.should_spawn_model_process()
       for unprefixed_tag in tags_to_gc:
         for tag in _get_tags_for_copies(unprefixed_tag,
                                         self._model_handler.model_copies()):
           multi_process_shared.MultiProcessShared(
-              lambda: None, tag, spawn_process=True).unsafe_hard_delete()
+              lambda: None, tag,
+              spawn_process=spawn_process).unsafe_hard_delete()
       self._model_metadata.mark_tags_deleted(tags_to_gc)
 
 
