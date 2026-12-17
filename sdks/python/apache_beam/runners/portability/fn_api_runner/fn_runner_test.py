@@ -2643,6 +2643,9 @@ class FnApiRunnerProgressTest(unittest.TestCase):
     work, = in_flight
     completed = work[monitoring_infos.WORK_COMPLETED_URN]
     remaining = work[monitoring_infos.WORK_REMAINING_URN]
+    # Confirm the worker reported output-byte-scaled work rather than the
+    # fraction_completed/fraction_remaining fallback (whose sum is 1.0).
+    self.assertGreater(completed + remaining, 1.0)
     return completed / (completed + remaining)
 
   def test_bounded_source_first_claim_past_range_start(self):
