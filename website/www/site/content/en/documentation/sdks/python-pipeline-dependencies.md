@@ -109,7 +109,7 @@ Staged files are downloaded onto the worker:
 
       import my_module
 
-* **Data or configuration files**: If you staged non-Python files (such as a JSON config), they are downloaded to the `$SEMI_PERSISTENT_DIRECTORY/staged` directory. The full path depends on the runner, so build it from the environment variable instead of hardcoding it.
+* **Data or configuration files**: If you staged non-Python files (such as a JSON config), they are downloaded to the `$SEMI_PERSISTENT_DIRECTORY/staged` directory. You can locate this directory on the worker by reading the `SEMI_PERSISTENT_DIRECTORY` environment variable, or looking for `/tmp/staged` which is the default location for staged files on containerized runners:
 
       import os
       staged_dir = os.path.join(
