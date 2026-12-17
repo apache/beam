@@ -224,7 +224,11 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       prepareForNewBatchReading();
 
       // either start a new read, or continue an existing one
-      return startIfNeeded() || advanceWithBackoff();
+      if (startIfNeeded()) {
+        recordsRead++;
+        return true;
+      }
+      return advanceWithBackoff();
     }
 
     @Override
