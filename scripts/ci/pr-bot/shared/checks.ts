@@ -398,6 +398,7 @@ export async function retryFailedPreCommitRuns(
         status === 422
       ) {
         prState.autoRetriedRuns[retryKey] = maxRetriesPerRun;
+        deferredRetry = false;
         break;
       }
       deferredRetry = true;

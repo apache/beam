@@ -175,11 +175,16 @@ export function needsProcessed(
   // Wait 20 minutes before processing unlabeled PRs so the LabelPrs workflow
   // has time to apply path-based labels before falling back to no-matching-label.
   let timeCutoff = new Date(nowMs - 20 * 60000);
-  const hasNonGateLabel = (pull.labels || []).some(
-    (l: any) =>
-      (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
-      READY_FOR_HUMAN_LABEL.toLowerCase()
-  );
+  const hasNonGateLabel = (pull.labels || []).some((l: any) => {
+    const name = (typeof l === "string" ? l : l?.name || "")
+      .trim()
+      .toLowerCase();
+    return (
+      name.length > 0 &&
+      name !== READY_FOR_HUMAN_LABEL.toLowerCase() &&
+      !name.startsWith("next action:")
+    );
+  });
   if (!hasNonGateLabel && new Date(pull.created_at) > timeCutoff) {
     console.log(
       `Skipping PR ${pull.number} because it was created less than 20 minutes ago`
