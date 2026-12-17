@@ -138,7 +138,7 @@ describe("userCommand authorization", function () {
     const proseProcessed = await processCommand(
       makePayload(210, "external-author"),
       "external-author",
-      'Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username; do not write "R: @alice" or \'R: @bob\'\nR:\n@alice\n> ```\n> partial quoted fence\n\n```\nR: @alice\nstop reviewer notifications\n```\n~~~\nR: @bob\n~~~',
+      'Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username; do not write "R: @alice" or \'R: @bob\'\nR:\n@alice\n```inline_literal```\n> ```\n> partial quoted fence\n\n```\nR: @alice\nstop reviewer notifications\n````\n~~~\nR: @bob\n~~~~',
       stateClient,
       fakeReviewerConfig,
       {
