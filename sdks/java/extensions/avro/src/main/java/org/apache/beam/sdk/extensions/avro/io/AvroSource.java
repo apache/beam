@@ -215,6 +215,7 @@ public class AvroSource<T> extends BlockBasedSource<T> {
     }
 
     private <X> Mode<X> withClass(Class<X> clazz) {
+      AvroClassSecurityCompat.trust(clazz);
       return new Mode<>(
           clazz,
           ReflectData.get().getSchema(clazz).toString(),

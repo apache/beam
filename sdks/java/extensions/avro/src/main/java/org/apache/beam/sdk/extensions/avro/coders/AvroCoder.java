@@ -423,6 +423,7 @@ public class AvroCoder<T> extends CustomCoder<T> {
   }
 
   protected AvroCoder(AvroDatumFactory<T> datumFactory, Schema schema) {
+    org.apache.beam.sdk.extensions.avro.io.AvroClassSecurityCompat.trustSchema(schema);
     this.datumFactory = datumFactory;
     this.schemaSupplier = new SerializableSchemaSupplier(schema);
     this.typeDescriptor = TypeDescriptor.of(datumFactory.getType());
@@ -911,6 +912,10 @@ public class AvroCoder<T> extends CustomCoder<T> {
       this.datumWriter = cachedCoder.get().datumWriter;
     } else {
       Schema schema = this.schemaSupplier.get();
+      // Deserialization (e.g. on a distributed worker JVM) bypasses AvroCoder's constructor
+      // entirely, so AvroClassSecurityCompat.REGISTERED is empty here even though the driver
+      // JVM already trusted this schema. Re-trust it on this JVM before building readers/writers.
+      org.apache.beam.sdk.extensions.avro.io.AvroClassSecurityCompat.trustSchema(schema);
       this.datumReader = this.datumFactory.apply(schema, schema);
       this.datumWriter = this.datumFactory.apply(schema);
     }
