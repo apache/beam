@@ -407,7 +407,9 @@ public class GlobalWatermarkHolder {
       final long updatedBatchTime = GlobalWatermarkHolder.advanceForBatch(currentBatchTime);
 
       LOG.info(
-          "Batch with timestamp: {} has completed, watermarks have been updated.",
+          "Batch with timestamp: {} has completed, watermarks have been updated "
+              + "(lastWatermarkedBatchTime: {}).",
+          currentBatchTime,
           updatedBatchTime);
     }
   }

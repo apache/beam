@@ -351,11 +351,13 @@ public final class SparkStreamingPortablePipelineTranslator
   }
 
   private static long getWatermarkSyncTimeoutMs(SparkStreamingTranslationContext context) {
-    return context
-        .getSerializableOptions()
-        .get()
-        .as(SparkPortableStreamingPipelineOptions.class)
-        .getWatermarkSyncTimeoutMs();
+    Long timeoutMs =
+        context
+            .getSerializableOptions()
+            .get()
+            .as(SparkPortableStreamingPipelineOptions.class)
+            .getWatermarkSyncTimeoutMs();
+    return timeoutMs != null ? timeoutMs : 0L;
   }
 
   private static <T> void translateReshuffle(

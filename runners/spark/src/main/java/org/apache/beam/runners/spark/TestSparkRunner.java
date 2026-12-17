@@ -105,7 +105,9 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
             finishState,
             isOneOf(PipelineResult.State.STOPPED, PipelineResult.State.DONE));
       } finally {
-        if (result != null && !result.getState().isTerminal()) {
+        if (result != null
+            && result.getState() != PipelineResult.State.STOPPED
+            && !result.getState().isTerminal()) {
           try {
             result.stop();
           } catch (Exception e) {
