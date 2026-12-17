@@ -303,7 +303,7 @@ public final class SparkStreamingPortablePipelineTranslator
   }
 
   @SuppressWarnings("unchecked")
-  private static <T> void translateFlatten(
+  static <T> void translateFlatten(
       PTransformNode transformNode,
       RunnerApi.Pipeline pipeline,
       SparkStreamingTranslationContext context) {

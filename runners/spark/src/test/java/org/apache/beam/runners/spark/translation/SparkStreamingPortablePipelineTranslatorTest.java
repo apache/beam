@@ -42,8 +42,10 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.Impulse;
+import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
+import org.apache.beam.sdk.util.construction.graph.PipelineNode;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.spark.streaming.Time;
 import org.apache.spark.streaming.api.java.JavaBatchInfo;
@@ -110,6 +112,7 @@ public class SparkStreamingPortablePipelineTranslatorTest {
     dstream.compute(new Time(2000L));
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     assertThat(elapsedMs, is(greaterThanOrEqualTo(timeoutMs - 50L)));
+    assertThat(elapsedMs, is(lessThan(10_000L)));
   }
 
   @Test
@@ -180,5 +183,53 @@ public class SparkStreamingPortablePipelineTranslatorTest {
     dstream.compute(new Time(2000L));
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     assertThat(elapsedMs, is(lessThan(500L)));
+  }
+
+  @Test
+  public void testTranslateBoundedFlattenWiresWatermarkSyncAndTimeoutOption() {
+    SparkPortableStreamingPipelineOptions options =
+        PipelineOptionsFactory.as(SparkPortableStreamingPipelineOptions.class);
+    long timeoutMs = 450L;
+    options.setWatermarkSyncTimeoutMs(timeoutMs);
+
+    RunnerApi.PTransform flattenTransform =
+        RunnerApi.PTransform.newBuilder()
+            .setSpec(
+                RunnerApi.FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.FLATTEN_TRANSFORM_URN))
+            .putInputs("in", "bounded-in")
+            .putOutputs("out", "flatten-out")
+            .build();
+    RunnerApi.Pipeline proto =
+        RunnerApi.Pipeline.newBuilder()
+            .addRootTransformIds("flatten")
+            .setComponents(
+                RunnerApi.Components.newBuilder()
+                    .putPcollections("bounded-in", RunnerApi.PCollection.getDefaultInstance())
+                    .putPcollections("flatten-out", RunnerApi.PCollection.getDefaultInstance())
+                    .putTransforms("flatten", flattenTransform))
+            .build();
+
+    SparkStreamingTranslationContext context = createContext(options);
+    context.pushDataset(
+        "bounded-in", new BoundedDataset<String>(context.getSparkContext().emptyRDD()));
+    SparkStreamingPortablePipelineTranslator.translateFlatten(
+        PipelineNode.pTransform("flatten", flattenTransform), proto, context);
+
+    GlobalWatermarkHolder.add(
+        1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+
+    InputDStream<?>[] inputStreams = context.getStreamingContext().ssc().graph().getInputStreams();
+    assertThat(inputStreams.length, is(1));
+    assertThat(inputStreams[0], instanceOf(SingleEmitInputDStream.class));
+
+    SingleEmitInputDStream<?> dstream = (SingleEmitInputDStream<?>) inputStreams[0];
+    dstream.compute(new Time(1000L));
+
+    long startNanos = System.nanoTime();
+    dstream.compute(new Time(2000L));
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    assertThat(elapsedMs, is(greaterThanOrEqualTo(timeoutMs - 50L)));
+    assertThat(elapsedMs, is(lessThan(10_000L)));
   }
 }
