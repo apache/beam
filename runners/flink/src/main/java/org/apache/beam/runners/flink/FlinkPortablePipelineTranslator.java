@@ -69,6 +69,14 @@ public interface FlinkPortablePipelineTranslator<
     return true;
   }
 
+  /**
+   * Prepares the given pipeline for translation using {@link FlinkPipelineOptions#defaults()}. Kept
+   * for callers that do not pass options.
+   */
+  default RunnerApi.Pipeline prepareForTranslation(RunnerApi.Pipeline pipeline) {
+    return prepareForTranslation(pipeline, FlinkPipelineOptions.defaults());
+  }
+
   default RunnerApi.Pipeline prepareForTranslation(
       RunnerApi.Pipeline pipeline, FlinkPipelineOptions options) {
     // Expand any splittable ParDos within the graph to enable sizing and splitting of bundles.
@@ -90,7 +98,9 @@ public interface FlinkPortablePipelineTranslator<
             ? trimmedPipeline
             : GreedyPipelineFuser.fuse(
                     trimmedPipeline,
-                    supportsStableInput() && options.getBreakFusionBeforeStableInput())
+                    supportsStableInput()
+                        // A null value counts as true, the option's default.
+                        && !Boolean.FALSE.equals(options.getBreakFusionBeforeStableInput()))
                 .toPipeline();
 
     return fusedPipeline;

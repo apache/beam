@@ -446,9 +446,9 @@ public interface FlinkPipelineOptions
           + "before a stable ParDo can produce different elements when the stage is retried. "
           + "Changing this setting changes the stage layout, which may affect restoring from a "
           + "savepoint. To disable it from Java, pass --breakFusionBeforeStableInput=false. To "
-          + "disable it from Python, pass the bare flag --break_fusion_before_stable_input when "
-          + "using a job server, or --break_fusion_before_stable_input=false with "
-          + "--flink_submit_uber_jar.")
+          + "disable it from Python, pass the bare flag --break_fusion_before_stable_input. Only "
+          + "when using --flink_submit_uber_jar with a remote --flink_master (not [auto] or "
+          + "[local]), pass --break_fusion_before_stable_input=false instead.")
   @Default.Boolean(true)
   Boolean getBreakFusionBeforeStableInput();
 

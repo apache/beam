@@ -108,4 +108,32 @@ public class FlinkPortablePipelineTranslatorTest {
         containsInAnyOrder(
             containsInAnyOrder("Map/Map/ParMultiDo(Anonymous)", "Stable/ParMultiDo(Stable)")));
   }
+
+  @Test
+  public void prepareForTranslationWithoutOptionsUsesDefaults() throws Exception {
+    RunnerApi.Pipeline fused =
+        new FlinkStreamingPortablePipelineTranslator()
+            .prepareForTranslation(pipelineWithStableParDo());
+
+    assertThat(
+        stages(fused),
+        containsInAnyOrder(
+            containsInAnyOrder("Map/Map/ParMultiDo(Anonymous)"),
+            containsInAnyOrder("Stable/ParMultiDo(Stable)")));
+  }
+
+  @Test
+  public void nullBreakFusionBeforeStableInputBreaksFusion() throws Exception {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setBreakFusionBeforeStableInput(null);
+    RunnerApi.Pipeline fused =
+        new FlinkStreamingPortablePipelineTranslator()
+            .prepareForTranslation(pipelineWithStableParDo(), options);
+
+    assertThat(
+        stages(fused),
+        containsInAnyOrder(
+            containsInAnyOrder("Map/Map/ParMultiDo(Anonymous)"),
+            containsInAnyOrder("Stable/ParMultiDo(Stable)")));
+  }
 }
