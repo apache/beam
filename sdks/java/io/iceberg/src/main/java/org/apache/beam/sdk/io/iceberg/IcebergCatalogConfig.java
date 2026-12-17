@@ -25,7 +25,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Maps;
 import java.io.Serializable;
 import java.util.Collection;
 import java.util.List;
@@ -55,20 +54,40 @@ import org.checkerframework.dataflow.qual.Pure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Configuration of an Iceberg catalog.
+ *
+ * <p>Catalog and Hadoop configuration properties can reference secrets with inline placeholders,
+ * e.g. {@code ${type:GcpSecret;version_name:projects/p/secrets/s/versions/latest}} or {@code Bearer
+ * ${type:GcpSecret;...}} (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String)}).
+ * Placeholders are kept in this config and only resolved when a catalog, {@link
+ * org.apache.iceberg.io.FileIO} or Hadoop configuration is created, so secret values are not
+ * serialized with the pipeline.
+ */
 @AutoValue
 public abstract class IcebergCatalogConfig implements Serializable {
   private static final Logger LOG = LoggerFactory.getLogger(IcebergCatalogConfig.class);
+
+  /** Added to the descriptions of catalog and Hadoop configuration properties fields. */
+  static final String SECRET_PLACEHOLDERS_DESCRIPTION =
+      " Values can reference secrets with placeholders such as"
+          + " ${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest},"
+          + " which are only resolved when a catalog, FileIO or Hadoop configuration is created.";
+
   private static final ConcurrentHashMap<IcebergCatalogConfig, Catalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
 
+  /** The name of the catalog. */
   @Pure
   @Nullable
   public abstract String getCatalogName();
 
+  /** The catalog properties, which may contain secret placeholders. */
   @Pure
   @Nullable
   public abstract Map<String, String> getCatalogProperties();
 
+  /** The Hadoop configuration properties, which may contain secret placeholders. */
   @Pure
   @Nullable
   public abstract Map<String, String> getConfigProperties();
@@ -86,17 +105,37 @@ public abstract class IcebergCatalogConfig implements Serializable {
 
   /**
    * Constructs and returns a new {@link Configuration} populated with properties from {@link
-   * #getConfigProperties()}.
+   * #getConfigProperties()}, with their secret placeholders resolved. Each secret is fetched once
+   * per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String, boolean)}).
    */
   public Configuration getHadoopConfiguration() {
     Configuration config = new Configuration();
-    Map<String, String> confProps = getConfigProperties();
-    if (confProps != null) {
-      for (Map.Entry<String, String> prop : confProps.entrySet()) {
-        config.set(prop.getKey(), prop.getValue());
-      }
+    for (Map.Entry<String, String> prop :
+        CatalogSecrets.resolve(getConfigProperties()).entrySet()) {
+      config.set(prop.getKey(), prop.getValue());
     }
     return config;
+  }
+
+  /**
+   * Returns {@link #getCatalogProperties()} with their secret placeholders resolved. Each secret is
+   * fetched once per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String,
+   * boolean)}).
+   *
+   * <p>The returned map can contain secret values, so it must not be serialized or logged.
+   */
+  public Map<String, String> getResolvedCatalogProperties() {
+    return CatalogSecrets.resolve(getCatalogProperties());
+  }
+
+  /**
+   * Puts the secret placeholders of {@link #getCatalogProperties()} back into the properties of
+   * {@link org.apache.iceberg.io.FileIOParser} JSON, e.g. of a {@link org.apache.iceberg.io.FileIO}
+   * created by the catalog, so the JSON can be serialized without secret values.
+   */
+  String restoreSecretPlaceholdersInFileIoJson(String fileIoJson) {
+    return CatalogSecrets.restorePlaceholdersInFileIoJson(
+        fileIoJson, getCatalogProperties(), this::getResolvedCatalogProperties);
   }
 
   private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
@@ -104,10 +143,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
     if (catalogName == null) {
       catalogName = "apache-beam-" + ReleaseInfo.getReleaseInfo().getVersion();
     }
-    Map<String, String> catalogProps = catalogConfig.getCatalogProperties();
-    if (catalogProps == null) {
-      catalogProps = Maps.newHashMap();
-    }
+    Map<String, String> catalogProps = catalogConfig.getResolvedCatalogProperties();
     Configuration config = catalogConfig.getHadoopConfiguration();
     return CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config);
   }

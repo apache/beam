@@ -280,7 +280,10 @@ public abstract class SerializableTableSpec implements Serializable {
         if (local == null) {
           KV<String, @Nullable List<String>> key =
               KV.of(getFileIoJson(), getStorageCredentialJsons());
-          SharedFileIO shared = acquireSharedFileIO(key, conf);
+          // The FileIO JSON may have secret placeholders (see fromTable). Resolve them before
+          // taking the SHARED_FILE_IOS lock, since fetching a secret can call a secret manager.
+          String resolvedFileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
+          SharedFileIO shared = acquireSharedFileIO(key, resolvedFileIoJson, conf);
           CLEANER.register(this, () -> release(key, shared));
           cachedFileIO = local = shared.fileIO;
         }
@@ -293,11 +296,13 @@ public abstract class SerializableTableSpec implements Serializable {
   }
 
   private SharedFileIO acquireSharedFileIO(
-      KV<String, @Nullable List<String>> key, @Nullable Configuration conf) {
+      KV<String, @Nullable List<String>> key,
+      String resolvedFileIoJson,
+      @Nullable Configuration conf) {
     synchronized (SHARED_FILE_IOS) {
       SharedFileIO shared = SHARED_FILE_IOS.get(key);
       if (shared == null) {
-        shared = new SharedFileIO(newFileIO(conf));
+        shared = new SharedFileIO(newFileIO(resolvedFileIoJson, conf));
         SHARED_FILE_IOS.put(key, shared);
       }
       shared.specs++;
@@ -305,11 +310,9 @@ public abstract class SerializableTableSpec implements Serializable {
     }
   }
 
-  private FileIO newFileIO(@Nullable Configuration conf) {
+  private FileIO newFileIO(String fileIoJson, @Nullable Configuration conf) {
     FileIO fileIO =
-        conf != null
-            ? FileIOParser.fromJson(getFileIoJson(), conf)
-            : FileIOParser.fromJson(getFileIoJson());
+        conf != null ? FileIOParser.fromJson(fileIoJson, conf) : FileIOParser.fromJson(fileIoJson);
     List<String> credentialJsons = getStorageCredentialJsons();
     if (credentialJsons != null && fileIO instanceof SupportsStorageCredentials) {
       ((SupportsStorageCredentials) fileIO)
@@ -450,6 +453,19 @@ public abstract class SerializableTableSpec implements Serializable {
    * {@link Table}.
    */
   public static SerializableTableSpec fromTable(String tableIdentifierString, Table table) {
+    return fromTable(tableIdentifierString, table, null);
+  }
+
+  /**
+   * Like {@link #fromTable(String, Table)}, for a table loaded from {@code catalogConfig}.
+   *
+   * <p>The table's {@link FileIO} has the catalog properties with their secret placeholders
+   * resolved. The secret placeholders are put back into the {@link FileIO} JSON, so the spec can be
+   * serialized (e.g. in a side input) without secret values. They are resolved again when the
+   * {@link FileIO} is created from the spec.
+   */
+  public static SerializableTableSpec fromTable(
+      String tableIdentifierString, Table table, @Nullable IcebergCatalogConfig catalogConfig) {
     if (!(table instanceof HasTableOperations)) {
       throw new IllegalArgumentException(
           String.format(
@@ -482,21 +498,30 @@ public abstract class SerializableTableSpec implements Serializable {
       sortOrdersJson.put(entry.getKey(), SortOrderParser.toJson(entry.getValue()));
     }
 
-    return builder()
-        .setTableIdentifierString(tableIdentifierString)
-        .setName(table.name())
-        .setLocation(table.location())
-        .setSchemaId(table.schema().schemaId())
-        .setSchemasJson(schemasJson.build())
-        .setSpecId(table.spec().specId())
-        .setPartitionSpecsJson(specsJson.build())
-        .setOrderId(table.sortOrder().orderId())
-        .setSortOrdersJson(sortOrdersJson.build())
-        .setProperties(table.properties())
-        .setFileIO(table.io())
-        .setEncryptedKeyJsons(encryptedKeyJsons)
-        .setLastUpdatedMillis(lastUpdatedMillis)
-        .build();
+    SerializableTableSpec spec =
+        builder()
+            .setTableIdentifierString(tableIdentifierString)
+            .setName(table.name())
+            .setLocation(table.location())
+            .setSchemaId(table.schema().schemaId())
+            .setSchemasJson(schemasJson.build())
+            .setSpecId(table.spec().specId())
+            .setPartitionSpecsJson(specsJson.build())
+            .setOrderId(table.sortOrder().orderId())
+            .setSortOrdersJson(sortOrdersJson.build())
+            .setProperties(table.properties())
+            .setFileIO(table.io())
+            .setEncryptedKeyJsons(encryptedKeyJsons)
+            .setLastUpdatedMillis(lastUpdatedMillis)
+            .build();
+    if (catalogConfig == null) {
+      return spec;
+    }
+    String fileIoJson = spec.getFileIoJson();
+    String restoredFileIoJson = catalogConfig.restoreSecretPlaceholdersInFileIoJson(fileIoJson);
+    return restoredFileIoJson.equals(fileIoJson)
+        ? spec
+        : spec.toBuilder().setFileIoJson(restoredFileIoJson).build();
   }
 
   /** Returns the cached {@link SchemaCoder} for {@link SerializableTableSpec}. */

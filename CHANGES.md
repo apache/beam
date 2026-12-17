@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java) IcebergIO (including Managed `ICEBERG`, `ICEBERG_CDC` and `ICEBERG_ADD_FILES`, YAML and Python) resolves secret placeholders such as `${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest}` in `catalog_properties` and `config_properties` only when a catalog, `FileIO` or Hadoop configuration is created, so secrets like REST catalog tokens, JDBC catalog passwords and storage keys are not stored in the pipeline ([#42255](https://github.com/apache/beam/pull/42255)).
 
 ## Improvements
 
@@ -100,6 +101,7 @@
 * (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
+* (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42255](https://github.com/apache/beam/pull/42255)).
 
 ### Performance
 

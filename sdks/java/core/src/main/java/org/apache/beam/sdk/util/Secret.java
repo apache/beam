@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
@@ -55,6 +56,13 @@ public abstract class Secret implements Serializable {
    */
   private static final Pattern SECRET_PLACEHOLDER_PATTERN =
       Pattern.compile("\\$\\{((?:[^};]*;)*type:[^}]*)\\}");
+
+  /**
+   * Secrets shared per JVM by {@link #resolvePlaceholders(String, boolean)}, keyed by secret
+   * option. Each secret caches its value (see {@link #getBytes(boolean)}), so it is fetched once
+   * per JVM. Only secret options that were parsed successfully are added.
+   */
+  private static final Map<String, Secret> SHARED_SECRETS = new ConcurrentHashMap<>();
 
   static {
     TreeSet<String> supportedTypes = new TreeSet<>();
@@ -332,7 +340,8 @@ public abstract class Secret implements Serializable {
    * or {@code '}'}. There is no escape syntax for a literal placeholder.
    *
    * <p>Leading and trailing whitespace (e.g. a trailing newline stored in a secret manager) is
-   * removed from each secret value. Secrets are fetched each time this method is called.
+   * removed from each secret value. Secrets are fetched each time this method is called; use {@link
+   * #resolvePlaceholders(String, boolean)} to fetch each secret once per JVM.
    *
    * @param value The string that may contain secret placeholders.
    * @return The string with each placeholder replaced by the value of its secret, or {@code value}
@@ -341,6 +350,25 @@ public abstract class Secret implements Serializable {
    *     unsupported secret type or a malformed parameter.
    */
   public static String resolvePlaceholders(String value) {
+    return resolvePlaceholders(value, false);
+  }
+
+  /**
+   * Like {@link #resolvePlaceholders(String)}, optionally caching the secrets.
+   *
+   * <p>If {@code cacheSecrets} is true, each secret is fetched once per JVM and its value is kept
+   * in memory, shared by all callers that use the same secret option. This avoids calling the
+   * secret manager each time, e.g. for properties that are resolved whenever a client is created. A
+   * secret that is rotated in the secret manager is then only picked up by new processes.
+   *
+   * @param value The string that may contain secret placeholders.
+   * @param cacheSecrets Whether to fetch each secret once per JVM and keep its value in memory.
+   * @return The string with each placeholder replaced by the value of its secret, or {@code value}
+   *     itself if it has no placeholders.
+   * @throws IllegalArgumentException if a placeholder is not a valid secret option, e.g. it has an
+   *     unsupported secret type or a malformed parameter.
+   */
+  public static String resolvePlaceholders(String value, boolean cacheSecrets) {
     Matcher matcher = SECRET_PLACEHOLDER_PATTERN.matcher(value);
     if (!matcher.find()) {
       return value;
@@ -349,7 +377,12 @@ public abstract class Secret implements Serializable {
     StringBuffer resolved = new StringBuffer();
     do {
       String secretOption = Preconditions.checkStateNotNull(matcher.group(1));
-      String secretValue = parseSecretOption(secretOption).getString();
+      String secretValue =
+          cacheSecrets
+              ? SHARED_SECRETS
+                  .computeIfAbsent(secretOption, Secret::parseSecretOption)
+                  .getString(true)
+              : parseSecretOption(secretOption).getString();
       if (secretValue == null) {
         throw new IllegalStateException(
             "Resolved secret value cannot be null for secret option: " + secretOption);

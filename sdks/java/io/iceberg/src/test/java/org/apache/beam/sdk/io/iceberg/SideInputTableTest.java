@@ -286,4 +286,26 @@ public class SideInputTableTest {
     assertThrows(
         NullPointerException.class, () -> new SideInputTable(spec, (IcebergCatalogConfig) null));
   }
+
+  @Test
+  public void testSideInputTableResolvesSecretPlaceholdersInHadoopConfiguration() {
+    TableIdentifier tableId = TableIdentifier.of("default", "side_input_secret_table");
+    Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setConfigProperties(
+                ImmutableMap.of(
+                    "fs.s3a.secret.key", "${type:TestSecret;secret:side-input-secret}",
+                    "custom.home", "${env.HOME}/dir"))
+            .build();
+
+    SideInputTable sideInputTable =
+        new SideInputTable(SerializableTableSpec.fromTable(tableId, realTable), catalogConfig);
+
+    Configuration conf = ((HadoopConfigurable) sideInputTable.io()).getConf();
+    assertEquals("side-input-secret", conf.get("fs.s3a.secret.key"));
+    // Other ${...} are left for Hadoop's own variable expansion.
+    assertEquals("${env.HOME}/dir", conf.getRaw("custom.home"));
+  }
 }
