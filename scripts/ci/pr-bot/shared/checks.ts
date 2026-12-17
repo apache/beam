@@ -95,20 +95,21 @@ function parseTimeMs(iso?: string | null): number {
 }
 
 // Comparator ordering the newest check run first.
-// Active (non-completed) runs are prioritized ahead of completed runs so a
-// currently-running rerun is never masked by an older finished run.
+// Positive check-run IDs are compared first (monotonically increasing on
+// GitHub) so a stale in_progress run cannot mask a newer completed run;
+// active runs are prioritized ahead of completed runs when IDs are absent.
 export function compareCheckRunsNewestFirst(
   a: CheckRunSummary,
   b: CheckRunSummary
 ): number {
+  if ((a.id || 0) > 0 && (b.id || 0) > 0 && a.id !== b.id) {
+    return b.id - a.id;
+  }
+
   const aCompleted = a.status === "completed";
   const bCompleted = b.status === "completed";
   if (aCompleted !== bCompleted) {
     return aCompleted ? 1 : -1;
-  }
-
-  if ((a.id || 0) > 0 && (b.id || 0) > 0 && a.id !== b.id) {
-    return b.id - a.id;
   }
 
   const aStart = parseTimeMs(a.startedAt);
@@ -342,12 +343,16 @@ export async function retryFailedPreCommitRuns(
   // retrying other PreCommit runs so we don't waste runner capacity or delay
   // notifyChecksFailed on a commit that already requires author action.
   const retryableRuns: { run: any; retryKey: string; attempts: number }[] = [];
+  let hasActiveRun = false;
   for (const run of newestRunByWorkflow.values()) {
     if (!run?.id || shouldExcludeCheck({ name: run?.name || "" })) {
       continue;
     }
+    if (run.status !== "completed") {
+      hasActiveRun = true;
+      continue;
+    }
     if (
-      run.status !== "completed" ||
       run.conclusion === "success" ||
       run.conclusion === "skipped" ||
       run.conclusion === "neutral"
@@ -363,6 +368,9 @@ export async function retryFailedPreCommitRuns(
       return { retriedRunIds };
     }
     retryableRuns.push({ run, retryKey, attempts });
+  }
+  if (retryableRuns.length === 0 && hasActiveRun) {
+    return { retriedRunIds, deferredRetry: true };
   }
 
   for (const { run, retryKey, attempts } of retryableRuns) {
