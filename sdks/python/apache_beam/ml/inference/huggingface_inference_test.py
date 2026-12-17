@@ -36,6 +36,8 @@ from parameterized import parameterized
 import apache_beam as beam
 from apache_beam.ml.inference import huggingface_inference
 from apache_beam.ml.inference import utils
+from apache_beam.ml.inference.base import KeyedModelHandler
+from apache_beam.ml.inference.base import MaybeKeyedModelHandler
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.ml.inference.base import RunInference
 from apache_beam.ml.inference.huggingface_inference import HuggingFaceModelHandlerTensor
@@ -119,6 +121,29 @@ class HuggingFaceInferenceTest(unittest.TestCase):
 
     for actual, expected in zip(inferences, expected_predictions):
       self.assertTrue(_compare_tensor_prediction_result(actual, expected))
+
+  def test_predict_tensor_custom_inference_fn_receives_device(self):
+    received = {}
+
+    def recording_inference_fn(
+        batch, model, device, inference_args, model_id=None):
+      received['device'] = device
+      received['inference_args'] = inference_args
+      return fake_inference_fn_tensor(
+          batch, model, device, inference_args, model_id)
+
+    inference_runner = HuggingFaceModelHandlerTensor(
+        model_uri='unused',
+        model_class=AutoModel,
+        device='CPU',
+        inference_fn=recording_inference_fn)
+    batched_examples = [tf.constant([1]), tf.constant([10])]
+
+    inference_runner.run_inference(
+        batched_examples, FakeTFTensorModel(), inference_args={'add': True})
+
+    self.assertEqual(received['device'], 'CPU')
+    self.assertEqual(received['inference_args'], {'add': True})
 
   def test_framework_detection_torch(self):
     fake_model = FakeTorchModel()
@@ -290,6 +315,101 @@ class HuggingFaceJobSubmissionTest(unittest.TestCase):
     with test_utils.block_imports('tensorflow') as attempted_imports:
       self.assertFalse(huggingface_inference._is_tensorflow_tensor([1]))
     self.assertEqual(attempted_imports, [])
+
+  def test_pipeline_run_inference_single_dict_prediction(self):
+    # Pipelines like QuestionAnsweringPipeline return a single dict rather than
+    # a list of dicts for a batch of size 1.
+    fake_pipeline = lambda batch, **kwargs: {
+        'score': 0.99, 'start': 0, 'end': 5, 'answer': 'Paris'
+    }
+    model_handler = HuggingFacePipelineModelHandler(
+        task='question-answering', model='unused')
+    results = list(model_handler.run_inference(['example1'], fake_pipeline))
+    self.assertEqual(len(results), 1)
+    self.assertEqual(results[0].example, 'example1')
+    self.assertEqual(
+        results[0].inference, {
+            'score': 0.99, 'start': 0, 'end': 5, 'answer': 'Paris'
+        })
+
+  def test_pipeline_run_inference_batched_list_predictions(self):
+    fake_pipeline = lambda batch, **kwargs: [{
+        'score': 0.99, 'answer': 'Paris'
+    }, {
+        'score': 0.85, 'answer': 'NYC'
+    }]
+    model_handler = HuggingFacePipelineModelHandler(
+        task='question-answering', model='unused')
+    results = list(
+        model_handler.run_inference(['example1', 'example2'], fake_pipeline))
+    self.assertEqual(len(results), 2)
+    self.assertEqual(results[0].example, 'example1')
+    self.assertEqual(results[0].inference, {'score': 0.99, 'answer': 'Paris'})
+    self.assertEqual(results[1].example, 'example2')
+    self.assertEqual(results[1].inference, {'score': 0.85, 'answer': 'NYC'})
+
+  def test_pipeline_run_inference_custom_columnar_dict_inference_fn(self):
+    # A custom inference_fn returning a columnar dict (as used by Beam YAML)
+    # must still be transposed by utils._convert_to_result for batch size 1.
+    def custom_inference_fn(batch, pipeline, inference_args):
+      return {'label': ['POSITIVE'], 'score': [0.99]}
+
+    model_handler = HuggingFacePipelineModelHandler(
+        task='text-classification',
+        model='unused',
+        inference_fn=custom_inference_fn)
+    results = list(model_handler.run_inference(['I love Beam!'], object()))
+    self.assertEqual(len(results), 1)
+    self.assertEqual(results[0].example, 'I love Beam!')
+    self.assertEqual(results[0].inference, {'label': 'POSITIVE', 'score': 0.99})
+
+  @parameterized.expand([
+      ('keyed', KeyedModelHandler),
+      ('maybe_keyed', MaybeKeyedModelHandler),
+  ])
+  def test_pipeline_run_inference_keyed_batch(
+      self, unused_name, keyed_model_handler_class):
+    # Like a Hugging Face pipeline, this only treats a list as a batch of
+    # examples. Any other input is a single example with a single prediction.
+    def fake_pipeline(inputs, **kwargs):
+      if isinstance(inputs, list):
+        return [{'label': example.upper(), 'score': 0.99} for example in inputs]
+      return {'label': str(inputs).upper(), 'score': 0.99}
+
+    model_handler = keyed_model_handler_class(
+        HuggingFacePipelineModelHandler(
+            task='text-classification', model='unused'))
+    results = list(
+        model_handler.run_inference([('key1', 'example1'),
+                                     ('key2', 'example2')],
+                                    fake_pipeline))
+    keys, predictions = zip(*results)
+    self.assertEqual(keys, ('key1', 'key2'))
+    self.assertEqual([p.example for p in predictions], ['example1', 'example2'])
+    self.assertEqual([p.inference for p in predictions],
+                     [{
+                         'label': 'EXAMPLE1', 'score': 0.99
+                     }, {
+                         'label': 'EXAMPLE2', 'score': 0.99
+                     }])
+
+  def test_pipeline_run_inference_custom_inference_fn_receives_list(self):
+    received_batches = []
+
+    def custom_inference_fn(batch, pipeline, inference_args):
+      received_batches.append(batch)
+      return [{'label': 'POSITIVE'} for _ in batch]
+
+    model_handler = HuggingFacePipelineModelHandler(
+        task='text-classification',
+        model='unused',
+        inference_fn=custom_inference_fn)
+    results = list(
+        model_handler.run_inference(('example1', 'example2'), object()))
+    self.assertEqual(received_batches, [['example1', 'example2']])
+    self.assertIsInstance(received_batches[0], list)
+    self.assertEqual([result.example for result in results],
+                     ['example1', 'example2'])
 
 
 if __name__ == '__main__':

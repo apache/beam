@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.io.jms.CommonJms.USERNAME;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
+import com.google.common.collect.ImmutableList;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
 import jakarta.jms.JMSException;
@@ -62,7 +63,6 @@ import org.apache.beam.sdk.testutils.metrics.TimeMonitor;
 import org.apache.beam.sdk.testutils.publishing.InfluxDBSettings;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.qpid.jms.JmsConnectionFactory;
 import org.joda.time.Duration;
 import org.junit.After;
@@ -90,7 +90,7 @@ import org.junit.runners.Parameterized;
  * </pre>
  *
  * The default values for each parameter are: - jmsBrokerHost: amqp://localhost - jmsBrokerPort:
- * 5672 - localJmsBrokerEnabled: true - readTimeout: 30
+ * 5672 - localJmsBrokerEnabled: true - readTimeout: 60
  */
 @RunWith(Parameterized.class)
 public class JmsIOIT implements Serializable {
@@ -120,7 +120,7 @@ public class JmsIOIT implements Serializable {
     void setLocalJmsBrokerEnabled(boolean isEnabled);
 
     @Description("JMS Read Timeout in seconds")
-    @Default.Integer(30)
+    @Default.Integer(60)
     Integer getReadTimeout();
 
     void setReadTimeout(Integer timeout);

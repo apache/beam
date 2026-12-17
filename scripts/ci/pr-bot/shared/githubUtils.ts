@@ -30,7 +30,28 @@ export function getGitHubClient() {
       "No github token provided - process.env['GITHUB_TOKEN'] must be set."
     );
   }
-  return new Octokit({ auth });
+  const octokit = new Octokit({ auth });
+  octokit.hook.wrap("request", async (request: any, options: any) => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        return await request(options);
+      } catch (err: any) {
+        const status = err && err.status;
+        if (
+          attempt < 3 &&
+          (status === 500 || status === 502 || status === 503 || status === 504)
+        ) {
+          console.log(
+            `Transient GitHub API error (HTTP ${status}), retrying (attempt ${attempt}/3)...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+          continue;
+        }
+        throw err;
+      }
+    }
+  });
+  return octokit;
 }
 
 export async function addPrComment(pullNumber: number, body: string) {
@@ -135,8 +156,50 @@ export function getPullAuthorFromPayload(payload: any) {
   return payload.issue?.user?.login || payload.pull_request?.user?.login;
 }
 
-export function getPullNumberFromPayload(payload: any) {
-  return payload.issue?.number || payload.pull_request?.number;
+export function getPullNumberFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
+  const fromPayload = payload?.issue?.number || payload?.pull_request?.number;
+  if (fromPayload) {
+    return Number(fromPayload);
+  }
+  const fromEnv = env["PR_SIGNAL_PR_NUMBER"]?.trim();
+  if (fromEnv && /^\d+$/.test(fromEnv)) {
+    const parsed = Number(fromEnv);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function getPrActionFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const fromEnv = env["PR_SIGNAL_ACTION"]?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  // On workflow_run events, payload.action is "completed" rather than a PR action.
+  if (payload?.workflow_run) {
+    return undefined;
+  }
+  return payload?.action;
+}
+
+export function getRequestedReviewerFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): { login: string; type?: string } | undefined {
+  if (payload?.requested_reviewer?.login) {
+    return payload.requested_reviewer;
+  }
+  const login = env["PR_SIGNAL_REQUESTED_REVIEWER_LOGIN"]?.trim();
+  if (!login) {
+    return undefined;
+  }
+  const type = env["PR_SIGNAL_REQUESTED_REVIEWER_TYPE"]?.trim();
+  return type ? { login, type } : { login };
 }
 
 function removeNextActionLabel(existingLabels: Label[]): string[] {

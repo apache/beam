@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,9 +43,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.FileFormat;
@@ -148,6 +148,15 @@ public final class CdcSinkTestUtils {
    */
   static RecordDeltaTaskWriter deltaWriter(
       Table table, Set<Integer> equalityFieldIds, boolean upsert, long targetFileSizeBytes) {
+    return deltaWriter(table, equalityFieldIds, upsert, targetFileSizeBytes, targetFileSizeBytes);
+  }
+
+  static RecordDeltaTaskWriter deltaWriter(
+      Table table,
+      Set<Integer> equalityFieldIds,
+      boolean upsert,
+      long targetDataFileSizeBytes,
+      long targetDeleteFileSizeBytes) {
     FileFormat dataFormat = RecordDeltaTaskWriter.dataFileFormat(table);
     FileFormat deleteFormat = RecordDeltaTaskWriter.deleteFileFormat(table, dataFormat);
     return RecordDeltaTaskWriter.create(
@@ -155,7 +164,8 @@ public final class CdcSinkTestUtils {
         table.spec(),
         equalityFieldIds,
         upsert,
-        targetFileSizeBytes,
+        targetDataFileSizeBytes,
+        targetDeleteFileSizeBytes,
         OutputFileFactory.builderFor(table, 1, 1).build(),
         dataFormat,
         deleteFormat);

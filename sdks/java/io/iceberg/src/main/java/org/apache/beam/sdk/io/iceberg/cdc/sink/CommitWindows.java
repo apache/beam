@@ -17,15 +17,17 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.extensions.sorter.BufferedExternalSorter;
+import org.apache.beam.sdk.extensions.sorter.ExternalSorter.Options.SorterType;
 import org.apache.beam.sdk.extensions.sorter.SortValues;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.GroupByKey;
@@ -47,7 +49,6 @@ import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -119,7 +120,9 @@ final class CommitWindows
         onTimeUnsorted.apply(
             "SortBySeqKind",
             SortValues.create(
-                BufferedExternalSorter.options().withMemoryMB(config.getSorterMemoryMB())));
+                BufferedExternalSorter.options()
+                    .withMemoryMB(config.getSorterMemoryMB())
+                    .withExternalSorterType(SorterType.NATIVE)));
 
     return new Result(input.getPipeline(), sorted, deadLetter, deadLetterSchema);
   }

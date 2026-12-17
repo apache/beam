@@ -17,12 +17,24 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.services.dataflow.model.CounterUpdate;
 import com.google.api.services.dataflow.model.SideInputInfo;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.HashBasedTable;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.PeekingIterator;
+import com.google.common.collect.Sets;
+import com.google.common.collect.Table;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -66,8 +78,6 @@ import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStat
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcher;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcherFactory;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementCounter;
-import org.apache.beam.runners.dataflow.worker.util.common.worker.OutputObjectAndByteCounter;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.WorkExecutor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.GlobalDataId;
@@ -97,18 +107,6 @@ import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.HashBasedTable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterators;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.PeekingIterator;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Table;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
@@ -205,7 +203,7 @@ public class StreamingModeExecutionContext
   private AtomicBoolean workBatchFailed = new AtomicBoolean(false);
   private @Nullable WindmillStateReader activeStateReader;
   private long stateBytesRead = 0;
-  private final String sourceBytesProcessCounterName;
+  private final AtomicLong sourceBytesProcessed = new AtomicLong();
 
   private final MultiKeyBundleOptions multiKeyBundleOptions;
   private int workItemsPolled = 0;
@@ -229,7 +227,6 @@ public class StreamingModeExecutionContext
       String systemName,
       StreamingCounters streamingCounters,
       FailureTracker failureTracker,
-      String sourceBytesProcessCounterName,
       MultiKeyBundleOptions multiKeyBundleOptions,
       SideInputStateFetcherFactory sideInputStateFetcherFactory) {
     super(
@@ -252,7 +249,6 @@ public class StreamingModeExecutionContext
     this.systemName = checkNotNull(systemName);
     this.streamingCounters = checkNotNull(streamingCounters);
     this.failureTracker = checkNotNull(failureTracker);
-    this.sourceBytesProcessCounterName = checkNotNull(sourceBytesProcessCounterName);
     this.sideInputStateFetcherFactory = checkNotNull(sideInputStateFetcherFactory);
 
     this.multiKeyBundleOptions = checkNotNull(multiKeyBundleOptions);
@@ -346,6 +342,16 @@ public class StreamingModeExecutionContext
     this.backlogBytes = UnboundedReader.BACKLOG_UNKNOWN;
     clearSinkFullHint();
     this.stateBytesRead = 0;
+    this.sourceBytesProcessed.set(0L);
+  }
+
+  public void addSourceBytesProcessed(long bytes) {
+    this.sourceBytesProcessed.addAndGet(bytes);
+  }
+
+  @VisibleForTesting
+  public long getSourceBytesProcessed() {
+    return this.sourceBytesProcessed.get();
   }
 
   public void start(
@@ -720,8 +726,7 @@ public class StreamingModeExecutionContext
       getKeyOutputBuilder().setSourceBacklogBytes(backlogBytes);
     }
 
-    getKeyOutputBuilder()
-        .setSourceBytesProcessed(computeSourceBytesProcessed(sourceBytesProcessCounterName));
+    getKeyOutputBuilder().setSourceBytesProcessed(sourceBytesProcessed.getAndSet(0L));
 
     validateCommitRequestSize();
 
@@ -798,21 +803,6 @@ public class StreamingModeExecutionContext
     return outputBuilder;
   }
 
-  private final long computeSourceBytesProcessed(String sourceBytesCounterName) {
-    if (!(workExecutor instanceof DataflowMapTaskExecutor)) {
-      return 0L;
-    }
-    HashMap<String, ElementCounter> counters =
-        ((DataflowMapTaskExecutor) workExecutor)
-            .getReadOperation()
-            .receivers[0]
-            .getOutputCounters();
-
-    return Optional.ofNullable(counters.get(sourceBytesCounterName))
-        .map(counter -> ((OutputObjectAndByteCounter) counter).getByteCount().getAndReset())
-        .orElse(0L);
-  }
-
   public boolean advance() throws CoderException {
     if (!multiKeyBundleOptions.multiKeyBundleEnabled()) {
       return false;
@@ -879,6 +869,7 @@ public class StreamingModeExecutionContext
         sideInputStateFetcherFactory.createSideInputStateFetcher(newWork::fetchSideInput);
     this.backlogBytes = UnboundedReader.BACKLOG_UNKNOWN;
     this.activeReader = null;
+    this.sourceBytesProcessed.set(0L);
 
     // Note: We do NOT clear sideInputCache here, allowing Key B to reuse warm side inputs!
 

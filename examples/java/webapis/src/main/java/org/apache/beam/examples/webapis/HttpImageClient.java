@@ -22,6 +22,8 @@ import com.google.api.client.http.HttpRequest;
 import com.google.api.client.http.HttpRequestFactory;
 import com.google.api.client.http.HttpResponse;
 import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.common.base.Preconditions;
+import com.google.common.io.ByteStreams;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.InputStream;
@@ -31,8 +33,6 @@ import org.apache.beam.io.requestresponse.UserCodeQuotaException;
 import org.apache.beam.io.requestresponse.UserCodeRemoteSystemException;
 import org.apache.beam.io.requestresponse.UserCodeTimeoutException;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
 
 // [START webapis_java_image_caller]
 

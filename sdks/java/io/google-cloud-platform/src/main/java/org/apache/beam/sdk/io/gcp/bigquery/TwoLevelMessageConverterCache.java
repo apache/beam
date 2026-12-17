@@ -17,14 +17,14 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.io.Serializable;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.StorageApiDynamicDestinations.MessageConverter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.ShardedKey;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
 /**
@@ -66,7 +66,11 @@ class TwoLevelMessageConverterCache<DestinationT extends @NonNull Object, Elemen
       DatasetService datasetService,
       BigQueryServices.WriteStreamService writeStreamService)
       throws Exception {
-    // Lookup first in the local cache, and fall back to the static cache if necessary.
+    // Lookup first in the local cache without allocating a Callable lambda on cache hits.
+    MessageConverter<ElementT> local = localMessageConverters.getIfPresent(destination);
+    if (local != null) {
+      return local;
+    }
     return localMessageConverters.get(
         destination,
         () ->

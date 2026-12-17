@@ -29,6 +29,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableMap;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.runners.core.InMemoryStateInternals;
@@ -70,7 +71,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Test;
@@ -196,7 +196,7 @@ public class UserParDoFnFactoryTest {
     parDoFn.startBundle(rcvr);
     parDoFn.processElement(WindowedValues.valueInGlobalWindow("foo"));
 
-    TestDoFn fn = (TestDoFn) ((SimpleParDoFn) parDoFn).getDoFnInfo().getDoFn();
+    TestDoFn fn = (TestDoFn) parDoFn.getDoFnInfo().getDoFn();
     assertThat(fn, not(theInstance(initialFn)));
 
     parDoFn.finishBundle();
@@ -217,7 +217,7 @@ public class UserParDoFnFactoryTest {
 
     secondParDoFn.startBundle(rcvr);
     secondParDoFn.processElement(WindowedValues.valueInGlobalWindow("spam"));
-    TestDoFn reobtainedFn = (TestDoFn) ((SimpleParDoFn) secondParDoFn).getDoFnInfo().getDoFn();
+    TestDoFn reobtainedFn = (TestDoFn) secondParDoFn.getDoFnInfo().getDoFn();
     secondParDoFn.finishBundle();
     assertThat(reobtainedFn.state, equalTo(TestDoFn.State.FINISHED));
 
@@ -256,13 +256,13 @@ public class UserParDoFnFactoryTest {
     parDoFn.processElement(WindowedValues.valueInGlobalWindow("foo"));
 
     // Must be after the first call to process element for reallyStartBundle to have been called
-    TestDoFn firstDoFn = (TestDoFn) ((SimpleParDoFn) parDoFn).getDoFnInfo().getDoFn();
+    TestDoFn firstDoFn = (TestDoFn) parDoFn.getDoFnInfo().getDoFn();
 
     secondParDoFn.startBundle(rcvr);
     secondParDoFn.processElement(WindowedValues.valueInGlobalWindow("spam"));
 
     // Must be after the first call to process element for reallyStartBundle to have been called
-    TestDoFn secondDoFn = (TestDoFn) ((SimpleParDoFn) secondParDoFn).getDoFnInfo().getDoFn();
+    TestDoFn secondDoFn = (TestDoFn) secondParDoFn.getDoFnInfo().getDoFn();
 
     parDoFn.finishBundle();
     secondParDoFn.finishBundle();
@@ -292,7 +292,7 @@ public class UserParDoFnFactoryTest {
 
     parDoFn.startBundle(rcvr);
     parDoFn.processElement(WindowedValues.valueInGlobalWindow("foo"));
-    TestDoFn fn = (TestDoFn) ((SimpleParDoFn) parDoFn).getDoFnInfo().getDoFn();
+    TestDoFn fn = (TestDoFn) parDoFn.getDoFnInfo().getDoFn();
 
     parDoFn.abort();
     assertThat(fn.state, equalTo(TestDoFn.State.TORN_DOWN));
@@ -310,7 +310,7 @@ public class UserParDoFnFactoryTest {
 
     secondParDoFn.startBundle(rcvr);
     secondParDoFn.processElement(WindowedValues.valueInGlobalWindow("foo"));
-    TestDoFn secondFn = (TestDoFn) ((SimpleParDoFn) secondParDoFn).getDoFnInfo().getDoFn();
+    TestDoFn secondFn = (TestDoFn) secondParDoFn.getDoFnInfo().getDoFn();
 
     assertThat(secondFn, not(theInstance(fn)));
     assertThat(fn.state, equalTo(TestDoFn.State.TORN_DOWN));

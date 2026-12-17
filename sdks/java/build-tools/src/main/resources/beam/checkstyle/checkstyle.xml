@@ -108,17 +108,6 @@ page at http://checkstyle.sourceforge.net/config.html -->
       <property name="format" value="com\.google\.api\.client\.util\.(ByteStreams|Charsets|Collections2|Joiner|Lists|Maps|Objects|Preconditions|Sets|Strings|Throwables)"/>
     </module>
 
-    <!--
-        Forbid non-vendored guava imports.
-        testing import is allowed because it comes from guava-testing for the tests.
-    -->
-    <module name="RegexpSinglelineJava">
-      <property name="id" value="ForbidNonVendoredGuava"/>
-      <property name="format" value="(\scom\.google\.common\.(?!testing|truth))|(\scom\.google\.thirdparty)"/>
-      <property name="severity" value="error"/>
-      <property name="message" value="You are using raw guava, please use vendored guava classes."/>
-    </module>
-
     <!-- Forbid guava Charset. -->
     <module name="RegexpSinglelineJava">
       <property name="id" value="ForbidGuavaCharset"/>
@@ -148,7 +137,7 @@ page at http://checkstyle.sourceforge.net/config.html -->
       <property name="id" value="ForbidGrpcVendoredGuava"/>
       <property name="format" value="(\sorg\.apache\.beam\.vendor\.grpc\.(.*)\.com\.google\.common\.(?!testing))|(\sorg\.apache\.beam\.vendor\.grpc\.(.*)\.com\.google\.thirdparty)"/>
       <property name="severity" value="error"/>
-      <property name="message" value="You are using guava from within vendored grpc, please use Beam's vendored guava classes."/>
+      <property name="message" value="You are using guava from within vendored grpc, please use Guava (com.google.common) classes directly."/>
     </module>
 
     <!-- Forbid deprecated Assert.assertThat. -->

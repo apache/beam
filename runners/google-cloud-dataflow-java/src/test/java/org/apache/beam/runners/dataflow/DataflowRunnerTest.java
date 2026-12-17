@@ -17,8 +17,8 @@
  */
 package org.apache.beam.runners.dataflow;
 
+import static com.google.common.io.Files.getFileExtension;
 import static org.apache.beam.runners.dataflow.DataflowRunner.getContainerImageForJob;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Files.getFileExtension;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -72,6 +72,9 @@ import com.google.api.services.dataflow.model.ListJobsResponse;
 import com.google.api.services.dataflow.model.SdkHarnessContainerImage;
 import com.google.api.services.storage.model.StorageObject;
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -176,9 +179,6 @@ import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -2160,15 +2160,38 @@ public class DataflowRunnerTest implements Serializable {
   }
 
   @Test
-  public void testStreamingWriteWithShardingReturnsSameTransform() {
-    PipelineOptions options = TestPipeline.testingPipelineOptions();
+  public void testStreamingWriteWithShardingReturnsSameTransform() throws IOException {
+    DataflowPipelineOptions options = buildPipelineOptions();
+    options.setStreaming(true);
+    Pipeline p = buildDataflowPipeline(options);
 
+    WriteFiles<Object, Void, Object> original =
+        WriteFiles.to(new TestSink(tmpFolder.toString())).withWindowedWrites().withAutoSharding();
+    PCollection<Object> objs = (PCollection) p.apply(Create.empty(VoidCoder.of()));
+    objs.apply(original);
+
+    DataflowRunner.fromOptions(options).replaceV1Transforms(p);
+
+    CompositeTransformRecorder recorder = new CompositeTransformRecorder();
+    p.traverseTopologically(recorder);
+    assertThat(recorder.getCompositeTransforms(), hasItem(original));
+  }
+
+  @Test
+  public void testStreamingWriteKeepsOriginalOptions() {
+    PipelineOptions options = TestPipeline.testingPipelineOptions();
     TestPipeline p = TestPipeline.fromOptions(options);
 
     StreamingShardedWriteFactory<Object, Void, Object> factory =
         new StreamingShardedWriteFactory<>(p.getOptions());
     WriteFiles<Object, Void, Object> original =
-        WriteFiles.to(new TestSink(tmpFolder.toString())).withAutoSharding();
+        WriteFiles.to(new TestSink(tmpFolder.toString()))
+            .withWindowedWrites()
+            .withMaxNumWritersPerBundle(5)
+            .withEvictWritersWhenFull()
+            .withSkipIfEmpty(true)
+            .withBatchSize(123)
+            .withBatchSizeBytes(456);
     PCollection<Object> objs = (PCollection) p.apply(Create.empty(VoidCoder.of()));
     AppliedPTransform<PCollection<Object>, WriteFilesResult<Void>, WriteFiles<Object, Void, Object>>
         originalApplication =
@@ -2184,12 +2207,8 @@ public class DataflowRunnerTest implements Serializable {
         (WriteFiles<Object, Void, Object>)
             factory.getReplacementTransform(originalApplication).getTransform();
 
-    WriteFilesResult<Void> originalResult = objs.apply(original);
-    WriteFilesResult<Void> replacementResult = objs.apply(replacement);
-
-    assertNull(replacement.getNumShardsProvider());
-    assertNull(replacement.getComputeNumShards());
-    assertTrue(replacement.getWithAutoSharding());
+    assertEquals(
+        original.withNumShards(StreamingShardedWriteFactory.DEFAULT_NUM_SHARDS), replacement);
   }
 
   private void verifyMergingStatefulParDoRejected(PipelineOptions options) throws Exception {

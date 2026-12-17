@@ -32,6 +32,7 @@ from apache_beam.metrics.cells import GaugeData
 from apache_beam.metrics.cells import HistogramCell
 from apache_beam.metrics.cells import HistogramCellFactory
 from apache_beam.metrics.cells import HistogramData
+from apache_beam.metrics.cells import HistogramResult
 from apache_beam.metrics.cells import StringSetCell
 from apache_beam.metrics.cells import StringSetData
 from apache_beam.metrics.cells import _BoundedTrieNode
@@ -130,6 +131,37 @@ class TestDistributionCell(unittest.TestCase):
 
     d.update(900)
     self.assertEqual(d.get_cumulative(), DistributionData(912, 3, 2, 900))
+
+  def test_reset_to(self):
+    d = DistributionCell()
+    d.update(10)
+    d.update(2)
+    d.reset_to(7)
+    self.assertEqual(d.get_cumulative(), DistributionData(7, 1, 7, 7))
+    d.reset_to(3.6)
+    self.assertEqual(d.get_cumulative(), DistributionData(3, 1, 3, 3))
+    d.update(5)
+    self.assertEqual(d.get_cumulative(), DistributionData(8, 2, 3, 5))
+
+  def test_reset_to_never_exposes_an_empty_distribution(self):
+    d = DistributionCell()
+    d.reset_to(1)
+    stop = threading.Event()
+    counts = set()
+
+    def read():
+      while not stop.is_set():
+        counts.add(d.get_cumulative().count)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+      for i in range(20000):
+        d.reset_to(i % 7 + 1)
+    finally:
+      stop.set()
+      reader.join()
+    self.assertEqual(counts, {1})
 
   def test_integer_only(self):
     d = DistributionCell()
@@ -488,6 +520,12 @@ class TestHistogramCell(unittest.TestCase):
     self.assertEqual(
         str(d.get_cumulative()),
         'HistogramData(Total count: 3, P99: >=10, P90: >=10, P50: 6)')
+
+  def test_result_p95(self):
+    histogram = Histogram(LinearBucket(0, 1, 10))
+    histogram.record(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+    result = HistogramResult(HistogramData(histogram))
+    self.assertEqual(result.p95, 9.5)
 
 
 if __name__ == '__main__':

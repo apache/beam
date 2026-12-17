@@ -36,7 +36,7 @@ dependencies {
   provided library.java.slf4j_api
   provided library.java.hamcrest
   provided library.java.vendored_grpc_1_69_0
-  provided library.java.vendored_guava_32_1_2_jre
+  provided library.java.guava
 
   provided library.java.jamm
 }

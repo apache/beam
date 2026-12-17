@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.extensions.gcp.util;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.io.FileSystemUtils.wildcardToRegexp;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.gax.paging.Page;
@@ -52,6 +52,11 @@ import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageChannelUtils;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
+import com.google.cloud.storage.StorageRetryStrategy;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.Closeable;
 import java.io.FileNotFoundException;
@@ -94,10 +99,6 @@ import org.apache.beam.sdk.metrics.MetricsContainer;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.DefaultValueFactory;
 import org.apache.beam.sdk.options.PipelineOptions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 @SuppressFBWarnings(
@@ -229,6 +230,11 @@ class GcsUtilV2 {
         StorageOptions.getDefaultHttpTransportOptions().toBuilder()
             .setHttpTransportFactory(Transport::getTransport)
             .build());
+    // Use the uniform retry strategy so that unconditional deletes and overwrites (such as in
+    // rewriteOne, remove, and removeBucket) also retry transient 5xx/429/408 storage errors,
+    // matching GcsUtilV1's HttpRequestInitializer retry behavior.
+    storageOptionsBuilder.setStorageRetryStrategy(
+        StorageRetryStrategy.getUniformStorageRetryStrategy());
 
     storage = storageOptionsBuilder.build().getService();
     uploadBufferSizeBytes = gcsOptions.getGcsUploadBufferSizeBytes();
@@ -516,6 +522,14 @@ class GcsUtilV2 {
     }
   }
 
+  private BlobResult getBlobResult(GcsPath path, BlobGetOption... options) {
+    try {
+      return BlobResult.create(getBlob(path, options));
+    } catch (IOException e) {
+      return BlobResult.create(e);
+    }
+  }
+
   public List<BlobResult> getBlobs(Iterable<GcsPath> gcsPaths, BlobGetOption... options)
       throws IOException {
 
@@ -523,6 +537,12 @@ class GcsUtilV2 {
 
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(gcsPaths), MAX_REQUESTS_PER_BATCH)) {
+      if (pathPartition.size() == 1) {
+        // Avoid unretried multipart StorageBatch.submit() for single-path lookups so the
+        // client's configured retry strategy handles transient transport errors.
+        results.add(getBlobResult(pathPartition.get(0), options));
+        continue;
+      }
 
       // Create a new empty batch every time
       StorageBatch batch = storage().batch();
@@ -531,24 +551,47 @@ class GcsUtilV2 {
       for (GcsPath path : pathPartition) {
         batchResultFutures.add(batch.get(path.getBucket(), path.getObject(), options));
       }
-      batch.submit();
+      try {
+        batch.submit();
+      } catch (StorageException e) {
+        if (e.isRetryable()) {
+          // StorageBatch.submit() does not retry transient transport failures (such as
+          // SocketTimeoutException); fall back to individual get() calls so the client's
+          // retry strategy can retry them.
+          for (GcsPath path : pathPartition) {
+            results.add(getBlobResult(path, options));
+          }
+          continue;
+        }
+        throw translateStorageException(pathPartition.get(0), e);
+      }
 
       for (int i = 0; i < batchResultFutures.size(); i++) {
+        GcsPath path = pathPartition.get(i);
         StorageBatchResult<Blob> future = batchResultFutures.get(i);
         try {
-          Blob blob = future.get();
+          Blob blob;
+          try {
+            blob = future.get();
+          } catch (StorageException e) {
+            if (!e.isRetryable()) {
+              throw e;
+            }
+            // StorageBatch.submit() does not retry individual sub-requests inside a multipart
+            // batch when one fails with a transient 5xx/429 error; fall back to an individual
+            // get() so the client's retry strategy can retry it.
+            blob = storage().get(path.getBucket(), path.getObject(), options);
+          }
           if (blob != null) {
             results.add(BlobResult.create(blob));
           } else {
             results.add(
                 BlobResult.create(
                     new FileNotFoundException(
-                        String.format(
-                            "The specified file does not exist: %s",
-                            pathPartition.get(i).toString()))));
+                        String.format("The specified file does not exist: %s", path.toString()))));
           }
         } catch (StorageException e) {
-          results.add(BlobResult.create(translateStorageException(pathPartition.get(i), e)));
+          results.add(BlobResult.create(translateStorageException(path, e)));
         }
       }
     }
@@ -660,20 +703,31 @@ class GcsUtilV2 {
       batch.submit();
 
       for (int i = 0; i < batchResultFutures.size(); i++) {
+        GcsPath path = pathPartition.get(i);
         StorageBatchResult<Boolean> future = batchResultFutures.get(i);
         try {
-          Boolean deleted = future.get();
-          if (!deleted) {
+          Boolean deleted;
+          try {
+            deleted = future.get();
+          } catch (StorageException e) {
+            if (!e.isRetryable()) {
+              throw e;
+            }
+            // StorageBatch.submit() does not retry individual sub-requests inside a multipart
+            // batch when one fails with a transient 5xx/429 error; fall back to an individual
+            // delete() so the client's retry strategy can retry it.
+            deleted = storage().delete(BlobId.of(path.getBucket(), path.getObject()));
+          }
+          if (!Boolean.TRUE.equals(deleted)) {
             if (strategy == MissingStrategy.FAIL_IF_MISSING) {
               throw new FileNotFoundException(
-                  String.format(
-                      "The specified file does not exist: %s", pathPartition.get(i).toString()));
+                  String.format("The specified file does not exist: %s", path.toString()));
             } else {
-              LOG.warn("Ignoring failed deletion on file {}.", pathPartition.get(i).toString());
+              LOG.warn("Ignoring failed deletion on file {}.", path.toString());
             }
           }
         } catch (StorageException e) {
-          throw translateStorageException(pathPartition.get(i), e);
+          throw translateStorageException(path, e);
         }
       }
     }

@@ -22,6 +22,8 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import java.time.Duration;
@@ -34,12 +36,8 @@ import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.apache.beam.sdk.util.InstanceBuilder;
 import org.apache.beam.sdk.util.Secret;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.index.qual.NonNegative;
 
 /** Options that are used to control configuration of the SDK harness. */
@@ -473,11 +471,12 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
    * harness instances.
    *
    * <p>Property values may contain inline secret placeholders formatted as {@code
-   * ${type:<secret_type>;<secret_param>:<value>}} (see {@link Secret#parseSecretOption(String)}),
-   * which are resolved on the worker before setting system properties. For example: {@code
+   * ${type:<secret_type>;<secret_param>:<value>}}, which are resolved on the worker before setting
+   * system properties (see {@link Secret#resolvePlaceholders(String)}). For example: {@code
    * otel.exporter.otlp.metrics.headers=api-key=${type:GcpSecret;version_name:projects/my-project/secrets/my-secret/versions/latest}}.
-   * Secret parameter values may contain {@code ':'} (such as ARNs or URLs), but cannot contain
-   * {@code ';'} or {@code '}'}.
+   * Only {@code ${...}} with a {@code type} parameter is a secret placeholder; other text is left
+   * unchanged. Secret parameter values may contain {@code ':'} (such as ARNs or URLs), but cannot
+   * contain {@code ';'} or {@code '}'}.
    */
   @Description(
       "The OpenTelemetry properties that will be appended to the set of system properties for SDK "
@@ -494,7 +493,7 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
       openTelemetryProperties.forEach(
           (k, v) -> {
             if (k != null && v != null) {
-              System.setProperty(k, resolveOpenTelemetryPropertyValue(v));
+              System.setProperty(k, Secret.resolvePlaceholders(v));
             }
           });
       if (System.getProperty("otel.service.instance.id") == null) {
@@ -510,33 +509,6 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
     }
   }
 
-  /**
-   * Resolves any inline {@code ${...}} secret placeholders in an OpenTelemetry property value using
-   * {@link Secret#parseSecretOption(String)}.
-   */
-  @VisibleForTesting
-  static String resolveOpenTelemetryPropertyValue(String value) {
-    Matcher matcher = GlobalOpenTelemetryFactory.SECRET_PLACEHOLDER_PATTERN.matcher(value);
-    if (!matcher.find()) {
-      return value;
-    }
-    // Use StringBuffer for Java 8 compatibility with Matcher#appendReplacement.
-    StringBuffer resolved = new StringBuffer();
-    do {
-      String secretOption = checkStateNotNull(matcher.group(1));
-      String secretValue = Secret.parseSecretOption(secretOption).getString(true);
-      if (secretValue == null) {
-        throw new IllegalStateException(
-            "Resolved secret value cannot be null for secret option: " + secretOption);
-      }
-      // Trim surrounding whitespace/newlines commonly stored in Secret Manager payloads and quote
-      // regex replacement metacharacters ('$' and '\') so they are not interpreted as group refs.
-      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue.trim()));
-    } while (matcher.find());
-    matcher.appendTail(resolved);
-    return resolved.toString();
-  }
-
   @JsonIgnore
   @Hidden
   @Default.InstanceFactory(GlobalOpenTelemetryFactory.class)
@@ -545,8 +517,6 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   void setOpenTelemetry(OpenTelemetry value);
 
   class GlobalOpenTelemetryFactory implements DefaultValueFactory<OpenTelemetry> {
-    private static final Pattern SECRET_PLACEHOLDER_PATTERN = Pattern.compile("\\$\\{([^}]+)\\}");
-
     @Override
     public OpenTelemetry create(PipelineOptions options) {
       return GlobalOpenTelemetry.get();
@@ -558,4 +528,54 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   String getPipelineProtoHash();
 
   void setPipelineProtoHash(String hash);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness data stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). Experimental named data streams currently each
+   * have a separate buffer of this size. When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness data stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Experimental named data streams "
+          + "currently each have a separate buffer of this size. Set to 0 to use the legacy "
+          + "periodic message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getDataOutboundBufferSizeBytes();
+
+  void setDataOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness state stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness state stream. Defaults to 100 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(100L * 1024 * 1024)
+  @NonNegative
+  long getStateOutboundBufferSizeBytes();
+
+  void setStateOutboundBufferSizeBytes(@NonNegative long value);
+
+  /**
+   * The outbound buffer size in bytes for the SDK harness control stream. When positive, outbound
+   * writes check stream readiness on every message and bound buffered bytes to this limit (capped
+   * at 1 GiB for gRPC's {@code onReadyThreshold}). When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
+   */
+  @Description(
+      "The outbound buffer size in bytes for the SDK harness control stream. Defaults to 20 MiB "
+          + "(capped at 1 GiB for gRPC's onReadyThreshold). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
+  @Default.Long(20L * 1024 * 1024)
+  @NonNegative
+  long getControlOutboundBufferSizeBytes();
+
+  void setControlOutboundBufferSizeBytes(@NonNegative long value);
 }

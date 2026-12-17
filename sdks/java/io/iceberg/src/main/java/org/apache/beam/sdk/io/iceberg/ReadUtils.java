@@ -17,18 +17,21 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.iceberg.util.SnapshotUtil.ancestorsOf;
 
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentScanTask;
@@ -42,6 +45,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.encryption.EncryptedInputFile;
+import org.apache.iceberg.encryption.NativeEncryptionInputFile;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.hadoop.HadoopInputFile;
@@ -52,9 +56,11 @@ import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.ParquetReader;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ByteBuffers;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.parquet.HadoopReadOptions;
 import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.crypto.FileDecryptionProperties;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Helper class for source operations. */
@@ -82,6 +88,28 @@ public class ReadUtils {
         task.residual());
   }
 
+  /**
+   * Returns the file a Parquet reader should actually open for {@code decrypted}, the result of
+   * {@link org.apache.iceberg.encryption.EncryptionManager#decrypt}.
+   */
+  public static InputFile parquetInputFile(InputFile decrypted) {
+    return decrypted instanceof NativeEncryptionInputFile
+        ? ((NativeEncryptionInputFile) decrypted).encryptedInputFile()
+        : decrypted;
+  }
+
+  /** Returns the Parquet decryption properties, or null if the file is not encrypted. */
+  public static @Nullable FileDecryptionProperties parquetDecryption(InputFile decrypted) {
+    if (!(decrypted instanceof NativeEncryptionInputFile)) {
+      return null;
+    }
+    NativeEncryptionInputFile nativeFile = (NativeEncryptionInputFile) decrypted;
+    return FileDecryptionProperties.builder()
+        .withFooterKey(ByteBuffers.toByteArray(nativeFile.keyMetadata().encryptionKey()))
+        .withAADPrefix(ByteBuffers.toByteArray(nativeFile.keyMetadata().aadPrefix()))
+        .build();
+  }
+
   public static CloseableIterable<Record> createReader(
       Table table,
       IcebergScanConfig scanConfig,
@@ -94,7 +122,10 @@ public class ReadUtils {
       Expression residual) {
     EncryptedInputFile encryptedInput =
         EncryptedFiles.encryptedInput(table.io().newInputFile(file.location()), file.keyMetadata());
-    InputFile inputFile = table.encryption().decrypt(encryptedInput);
+    InputFile decrypted = table.encryption().decrypt(encryptedInput);
+    InputFile inputFile = parquetInputFile(decrypted);
+    @Nullable FileDecryptionProperties decryptionProperties = parquetDecryption(decrypted);
+
     Map<Integer, ?> idToConstants = PartitionUtils.constantsMap(spec, file, fileSequenceNumber);
 
     ParquetReadOptions.Builder optionsBuilder;
@@ -112,6 +143,9 @@ public class ReadUtils {
         optionsBuilder
             .withRange(start, start + length)
             .withMaxAllocationInBytes(MAX_FILE_BUFFER_SIZE);
+    if (decryptionProperties != null) {
+      optionsBuilder = optionsBuilder.withDecryption(decryptionProperties);
+    }
 
     @Nullable String nameMapping = table.properties().get(TableProperties.DEFAULT_NAME_MAPPING);
     NameMapping mapping =
@@ -133,6 +167,10 @@ public class ReadUtils {
     return maybeApplyFilter(records, scanConfig, requiredSchema);
   }
 
+  /**
+   * Returns the first snapshot to read, or null to start from the earliest one. When from_timestamp
+   * is set, null means that no snapshot was committed at or after it.
+   */
   public static @Nullable Long getFromSnapshotInclusive(Table table, IcebergScanConfig scanConfig) {
     @Nullable StartingStrategy startingStrategy = scanConfig.getStartingStrategy();
     boolean isStreaming = MoreObjects.firstNonNull(scanConfig.getStreaming(), false);
@@ -145,7 +183,8 @@ public class ReadUtils {
     // 2. fetch from from_timestamp
     @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
     if (fromTimestamp != null) {
-      fromSnapshot = SnapshotUtil.oldestAncestorAfter(table, fromTimestamp).snapshotId();
+      @Nullable Snapshot snapshot = SnapshotUtil.oldestAncestorAfter(table, fromTimestamp);
+      return snapshot != null ? snapshot.snapshotId() : null;
     }
     // 3. get current snapshot if starting_strategy is LATEST
     if (fromSnapshot == null && startingStrategy.equals(StartingStrategy.LATEST)) {
@@ -172,16 +211,44 @@ public class ReadUtils {
     return fromSnapshot;
   }
 
+  /**
+   * Returns true if the range holds no snapshot and none can still arrive. A batch read looks at
+   * the snapshots committed so far. A streaming read can only be empty once its to_timestamp has
+   * passed, since until then new commits can still fall in its range. Snapshot bounds never make a
+   * range empty, because they must name existing snapshots.
+   */
+  public static boolean isEmptyRange(Table table, IcebergScanConfig scanConfig) {
+    if (scanConfig.getFromSnapshotInclusive() != null || scanConfig.getToSnapshot() != null) {
+      return false;
+    }
+    @Nullable Long toTimestamp = scanConfig.getToTimestamp();
+    if (MoreObjects.firstNonNull(scanConfig.getStreaming(), false)
+        && (toTimestamp == null || !hasPassed(toTimestamp))) {
+      return false;
+    }
+    @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
+    @Nullable Snapshot first =
+        fromTimestamp != null
+            ? SnapshotUtil.oldestAncestorAfter(table, fromTimestamp)
+            : SnapshotUtil.oldestAncestor(table);
+    return first == null || (toTimestamp != null && first.timestampMillis() > toTimestamp);
+  }
+
+  /** Returns true if no new commit can come at or before {@code timestampMillis} anymore. */
+  public static boolean hasPassed(long timestampMillis) {
+    return timestampMillis < System.currentTimeMillis();
+  }
+
+  /**
+   * Returns the last snapshot to read: to_snapshot, or the last snapshot committed at or before
+   * to_timestamp, which is null if there is none. Null without either bound reads to the latest.
+   */
   public static @Nullable Long getToSnapshot(Table table, IcebergScanConfig scanConfig) {
-    // 1. fetch from to_snapshot
-    @Nullable Long toSnapshot = scanConfig.getToSnapshot();
-    // 2. fetch from to_timestamp
     @Nullable Long toTimestamp = scanConfig.getToTimestamp();
     if (toTimestamp != null) {
-      toSnapshot = SnapshotUtil.snapshotIdAsOfTime(table, toTimestamp);
+      return SnapshotUtil.nullableSnapshotIdAsOfTime(table, toTimestamp);
     }
-
-    return toSnapshot;
+    return scanConfig.getToSnapshot();
   }
 
   /**
@@ -236,6 +303,36 @@ public class ReadUtils {
     }
     Types.StructType missing = TypeUtil.select(tableSchema, missingIds).asStruct();
     return new Schema(withFields(projection.asStruct(), missing).fields());
+  }
+
+  /**
+   * Finds a top-level field in the table's current schema, or else in the newest older schema that
+   * has it. An equality delete still applies after its column is dropped, so the delete filter
+   * needs that column. It gets a new name, because a later column may have taken its name and a
+   * schema can't have two fields with the same name. Nested fields are left out: the filter would
+   * add one as a top-level column, which reads as null in both data and delete files and so matches
+   * every row.
+   */
+  public static Function<Integer, Types.NestedField> fieldLookup(Table table) {
+    Schema current = table.schema();
+    return id -> {
+      Types.NestedField field = current.asStruct().field(id);
+      if (field != null) {
+        return field;
+      }
+      Types.NestedField dropped =
+          checkArgumentNotNull(
+              table.schemas().values().stream()
+                  .sorted(Comparator.comparingInt(Schema::schemaId).reversed())
+                  .map(schema -> schema.asStruct().field(id))
+                  .filter(Objects::nonNull)
+                  .findFirst()
+                  .orElse(null),
+              "Cannot find top-level field %s in any schema of table %s",
+              id,
+              table.name());
+      return Types.NestedField.from(dropped).withName(dropped.name() + "_dropped_" + id).build();
+    };
   }
 
   /** Adds the fields of {@code extra} that {@code struct} lacks, recursing into shared structs. */

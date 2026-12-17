@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions;
 
+import static org.apache.beam.runners.spark.structuredstreaming.translation.helpers.EncoderHelpers.encoderFor;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.helpers.EncoderHelpers.encoderOf;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.helpers.EncoderHelpers.windowedValueEncoder;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.utils.ScalaInterop.seqOf;
@@ -28,17 +29,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.esotericsoftware.kryo.Kryo;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
+import com.google.common.collect.ImmutableList;
+import java.io.Serializable;
+import java.util.Objects;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.spark.structuredstreaming.SparkSessionRule;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.spark.serializer.KryoSerializer;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoder;
@@ -50,7 +55,9 @@ import org.junit.rules.ExternalResource;
 
 public class SideInputValuesTest {
 
-  @ClassRule public static final SparkSessionRule SESSION = new SparkSessionRule();
+  @ClassRule
+  public static final SparkSessionRule SESSION =
+      new SparkSessionRule(KV.of("spark.kryo.registrationRequired", "true"));
 
   @ClassRule public static final SparkKryo KRYO = new SparkKryo();
 
@@ -94,6 +101,37 @@ public class SideInputValuesTest {
     assertThat(deserialized.get(intervalWindow(2, 3))).isEqualTo(ImmutableList.of("b"));
   }
 
+  @Test
+  public void serializableCoderSideInputValues() {
+    Coder<UserValue> coder = SerializableCoder.of(UserValue.class);
+    Encoder<WindowedValue<UserValue>> enc =
+        windowedValueEncoder(encoderFor(coder), encoderOf(GlobalWindow.class));
+    ImmutableList<UserValue> expected = ImmutableList.of(new UserValue("a"), new UserValue("b"));
+    Dataset<WindowedValue<UserValue>> ds =
+        dataset(enc, valueInGlobalWindow(expected.get(0)), valueInGlobalWindow(expected.get(1)));
+
+    SideInputValues<UserValue> values = new SideInputValues.Global<>("test", coder, ds);
+    assertThat(KRYO.serde(values).get(GlobalWindow.INSTANCE)).isEqualTo(expected);
+  }
+
+  private static final class UserValue implements Serializable {
+    private final String id;
+
+    UserValue(String id) {
+      this.id = id;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      return o instanceof UserValue && Objects.equals(id, ((UserValue) o).id);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hashCode(id);
+    }
+  }
+
   private static <T> Dataset<T> dataset(Encoder<T> enc, T... data) {
     return SESSION.getSession().createDataset(seqOf(data), enc);
   }
@@ -115,7 +153,7 @@ public class SideInputValuesTest {
     }
 
     <T> T serde(T obj) {
-      Output out = new Output(128);
+      Output out = new Output(128, -1);
       kryo().writeClassAndObject(out, obj);
       return (T) kryo().readClassAndObject(new Input(out.getBuffer(), 0, out.position()));
     }

@@ -17,15 +17,15 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.SetCoder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Range;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.RangeSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeRangeSet;
 
 class RangeSetCoder<T extends Comparable<?>> extends CustomCoder<RangeSet<T>> {
   private final SetCoder<Range<T>> rangesCoder;

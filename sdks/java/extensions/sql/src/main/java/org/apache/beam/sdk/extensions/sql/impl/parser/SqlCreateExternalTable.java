@@ -17,12 +17,12 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.parser;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.extensions.sql.impl.parser.SqlDdlNodes.name;
 import static org.apache.beam.sdk.extensions.sql.impl.parser.SqlDdlNodes.schema;
 import static org.apache.beam.sdk.schemas.Schema.toSchema;
 import static org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Static.RESOURCE;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -151,7 +151,7 @@ public class SqlCreateExternalTable extends SqlCreate implements BeamSqlParser.E
   public void execute(CalcitePrepare.Context context) {
     checkArgument(
         TableClause.decode(name(name)) == null,
-        "Table name '%s' is reserved for WITH options.",
+        "Table name '%s' is reserved for CHANGES and WITH.",
         name(name));
     final Pair<CalciteSchema, String> pair = SqlDdlNodes.schema(context, true, name);
     if (pair.left.plus().getTable(pair.right) != null) {

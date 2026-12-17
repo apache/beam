@@ -24,6 +24,9 @@ import static org.apache.beam.sdk.util.construction.TransformUpgrader.toByteArra
 import com.google.auto.service.AutoService;
 import com.google.cloud.bigquery.storage.v1.AppendRowsRequest.MissingValueInterpretation;
 import com.google.cloud.bigquery.storage.v1.DataFormat;
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.InvalidClassException;
 import java.time.Duration;
@@ -68,9 +71,6 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -483,6 +483,7 @@ public class BigQueryIOTranslation {
             .addNullableByteArrayField("bad_record_error_handler")
             .addNullableByteArrayField("bad_record_router")
             .addNullableInt64Field("auto_schema_update_strict_timeout_ms")
+            .addNullableByteArrayField("load_job_reservation")
             .build();
 
     public static final String BIGQUERY_WRITE_TRANSFORM_URN =
@@ -612,6 +613,10 @@ public class BigQueryIOTranslation {
       if (loadJobProjectId != null) {
         fieldValues.put("load_job_project_id", loadJobProjectId);
       }
+      ValueProvider<String> loadJobReservation = transform.getLoadJobReservation();
+      if (loadJobReservation != null) {
+        fieldValues.put("load_job_reservation", toByteArray(loadJobReservation));
+      }
       InsertRetryPolicy failedInsertRetryPolicy = transform.getFailedInsertRetryPolicy();
       if (failedInsertRetryPolicy != null) {
         fieldValues.put("failed_insert_retry_policy", toByteArray(failedInsertRetryPolicy));
@@ -624,7 +629,10 @@ public class BigQueryIOTranslation {
       fieldValues.put("skip_invalid_rows", transform.getSkipInvalidRows());
       fieldValues.put("ignore_unknown_values", transform.getIgnoreUnknownValues());
       fieldValues.put("ignore_insert_ids", transform.getIgnoreInsertIds());
-      fieldValues.put("max_retry_jobs", transform.getMaxRetryJobs());
+      Integer maxRetryJobs = transform.getMaxRetryJobs();
+      if (maxRetryJobs != null) {
+        fieldValues.put("max_retry_jobs", maxRetryJobs);
+      }
       fieldValues.put("propagate_successful", transform.getPropagateSuccessful());
       String kmsKey = transform.getKmsKey();
       if (kmsKey != null) {
@@ -871,6 +879,13 @@ public class BigQueryIOTranslation {
         if (loadJobProjectId != null) {
           builder = builder.setLoadJobProjectId(StaticValueProvider.of(loadJobProjectId));
         }
+        if (configRow.getSchema().hasField("load_job_reservation")) {
+          byte[] reservation = configRow.getBytes("load_job_reservation");
+          if (reservation != null) {
+            builder =
+                builder.setLoadJobReservation((ValueProvider<String>) fromByteArray(reservation));
+          }
+        }
         byte[] failedInsertRetryPolicyBytes = configRow.getBytes("failed_insert_retry_policy");
         if (failedInsertRetryPolicyBytes != null) {
           builder =
@@ -898,8 +913,18 @@ public class BigQueryIOTranslation {
         if (ignoreInsertIds != null) {
           builder = builder.setIgnoreInsertIds(ignoreInsertIds);
         }
+        // before 2.78.0 BigQueryIO.write() always seeded maxRetryJobs with 1000, whether or not the
+        // pipeline ever called withMaxRetryJobs, and a bounded write ignored the value and used
+        // BatchLoads' own default of 3. so a row from one of those versions that holds exactly 1000
+        // tells us nothing about what the user asked for. leaving it unset makes both modes fall
+        // back to the same numbers they used before the upgrade, 3 for bounded and 1000 for
+        // unbounded. any other value was chosen deliberately and is carried over
         Integer maxRetryJobs = configRow.getInt32("max_retry_jobs");
-        if (maxRetryJobs != null) {
+        boolean isPreservedLegacyDefault =
+            TransformUpgrader.compareVersions(updateCompatibilityBeamVersion, "2.78.0") < 0
+                && Integer.valueOf(BatchLoads.DEFAULT_MAX_RETRY_JOBS_UNBOUNDED)
+                    .equals(maxRetryJobs);
+        if (maxRetryJobs != null && !isPreservedLegacyDefault) {
           builder = builder.setMaxRetryJobs(maxRetryJobs);
         }
         String kmsKey = configRow.getString("kms_key");
