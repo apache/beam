@@ -94,6 +94,7 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
 
     // if the pipeline was executed in streaming mode, validate aggregators.
     if (isStreaming) {
+      Throwable primaryFailure = null;
       try {
         result = delegate.run(pipeline);
         awaitWatermarksOrTimeout(testSparkOptions, result);
@@ -104,6 +105,9 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
             String.format("Finish state %s is not allowed.", finishState),
             finishState,
             isOneOf(PipelineResult.State.STOPPED, PipelineResult.State.DONE));
+      } catch (Throwable t) {
+        primaryFailure = t;
+        throw t;
       } finally {
         try {
           if (result != null
@@ -111,8 +115,11 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
               && !result.getState().isTerminal()) {
             try {
               result.stop();
-            } catch (Exception e) {
-              LOG.warn("Failed to stop streaming pipeline result during cleanup.", e);
+            } catch (Throwable stopError) {
+              if (primaryFailure != null) {
+                primaryFailure.addSuppressed(stopError);
+              }
+              LOG.warn("Failed to stop streaming pipeline result during cleanup.", stopError);
             }
           }
         } finally {

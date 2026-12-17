@@ -197,7 +197,7 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
                       primaryFailure.addSuppressed(stopError);
                     }
                   } else {
-                    jssc.stop(false, false);
+                    jssc.stop(false);
                   }
                 }
                 LOG.info("Job {} finished.", jobInfo.jobId());

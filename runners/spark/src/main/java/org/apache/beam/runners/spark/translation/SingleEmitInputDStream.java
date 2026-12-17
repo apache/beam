@@ -119,7 +119,14 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
       if (isContextStopped()) {
         return Option.empty();
       }
-      return Option.apply(this.emptyRDD());
+      try {
+        return Option.apply(this.emptyRDD());
+      } catch (IllegalStateException e) {
+        if (isContextStopped()) {
+          return Option.empty();
+        }
+        throw e;
+      }
     } else {
       this.emitted = true;
       if (forceWatermarkSync && validTime != null && validTime.milliseconds() > 0) {

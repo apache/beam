@@ -345,7 +345,11 @@ public class GlobalWatermarkHolder {
     if (sparkEnv != null) {
       final BlockManager blockManager = sparkEnv.blockManager();
       if (blockManager != null) {
-        blockManager.removeBlock(WATERMARKS_BLOCK_ID, true);
+        try {
+          blockManager.removeBlock(WATERMARKS_BLOCK_ID, true);
+        } catch (Exception e) {
+          LOG.warn("Failed to remove watermark block during clear.", e);
+        }
       }
     }
   }
