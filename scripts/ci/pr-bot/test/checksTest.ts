@@ -658,6 +658,58 @@ describe("checks", function () {
     );
     assert.deepEqual(mixedResult, { retriedRunIds: [] });
     assert.deepEqual(mixedState.autoRetriedRuns, { "sha-mixed-502-422:822": 1 });
+
+    // Concurrent already-running 403/422 responses must preserve retry budget and set deferredRetry.
+    const alreadyRunningClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            if (run_id === 831) {
+              throw Object.assign(
+                new Error("This workflow is already running"),
+                { status: 403 }
+              );
+            }
+            if (run_id === 832) {
+              throw Object.assign(new Error("Workflow run is in progress"), {
+                status: 422,
+              });
+            }
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 831,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 832,
+          workflow_id: 2,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+    const alreadyRunningState: { autoRetriedRuns: { [key: string]: number } } =
+      { autoRetriedRuns: {} };
+    const alreadyRunningResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-already-running",
+      alreadyRunningState,
+      alreadyRunningClient
+    );
+    assert.deepEqual(alreadyRunningResult, {
+      retriedRunIds: [],
+      deferredRetry: true,
+    });
+    assert.deepEqual(alreadyRunningState.autoRetriedRuns, {});
   });
 });
 
