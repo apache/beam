@@ -53,39 +53,17 @@ runs:
         python -m cibuildwheel --print-build-identifiers "${PACKAGE_DIR}"
 
         # Note(https://github.com/pypa/cibuildwheel/issues/1692): cibuildwheel
-        # occasionally times out; retry up to 3 times, keeping already-built
-        # wheels and retrying only missing patterns when possible.
+        # occasionally times out; retry up to 3 times.
+        rm -f "${OUTPUT_DIR:?}"/*.whl
         mkdir -p "${OUTPUT_DIR}"
-        read -ra missing <<< "${CIBW_BUILD}"
         built=false
         for attempt in 1 2 3; do
-          cibw_ok=true
-          CIBW_BUILD="${missing[*]}" python -m cibuildwheel --output-dir "${OUTPUT_DIR}" "${PACKAGE_DIR}" || cibw_ok=false
-
-          next_missing=()
-          shopt -s nullglob
-          for pattern in "${missing[@]}"; do
-            py_tag="${pattern%%-*}"
-            matched=("${OUTPUT_DIR}"/*-"${py_tag}"-*.whl)
-            if (( ${#matched[@]} == 0 )); then
-              next_missing+=("${pattern}")
-            fi
-          done
-          shopt -u nullglob
-
-          if [[ "${cibw_ok}" == "true" ]]; then
-            if (( ${#next_missing[@]} > 0 )); then
-              echo "No wheel produced for CIBW_BUILD pattern(s): ${next_missing[*]}" >&2
-              exit 1
-            fi
+          if python -m cibuildwheel --output-dir "${OUTPUT_DIR}" "${PACKAGE_DIR}"; then
             built=true
             break
           fi
-
-          if (( ${#next_missing[@]} > 0 )); then
-            missing=("${next_missing[@]}")
-          fi
-          echo "cibuildwheel failed on attempt ${attempt}/3. Will retry: ${missing[*]}"
+          echo "cibuildwheel failed on attempt ${attempt}/3. Will retry."
+          rm -rf "${OUTPUT_DIR}"
         done
         if [[ "${built}" != "true" ]]; then
           exit 1
@@ -99,6 +77,20 @@ runs:
         (
           cd "${OUTPUT_DIR}"
           shopt -s nullglob
+          patterns=()
+          IFS=$' \t\n' read -r -d '' -a patterns <<< "${CIBW_BUILD//$'\r'/}" || true
+          missing=()
+          for pattern in ${patterns[@]+"${patterns[@]}"}; do
+            py_tag="${pattern%%-*}"
+            matched=(*-"${py_tag}"-*.whl)
+            if (( ${#matched[@]} == 0 )); then
+              missing+=("${pattern}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "No wheel produced for CIBW_BUILD pattern(s): ${missing[*]}" >&2
+            exit 1
+          fi
           wheels=(*.whl)
           if (( ${#wheels[@]} == 0 )); then
             echo "No wheels produced in ${OUTPUT_DIR}" >&2
