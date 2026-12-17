@@ -30,6 +30,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from types import SimpleNamespace
 
 import mock
 import parameterized
@@ -637,6 +638,29 @@ class SnippetsTest(unittest.TestCase):
     self.assertEqual(
         self.get_output(result_path),
         ['cba', 'fed', 'ihg', 'lkj', 'onm', 'rqp', 'uts', 'xwv', 'zy'])
+
+  def test_analyze_dependency_tree(self):
+    def token(word, offset, head_index):
+      return SimpleNamespace(
+          text=SimpleNamespace(content=word, begin_offset=offset),
+          dependency_edge=SimpleNamespace(head_token_index=head_index))
+
+    response = SimpleNamespace(
+        sentences=[
+            SimpleNamespace(
+                text=SimpleNamespace(content='Cats sleep.', begin_offset=0)),
+            SimpleNamespace(
+                text=SimpleNamespace(content='Dogs run.', begin_offset=12)),
+        ],
+        tokens=[
+            token('Cats', 0, 1),
+            token('sleep', 5, 1),
+            token('Dogs', 12, 3),
+            token('run', 17, 3),
+        ])
+    self.assertEqual(
+        snippets.analyze_dependency_tree(response),
+        [{'sleep': ['Cats', 'sleep']}, {'run': ['Dogs', 'run']}])
 
   def test_model_custom_source(self):
     snippets.model_custom_source(100)
