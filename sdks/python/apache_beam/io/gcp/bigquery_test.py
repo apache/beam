@@ -1221,6 +1221,59 @@ class TestReadFromBigQueryQuotaProject(unittest.TestCase):
 
     mock_create_client.assert_called_once_with('my-billing-project')
 
+  @pytest.mark.uses_pyarrow
+  @mock.patch('apache_beam.io.gcp.bigquery_tools.create_bq_storage_client')
+  def test_stream_source_read_arrow_pages_and_fallback(
+      self, mock_create_client):
+    try:
+      import pyarrow as pa
+    except ImportError:
+      self.skipTest('pyarrow is not installed')
+
+    batch1 = pa.RecordBatch.from_pydict({'a': [1, 2], 'b': ['x', 'y']})
+    batch2 = pa.RecordBatch.from_pydict({'a': [3], 'b': [None]})
+
+    # 1. Page exposing _stream_parser.to_arrow(_message) and page exposing only to_arrow()
+    page_with_parser = mock.MagicMock()
+    page_with_parser._stream_parser.to_arrow.return_value = batch1
+    page_with_parser._message = 'raw_msg'
+
+    class _SimplePage:
+      def to_arrow(self):
+        return batch2
+
+    rows_with_pages = mock.MagicMock()
+    rows_with_pages.pages = [page_with_parser, _SimplePage()]
+    mock_client = mock.MagicMock()
+    mock_client.read_rows.return_value.rows.return_value = rows_with_pages
+    mock_create_client.return_value = mock_client
+
+    stream_source = beam_bq._CustomBigQueryStorageStreamSource(
+        read_stream_name='projects/p/locations/l/sessions/s/streams/stream1',
+        use_native_datetime=True)
+    self.assertEqual(
+        list(stream_source.read_arrow()), [{
+            'a': 1, 'b': 'x'
+        }, {
+            'a': 2, 'b': 'y'
+        }, {
+            'a': 3, 'b': None
+        }])
+    page_with_parser._stream_parser.to_arrow.assert_called_once_with('raw_msg')
+
+    # 2. Fallback when rows_iterable has no pages attribute
+    class _Scalar:
+      def __init__(self, val):
+        self._val = val
+
+      def as_py(self):
+        return self._val
+
+    mock_client.read_rows.return_value.rows.return_value = iter([{
+        'a': _Scalar(10), 'b': _Scalar('z')
+    }])
+    self.assertEqual(list(stream_source.read_arrow()), [{'a': 10, 'b': 'z'}])
+
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
 class TestWriteToBigQueryQuotaProject(unittest.TestCase):
