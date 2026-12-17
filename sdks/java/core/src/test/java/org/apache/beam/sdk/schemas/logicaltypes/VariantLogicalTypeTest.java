@@ -30,12 +30,16 @@ import java.util.Arrays;
 import java.util.List;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.schemas.variant.MalformedVariantException;
 import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.schemas.variant.VariantType;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TypeDescriptor;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -127,8 +131,12 @@ public class VariantLogicalTypeTest {
         Row.withSchema(schema)
             .addValues(7L, PAYLOAD, null, Arrays.asList(NUMBER, VARIANT_NULL))
             .build();
+    // A nested value is a slice of its parent's buffer; it must encode only its own bytes.
+    Variant nested = PAYLOAD.getField("os");
+    Row withMaybe = Row.withSchema(schema).addValues(8L, nested, NUMBER, Arrays.asList()).build();
 
-    RowCoder coder = RowCoder.of(schema);
+    // The coder must survive Java serialization, as it does when shipped to workers.
+    RowCoder coder = SerializableUtils.clone(RowCoder.of(schema));
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     coder.encode(row, out);
     Row decoded = coder.decode(new ByteArrayInputStream(out.toByteArray()));
@@ -139,6 +147,52 @@ public class VariantLogicalTypeTest {
     List<Variant> many = new ArrayList<>(decoded.<Variant>getArray("many"));
     assertEquals(42L, many.get(0).getLong());
     assertTrue(many.get(1).isVariantNull());
+
+    out = new ByteArrayOutputStream();
+    coder.encode(withMaybe, out);
+    Row decodedMaybe = coder.decode(new ByteArrayInputStream(out.toByteArray()));
+    assertEquals(withMaybe, decodedMaybe);
+    Variant decodedNested = decodedMaybe.getLogicalTypeValue("payload", Variant.class);
+    assertEquals("ios", decodedNested.getString());
+    assertEquals(nested.value().length, decodedNested.value().length);
+    assertEquals(NUMBER, decodedMaybe.getLogicalTypeValue("maybe", Variant.class));
+  }
+
+  @Test
+  public void testNestedValueRoundTripsThroughBaseType() {
+    Variant nested = PAYLOAD.getField("os");
+    Row base = SqlTypes.VARIANT.toBaseType(nested);
+    assertArrayEquals(nested.value(), base.getBytes("value"));
+    assertEquals(nested, SqlTypes.VARIANT.toInputType(base));
+  }
+
+  @Test
+  public void testRejectsMalformedRepresentation() {
+    Row emptyValue =
+        Row.withSchema(VariantLogicalType.BASE_SCHEMA)
+            .addValues(new byte[] {0x01, 0x00, 0x00}, new byte[0])
+            .build();
+    assertThrows(MalformedVariantException.class, () -> SqlTypes.VARIANT.toInputType(emptyValue));
+    Row badVersion =
+        Row.withSchema(VariantLogicalType.BASE_SCHEMA)
+            .addValues(new byte[] {0x02, 0x00, 0x00}, new byte[] {0x00})
+            .build();
+    assertThrows(MalformedVariantException.class, () -> SqlTypes.VARIANT.toInputType(badVersion));
+  }
+
+  /** A POJO with a Variant field, used to check that schema inference fails clearly. */
+  public static class PojoWithVariant {
+    public long id;
+    public Variant payload;
+  }
+
+  @Test
+  public void testSchemaInferenceForVariantFieldsFailsClearly() {
+    UnsupportedOperationException e =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> new JavaFieldSchema().schemaFor(TypeDescriptor.of(PojoWithVariant.class)));
+    assertTrue(e.getMessage(), e.getMessage().contains("SqlTypes.VARIANT"));
   }
 
   @Test
@@ -146,7 +200,7 @@ public class VariantLogicalTypeTest {
     SchemaApi.Schema proto = SchemaTranslation.schemaToProto(EVENT_SCHEMA, true);
     SchemaApi.LogicalType logicalType = proto.getFields(1).getType().getLogicalType();
     assertEquals("beam:logical_type:variant:v1", logicalType.getUrn());
-    // SDKs that don't know the URN see ROW<metadata: BYTES, value: BYTES>.
+    // The representation is ROW<metadata: BYTES, value: BYTES>.
     SchemaApi.Schema representation = logicalType.getRepresentation().getRowType().getSchema();
     assertEquals("metadata", representation.getFields(0).getName());
     assertEquals(SchemaApi.AtomicType.BYTES, representation.getFields(0).getType().getAtomicType());

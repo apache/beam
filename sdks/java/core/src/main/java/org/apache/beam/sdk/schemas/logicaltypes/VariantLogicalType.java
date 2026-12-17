@@ -31,7 +31,13 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * value: BYTES>} holding the <a
  * href="https://github.com/apache/parquet-format/blob/master/VariantEncoding.md">Parquet Variant
  * binary encoding</a>, the same bytes used by Apache Iceberg v3, Apache Spark and Apache Flink.
- * SDKs that do not know this URN see a plain row with two byte fields.
+ *
+ * <p>On the wire a value is encoded as that row. A Java SDK that does not know this URN decodes the
+ * field as an unknown logical type over the row; the Python and Go SDKs do not support this URN yet
+ * and reject schemas that use it.
+ *
+ * <p>Schemas are not inferred for {@link Variant} fields of POJOs, JavaBeans or AutoValue classes
+ * yet; declare such fields explicitly with {@link SqlTypes#VARIANT}.
  *
  * <p>Use {@link SqlTypes#VARIANT} to refer to this type in a schema:
  *
