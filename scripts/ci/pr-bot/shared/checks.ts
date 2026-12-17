@@ -373,7 +373,16 @@ export async function retryFailedPreCommitRuns(
       retriedRunIds.push(run.id);
     } catch (err: any) {
       const status = err?.status ?? err?.response?.status;
-      if (status === 403 || status === 404 || status === 422) {
+      const headers = err?.response?.headers || {};
+      const isRateLimit403 =
+        status === 403 &&
+        (String(headers["x-ratelimit-remaining"]) === "0" ||
+          Boolean(headers["retry-after"]));
+      if (
+        (status === 403 && !isRateLimit403) ||
+        status === 404 ||
+        status === 422
+      ) {
         prState.autoRetriedRuns[retryKey] = maxRetriesPerRun;
       }
       console.log(

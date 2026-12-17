@@ -140,7 +140,7 @@ describe("userCommand authorization", function () {
     assert.equal((comments[0].match(/`alice`/gi) || []).length, 1);
   });
 
-  it("ignores non-command prose ending in r: @, bare r: @ mentions, fenced code blocks, cross-line r:, and Markdown blockquotes", async function () {
+  it("ignores non-command prose, quoted mentions, bare r: @, fenced code blocks, cross-line r:, and Markdown blockquotes", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     let waitedOnAuthor = false;
@@ -148,7 +148,7 @@ describe("userCommand authorization", function () {
     const proseProcessed = await processCommand(
       makePayload(210, "external-author"),
       "external-author",
-      "Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username\nR:\n@alice\n```\nR: @alice\nstop reviewer notifications\n```",
+      'Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username; do not write "R: @alice" or \'R: @bob\'\nR:\n@alice\n> ```\n> partial quoted fence\n\n```\nR: @alice\nstop reviewer notifications\n```\n~~~\nR: @bob\n~~~',
       stateClient,
       fakeReviewerConfig,
       {
@@ -426,7 +426,7 @@ describe("userCommand authorization", function () {
     assert.equal(requested.length, 1);
   });
 
-  it("ignores commands from bot accounts including github-actions[bot]", async function () {
+  it("ignores commands from bot accounts including github-actions[bot] and type Bot senders without [bot] suffix", async function () {
     const stateClient = new FakeStateClient({});
     const processed = await processCommand(
       makePayload(205, "github-actions[bot]"),
@@ -439,6 +439,24 @@ describe("userCommand authorization", function () {
       }
     );
     assert.equal(processed, false);
+    assert.equal(
+      (await stateClient.getPrState(205)).stopReviewerNotifications,
+      false
+    );
+
+    const botTypedPayload = makePayload(205, "Copilot");
+    (botTypedPayload.sender as any).type = "Bot";
+    const processedBotType = await processCommand(
+      botTypedPayload,
+      "Copilot",
+      "R: @alice",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => true,
+      }
+    );
+    assert.equal(processedBotType, false);
     assert.equal(
       (await stateClient.getPrState(205)).stopReviewerNotifications,
       false
