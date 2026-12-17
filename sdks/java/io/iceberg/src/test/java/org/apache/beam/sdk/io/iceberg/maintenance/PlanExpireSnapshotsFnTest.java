@@ -285,6 +285,10 @@ public class PlanExpireSnapshotsFnTest {
             ImmutableMap.of(
                 TableProperties.FORMAT_VERSION, "2", TableProperties.MAX_SNAPSHOT_AGE_MS, "1"));
     List<Snapshot> snapshots = appendSnapshots(table, 3);
+    long expireAfter = snapshots.get(1).timestampMillis() + 1;
+    while (System.currentTimeMillis() <= expireAfter) {
+      Thread.sleep(1);
+    }
 
     PCollectionTuple planned =
         plan(
@@ -415,12 +419,15 @@ public class PlanExpireSnapshotsFnTest {
     PAssert.that(planned.get(PlanExpireSnapshotsFn.SNAPSHOTS))
         .satisfies(
             descriptors -> {
+              boolean sawExpired = false;
               for (SnapshotDescriptor descriptor : descriptors) {
                 if (!descriptor.getReachable()) {
+                  sawExpired = true;
                   // The removed spec is still carried for the expired snapshots.
                   assertTrue(descriptor.carriedSpec(originalSpecId) != null);
                 }
               }
+              assertTrue(sawExpired);
               return null;
             });
     pipeline.run().waitUntilFinish();

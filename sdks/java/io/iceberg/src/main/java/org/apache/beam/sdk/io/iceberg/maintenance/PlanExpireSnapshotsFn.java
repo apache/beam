@@ -145,7 +145,7 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
     this.badRecordRouter = badRecordRouter;
   }
 
-  /** The expiration options. Unset options fall back to the table's properties. */
+  /** The expiration options. Unset options use Iceberg's defaults and the table's properties. */
   @AutoValue
   abstract static class Options implements Serializable {
 
@@ -222,8 +222,8 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
       Table table =
           catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(tableIdentifier));
       MaintenanceChecks.checkGcEnabled(table, "expire snapshots");
-      MaintenanceChecks.checkFormatVersionSupported(table, "expire snapshots");
       operations = operations(table, tableIdentifier);
+      MaintenanceChecks.checkFormatVersionSupported(table, "expire snapshots");
       // The metadata objects are immutable, so each captures the table at one point in time.
       before = operations.current();
       beforeSnapshots = before.snapshots();
