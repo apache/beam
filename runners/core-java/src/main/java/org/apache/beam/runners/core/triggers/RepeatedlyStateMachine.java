@@ -53,6 +53,16 @@ public class RepeatedlyStateMachine extends TriggerStateMachine {
   }
 
   @Override
+  public boolean canElideFinishedBits() {
+    return subTriggers().get(REPEATED).isOnceStyle();
+  }
+
+  @Override
+  public boolean isOnceStyle() {
+    return subTriggers().get(REPEATED).isOnceStyle();
+  }
+
+  @Override
   public void prefetchOnElement(PrefetchContext c) {
     getRepeated(c).invokePrefetchOnElement(c);
   }

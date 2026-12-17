@@ -354,6 +354,16 @@ public abstract class TriggerStateMachine implements Serializable {
     return MoreObjects.firstNonNull(subTriggers, Collections.emptyList());
   }
 
+  /** Returns whether this trigger tree can avoid persisting the finished bits. */
+  public boolean canElideFinishedBits() {
+    return false;
+  }
+
+  /** Returns whether this trigger fires once and then finishes. */
+  public boolean isOnceStyle() {
+    return false;
+  }
+
   /** Returns whether this performs the same triggering as the given {@code Trigger}. */
   public boolean isCompatible(TriggerStateMachine other) {
     if (!getClass().equals(other.getClass())) {

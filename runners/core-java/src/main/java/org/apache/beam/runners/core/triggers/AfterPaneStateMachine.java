@@ -42,6 +42,11 @@ public class AfterPaneStateMachine extends TriggerStateMachine {
     this.countElems = countElems;
   }
 
+  @Override
+  public boolean isOnceStyle() {
+    return true;
+  }
+
   /** The number of elements after which this trigger may fire. */
   public int getElementCount() {
     return countElems;
