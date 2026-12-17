@@ -326,6 +326,18 @@ public class SingleEmitInputDStreamTest implements Serializable {
       worker.join(5000);
     }
     assertThat(wasInterrupted.get(), is(true));
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), is(0L));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
+
+    // Batch 2 must return promptly even though both lastWatermarkedBatchTime and
+    // lastTimedOutWatermarkBatchTime are still 0, isolating the pendingWatermarkSync = false reset.
+    long thirdStartNanos = System.nanoTime();
+    Option<RDD<String>> third = dstream.compute(new Time(3000L));
+    long thirdElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - thirdStartNanos);
+    assertThat(thirdElapsedMs, is(lessThan(5_000L)));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
+    assertThat(
+        JavaRDD.fromRDD(third.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(), empty());
   }
 
   @Test
@@ -361,7 +373,7 @@ public class SingleEmitInputDStreamTest implements Serializable {
     long thirdStartNanos = System.nanoTime();
     Option<RDD<String>> timedOutThird = firstStream.compute(new Time(3000L));
     long thirdElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - thirdStartNanos);
-    assertThat(thirdElapsedMs, is(lessThan(timeoutMs)));
+    assertThat(thirdElapsedMs, is(lessThan(2_500L)));
     assertThat(
         JavaRDD.fromRDD(timedOutThird.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
         empty());
