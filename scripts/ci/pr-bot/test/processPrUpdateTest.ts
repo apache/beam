@@ -209,6 +209,76 @@ describe("processPrUpdate queue handling", function () {
     assert.equal(shifted, false);
     assert.equal((await stateClient.getPrState(606)).queuedAt, 123456789);
   });
+
+  it("handleReviewRequested preserves needsCommitter queue state on non-committer or team requests and clears it when a committer is requested", async function () {
+    const stateClient = new FakeStateClient({
+      607: {
+        reviewersAssignedForLabels: { Python: "non-committer-a" },
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: 123456789,
+        commentedAboutQueue: true,
+      },
+    });
+    const fakeConfig = {
+      getReviewersForLabels: () => ({ Python: ["non-committer-a", "committer1"] }),
+    };
+    let clearedCount = 0;
+    const pull = {
+      number: 607,
+      user: { login: "ext-author" },
+      labels: [{ name: "Python" }, { name: "pending-review-queue" }],
+      requested_reviewers: [{ login: "non-committer-b", type: "User" }],
+    };
+
+    // Team review request (requestedReviewer === undefined) must NOT clear queue even when alice is assigned.
+    await handleReviewRequested({}, pull, undefined, fakeConfig, stateClient, {
+      isCommitterFn: async (u) => u === "committer1",
+      clearPendingQueueStateFn: async () => {
+        clearedCount += 1;
+      },
+      setNextActionReviewersFn: async () => {},
+    });
+    assert.equal(clearedCount, 0);
+
+    // Non-committer manual request must NOT clear needsCommitter queue state.
+    await handleReviewRequested(
+      {},
+      pull,
+      { login: "non-committer-b", type: "User" },
+      fakeConfig,
+      stateClient,
+      {
+        isCommitterFn: async (u) => u === "committer1",
+        clearPendingQueueStateFn: async () => {
+          clearedCount += 1;
+        },
+        setNextActionReviewersFn: async () => {},
+      }
+    );
+    assert.equal(clearedCount, 0);
+    assert.equal((await stateClient.getPrState(607)).needsCommitter, true);
+
+    // Committer manual request satisfies needsCommitter and clears queue state.
+    await handleReviewRequested(
+      {},
+      pull,
+      { login: "committer1", type: "User" },
+      fakeConfig,
+      stateClient,
+      {
+        isCommitterFn: async (u) => u === "committer1",
+        clearPendingQueueStateFn: async () => {
+          clearedCount += 1;
+        },
+        setNextActionReviewersFn: async () => {},
+      }
+    );
+    assert.equal(clearedCount, 1);
+    const saved = await stateClient.getPrState(607);
+    assert.equal(saved.committerAssigned, true);
+    assert.equal(saved.needsCommitter, false);
+  });
 });
 
 export {};

@@ -63,23 +63,44 @@ describe("Pr", function () {
       assert.equal(testPr.commentedAboutMissingAttestation, false);
       assert.equal(testPr.commentedAboutAutomatedReview, false);
       assert.equal(testPr.needsCommitter, false);
+      assert.equal(testPr.queuedAt, 0);
+      assert.equal(testPr.commentedAboutQueue, false);
+      assert.equal(testPr.bypassGatesForQueue, false);
+      assert.deepEqual(testPr.optedOutReviewers, []);
       assert.deepEqual(testPr.autoRetriedRuns, {});
     });
 
-    it("should deserialize gating flags and copy autoRetriedRuns without aliasing", function () {
+    it("should deserialize gating/queue fields and copy arrays/maps without aliasing", function () {
       const sourceRetries = { "sha1:100": 1 };
+      const sourceOptedOut = ["alice"];
       const testPr = new Pr({
         commentedAboutMissingAttestation: true,
         commentedAboutAutomatedReview: true,
         needsCommitter: true,
+        queuedAt: 1700000000000,
+        commentedAboutQueue: true,
+        bypassGatesForQueue: true,
+        optedOutReviewers: sourceOptedOut,
         autoRetriedRuns: sourceRetries,
       });
       assert.equal(testPr.commentedAboutMissingAttestation, true);
       assert.equal(testPr.commentedAboutAutomatedReview, true);
       assert.equal(testPr.needsCommitter, true);
+      assert.equal(testPr.queuedAt, 1700000000000);
+      assert.equal(testPr.commentedAboutQueue, true);
+      assert.equal(testPr.bypassGatesForQueue, true);
+      assert.deepEqual(testPr.optedOutReviewers, ["alice"]);
+      testPr.optedOutReviewers.push("bob");
+      assert.deepEqual(sourceOptedOut, ["alice"]);
       assert.deepEqual(testPr.autoRetriedRuns, { "sha1:100": 1 });
       testPr.autoRetriedRuns["sha1:200"] = 1;
       assert.deepEqual(sourceRetries, { "sha1:100": 1 });
+
+      // Non-array / null optedOutReviewers in stored JSON must default safely to [].
+      const malformedPr = new Pr({ optedOutReviewers: null });
+      assert.deepEqual(malformedPr.optedOutReviewers, []);
+      const malformedPr2 = new Pr({ optedOutReviewers: "not-an-array" });
+      assert.deepEqual(malformedPr2.optedOutReviewers, []);
     });
   });
 });

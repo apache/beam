@@ -240,12 +240,23 @@ export class ReviewerRateLimiter {
   }
 
   // Refunds a reviewer's assignment slot for `prNumber` (e.g., on opt-out via
-  // `assign to next reviewer`).
+  // `assign to next reviewer`). Always records a removal tombstone so a
+  // concurrent assignment commit fetched during push-retry rebase is still
+  // refunded cleanly.
   removeAssignment(reviewer: string, prNumber: number): boolean {
     if (!reviewer) {
       return false;
     }
     const key = reviewer.toLowerCase();
+    this.dirtyReviewers.add(key);
+    this.pendingRecorded.get(key)?.delete(prNumber);
+    let removed = this.pendingRemoved.get(key);
+    if (!removed) {
+      removed = new Set<number>();
+      this.pendingRemoved.set(key, removed);
+    }
+    removed.add(prNumber);
+
     const entries = this.assignments[key];
     if (!entries || entries.length === 0) {
       return false;
@@ -259,14 +270,6 @@ export class ReviewerRateLimiter {
     } else {
       this.assignments[key] = remaining;
     }
-    this.dirtyReviewers.add(key);
-    this.pendingRecorded.get(key)?.delete(prNumber);
-    let removed = this.pendingRemoved.get(key);
-    if (!removed) {
-      removed = new Set<number>();
-      this.pendingRemoved.set(key, removed);
-    }
-    removed.add(prNumber);
     return true;
   }
 

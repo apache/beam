@@ -269,12 +269,29 @@ export function queuedForReview(
   needsCommitter: boolean = false
 ): string {
   const role = needsCommitter ? "committers" : "reviewers";
-  const area =
-    label === NO_MATCHING_LABEL ? `fallback ${role}` : `\`${label}\``;
+  const subject =
+    label === NO_MATCHING_LABEL
+      ? `All configured fallback ${role}`
+      : `All configured ${role} for \`${label}\``;
   return (
-    `All configured ${role} for ${area} are currently at their rolling review capacity ` +
+    `${subject} are currently at their rolling review capacity ` +
     `(${maxReviewsPerWindow} reviews per ${windowDays} days). ` +
     `This PR has been added to the \`pending-review-queue\` (which is exempt from stale-PR auto-closing) ` +
     `and will be assigned automatically in priority and FIFO order as soon as reviewer capacity opens up.`
+  );
+}
+
+export function reviewerRemovedNoReplacement(
+  removedReviewer: string,
+  label: string,
+  maxReviewsPerWindow: number,
+  windowDays: number
+): string {
+  const area =
+    label === NO_MATCHING_LABEL ? "fallback reviewers" : `\`${label}\``;
+  return (
+    `Removed \`${removedReviewer}\` from this PR and refunded their review slot. ` +
+    `All other configured reviewers for ${area} are currently at their rolling review capacity ` +
+    `(${maxReviewsPerWindow} reviews per ${windowDays} days), so no replacement was assigned while other reviewer(s) remain on this PR.`
   );
 }

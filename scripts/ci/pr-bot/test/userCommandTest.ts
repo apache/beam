@@ -914,6 +914,7 @@ describe("userCommand authorization", function () {
     const payload = makePayload(217, "other-sender");
     const addedLabels: string[] = [];
     const removedReviewers: string[][] = [];
+    const comments: string[] = [];
     await processCommand(
       payload,
       "alice",
@@ -922,7 +923,9 @@ describe("userCommand authorization", function () {
       limitedConfig,
       {
         nowMs: NOW,
-        addPrCommentFn: async () => {},
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
         removeRequestedReviewersFn: async (_pr, reviewers) => {
           removedReviewers.push(reviewers);
         },
@@ -938,8 +941,11 @@ describe("userCommand authorization", function () {
       stateClient.reviewerAssignments.getRecentCount("alice", 10, NOW),
       0
     );
-    // Go still has other-reviewer assigned, so pending-review-queue must NOT be stranded.
+    // Go still has other-reviewer assigned, so pending-review-queue is not added,
+    // and an explicit acknowledgement comment is posted.
     assert.deepEqual(addedLabels, []);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("Removed `alice`"));
     const saved = await stateClient.getPrState(217);
     assert.deepEqual(saved.reviewersAssignedForLabels, { Go: "other-reviewer" });
     assert.equal(saved.queuedAt, 0);

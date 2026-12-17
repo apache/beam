@@ -221,6 +221,13 @@ export class PersistentState {
             )
           : stateObj.assignments[normalizedKey] || [];
         mergedByReviewer.set(normalizedKey, entries);
+        // Avoid creating brand-new empty files for reviewers who have never
+        // had a persisted file (e.g., manual-only reviewers opting out), while
+        // keeping existing emptied files as `{ entries: [] }` instead of
+        // unlinking to prevent Git modify/delete conflicts.
+        if (entries.length === 0 && !fs.existsSync(filePath)) {
+          continue;
+        }
         fs.writeFileSync(
           filePath,
           JSON.stringify({ reviewer: normalizedKey, entries }, null, 2),

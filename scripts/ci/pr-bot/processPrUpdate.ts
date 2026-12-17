@@ -21,6 +21,7 @@ const commentStrings = require("./shared/commentStrings");
 const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
+  checkIfCommitter,
   getGitHubClient,
   hasLabel,
   isBotLogin,
@@ -198,9 +199,14 @@ export async function clearPendingQueueState(
     );
   }
   const prState = await stateClient.getPrState(pull.number);
-  if (prState.queuedAt || prState.commentedAboutQueue) {
+  if (
+    prState.queuedAt ||
+    prState.commentedAboutQueue ||
+    prState.bypassGatesForQueue
+  ) {
     prState.queuedAt = 0;
     prState.commentedAboutQueue = false;
+    prState.bypassGatesForQueue = false;
     await stateClient.writePrState(pull.number, prState);
   }
 }
@@ -257,6 +263,7 @@ export async function handleReadyForReview(
 export interface ReviewRequestedDeps {
   clearPendingQueueStateFn?: typeof clearPendingQueueState;
   setNextActionReviewersFn?: typeof setNextActionReviewers;
+  isCommitterFn?: (username: string) => Promise<boolean>;
   nowMs?: number;
 }
 
@@ -271,14 +278,12 @@ export async function handleReviewRequested(
   const clearQueue = deps.clearPendingQueueStateFn ?? clearPendingQueueState;
   const shiftToReviewers =
     deps.setNextActionReviewersFn ?? setNextActionReviewers;
+  const isCommitter = deps.isCommitterFn ?? checkIfCommitter;
   if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
     console.log(`Ignoring bot reviewer request for ${requestedReviewer.login}`);
     return;
   }
-  if (
-    !requestedReviewer?.login &&
-    !(await areReviewersAssigned(pull, stateClient))
-  ) {
+  if (!requestedReviewer?.login) {
     console.log(
       `Ignoring review_requested event on PR ${pull.number} with no resolved human reviewer`
     );
@@ -291,7 +296,30 @@ export async function handleReviewRequested(
     stateClient,
     deps.nowMs
   );
-  await clearQueue(pull, stateClient);
+  const prState = await stateClient.getPrState(pull.number);
+  if (prState.needsCommitter && !prState.committerAssigned) {
+    const candidateLogins = [
+      requestedReviewer.login,
+      ...((pull.requested_reviewers || [])
+        .filter((r: any) => Boolean(r?.login) && !isBotUser(r))
+        .map((r: any) => r.login) as string[]),
+    ];
+    let hasCommitter = false;
+    for (const login of candidateLogins) {
+      if (await isCommitter(login)) {
+        hasCommitter = true;
+        break;
+      }
+    }
+    if (hasCommitter) {
+      prState.committerAssigned = true;
+      prState.needsCommitter = false;
+      await stateClient.writePrState(pull.number, prState);
+      await clearQueue(pull, stateClient);
+    }
+  } else {
+    await clearQueue(pull, stateClient);
+  }
   await shiftToReviewers(payload, pull, stateClient);
 }
 

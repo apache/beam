@@ -219,6 +219,9 @@ export async function assignToNewReviewers(
     Object.values(prState.reviewersAssignedForLabels)
   );
 
+  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+    await stateClient.writeReviewerAssignmentsState(assignmentsState);
+  }
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
   for (const label of labelsToUpdate) {
@@ -226,9 +229,6 @@ export async function assignToNewReviewers(
       label,
       reviewerStateToUpdate[label]
     );
-  }
-  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-    await stateClient.writeReviewerAssignmentsState(assignmentsState);
   }
   return true;
 }
@@ -277,9 +277,14 @@ export async function processPull(
           PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
       );
     }
-    if (prState.queuedAt || prState.commentedAboutQueue) {
+    if (
+      prState.queuedAt ||
+      prState.commentedAboutQueue ||
+      prState.bypassGatesForQueue
+    ) {
       prState.queuedAt = 0;
       prState.commentedAboutQueue = false;
+      prState.bypassGatesForQueue = false;
       stateChanged = true;
     }
     if (hasLabel(pull, NEXT_ACTION_REVIEWERS_LABEL)) {

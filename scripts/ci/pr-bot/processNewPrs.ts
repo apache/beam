@@ -433,6 +433,50 @@ async function clearPendingQueueLabelAndFields(
     prState.commentedAboutQueue = false;
     stateChanged = true;
   }
+  if (prState.bypassGatesForQueue) {
+    prState.bypassGatesForQueue = false;
+    stateChanged = true;
+  }
+  return stateChanged;
+}
+
+async function queueDeferredCommitterEscalation(
+  pull: any,
+  prState: typeof Pr,
+  label: string,
+  rateLimitConfig: RateLimitConfig,
+  nowMs: number,
+  addLabels: (pullNumber: number, labels: string[]) => Promise<void>,
+  addPrComment: (pullNumber: number, body: string) => Promise<void>
+): Promise<boolean> {
+  let stateChanged = false;
+  if (!prState.needsCommitter) {
+    prState.needsCommitter = true;
+    stateChanged = true;
+  }
+  if (!prState.queuedAt) {
+    prState.queuedAt = nowMs;
+    stateChanged = true;
+  }
+  if (!github.hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+    await addLabels(pull.number, [PENDING_REVIEW_QUEUE_LABEL]);
+    pull.labels = (pull.labels || []).concat([
+      { name: PENDING_REVIEW_QUEUE_LABEL },
+    ]);
+  }
+  if (!prState.commentedAboutQueue) {
+    await addPrComment(
+      pull.number,
+      commentStrings.queuedForReview(
+        label,
+        rateLimitConfig.maxReviewsPerWindow,
+        rateLimitConfig.windowDays,
+        true
+      )
+    );
+    prState.commentedAboutQueue = true;
+    stateChanged = true;
+  }
   return stateChanged;
 }
 
@@ -603,8 +647,16 @@ export async function processPull(
         console.log(
           `PR ${pull.number}: all candidate committers for ${targetLabel} are at rolling review capacity; keeping committer escalation queued`
         );
-        if (!prState.queuedAt) {
-          prState.queuedAt = nowMs;
+        const queuedChanged = await queueDeferredCommitterEscalation(
+          pull,
+          prState,
+          targetLabel,
+          rateLimitConfig,
+          nowMs,
+          addLabels,
+          addPrComment
+        );
+        if (queuedChanged) {
           await stateClient.writePrState(pull.number, prState);
         }
         return;
@@ -625,14 +677,14 @@ export async function processPull(
       await nextActionReviewers(pull.number, pull.labels);
       prState.nextAction = REVIEWERS_ACTION;
 
+      if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+        await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+      }
       await stateClient.writePrState(pull.number, prState);
       await stateClient.writeReviewersForLabelState(
         targetLabel,
         reviewersState
       );
-      if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-        await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
-      }
       return;
     }
 
@@ -732,11 +784,18 @@ export async function processPull(
           console.log(
             `PR ${pull.number}: all candidate committers for ${labelOfReviewer} are at rolling review capacity; deferring final-approval assignment`
           );
-          prState.needsCommitter = true;
-          if (!prState.queuedAt) {
-            prState.queuedAt = nowMs;
+          const queuedChanged = await queueDeferredCommitterEscalation(
+            pull,
+            prState,
+            labelOfReviewer,
+            rateLimitConfig,
+            nowMs,
+            addLabels,
+            addPrComment
+          );
+          if (queuedChanged) {
+            await stateClient.writePrState(pull.number, prState);
           }
-          await stateClient.writePrState(pull.number, prState);
           return;
         }
         reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
@@ -760,14 +819,14 @@ export async function processPull(
         prState.nextAction = REVIEWERS_ACTION;
 
         // Persist state
+        if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+          await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+        }
         await stateClient.writePrState(pull.number, prState);
         await stateClient.writeReviewersForLabelState(
           labelOfReviewer,
           reviewersState
         );
-        if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-          await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
-        }
 
         return;
       }
@@ -793,112 +852,118 @@ export async function processPull(
   }
 
   const isBotPr = github.isBotUser(pull.user);
+  const bypassGates = Boolean(prState.bypassGatesForQueue);
 
-  // Gate 1: Require explicit human-review attestation for all human PRs
-  // (both committers and non-committers; automated bots are exempt).
-  if (!isBotPr && !hasAuthorReviewAttestation(pull.body)) {
-    console.log(
-      `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
-    );
-    let stateChanged = await clearPendingQueueLabelAndFields(
-      pull,
-      prState,
-      removeLabel
-    );
-    if (!prState.commentedAboutMissingAttestation) {
-      await addPrComment(
-        pull.number,
-        commentStrings.missingAuthorAttestation()
+  if (!bypassGates) {
+    // Gate 1: Require explicit human-review attestation for all human PRs
+    // (both committers and non-committers; automated bots are exempt).
+    if (!isBotPr && !hasAuthorReviewAttestation(pull.body)) {
+      console.log(
+        `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
       );
-      prState.commentedAboutMissingAttestation = true;
-      stateChanged = true;
-    }
-    if (stateChanged) {
-      await stateClient.writePrState(pull.number, prState);
-    }
-    return;
-  }
-  if (prState.commentedAboutMissingAttestation) {
-    prState.commentedAboutMissingAttestation = false;
-    await stateClient.writePrState(pull.number, prState);
-  }
-
-  // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
-  // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
-  if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
-    console.log(
-      `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
-    );
-    let stateChanged = await clearPendingQueueLabelAndFields(
-      pull,
-      prState,
-      removeLabel
-    );
-    if (!prState.commentedAboutAutomatedReview) {
-      const automatedReviewPosted = await hasAutomatedReview(pull);
-      if (automatedReviewPosted) {
+      let stateChanged = await clearPendingQueueLabelAndFields(
+        pull,
+        prState,
+        removeLabel
+      );
+      if (!prState.commentedAboutMissingAttestation) {
         await addPrComment(
           pull.number,
-          commentStrings.awaitingAutomatedReview()
+          commentStrings.missingAuthorAttestation()
         );
-        prState.commentedAboutAutomatedReview = true;
+        prState.commentedAboutMissingAttestation = true;
         stateChanged = true;
       }
-    }
-    if (stateChanged) {
-      await stateClient.writePrState(pull.number, prState);
-    }
-    return;
-  }
-  if (prState.commentedAboutAutomatedReview) {
-    prState.commentedAboutAutomatedReview = false;
-    await stateClient.writePrState(pull.number, prState);
-  }
-
-  // Gate 3: Require passing CI checks, with bounded auto-retry (max 1 per
-  // commit SHA + workflow run) for non-lint PreCommit failures.
-  let checkState = await getChecksStatusFn(
-    REPO_OWNER,
-    REPO,
-    pull.head.sha,
-    deps.githubClient
-  );
-
-  if (!checkState.succeeded) {
-    const queueCleared = await clearPendingQueueLabelAndFields(
-      pull,
-      prState,
-      removeLabel
-    );
-    if (!checkState.completed) {
-      if (queueCleared) {
+      if (stateChanged) {
         await stateClient.writePrState(pull.number, prState);
       }
       return;
     }
-    const { retriedRunIds, deferredRetry } = await retryFailedRunsFn(
+    if (prState.commentedAboutMissingAttestation) {
+      prState.commentedAboutMissingAttestation = false;
+      await stateClient.writePrState(pull.number, prState);
+    }
+
+    // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
+    // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
+    if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
+      console.log(
+        `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
+      );
+      let stateChanged = await clearPendingQueueLabelAndFields(
+        pull,
+        prState,
+        removeLabel
+      );
+      if (!prState.commentedAboutAutomatedReview) {
+        const automatedReviewPosted = await hasAutomatedReview(pull);
+        if (automatedReviewPosted) {
+          await addPrComment(
+            pull.number,
+            commentStrings.awaitingAutomatedReview()
+          );
+          prState.commentedAboutAutomatedReview = true;
+          stateChanged = true;
+        }
+      }
+      if (stateChanged) {
+        await stateClient.writePrState(pull.number, prState);
+      }
+      return;
+    }
+    if (prState.commentedAboutAutomatedReview) {
+      prState.commentedAboutAutomatedReview = false;
+      await stateClient.writePrState(pull.number, prState);
+    }
+
+    // Gate 3: Require passing CI checks, with bounded auto-retry (max 1 per
+    // commit SHA + workflow run) for non-lint PreCommit failures.
+    let checkState = await getChecksStatusFn(
       REPO_OWNER,
       REPO,
       pull.head.sha,
-      prState,
       deps.githubClient
     );
-    if (retriedRunIds.length > 0) {
-      console.log(
-        `PR ${pull.number}: auto-retried failed PreCommit workflow run(s): ${retriedRunIds.join(", ")}`
+
+    if (!checkState.succeeded) {
+      const queueCleared = await clearPendingQueueLabelAndFields(
+        pull,
+        prState,
+        removeLabel
       );
-      await stateClient.writePrState(pull.number, prState);
-      return;
-    }
-    if (deferredRetry) {
-      console.log(
-        `PR ${pull.number}: transient error while checking/retrying PreCommit runs; deferring failing-checks notice`
+      if (!checkState.completed) {
+        if (queueCleared) {
+          await stateClient.writePrState(pull.number, prState);
+        }
+        return;
+      }
+      const { retriedRunIds, deferredRetry } = await retryFailedRunsFn(
+        REPO_OWNER,
+        REPO,
+        pull.head.sha,
+        prState,
+        deps.githubClient
       );
-      return;
+      if (retriedRunIds.length > 0) {
+        console.log(
+          `PR ${pull.number}: auto-retried failed PreCommit workflow run(s): ${retriedRunIds.join(", ")}`
+        );
+        await stateClient.writePrState(pull.number, prState);
+        return;
+      }
+      if (deferredRetry) {
+        console.log(
+          `PR ${pull.number}: transient error while checking/retrying PreCommit runs; deferring failing-checks notice`
+        );
+        if (queueCleared) {
+          await stateClient.writePrState(pull.number, prState);
+        }
+        return;
+      }
+      return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
     }
-    return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
+    prState.commentedAboutFailingChecks = false;
   }
-  prState.commentedAboutFailingChecks = false;
 
   // Pick reviewers to assign under the global rolling review cap (never
   // bypassed, even for Tier 0 committer PRs). If all candidates for the label
@@ -1037,11 +1102,15 @@ export async function processPull(
   prState.reviewersAssignedAt = nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
+  prState.bypassGatesForQueue = false;
   if (prState.needsCommitter) {
     prState.committerAssigned = true;
     prState.needsCommitter = false;
   }
 
+  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+  }
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
   for (const label of labelsToUpdate) {
@@ -1049,9 +1118,6 @@ export async function processPull(
       label,
       reviewerStateToUpdate[label]
     );
-  }
-  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
   }
 }
 

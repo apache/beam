@@ -32,6 +32,7 @@ export class Pr {
   public autoRetriedRuns: { [key: string]: number };
   public queuedAt: number;
   public commentedAboutQueue: boolean;
+  public bypassGatesForQueue: boolean;
   public optedOutReviewers: string[];
 
   constructor(propertyDictionary) {
@@ -48,6 +49,7 @@ export class Pr {
     this.autoRetriedRuns = {};
     this.queuedAt = 0;
     this.commentedAboutQueue = false;
+    this.bypassGatesForQueue = false;
     this.optedOutReviewers = [];
 
     if (!propertyDictionary) {
@@ -97,6 +99,11 @@ export class Pr {
       }
       if ("commentedAboutQueue" in propertyDictionary) {
         this.commentedAboutQueue = propertyDictionary["commentedAboutQueue"];
+      }
+      if ("bypassGatesForQueue" in propertyDictionary) {
+        this.bypassGatesForQueue = Boolean(
+          propertyDictionary["bypassGatesForQueue"]
+        );
       }
       if (Array.isArray(propertyDictionary["optedOutReviewers"])) {
         this.optedOutReviewers = [...propertyDictionary["optedOutReviewers"]];

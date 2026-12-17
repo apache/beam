@@ -382,16 +382,18 @@ async function assignToNextReviewer(
       const hasRemainingHumanReviewers =
         Object.keys(prState.reviewersAssignedForLabels).length > 0 ||
         otherRequestedReviewers.length > 0;
-      if (!hasRemainingHumanReviewers) {
-        if (
-          github.hasLabel(
-            { labels: existingLabels },
-            NEXT_ACTION_REVIEWERS_LABEL
-          )
-        ) {
-          await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+      if (!hasRemainingHumanReviewers || needsCommitterReplacement) {
+        if (!hasRemainingHumanReviewers) {
+          if (
+            github.hasLabel(
+              { labels: existingLabels },
+              NEXT_ACTION_REVIEWERS_LABEL
+            )
+          ) {
+            await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+          }
+          prState.nextAction = "";
         }
-        prState.nextAction = "";
         if (
           !github.hasLabel(
             { labels: existingLabels },
@@ -411,11 +413,21 @@ async function assignToNextReviewer(
             needsCommitterReplacement
           )
         );
+      } else {
+        await addPrComment(
+          pullNumber,
+          commentStrings.reviewerRemovedNoReplacement(
+            commentAuthor,
+            labelOfReviewer,
+            rateLimitConfig.maxReviewsPerWindow,
+            rateLimitConfig.windowDays
+          )
+        );
       }
-      await stateClient.writePrState(pullNumber, prState);
       if (typeof stateClient.writeReviewerAssignmentsState === "function") {
         await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
       }
+      await stateClient.writePrState(pullNumber, prState);
       return;
     }
 
@@ -479,16 +491,18 @@ async function assignToNextReviewer(
     prState.reviewersAssignedAt = nowMs;
     prState.queuedAt = 0;
     prState.commentedAboutQueue = false;
+    prState.bypassGatesForQueue = false;
 
-    // Persist state
+    // Persist state (write reviewer assignments before PR state so immediate
+    // opt-out events see the recorded assignment).
+    if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+      await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+    }
     await stateClient.writePrState(pullNumber, prState);
     await stateClient.writeReviewersForLabelState(
       labelOfReviewer,
       reviewersState
     );
-    if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-      await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
-    }
   }
 }
 
@@ -527,6 +541,7 @@ async function stopReviewerNotifications(
   prState.stopReviewerNotifications = true;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
+  prState.bypassGatesForQueue = false;
   await stateClient.writePrState(pullNumber, prState);
 
   // Comment acknowledging command
@@ -675,6 +690,7 @@ async function assignReviewerSet(
       }
       prState.queuedAt = prState.queuedAt || nowMs;
       prState.commentedAboutQueue = true;
+      prState.bypassGatesForQueue = true;
       await addPrComment(
         pullNumber,
         commentStrings.queuedForReview(
@@ -749,11 +765,15 @@ async function assignReviewerSet(
   prState.reviewersAssignedAt = nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
+  prState.bypassGatesForQueue = false;
   if (prState.needsCommitter) {
     prState.committerAssigned = true;
     prState.needsCommitter = false;
   }
 
+  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+  }
   await stateClient.writePrState(pullNumber, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
   for (let i = 0; i < labelsToUpdate.length; i++) {
@@ -762,8 +782,5 @@ async function assignReviewerSet(
       label,
       reviewerStateToUpdate[label]
     );
-  }
-  if (typeof stateClient.writeReviewerAssignmentsState === "function") {
-    await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
   }
 }

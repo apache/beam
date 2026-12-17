@@ -582,12 +582,16 @@ describe("processNewPrs gating", function () {
     };
     const requested: string[][] = [];
     const comments: string[] = [];
+    const addedLabels: string[] = [];
 
     await processPull(pull, config, stateClient, {
       nowMs: NOW,
       githubClient: mockClient,
       isCommitterFn: async (u: string) =>
         u === "committer1" || u === "fallback-committer",
+      addLabelsFn: async (_pr: number, labels: string[]) => {
+        addedLabels.push(...labels);
+      },
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
       },
@@ -598,9 +602,12 @@ describe("processNewPrs gating", function () {
     });
 
     assert.deepEqual(requested, []);
-    assert.deepEqual(comments, []);
+    assert.deepEqual(addedLabels, ["pending-review-queue"]);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("All configured committers"));
     const saved = await stateClient.getPrState(406);
     assert.equal(saved.committerAssigned, false);
+    assert.equal(saved.needsCommitter, true);
     assert.equal(saved.reviewersAssignedForLabels["Python"], "non-committer-approver");
   });
 
@@ -1192,18 +1199,28 @@ describe("processNewPrs gating", function () {
       ],
     });
 
-    // At T1, approvedPr defers committer escalation and stamps queuedAt = T1, needsCommitter = true.
+    // At T1, approvedPr defers committer escalation and applies pending-review-queue + queuedAt = T1, needsCommitter = true.
+    const deferredLabels: string[] = [];
+    const deferredComments: string[] = [];
     await processPull(approvedPr, config, stateClient, {
       nowMs: T1,
       isCommitterFn,
       approvedByFn: async () => ["non-committer-approver"],
-      addPrCommentFn: async () => {},
+      addLabelsFn: async (_pr: number, labels: string[]) => {
+        deferredLabels.push(...labels);
+      },
+      addPrCommentFn: async (_pr: number, body: string) => {
+        deferredComments.push(body);
+      },
       requestPrReviewersFn: async () => {},
       nextActionReviewersFn: async () => {},
     });
     const deferred = await stateClient.getPrState(417);
     assert.equal(deferred.queuedAt, T1);
     assert.equal(deferred.needsCommitter, true);
+    assert.deepEqual(deferredLabels, ["pending-review-queue"]);
+    assert.equal(deferredComments.length, 1);
+    assert(deferredComments[0].includes("All configured committers"));
 
     // Free 1 slot on committer1 -> processOpenPulls must assign PR #417 (queuedAt T1) ahead of PR #418 (queuedAt T2).
     stateClient.reviewerAssignments.removeAssignment("committer1", 900);
@@ -1228,6 +1245,67 @@ describe("processNewPrs gating", function () {
     assert.deepEqual(assignedOrder, [417]);
     assert.equal((await stateClient.getPrState(417)).committerAssigned, true);
     assert.equal((await stateClient.getPrState(417)).needsCommitter, false);
+  });
+
+  it("persists cleared queue metadata on deferredRetry and preserves committer-queued bypassGatesForQueue PRs", async function () {
+    // 1. Queued PR hitting deferredRetry persists queuedAt = 0 and commentedAboutQueue = false.
+    const stateClient1 = new FakeStateClient({
+      419: { queuedAt: NOW - 5000, commentedAboutQueue: true },
+    });
+    const removed1: string[] = [];
+    const pull419 = makePull({
+      number: 419,
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "pending-review-queue" },
+      ],
+    });
+    await processPull(pull419, fakeReviewerConfig, stateClient1, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: false }),
+      retryFailedPreCommitRunsFn: async () => ({
+        retriedRunIds: [],
+        deferredRetry: true,
+      }),
+      removeLabelFn: async (_pr: number, label: string) => {
+        removed1.push(label);
+      },
+      addPrCommentFn: async () => {},
+    });
+    assert.deepEqual(removed1, ["pending-review-queue"]);
+    const saved419 = await stateClient1.getPrState(419);
+    assert.equal(saved419.queuedAt, 0);
+    assert.equal(saved419.commentedAboutQueue, false);
+
+    // 2. Committer-queued PR (bypassGatesForQueue: true) drains even with failing checks / missing gates.
+    const stateClient2 = new FakeStateClient({
+      420: {
+        queuedAt: NOW - 5000,
+        commentedAboutQueue: true,
+        bypassGatesForQueue: true,
+      },
+    });
+    const requested420: string[][] = [];
+    const pull420 = makePull({
+      number: 420,
+      body: UNATTESTED_BODY,
+      labels: [{ name: "Python" }, { name: "pending-review-queue" }],
+    });
+    await processPull(pull420, fakeReviewerConfig, stateClient2, {
+      nowMs: NOW,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: false }),
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested420.push(reviewers);
+      },
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+    assert.equal(requested420.length, 1);
+    const saved420 = await stateClient2.getPrState(420);
+    assert.equal(saved420.bypassGatesForQueue, false);
+    assert.equal(saved420.queuedAt, 0);
   });
 });
 

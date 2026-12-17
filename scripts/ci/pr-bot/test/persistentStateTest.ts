@@ -404,6 +404,45 @@ describe("PersistentState", function () {
       env.cleanup();
     }
   });
+
+  it("refunds a concurrent assignment via tombstone even when removeAssignment runs against a stale snapshot", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Worker 2 reads an empty snapshot before Worker 1 pushes alice's assignment for PR 700.
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 assigns alice to PR 700 and pushes.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+      assignments1.recordAssignment("alice", 700, NOW - 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 immediately refunds PR 700 on alice against the stale snapshot;
+      // the tombstone must remove PR 700 when replaying onto origin/pr-bot-state.
+      process.chdir(worker2);
+      assert.equal(assignments2.removeAssignment("alice", 700), false);
+      // Force a push-retry cycle by writing PR state first (which rebases alice.json onto disk).
+      await state2.writePrState(700, { nextAction: "" });
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      const verifier = env.cloneShallow("verifier");
+      process.chdir(verifier);
+      const verifyState = new PersistentState();
+      const finalAssignments = await verifyState.getReviewerAssignmentsState();
+      assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 0);
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
 });
 
 export {};
