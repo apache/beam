@@ -201,21 +201,39 @@ class WindowTest(unittest.TestCase):
 
       class TestMergeContext(WindowFn.MergeContext):
         def merge(self, to_be_merged, merge_result):
-          results.append(merge_result)
+          results.append((set(to_be_merged), merge_result))
 
-      Sessions(10).merge(
-          TestMergeContext([IntervalWindow(start, end) for start, end in bounds
-                            ]))
+      windows = [IntervalWindow(start, end) for start, end in bounds]
+      Sessions(10).merge(TestMergeContext(windows))
       return results
+
+    def merged(*bounds):
+      windows = {IntervalWindow(start, end) for start, end in bounds}
+      start = min(w.start for w in windows)
+      end = max(w.end for w in windows)
+      return windows, IntervalWindow(start, end)
 
     # Windows are half-open, so adjacent windows do not overlap.
     self.assertEqual([], merge((0, 10), (10, 20)))
-    self.assertEqual([IntervalWindow(0, 30)], merge((0, 30), (5, 15)))
-    self.assertEqual([IntervalWindow(0, 25)], merge((0, 10), (0, 25)))
+
+    expected = [merged((0, 30), (5, 15))]
+    self.assertEqual(expected, merge((0, 30), (5, 15)))
+
+    # Same start, longer window first.
+    expected = [merged((0, 10), (0, 25))]
+    self.assertEqual(expected, merge((0, 25), (0, 10)))
+
     # The last window overlaps the running union, but not the window before it.
-    self.assertEqual([IntervalWindow(0, 40)], merge((0, 30), (5, 10), (25, 40)))
-    self.assertEqual([IntervalWindow(0, 15), IntervalWindow(15, 30)],
-                     merge((0, 10), (5, 15), (15, 25), (20, 30)))
+    expected = [merged((0, 30), (5, 10), (25, 40))]
+    self.assertEqual(expected, merge((0, 30), (5, 10), (25, 40)))
+
+    # Two groups, given out of order.
+    expected = [merged((0, 10), (5, 15)), merged((15, 25), (20, 30))]
+    self.assertEqual(expected, merge((20, 30), (5, 15), (15, 25), (0, 10)))
+
+    # An empty window with the same start must not split the windows around it.
+    expected = [merged((0, 10), (5, 15))]
+    self.assertEqual(expected, merge((0, 10), (0, 0), (5, 15)))
 
   def test_sliding_windows(self):
     with TestPipeline() as p:

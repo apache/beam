@@ -584,16 +584,16 @@ class Sessions(WindowFn):
   def merge(self, merge_context: WindowFn.MergeContext) -> None:
     to_merge: list[IntervalWindow] = []
     union: Optional[IntervalWindow] = None
-    for w in sorted(merge_context.windows, key=lambda w: w.start):
+    for w in sorted(merge_context.windows, key=lambda w: (w.start, w.end)):
       if union is not None and union.intersects(w):
         to_merge.append(w)
         union = union.union(w)
       else:
-        if len(to_merge) > 1:
+        if union is not None and len(to_merge) > 1:
           merge_context.merge(to_merge, union)
         to_merge = [w]
         union = w
-    if len(to_merge) > 1:
+    if union is not None and len(to_merge) > 1:
       merge_context.merge(to_merge, union)
 
   def __eq__(self, other):
