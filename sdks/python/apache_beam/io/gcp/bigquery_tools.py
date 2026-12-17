@@ -28,8 +28,10 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 # pytype: skip-file
 # pylint: disable=wrong-import-order, wrong-import-position
 
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -243,10 +245,18 @@ def default_encoder(obj):
     # on python 3 base64-encoded bytes are decoded to strings
     # before being sent to BigQuery
     return obj.decode('utf-8')
+  elif isinstance(obj, datetime.datetime):
+    # Must be checked before datetime.date/datetime.time since
+    # datetime.datetime is a subclass of datetime.date.
+    return obj.isoformat()
   elif isinstance(obj, (datetime.date, datetime.time)):
     return str(obj)
-  elif isinstance(obj, datetime.datetime):
-    return obj.isoformat()
+  elif isinstance(obj, uuid.UUID):
+    return str(obj)
+  elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    return {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+  elif isinstance(obj, enum.Enum):
+    return obj.value
 
   _LOGGER.error("Unable to serialize %r to JSON", obj)
   raise TypeError(
@@ -1565,10 +1575,9 @@ class BigQueryWrapper(object):
     ]
     rows = [
         json.loads(
-            json.dumps(r, default=default_encoder),
+            json.dumps(r, ensure_ascii=False, default=default_encoder),
             # NaN and Infinity are sent as null.
-            parse_constant=lambda _: None)
-        for r in rows
+            parse_constant=lambda _: None) for r in rows
     ]
 
     result, errors = self._insert_all_rows(

@@ -17,8 +17,10 @@
 
 # pytype: skip-file
 
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -26,6 +28,7 @@ import math
 import os
 import re
 import unittest
+import uuid
 from typing import Optional
 from typing import Sequence
 
@@ -820,6 +823,75 @@ class TestBigQueryWrapper(unittest.TestCase):
         "my_project", "my_dataset", "my_table", "invalid", 2)
     self.verify_write_call_metric(
         "my_project", "my_dataset", "my_table", "stopped", 1)
+
+  def test_insert_rows_json_normalizes_special_values(self):
+    @dataclasses.dataclass
+    class SampleDataclass:
+      x: int
+      y: str
+
+    class SampleEnum(enum.Enum):
+      FOO = 'foo_value'
+
+    client = mock.Mock()
+    client.insert_rows_json.return_value = []
+    wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+
+    uid = uuid.uuid4()
+    a_date = datetime.date(2024, 1, 2)
+    a_time = datetime.time(3, 4, 5)
+    naive_dt = datetime.datetime(2024, 1, 2, 3, 4, 5)
+    tz_dt = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    a_decimal = decimal.Decimal('123.456')
+    a_bytes = b'hello'
+
+    rows = [{
+        'nan_val': float('nan'),
+        'inf_val': float('inf'),
+        'neg_inf_val': float('-inf'),
+        'nan_str': 'NaN',
+        'inf_str': 'Infinity',
+        'neg_inf_str': '-Infinity',
+        'decimal_val': a_decimal,
+        'bytes_val': a_bytes,
+        'date_val': a_date,
+        'time_val': a_time,
+        'naive_dt_val': naive_dt,
+        'tz_dt_val': tz_dt,
+        'uuid_val': uid,
+        'enum_val': SampleEnum.FOO,
+        'dataclass_val': SampleDataclass(x=1, y='z'),
+        'nested': {
+            'nan_val': float('nan'),
+            'inf_val': float('inf'),
+        },
+    }]
+
+    wrapper.insert_rows("my_project", "my_dataset", "my_table", rows)
+
+    sent_rows = client.insert_rows_json.call_args.kwargs['json_rows']
+    self.assertEqual(len(sent_rows), 1)
+    sent = sent_rows[0]
+
+    self.assertIsNone(sent['nan_val'])
+    self.assertIsNone(sent['inf_val'])
+    self.assertIsNone(sent['neg_inf_val'])
+    self.assertEqual(sent['nan_str'], 'NaN')
+    self.assertEqual(sent['inf_str'], 'Infinity')
+    self.assertEqual(sent['neg_inf_str'], '-Infinity')
+    self.assertEqual(sent['decimal_val'], str(a_decimal))
+    self.assertEqual(sent['bytes_val'], a_bytes.decode('utf-8'))
+    self.assertEqual(sent['date_val'], str(a_date))
+    self.assertEqual(sent['time_val'], str(a_time))
+    self.assertEqual(sent['naive_dt_val'], naive_dt.isoformat())
+    self.assertIn('T', sent['naive_dt_val'])
+    self.assertEqual(sent['tz_dt_val'], tz_dt.isoformat())
+    self.assertIn('T', sent['tz_dt_val'])
+    self.assertEqual(sent['uuid_val'], str(uid))
+    self.assertEqual(sent['enum_val'], SampleEnum.FOO.value)
+    self.assertEqual(sent['dataclass_val'], {'x': 1, 'y': 'z'})
+    self.assertIsNone(sent['nested']['nan_val'])
+    self.assertIsNone(sent['nested']['inf_val'])
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_start_query_job_priority_configuration(self):
