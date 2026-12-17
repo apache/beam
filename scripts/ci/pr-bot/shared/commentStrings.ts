@@ -272,7 +272,7 @@ export function queuedForReview(
   const subject =
     label === NO_MATCHING_LABEL
       ? `All configured fallback ${role}`
-      : `All configured ${role} for \`${label}\``;
+      : `All configured ${role} for \`${label}\` (and any other matching labels or fallback ${role})`;
   return (
     `${subject} are currently at their rolling review capacity ` +
     `(${maxReviewsPerWindow} reviews per ${windowDays} days). ` +

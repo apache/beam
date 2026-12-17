@@ -199,6 +199,7 @@ export class PersistentState {
     };
 
     const attempts = Math.max(1, maxPushAttempts);
+    let syncedRemoteBeforeNoOp = false;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
         fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
@@ -242,6 +243,18 @@ export class PersistentState {
         { ignoreReturnCode: true }
       );
       if (changes !== 1) {
+        if (!syncedRemoteBeforeNoOp) {
+          syncedRemoteBeforeNoOp = true;
+          await exec.exec("git", [
+            "fetch",
+            "--deepen=50",
+            "origin",
+            "pr-bot-state",
+          ]);
+          await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          attempt--;
+          continue;
+        }
         for (const [key, entries] of mergedByReviewer.entries()) {
           if (entries.length === 0) {
             delete stateObj.assignments[key];

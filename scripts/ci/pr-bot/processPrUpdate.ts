@@ -312,6 +312,17 @@ export async function handleReviewRequested(
       }
     }
     if (hasCommitter) {
+      if (
+        (await isCommitter(requestedReviewer.login)) &&
+        !prState.getLabelForReviewer(requestedReviewer.login)
+      ) {
+        const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+          pull.labels,
+          [pull.user.login]
+        );
+        const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+        prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
+      }
       prState.committerAssigned = true;
       prState.needsCommitter = false;
       await stateClient.writePrState(pull.number, prState);

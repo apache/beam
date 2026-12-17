@@ -425,19 +425,68 @@ describe("PersistentState", function () {
       assignments1.recordAssignment("alice", 700, NOW - 500);
       await state1.writeReviewerAssignmentsState(assignments1);
 
-      // Worker 2 immediately refunds PR 700 on alice against the stale snapshot;
-      // the tombstone must remove PR 700 when replaying onto origin/pr-bot-state.
+      // Worker 2 immediately refunds PR 700 on alice against the stale snapshot
+      // BEFORE writing PR state (matching production call order in userCommand.ts);
+      // writeReviewerAssignmentsState must fetch/rebase origin/pr-bot-state before
+      // treating an empty local diff as a no-op so the tombstone removes PR 700.
       process.chdir(worker2);
       assert.equal(assignments2.removeAssignment("alice", 700), false);
-      // Force a push-retry cycle by writing PR state first (which rebases alice.json onto disk).
-      await state2.writePrState(700, { nextAction: "" });
       await state2.writeReviewerAssignmentsState(assignments2);
+      await state2.writePrState(700, { nextAction: "" });
 
       const verifier = env.cloneShallow("verifier");
       process.chdir(verifier);
       const verifyState = new PersistentState();
       const finalAssignments = await verifyState.getReviewerAssignmentsState();
       assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 0);
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
+
+  it("refunds a concurrent assignment via tombstone when local reviewer file already has other PRs", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const seeder = env.cloneShallow("seeder");
+      process.chdir(seeder);
+      const seedState = new PersistentState();
+      const seedAssignments = await seedState.getReviewerAssignmentsState();
+      seedAssignments.recordAssignment("alice", 600, NOW - 2000);
+      await seedState.writeReviewerAssignmentsState(seedAssignments);
+
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Worker 2 reads [600] before Worker 1 pushes PR 700.
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+
+      // Worker 1 assigns PR 700 to alice and pushes ([600, 700]).
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+      assignments1.recordAssignment("alice", 700, NOW - 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 refunds PR 700 against its stale [600] snapshot and writes
+      // reviewer assignments first without a prior writePrState.
+      process.chdir(worker2);
+      assert.equal(assignments2.removeAssignment("alice", 700), false);
+      await state2.writeReviewerAssignmentsState(assignments2);
+
+      const verifier = env.cloneShallow("verifier");
+      process.chdir(verifier);
+      const verifyState = new PersistentState();
+      const finalAssignments = await verifyState.getReviewerAssignmentsState();
+      assert.equal(finalAssignments.getRecentCount("alice", 10, NOW), 1);
+      assert.deepEqual(
+        finalAssignments.assignments.alice.map((e: any) => e.prNumber),
+        [600]
+      );
     } finally {
       process.chdir(origCwd);
       env.cleanup();

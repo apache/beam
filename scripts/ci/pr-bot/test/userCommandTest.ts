@@ -1085,6 +1085,89 @@ describe("userCommand authorization", function () {
     assert.equal(comments2.length, 1);
     assert(comments2[0].includes("All configured committers"));
   });
+
+  it("preserves pending-review-queue when a non-committer opts out on a needsCommitter PR unless replacement is a committer", async function () {
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    const T1 = NOW - 3600 * 1000;
+    const stateClient = new FakeStateClient({
+      221: {
+        reviewersAssignedForLabels: { Go: "alice", Python: "bob" },
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: T1,
+        commentedAboutQueue: true,
+      },
+    });
+    const removedLabels: string[] = [];
+    const payload = makePayload(221, "bob");
+    payload.issue.labels = [
+      { name: "Go" },
+      { name: "Python" },
+      { name: "pending-review-queue" },
+    ];
+
+    // Replacement carol is a non-committer -> queue metadata must be preserved.
+    await processCommand(
+      payload,
+      "bob",
+      "assign to next reviewer",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: () => ["carol"],
+        getFallbackReviewers: () => [],
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async (u) => u === "committer-d",
+        approvedByFn: async () => ["alice"],
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async () => {},
+        removeRequestedReviewersFn: async () => {},
+        removeLabelFn: async (_pr, label) => {
+          removedLabels.push(label);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+    assert.deepEqual(removedLabels, []);
+    const saved1 = await stateClient.getPrState(221);
+    assert.equal(saved1.needsCommitter, true);
+    assert.equal(saved1.committerAssigned, false);
+    assert.equal(saved1.queuedAt, T1);
+    assert.equal(saved1.commentedAboutQueue, true);
+
+    // If carol then opts out and replacement committer-d IS a committer -> clears needsCommitter and queue.
+    await processCommand(
+      payload,
+      "carol",
+      "assign to next reviewer",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: () => ["committer-d"],
+        getFallbackReviewers: () => [],
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async (u) => u === "committer-d",
+        approvedByFn: async () => ["alice"],
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async () => {},
+        removeRequestedReviewersFn: async () => {},
+        removeLabelFn: async (_pr, label) => {
+          removedLabels.push(label);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+    assert.deepEqual(removedLabels, ["pending-review-queue"]);
+    const saved2 = await stateClient.getPrState(221);
+    assert.equal(saved2.needsCommitter, false);
+    assert.equal(saved2.committerAssigned, true);
+    assert.equal(saved2.queuedAt, 0);
+    assert.equal(saved2.commentedAboutQueue, false);
+  });
 });
 
 export {};

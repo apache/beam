@@ -30,6 +30,7 @@ const {
   PENDING_REVIEW_QUEUE_LABEL,
   NEXT_ACTION_REVIEWERS_LABEL,
   AUTHOR_ACTION,
+  NO_MATCHING_LABEL,
 } = require("./shared/constants");
 const { hasLabel } = github;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -148,8 +149,18 @@ export async function assignToNewReviewers(
     );
   }
   reviewersToExclude.push(pull.user.login);
-  const reviewersForLabels: { [key: string]: string[] } =
-    reviewerConfig.getReviewersForLabels(labelObjects, reviewersToExclude);
+  const orderedCandidates: { label: string; reviewers: string[] }[] =
+    typeof reviewerConfig.getOrderedReviewersForLabels === "function"
+      ? reviewerConfig.getOrderedReviewersForLabels(
+          labelObjects,
+          reviewersToExclude
+        )
+      : Object.entries(
+          reviewerConfig.getReviewersForLabels(labelObjects, reviewersToExclude)
+        ).map(([label, reviewers]) => ({
+          label,
+          reviewers: reviewers as string[],
+        }));
   const fallbackReviewers =
     reviewerConfig.getFallbackReviewers(reviewersToExclude);
   const rateLimitConfig = reviewerConfig.getRateLimitConfig();
@@ -157,43 +168,86 @@ export async function assignToNewReviewers(
     reviewerAssignments || (await stateClient.getReviewerAssignmentsState());
   let backupReviewersForLabels: { [key: string]: string } = {};
   const newReviewersAssigned: { [key: string]: string } = {};
-  for (const label of Object.keys(reviewersForLabels)) {
-    let reviewersState = await stateClient.getReviewersForLabelState(label);
-    let chosenReviewer = await assignmentsState.selectCommitterWithCapacity(
-      reviewersForLabels[label],
-      fallbackReviewers,
+  if (orderedCandidates.length === 0) {
+    return false;
+  }
+
+  let chosenLabel = "";
+  let chosenReviewer = "";
+  let chosenReviewersState: any = null;
+  let chosenAvailableReviewers: string[] = [];
+  const loadedStates: { [label: string]: any } = {};
+
+  for (const candidate of orderedCandidates) {
+    const reviewersState = await stateClient.getReviewersForLabelState(
+      candidate.label
+    );
+    loadedStates[candidate.label] = reviewersState;
+    const picked = await assignmentsState.selectCommitterWithCapacity(
+      candidate.reviewers,
+      [],
       reviewersState.dateOfLastReviewAssignment,
       rateLimitConfig,
       isCommitter,
       nowMs
     );
-    if (!chosenReviewer) {
-      console.log(
-        `PR ${pull.number}: no eligible committers under rolling capacity for '${label}'; deferring reassignment`
-      );
-      return false;
+    if (picked) {
+      chosenLabel = candidate.label;
+      chosenReviewer = picked;
+      chosenReviewersState = reviewersState;
+      chosenAvailableReviewers = candidate.reviewers;
+      break;
     }
-    reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
-    let eligibleBackups = assignmentsState.filterEligibleReviewers(
-      reviewersForLabels[label],
-      rateLimitConfig,
-      nowMs
-    );
-    let eligibleFallback = assignmentsState.filterEligibleReviewers(
+  }
+
+  const primaryLabel = orderedCandidates[0].label;
+  if (!chosenReviewer && primaryLabel !== NO_MATCHING_LABEL) {
+    const primaryState =
+      loadedStates[primaryLabel] ||
+      (await stateClient.getReviewersForLabelState(primaryLabel));
+    const picked = await assignmentsState.selectCommitterWithCapacity(
+      [],
       fallbackReviewers,
+      primaryState.dateOfLastReviewAssignment,
       rateLimitConfig,
+      isCommitter,
       nowMs
     );
-    let backupReviewer = reviewersState.getBackupReviewer(
-      eligibleBackups,
-      chosenReviewer,
-      eligibleFallback
-    );
-    reviewerStateToUpdate[label] = reviewersState;
-    newReviewersAssigned[label] = chosenReviewer;
-    if (backupReviewer) {
-      backupReviewersForLabels[label] = backupReviewer;
+    if (picked) {
+      chosenLabel = primaryLabel;
+      chosenReviewer = picked;
+      chosenReviewersState = primaryState;
+      chosenAvailableReviewers = orderedCandidates[0].reviewers;
     }
+  }
+
+  if (!chosenReviewer) {
+    console.log(
+      `PR ${pull.number}: no eligible committers under rolling capacity for '${primaryLabel}' (or other matching/fallback labels); deferring reassignment`
+    );
+    return false;
+  }
+
+  chosenReviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
+  const eligibleBackups = assignmentsState.filterEligibleReviewers(
+    chosenAvailableReviewers,
+    rateLimitConfig,
+    nowMs
+  );
+  const eligibleFallback = assignmentsState.filterEligibleReviewers(
+    fallbackReviewers,
+    rateLimitConfig,
+    nowMs
+  );
+  const backupReviewer = chosenReviewersState.getBackupReviewer(
+    eligibleBackups,
+    chosenReviewer,
+    eligibleFallback
+  );
+  reviewerStateToUpdate[chosenLabel] = chosenReviewersState;
+  newReviewersAssigned[chosenLabel] = chosenReviewer;
+  if (backupReviewer) {
+    backupReviewersForLabels[chosenLabel] = backupReviewer;
   }
 
   if (Object.keys(newReviewersAssigned).length === 0) {
@@ -202,6 +256,7 @@ export async function assignToNewReviewers(
 
   prState.reviewersAssignedForLabels = newReviewersAssigned;
   prState.committerAssigned = true;
+  prState.needsCommitter = false;
   for (const reviewer of Object.values(newReviewersAssigned)) {
     assignmentsState.recordAssignment(reviewer, pull.number, nowMs);
   }

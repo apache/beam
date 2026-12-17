@@ -278,6 +278,7 @@ describe("processPrUpdate queue handling", function () {
     const saved = await stateClient.getPrState(607);
     assert.equal(saved.committerAssigned, true);
     assert.equal(saved.needsCommitter, false);
+    assert.equal(saved.reviewersAssignedForLabels.Python, "committer1");
   });
 });
 

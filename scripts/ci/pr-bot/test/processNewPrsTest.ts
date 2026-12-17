@@ -1307,6 +1307,145 @@ describe("processNewPrs gating", function () {
     assert.equal(saved420.bypassGatesForQueue, false);
     assert.equal(saved420.queuedAt, 0);
   });
+
+  it("keeps needsCommitter PRs on the committer-escalation path even after sole committer opts out", async function () {
+    const T1 = NOW - 3600 * 1000;
+    const stateClient = new FakeStateClient({
+      421: {
+        reviewersAssignedForLabels: {},
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: T1,
+        commentedAboutQueue: true,
+        optedOutReviewers: ["committer1"],
+      },
+    });
+    const removedLabels: string[] = [];
+    const requested: string[][] = [];
+    const pull421 = makePull({
+      number: 421,
+      body: UNATTESTED_BODY,
+      labels: [{ name: "Python" }, { name: "pending-review-queue" }],
+      requested_reviewers: [],
+    });
+
+    // All remaining committers at capacity -> must stay queued and NOT strip queue via Gates 1-3.
+    const cappedConfig = {
+      ...fakeReviewerConfig,
+      getOrderedReviewersForLabels: (_labels: any, exclusionList: string[]) => [
+        {
+          label: "Python",
+          reviewers: ["committer1"].filter((r) => !exclusionList.includes(r)),
+        },
+      ],
+      getFallbackReviewers: () => [],
+    };
+    await processPull(pull421, cappedConfig, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async (u) => u.startsWith("committer"),
+      approvedByFn: async () => ["non-committer-a"],
+      getChecksStatusFn: async () => ({ completed: true, succeeded: false }),
+      addLabelsFn: async () => {},
+      removeLabelFn: async (_pr, label) => {
+        removedLabels.push(label);
+      },
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr, revs) => {
+        requested.push(revs);
+      },
+    });
+    assert.deepEqual(removedLabels, []);
+    assert.equal(requested.length, 0);
+    const saved421 = await stateClient.getPrState(421);
+    assert.equal(saved421.needsCommitter, true);
+    assert.equal(saved421.queuedAt, T1);
+
+    // If another committer approves while queued, recognizes approval without assigning a redundant committer.
+    await processPull(pull421, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async (u) => u.startsWith("committer"),
+      approvedByFn: async () => ["non-committer-a", "committer2"],
+      removeLabelFn: async (_pr, label) => {
+        removedLabels.push(label);
+      },
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr, revs) => {
+        requested.push(revs);
+      },
+    });
+    assert.equal(requested.length, 0);
+    assert.deepEqual(removedLabels, ["pending-review-queue"]);
+    const savedAfterApproval = await stateClient.getPrState(421);
+    assert.equal(savedAfterApproval.committerAssigned, true);
+    assert.equal(savedAfterApproval.needsCommitter, false);
+    assert.equal(savedAfterApproval.queuedAt, 0);
+  });
+
+  it("does not escalate when another approver in the approvers list is already a committer", async function () {
+    const stateClient = new FakeStateClient({
+      422: {
+        reviewersAssignedForLabels: { Python: "alice" },
+        committerAssigned: false,
+      },
+    });
+    const requested: string[][] = [];
+    const pull422 = makePull({
+      number: 422,
+      labels: [{ name: "Python" }],
+      requested_reviewers: [],
+    });
+
+    await processPull(pull422, fakeReviewerConfig, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async (u) => u === "bob",
+      approvedByFn: async () => ["alice", "bob"],
+      requestPrReviewersFn: async (_pr, revs) => {
+        requested.push(revs);
+      },
+      addPrCommentFn: async () => {},
+    });
+    assert.equal(requested.length, 0);
+    const saved = await stateClient.getPrState(422);
+    assert.equal(saved.committerAssigned, true);
+    assert.equal(saved.needsCommitter, false);
+  });
+
+  it("tries eligible reviewers on lower-priority matching labels before falling back to fallbackReviewers", async function () {
+    const stateClient = new FakeStateClient({});
+    const requested: string[][] = [];
+    const pull423 = makePull({
+      number: 423,
+      labels: [{ name: "spanner" }, { name: "Java" }, { name: "ready-for-human" }],
+    });
+    const multiLabelConfig = {
+      ...fakeReviewerConfig,
+      getOrderedReviewersForLabels: () => [
+        { label: "spanner", reviewers: ["spanner-ooo"] },
+        { label: "Java", reviewers: ["java-rev"] },
+      ],
+      getFallbackReviewers: () => ["go-fallback"],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: { "spanner-ooo": 0 },
+      }),
+    };
+
+    await processPull(pull423, multiLabelConfig, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async () => false,
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr, revs) => {
+        requested.push(revs);
+      },
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(requested, [["java-rev"]]);
+    const saved = await stateClient.getPrState(423);
+    assert.deepEqual(saved.reviewersAssignedForLabels, { Java: "java-rev" });
+  });
 });
 
 export {};
