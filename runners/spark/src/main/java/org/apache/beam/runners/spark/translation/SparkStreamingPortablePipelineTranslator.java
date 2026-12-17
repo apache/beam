@@ -24,7 +24,6 @@ import static org.apache.beam.runners.fnexecution.translation.PipelineTranslator
 import static org.apache.beam.runners.fnexecution.translation.PipelineTranslatorUtils.getWindowedValueCoder;
 import static org.apache.beam.runners.fnexecution.translation.PipelineTranslatorUtils.getWindowingStrategy;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
@@ -37,7 +36,6 @@ import java.util.Set;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.runners.spark.SparkPipelineOptions;
-import org.apache.beam.runners.spark.SparkPortableStreamingPipelineOptions;
 import org.apache.beam.runners.spark.coders.CoderHelpers;
 import org.apache.beam.runners.spark.metrics.MetricsAccumulator;
 import org.apache.beam.runners.spark.stateful.SparkGroupAlsoByWindowViaWindowSet;
@@ -159,13 +157,9 @@ public final class SparkStreamingPortablePipelineTranslator
             .parallelize(CoderHelpers.toByteArrays(windowedValues, windowCoder))
             .map(CoderHelpers.fromByteFunction(windowCoder));
 
-    long watermarkSyncTimeoutMs = getWatermarkSyncTimeoutMs(context);
     final SingleEmitInputDStream<WindowedValue<byte[]>> inputDStream =
         new SingleEmitInputDStream<>(
-            context.getStreamingContext().ssc(),
-            emptyByteArrayRDD.rdd(),
-            true,
-            watermarkSyncTimeoutMs);
+            context.getStreamingContext().ssc(), emptyByteArrayRDD.rdd(), true);
 
     final JavaDStream<WindowedValue<byte[]>> stream =
         JavaDStream.fromDStream(inputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
@@ -304,8 +298,7 @@ public final class SparkStreamingPortablePipelineTranslator
   }
 
   @SuppressWarnings("unchecked")
-  @VisibleForTesting
-  static <T> void translateFlatten(
+  private static <T> void translateFlatten(
       PTransformNode transformNode,
       RunnerApi.Pipeline pipeline,
       SparkStreamingTranslationContext context) {
@@ -320,7 +313,6 @@ public final class SparkStreamingPortablePipelineTranslator
       unifiedStreams =
           JavaDStream.fromDStream(singleEmitInputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
     } else {
-      long watermarkSyncTimeoutMs = getWatermarkSyncTimeoutMs(context);
       List<JavaDStream<WindowedValue<T>>> dStreams = new ArrayList<>();
       for (String inputId : inputsMap.values()) {
         Dataset dataset = context.popDataset(inputId);
@@ -334,8 +326,7 @@ public final class SparkStreamingPortablePipelineTranslator
               new SingleEmitInputDStream<WindowedValue<T>>(
                   context.getStreamingContext().ssc(),
                   ((BoundedDataset) dataset).getRDD().rdd(),
-                  true,
-                  watermarkSyncTimeoutMs);
+                  true);
           final JavaDStream<WindowedValue<T>> dStream =
               JavaDStream.fromDStream(
                   singleEmitInputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
@@ -350,16 +341,6 @@ public final class SparkStreamingPortablePipelineTranslator
 
     context.pushDataset(
         getOutputId(transformNode), new UnboundedDataset<>(unifiedStreams, streamSources));
-  }
-
-  private static long getWatermarkSyncTimeoutMs(SparkStreamingTranslationContext context) {
-    Long timeoutMs =
-        context
-            .getSerializableOptions()
-            .get()
-            .as(SparkPortableStreamingPipelineOptions.class)
-            .getWatermarkSyncTimeoutMs();
-    return timeoutMs != null ? timeoutMs : 0L;
   }
 
   private static <T> void translateReshuffle(

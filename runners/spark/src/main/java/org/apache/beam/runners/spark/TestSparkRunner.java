@@ -22,7 +22,6 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.isOneOf;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.File;
 import java.io.IOException;
@@ -64,15 +63,10 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
 
   private static final Logger LOG = LoggerFactory.getLogger(TestSparkRunner.class);
   private final PipelineOptions options;
-  private final PipelineRunner<SparkPipelineResult> delegate;
+  private final SparkRunner delegate;
 
   private TestSparkRunner(PipelineOptions options) {
-    this(options, SparkRunner.fromOptions(options));
-  }
-
-  @VisibleForTesting
-  TestSparkRunner(PipelineOptions options, PipelineRunner<SparkPipelineResult> delegate) {
-    this.delegate = delegate;
+    this.delegate = SparkRunner.fromOptions(options);
     this.options = options;
   }
 
@@ -100,7 +94,6 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
 
     // if the pipeline was executed in streaming mode, validate aggregators.
     if (isStreaming) {
-      Throwable primaryFailure = null;
       try {
         result = delegate.run(pipeline);
         awaitWatermarksOrTimeout(testSparkOptions, result);
@@ -111,38 +104,14 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
             String.format("Finish state %s is not allowed.", finishState),
             finishState,
             isOneOf(PipelineResult.State.STOPPED, PipelineResult.State.DONE));
-      } catch (Throwable t) {
-        primaryFailure = t;
-        throw t;
       } finally {
-        try {
-          if (result != null
-              && result.getState() != PipelineResult.State.STOPPED
-              && !result.getState().isTerminal()) {
-            try {
-              result.stop();
-            } catch (Throwable stopError) {
-              if (primaryFailure != null) {
-                primaryFailure.addSuppressed(stopError);
-              }
-              LOG.warn("Failed to stop streaming pipeline result during cleanup.", stopError);
-            }
-          }
-        } finally {
-          GlobalWatermarkHolder.clear();
-        }
         try {
           if (testSparkOptions.isDeleteCheckpointDir()) {
             // cleanup checkpoint dir.
             FileUtils.deleteDirectory(new File(testSparkOptions.getCheckpointDir()));
           }
         } catch (IOException e) {
-          if (primaryFailure != null) {
-            primaryFailure.addSuppressed(e);
-            LOG.warn("Failed to clear checkpoint tmp dir during failure cleanup.", e);
-          } else {
-            throw new RuntimeException("Failed to clear checkpoint tmp dir.", e);
-          }
+          throw new RuntimeException("Failed to clear checkpoint tmp dir.", e);
         }
       }
     } else {

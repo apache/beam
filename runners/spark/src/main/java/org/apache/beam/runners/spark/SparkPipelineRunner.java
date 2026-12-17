@@ -20,7 +20,6 @@ package org.apache.beam.runners.spark;
 import static org.apache.beam.runners.fnexecution.translation.PipelineTranslatorUtils.hasUnboundedPCollections;
 import static org.apache.beam.runners.spark.SparkCommonPipelineOptions.prepareFilesToStage;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.UUID;
@@ -124,7 +123,6 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
 
     // Initialize accumulators. Only the DStream streaming path uses the metrics checkpoint.
     MetricsEnvironment.setMetricsSupported(true);
-    MetricsAccumulator.clear();
     MetricsAccumulator.init(pipelineOptions, jsc, useDStreams);
     if (useDStreams) {
       GlobalWatermarkHolder.clear();
@@ -181,7 +179,13 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
                     "Job {}: Pipeline translated successfully. Computing outputs", jobInfo.jobId());
                 context.computeOutputs();
 
-                awaitAndStopStreamingContext(jssc, timeout);
+                jssc.start();
+                try {
+                  jssc.awaitTerminationOrTimeout(timeout);
+                } catch (InterruptedException e) {
+                  LOG.warn("Streaming context interrupted, shutting down.", e);
+                }
+                jssc.stop();
                 LOG.info("Job {} finished.", jobInfo.jobId());
               });
       result = new SparkPipelineResult.PortableStreamingMode(submissionFuture, jssc);
@@ -214,38 +218,6 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
     metricsPusher.start();
 
     return result;
-  }
-
-  @VisibleForTesting
-  static void awaitAndStopStreamingContext(JavaStreamingContext jssc, long timeout) {
-    jssc.start();
-    Throwable primaryFailure = null;
-    boolean interrupted = false;
-    try {
-      jssc.awaitTerminationOrTimeout(timeout);
-    } catch (InterruptedException e) {
-      interrupted = true;
-      LOG.warn("Streaming context interrupted, shutting down.", e);
-    } catch (Throwable t) {
-      primaryFailure = t;
-      throw t;
-    } finally {
-      if (primaryFailure != null) {
-        try {
-          jssc.stop(false, false);
-        } catch (Throwable stopError) {
-          primaryFailure.addSuppressed(stopError);
-        }
-      } else if (interrupted) {
-        try {
-          jssc.stop(false, false);
-        } finally {
-          Thread.currentThread().interrupt();
-        }
-      } else {
-        jssc.stop(false);
-      }
-    }
   }
 
   /**

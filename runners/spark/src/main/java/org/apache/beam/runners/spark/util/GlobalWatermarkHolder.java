@@ -25,7 +25,6 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.Maps;
 import java.io.Serializable;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
@@ -75,14 +74,8 @@ public class GlobalWatermarkHolder {
 
   private static volatile LoadingCache<String, Map<Integer, SparkWatermarks>> watermarkCache = null;
   private static volatile long lastWatermarkedBatchTime = 0;
-  private static volatile long lastTimedOutWatermarkBatchTime = 0;
-  private static long generation = 0;
 
-  private static synchronized long currentGeneration() {
-    return generation;
-  }
-
-  public static synchronized void add(int sourceId, SparkWatermarks sparkWatermarks) {
+  public static void add(int sourceId, SparkWatermarks sparkWatermarks) {
     Queue<SparkWatermarks> timesQueue = sourceTimes.get(sourceId);
     if (timesQueue == null) {
       timesQueue = new ConcurrentLinkedQueue<>();
@@ -92,7 +85,7 @@ public class GlobalWatermarkHolder {
   }
 
   @VisibleForTesting
-  public static synchronized void addAll(Map<Integer, Queue<SparkWatermarks>> sourceTimes) {
+  public static void addAll(Map<Integer, Queue<SparkWatermarks>> sourceTimes) {
     for (Map.Entry<Integer, Queue<SparkWatermarks>> en : sourceTimes.entrySet()) {
       int sourceId = en.getKey();
       Queue<SparkWatermarks> timesQueue = en.getValue();
@@ -102,28 +95,15 @@ public class GlobalWatermarkHolder {
     }
   }
 
-  public static synchronized boolean hasWatermarks() {
-    return !sourceTimes.isEmpty() || driverNodeWatermarks != null;
-  }
-
   public static long getLastWatermarkedBatchTime() {
     return lastWatermarkedBatchTime;
-  }
-
-  public static synchronized void markWatermarkSyncTimedOut(long batchTimeMs) {
-    lastTimedOutWatermarkBatchTime = Math.max(lastTimedOutWatermarkBatchTime, batchTimeMs);
-  }
-
-  public static long getLastTimedOutWatermarkBatchTime() {
-    return lastTimedOutWatermarkBatchTime;
   }
 
   /**
    * Returns the {@link Broadcast} containing the {@link SparkWatermarks} mapped to their sources.
    */
   public static Map<Integer, SparkWatermarks> get(Long cacheInterval) {
-    Map<Integer, SparkWatermarks> localCopy = driverNodeWatermarks;
-    if (localCopy != null) {
+    if (canBypassRemoteWatermarkFetching()) {
       /*
       driverNodeWatermarks != null =>
       => advance() was called
@@ -136,28 +116,25 @@ public class GlobalWatermarkHolder {
       "canBypassWatermarkBlockFetching" by using the static driverNodeWatermarks copy.
       This allows tests to avoid the asynchronous nature of using the BlockManager directly.
       */
-      return Collections.unmodifiableMap(localCopy);
+      return getLocalWatermarkCopy();
     } else {
-      LoadingCache<String, Map<Integer, SparkWatermarks>> cache = watermarkCache;
-      if (cache == null) {
-        synchronized (GlobalWatermarkHolder.class) {
-          cache = watermarkCache;
-          if (cache == null) {
-            cache = createWatermarkCache(cacheInterval);
-            watermarkCache = cache;
-          }
-        }
+      if (watermarkCache == null) {
+        watermarkCache = createWatermarkCache(cacheInterval);
       }
       try {
-        return cache.get("SINGLETON");
+        return watermarkCache.get("SINGLETON");
       } catch (ExecutionException e) {
         throw new RuntimeException(e);
       }
     }
   }
 
-  private static LoadingCache<String, Map<Integer, SparkWatermarks>> createWatermarkCache(
-      final Long batchDuration) {
+  private static boolean canBypassRemoteWatermarkFetching() {
+    return driverNodeWatermarks != null;
+  }
+
+  private static synchronized LoadingCache<String, Map<Integer, SparkWatermarks>>
+      createWatermarkCache(final Long batchDuration) {
     return CacheBuilder.newBuilder()
         // expire watermarks every half batch duration to ensure they update in every batch.
         .expireAfterWrite(batchDuration / 2, TimeUnit.MILLISECONDS)
@@ -186,32 +163,13 @@ public class GlobalWatermarkHolder {
     driverNodeWatermarks = newWatermarks;
   }
 
+  private static Map<Integer, SparkWatermarks> getLocalWatermarkCopy() {
+    return driverNodeWatermarks;
+  }
+
   /** See {@link GlobalWatermarkHolder#advance(String)}. */
   public static void advance() {
     advance("N/A");
-  }
-
-  private static synchronized void advanceForBatch(
-      final long currentBatchTime, final long listenerGeneration) {
-    if (listenerGeneration != generation) {
-      LOG.debug(
-          "Ignoring stale batch completion event for timestamp {} "
-              + "(listener generation {}, current generation {}).",
-          currentBatchTime,
-          listenerGeneration,
-          generation);
-      return;
-    }
-    advance(Long.toString(currentBatchTime));
-    // make sure to update the last watermarked batch time AFTER the watermarks have already
-    // been updated (i.e., after the call to GlobalWatermarkHolder.advance(...))
-    // in addition, the watermark's block in the BlockManager is updated in an asynchronous manner
-    lastWatermarkedBatchTime = Math.max(lastWatermarkedBatchTime, currentBatchTime);
-    LOG.info(
-        "Batch with timestamp: {} has completed, watermarks have been updated "
-            + "(lastWatermarkedBatchTime: {}).",
-        currentBatchTime,
-        lastWatermarkedBatchTime);
   }
 
   /**
@@ -351,26 +309,13 @@ public class GlobalWatermarkHolder {
   }
 
   public static synchronized void clear() {
-    generation++;
     sourceTimes.clear();
     lastWatermarkedBatchTime = 0;
-    lastTimedOutWatermarkBatchTime = 0;
     writeLocalWatermarkCopy(null);
-    LoadingCache<String, Map<Integer, SparkWatermarks>> cache = watermarkCache;
-    watermarkCache = null;
-    if (cache != null) {
-      cache.invalidateAll();
-    }
     final SparkEnv sparkEnv = SparkEnv.get();
     if (sparkEnv != null) {
       final BlockManager blockManager = sparkEnv.blockManager();
-      if (blockManager != null) {
-        try {
-          blockManager.removeBlock(WATERMARKS_BLOCK_ID, true);
-        } catch (Exception e) {
-          LOG.warn("Failed to remove watermark block during clear.", e);
-        }
-      }
+      blockManager.removeBlock(WATERMARKS_BLOCK_ID, true);
     }
   }
 
@@ -418,20 +363,32 @@ public class GlobalWatermarkHolder {
 
   /** Advance the WMs onBatchCompleted event. */
   public static class WatermarkAdvancingStreamingListener extends JavaStreamingListener {
-    private final long listenerGeneration;
-
-    public WatermarkAdvancingStreamingListener() {
-      this.listenerGeneration = currentGeneration();
-    }
+    private static final Logger LOG =
+        LoggerFactory.getLogger(WatermarkAdvancingStreamingListener.class);
 
     private long timeOf(JavaBatchInfo info) {
       return info.batchTime().milliseconds();
     }
 
+    private long laterOf(long t1, long t2) {
+      return Math.max(t1, t2);
+    }
+
     @Override
     public void onBatchCompleted(JavaStreamingListenerBatchCompleted batchCompleted) {
+
       final long currentBatchTime = timeOf(batchCompleted.batchInfo());
-      GlobalWatermarkHolder.advanceForBatch(currentBatchTime, listenerGeneration);
+
+      GlobalWatermarkHolder.advance(Long.toString(currentBatchTime));
+
+      // make sure to update the last watermarked batch time AFTER the watermarks have already
+      // been updated (i.e., after the call to GlobalWatermarkHolder.advance(...))
+      // in addition, the watermark's block in the BlockManager is updated in an asynchronous manner
+      lastWatermarkedBatchTime = laterOf(lastWatermarkedBatchTime, currentBatchTime);
+
+      LOG.info(
+          "Batch with timestamp: {} has completed, watermarks have been updated.",
+          lastWatermarkedBatchTime);
     }
   }
 }
