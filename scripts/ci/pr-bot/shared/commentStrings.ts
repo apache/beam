@@ -17,7 +17,7 @@
  */
 
 import { Label } from "./githubUtils";
-const { NO_MATCHING_LABEL } = require("./constants");
+const { NO_MATCHING_LABEL, MANUAL_REVIEW_COMMAND } = require("./constants");
 
 export interface AssignReviewerOptions {
   labels?: (string | Label)[];
@@ -219,7 +219,7 @@ export function externalCommandNotAllowed(
     );
   }
 
-  if (command === "r: @username") {
+  if (command === MANUAL_REVIEW_COMMAND) {
     if (reviewers.length > 0) {
       return (
         `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
