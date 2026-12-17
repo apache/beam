@@ -48,6 +48,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 /**
  * Calcite's statement preparation, extended to return a {@code CALL} statement's output rows as a
  * JDBC result set. Calcite runs {@code CALL} like any other DDL statement, which returns no rows.
+ *
+ * <p>Like other DDL, the procedure runs when the statement is prepared, so executing a prepared
+ * {@code CALL} again returns the rows from that one run.
  */
 class BeamCalcitePrepare extends CalcitePrepareImpl {
 

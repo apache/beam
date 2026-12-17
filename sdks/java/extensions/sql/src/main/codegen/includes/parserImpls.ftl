@@ -914,7 +914,7 @@ Schema.FieldType SimpleType() :
 }
 
 /**
- * CALL ( catalog_name '.' )? ( namespace '.' )? procedure_name
+ * CALL ( ( catalog_name '.' )? namespace '.' )? procedure_name
  *   '(' ( arg ( ',' arg )* )? ')'
  *
  * where arg := ( param_name '=>' )? value, and a value is a literal or an

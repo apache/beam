@@ -64,8 +64,8 @@ import org.joda.time.Instant;
  * A {@code CALL} statement invoking a stored {@link Procedure}:
  *
  * <pre>{@code
- * CALL [catalog_name.][namespace.]procedure_name(arg1, arg2, ...)
- * CALL [catalog_name.][namespace.]procedure_name(param2 => arg2, param1 => arg1, ...)
+ * CALL [[catalog_name.]namespace.]procedure_name(arg1, arg2, ...)
+ * CALL [[catalog_name.]namespace.]procedure_name(param2 => arg2, param1 => arg1, ...)
  * }</pre>
  *
  * <p>Arguments are passed either by position or by name, and procedure names resolve
@@ -124,7 +124,7 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
 
   /** Runs the procedure and returns its output schema and rows. */
   public Pair<Schema, List<Row>> call(CalcitePrepare.Context context) {
-    // [catalog_name.][namespace.]procedure_name
+    // [[catalog_name.]namespace.]procedure_name
     List<String> path = procedureName.names;
     if (path.size() > 3) {
       throw invalidProcedureNameException();
@@ -150,8 +150,16 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
                   catalog.type())));
     }
 
-    List<Row> rows =
-        procedure.execute(bindArguments(procedure), catalogManagerSchema.pipelineOptions());
+    // Use Beam's class loader, as queries over JDBC do (see BeamEnumerableConverter#toEnumerable),
+    // so the pipeline options, and any pipeline the procedure runs, can find Beam's classes.
+    ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
+    List<Row> rows;
+    try {
+      Thread.currentThread().setContextClassLoader(SqlCallProcedure.class.getClassLoader());
+      rows = procedure.execute(bindArguments(procedure), catalogManagerSchema.pipelineOptions());
+    } finally {
+      Thread.currentThread().setContextClassLoader(originalClassLoader);
+    }
     Schema outputSchema = procedure.outputSchema();
     for (Row row : rows) {
       checkState(
@@ -340,9 +348,18 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
           FieldType valueType = checkStateNotNull(type.getMapValueType());
           Map<@Nullable Object, @Nullable Object> map = new LinkedHashMap<>();
           for (int i = 0; i < entries.size(); i += 2) {
+            int size = map.size();
             map.put(
                 convertElement(procName, argName, keyType, entries.get(i)),
                 convertElement(procName, argName, valueType, entries.get(i + 1)));
+            if (map.size() == size) {
+              throw SqlUtil.newContextException(
+                  entries.get(i).getParserPosition(),
+                  RESOURCE.internal(
+                      String.format(
+                          "Argument '%s' of procedure '%s' has a duplicate MAP key %s.",
+                          argName, procName, entries.get(i))));
+            }
           }
           return map;
         }
@@ -366,7 +383,12 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
           return Row.withSchema(rowSchema).addValues(fieldValues).build();
         }
       default:
-        return convertLiteral(procName, argName, type, node);
+        // A string literal that continues on the next line parses as a chain of literals.
+        return convertLiteral(
+            procName,
+            argName,
+            type,
+            node.getKind() == SqlKind.LITERAL_CHAIN ? SqlLiteral.unchain(node) : node);
     }
   }
 
@@ -425,14 +447,17 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
         case INT64:
           return exactNumeric(procName, argName, type, literal).longValueExact();
         case FLOAT:
-          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
-          return literal.getValueAs(BigDecimal.class).floatValue();
+          {
+            BigDecimal value = numeric(procName, argName, type, literal);
+            return inRange(value.floatValue(), value);
+          }
         case DOUBLE:
-          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
-          return literal.getValueAs(BigDecimal.class).doubleValue();
+          {
+            BigDecimal value = numeric(procName, argName, type, literal);
+            return inRange(value.doubleValue(), value);
+          }
         case DECIMAL:
-          checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
-          return literal.getValueAs(BigDecimal.class);
+          return numeric(procName, argName, type, literal);
         case DATETIME:
           return new Instant(
               dateTimeLiteral(procName, argName, type, literal, SqlTypeName.TIMESTAMP)
@@ -460,7 +485,7 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
             String.format(
                 "Parameter '%s' of procedure '%s' has type %s, which is not yet supported "
                     + "for CALL arguments.",
-                argName, procName, type.getTypeName())));
+                argName, procName, type.withNullable(true))));
   }
 
   /**
@@ -486,6 +511,20 @@ public class SqlCallProcedure extends SqlCall implements BeamSqlParser.Executabl
         literal,
         literal instanceof SqlNumericLiteral && ((SqlNumericLiteral) literal).isExact());
     return literal.getValueAs(BigDecimal.class);
+  }
+
+  private BigDecimal numeric(String procName, String argName, FieldType type, SqlLiteral literal) {
+    checkLiteralType(procName, argName, type, literal, literal instanceof SqlNumericLiteral);
+    return literal.getValueAs(BigDecimal.class);
+  }
+
+  /** Returns the float or double, unless the value overflowed or underflowed to zero. */
+  private static <T extends Number> T inRange(T number, BigDecimal value) {
+    double converted = number.doubleValue();
+    if (Double.isInfinite(converted) || (converted == 0 && value.signum() != 0)) {
+      throw new ArithmeticException(value + " is out of range"); // reported as a type mismatch
+    }
+    return number;
   }
 
   private void checkLiteralType(

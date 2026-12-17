@@ -100,7 +100,8 @@ public class SqlCallProcedureTest {
   @Test
   public void testCallProcedure_positionalArgs() {
     useTestCatalog();
-    env.executeDdl("CALL test_proc('db.tbl', 12345, true, 0.75, 'hello')");
+    // A string literal can continue on the next line.
+    env.executeDdl("CALL test_proc('db.tbl', 12345, true, 0.75, 'hel'\n'lo')");
 
     assertEquals(1, TestProcedure.executeCount.get());
     assertEquals(
@@ -253,7 +254,8 @@ public class SqlCallProcedureTest {
                 Instant.parse("2026-10-23T01:02:03.456Z"),
                 ImmutableList.of("a", "b"),
                 ImmutableMap.of("x", 1L, "y", 2L),
-                Row.withSchema(TypesProcedure.POINT).addValues(1.5, -2.5).build())
+                Row.withSchema(TypesProcedure.POINT).addValues(1.5, -2.5).build(),
+                null)
             .build(),
         TypesProcedure.lastArgs.get());
   }
@@ -279,8 +281,21 @@ public class SqlCallProcedureTest {
                 "props => MAP['x', 'one']",
                 "Argument 'props' of procedure 'types_proc' expects type BIGINT")
             .put(
+                "props => MAP['x', 1, 'x', 2]",
+                "Argument 'props' of procedure 'types_proc' has a duplicate MAP key 'x'")
+            .put(
                 "point => ROW(1.5)",
                 "Argument 'point' of procedure 'types_proc' expects a row with 2 fields, but got 1")
+            .put(
+                "point => ROW(1e400, 0)",
+                "Argument 'point' of procedure 'types_proc' expects type DOUBLE")
+            .put(
+                "point => ROW(1e-400, 0)",
+                "Argument 'point' of procedure 'types_proc' expects type DOUBLE")
+            .put(
+                "time => TIME '01:02:03'",
+                "Parameter 'time' of procedure 'types_proc' has type "
+                    + "LOGICAL_TYPE<beam:logical_type:time:v1>, which is not yet supported")
             .build();
     for (Map.Entry<String, String> error : errorsByArg.entrySet()) {
       CalciteContextException e =
@@ -453,14 +468,21 @@ public class SqlCallProcedureTest {
 
   @Test
   public void testCallProcedure_getsSetOptionsOverJdbc() throws Exception {
+    ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
     try (Connection connection = DriverManager.getConnection(JdbcDriver.CONNECT_STRING_PREFIX);
         Statement statement = connection.createStatement()) {
       statement.execute("CREATE CATALOG test_cat TYPE '" + TEST_CATALOG_TYPE + "'");
       statement.execute("SET jobName = 'call-from-set'");
+      // A JDBC client can call the driver from a thread with its own context class loader.
+      Thread.currentThread().setContextClassLoader(new ClassLoader(null) {});
       statement.execute("CALL test_cat.system.test_proc('db.tbl', 1)");
+    } finally {
+      Thread.currentThread().setContextClassLoader(originalClassLoader);
     }
 
     assertEquals("call-from-set", TestProcedure.lastOptions.get().getJobName());
+    // Like a query, the procedure runs with Beam's class loader.
+    assertEquals(SqlCallProcedure.class.getClassLoader(), TestProcedure.lastClassLoader.get());
   }
 
   @Test
@@ -600,11 +622,14 @@ public class SqlCallProcedureTest {
     private static final AtomicReference<@Nullable Row> lastArgs = new AtomicReference<>();
     private static final AtomicReference<@Nullable PipelineOptions> lastOptions =
         new AtomicReference<>();
+    private static final AtomicReference<@Nullable ClassLoader> lastClassLoader =
+        new AtomicReference<>();
     private static final AtomicInteger executeCount = new AtomicInteger();
 
     static void reset() {
       lastArgs.set(null);
       lastOptions.set(null);
+      lastClassLoader.set(null);
       executeCount.set(0);
     }
 
@@ -622,6 +647,7 @@ public class SqlCallProcedureTest {
     public List<Row> execute(Row args, PipelineOptions options) {
       lastArgs.set(args);
       lastOptions.set(options);
+      lastClassLoader.set(Thread.currentThread().getContextClassLoader());
       executeCount.incrementAndGet();
       return ImmutableList.of();
     }
@@ -638,6 +664,7 @@ public class SqlCallProcedureTest {
             .addArrayField("tags", FieldType.STRING)
             .addMapField("props", FieldType.STRING, FieldType.INT64)
             .addRowField("point", POINT)
+            .addNullableLogicalTypeField("time", SqlTypes.TIME) // not supported yet
             .build();
 
     private static final AtomicReference<@Nullable Row> lastArgs = new AtomicReference<>();

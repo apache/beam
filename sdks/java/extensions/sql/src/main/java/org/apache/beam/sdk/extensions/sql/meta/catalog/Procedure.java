@@ -27,8 +27,8 @@ import org.apache.beam.sdk.values.Row;
  * A stored procedure that can be invoked with the SQL {@code CALL} statement:
  *
  * <pre>{@code
- * CALL [catalog_name.][namespace.]procedure_name(arg1, arg2, ...);
- * CALL [catalog_name.][namespace.]procedure_name(param2 => arg2, param1 => arg1, ...);
+ * CALL [[catalog_name.]namespace.]procedure_name(arg1, arg2, ...);
+ * CALL [[catalog_name.]namespace.]procedure_name(param2 => arg2, param1 => arg1, ...);
  * }</pre>
  *
  * <p>Procedures are provided by a {@link Catalog} via {@link Catalog#loadProcedure}. Arguments may
