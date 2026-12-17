@@ -39,48 +39,6 @@ const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
 // an alphanumeric GitHub username prefix (avoiding false positives like `error: @foo`).
 const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{])r:[ \t]*@[a-z0-9]/;
 
-// Strips Markdown blockquotes (`> ...`) and fenced code blocks (``` or ~~~)
-// line-by-line so quoted replies or code snippets mentioning bot commands
-// (e.g., `R: @username`) are not treated as live commands.
-function stripQuotedAndFencedLines(text: string): string {
-  const keptLines: string[] = [];
-  let activeFenceChar = "";
-  let activeFenceLen = 0;
-
-  for (const line of (text || "").split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    if (!activeFenceChar) {
-      if (trimmed.startsWith(">")) {
-        continue;
-      }
-      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
-      if (fenceMatch) {
-        const fence = fenceMatch[1];
-        const infoString = fenceMatch[2];
-        // CommonMark: backtick fence info strings cannot contain backticks
-        // (so inline literals like ```foo``` do not open a fenced block).
-        if (fence[0] !== "`" || !infoString.includes("`")) {
-          activeFenceChar = fence[0];
-          activeFenceLen = fence.length;
-          continue;
-        }
-      }
-      keptLines.push(line);
-    } else {
-      const closingFence = trimmed.match(/^(`{3,}|~{3,})\s*$/);
-      if (
-        closingFence &&
-        closingFence[1][0] === activeFenceChar &&
-        closingFence[1].length >= activeFenceLen
-      ) {
-        activeFenceChar = "";
-        activeFenceLen = 0;
-      }
-    }
-  }
-  return keptLines.join("\n");
-}
-
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
   isCommitterFn?: (username: string) => Promise<boolean>;
@@ -157,7 +115,7 @@ export async function processCommand(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
-  commentText = stripQuotedAndFencedLines(commentText).toLowerCase();
+  commentText = (commentText || "").toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
   const assignedByLower = new Map<string, string>();

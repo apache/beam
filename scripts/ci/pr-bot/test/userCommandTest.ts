@@ -140,15 +140,14 @@ describe("userCommand authorization", function () {
     assert.equal((comments[0].match(/`alice`/gi) || []).length, 1);
   });
 
-  it("ignores non-command prose, quoted mentions, bare r: @, fenced code blocks, cross-line r:, and Markdown blockquotes", async function () {
+  it("ignores non-command prose, quoted mentions, bare r: @, and cross-line r:", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
-    let waitedOnAuthor = false;
 
     const proseProcessed = await processCommand(
       makePayload(210, "external-author"),
       "external-author",
-      'Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username; do not write "R: @alice" or \'R: @bob\'\nR:\n@alice\n```inline_literal```\n> ```\n> partial quoted fence\n\n```\nR: @alice\nstop reviewer notifications\n````\n~~~\nR: @bob\n~~~~',
+      'Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username; do not write "R: @alice" or \'R: @bob\'\nR:\n@alice',
       stateClient,
       fakeReviewerConfig,
       {
@@ -160,26 +159,6 @@ describe("userCommand authorization", function () {
     );
     assert.equal(proseProcessed, false);
     assert.deepEqual(comments, []);
-
-    const quoteProcessed = await processCommand(
-      makePayload(210, "external-author"),
-      "external-author",
-      "> Assigning reviewers:\n> R: @alice for label Python.\n\nwaiting on author",
-      stateClient,
-      fakeReviewerConfig,
-      {
-        isAuthorizedActorFn: async () => false,
-        addPrCommentFn: async (_pr, body) => {
-          comments.push(body);
-        },
-        nextActionAuthorFn: async () => {
-          waitedOnAuthor = true;
-        },
-      }
-    );
-    assert.equal(quoteProcessed, true);
-    assert.deepEqual(comments, []);
-    assert.equal(waitedOnAuthor, true);
   });
 
   it("rejects assign set of reviewers and stop reviewer notifications from non-committers", async function () {
