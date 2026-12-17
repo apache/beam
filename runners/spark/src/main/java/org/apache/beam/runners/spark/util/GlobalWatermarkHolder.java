@@ -187,6 +187,9 @@ public class GlobalWatermarkHolder {
   }
 
   private static synchronized long advanceForBatch(final long currentBatchTime) {
+    if (sourceTimes.isEmpty()) {
+      return lastWatermarkedBatchTime;
+    }
     advance(Long.toString(currentBatchTime));
     // make sure to update the last watermarked batch time AFTER the watermarks have already
     // been updated (i.e., after the call to GlobalWatermarkHolder.advance(...))

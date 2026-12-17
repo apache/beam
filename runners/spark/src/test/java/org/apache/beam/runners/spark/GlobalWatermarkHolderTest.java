@@ -297,5 +297,10 @@ public class GlobalWatermarkHolderTest {
     assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), equalTo(0L));
     assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
     assertThat(GlobalWatermarkHolder.get(0L).isEmpty(), equalTo(true));
+
+    // A trailing async batch-completed event after clear() must not repopulate
+    // lastWatermarkedBatchTime when no watermarks are registered.
+    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(0L));
   }
 }

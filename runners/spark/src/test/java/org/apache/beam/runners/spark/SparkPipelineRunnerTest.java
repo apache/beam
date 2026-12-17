@@ -24,14 +24,14 @@ import static org.junit.Assert.assertThrows;
 
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
+import org.apache.beam.runners.spark.metrics.MetricsAccumulator;
 import org.apache.beam.runners.spark.util.GlobalWatermarkHolder;
-import org.apache.beam.runners.spark.util.GlobalWatermarkHolder.SparkWatermarks;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
-import org.joda.time.Instant;
+import org.junit.After;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
@@ -48,6 +48,11 @@ public class SparkPipelineRunnerTest {
   @Rule public ClearWatermarksRule clearWatermarksRule = new ClearWatermarksRule();
 
   @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+  @After
+  public void tearDown() {
+    MetricsAccumulator.clear();
+  }
 
   private SparkPortableStreamingPipelineOptions createStreamingOptions(String checkpointDir) {
     SparkPortableStreamingPipelineOptions options =
@@ -91,22 +96,33 @@ public class SparkPipelineRunnerTest {
   @Test
   public void testDStreamRunFailureClearsWatermarksAndPreservesProvidedSparkContext()
       throws Exception {
-    GlobalWatermarkHolder.add(
-        1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+    Pipeline impulsePipeline = Pipeline.create();
+    impulsePipeline.apply(Impulse.create());
+    RunnerApi.Pipeline baseProto = PipelineTranslation.toProto(impulsePipeline);
+    String impulseOutputId =
+        baseProto.getComponents().getPcollectionsMap().keySet().iterator().next();
+    RunnerApi.PCollection impulsePColl =
+        baseProto.getComponents().getPcollectionsOrThrow(impulseOutputId);
 
-    RunnerApi.Pipeline invalidPipeline =
-        RunnerApi.Pipeline.newBuilder()
-            .addRootTransformIds("unknown")
-            .setComponents(
-                RunnerApi.Components.newBuilder()
-                    .putTransforms(
-                        "unknown",
-                        RunnerApi.PTransform.newBuilder()
-                            .setSpec(
-                                RunnerApi.FunctionSpec.newBuilder()
-                                    .setUrn("beam:transform:unknown_test_urn:v1"))
-                            .build()))
-            .build();
+    // Append an unknown runner transform consuming Impulse's output and producing an output
+    // PCollection so GreedyPipelineFuser preserves it after Impulse, ensuring translateImpulse
+    // registers a watermark AFTER the pre-run GlobalWatermarkHolder.clear() and BEFORE translation
+    // fails, exercising the post-run finally cleanup.
+    RunnerApi.Pipeline.Builder invalidBuilder = baseProto.toBuilder();
+    invalidBuilder.addRootTransformIds("unknown");
+    invalidBuilder
+        .getComponentsBuilder()
+        .putPcollections("unknown-out", impulsePColl)
+        .putTransforms(
+            "unknown",
+            RunnerApi.PTransform.newBuilder()
+                .setSpec(
+                    RunnerApi.FunctionSpec.newBuilder()
+                        .setUrn("beam:transform:unknown_test_urn:v1"))
+                .putInputs("in", impulseOutputId)
+                .putOutputs("out", "unknown-out")
+                .build());
+    RunnerApi.Pipeline invalidPipeline = invalidBuilder.build();
 
     SparkPortableStreamingPipelineOptions options =
         createStreamingOptions(temporaryFolder.newFolder("cp-fail").getAbsolutePath());
