@@ -112,7 +112,7 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
         waitForEmittedBatch(validTime);
         pendingWatermarkSync = false;
       }
-      if (isContextStopped()) {
+      if (stopped || isContextStopped()) {
         return Option.empty();
       }
       return Option.apply(this.emptyRDD());

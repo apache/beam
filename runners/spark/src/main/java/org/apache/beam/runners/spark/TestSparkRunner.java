@@ -105,16 +105,19 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
             finishState,
             isOneOf(PipelineResult.State.STOPPED, PipelineResult.State.DONE));
       } finally {
-        if (result != null
-            && result.getState() != PipelineResult.State.STOPPED
-            && !result.getState().isTerminal()) {
-          try {
-            result.stop();
-          } catch (Exception e) {
-            LOG.warn("Failed to stop streaming pipeline result during cleanup.", e);
+        try {
+          if (result != null
+              && result.getState() != PipelineResult.State.STOPPED
+              && !result.getState().isTerminal()) {
+            try {
+              result.stop();
+            } catch (Exception e) {
+              LOG.warn("Failed to stop streaming pipeline result during cleanup.", e);
+            }
           }
+        } finally {
+          GlobalWatermarkHolder.clear();
         }
-        GlobalWatermarkHolder.clear();
         try {
           if (testSparkOptions.isDeleteCheckpointDir()) {
             // cleanup checkpoint dir.

@@ -212,14 +212,18 @@ public class SingleEmitInputDStreamTest implements Serializable {
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(
-        "compute(T2) should block while lastWatermarkedBatchTime < T1",
-        finished.await(150, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(
+          "compute(T2) should block while lastWatermarkedBatchTime < T1",
+          finished.await(150, TimeUnit.MILLISECONDS));
 
-    completeBatch(1000L);
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      completeBatch(1000L);
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
 
     List<String> secondCollect =
         JavaRDD.fromRDD(secondRef.get().get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect();
@@ -311,12 +315,16 @@ public class SingleEmitInputDStreamTest implements Serializable {
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
 
-    worker.interrupt();
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      worker.interrupt();
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
     assertThat(wasInterrupted.get(), is(true));
   }
 
@@ -391,12 +399,16 @@ public class SingleEmitInputDStreamTest implements Serializable {
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
 
-    completeBatch(1000L);
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      completeBatch(1000L);
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
     assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
   }
 
@@ -414,20 +426,26 @@ public class SingleEmitInputDStreamTest implements Serializable {
     stoppableDStream.compute(new Time(1000L));
     CountDownLatch started = new CountDownLatch(1);
     CountDownLatch finished = new CountDownLatch(1);
+    AtomicReference<Option<RDD<String>>> resultRef = new AtomicReference<>();
     Thread worker =
         new Thread(
             () -> {
               started.countDown();
-              stoppableDStream.compute(new Time(2000L));
+              resultRef.set(stoppableDStream.compute(new Time(2000L)));
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
 
-    stoppableDStream.stop();
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      stoppableDStream.stop();
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
+    assertTrue(resultRef.get().isEmpty());
   }
 
   @Test
@@ -454,14 +472,18 @@ public class SingleEmitInputDStreamTest implements Serializable {
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
 
-    // Stopping the underlying SparkContext without calling dstream.stop() must unblock the wait
-    // and return Option.empty() instead of calling emptyRDD() on a stopped SparkContext.
-    jsc.stop();
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      // Stopping the underlying SparkContext without calling dstream.stop() must unblock the wait
+      // and return Option.empty() instead of calling emptyRDD() on a stopped SparkContext.
+      jsc.stop();
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
     assertTrue(resultRef.get().isEmpty());
   }
 

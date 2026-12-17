@@ -182,12 +182,25 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
                 context.computeOutputs();
 
                 jssc.start();
+                Throwable primaryFailure = null;
                 try {
                   jssc.awaitTerminationOrTimeout(timeout);
                 } catch (InterruptedException e) {
                   LOG.warn("Streaming context interrupted, shutting down.", e);
+                } catch (RuntimeException | Error t) {
+                  primaryFailure = t;
+                  throw t;
+                } finally {
+                  if (primaryFailure != null) {
+                    try {
+                      jssc.stop();
+                    } catch (RuntimeException | Error stopError) {
+                      primaryFailure.addSuppressed(stopError);
+                    }
+                  } else {
+                    jssc.stop();
+                  }
                 }
-                jssc.stop();
                 LOG.info("Job {} finished.", jobInfo.jobId());
               });
       result = new SparkPipelineResult.PortableStreamingMode(submissionFuture, jssc);

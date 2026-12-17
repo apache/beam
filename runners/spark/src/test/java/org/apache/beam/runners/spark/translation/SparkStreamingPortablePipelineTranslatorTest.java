@@ -143,17 +143,21 @@ public class SparkStreamingPortablePipelineTranslatorTest {
               finished.countDown();
             });
     worker.start();
-    assertTrue(started.await(5, TimeUnit.SECONDS));
-    assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
+    try {
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
 
-    JavaBatchInfo batchInfo = mock(JavaBatchInfo.class);
-    when(batchInfo.batchTime()).thenReturn(new Time(1000L));
-    JavaStreamingListenerBatchCompleted event = mock(JavaStreamingListenerBatchCompleted.class);
-    when(event.batchInfo()).thenReturn(batchInfo);
-    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+      JavaBatchInfo batchInfo = mock(JavaBatchInfo.class);
+      when(batchInfo.batchTime()).thenReturn(new Time(1000L));
+      JavaStreamingListenerBatchCompleted event = mock(JavaStreamingListenerBatchCompleted.class);
+      when(event.batchInfo()).thenReturn(batchInfo);
+      new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
 
-    assertTrue(finished.await(5, TimeUnit.SECONDS));
-    worker.join(5000);
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+    } finally {
+      worker.interrupt();
+      worker.join(5000);
+    }
   }
 
   @Test
