@@ -28,7 +28,7 @@ on:
     paths: ['sdks/python/**', 'model/**', 'release/**']
   pull_request:
     branches: ['master', 'release-*']
-    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml']
+    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
