@@ -392,6 +392,15 @@ export async function retryFailedPreCommitRuns(
         deferredRetry = true;
         break;
       }
+      const isAlreadyRunning =
+        (status === 403 || status === 422) &&
+        (errMessage.includes("already running") ||
+          errMessage.includes("in progress") ||
+          errMessage.includes("already queued"));
+      if (isAlreadyRunning) {
+        deferredRetry = true;
+        continue;
+      }
       if (
         (status === 403 && !isRateLimit403) ||
         status === 404 ||
