@@ -227,7 +227,8 @@ public class BigQueryHelpers {
         this.started = false;
         executeJob.apply(currentJobId);
       } catch (RuntimeException e) {
-        if (Thread.currentThread().isInterrupted()) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
           throw e;
         }
         LOG.warn("Job {} failed.", currentJobId.getJobId(), e);
@@ -374,7 +375,8 @@ public class BigQueryHelpers {
         // or can be used to generate a retry job.
         LOG.info("job {} is failed. Checking the next job id", jobId);
       } catch (RuntimeException e) {
-        if (Thread.currentThread().isInterrupted()) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
           throw e;
         }
         LOG.info("caught exception while querying job {}", jobId);

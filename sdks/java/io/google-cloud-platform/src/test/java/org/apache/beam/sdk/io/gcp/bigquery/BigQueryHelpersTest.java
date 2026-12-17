@@ -648,14 +648,11 @@ public class BigQueryHelpersTest {
       fail("Expected RuntimeException to propagate when thread is interrupted");
     } catch (RuntimeException e) {
       assertEquals("simulated failure", e.getMessage());
+    } finally {
+      // Clear interrupt flag for subsequent tests, even if assertions above fail.
+      boolean wasInterrupted = Thread.interrupted();
+      assertTrue("Thread interrupt flag should be preserved", wasInterrupted);
     }
-
-    // The interrupt flag must still be set after the call.
-    assertTrue(
-        "Thread interrupt flag should be preserved",
-        Thread.currentThread().isInterrupted());
-    // Clear interrupt flag for subsequent tests.
-    Thread.interrupted();
 
     // executeJob should have been called exactly once.
     assertEquals(1, executeCallCount.get());
@@ -682,16 +679,48 @@ public class BigQueryHelpersTest {
       fail("Expected RuntimeException to propagate when thread is interrupted");
     } catch (RuntimeException e) {
       assertEquals("simulated lookup failure", e.getMessage());
+    } finally {
+      // Clear interrupt flag for subsequent tests, even if assertions above fail.
+      boolean wasInterrupted = Thread.interrupted();
+      assertTrue("Thread interrupt flag should be preserved", wasInterrupted);
     }
-
-    // The interrupt flag must still be set after the call.
-    assertTrue(
-        "Thread interrupt flag should be preserved",
-        Thread.currentThread().isInterrupted());
-    // Clear interrupt flag for subsequent tests.
-    Thread.interrupted();
 
     // lookupJob should have been called exactly once; the interrupt prevented retry.
     assertEquals(1, lookupCallCount.get());
+  }
+
+  @Test
+  public void testPendingJobRunJobPropagatesInterruptedExceptionCause() throws Exception {
+    // Verify that runJob() re-throws when the RuntimeException wraps an InterruptedException,
+    // even if the thread's interrupt flag has been cleared by the time it reaches the catch block.
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    PendingJob pendingJob =
+        new PendingJob(
+            retryId -> {
+              throw new RuntimeException(new InterruptedException("simulated interrupt"));
+            },
+            retryId -> null,
+            retryId -> {
+              lookupCallCount.incrementAndGet();
+              return null;
+            },
+            10,
+            "INTERRUPT_CAUSE_TEST");
+
+    try {
+      pendingJob.runJob();
+      fail("Expected RuntimeException wrapping InterruptedException to propagate");
+    } catch (RuntimeException e) {
+      assertTrue(
+          "Cause should be InterruptedException",
+          e.getCause() instanceof InterruptedException);
+    } finally {
+      Thread.interrupted();
+    }
+
+    // lookupJob should NOT have been called because the InterruptedException cause
+    // short-circuited retry.
+    assertEquals(0, lookupCallCount.get());
   }
 }
