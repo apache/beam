@@ -537,7 +537,7 @@ export async function processPull(
     }
     if (deferredRetry) {
       console.log(
-        `PR ${pull.number}: transient error while checking/retrying PreCommit runs; deferring failing-checks notice`
+        `PR ${pull.number}: PreCommit runs are still active or encountered a transient retry error; deferring failing-checks notice`
       );
       return;
     }

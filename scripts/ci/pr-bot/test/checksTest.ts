@@ -149,6 +149,33 @@ describe("checks", function () {
 
     const status = await getChecksStatus("apache", "beam", "sha3", mockClient);
     assert.deepEqual(status, { completed: false, succeeded: false });
+
+    // A stale in_progress run with a lower ID must not mask a newer completed passing run.
+    const staleInProgressClient = {
+      rest: { checks: { listForRef: "listForRef" } },
+      paginate: async () => [
+        {
+          id: 20,
+          name: "PreCommit Go",
+          status: "in_progress",
+          conclusion: null,
+          started_at: "2026-12-03T10:00:00Z",
+          completed_at: null,
+        },
+        {
+          id: 21,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-12-03T10:05:00Z",
+          completed_at: "2026-12-03T10:15:00Z",
+        },
+      ],
+    };
+    assert.deepEqual(
+      await getChecksStatus("apache", "beam", "sha3b", staleInProgressClient),
+      { completed: true, succeeded: true }
+    );
   });
 
   it("excludes meta, gemini, and non-precommit checks while keeping deterministic checks", function () {
