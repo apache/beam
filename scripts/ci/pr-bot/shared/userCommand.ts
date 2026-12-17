@@ -71,7 +71,10 @@ export async function processCommand(
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
   commentText = (commentText || "")
     .replace(/^\s*>.*$/gm, "")
-    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*\r?$/gm, "")
+    .replace(
+      /^[ \t]*(?:(`{3,})[^`\n]*\n[\s\S]*?^[ \t]*\1`*|(~{3,})(?!~)[^\n]*\n[\s\S]*?^[ \t]*\2~*)[ \t]*\r?$/gm,
+      ""
+    )
     .toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
