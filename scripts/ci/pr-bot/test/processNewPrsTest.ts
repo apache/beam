@@ -181,7 +181,6 @@ describe("processNewPrs gating", function () {
     const deps = {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
@@ -225,7 +224,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -250,7 +248,6 @@ describe("processNewPrs gating", function () {
     const deps = {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => automatedReviewExists,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
@@ -287,73 +284,6 @@ describe("processNewPrs gating", function () {
     );
   });
 
-  it("auto-retries failed PreCommit runs once before posting failing-checks comment", async function () {
-    const stateClient = new FakeStateClient({});
-    const comments: string[] = [];
-    const requested: string[][] = [];
-    let retryCalls = 0;
-    const pull = makePull({ number: 304 });
-
-    const deps = {
-      nowMs: NOW,
-      getChecksStatusFn: async () => ({ completed: true, succeeded: false }),
-      retryFailedPreCommitRunsFn: async (
-        _o: string,
-        _r: string,
-        sha: string,
-        prState: any
-      ) => {
-        retryCalls += 1;
-        const key = `${sha}:777`;
-        if (!prState.autoRetriedRuns[key]) {
-          prState.autoRetriedRuns[key] = 1;
-          return { retriedRunIds: [777] };
-        }
-        return { retriedRunIds: [] };
-      },
-      hasAutomatedReviewFn: async () => false,
-      addPrCommentFn: async (_pr: number, body: string) => {
-        comments.push(body);
-      },
-      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
-        requested.push(reviewers);
-      },
-      nextActionReviewersFn: async () => {},
-    };
-
-    // First failure -> triggers retry and suppresses failing-checks comment.
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
-    assert.equal(retryCalls, 1);
-    assert.deepEqual(comments, []);
-    assert.deepEqual(requested, []);
-
-    // Second failure -> retry budget exhausted, posts failing-checks notice.
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
-    assert.equal(retryCalls, 2);
-    assert.equal(comments.length, 1);
-    assert(comments[0].includes("Checks are failing"));
-    assert.deepEqual(requested, []);
-
-    // Transient retry error (deferredRetry: true) must NOT post failing-checks notice.
-    const deferredState = new FakeStateClient({});
-    const deferredComments: string[] = [];
-    await processPull(makePull({ number: 308 }), fakeReviewerConfig, deferredState, {
-      ...deps,
-      retryFailedPreCommitRunsFn: async () => ({
-        retriedRunIds: [],
-        deferredRetry: true,
-      }),
-      addPrCommentFn: async (_pr: number, body: string) => {
-        deferredComments.push(body);
-      },
-    });
-    assert.deepEqual(deferredComments, []);
-    assert.equal(
-      (await deferredState.getPrState(308)).commentedAboutFailingChecks,
-      false
-    );
-  });
-
   it("persists cleared gate flags before early return and ignores bot-only requested_reviewers", async function () {
     const stateClient = new FakeStateClient({
       305: {
@@ -372,7 +302,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -394,7 +323,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -412,7 +340,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -454,7 +381,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);

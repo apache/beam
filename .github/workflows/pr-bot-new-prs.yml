@@ -24,7 +24,6 @@ on:
 jobs:
   process-prs:
     permissions:
-      actions: write
       contents: write
       pull-requests: write
       checks: read

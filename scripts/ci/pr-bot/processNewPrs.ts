@@ -17,10 +17,7 @@
  */
 
 const github = require("./shared/githubUtils");
-const {
-  getChecksStatus,
-  retryFailedPreCommitRuns,
-} = require("./shared/checks");
+const { getChecksStatus } = require("./shared/checks");
 const commentStrings = require("./shared/commentStrings");
 const { ReviewerConfig } = require("./shared/reviewerConfig");
 const { PersistentState } = require("./shared/persistentState");
@@ -49,10 +46,8 @@ export interface ProcessPullDeps {
   getChecksStatusFn?: (
     owner: string,
     repo: string,
-    checkSha: string,
-    githubClient?: any
+    checkSha: string
   ) => Promise<CheckStatus>;
-  retryFailedPreCommitRunsFn?: typeof retryFailedPreCommitRuns;
   hasAutomatedReviewFn?: (pull: any) => Promise<boolean>;
   addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
   requestPrReviewersFn?: (
@@ -304,8 +299,6 @@ export async function processPull(
 ) {
   const nowMs = deps.nowMs ?? Date.now();
   const getChecksStatusFn = deps.getChecksStatusFn ?? getChecksStatus;
-  const retryFailedRunsFn =
-    deps.retryFailedPreCommitRunsFn ?? retryFailedPreCommitRuns;
   const hasAutomatedReview =
     deps.hasAutomatedReviewFn ??
     ((p: any) => hasAutomatedReviewBeenPosted(p, deps.githubClient));
@@ -508,37 +501,15 @@ export async function processPull(
     await stateClient.writePrState(pull.number, prState);
   }
 
-  // Gate 3: Require passing CI checks, with bounded auto-retry (max 1 per
-  // commit SHA + workflow run) for non-lint PreCommit failures.
+  // Gate 3: Require passing CI checks.
   let checkState = await getChecksStatusFn(
     REPO_OWNER,
     REPO,
-    pull.head.sha,
-    deps.githubClient
+    pull.head.sha
   );
 
   if (!checkState.succeeded) {
     if (!checkState.completed) {
-      return;
-    }
-    const { retriedRunIds, deferredRetry } = await retryFailedRunsFn(
-      REPO_OWNER,
-      REPO,
-      pull.head.sha,
-      prState,
-      deps.githubClient
-    );
-    if (retriedRunIds.length > 0) {
-      console.log(
-        `PR ${pull.number}: auto-retried failed PreCommit workflow run(s): ${retriedRunIds.join(", ")}`
-      );
-      await stateClient.writePrState(pull.number, prState);
-      return;
-    }
-    if (deferredRetry) {
-      console.log(
-        `PR ${pull.number}: PreCommit runs are still active or encountered a transient retry error; deferring failing-checks notice`
-      );
       return;
     }
     return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
