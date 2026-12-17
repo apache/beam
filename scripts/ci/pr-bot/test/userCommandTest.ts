@@ -140,7 +140,7 @@ describe("userCommand authorization", function () {
     assert.equal((comments[0].match(/`alice`/gi) || []).length, 1);
   });
 
-  it("ignores non-command prose ending in r: @, bare r: @ mentions, and Markdown blockquotes", async function () {
+  it("ignores non-command prose ending in r: @, bare r: @ mentions, fenced code blocks, cross-line r:, and Markdown blockquotes", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     let waitedOnAuthor = false;
@@ -148,7 +148,7 @@ describe("userCommand authorization", function () {
     const proseProcessed = await processCommand(
       makePayload(210, "external-author"),
       "external-author",
-      "Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username",
+      "Reviewer: @alice and author: @bob please see error: @carol; avoid R: @ without a username\nR:\n@alice\n```\nR: @alice\nstop reviewer notifications\n```",
       stateClient,
       fakeReviewerConfig,
       {
@@ -282,8 +282,6 @@ describe("userCommand authorization", function () {
       stateClient,
       fakeReviewerConfig,
       {
-        isAuthorizedActorFn: async (u) =>
-          fakeReviewerConfig.isTrustedContributor(u),
         addPrCommentFn: async (_pr, body) => {
           comments.push(body);
         },

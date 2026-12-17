@@ -80,7 +80,7 @@ async function areReviewersAssigned(
   }
   if (
     pull.requested_reviewers &&
-    pull.requested_reviewers.some((r: any) => !isBotUser(r))
+    pull.requested_reviewers.some((r: any) => Boolean(r?.login) && !isBotUser(r))
   ) {
     return true;
   }
@@ -95,6 +95,14 @@ async function processPrComment(
 ) {
   const commentContents = payload.comment.body;
   const commentAuthor = payload.sender.login;
+  if (
+    commentAuthor === BOT_NAME ||
+    isBotUser(payload.sender) ||
+    isBotLogin(commentAuthor)
+  ) {
+    console.log(`Ignoring comment from bot user ${commentAuthor}`);
+    return;
+  }
   const pullAuthor = getPullAuthorFromPayload(payload);
   console.log(commentContents);
   const requestedReviewers = (pull?.requested_reviewers || [])
@@ -120,13 +128,8 @@ async function processPrComment(
     return;
   }
 
-  // If there's been a comment by a non-author, non-bot user, we can remove the slow review label
-  if (
-    commentAuthor !== pullAuthor &&
-    commentAuthor !== BOT_NAME &&
-    !isBotUser(payload.sender) &&
-    !isBotLogin(commentAuthor)
-  ) {
+  // If there's been a comment by a non-author user, we can remove the slow review label
+  if (commentAuthor !== pullAuthor) {
     await removeSlowReviewLabel(payload);
   }
   if (processedCommand) {

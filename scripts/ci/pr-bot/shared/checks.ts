@@ -59,8 +59,9 @@ const EXCLUDED_CHECK_SUBSTRINGS = [
   "stresstests",
   "stress_tests",
   "stress tests",
-  "benchmarks",
+  "benchmark",
   "beam_java_jmh",
+  "java jmh",
   "analyze (",
 ];
 
@@ -246,7 +247,10 @@ export function isAutoRetryableWorkflowRun(run: {
   status?: string;
   conclusion?: string | null;
 }): boolean {
-  if (run?.status !== "completed" || run?.conclusion !== "failure") {
+  if (
+    run?.status !== "completed" ||
+    (run?.conclusion !== "failure" && run?.conclusion !== "timed_out")
+  ) {
     return false;
   }
   const name = run?.name || "";
@@ -367,7 +371,11 @@ export async function retryFailedPreCommitRuns(
       });
       prState.autoRetriedRuns[retryKey] = attempts + 1;
       retriedRunIds.push(run.id);
-    } catch (err) {
+    } catch (err: any) {
+      const status = err?.status ?? err?.response?.status;
+      if (status === 403 || status === 404 || status === 422) {
+        prState.autoRetriedRuns[retryKey] = maxRetriesPerRun;
+      }
       console.log(
         `Unable to auto-retry failed workflow run ${run.id} (${run.name}) (best effort): ${err}`
       );

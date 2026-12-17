@@ -171,7 +171,12 @@ describe("checks", function () {
       shouldExcludeCheck({ name: "beam_CloudML_Benchmarks_Dataflow" }),
       true
     );
+    assert.equal(
+      shouldExcludeCheck({ name: "beam_Python_CostBenchmark_Dataflow" }),
+      true
+    );
     assert.equal(shouldExcludeCheck({ name: "beam_Java_JMH" }), true);
+    assert.equal(shouldExcludeCheck({ name: "Java JMH" }), true);
     assert.equal(shouldExcludeCheck({ name: "Analyze (java-kotlin)" }), true);
     assert.equal(
       shouldExcludeCheck({
@@ -207,6 +212,14 @@ describe("checks", function () {
         name: "PreCommit Python Integration",
         status: "completed",
         conclusion: "failure",
+      }),
+      true
+    );
+    assert.equal(
+      isAutoRetryableWorkflowRun({
+        name: "PreCommit Java",
+        status: "completed",
+        conclusion: "timed_out",
       }),
       true
     );
@@ -455,6 +468,65 @@ describe("checks", function () {
     assert.deepEqual(partialResult.retriedRunIds, [702]);
     assert.deepEqual(partialRetried, [702]);
     assert.deepEqual(partialState.autoRetriedRuns, { "sha-partial:702": 1 });
+  });
+
+  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, and exhausts retry budget on permanent 4xx errors", async function () {
+    const retried: number[] = [];
+    const mockClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            if (run_id === 803) {
+              throw Object.assign(new Error("Archived workflow run"), {
+                status: 422,
+              });
+            }
+            retried.push(run_id);
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 801,
+          workflow_id: 1,
+          name: "Java JMH",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 802,
+          workflow_id: 2,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "timed_out",
+        },
+        {
+          id: 803,
+          workflow_id: 3,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+
+    const prState: { autoRetriedRuns: { [key: string]: number } } = {
+      autoRetriedRuns: {},
+    };
+    const result = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-timeout",
+      prState,
+      mockClient
+    );
+    assert.deepEqual(result.retriedRunIds, [802]);
+    assert.deepEqual(retried, [802]);
+    assert.deepEqual(prState.autoRetriedRuns, {
+      "sha-timeout:802": 1,
+      "sha-timeout:803": 1,
+    });
   });
 });
 
