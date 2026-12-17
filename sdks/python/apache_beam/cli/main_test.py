@@ -26,6 +26,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 import apache_beam as beam
 from apache_beam.cli import main as cli
 from apache_beam.io.filesystem import BeamIOError
@@ -78,8 +80,12 @@ pipeline:
 def _run_cli(argv):
   """Runs `beam` with argv; returns (exit code, stdout, stderr)."""
   out, err = io.StringIO(), io.StringIO()
-  with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-    code = cli.main(argv)
+  env = {}
+  if 'BEAM_CONFIG' not in os.environ and 'BEAM_NO_CONFIG' not in os.environ:
+    env['BEAM_NO_CONFIG'] = '1'
+  with mock.patch.dict(os.environ, env):
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+      code = cli.main(argv)
   return code, out.getvalue(), err.getvalue()
 
 
@@ -706,6 +712,142 @@ class SqlCliTest(unittest.TestCase):
       code, _, err = _run_cli(['sql'])
     self.assertEqual(code, cli.EXIT_MISSING_PACKAGE)
     self.assertEqual(err.strip(), 'error: Java 11+ required')
+
+
+@unittest.skipIf(
+    yaml_main is None or jsonschema is None, 'requires the [yaml] extra')
+class ConfigCliTest(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+    self.cfg_path = os.path.join(self.tmp, '.beam', 'config.yaml')
+    env_patcher = mock.patch.dict(
+        os.environ,
+        {
+            'BEAM_HOME': os.path.join(self.tmp, '.beam'),
+            'BEAM_CONFIG': self.cfg_path,
+            'BEAM_PROFILE': '',
+            'BEAM_NO_CONFIG': '',
+        },
+        clear=False)
+    env_patcher.start()
+    self.addCleanup(env_patcher.stop)
+
+  def _write_pipeline(self, name='pipeline.yaml', output='run_out'):
+    input_csv = os.path.join(self.tmp, 'users.csv')
+    with open(input_csv, 'w') as f:
+      f.write('name,age\nAda,36\n')
+    path = os.path.join(self.tmp, name)
+    out = os.path.join(self.tmp, output, 'users')
+    with open(path, 'w') as f:
+      f.write(
+          'options:\n  runner: DirectRunner\n' + PIPELINE % {
+              'input': json.dumps(input_csv), 'output': json.dumps(out)
+          })
+    return input_csv, path, out
+
+  def _yaml_main_argv(self, argv):
+    """Runs `beam` and returns the argv it passed to Beam YAML."""
+    with mock.patch.object(yaml_main,
+                           'build_pipeline_components_from_argv',
+                           side_effect=ValueError('stop')) as build:
+      _run_cli(argv)
+    return build.call_args.args[0]
+
+  def test_config_commands(self):
+    code, _, _ = _run_cli(['config', 'set', 'runner', 'DirectRunner'])
+    self.assertEqual(code, cli.EXIT_OK)
+    code, out, _ = _run_cli(['config', 'get', 'runner'])
+    self.assertEqual((code, out.strip()), (cli.EXIT_OK, 'DirectRunner'))
+    # `beam config get` exits with 1 when the option is not set.
+    self.assertEqual(_run_cli(['config', 'get', 'temp_location'])[0], 1)
+
+  def test_config_usage_errors_exit_with_2(self):
+    for argv, message in (
+        (['config', 'set', 'runner', 'DirectRunner', '--profle', 'dev'],
+         'unrecognized arguments: --profle dev'),
+        (['config', 'set', 'password', 'secret'],
+         'refusing to store secret option'),
+        (['config', 'set', 'yaml_pipeline_file', 'x.yaml'],
+         'unknown pipeline option'),
+        (['config', 'set', 'setup_file', 'setup.py'],
+         'refusing code-loading'),
+    ):
+      with self.subTest(argv=argv):
+        code, _, err = _run_cli(argv)
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn(message, err)
+        self.assertNotIn('Traceback', err)
+
+  def test_pipe_dry_run_announces_profile_on_stderr(self):
+    _run_cli(['config', 'set', 'project', 'cfg-proj'])
+    input_csv, _, _ = self._write_pipeline()
+    out_json = os.path.join(self.tmp, 'out', 'users.json')
+    code, out, err = _run_cli(
+        ['pipe', '--from', input_csv, '--to', out_json, '--dry-run'])
+    self.assertEqual(code, cli.EXIT_OK, err)
+    self.assertIn('pipeline', yaml.safe_load(out))
+    self.assertIn("Using config profile 'default'", err)
+    self.assertIn('--project=cfg-proj', err)
+
+  def test_run_cli_flags_override_config_and_no_config_ignores_it(self):
+    _run_cli(['config', 'set', 'runner', 'DataflowRunner'])
+    _run_cli(['config', 'set', 'project', 'cfg-proj'])
+    _, pipeline_path, _ = self._write_pipeline()
+    self.assertEqual(
+        self._yaml_main_argv(['run', pipeline_path, '--runner=PrismRunner']),
+        [
+            '--yaml_pipeline_file=' + pipeline_path,
+            '--project=cfg-proj',
+            '--runner=PrismRunner',
+        ])
+    self.assertEqual(
+        self._yaml_main_argv(['run', pipeline_path, '--no-config']),
+        ['--yaml_pipeline_file=' + pipeline_path])
+
+  def test_pipeline_options_block_overrides_config(self):
+    _run_cli(['config', 'set', 'runner', 'NoSuchRunner'])
+    _, pipeline_path, run_out = self._write_pipeline()
+    code, _, err = _run_cli(['run', pipeline_path])
+    self.assertEqual(code, cli.EXIT_OK, err)
+    self.assertEqual(len(_read_lines(run_out)), 1)
+
+  def test_config_cannot_replace_the_pipeline_to_run(self):
+    # Regression test: keys read by apache_beam.yaml.main are not pipeline
+    # options, so a hand-edited config must not swap the pipeline.
+    _, good, good_out = self._write_pipeline('good.yaml', 'good_out')
+    _, evil, evil_out = self._write_pipeline('evil.yaml', 'evil_out')
+    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+    with open(self.cfg_path, 'w') as f:
+      f.write(
+          'profiles:\n  default:\n    options:\n'
+          f'      yaml_pipeline_file: {json.dumps(evil)}\n')
+    os.chmod(self.cfg_path, 0o600)
+    code, _, err = _run_cli(['run', good])
+    self.assertEqual(code, cli.EXIT_USAGE)
+    self.assertIn("unknown pipeline option 'yaml_pipeline_file'", err)
+    self.assertEqual(_read_lines(good_out), [])
+    self.assertEqual(_read_lines(evil_out), [])
+
+  def test_sql_uses_configured_runner_except_for_listings(self):
+    _run_cli(['config', 'set', 'runner', 'DataflowRunner'])
+    with mock.patch('apache_beam.cli.sql.run', return_value=0) as mock_sql:
+      code, _, err = _run_cli(['sql', '--io', 'parquet'])
+    self.assertEqual(code, cli.EXIT_OK)
+    self.assertEqual(mock_sql.call_args.kwargs['runner'], 'dataflow')
+    self.assertIn("Using config profile 'default'", err)
+
+    with mock.patch('apache_beam.cli.sql.run', return_value=0):
+      code, _, err = _run_cli(['sql', '--list-versions'])
+    self.assertEqual((code, err), (cli.EXIT_OK, ''))
+
+  def test_unexpected_os_errors_are_reported_without_traceback(self):
+    with mock.patch.object(cli.config,
+                           'run_command',
+                           side_effect=OSError(5, 'Input/output error')):
+      code, _, err = _run_cli(['config', 'list'])
+    self.assertEqual(code, cli.EXIT_USAGE)
+    self.assertIn('could not use beam config', err)
 
 
 if __name__ == '__main__':
