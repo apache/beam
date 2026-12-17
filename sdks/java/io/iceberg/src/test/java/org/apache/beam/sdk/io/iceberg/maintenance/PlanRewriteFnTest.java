@@ -363,6 +363,22 @@ public class PlanRewriteFnTest {
                   table.updateSchema().deleteColumn("metadata").commit();
                   return ImmutableList.of(deletes.location(), "field id " + source, FILTER_HINT);
                 }),
+            // Core can apply equality deletes on a nested field to the wrong rows
+            new Refusal(
+                "nested_field",
+                IllegalStateException.class,
+                name -> {
+                  Table table =
+                      warehouse.createTable(
+                          TableIdentifier.of("default", name), TestFixtures.NESTED_SCHEMA);
+                  append(table, file(name + ".parquet"));
+                  int source = table.schema().findField("metadata.source").fieldId();
+                  DeleteFile deletes =
+                      deleteFile(table.spec(), null, name + "-deletes.parquet", 10, source);
+                  table.newRowDelta().addDeletes(deletes).commit();
+                  return ImmutableList.of(
+                      deletes.location(), "field id " + source, "nested field", FILTER_HINT);
+                }),
             new Refusal(
                     "bad_filter",
                     IllegalArgumentException.class,
