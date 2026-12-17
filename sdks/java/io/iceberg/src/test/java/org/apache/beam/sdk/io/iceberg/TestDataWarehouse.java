@@ -182,6 +182,19 @@ public class TestDataWarehouse extends ExternalResource {
   public DataFile writeRowGroups(
       String filename, Schema schema, List<Record> records, boolean splitOffsets)
       throws IOException {
+    return writeRowGroups(
+        filename, schema, PartitionSpec.unpartitioned(), null, records, splitOffsets);
+  }
+
+  /** Writes a Parquet data file in row groups of 10 rows, in {@code partition} of {@code spec}. */
+  public DataFile writeRowGroups(
+      String filename,
+      Schema schema,
+      PartitionSpec spec,
+      @Nullable StructLike partition,
+      List<Record> records,
+      boolean splitOffsets)
+      throws IOException {
     Path path = new Path(location, filename);
     FileAppender<Record> appender =
         Parquet.write(fromPath(path, hadoopConf))
@@ -196,9 +209,10 @@ public class TestDataWarehouse extends ExternalResource {
       closing.addAll(records);
     }
     DataFiles.Builder file =
-        DataFiles.builder(PartitionSpec.unpartitioned())
+        DataFiles.builder(spec)
             .withInputFile(HadoopInputFile.fromPath(path, hadoopConf))
-            .withMetrics(appender.metrics());
+            .withMetrics(appender.metrics())
+            .withPartition(partition);
     return (splitOffsets ? file.withSplitOffsets(appender.splitOffsets()) : file).build();
   }
 
@@ -207,6 +221,18 @@ public class TestDataWarehouse extends ExternalResource {
       Table table,
       String filename,
       Schema deleteSchema,
+      @Nullable StructLike partition,
+      List<Record> deletes)
+      throws IOException {
+    return writeEqualityDeletes(table, filename, deleteSchema, table.spec(), partition, deletes);
+  }
+
+  /** Writes equality deletes in {@code partition} of {@code spec}. */
+  public DeleteFile writeEqualityDeletes(
+      Table table,
+      String filename,
+      Schema deleteSchema,
+      PartitionSpec spec,
       @Nullable StructLike partition,
       List<Record> deletes)
       throws IOException {
@@ -224,7 +250,7 @@ public class TestDataWarehouse extends ExternalResource {
             .newEqualityDeleteWriter(
                 EncryptedFiles.plainAsEncryptedOutput(
                     table.io().newOutputFile(table.locationProvider().newDataLocation(filename))),
-                table.spec(),
+                spec,
                 partition);
     try (EqualityDeleteWriter<Record> closing = writer) {
       closing.write(deletes);

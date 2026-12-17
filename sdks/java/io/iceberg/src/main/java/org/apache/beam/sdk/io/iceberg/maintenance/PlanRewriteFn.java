@@ -88,7 +88,7 @@ import org.slf4j.LoggerFactory;
 class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static final Logger LOG = LoggerFactory.getLogger(PlanRewriteFn.class);
 
-  static final String METRICS_NAMESPACE = "RewriteDataFiles";
+  static final String METRICS_NAMESPACE = "RewriteDataFilesAction";
 
   static final TupleTag<PlannedChunk> CHUNKS = new TupleTag<>();
   static final TupleTag<SerializableTableSpec> SPEC = new TupleTag<>();
@@ -289,11 +289,12 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
           "{}the commit may need about {} of heap, and this worker has {}. This rewrite may run"
               + " into memory issues at commit time. Split the run into at least {} with a"
               + " partition filter or max-files-to-rewrite, or give planning and the commit more"
-              + " memory.",
+              + " memory, such as withPlanAndCommitMinRam(\"{}\") on Dataflow.",
           prefix,
           size(estimate),
           size(heap),
-          LongMath.divide(estimate, heap, RoundingMode.CEILING));
+          LongMath.divide(estimate, heap, RoundingMode.CEILING),
+          minRam(estimate));
     }
     return new Planned(
         SerializableTableSpec.fromTable(table, copy, catalogConfig),
@@ -308,12 +309,13 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static void validate(String prefix, Table table) {
     if (TableUtil.formatVersion(table) == 1) {
       throw new UnsupportedOperationException(
-          prefix + "this version of RewriteDataFiles doesn't support format version 1 tables.");
+          prefix
+              + "this version of RewriteDataFilesAction doesn't support format version 1 tables.");
     }
     MaintenanceChecks.checkFormatVersionSupported(table, "rewrite data files");
     if (table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)) {
       throw new UnsupportedOperationException(
-          prefix + "this version of RewriteDataFiles doesn't support encrypted tables.");
+          prefix + "this version of RewriteDataFilesAction doesn't support encrypted tables.");
     }
     FileFormat writeFormat =
         FileFormat.fromString(
@@ -324,7 +326,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     if (writeFormat == FileFormat.ORC || writeFormat == FileFormat.AVRO) {
       throw new UnsupportedOperationException(
           prefix
-              + "this version of RewriteDataFiles doesn't support "
+              + "this version of RewriteDataFilesAction doesn't support "
               + formatName(writeFormat)
               + " tables.");
     }
@@ -409,7 +411,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
               + kind
               + " "
               + file.location()
-              + " is encrypted, which this version of RewriteDataFiles doesn't support. "
+              + " is encrypted, which this version of RewriteDataFilesAction doesn't support. "
               + FILTER_HINT);
     }
     if (file.format() == FileFormat.ORC || file.format() == FileFormat.AVRO) {
@@ -420,7 +422,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
               + file.location()
               + " is "
               + formatName(file.format())
-              + ", which this version of RewriteDataFiles doesn't support. "
+              + ", which this version of RewriteDataFilesAction doesn't support. "
               + FILTER_HINT);
     }
   }
@@ -605,6 +607,13 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
 
   static String prefix(String table, String runId) {
     return table + " run " + runId + ": ";
+  }
+
+  /** The smallest min_ram, in whole GiB, whose JVM heap in Beam's Java container holds this. */
+  static String minRam(long estimate) {
+    long ram =
+        Math.min(LongMath.divide(estimate * 10, 7, RoundingMode.CEILING), estimate + (32L << 30));
+    return LongMath.divide(ram, 1L << 30, RoundingMode.CEILING) + " GiB";
   }
 
   /** A size in MiB, or in GiB from 1 GiB. */
