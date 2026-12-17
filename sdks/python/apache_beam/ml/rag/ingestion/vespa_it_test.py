@@ -96,6 +96,9 @@ def _item(id, dense=None, sparse=None, metadata=None, text=None):
 @unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed.")
 @unittest.skipIf(not DockerContainer, "testcontainers not installed.")
 @pytest.mark.require_docker_in_docker
+# Under xdist every worker that gets a test starts its own Vespa container,
+# which needs over 2 GiB of memory.
+@pytest.mark.no_xdist
 class TestVespaIngestion(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
