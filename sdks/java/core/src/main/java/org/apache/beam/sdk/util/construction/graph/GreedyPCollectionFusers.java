@@ -215,7 +215,10 @@ class GreedyPCollectionFusers {
           .contains(candidate.getId())) {
         // Allow fusion across timer PCollections because they are a self loop.
         return true;
-      } else if (pipeline.breakBeforeStableInput() && requiresStableInput(parDo)) {
+      } else if (pipeline.breakBeforeStableInput()
+          && PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(
+              parDo.getTransform().getSpec().getUrn())
+          && payload.getRequiresStableInput()) {
         // A ParDo that requires stable input starts a new stage, so that its input is the
         // materialized output of the upstream stage rather than the output of transforms that may
         // produce different elements when the stage is retried.
