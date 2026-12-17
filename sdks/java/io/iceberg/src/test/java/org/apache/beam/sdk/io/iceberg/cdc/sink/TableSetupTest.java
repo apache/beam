@@ -845,9 +845,9 @@ public class TableSetupTest {
         .build();
   }
 
-  /** A geo column takes only the same type with the same CRS, also inside a list. */
+  /** A geo column takes only the same CRS and edge algorithm, also inside a list. */
   @Test
-  public void geoColumnTakesOnlyTheSameCrs() {
+  public void geoColumnTakesOnlyTheSameCrsAndAlgorithm() {
     org.apache.iceberg.Schema schema =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
@@ -871,7 +871,9 @@ public class TableSetupTest {
     assertThat(crs84Error.getMessage(), containsString("'shape'"));
     assertThat(crs84Error.getMessage(), containsString("geometry(OGC:CRS84)"));
     assertThat(crs84Error.getMessage(), containsString("geometry(EPSG:4326)"));
-    Schema nested = geoInput(Geometry.of("EPSG:4326"), Geography.of("EPSG:4326"));
+    Schema nested =
+        geoInput(
+            Geometry.of("EPSG:4326"), Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY));
     TableSetup.TableConfigException nestedError =
         assertThrows(
             TableSetup.TableConfigException.class,
@@ -879,7 +881,7 @@ public class TableSetupTest {
                 tableSetup(cfg().build(), new TestDestinations(nested, null, null))
                     .get(id.toString(), nested));
     assertThat(nestedError.getMessage(), containsString("'places'"));
-    assertThat(nestedError.getMessage(), containsString("geography(EPSG:4326, spherical)"));
+    assertThat(nestedError.getMessage(), containsString("geography(OGC:CRS84, karney)"));
 
     Schema unsupported = geoInput(Geometry.of("WGS 84 (G1762)"), Geography.of());
     TableSetup.TableConfigException crsError =

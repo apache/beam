@@ -33,6 +33,8 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -187,6 +189,10 @@ public class BeamRowWrapper implements StructLike {
                   checkStateNotNull(row.getLogicalTypeValue(pos, LocalTime.class)));
         } else if (beamType.isLogicalType(FixedPrecisionNumeric.IDENTIFIER)) {
           return (row, pos) -> row.getLogicalTypeValue(pos, BigDecimal.class);
+        } else if (beamType.isLogicalType(Geometry.IDENTIFIER)
+            || beamType.isLogicalType(Geography.IDENTIFIER)) {
+          return (row, pos) ->
+              ByteBuffer.wrap(checkStateNotNull(row.getLogicalTypeValue(pos, byte[].class)));
         } else {
           return null;
         }

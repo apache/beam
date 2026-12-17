@@ -102,6 +102,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.StructLikeSet;
 import org.hamcrest.Matchers;
@@ -567,7 +568,7 @@ public class IcebergIOWriteTest implements Serializable {
     Schema schema =
         Schema.builder()
             .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
-            .addLogicalTypeField("place", Geography.of())
+            .addLogicalTypeField("place", Geography.of("EPSG:4326", Geography.EdgeAlgorithm.KARNEY))
             .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
             .addMapField(
                 "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
@@ -598,6 +599,9 @@ public class IcebergIOWriteTest implements Serializable {
 
     Table table = warehouse.loadTable(tableId);
     assertEquals(Types.GeometryType.of("EPSG:3857"), table.schema().findType("shape"));
+    assertEquals(
+        Types.GeographyType.of("EPSG:4326", EdgeAlgorithm.KARNEY),
+        table.schema().findType("place"));
     assertThat(
         ImmutableList.copyOf(IcebergGenerics.read(table).build()),
         Matchers.contains(beamRowToIcebergRecord(table.schema(), row)));
