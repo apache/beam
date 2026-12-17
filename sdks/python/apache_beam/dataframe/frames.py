@@ -528,9 +528,10 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         elif set(by).issubset(index_names):
           to_group = self.droplevel(index_names.difference(by))._expr
         else:
-          to_group = self.reset_index(grouping_indexes).set_index(by)._expr
+          to_group = self.reset_index(grouping_indexes).set_index(
+              by, drop=False).drop(columns=grouping_indexes)._expr
       else:
-        to_group = self.set_index(by)._expr
+        to_group = self.set_index(by, drop=False)._expr
 
       if grouping_columns:
         # TODO(https://github.com/apache/beam/issues/20759):
@@ -553,9 +554,9 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
 
     return DeferredGroupBy(
         expressions.ComputedExpression(
-            'groupbyindex', lambda df: df.groupby(
-                level=list(range(df.index.nlevels)), group_keys=group_keys, **
-                kwargs), [to_group],
+            'groupbyindex',
+            lambda df: _groupby_index(df, grouping_columns, group_keys, kwargs),
+            [to_group],
             requires_partition_by=partitionings.Index(),
             preserves_partition_by=partitionings.Arbitrary()),
         kwargs,
@@ -4307,6 +4308,19 @@ for meth in ('filter', ):
           frame_base._elementwise_method(meth, base=pd.DataFrame))
 
 
+def _groupby_index(df, grouping_columns, group_keys, kwargs):
+  if grouping_columns:
+    # Group by the actual columns where possible. Pandas then excludes them
+    # from default aggregations but keeps them available for explicit selection.
+    by = [
+        df[name] if name in grouping_columns else df.index.get_level_values(i)
+        for i, name in enumerate(df.index.names)
+    ]
+    return df.groupby(by, group_keys=group_keys, **kwargs)
+  return df.groupby(
+      level=list(range(df.index.nlevels)), group_keys=group_keys, **kwargs)
+
+
 @populate_not_implemented(DataFrameGroupBy)
 class DeferredGroupBy(frame_base.DeferredFrame):
   def __init__(self, expr, kwargs,
@@ -4538,7 +4552,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       raise NotImplementedError(
           "String functions are not yet supported in transform.")
 
-    if self._grouping_columns and not self._projection:
+    if self._grouping_columns and self._projection is None:
       grouping_columns = self._grouping_columns
       def fn_wrapper(x, *args, **kwargs):
         x = x.droplevel(grouping_columns)
@@ -4713,9 +4727,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       DataFrameGroupBy, 'tshift', reason="deprecated")
 
 def _maybe_project_func(projection: Optional[list[str]]):
-  """ Returns identity func if projection is empty or None, else returns
-  a function that projects the specified columns. """
-  if projection:
+  """Return the column selector, or the identity if no columns were selected."""
+  if projection is not None:
     return lambda df: df[projection]
   else:
     return lambda x: x
@@ -4743,6 +4756,7 @@ def _liftable_agg(meth, postagg_meth=None):
     is_categorical_grouping = not only_observed_categories and any(
         isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
         for i in range(to_group.nlevels))
+    grouping_columns = self._grouping_columns
     groupby_kwargs = self._kwargs
     group_keys = self._group_keys
 
@@ -4755,10 +4769,8 @@ def _liftable_agg(meth, postagg_meth=None):
         'pre_combine_' + agg_name,
         lambda df: getattr(
             project(
-                df.groupby(level=list(range(df.index.nlevels)),
-                           group_keys=group_keys,
-                           **preagg_groupby_kwargs)
-            ),
+                _groupby_index(
+                    df, grouping_columns, group_keys, preagg_groupby_kwargs)),
             agg_name)(**kwargs),
         [self._ungrouped],
         requires_partition_by=partitionings.Arbitrary(),
@@ -4799,15 +4811,13 @@ def _unliftable_agg(meth):
         isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
         for i in range(to_group.nlevels))
 
+    grouping_columns = self._grouping_columns
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)
 
     def grouped(df):
       return project(
-          df.groupby(
-              level=list(range(df.index.nlevels)),
-              group_keys=group_keys,
-              **groupby_kwargs))
+          _groupby_index(df, grouping_columns, group_keys, groupby_kwargs))
 
     grouped_proxy = grouped(self._ungrouped.proxy())
     proxy = getattr(grouped_proxy, agg_name)(**kwargs)

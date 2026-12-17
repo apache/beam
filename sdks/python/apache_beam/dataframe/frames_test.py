@@ -2170,7 +2170,6 @@ class GroupByTest(_AbstractFrameTest):
             lambda x: x[x.foo > x.foo.median()]),
         df)
 
-  @unittest.skip('https://github.com/apache/beam/issues/20762')
   def test_groupby_aggregate_grouped_column(self):
     df = pd.DataFrame({
         'group': ['a' if i % 5 == 0 or i % 3 == 0 else 'b' for i in range(100)],
@@ -2180,6 +2179,9 @@ class GroupByTest(_AbstractFrameTest):
     })
 
     self._run_test(lambda df: df.groupby('group').group.count(), df)
+    self._run_test(lambda df: df.groupby(['group', 'bar'])['bar'].median(), df)
+    self._run_test(
+        lambda df: df.groupby([0])[0].count(), df.rename(columns={'group': 0}))
     self._run_test(lambda df: df.groupby('group')[['group', 'bar']].count(), df)
     self._run_test(
         lambda df: df.groupby('group')[['group', 'bar']].apply(
