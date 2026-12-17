@@ -25,7 +25,7 @@ mod state;
 
 #[doc(hidden)]
 pub use state::decode_iterable_with_state;
-pub(super) use state::skip_iterable;
+pub(super) use state::{MAX_EMPTY_ELEMENTS, decode_inline_iterable, skip_iterable};
 
 use std::fmt;
 use std::iter::FusedIterator;
@@ -61,9 +61,9 @@ pub trait StateStreamReader: Send + Sync {
 
 /// Iterable with an in-memory prefix and an optional lazy runner-state suffix.
 ///
-/// You can read the suffix once, so `BeamIterable` is not `Clone`. For two passes, collect
-/// the elements with [`into_vec`](Self::into_vec). To encode a state-backed iterable, collect it
-/// with [`into_vec`](Self::into_vec) first.
+/// You can read the suffix once, so `BeamIterable` is neither `Clone` nor `PartialEq`. For two
+/// passes, collect the elements with [`into_vec`](Self::into_vec). To encode a state-backed
+/// iterable, collect it with [`into_vec`](Self::into_vec) first.
 pub struct BeamIterable<T> {
     prefix: Vec<T>,
     suffix: Option<OwnedSuffix<T>>,
@@ -112,25 +112,18 @@ impl<T> BeamIterable<T> {
 
     /// Collects all elements, and fetches the state suffix.
     pub fn into_vec(self) -> Result<Vec<T>, CoderError> {
-        let prefix = self.prefix;
+        let mut elements = self.prefix;
         match self.suffix.map(Mutex::into_inner) {
-            None => Ok(prefix),
+            None => Ok(elements),
             Some(Err(_)) => Err(poisoned()),
-            Some(Ok(mut suffix)) => suffix.try_fold(prefix, |mut elements, item| {
-                elements.push(item?);
-                Ok(elements)
-            }),
+            Some(Ok(mut suffix)) => {
+                elements.reserve(suffix.size_hint().0);
+                suffix.try_fold(elements, |mut acc, item| {
+                    acc.push(item?);
+                    Ok(acc)
+                })
+            }
         }
-    }
-}
-
-impl<T: PartialEq> PartialEq for BeamIterable<T> {
-    /// Compares in-memory iterables by their elements.
-    ///
-    /// An iterable with a state suffix is never equal to any iterable, even itself, because a
-    /// comparison would consume the single-pass state stream.
-    fn eq(&self, other: &Self) -> bool {
-        self.suffix.is_none() && other.suffix.is_none() && self.prefix == other.prefix
     }
 }
 

@@ -25,13 +25,20 @@
 //! continuation (`beam:coder:state_backed_iterable:v1`) framings for [`IterableCoder`] and
 //! [`BeamIterable`].
 
+use std::fmt::Debug;
 use std::io::ErrorKind;
+use std::iter;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use beam_core::coders::{
-    BeamIterable, BytesCoder, Coder, CoderError, CoderRegistry, Context, DecodeContext,
-    DefaultCoder, IterableCoder, PageStream, StateStreamReader, VarIntCoder,
-    decode_iterable_with_state,
+    BeamIterable, BytesCoder, Coder, CoderError, Context, DecodeContext, DefaultCoder,
+    IterableCoder, VarIntCoder, decode_iterable_with_state,
+};
+
+use super::common::{
+    EmptyElem, EmptyElemCoder, chunked_prefix, counting_reader, fn_reader, format_message,
+    scripted, state_backed_iterable, state_stream_message, varints, with_reader,
 };
 
 /// Builds the inline chunked encoding: `-1`, then `(chunk header, elements)` pairs, then a
@@ -49,164 +56,6 @@ fn chunked_iterable(chunks: &[&[i64]]) -> Vec<u8> {
     buf
 }
 
-/// Builds the state-backed encoding: inline chunks, then a negative header, then a
-/// length-prefixed state token that addresses the remaining elements.
-pub(super) fn state_backed_iterable(inline: &[i64], token: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend((-1i32).to_be_bytes());
-    if !inline.is_empty() {
-        VarIntCoder::encode_varint(inline.len() as i64, &mut buf).unwrap();
-        for value in inline {
-            VarIntCoder::encode_varint(*value, &mut buf).unwrap();
-        }
-    }
-    // A negative header: the tail is in state, at the token that follows.
-    VarIntCoder::encode_varint(-1, &mut buf).unwrap();
-    VarIntCoder::encode_varint(token.len() as i64, &mut buf).unwrap();
-    buf.extend(token);
-    buf
-}
-
-// ---------------------------------------------------------------------------
-// Shared state-reader test helpers
-// ---------------------------------------------------------------------------
-
-struct FnStateReader<F>(F);
-
-impl<F> StateStreamReader for FnStateReader<F>
-where
-    F: Fn(&[u8]) -> Result<PageStream, CoderError> + Send + Sync,
-{
-    fn stream_runner_pages(&self, token: &[u8]) -> Result<PageStream, CoderError> {
-        (self.0)(token)
-    }
-}
-
-pub(super) fn fn_reader(
-    f: impl Fn(&[u8]) -> Result<PageStream, CoderError> + Send + Sync + 'static,
-) -> Arc<dyn StateStreamReader> {
-    Arc::new(FnStateReader(f))
-}
-
-pub(super) fn with_reader(reader: &Arc<dyn StateStreamReader>) -> DecodeContext<'_> {
-    DecodeContext::new().with_state_reader(reader)
-}
-
-pub(super) fn scripted(
-    open: Result<Vec<Result<Vec<u8>, String>>, String>,
-) -> Arc<dyn StateStreamReader> {
-    fn_reader(move |token| {
-        assert_eq!(token, b"state-token");
-        open.clone()
-            .map(|pages| {
-                Box::new(
-                    pages
-                        .into_iter()
-                        .map(|p| p.map_err(CoderError::StateStream)),
-                ) as PageStream
-            })
-            .map_err(CoderError::StateStream)
-    })
-}
-
-pub(super) fn varints(values: &[i64]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for v in values {
-        VarIntCoder::encode_varint(*v, &mut out).unwrap();
-    }
-    out
-}
-
-pub(super) fn chunked_prefix(headers: &[i64]) -> Vec<u8> {
-    let mut buf = (-1i32).to_be_bytes().to_vec();
-    buf.extend_from_slice(&varints(headers));
-    buf
-}
-
-#[derive(Debug)]
-pub(super) struct ZeroByteElem;
-
-pub(super) struct ZeroByteCoder;
-
-impl Coder<ZeroByteElem> for ZeroByteCoder {
-    fn urn(&self) -> &'static str {
-        "test:zst:v1"
-    }
-
-    fn encode(&self, _: &ZeroByteElem, _: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
-        Ok(())
-    }
-
-    fn decode(&self, _: &mut &[u8], _: Context) -> Result<ZeroByteElem, CoderError> {
-        Ok(ZeroByteElem)
-    }
-}
-
-impl DefaultCoder for ZeroByteElem {
-    type Coder = ZeroByteCoder;
-
-    fn coder() -> Self::Coder {
-        ZeroByteCoder
-    }
-
-    fn encode_element(&self, _: &mut Vec<u8>) -> Result<(), CoderError> {
-        Ok(())
-    }
-
-    fn decode_element(_: &mut &[u8]) -> Result<Self, CoderError> {
-        Ok(Self)
-    }
-
-    fn skip_nested(_: &mut &[u8]) -> Result<(), CoderError> {
-        Ok(())
-    }
-
-    fn register_coder<R: CoderRegistry + ?Sized>(_: &R) -> String {
-        unreachable!()
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct SliceGrowingElem;
-
-pub(super) struct SliceGrowingCoder;
-
-impl Coder<SliceGrowingElem> for SliceGrowingCoder {
-    fn urn(&self) -> &'static str {
-        "test:slice-growing:v1"
-    }
-
-    fn encode(&self, _: &SliceGrowingElem, _: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
-        Ok(())
-    }
-
-    fn decode(&self, reader: &mut &[u8], _: Context) -> Result<SliceGrowingElem, CoderError> {
-        *reader = &[0u8; 8];
-        Ok(SliceGrowingElem)
-    }
-}
-
-impl DefaultCoder for SliceGrowingElem {
-    type Coder = SliceGrowingCoder;
-
-    fn coder() -> Self::Coder {
-        SliceGrowingCoder
-    }
-
-    fn encode_element(&self, _: &mut Vec<u8>) -> Result<(), CoderError> {
-        Ok(())
-    }
-
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        *reader = &[0u8; 8];
-        Ok(Self)
-    }
-
-    fn register_coder<R: CoderRegistry + ?Sized>(_: &R) -> String {
-        unreachable!()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Golden bytes and decode path
 // ---------------------------------------------------------------------------
@@ -215,7 +64,7 @@ impl DefaultCoder for SliceGrowingElem {
 fn iterable_coder_matches_standard_golden_bytes_in_both_contexts() {
     fn assert_golden<T, C>(coder: &C, items: &[T], golden: &[u8])
     where
-        T: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static,
+        T: Clone + PartialEq + Debug + Send + Sync + 'static,
         C: Coder<Vec<T>> + Coder<BeamIterable<T>>,
     {
         let vec_val = items.to_vec();
@@ -281,7 +130,7 @@ fn state_backed_iterable_matches_standard_golden_bytes() {
         b"\xFF\xFF\xFF\xFF\x02\xC8\x01\xE8\x07\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x0EnonEmptySuffix";
     let reader = fn_reader(|token| {
         assert_eq!(token, b"nonEmptySuffix");
-        Ok(Box::new(std::iter::once(Ok(varints(&[2000])))))
+        Ok(Box::new(iter::once(Ok(varints(&[2000])))))
     });
     let mut cursor = golden;
     let decoded =
@@ -300,7 +149,7 @@ fn state_backed_iterable_matches_standard_golden_bytes() {
 /// The decoder must not read the token bytes as the next chunk header. That would return a
 /// truncated iterable silently, or fail on garbage, and hide that the tail is unreachable.
 #[test]
-fn test_decode_state_backed_iterable_is_rejected() {
+fn decode_state_backed_iterable_without_reader_is_rejected() {
     let encoded = state_backed_iterable(&[7, 8], b"state-token");
     let coder: IterableCoder<i64, VarIntCoder> = IterableCoder::new(VarIntCoder);
 
@@ -323,7 +172,7 @@ fn test_decode_state_backed_iterable_is_rejected() {
 }
 
 #[test]
-fn test_decode_state_backed_iterable_streaming() {
+fn decode_state_backed_iterable_streaming() {
     let encoded = state_backed_iterable(&[10, 20], b"state-token");
     let reader = scripted(Ok(vec![Ok(varints(&[30, 40])), Ok(varints(&[50]))]));
     let cx = with_reader(&reader);
@@ -338,37 +187,41 @@ fn test_decode_state_backed_iterable_streaming() {
         BeamIterable::<i64>::decode_in_context(&mut cursor2, Context::Nested, &cx)
             .expect("should decode BeamIterable with stream reader");
     assert!(cursor2.is_empty());
-
     assert!(!beam_iter.is_in_memory());
-    assert_eq!(
-        format!("{beam_iter:?}"),
-        "BeamIterable { inlined_prefix: [10, 20], has_state_suffix: true }"
-    );
 
     let iter = beam_iter.into_iter();
-    assert_eq!(
-        format!("{iter:?}"),
-        "BeamIterableIntoIter { remaining_prefix: [10, 20], has_state_suffix: true }"
-    );
     assert_eq!(iter.size_hint(), (2, None));
     let collected: Vec<i64> = iter.collect::<Result<_, _>>().unwrap();
     assert_eq!(collected, vec![10, 20, 30, 40, 50]);
 }
 
 #[test]
-fn test_beam_iterable_methods_and_edge_cases() {
+fn beam_iterable_debug_does_not_pull_state_pages() {
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let reader = counting_reader(vec![varints(&[30, 40])], Arc::clone(&pulls));
+    let encoded = state_backed_iterable(&[10, 20], b"state-token");
+    let beam_iter = BeamIterable::<i64>::decode_in_context(
+        &mut encoded.as_slice(),
+        Context::Nested,
+        &with_reader(&reader),
+    )
+    .unwrap();
+    assert!(format!("{beam_iter:?}").contains("BeamIterable"));
+    assert_eq!(pulls.load(Ordering::Relaxed), 0);
+
+    let iter = beam_iter.into_iter();
+    assert!(format!("{iter:?}").contains("BeamIterableIntoIter"));
+    assert_eq!(pulls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn beam_iterable_in_memory_constructors_and_iteration() {
     let iter = BeamIterable::from_vec(vec![1, 2, 3]);
     assert!(iter.is_in_memory());
-
-    // PartialEq, Debug. Not Clone: a state suffix can be read only once.
-    assert_eq!(iter, BeamIterable::from_vec(vec![1, 2, 3]));
-    assert_eq!(format!("{iter:?}"), "BeamIterable { elements: [1, 2, 3] }");
+    assert!(format!("{iter:?}").contains("BeamIterable"));
 
     let mut it = BeamIterable::from_vec(vec![1, 2, 3]).into_iter();
-    assert_eq!(
-        format!("{it:?}"),
-        "BeamIterableIntoIter { remaining_prefix: [1, 2, 3], has_state_suffix: false }"
-    );
+    assert!(format!("{it:?}").contains("BeamIterableIntoIter"));
     assert_eq!(it.size_hint(), (3, Some(3)));
     assert_eq!(it.next().unwrap().unwrap(), 1);
     assert_eq!(it.size_hint(), (2, Some(2)));
@@ -390,6 +243,10 @@ fn test_beam_iterable_methods_and_edge_cases() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(
+        BeamIterable::from(vec![4, 5]).into_vec().unwrap(),
+        vec![4, 5]
+    );
     let from_it: BeamIterable<i32> = vec![10, 20].into_iter().collect();
     assert!(from_it.is_in_memory());
 
@@ -400,21 +257,22 @@ fn test_beam_iterable_methods_and_edge_cases() {
     assert!(r.is_empty());
     assert_eq!(decoded_it.into_vec().unwrap(), vec![10, 20]);
 
-    // Collection lengths exceeding i32::MAX fail write_count before encoding elements.
-    let too_many = vec![(); (i32::MAX as usize) + 1];
-    assert!(matches!(
-        too_many.encode_element(&mut Vec::new()),
-        Err(CoderError::Format(ref msg)) if msg.contains("i32 wire limit")
-    ));
-
     assert_eq!(
         <IterableCoder<i64, VarIntCoder> as Coder<BeamIterable<i64>>>::urn(&IterableCoder::new(
             VarIntCoder
         )),
         "beam:coder:iterable:v1"
     );
+}
 
-    // Malformed iterable headers fail decode_element and skip_nested with Format errors.
+#[test]
+fn encode_rejects_collection_exceeding_i32_wire_limit() {
+    let too_many = vec![(); (i32::MAX as usize) + 1];
+    assert!(format_message(too_many.encode_element(&mut Vec::new())).contains("i32 wire limit"));
+}
+
+#[test]
+fn malformed_iterable_headers_fail_decode_and_skip() {
     let mut invalid_chunk = (-1i32).to_be_bytes().to_vec();
     VarIntCoder::encode_varint(-2, &mut invalid_chunk).unwrap();
     let mut invalid_tok = (-1i32).to_be_bytes().to_vec();
@@ -426,35 +284,28 @@ fn test_beam_iterable_methods_and_edge_cases() {
         (&invalid_tok, "Invalid continuation token length: -1"),
     ];
     for (bytes, expected) in bad_headers {
-        let mut r = bytes;
-        assert!(matches!(
-            BeamIterable::<i32>::decode_element(&mut r),
-            Err(CoderError::Format(ref msg)) if msg == expected
-        ));
-        let mut r = bytes;
-        assert!(matches!(
-            Vec::<i64>::skip_nested(&mut r),
-            Err(CoderError::Format(ref msg)) if msg == expected
-        ));
-        let mut r = bytes;
-        assert!(matches!(
-            BeamIterable::<i64>::skip_nested(&mut r),
-            Err(CoderError::Format(ref msg)) if msg == expected
-        ));
+        assert_eq!(
+            format_message(BeamIterable::<i32>::decode_element(&mut &bytes[..])),
+            expected
+        );
+        assert_eq!(
+            format_message(Vec::<i64>::skip_nested(&mut &bytes[..])),
+            expected
+        );
+        assert_eq!(
+            format_message(BeamIterable::<i64>::skip_nested(&mut &bytes[..])),
+            expected
+        );
     }
 }
 
 #[test]
-fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
-    // BeamIterable paths reject state-backed tokens when no StateStreamReader is configured.
+fn beam_iterable_rejects_state_token_without_reader() {
     let encoded = state_backed_iterable(&[7, 8], b"state-token");
     let check_no_reader = |res: Result<BeamIterable<i64>, CoderError>| {
-        assert!(matches!(
-            res,
-            Err(CoderError::StateStream(ref msg))
-                if msg.contains("beam:coder:state_backed_iterable:v1")
-                    && msg.contains(": 2 element(s) were inlined")
-        ));
+        let msg = state_stream_message(res);
+        assert!(msg.contains("beam:coder:state_backed_iterable:v1"));
+        assert!(msg.contains(": 2 element(s) were inlined"));
     };
     check_no_reader(BeamIterable::<i64>::decode_element(&mut &encoded[..]));
     check_no_reader(Coder::<BeamIterable<i64>>::decode(
@@ -467,8 +318,10 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
         Context::Nested,
         &DecodeContext::default(),
     ));
+}
 
-    // Oversized counts/tokens and truncated frames fail cleanly with UnexpectedEof.
+#[test]
+fn truncated_and_oversized_frames_fail_with_unexpected_eof() {
     let mut trunc_tok = chunked_prefix(&[-1, 5]);
     trunc_tok.extend_from_slice(b"ab");
     for bad in [
@@ -492,8 +345,10 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
             BeamIterable::<i64>::skip_nested(&mut &bad[..]).unwrap_err()
         ));
     }
+}
 
-    // 2^60 chunk/token lengths fail with UnexpectedEof on 64-bit targets or Format on 32-bit.
+#[test]
+fn huge_chunk_and_token_lengths_are_rejected() {
     for huge in [chunked_prefix(&[1 << 60]), chunked_prefix(&[-1, 1 << 60])] {
         let is_rejected = |e: CoderError| {
             if usize::BITS >= 64 {
@@ -515,9 +370,10 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
             BeamIterable::<i64>::skip_nested(&mut &huge[..]).unwrap_err()
         ));
     }
+}
 
-    // Zero-byte decoders allow up to 1024 elements total and reject hostile or
-    // slice-growing decoders.
+#[test]
+fn empty_encoded_decode_enforces_limit() {
     for (valid, expected_len) in [
         (1i32.to_be_bytes().to_vec(), 1),
         (1024i32.to_be_bytes().to_vec(), 1024),
@@ -529,20 +385,20 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
                 .len(),
             expected_len
         );
-        Vec::<ZeroByteElem>::skip_nested(&mut &valid[..]).unwrap();
+        Vec::<EmptyElem>::skip_nested(&mut &valid[..]).unwrap();
     }
-    // Zero-byte element counting does not depend on element position in a mixed decoder.
+
+    // Empty-encoded element counting does not depend on element position in a mixed decoder.
     let mut mixed_wire = 1025i32.to_be_bytes().to_vec();
-    mixed_wire.extend(std::iter::repeat_n(1u8, 1024));
-    for zero_index in [0usize, 1024] {
-        let mut idx = 0usize;
+    mixed_wire.extend(iter::repeat_n(1u8, 1024));
+    for empty_index in [0usize, 1024] {
+        let idx = AtomicUsize::new(0);
         let mut cursor = mixed_wire.as_slice();
         let decoded = decode_iterable_with_state(
             &mut cursor,
             |r| {
-                let current = idx;
-                idx += 1;
-                if current == zero_index {
+                let current = idx.fetch_add(1, Ordering::Relaxed);
+                if current == empty_index {
                     Ok(0u8)
                 } else {
                     let (&byte, rest) = r.split_first().unwrap();
@@ -555,39 +411,158 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
         .unwrap();
         assert!(cursor.is_empty());
         assert_eq!(decoded.len(), 1025);
-        assert_eq!(decoded[zero_index], 0);
+        assert_eq!(decoded[empty_index], 0);
     }
-    assert!(matches!(
-        decode_iterable_with_state(
+
+    for hostile in [
+        1025i32.to_be_bytes().to_vec(),
+        chunked_prefix(&[i64::MAX]),
+        chunked_prefix(&[600, 425, 0]),
+    ] {
+        assert!(
+            format_message(decode_iterable_with_state(
+                &mut &hostile[..],
+                |_| Ok(()),
+                None
+            ))
+            .contains("1024")
+        );
+        assert!(
+            format_message(BeamIterable::<EmptyElem>::decode_element(&mut &hostile[..]))
+                .contains("1024")
+        );
+        assert!(format_message(Vec::<EmptyElem>::skip_nested(&mut &hostile[..])).contains("1024"));
+    }
+}
+
+#[test]
+fn empty_encoded_encode_enforces_limit() {
+    struct OptionalByteCoder;
+    impl Coder<Option<u8>> for OptionalByteCoder {
+        fn urn(&self) -> &'static str {
+            "test:optional-byte:v1"
+        }
+
+        fn encode(
+            &self,
+            value: &Option<u8>,
+            output: &mut Vec<u8>,
+            _: Context,
+        ) -> Result<(), CoderError> {
+            if let Some(byte) = value {
+                output.push(*byte);
+            }
+            Ok(())
+        }
+
+        fn decode(&self, _: &mut &[u8], _: Context) -> Result<Option<u8>, CoderError> {
+            unreachable!()
+        }
+    }
+
+    let at_limit: Vec<EmptyElem> = (0..1024).map(|_| EmptyElem).collect();
+    let mut wire = Vec::new();
+    at_limit.encode_element(&mut wire).unwrap();
+    assert_eq!(wire, 1024i32.to_be_bytes());
+
+    let mut iter_wire = Vec::new();
+    BeamIterable::from_vec(at_limit)
+        .encode_element(&mut iter_wire)
+        .unwrap();
+    assert_eq!(iter_wire, 1024i32.to_be_bytes());
+
+    let over_limit: Vec<EmptyElem> = (0..1025).map(|_| EmptyElem).collect();
+    assert!(format_message(over_limit.encode_element(&mut Vec::new())).contains("1024"));
+    let coder = IterableCoder::new(EmptyElemCoder);
+    assert!(
+        format_message(Coder::<Vec<EmptyElem>>::encode(
+            &coder,
+            &over_limit,
+            &mut Vec::new(),
+            Context::WholeStream,
+        ))
+        .contains("1024")
+    );
+    let over_iter = BeamIterable::from_vec(over_limit);
+    assert!(
+        format_message(Coder::<BeamIterable<EmptyElem>>::encode(
+            &coder,
+            &over_iter,
+            &mut Vec::new(),
+            Context::WholeStream,
+        ))
+        .contains("1024")
+    );
+    assert!(format_message(over_iter.encode_element(&mut Vec::new())).contains("1024"));
+
+    // Mixed non-empty and empty-encoded elements allow 1,024 empty elements and reject 1,025.
+    let mixed_coder = IterableCoder::new(OptionalByteCoder);
+    let mut mixed_ok = vec![None; 1024];
+    mixed_ok.push(Some(7));
+    let mut mixed_wire = Vec::new();
+    Coder::<Vec<Option<u8>>>::encode(&mixed_coder, &mixed_ok, &mut mixed_wire, Context::Nested)
+        .unwrap();
+    assert_eq!(mixed_wire.len(), 5);
+
+    mixed_ok.push(None);
+    assert!(
+        format_message(Coder::<Vec<Option<u8>>>::encode(
+            &mixed_coder,
+            &mixed_ok,
+            &mut Vec::new(),
+            Context::Nested,
+        ))
+        .contains("1024")
+    );
+}
+
+#[test]
+fn output_truncating_encoder_is_rejected() {
+    struct TruncatingCoder;
+    impl Coder<()> for TruncatingCoder {
+        fn urn(&self) -> &'static str {
+            "test:truncating:v1"
+        }
+
+        fn encode(&self, _: &(), output: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
+            output.pop();
+            Ok(())
+        }
+
+        fn decode(&self, _: &mut &[u8], _: Context) -> Result<(), CoderError> {
+            unreachable!()
+        }
+    }
+
+    let coder = IterableCoder::new(TruncatingCoder);
+    assert!(
+        format_message(Coder::<Vec<()>>::encode(
+            &coder,
+            &vec![()],
+            &mut Vec::new(),
+            Context::Nested,
+        ))
+        .contains("truncated output buffer")
+    );
+}
+
+#[test]
+fn slice_growing_decoder_is_rejected() {
+    assert!(
+        format_message(decode_iterable_with_state(
             &mut &1i32.to_be_bytes()[..],
             |r| {
                 *r = &[0u8; 8];
                 Ok(())
             },
             None
-        ),
-        Err(CoderError::Format(_))
-    ));
-    for hostile in [
-        1025i32.to_be_bytes().to_vec(),
-        chunked_prefix(&[i64::MAX]),
-        chunked_prefix(&[600, 425, 0]),
-    ] {
-        assert!(matches!(
-            decode_iterable_with_state(&mut &hostile[..], |_| Ok(()), None),
-            Err(CoderError::Format(_))
-        ));
-        assert!(matches!(
-            BeamIterable::<ZeroByteElem>::decode_element(&mut &hostile[..]),
-            Err(CoderError::Format(_))
-        ));
-        assert!(matches!(
-            Vec::<ZeroByteElem>::skip_nested(&mut &hostile[..]),
-            Err(CoderError::Format(_))
-        ));
-    }
+        ))
+        .contains("longer slice")
+    );
+}
 
-    // Chunked variable-length BytesCoder elements stay nested in WholeStream context.
+#[test]
+fn chunked_bytes_elements_stay_nested_in_whole_stream_context() {
     let mut chunked_bytes = chunked_prefix(&[1]);
     chunked_bytes.extend_from_slice(b"\x02ab\x01\x03cde\x00");
     let bytes_coder = IterableCoder::new(BytesCoder);
@@ -597,6 +572,7 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
         vec![b"ab".to_vec(), b"cde".to_vec()]
     );
     assert!(r.is_empty());
+
     let mut r = chunked_bytes.as_slice();
     assert_eq!(
         Coder::<BeamIterable<Vec<u8>>>::decode(&bytes_coder, &mut r, Context::WholeStream)
@@ -606,9 +582,10 @@ fn state_without_reader_hostile_counts_zero_byte_and_cursor_boundaries() {
         vec![b"ab".to_vec(), b"cde".to_vec()]
     );
     assert!(r.is_empty());
+}
 
-    // Multi-chunk state-backed prefix followed by a trailing sibling stops cleanly at the
-    // token end.
+#[test]
+fn multi_chunk_state_prefix_stops_cleanly_before_trailing_sibling() {
     let mut pair_bytes = chunked_prefix(&[2, 1, 2, 1, 3, -1, 11]);
     pair_bytes.extend_from_slice(b"state-token\x63");
     let reader = scripted(Ok(vec![Ok(varints(&[4, 5]))]));

@@ -97,7 +97,7 @@ pub(super) fn decode_iterable<T>(
     reader: &mut &[u8],
     decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
 ) -> Result<Vec<T>, CoderError> {
-    super::iterable::decode_iterable_with_state(reader, decode_element, None)
+    super::iterable::decode_inline_iterable(reader, decode_element)
 }
 
 /// Coder for UTF-8 strings (`beam:coder:string_utf8:v1`).

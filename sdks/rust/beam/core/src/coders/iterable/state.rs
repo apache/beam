@@ -18,15 +18,16 @@
 //! Reads the inlined prefix of an iterable and the runner state pages after it.
 
 use std::io;
+use std::iter;
 
 use super::{BeamIterable, PageStream, StateStreamReader};
 use crate::coders::URN_STATE_BACKED_ITERABLE;
 use crate::coders::standard::{VarIntCoder, read_be_i32, take_bytes};
 use crate::coders::traits::CoderError;
 
-/// Caps per-iterable element count when an element decoder consumes zero bytes (for example
-/// `beam:coder:global_window:v1`), preventing hang or OOM on hostile wire counts.
-const MAX_ZERO_BYTE_ELEMENTS: usize = 1024;
+/// Caps per-iterable element count when an element coder reads or writes no bytes (for example
+/// `beam:coder:global_window:v1`), bounding hostile wire counts.
+pub(in crate::coders) const MAX_EMPTY_ELEMENTS: usize = 1024;
 
 /// Error message for a state-backed iterable when no state channel is configured.
 fn state_backed_iterable_message(decoded_so_far: usize) -> String {
@@ -36,12 +37,12 @@ fn state_backed_iterable_message(decoded_so_far: usize) -> String {
     )
 }
 
-/// Runs `on_element` `count` times, stopping if a zero-byte element decoder exceeds
-/// `MAX_ZERO_BYTE_ELEMENTS` across the iterable or replaces the slice with a longer one.
+/// Runs `on_element` `count` times, stopping if empty-encoded elements exceed
+/// `MAX_EMPTY_ELEMENTS` across the iterable or the callback replaces the slice with a longer one.
 fn walk_elements<A>(
     reader: &mut &[u8],
     count: usize,
-    zero_byte_elements: &mut usize,
+    empty_elements: &mut usize,
     acc: &mut A,
     mut on_element: impl FnMut(&mut A, &mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
@@ -55,10 +56,10 @@ fn walk_elements<A>(
             ));
         }
         if after == before {
-            *zero_byte_elements += 1;
-            if *zero_byte_elements > MAX_ZERO_BYTE_ELEMENTS {
+            *empty_elements += 1;
+            if *empty_elements > MAX_EMPTY_ELEMENTS {
                 return Err(CoderError::Format(format!(
-                    "zero-byte iterable element count exceeds limit {MAX_ZERO_BYTE_ELEMENTS}"
+                    "empty-encoded iterable element count exceeds limit {MAX_EMPTY_ELEMENTS}"
                 )));
             }
         }
@@ -74,18 +75,18 @@ fn walk_iterable<'a, A>(
     mut on_block_len: impl FnMut(&mut A, usize, usize),
     mut on_element: impl FnMut(&mut A, &mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<Option<&'a [u8]>, CoderError> {
-    let mut zero_byte_elements = 0usize;
-    let count = read_be_i32(reader)?;
-    if count >= 0 {
-        let count = usize::try_from(count)
-            .map_err(|_| CoderError::Format(format!("Invalid iterable count: {count}")))?;
+    let mut empty_elements = 0usize;
+    let raw_count = read_be_i32(reader)?;
+    if raw_count >= 0 {
+        let count = usize::try_from(raw_count)
+            .map_err(|_| CoderError::Format(format!("Invalid iterable count: {raw_count}")))?;
         on_block_len(acc, count, reader.len());
-        walk_elements(reader, count, &mut zero_byte_elements, acc, on_element)?;
+        walk_elements(reader, count, &mut empty_elements, acc, on_element)?;
         return Ok(None);
     }
-    if count != -1 {
+    if raw_count != -1 {
         return Err(CoderError::Format(format!(
-            "Invalid iterable count: {count}"
+            "Invalid iterable count: {raw_count}"
         )));
     }
     loop {
@@ -108,13 +109,7 @@ fn walk_iterable<'a, A>(
                     CoderError::Format(format!("Invalid iterable chunk header: {n}"))
                 })?;
                 on_block_len(acc, chunk_len, reader.len());
-                walk_elements(
-                    reader,
-                    chunk_len,
-                    &mut zero_byte_elements,
-                    acc,
-                    &mut on_element,
-                )?;
+                walk_elements(reader, chunk_len, &mut empty_elements, acc, &mut on_element)?;
             }
         }
     }
@@ -124,10 +119,24 @@ fn walk_iterable<'a, A>(
 /// allocating elements or opening a state stream.
 pub(in crate::coders) fn skip_iterable(
     reader: &mut &[u8],
-    mut skip_element: impl FnMut(&mut &[u8]) -> Result<(), CoderError>,
+    skip_element: impl Fn(&mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
     walk_iterable(reader, &mut (), |(), _, _| {}, |(), r| skip_element(r))?;
     Ok(())
+}
+
+/// Decodes a fixed-count or chunked iterable without a state channel.
+pub(in crate::coders) fn decode_inline_iterable<T>(
+    reader: &mut &[u8],
+    decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
+) -> Result<Vec<T>, CoderError> {
+    let (result, token) = read_iterable_prefix(reader, decode_element)?;
+    if token.is_some() {
+        return Err(CoderError::StateStream(state_backed_iterable_message(
+            result.len(),
+        )));
+    }
+    Ok(result)
 }
 
 /// Reads the inlined elements of an iterable and returns `(elements, continuation_token)`.
@@ -139,7 +148,8 @@ pub(super) fn read_iterable_prefix<'a, T>(
     let token = walk_iterable(
         reader,
         &mut prefix,
-        // `n` comes from the wire: cap upfront capacity by remaining bytes and 1024.
+        // `n` is the upcoming block's count from the wire; cap each reservation to bound
+        // hostile counts while keeping `Vec::reserve` geometric growth across chunks.
         |buf, n, remaining| buf.reserve(n.min(remaining).min(1024)),
         |buf, r| {
             buf.push(decode_element(r)?);
@@ -174,12 +184,12 @@ fn open_state_pages(
 pub(super) fn open_beam_iterable_suffix<T: 'static>(
     prefix: Vec<T>,
     token: &[u8],
-    mut decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError> + Send + 'static,
+    decode_element: impl Fn(&mut &[u8]) -> Result<T, CoderError> + Send + 'static,
     state_reader: Option<&dyn StateStreamReader>,
 ) -> Result<BeamIterable<T>, CoderError> {
     let mut stream_reader =
         PageStreamReader::new(open_state_pages(token, prefix.len(), state_reader)?);
-    let suffix_iter = std::iter::from_fn(move || stream_reader.decode_next(&mut decode_element));
+    let suffix_iter = iter::from_fn(move || stream_reader.decode_next(&decode_element));
     Ok(BeamIterable::with_suffix(prefix, Box::new(suffix_iter)))
 }
 
@@ -187,24 +197,36 @@ pub(super) fn open_beam_iterable_suffix<T: 'static>(
 ///
 /// `decode_element` decodes elements in [`Context::Nested`](crate::coders::Context::Nested) and
 /// must advance `reader` by at least one byte on non-empty state pages. Decoding rejects more
-/// than 1,024 zero-byte elements per iterable and fails if a token arrives when `state_reader`
+/// than 1,024 empty-encoded elements per iterable and fails if a token arrives when `state_reader`
 /// is `None`.
 #[doc(hidden)]
 pub fn decode_iterable_with_state<T>(
     reader: &mut &[u8],
-    mut decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
+    decode_element: impl Fn(&mut &[u8]) -> Result<T, CoderError>,
     state_reader: Option<&dyn StateStreamReader>,
 ) -> Result<Vec<T>, CoderError> {
-    let (mut result, token) = read_iterable_prefix(reader, &mut decode_element)?;
+    let (mut result, token) = read_iterable_prefix(reader, &decode_element)?;
     let Some(token) = token else {
         return Ok(result);
     };
     let page_iter = open_state_pages(token, result.len(), state_reader)?;
     let mut stream_reader = PageStreamReader::new(page_iter);
-    while let Some(item) = stream_reader.decode_next(&mut decode_element) {
+    while let Some(item) = stream_reader.decode_next(&decode_element) {
         result.push(item?);
     }
     Ok(result)
+}
+
+/// Pulls the next non-empty page from `page_iter`, or returns `Ok(None)` at stream end.
+fn next_non_empty_page(page_iter: &mut PageStream) -> Result<Option<Vec<u8>>, CoderError> {
+    for result in page_iter {
+        let page = result
+            .map_err(|e| CoderError::StateStream(format!("Runner state stream error: {e}")))?;
+        if !page.is_empty() {
+            return Ok(Some(page));
+        }
+    }
+    Ok(None)
 }
 
 /// Reads runner State API pages as one byte stream. An element can continue on the next page:
@@ -235,58 +257,42 @@ impl PageStreamReader {
         self.last_element_len = 0;
     }
 
-    /// Appends the next non-empty page to the undecoded bytes. Returns `false` at the end of
-    /// the stream.
+    /// Appends the next non-empty page to undecoded bytes, returning `false` at stream end.
     fn append_page(&mut self) -> Result<bool, CoderError> {
         let Some(page_iter) = self.page_iter.as_mut() else {
             return Ok(false);
         };
-        loop {
-            match page_iter.next() {
-                Some(Ok(page)) if page.is_empty() => {}
-                Some(Ok(page)) => {
-                    tracing::debug!(
-                        page_len = page.len(),
-                        "Received a state page from the runner"
-                    );
-                    if self.pos == self.buf.len() {
-                        self.buf = page;
-                    } else {
-                        let leftover = self.buf.len() - self.pos;
-                        let needed = leftover.saturating_add(page.len());
-                        let baseline = needed.max(self.last_element_len);
-                        // Release peak capacity after an outlier element once a smaller element
-                        // decodes, with 4x->2x hysteresis. Keep geometric growth while
-                        // `self.pos == 0` so multi-page elements stay amortized O(N).
-                        if self.pos > 0 && self.buf.capacity() > baseline.saturating_mul(4) {
-                            let mut next = Vec::with_capacity(baseline.saturating_mul(2));
-                            next.extend_from_slice(&self.buf[self.pos..]);
-                            next.extend_from_slice(&page);
-                            self.buf = next;
-                        } else {
-                            if self.pos > 0 {
-                                self.buf.drain(..self.pos);
-                            }
-                            self.buf.extend_from_slice(&page);
-                        }
-                    }
-                    self.pos = 0;
-                    return Ok(true);
-                }
-                Some(Err(e)) => {
-                    return Err(CoderError::StateStream(format!(
-                        "Runner state stream error: {e}"
-                    )));
-                }
-                None => return Ok(false),
+        let Some(page) = next_non_empty_page(page_iter)? else {
+            return Ok(false);
+        };
+        tracing::debug!(
+            page_len = page.len(),
+            "Received a state page from the runner"
+        );
+        if self.pos == self.buf.len() {
+            self.buf = page;
+            self.pos = 0;
+        } else {
+            let compacted = self.pos > 0;
+            if compacted {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            self.buf.extend_from_slice(&page);
+            let baseline = self.buf.len().max(self.last_element_len);
+            // Release outlier capacity with 4x->2x hysteresis; keep geometric growth while one
+            // element spans pages.
+            if compacted && self.buf.capacity() > baseline.saturating_mul(4) {
+                self.buf.shrink_to(baseline.saturating_mul(2));
             }
         }
+        Ok(true)
     }
 
     /// Decodes the next element from the page stream, or returns `None` at end-of-stream.
     fn decode_next<T>(
         &mut self,
-        mut decode: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
+        decode: impl Fn(&mut &[u8]) -> Result<T, CoderError>,
     ) -> Option<Result<T, CoderError>> {
         self.page_iter.as_ref()?;
         loop {

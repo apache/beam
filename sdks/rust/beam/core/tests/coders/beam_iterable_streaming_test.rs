@@ -19,19 +19,19 @@
 
 //! Streaming and error-handling tests for state-backed [`BeamIterable`] and [`IterableCoder`].
 
-use std::io::ErrorKind;
-use std::iter::FusedIterator;
+use std::io::{self, ErrorKind};
+use std::iter::{self, FusedIterator};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use beam_core::coders::{
-    BeamIterable, BeamIterableIntoIter, Coder, CoderError, Context, DefaultCoder, IterableCoder,
-    LengthPrefixed, StateStreamReader, VarIntCoder,
+    BeamIterable, BeamIterableIntoIter, Coder, CoderError, CoderRegistry, Context, DefaultCoder,
+    IterableCoder, LengthPrefixed, StateStreamReader, VarIntCoder,
 };
 
-use super::iterable_framing_test::{
-    SliceGrowingElem, ZeroByteElem, chunked_prefix, fn_reader, scripted, state_backed_iterable,
-    varints, with_reader,
+use super::common::{
+    EmptyElem, chunked_prefix, counting_reader, fn_reader, format_message, scripted,
+    state_backed_iterable, state_stream_message, varints, with_reader,
 };
 
 fn decode_nested<T: DefaultCoder>(
@@ -61,57 +61,112 @@ fn decode_iter<T: DefaultCoder>(
         .into_iter()
 }
 
-fn counting_reader(pages: Vec<Vec<u8>>, fetched: Arc<AtomicUsize>) -> Arc<dyn StateStreamReader> {
+#[derive(Debug)]
+struct SliceGrowingElem;
+
+struct SliceGrowingCoder;
+
+impl Coder<SliceGrowingElem> for SliceGrowingCoder {
+    fn urn(&self) -> &'static str {
+        "test:slice-growing:v1"
+    }
+
+    fn encode(&self, _: &SliceGrowingElem, _: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
+        Ok(())
+    }
+
+    fn decode(&self, reader: &mut &[u8], _: Context) -> Result<SliceGrowingElem, CoderError> {
+        *reader = &[0u8; 8];
+        Ok(SliceGrowingElem)
+    }
+}
+
+impl DefaultCoder for SliceGrowingElem {
+    type Coder = SliceGrowingCoder;
+
+    fn coder() -> Self::Coder {
+        SliceGrowingCoder
+    }
+
+    fn encode_element(&self, _: &mut Vec<u8>) -> Result<(), CoderError> {
+        Ok(())
+    }
+
+    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
+        *reader = &[0u8; 8];
+        Ok(Self)
+    }
+
+    fn register_coder<R: CoderRegistry + ?Sized>(_: &R) -> String {
+        unreachable!()
+    }
+}
+
+struct DropIter<I> {
+    inner: I,
+    dropped: Arc<AtomicBool>,
+}
+
+impl<I: Iterator> Iterator for DropIter<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
+impl<I> Drop for DropIter<I> {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Relaxed);
+    }
+}
+
+fn drop_reader(
+    pages: Vec<Result<Vec<u8>, String>>,
+    dropped: Arc<AtomicBool>,
+) -> Arc<dyn StateStreamReader> {
     fn_reader(move |_| {
-        let c = Arc::clone(&fetched);
-        let pages = pages.clone();
-        Ok(Box::new(pages.into_iter().map(move |p| {
-            c.fetch_add(1, Ordering::SeqCst);
-            Ok(p)
-        })))
+        let pages: Vec<_> = pages
+            .iter()
+            .map(|p| p.clone().map_err(CoderError::StateStream))
+            .collect();
+        Ok(Box::new(DropIter {
+            inner: pages.into_iter(),
+            dropped: Arc::clone(&dropped),
+        }))
     })
 }
 
-fn format_message<T: std::fmt::Debug>(result: Result<T, CoderError>) -> String {
-    match result {
-        Err(CoderError::Format(msg)) => msg,
-        other => panic!("expected a format error, got {other:?}"),
-    }
-}
-
-fn state_stream_message<T: std::fmt::Debug>(result: Result<T, CoderError>) -> String {
-    match result {
-        Err(CoderError::StateStream(msg)) => msg,
-        other => panic!("expected a state stream error, got {other:?}"),
-    }
-}
+fn assert_fused<I: FusedIterator>(_: &I) {}
 
 #[test]
-fn state_stream_open_and_page_errors_surface_for_eager_and_lazy_decodes() {
+fn state_stream_open_error_surfaces_for_vec_and_beam_iterable() {
     let encoded = state_backed_iterable(&[10], b"state-token");
-
-    // Open failure surfaces for both Vec and BeamIterable.
     let open_err = scripted(Err("permission denied".to_string()));
-    let expected_open = "Failed to open runner state stream: permission denied";
+    let expected = "Failed to open runner state stream: permission denied";
     assert_eq!(
         state_stream_message(decode_nested::<Vec<i64>>(&encoded, &open_err)),
-        expected_open
+        expected
     );
     assert_eq!(
         state_stream_message(decode_nested::<BeamIterable<i64>>(&encoded, &open_err)),
-        expected_open
+        expected
     );
+}
 
-    // Page error fails eager Vec decode and surfaces after good elements in lazy decode.
-    let expected_err = "Runner state stream error: stream reset";
+#[test]
+fn state_stream_page_error_surfaces_after_valid_elements() {
+    let encoded = state_backed_iterable(&[10], b"state-token");
+    let expected = "Runner state stream error: stream reset";
     let reader = scripted(Ok(vec![
         Ok(varints(&[20])),
         Err("stream reset".to_string()),
     ]));
     assert_eq!(
         state_stream_message(decode_nested::<Vec<i64>>(&encoded, &reader)),
-        expected_err
+        expected
     );
+
     let reader = scripted(Ok(vec![
         Ok(varints(&[20, 30])),
         Err("stream reset".to_string()),
@@ -120,17 +175,19 @@ fn state_stream_open_and_page_errors_surface_for_eager_and_lazy_decodes() {
     assert_eq!(it.next().unwrap().unwrap(), 10);
     assert_eq!(it.next().unwrap().unwrap(), 20);
     assert_eq!(it.next().unwrap().unwrap(), 30);
-    assert_eq!(state_stream_message(it.next().unwrap()), expected_err);
+    assert_eq!(state_stream_message(it.next().unwrap()), expected);
     assert_eq!(
         state_stream_message(
             decode_nested::<BeamIterable<i64>>(&encoded, &reader)
                 .unwrap()
                 .into_vec()
         ),
-        expected_err
+        expected
     );
+}
 
-    // Error on first page yields prefix, error, then fuses without polling page 2.
+#[test]
+fn state_stream_first_page_error_yields_prefix_then_fuses() {
     let encoded = state_backed_iterable(&[7], b"state-token");
     let reader = scripted(Ok(vec![
         Err("stream reset".to_string()),
@@ -149,12 +206,13 @@ fn state_stream_open_and_page_errors_surface_for_eager_and_lazy_decodes() {
 }
 
 #[test]
-fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
+fn state_backed_beam_iterable_rejects_reencode() {
     let encoded = state_backed_iterable(&[10], b"state-token");
     let reader = scripted(Ok(vec![Ok(varints(&[20]))]));
     let iterable = decode_nested::<BeamIterable<i64>>(&encoded, &reader).unwrap();
-    let expected_err = "cannot encode a state-backed BeamIterable: drain it with `into_vec` first";
-    assert_eq!(format_message(iterable.encode()), expected_err);
+    let expected = "cannot encode a state-backed BeamIterable: drain it with `into_vec` first";
+    assert_eq!(format_message(iterable.encode()), expected);
+
     let coder = IterableCoder::<i64, VarIntCoder>::new(VarIntCoder);
     assert_eq!(
         format_message(Coder::<BeamIterable<i64>>::encode(
@@ -163,9 +221,12 @@ fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
             &mut Vec::new(),
             Context::Nested
         )),
-        expected_err
+        expected
     );
+}
 
+#[test]
+fn state_pages_decode_elements_split_across_pages() {
     // Split varint (300 = [0xAC, 0x02]) across 2 pages and with an empty page in the middle,
     // plus a variable-length string split across 3 state pages.
     let empty = state_backed_iterable(&[], b"state-token");
@@ -175,8 +236,10 @@ fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
         vec![1, 300, 3]
     );
     assert_eq!(decode_beam_vec::<i64>(&empty, &reader), vec![1, 300, 3]);
+
     let mid_empty = scripted(Ok(vec![Ok(vec![0xAC]), Ok(vec![]), Ok(vec![0x02])]));
     assert_eq!(decode_beam_vec::<i64>(&empty, &mid_empty), vec![300]);
+
     let split_str = scripted(Ok(vec![
         Ok(vec![0x06, b'a']),
         Ok(vec![b'b', b'c']),
@@ -186,9 +249,13 @@ fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
         decode_beam_vec::<String>(&empty, &split_str),
         vec!["abcdef".to_string()]
     );
+}
 
+#[test]
+fn state_page_stream_decodes_small_elements_after_oversized_element() {
     // Large multi-page element followed by small elements split across pages exercises the
     // oversized-buffer shrink path in PageStreamReader::append_page.
+    let empty = state_backed_iterable(&[], b"state-token");
     let big = vec![0x5Au8; 4096];
     let mut big_encoded = Vec::new();
     big.encode_element(&mut big_encoded).unwrap();
@@ -205,21 +272,26 @@ fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
         decode_beam_vec::<Vec<u8>>(&empty, &shrink_reader),
         vec![big, b"abcd".to_vec(), b"xyz".to_vec()]
     );
+}
 
-    // Non-empty inline prefix with an empty state suffix yields only the prefix and fuses.
+#[test]
+fn state_backed_empty_suffix_yields_prefix_and_fuses() {
     let empty_suffix = scripted(Ok(vec![]));
     let pref = state_backed_iterable(&[10, 20], b"state-token");
     assert_eq!(decode_beam_vec::<i64>(&pref, &empty_suffix), vec![10, 20]);
+
     let mut pref_it = decode_iter::<i64>(&pref, &empty_suffix);
     assert_eq!(pref_it.next().unwrap().unwrap(), 10);
     assert_eq!(pref_it.next().unwrap().unwrap(), 20);
     assert!(pref_it.next().is_none());
     assert_eq!(pref_it.size_hint(), (0, Some(0)));
+}
 
-    // Empty continuation token is valid; negative token length is not.
+#[test]
+fn state_backed_empty_token_succeeds() {
     let empty_tok_reader = fn_reader(|token| {
         assert!(token.is_empty(), "unexpected token {token:?}");
-        Ok(Box::new(std::iter::once(Ok(varints(&[20])))))
+        Ok(Box::new(iter::once(Ok(varints(&[20])))))
     });
     let empty_tok = state_backed_iterable(&[10], b"");
     assert_eq!(
@@ -230,48 +302,42 @@ fn state_backed_encode_rejection_split_pages_empty_token_and_equality() {
         decode_beam_vec::<i64>(&empty_tok, &empty_tok_reader),
         vec![10, 20]
     );
+}
+
+#[test]
+fn state_backed_negative_token_len_fails() {
+    let unused_reader = fn_reader(|token| panic!("unexpected token {token:?}"));
     assert_eq!(
         format_message(decode_nested::<Vec<i64>>(
             &chunked_prefix(&[-1, -1]),
-            &empty_tok_reader
+            &unused_reader
         )),
         "Invalid continuation token length: -1"
     );
+}
 
-    // PartialEq holds only for in-memory iterables with equal elements.
-    let in_memory: BeamIterable<i64> = vec![1, 2].into();
-    assert_eq!(in_memory, BeamIterable::from_vec(vec![1, 2]));
-    assert_ne!(in_memory, BeamIterable::from_vec(vec![1, 3]));
-    let encoded = state_backed_iterable(&[1, 2], b"state-token");
-    let eq_reader = scripted(Ok(vec![Ok(varints(&[3]))]));
-    let decode = || decode_nested::<BeamIterable<i64>>(&encoded, &eq_reader).unwrap();
-    let state_backed = decode();
-    let same = &state_backed;
-    assert_ne!(*same, state_backed);
-    assert_ne!(state_backed, decode());
-    assert_ne!(state_backed, in_memory);
-    assert_ne!(in_memory, state_backed);
-
-    // State pages fetch lazily: decode and prefix reads pull 0 pages; each page pulls on demand.
+#[test]
+fn state_backed_pages_fetch_lazily_on_demand() {
     let pulls = Arc::new(AtomicUsize::new(0));
     let lazy_reader = counting_reader(vec![varints(&[30, 40]), varints(&[50])], Arc::clone(&pulls));
     let lazy_wire = state_backed_iterable(&[10, 20], b"state-token");
     let lazy_iter = decode_nested::<BeamIterable<i64>>(&lazy_wire, &lazy_reader).unwrap();
-    assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    assert_eq!(pulls.load(Ordering::Relaxed), 0);
+
     let mut it = lazy_iter.into_iter();
     assert_eq!(it.next().unwrap().unwrap(), 10);
     assert_eq!(it.next().unwrap().unwrap(), 20);
-    assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    assert_eq!(pulls.load(Ordering::Relaxed), 0);
     assert_eq!(it.next().unwrap().unwrap(), 30);
     assert_eq!(it.next().unwrap().unwrap(), 40);
-    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert_eq!(pulls.load(Ordering::Relaxed), 1);
     assert_eq!(it.next().unwrap().unwrap(), 50);
-    assert_eq!(pulls.load(Ordering::SeqCst), 2);
+    assert_eq!(pulls.load(Ordering::Relaxed), 2);
     assert!(it.next().is_none());
 }
 
 #[test]
-fn page_stream_fuses_after_decode_truncated_or_mid_element_page_errors() {
+fn page_stream_truncated_element_yields_state_stream_error_and_fuses() {
     let encoded = state_backed_iterable(&[1], b"state-token");
     let items: Vec<_> = decode_iter::<i64>(&encoded, &scripted(Ok(vec![Ok(vec![0xAC])]))).collect();
     assert_eq!(items.len(), 2);
@@ -279,14 +345,20 @@ fn page_stream_fuses_after_decode_truncated_or_mid_element_page_errors() {
     assert!(
         matches!(items[1].as_ref().unwrap_err(), CoderError::StateStream(m) if m.contains("truncated element"))
     );
+}
 
-    // Non-EOF decode error (invalid bool) and mid-element page error yield one error then None.
+#[test]
+fn page_stream_format_error_yields_once_and_fuses() {
     let empty = state_backed_iterable(&[], b"state-token");
     let items: Vec<_> =
         decode_iter::<bool>(&empty, &scripted(Ok(vec![Ok(vec![0x02, 0x01])]))).collect();
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], Err(CoderError::Format(_))));
+}
 
+#[test]
+fn page_stream_mid_element_page_error_yields_once_and_fuses() {
+    let empty = state_backed_iterable(&[], b"state-token");
     let reader = scripted(Ok(vec![Ok(vec![0xAC]), Err("stream reset".to_string())]));
     let items: Vec<_> = decode_iter::<i64>(&empty, &reader).collect();
     assert_eq!(items.len(), 1);
@@ -297,8 +369,12 @@ fn page_stream_fuses_after_decode_truncated_or_mid_element_page_errors() {
             .to_string()
             .contains("stream reset")
     );
+}
 
-    // Non-EOF Io error (11-byte overlong varint -> InvalidData) fails fast on page 1.
+#[test]
+fn page_stream_invalid_data_io_error_fails_fast_on_first_page() {
+    // 11-byte overlong varint returns InvalidData, not UnexpectedEof, so page 2 is not pulled.
+    let empty = state_backed_iterable(&[], b"state-token");
     let pulls = Arc::new(AtomicUsize::new(0));
     let mut overlong = vec![0x80u8; 10];
     overlong.push(0x01);
@@ -306,9 +382,12 @@ fn page_stream_fuses_after_decode_truncated_or_mid_element_page_errors() {
     let items: Vec<_> = decode_iter::<i64>(&empty, &reader).collect();
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], Err(CoderError::Io(ref io)) if io.kind() == ErrorKind::InvalidData));
-    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert_eq!(pulls.load(Ordering::Relaxed), 1);
+}
 
-    // Empty pages skip cleanly and an empty state suffix decodes to [].
+#[test]
+fn page_stream_skips_empty_pages_and_handles_empty_suffix() {
+    let empty = state_backed_iterable(&[], b"state-token");
     let reader = scripted(Ok(vec![Ok(vec![]), Ok(varints(&[9])), Ok(vec![])]));
     assert_eq!(decode_beam_vec::<i64>(&empty, &reader), vec![9]);
     assert!(
@@ -316,23 +395,23 @@ fn page_stream_fuses_after_decode_truncated_or_mid_element_page_errors() {
             .next()
             .is_none()
     );
+}
 
-    // A 0-byte decoder or one that swaps in a longer slice fails cleanly without looping.
+#[test]
+fn page_stream_rejects_empty_and_slice_growing_decoders() {
+    let empty = state_backed_iterable(&[], b"state-token");
     let reader = scripted(Ok(vec![Ok(vec![0x01])]));
-    let zst_items: Vec<_> = decode_iter::<ZeroByteElem>(&empty, &reader).collect();
-    assert_eq!(zst_items.len(), 1);
-    assert!(matches!(zst_items[0], Err(CoderError::Format(_))));
+    let empty_items: Vec<_> = decode_iter::<EmptyElem>(&empty, &reader).collect();
+    assert_eq!(empty_items.len(), 1);
+    assert!(matches!(empty_items[0], Err(CoderError::Format(_))));
 
     let grow_items: Vec<_> = decode_iter::<SliceGrowingElem>(&empty, &reader).collect();
     assert_eq!(grow_items.len(), 1);
     assert!(matches!(grow_items[0], Err(CoderError::Format(_))));
 }
 
-/// Checks `LengthPrefixed` state forwarding and fail-fast framing.
-///
-/// A corrupt inner payload inside a complete frame fails on page 1 without fetching more pages.
 #[test]
-fn length_prefixed_decode_in_context_forwards_state_and_bounds_inner_eof() {
+fn length_prefixed_decode_in_context_forwards_state_reader() {
     let inner = state_backed_iterable(&[1], b"state-token");
     let mut framed = varints(&[inner.len() as i64]);
     framed.extend_from_slice(&inner);
@@ -344,11 +423,13 @@ fn length_prefixed_decode_in_context_forwards_state_and_bounds_inner_eof() {
         vec![1, 2, 3]
     );
 
-    // LengthPrefixed<BeamIterable<T>> forwards state_reader and rejects re-encoding while lazy.
     let lp_beam = decode_nested::<LengthPrefixed<BeamIterable<i64>>>(&framed, &reader).unwrap();
     assert!(matches!(lp_beam.encode(), Err(CoderError::Format(_))));
     assert_eq!(lp_beam.into_inner().into_vec().unwrap(), vec![1, 2, 3]);
+}
 
+#[test]
+fn length_prefixed_corrupt_inner_frame_fails_fast_as_format() {
     // A complete 1-byte frame holding a truncated varint fails as Format on page 1.
     let pulls = Arc::new(AtomicUsize::new(0));
     let reader = counting_reader(vec![vec![0x01, 0xAC], vec![0x01, 0x05]], Arc::clone(&pulls));
@@ -357,12 +438,11 @@ fn length_prefixed_decode_in_context_forwards_state_and_bounds_inner_eof() {
             .collect();
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], Err(CoderError::Format(_))));
-    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert_eq!(pulls.load(Ordering::Relaxed), 1);
 }
 
-/// Checks nested state-backed errors and page-split sibling retries.
 #[test]
-fn nested_state_iterable_truncation_and_sibling_retry() {
+fn nested_state_iterable_errors_do_not_pull_outer_page() {
     // Inner truncation, open EOF, or page EOF converts to StateStream without pulling
     // outer page 2.
     for mode in 0..3u8 {
@@ -377,17 +457,17 @@ fn nested_state_iterable_truncation_and_sibling_retry() {
                     state_backed_iterable(&[1], b"unused"),
                 ];
                 Ok(Box::new(pages.into_iter().map(move |p| {
-                    c.fetch_add(1, Ordering::SeqCst);
+                    c.fetch_add(1, Ordering::Relaxed);
                     Ok(p)
                 })))
             }
             b"inner" => {
-                io.fetch_add(1, Ordering::SeqCst);
-                let eof = || CoderError::Io(std::io::Error::new(ErrorKind::UnexpectedEof, "eof"));
+                io.fetch_add(1, Ordering::Relaxed);
+                let eof = || CoderError::Io(io::Error::new(ErrorKind::UnexpectedEof, "eof"));
                 match mode {
-                    0 => Ok(Box::new(std::iter::once(Ok(vec![0xAC])))),
+                    0 => Ok(Box::new(iter::once(Ok(vec![0xAC])))),
                     1 => Err(eof()),
-                    _ => Ok(Box::new(std::iter::once(Err(eof())))),
+                    _ => Ok(Box::new(iter::once(Err(eof())))),
                 }
             }
             other => panic!("unexpected token {other:?}"),
@@ -396,11 +476,13 @@ fn nested_state_iterable_truncation_and_sibling_retry() {
             decode_iter::<Vec<i64>>(&state_backed_iterable(&[], b"outer-token"), &reader).collect();
         assert_eq!(items.len(), 1);
         assert!(matches!(items[0], Err(CoderError::StateStream(_))));
-        assert_eq!(outer_pulls.load(Ordering::SeqCst), 1);
-        assert_eq!(inner_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(outer_pulls.load(Ordering::Relaxed), 1);
+        assert_eq!(inner_opens.load(Ordering::Relaxed), 1);
     }
+}
 
-    // When a sibling String spans outer pages, decoding retries and reopens the inner token.
+#[test]
+fn nested_state_iterable_reopens_when_sibling_spans_pages() {
     let inner_opens = Arc::new(AtomicUsize::new(0));
     let opens = Arc::clone(&inner_opens);
     let reader = fn_reader(move |token| match token {
@@ -410,8 +492,8 @@ fn nested_state_iterable_truncation_and_sibling_retry() {
             Ok(Box::new([Ok(page1), Ok(b"cd".to_vec())].into_iter()))
         }
         b"inner-retry" => {
-            opens.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(std::iter::once(Ok(varints(&[20])))))
+            opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(iter::once(Ok(varints(&[20])))))
         }
         other => panic!("unexpected token {other:?}"),
     });
@@ -425,7 +507,7 @@ fn nested_state_iterable_truncation_and_sibling_retry() {
     })
     .collect();
     assert_eq!(pairs, vec![(vec![10, 20], "abcd".to_string())]);
-    assert_eq!(inner_opens.load(Ordering::SeqCst), 2);
+    assert_eq!(inner_opens.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -446,22 +528,26 @@ fn kv_and_tuple_decode_in_context_forward_state_reader() {
         decode_whole(&triple_bytes, &scripted(Ok(vec![Ok(varints(&[5]))])));
     assert_eq!((n, mid), (7, "mid".to_string()));
     assert_eq!(iter.into_vec().unwrap(), vec![4, 5]);
+}
 
-    // Option<BeamIterable<i64>> forwards state_reader for Some and decodes None cleanly.
+#[test]
+fn option_decode_in_context_forwards_state_reader() {
     let mut some_bytes = vec![0x01];
     some_bytes.extend_from_slice(&state_backed_iterable(&[8], b"state-token"));
     let reader = scripted(Ok(vec![Ok(varints(&[9]))]));
     let decoded: Option<BeamIterable<i64>> = decode_whole(&some_bytes, &reader);
     assert_eq!(decoded.unwrap().into_vec().unwrap(), vec![8, 9]);
     assert!(decode_whole::<Option<BeamIterable<i64>>>(&[0x00], &reader).is_none());
+}
 
-    // Nested lazy BeamIterable<BeamIterable<i64>> forwards state_reader into inner iterables.
+#[test]
+fn nested_beam_iterable_decode_in_context_forwards_state_reader() {
     let nested_reader = fn_reader(|token| match token {
-        b"outer-tok" => Ok(Box::new(std::iter::once(Ok(state_backed_iterable(
+        b"outer-tok" => Ok(Box::new(iter::once(Ok(state_backed_iterable(
             &[10],
             b"inner-tok",
         ))))),
-        b"inner-tok" => Ok(Box::new(std::iter::once(Ok(varints(&[20, 30]))))),
+        b"inner-tok" => Ok(Box::new(iter::once(Ok(varints(&[20, 30]))))),
         other => panic!("unexpected token {other:?}"),
     });
     let nested_values: Vec<Vec<i64>> =
@@ -472,70 +558,40 @@ fn kv_and_tuple_decode_in_context_forward_state_reader() {
 }
 
 #[test]
-fn page_stream_and_custom_suffix_drop_and_fuse_on_eof_and_error() {
-    fn assert_fused<I: FusedIterator>(_: &I) {}
-
-    struct DropIter<I> {
-        inner: I,
-        dropped: Arc<AtomicBool>,
-    }
-    impl<I: Iterator> Iterator for DropIter<I> {
-        type Item = I::Item;
-        fn next(&mut self) -> Option<Self::Item> {
-            self.inner.next()
-        }
-    }
-    impl<I> Drop for DropIter<I> {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let drop_reader = |pages: Vec<Result<Vec<u8>, String>>, dropped: Arc<AtomicBool>| {
-        fn_reader(move |_| {
-            let pages: Vec<_> = pages
-                .iter()
-                .map(|p| p.clone().map_err(CoderError::StateStream))
-                .collect();
-            Ok(Box::new(DropIter {
-                inner: pages.into_iter(),
-                dropped: Arc::clone(&dropped),
-            }))
-        })
-    };
-
-    // PageStream drops immediately on EOF while the iterator is still alive.
-    let dropped_eof = Arc::new(AtomicBool::new(false));
+fn page_stream_drops_and_fuses_on_eof() {
+    let dropped = Arc::new(AtomicBool::new(false));
     let encoded = state_backed_iterable(&[1], b"state-token");
     let mut it = decode_iter::<i64>(
         &encoded,
-        &drop_reader(vec![Ok(varints(&[2]))], Arc::clone(&dropped_eof)),
+        &drop_reader(vec![Ok(varints(&[2]))], Arc::clone(&dropped)),
     );
     assert_fused(&it);
     assert_eq!(it.next().unwrap().unwrap(), 1);
     assert_eq!(it.next().unwrap().unwrap(), 2);
-    assert!(!dropped_eof.load(Ordering::SeqCst));
+    assert!(!dropped.load(Ordering::Relaxed));
     assert!(it.next().is_none());
-    assert!(dropped_eof.load(Ordering::SeqCst));
+    assert!(dropped.load(Ordering::Relaxed));
     assert_eq!(it.size_hint(), (0, Some(0)));
     assert!(it.next().is_none());
+}
 
-    // PageStream drops immediately on error while the iterator is still alive.
-    let dropped_err = Arc::new(AtomicBool::new(false));
+#[test]
+fn page_stream_drops_and_fuses_on_error() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let encoded = state_backed_iterable(&[1], b"state-token");
     let mut it = decode_iter::<i64>(
         &encoded,
-        &drop_reader(
-            vec![Err("stream reset".to_string())],
-            Arc::clone(&dropped_err),
-        ),
+        &drop_reader(vec![Err("stream reset".to_string())], Arc::clone(&dropped)),
     );
     assert_eq!(it.next().unwrap().unwrap(), 1);
     assert!(it.next().unwrap().is_err());
-    assert!(dropped_err.load(Ordering::SeqCst));
+    assert!(dropped.load(Ordering::Relaxed));
     assert_eq!(it.size_hint(), (0, Some(0)));
     assert!(it.next().is_none());
+}
 
-    // A non-fused custom suffix drops and fuses on both None and Err.
+#[test]
+fn custom_suffix_drops_and_fuses_on_eof_and_error() {
     for fail_second in [false, true] {
         let polls = Arc::new(AtomicUsize::new(0));
         let poll_ref = Arc::clone(&polls);
@@ -543,7 +599,7 @@ fn page_stream_and_custom_suffix_drop_and_fuse_on_eof_and_error() {
         let mut it = BeamIterable::with_suffix(
             vec![1],
             Box::new(DropIter {
-                inner: std::iter::from_fn(move || match poll_ref.fetch_add(1, Ordering::SeqCst) {
+                inner: iter::from_fn(move || match poll_ref.fetch_add(1, Ordering::Relaxed) {
                     0 => Some(Ok(2)),
                     1 if fail_second => Some(Err(CoderError::Format("boom".to_string()))),
                     1 => None,
@@ -561,9 +617,46 @@ fn page_stream_and_custom_suffix_drop_and_fuse_on_eof_and_error() {
         } else {
             assert!(it.next().is_none());
         }
-        assert!(suffix_dropped.load(Ordering::SeqCst));
+        assert!(suffix_dropped.load(Ordering::Relaxed));
         assert_eq!(it.size_hint(), (0, Some(0)));
         assert!(it.next().is_none());
-        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
     }
+}
+
+#[test]
+fn into_vec_reserves_suffix_size_hint() {
+    struct HintedSuffix {
+        yielded: bool,
+    }
+    impl Iterator for HintedSuffix {
+        type Item = Result<i64, CoderError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.yielded {
+                return None;
+            }
+            self.yielded = true;
+            Some(Ok(2))
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            if self.yielded {
+                (0, Some(0))
+            } else {
+                (100, None)
+            }
+        }
+    }
+
+    // Reserve uses the suffix lower bound before draining items.
+    let values = BeamIterable::with_suffix(vec![1], Box::new(HintedSuffix { yielded: false }))
+        .into_vec()
+        .unwrap();
+    assert_eq!(values, vec![1, 2]);
+    assert!(
+        values.capacity() >= 101,
+        "capacity was {}",
+        values.capacity()
+    );
 }

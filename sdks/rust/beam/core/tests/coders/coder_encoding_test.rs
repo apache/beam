@@ -962,10 +962,18 @@ fn skip_nested_advances_past_composite_types() {
         &LengthPrefixed::new("alpha".to_string()),
         &LengthPrefixed::new("beta".to_string()),
     );
-    assert_skip_then_decode(
-        &BeamIterable::from_vec(vec![1i64, 2]),
-        &BeamIterable::from_vec(vec![3i64]),
-    );
+    let mut iter_buf = Vec::new();
+    BeamIterable::from_vec(vec![1i64, 2])
+        .encode_element(&mut iter_buf)
+        .unwrap();
+    BeamIterable::from_vec(vec![3i64])
+        .encode_element(&mut iter_buf)
+        .unwrap();
+    let mut iter_reader = iter_buf.as_slice();
+    <BeamIterable<i64>>::skip_nested(&mut iter_reader).unwrap();
+    let decoded = <BeamIterable<i64>>::decode_element(&mut iter_reader).unwrap();
+    assert_eq!(decoded.into_vec().unwrap(), vec![3i64]);
+    assert!(iter_reader.is_empty());
 
     // Invalid nullable tag still fails skip_nested.
     assert!(<Option<String>>::skip_nested(&mut [0x02u8].as_slice()).is_err());

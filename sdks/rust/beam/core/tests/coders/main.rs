@@ -21,5 +21,6 @@
 
 mod beam_iterable_streaming_test;
 mod coder_encoding_test;
+mod common;
 mod instant_test;
 mod iterable_framing_test;

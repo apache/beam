@@ -19,11 +19,14 @@
 
 //! Coder for in-memory iterables (`beam:coder:iterable:v1`).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::marker::PhantomData;
 
 use crate::coders::URN_ITERABLE;
-use crate::coders::iterable::{BeamIterable, decode_iterable_with_state, skip_iterable};
+use crate::coders::iterable::{
+    BeamIterable, MAX_EMPTY_ELEMENTS, decode_iterable_with_state, skip_iterable,
+};
 use crate::coders::standard::{decode_iterable, write_count};
 use crate::coders::traits::{
     Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap, FieldMapState,
@@ -33,12 +36,13 @@ use crate::schema::{Schema, SchemaError};
 /// Coder for `Vec<T>` and `BeamIterable<T>` (`beam:coder:iterable:v1`).
 ///
 /// Writes a 32-bit big-endian count and nested elements, and decodes fixed or chunked forms.
-/// Decoding rejects more than 1,024 zero-byte elements per iterable to bound hostile counts.
+/// Encoding and decoding reject more than 1,024 empty-encoded elements per iterable.
 pub struct IterableCoder<T, C> {
     element_coder: C,
     _marker: PhantomData<T>,
 }
 
+// Manual Clone avoids adding a T: Clone bound from PhantomData<T>.
 impl<T, C: Clone> Clone for IterableCoder<T, C> {
     fn clone(&self) -> Self {
         Self {
@@ -48,6 +52,7 @@ impl<T, C: Clone> Clone for IterableCoder<T, C> {
     }
 }
 
+// Manual Debug avoids adding a T: Debug bound from PhantomData<T>.
 impl<T, C: fmt::Debug> fmt::Debug for IterableCoder<T, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IterableCoder")
@@ -69,11 +74,32 @@ impl<T, C: Coder<T>> IterableCoder<T, C> {
 /// Encodes `items` as a 32-bit big-endian count followed by each item encoded by `encode_item`.
 pub(in crate::coders) fn encode_iterable_elements<T>(
     items: &[T],
-    writer: &mut Vec<u8>,
-    mut encode_item: impl FnMut(&T, &mut Vec<u8>) -> Result<(), CoderError>,
+    output: &mut Vec<u8>,
+    encode_item: impl Fn(&T, &mut Vec<u8>) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
-    write_count(items.len(), writer)?;
-    items.iter().try_for_each(|item| encode_item(item, writer))
+    write_count(items.len(), output)?;
+    let mut empty_elements = 0usize;
+    for item in items {
+        let before = output.len();
+        encode_item(item, output)?;
+        match output.len().cmp(&before) {
+            Ordering::Less => {
+                return Err(CoderError::Format(
+                    "iterable element encoder truncated output buffer".to_string(),
+                ));
+            }
+            Ordering::Equal => {
+                empty_elements += 1;
+                if empty_elements > MAX_EMPTY_ELEMENTS {
+                    return Err(CoderError::Format(format!(
+                        "empty-encoded iterable element count exceeds limit {MAX_EMPTY_ELEMENTS}"
+                    )));
+                }
+            }
+            Ordering::Greater => {}
+        }
+    }
+    Ok(())
 }
 
 impl<T: Send + Sync + 'static, C: Coder<T>> Coder<Vec<T>> for IterableCoder<T, C> {
