@@ -45,3 +45,4 @@ export const DEFAULT_MAX_REVIEWS_PER_WINDOW = 10;
 export const DEFAULT_RATE_LIMIT_WINDOW_DAYS = 10;
 export const REVIEWER_ASSIGNMENTS_DIR = "state/reviewer-assignments";
 export const PR_STATE_DIR = "state/pr-state";
+export const MANUAL_REVIEW_COMMAND = "r: @username";
