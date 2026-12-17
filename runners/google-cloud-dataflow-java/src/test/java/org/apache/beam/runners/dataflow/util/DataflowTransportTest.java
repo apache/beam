@@ -17,11 +17,23 @@
  */
 package org.apache.beam.runners.dataflow.util;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.api.services.dataflow.Dataflow;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
 import org.apache.beam.sdk.extensions.gcp.auth.TestCredential;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -97,6 +109,47 @@ public class DataflowTransportTest {
     options.setDataflowEndpoint("v0neverExisted");
     Dataflow client = DataflowTransport.newDataflowClient(options).build();
     assertEquals("https://custom-dataflow.example.com/v0neverExisted/", client.getBaseUrl());
+  }
+
+  @Test
+  public void testUserAgentNamesAiAgent() throws IOException {
+    assertThat(
+        userAgentOfARequest(Map.of("CLAUDECODE", "1")),
+        startsWith("MyPipeline agent-name/claude_code "));
+  }
+
+  @Test
+  public void testUserAgentWithoutAiAgent() throws IOException {
+    String userAgent = userAgentOfARequest(Map.of());
+    assertThat(userAgent, startsWith("MyPipeline "));
+    assertThat(userAgent, not(containsString("agent-name/")));
+  }
+
+  /** Sends one Dataflow API request to a local server and returns its User-Agent header. */
+  private String userAgentOfARequest(Map<String, String> env) throws IOException {
+    List<String> userAgents = new ArrayList<>();
+    HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          userAgents.add(exchange.getRequestHeaders().getFirst("User-Agent"));
+          byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, body.length);
+          try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+          }
+        });
+    server.start();
+    try {
+      options.setAppName("MyPipeline");
+      options.setDataflowEndpoint("http://localhost:" + server.getAddress().getPort() + "/");
+      Dataflow client = DataflowTransport.newDataflowClient(options, env).build();
+      client.projects().locations().jobs().get("project", "region", "job").execute();
+    } finally {
+      server.stop(0);
+    }
+    return userAgents.get(0);
   }
 
   @Test

@@ -24,11 +24,15 @@ import com.google.api.services.dataflow.model.CounterMetadata;
 import com.google.api.services.dataflow.model.CounterStructuredName;
 import com.google.api.services.dataflow.model.CounterStructuredNameAndMetadata;
 import com.google.api.services.dataflow.model.CounterUpdate;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import java.io.Closeable;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import org.apache.beam.runners.core.metrics.ExecutionStateTracker;
 import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState;
+import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker;
+import org.apache.beam.runners.dataflow.worker.DataflowExecutionContext.DataflowExecutionStateTracker.StepProcessingStats;
 import org.apache.beam.runners.dataflow.worker.MetricsToCounterUpdateConverter.Kind;
 import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
@@ -38,8 +42,6 @@ import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.OperationContext;
 import org.apache.beam.sdk.metrics.MetricsContainer;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.format.PeriodFormatter;
@@ -70,23 +72,8 @@ public class DataflowOperationContext implements OperationContext {
   private final MetricsContainer metricsContainer;
   private final ExecutionStateTracker executionStateTracker;
   private final DataflowExecutionStateRegistry executionStateRegistry;
+  private final @Nullable ProcessScope processScope;
 
-  DataflowOperationContext(
-      CounterFactory counterFactory,
-      NameContext nameContext,
-      MetricsContainer metricsContainer,
-      ExecutionStateTracker executionStateTracker,
-      DataflowExecutionStateRegistry executionStateRegistry) {
-    this(
-        counterFactory,
-        nameContext,
-        metricsContainer,
-        executionStateTracker,
-        executionStateRegistry,
-        ScopedProfiler.INSTANCE);
-  }
-
-  @VisibleForTesting
   DataflowOperationContext(
       CounterFactory counterFactory,
       NameContext nameContext,
@@ -106,6 +93,28 @@ public class DataflowOperationContext implements OperationContext {
     processTimersState = newExecutionState(ExecutionStateTracker.PROCESS_TIMERS_STATE_NAME);
     finishState = newExecutionState(ExecutionStateTracker.FINISH_STATE_NAME);
     abortState = newExecutionState(ExecutionStateTracker.ABORT_STATE_NAME);
+
+    ProcessScope resolvedScope = null;
+    if (executionStateTracker != null && processElementState != null) {
+      if (executionStateTracker.getClass() == DataflowExecutionStateTracker.class) {
+        DataflowExecutionStateTracker dfTracker =
+            (DataflowExecutionStateTracker) executionStateTracker;
+        if (dfTracker.supportsFastProcessElementTransition()) {
+          StepProcessingStats stepStats = null;
+          if (dfTracker.isStreaming()
+              && processElementState instanceof DataflowExecutionState
+              && processElementState.isProcessElementState) {
+            NameContext stepName = ((DataflowExecutionState) processElementState).getStepName();
+            String userName = stepName != null ? stepName.userName() : null;
+            stepStats = userName != null ? dfTracker.getOrCreateStepStats(userName) : null;
+          }
+          resolvedScope = new ProcessScope(dfTracker, processElementState, stepStats);
+        }
+      } else if (executionStateTracker.supportsDirectTransition()) {
+        resolvedScope = new ProcessScope(executionStateTracker, processElementState, null);
+      }
+    }
+    this.processScope = resolvedScope;
   }
 
   public ExecutionState newExecutionState(String stateName) {
@@ -117,9 +126,18 @@ public class DataflowOperationContext implements OperationContext {
     return enter(startState);
   }
 
+  /**
+   * Enters the {@code process} execution state.
+   *
+   * <p>To avoid per-element allocations, this context may return the same internal {@link
+   * Closeable} instance across sequential {@code enterProcess()} calls on the execution thread.
+   * Callers must close each returned handle once before calling {@code enterProcess()} again (e.g.
+   * via {@code try-with-resources}), and must not retain or close a handle more than once.
+   */
   @Override
   public Closeable enterProcess() {
-    return enter(processElementState);
+    ProcessScope scope = this.processScope;
+    return scope != null ? scope.enter() : executionStateTracker.enterState(processElementState);
   }
 
   @Override
@@ -155,6 +173,56 @@ public class DataflowOperationContext implements OperationContext {
 
   private Closeable enter(ExecutionState state) {
     return executionStateTracker.enterState(state);
+  }
+
+  private static final class ProcessScope implements Closeable {
+    private final ExecutionStateTracker tracker;
+    private final ExecutionState processElementState;
+    // Non-null only for streaming DataflowExecutionStateTracker with a non-null user step name.
+    private final @Nullable StepProcessingStats stepStats;
+    private boolean inUse;
+    private @Nullable ExecutionState previous;
+
+    ProcessScope(
+        ExecutionStateTracker tracker,
+        ExecutionState processElementState,
+        @Nullable StepProcessingStats stepStats) {
+      this.tracker = tracker;
+      this.processElementState = processElementState;
+      this.stepStats = stepStats;
+    }
+
+    Closeable enter() {
+      if (!inUse) {
+        inUse = true;
+        try {
+          previous =
+              stepStats != null
+                  ? ((DataflowExecutionStateTracker) tracker)
+                      .enterStreamingProcessDirect(processElementState, stepStats)
+                  : tracker.enterStateDirect(processElementState);
+          return this;
+        } catch (Throwable t) {
+          inUse = false;
+          previous = null;
+          throw t;
+        }
+      }
+      return tracker.enterState(processElementState);
+    }
+
+    @Override
+    public void close() {
+      Preconditions.checkState(inUse, "ProcessScope closed without a matching enterProcess() call");
+      ExecutionState prev = previous;
+      previous = null;
+      inUse = false;
+      if (stepStats != null) {
+        ((DataflowExecutionStateTracker) tracker).exitStreamingProcessDirect(prev);
+      } else {
+        tracker.exitStateDirect(prev);
+      }
+    }
   }
 
   /**

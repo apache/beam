@@ -17,10 +17,10 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Verify.verify;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Verify.verifyNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Verify.verify;
+import static com.google.common.base.Verify.verifyNotNull;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -198,9 +198,18 @@ final class GrpcGetDataStream
         verify(!alreadyPresent, "Request already sent, id: %s", request.id());
       }
 
-      if (!trySend(batch.asGetDataRequest())) {
-        // The stream broke before this call went through; onFlushPending will retry the fetch.
-        LOG.debug("GetData stream broke before call started.");
+      try {
+        if (!trySend(batch.asGetDataRequest())) {
+          // The stream broke before this call went through; onFlushPending will retry the fetch.
+          LOG.debug("GetData stream broke before call started.");
+        }
+      } catch (Throwable t) {
+        // Catches shutdown/send errors (e.g. WindmillStreamShutdownException, WindmillRpcException)
+        // so retrying waiters can reuse IDs; if trySend returns false, onDone replaces handler.
+        for (QueuedRequest request : batch.requestsView()) {
+          pending.remove(request.id(), request.getResponseStream());
+        }
+        throw t;
       }
     }
 

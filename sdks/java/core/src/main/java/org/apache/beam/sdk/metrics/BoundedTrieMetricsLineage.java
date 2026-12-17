@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.metrics;
 
+import com.google.common.collect.ImmutableList;
 import org.apache.beam.sdk.lineage.LineageBase;
 import org.apache.beam.sdk.options.PipelineOptions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /**
  * Lineage implementation that stores lineage information in {@link BoundedTrie} metrics.

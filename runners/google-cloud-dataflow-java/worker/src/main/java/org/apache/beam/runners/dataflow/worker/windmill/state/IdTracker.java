@@ -17,6 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.Map;
@@ -32,12 +38,6 @@ import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.state.StateContexts;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Range;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.RangeSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeRangeSet;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 
@@ -239,7 +239,7 @@ final class IdTracker {
       Map<Range<Instant>, RangeSet<Long>> idsAvailable,
       Map<Range<Instant>, RangeSet<Instant>> subRangeDeletions) {
     if (idsAvailable.isEmpty()) {
-      idsAvailable.clear();
+      idsAvailableValue.clear();
     } else {
       idsAvailableValue.write(idsAvailable);
     }

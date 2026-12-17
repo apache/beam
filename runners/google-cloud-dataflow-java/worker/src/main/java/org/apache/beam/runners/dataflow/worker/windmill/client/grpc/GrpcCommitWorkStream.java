@@ -17,13 +17,14 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.EvictingQueue;
 import java.io.PrintWriter;
 import java.time.Duration;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,8 +50,6 @@ import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.EvictingQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -154,7 +153,10 @@ final class GrpcCommitWorkStream
     try (Batcher resendBatcher = new Batcher()) {
       for (Map.Entry<Long, StreamAndRequest> entry : pending.entrySet()) {
         CommitWorkPhysicalStreamHandler requestHandler = entry.getValue().handler;
-        checkState(requestHandler != currentPhysicalStream);
+        if (requestHandler == currentPhysicalStream) {
+          checkState(!isNewStream, "Found request on newly created currentPhysicalStream.");
+          continue;
+        }
         if (requestHandler != null && closingPhysicalStreams.contains(requestHandler)) {
           LOG.debug(
               "Not resending request that is active on background half-closing physical stream.");
@@ -246,18 +248,20 @@ final class GrpcCommitWorkStream
         // Remove the requests that have exceeded the retry time so they are not retried.
         long nowNanos = System.nanoTime();
         long maxRetryDurationNanos = maxRetryDuration.toNanos();
-        Iterator<Map.Entry<Long, StreamAndRequest>> iterator = pending.entrySet().iterator();
         int keptRequests = 0, removedRequests = 0;
-        while (iterator.hasNext()) {
-          StreamAndRequest streamAndRequest = checkNotNull(iterator.next().getValue());
+        for (Map.Entry<Long, StreamAndRequest> entry : pending.entrySet()) {
+          StreamAndRequest streamAndRequest = checkNotNull(entry.getValue());
           PendingRequest pendingRequest = streamAndRequest.request;
           if (!belongsToThisHandler(streamAndRequest)
               || nowNanos - pendingRequest.getStartTimeNanos() < maxRetryDurationNanos) {
             ++keptRequests;
             continue;
           }
+          if (!pending.remove(entry.getKey(), streamAndRequest)) {
+            // Handle concurrent removal by onResponse().
+            continue;
+          }
           ++removedRequests;
-          iterator.remove();
           try {
             pendingRequest.completeWithStatus(CommitStatus.ABORTED);
           } catch (RuntimeException e) {
@@ -293,11 +297,11 @@ final class GrpcCommitWorkStream
   @Override
   protected synchronized void shutdownInternal() {
     logMissingResponse = false;
-    Iterator<StreamAndRequest> pendingRequests = pending.values().iterator();
-    while (pendingRequests.hasNext()) {
-      PendingRequest pendingRequest = pendingRequests.next().request;
-      pendingRequest.abort();
-      pendingRequests.remove();
+    for (Long id : pending.keySet()) {
+      @Nullable StreamAndRequest entry = pending.remove(id);
+      if (entry != null) {
+        entry.request.abort();
+      }
     }
   }
 
@@ -340,7 +344,14 @@ final class GrpcCommitWorkStream
           id,
           new StreamAndRequest(
               (CommitWorkPhysicalStreamHandler) currentPhysicalStream, pendingRequest));
-      trySend(chunk);
+      try {
+        trySend(chunk);
+      } catch (WindmillStreamShutdownException e) {
+        // Catches shutdown race in trySend so shutdownInternal() won't double-abort after
+        // Batcher.flush(); if trySend returns false, pending stays for stream retry/abort.
+        pending.remove(id);
+        throw e;
+      }
     }
   }
 
@@ -373,7 +384,14 @@ final class GrpcCommitWorkStream
             new StreamAndRequest(
                 (CommitWorkPhysicalStreamHandler) currentPhysicalStream, entry.getValue()));
       }
-      trySend(request);
+      try {
+        trySend(request);
+      } catch (WindmillStreamShutdownException e) {
+        // Catches shutdown race in trySend so shutdownInternal() won't double-abort after
+        // Batcher.flush(); if trySend returns false, pending stays for stream retry/abort.
+        requests.keySet().forEach(pending::remove);
+        throw e;
+      }
     }
   }
 
@@ -391,29 +409,36 @@ final class GrpcCommitWorkStream
           id,
           new StreamAndRequest(
               (CommitWorkPhysicalStreamHandler) currentPhysicalStream, pendingRequest));
-      for (int i = 0;
-          i < serializedCommit.size();
-          i += AbstractWindmillStream.RPC_STREAM_CHUNK_SIZE) {
-        int end = i + AbstractWindmillStream.RPC_STREAM_CHUNK_SIZE;
-        ByteString chunk = serializedCommit.substring(i, Math.min(end, serializedCommit.size()));
-        StreamingCommitRequestChunk.Builder chunkBuilder =
-            StreamingCommitRequestChunk.newBuilder()
-                .setRequestId(id)
-                .setSerializedWorkItemCommit(chunk)
-                .setComputationId(pendingRequest.computationId())
-                .setShardingKey(pendingRequest.shardingKey())
-                .setCommitType(pendingRequest.commitType());
-        int remaining = serializedCommit.size() - end;
-        if (remaining > 0) {
-          chunkBuilder.setRemainingBytesForWorkItem(remaining);
-        }
-        StreamingCommitWorkRequest requestChunk =
-            StreamingCommitWorkRequest.newBuilder().addCommitChunk(chunkBuilder).build();
+      try {
+        for (int i = 0;
+            i < serializedCommit.size();
+            i += AbstractWindmillStream.RPC_STREAM_CHUNK_SIZE) {
+          int end = i + AbstractWindmillStream.RPC_STREAM_CHUNK_SIZE;
+          ByteString chunk = serializedCommit.substring(i, Math.min(end, serializedCommit.size()));
+          StreamingCommitRequestChunk.Builder chunkBuilder =
+              StreamingCommitRequestChunk.newBuilder()
+                  .setRequestId(id)
+                  .setSerializedWorkItemCommit(chunk)
+                  .setComputationId(pendingRequest.computationId())
+                  .setShardingKey(pendingRequest.shardingKey())
+                  .setCommitType(pendingRequest.commitType());
+          int remaining = serializedCommit.size() - end;
+          if (remaining > 0) {
+            chunkBuilder.setRemainingBytesForWorkItem(remaining);
+          }
+          StreamingCommitWorkRequest requestChunk =
+              StreamingCommitWorkRequest.newBuilder().addCommitChunk(chunkBuilder).build();
 
-        if (!trySend(requestChunk)) {
-          // The stream broke, don't try to send the rest of the chunks here.
-          break;
+          if (!trySend(requestChunk)) {
+            // The stream broke, don't try to send the rest of the chunks here.
+            break;
+          }
         }
+      } catch (WindmillStreamShutdownException e) {
+        // Catches shutdown race in trySend so shutdownInternal() won't double-abort after
+        // Batcher.flush(); if trySend returns false, pending stays for stream retry/abort.
+        pending.remove(id);
+        throw e;
       }
     }
   }

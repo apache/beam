@@ -138,6 +138,21 @@ class WindowTest(unittest.TestCase):
     self.assertEqual([IntervalWindow(4.0, 7.5), IntervalWindow(1.5, 5.0)],
                      windowfn.assign(context('v', 4.5)))
 
+  def test_window_fns_reject_non_positive_parameters(self):
+    for value in (0, -5):
+      with self.subTest(window_fn='FixedWindows', size=value):
+        with self.assertRaisesRegex(ValueError, 'size'):
+          FixedWindows(size=value)
+      with self.subTest(window_fn='SlidingWindows', size=value):
+        with self.assertRaisesRegex(ValueError, 'size'):
+          SlidingWindows(size=value, period=5)
+      with self.subTest(window_fn='SlidingWindows', period=value):
+        with self.assertRaisesRegex(ValueError, 'period'):
+          SlidingWindows(size=10, period=value)
+      with self.subTest(window_fn='Sessions', gap_size=value):
+        with self.assertRaisesRegex(ValueError, 'size'):
+          Sessions(gap_size=value)
+
   def test_sessions_merging(self):
     windowfn = Sessions(10)
 
@@ -369,6 +384,24 @@ class WindowTest(unittest.TestCase):
     self.assertEqual(u, IntervalWindow(10, 40))
     self.assertEqual(u.start, Timestamp(10))
     self.assertEqual(u.end, Timestamp(40))
+
+  def test_interval_window_intersects(self):
+    w1 = IntervalWindow(10, 20)
+    w2 = IntervalWindow(15, 25)
+    w3 = IntervalWindow(30, 40)
+    adjacent = IntervalWindow(20, 30)
+    contained = IntervalWindow(12, 18)
+
+    self.assertTrue(w1.intersects(w1))
+    self.assertTrue(w1.intersects(w2))
+    self.assertTrue(w2.intersects(w1))
+    self.assertTrue(w1.intersects(contained))
+    self.assertTrue(contained.intersects(w1))
+
+    self.assertFalse(w1.intersects(w3))
+    self.assertFalse(w3.intersects(w1))
+    self.assertFalse(w1.intersects(adjacent))
+    self.assertFalse(adjacent.intersects(w1))
 
 
 class RunnerApiTest(unittest.TestCase):

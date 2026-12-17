@@ -17,8 +17,6 @@
 
 """Unit tests for the ShardedKeyTypeConstraint."""
 
-# pytype: skip-file
-
 from apache_beam.typehints import Tuple
 from apache_beam.typehints import typehints
 from apache_beam.typehints.sharded_key_type import ShardedKeyType
@@ -52,7 +50,7 @@ class ShardedKeyTypeConstraintTest(TypeHintTestCase):
   def test_type_check_invalid_key_type(self):
     constraint = ShardedKeyType[int]
     obj = ShardedKey(key='abc', shard_id=b'123')
-    with self.assertRaises((TypeError, TypeError)) as e:
+    with self.assertRaises(TypeError) as e:
       constraint.type_check(obj)
     self.assertEqual(
         "ShardedKey[<class \'int\'>] type-constraint violated. The type of key "
@@ -71,14 +69,14 @@ class ShardedKeyTypeConstraintTest(TypeHintTestCase):
     self.assertIsNone(constraint.type_check(obj))
 
   def test_match_type_variables(self):
-    K = typehints.TypeVariable('K')  # pylint: disable=invalid-name
+    K = typehints.TypeVariable('K')
     constraint = ShardedKeyType[K]
     self.assertEqual({K: int},
                      constraint.match_type_variables(ShardedKeyType[int]))
 
   def test_getitem(self):
-    K = typehints.TypeVariable('K')  # pylint: disable=invalid-name
-    T = typehints.TypeVariable('T')  # pylint: disable=invalid-name
+    K = typehints.TypeVariable('K')
+    T = typehints.TypeVariable('T')
     with self.assertRaisesRegex(TypeError,
                                 'Parameter to ShardedKeyType hint.*'):
       _ = ShardedKeyType[K, T]

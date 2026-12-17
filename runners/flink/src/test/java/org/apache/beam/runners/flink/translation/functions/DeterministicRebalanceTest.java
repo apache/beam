@@ -37,20 +37,32 @@ import org.junit.Test;
 public class DeterministicRebalanceTest {
 
   /**
-   * Returns the number of elements each receiver gets when the {@code k}-th of {@code numElements}
-   * elements starts on sender {@code k mod numSenders}, as after a perfect round-robin.
+   * Returns the number of elements each receiver gets when sender {@code i} emits {@code
+   * elementsPerSender[i]} elements.
    */
-  private static int[] receiverCounts(int numElements, int numSenders, int numReceivers) {
+  private static int[] receiverCounts(int[] elementsPerSender, int numReceivers) {
     int[] counts = new int[numReceivers];
-    for (int sender = 0; sender < numSenders; sender++) {
-      // Each sender subtask has its own partitioner instance.
+    for (int sender = 0; sender < elementsPerSender.length; sender++) {
       DeterministicRoundRobinPartitioner partitioner = new DeterministicRoundRobinPartitioner();
-      long key = SenderKey.of(sender, numSenders);
-      for (int k = sender; k < numElements; k += numSenders) {
+      long key = SenderKey.of(sender, elementsPerSender.length);
+      for (int k = 0; k < elementsPerSender[sender]; k++) {
         counts[partitioner.partition(key, numReceivers)]++;
       }
     }
     return counts;
+  }
+
+  /**
+   * Returns per-sender element counts where only senders {@code first} to {@code first + numBusy -
+   * 1} of {@code numSenders} have elements, {@code numElements} in total, dealt round-robin.
+   */
+  private static int[] consecutiveBusySenders(
+      int numSenders, int first, int numBusy, int numElements) {
+    int[] elementsPerSender = new int[numSenders];
+    for (int k = 0; k < numElements; k++) {
+      elementsPerSender[first + k % numBusy]++;
+    }
+    return elementsPerSender;
   }
 
   private static void assertBalanced(int[] counts, int numElements) {
@@ -66,12 +78,12 @@ public class DeterministicRebalanceTest {
   public void testFewElementsPerSenderStayBalanced() {
     // About 2.6 elements per sender, as when 17,776 files are reshuffled at parallelism 6,900:
     // random start channels leave about 7.6% of the receivers empty.
-    assertBalanced(receiverCounts(17_776, 6_900, 6_900), 17_776);
+    assertBalanced(receiverCounts(consecutiveBusySenders(6_900, 0, 6_900, 17_776), 6_900), 17_776);
   }
 
   @Test
   public void testSingleSenderRoundRobinsOverAllReceivers() {
-    int[] counts = receiverCounts(70, 1, 7);
+    int[] counts = receiverCounts(consecutiveBusySenders(1, 0, 1, 70), 7);
     int[] expected = new int[7];
     Arrays.fill(expected, 10);
     assertArrayEquals(expected, counts);
@@ -79,8 +91,8 @@ public class DeterministicRebalanceTest {
 
   @Test
   public void testFewerSendersThanReceivers() {
-    assertBalanced(receiverCounts(25, 5, 20), 25);
-    assertBalanced(receiverCounts(10_003, 3, 10), 10_003);
+    assertBalanced(receiverCounts(consecutiveBusySenders(5, 0, 5, 25), 20), 25);
+    assertBalanced(receiverCounts(consecutiveBusySenders(3, 0, 3, 10_003), 10), 10_003);
   }
 
   @Test
@@ -90,12 +102,33 @@ public class DeterministicRebalanceTest {
     // would give a Poisson spread instead: here a standard deviation of about 2.5 around 6.2.
     int numSenders = 20;
     int numReceivers = 6;
-    int[] counts = receiverCounts(37, numSenders, numReceivers);
+    int[] counts =
+        receiverCounts(consecutiveBusySenders(numSenders, 0, numSenders, 37), numReceivers);
     assertEquals(37, Arrays.stream(counts).sum());
     int min = Arrays.stream(counts).min().getAsInt();
     int max = Arrays.stream(counts).max().getAsInt();
     int bound = (numSenders + numReceivers - 1) / numReceivers;
     assertTrue("got min " + min + " and max " + max, min > 0 && max - min <= bound);
+  }
+
+  @Test
+  public void testConsecutiveBusySendersSpreadOverAllReceivers() {
+    // 48 file patterns statically assigned to the first 48 of 1,760 subtasks match 4,885 files,
+    // about 102 per busy sender. Start channels floor(i * N / M) = i made their round-robin ranges
+    // overlap on receivers 0 to 147, up to 48 files each, while the other receivers got none.
+    int numSenders = 1_760;
+    int numElements = 4_885;
+    int fairShare = (numElements + numSenders - 1) / numSenders;
+    for (int first : new int[] {0, 800, numSenders - 48}) {
+      int[] counts =
+          receiverCounts(consecutiveBusySenders(numSenders, first, 48, numElements), numSenders);
+      assertEquals(numElements, Arrays.stream(counts).sum());
+      int min = Arrays.stream(counts).min().getAsInt();
+      int max = Arrays.stream(counts).max().getAsInt();
+      assertTrue(
+          "busy senders from " + first + ": got min " + min + " and max " + max,
+          min > 0 && max <= fairShare + 2);
+    }
   }
 
   @Test

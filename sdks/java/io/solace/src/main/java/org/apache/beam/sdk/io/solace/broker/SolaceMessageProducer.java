@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.solace.broker;
 import static org.apache.beam.sdk.io.solace.broker.MessageProducerUtils.createJCSMPSendMultipleEntry;
 import static org.apache.beam.sdk.io.solace.broker.MessageProducerUtils.createMessage;
 
+import com.google.common.collect.ImmutableSet;
 import com.solacesystems.jcsmp.BytesXMLMessage;
 import com.solacesystems.jcsmp.DeliveryMode;
 import com.solacesystems.jcsmp.Destination;
@@ -34,7 +35,6 @@ import org.apache.beam.sdk.io.solace.RetryCallableManager;
 import org.apache.beam.sdk.io.solace.data.Solace;
 import org.apache.beam.sdk.io.solace.data.Solace.PublishResult;
 import org.apache.beam.sdk.transforms.SerializableFunction;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 @Internal
 public class SolaceMessageProducer implements MessageProducer {

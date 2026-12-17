@@ -71,7 +71,16 @@ class pyrefly(Command):
     return os.path.join(project_path, to_filename(ei_cmd.egg_name))
 
   def run(self):
-    args = ['pyrefly', 'check', self.get_project_path()]
+    # --use-ignore-files=false is required because the Gradle toxTask runs
+    # this from a copy of the SDK placed under a build/ directory, which is
+    # matched by the repository's root .gitignore (**/build/**/*). Without it
+    # pyrefly finds no files to check in CI.
+    args = [
+        'pyrefly',
+        'check',
+        self.get_project_path(),
+        '--use-ignore-files=false',
+    ]
     result = subprocess.call(args)
     if result != 0:
       raise DistutilsError("pyrefly exited with status %d" % result)
@@ -171,10 +180,6 @@ qdrant_dependency = ['qdrant-client>=1.15.0']
 # in tox.ini.
 xgboost_dependency = [
     'xgboost>=2.0.0,<4',
-    # apache_beam.ml.inference.xgboost_inference imports datatable directly.
-    # 1.1.0 is the first release with Python 3.10+ wheels; no release has
-    # wheels for Python 3.13+.
-    'datatable>=1.1.0,<2',
 ]
 
 # tensorflow-transform 1.21 (via tfx-bsl 1.21) requires
@@ -185,13 +190,13 @@ ml_base_core = [
     'onnxruntime',
     'onnx>=1.14.1,<2',
     'onnxscript>=0.5.0,<1',
-    'langchain',
+    'langchain-text-splitters',
     'sentence-transformers>=2.2.2',
     'skl2onnx',
     'pyod>=0.7.6',  # 0.7.5 crashes setuptools
     # Keep in line with the tensorflow extra and the py*-tensorflow-*
     # environments in tox.ini.
-    'tensorflow>=2.16.0,<2.22',
+    'tensorflow>=2.16.0,<2.23',
     # tensorflow transitive dep, lower versions not compatible with Python3.10+
     'absl-py>=0.12.0',
     # tensorflow-hub<0.16 imports tf.compat.v1.estimator, which was removed in
@@ -485,8 +490,8 @@ if __name__ == '__main__':
       # BEAM-8840: Do NOT use tests_require or setup_requires.
       extras_require={
           'dev': [
-            'pyrefly==1.1.1',
-            'ruff==0.15.22',
+            'pyrefly==1.5.0',
+            'ruff==0.17.6',
             'yapf==0.43.0',
           ],
           'dill': [
@@ -571,7 +576,7 @@ if __name__ == '__main__':
               'google-cloud-videointelligence>=2.0,<3',
               'google-cloud-vision>=2,<4',
               'google-cloud-recommendations-ai>=0.1.0,<0.11.0',
-              'google-cloud-aiplatform>=1.26.0, < 2.0',
+              'google-cloud-aiplatform>=1.26.0, < 3.0',
               'cloud-sql-python-connector>=1.18.2,<2.0.0',
               'python-tds>=1.16.1',
               'pg8000>=1.31.5',
@@ -617,7 +622,6 @@ if __name__ == '__main__':
           # extras. Keeping the bounds open as much as possible so that we
           # can find out early when Beam doesn't work with new versions.
           'ml_test': [
-              'datatable',
               # tensorflow-transform requires dill, but doesn't set dill as a
               # hard requirement in setup.py.
               'dill',  # match tft extra.
@@ -630,8 +634,6 @@ if __name__ == '__main__':
               # which tensorflow-transform 1.21 requires.
               'tf2onnx>=1.17.0,<1.18',
           ] + ml_base_core,
-          # xgboost_dependency includes datatable, which only has wheels for
-          # Python <=3.12, so it is limited to the 3.11 and 3.12 test extras.
           'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency,
           'p312_ml_test': [
               'typesafe-sdk>=0.7.1,<0.8',
@@ -669,19 +671,19 @@ if __name__ == '__main__':
           # in https://github.com/apache/beam/blob/master/sdks/python/tox.ini
           # For more info, see
           # https://docs.google.com/document/d/1c84Gc-cZRCfrU8f7kWGsNR2o8oSRjCM-dGHO9KvPWPw/edit?usp=sharing
-          'torch': ['torch>=2.3.0,<2.15.0'],
+          'torch': ['torch>=2.3.0,<2.16.0'],
           'tensorflow': [
               # tensorflow 2.16 is the first release with Keras 3 and
               # Python 3.12 wheels. tensorflow<2.20 requires protobuf<6, which
               # cannot be installed alongside the gcp extra (protobuf>=6.33.5
               # via google-cloud-bigtable).
-              'tensorflow>=2.16.0,<2.22',
+              'tensorflow>=2.16.0,<2.23',
               'absl-py>=0.12.0'
           ],
           'transformers': [
               # Keep in line with the py311-transformers-* environments in
               # tox.ini.
-              'transformers>=4.41.0,!=4.56.*,<5.21.0',
+              'transformers>=4.41.0,!=4.56.*,<5.28.0',
               'tensorflow>=2.12.0',
               # torch>=2.12 Linux wheels require triton>=3.7,
               # which segfaults/aborts when imported after tensorflow.
@@ -689,8 +691,8 @@ if __name__ == '__main__':
           ],
           'ml_cpu': [
               'tensorflow>=2.12.0',
-              'torch==2.8.0+cpu',
-              'transformers>=4.28.0,<4.56.0',  # tensorflow transient dep
+              'torch==2.13.0+cpu',
+              'transformers>=4.41.0,!=4.56.*,<5.21.0',
               'absl-py>=0.12.0'
           ],
           'redis': ['redis>=5.0.0,<6'],
@@ -709,7 +711,7 @@ if __name__ == '__main__':
               # TensorFlow and PyTorch models.
               'skl2onnx>=1.17.0,<2',
               'tf2onnx>=1.17.0,<1.18',
-              'tensorflow>=2.18.0,<2.22',
+              'tensorflow>=2.18.0,<2.23',
               'torch>=2.3.0,<2.12.0',
               'onnxscript>=0.5.0,<1',
               'absl-py>=0.12.0'
@@ -726,7 +728,7 @@ if __name__ == '__main__':
           ],
           'milvus': milvus_dependency,
           'qdrant': qdrant_dependency,
-          'vllm': ['openai==1.107.1', 'vllm==0.10.1.1', 'triton==3.3.1']
+          'vllm': ['openai>=2.25.0,<3.0.0', 'vllm==0.32.0']
       },
       zip_safe=False,
       # PyPI package information.
