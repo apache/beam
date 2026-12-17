@@ -229,6 +229,7 @@ public class BigQueryHelpers {
       } catch (RuntimeException e) {
         if (Thread.currentThread().isInterrupted()
             || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
           throw e;
         }
         LOG.warn("Job {} failed.", currentJobId.getJobId(), e);
@@ -377,6 +378,7 @@ public class BigQueryHelpers {
       } catch (RuntimeException e) {
         if (Thread.currentThread().isInterrupted()
             || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
           throw e;
         }
         LOG.info("caught exception while querying job {}", jobId);
@@ -764,6 +766,9 @@ public class BigQueryHelpers {
         throw new IOException("Table does not exist.");
       }
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException)
           && ("Table does not exist.".equals(e.getMessage())
