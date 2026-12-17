@@ -18,6 +18,7 @@
 """Unit tests for Bigtable service."""
 
 import logging
+import pickle
 import string
 import unittest
 import uuid
@@ -284,9 +285,13 @@ class TestWriteBigTable(unittest.TestCase):
   _TABLE_ID = TABLE_PREFIX + "-" + str(uuid.uuid4())[:8]
 
   def setUp(self):
+    bigtableio._clear_client_cache()
     client = MagicMock()
     instance = Instance(self._INSTANCE_ID, client)
     self.table = Table(self._TABLE_ID, instance)
+
+  def tearDown(self):
+    bigtableio._clear_client_cache()
 
   def test_write(self):
     direct_rows = [self.generate_row(i) for i in range(5)]
@@ -294,7 +299,10 @@ class TestWriteBigTable(unittest.TestCase):
     # lineage metrics which Prism doesn't seem to handle correctly. Defaulting
     # to FnApiRunner instead.
     runner = 'FnApiRunner'
-    with patch.object(MutationsBatcher, 'mutate'), \
+    mock_client = MagicMock()
+    mock_client.instance.return_value.table.return_value = self.table
+    with patch.object(bigtableio, 'Client', return_value=mock_client), \
+      patch.object(MutationsBatcher, 'mutate'), \
       patch.object(MutationsBatcher, 'close'), TestPipeline(runner) as p:
       _ = p | beam.Create(direct_rows) | bigtableio.WriteToBigTable(
           self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID)
@@ -445,10 +453,121 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertTrue(
         found, "Did not find write call metric with status: %s" % status)
 
+  def test_reuses_client_per_project_across_instances_and_bundles(self):
+    mock_client_a = MagicMock(name='client_a')
+    mock_client_b = MagicMock(name='client_b')
+    mock_client_a.instance.return_value.table.return_value = MagicMock()
+    mock_client_b.instance.return_value.table.return_value = MagicMock()
+
+    def client_factory(**kwargs):
+      project = kwargs['project']
+      if project == 'proj-a':
+        return mock_client_a
+      if project == 'proj-b':
+        return mock_client_b
+      raise AssertionError('unexpected project %s' % project)
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor:
+      with patch.object(MutationsBatcher, '__init__', return_value=None), \
+           patch.object(MutationsBatcher, 'mutate'), \
+           patch.object(MutationsBatcher, 'close'):
+        fn1 = bigtableio._BigTableWriteFn(
+            'proj-a',
+            'inst-1',
+            'table-1',
+            flush_count=1000,
+            max_row_bytes=5242880)
+        fn2 = bigtableio._BigTableWriteFn(
+            'proj-a',
+            'inst-1',
+            'table-2',
+            flush_count=1000,
+            max_row_bytes=5242880)
+        fn3 = bigtableio._BigTableWriteFn(
+            'proj-b',
+            'inst-2',
+            'table-3',
+            flush_count=1000,
+            max_row_bytes=5242880)
+
+        fn1.start_bundle()
+        fn1.finish_bundle()
+        fn1.start_bundle()
+        fn1.finish_bundle()
+        fn1.teardown()
+
+        fn2.start_bundle()
+        fn2.finish_bundle()
+        fn2.teardown()
+
+        fn3.start_bundle()
+        fn3.finish_bundle()
+        fn3.teardown()
+
+    self.assertEqual(mock_ctor.call_count, 2)
+    constructed_projects = [
+        call.kwargs['project'] for call in mock_ctor.call_args_list
+    ]
+    self.assertEqual(constructed_projects, ['proj-a', 'proj-b'])
+    mock_client_a.close.assert_not_called()
+    mock_client_b.close.assert_not_called()
+
+  def test_teardown_closes_batcher_and_clears_references(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    self.assertIsNotNone(write_fn.batcher)
+    self.assertIsNotNone(write_fn.table)
+    batcher = write_fn.batcher
+    with patch.object(batcher, 'close') as mock_close:
+      write_fn.teardown()
+      mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+
+  def test_teardown_after_finish_bundle_clears_table(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    with patch.object(MutationsBatcher, 'close'):
+      write_fn.finish_bundle()
+    self.assertIsNone(write_fn.batcher)
+    write_fn.teardown()
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.batcher)
+
+  def test_pickle_roundtrip_resets_runtime_state(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    restored = pickle.loads(pickle.dumps(write_fn))
+    self.assertEqual(restored.beam_options, write_fn.beam_options)
+    self.assertIsNone(restored.table)
+    self.assertIsNone(restored.batcher)
+    self.assertEqual(restored.__class__.__name__, '_BigTableWriteFn')
+
   def test_custom_flush_config(self):
     direct_rows = [self.generate_row(0)]
-    with patch.object(
-        MutationsBatcher, '__init__', return_value=None) as mock_init, \
+    mock_client = MagicMock()
+    mock_client.instance.return_value.table.return_value = self.table
+    with patch.object(bigtableio, 'Client', return_value=mock_client), \
+      patch.object(
+          MutationsBatcher, '__init__', return_value=None) as mock_init, \
       patch.object(MutationsBatcher, 'mutate'), \
       patch.object(MutationsBatcher, 'close'), TestPipeline() as p:
       _ = p | beam.Create(direct_rows) | bigtableio.WriteToBigTable(

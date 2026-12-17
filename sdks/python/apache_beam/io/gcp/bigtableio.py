@@ -39,6 +39,7 @@ those generated rows in the table.
 
 import logging
 import struct
+import threading
 
 import apache_beam as beam
 from apache_beam import version as beam_version
@@ -69,6 +70,39 @@ except ImportError:
       'ImportError: from google.cloud.bigtable import Client', exc_info=True)
 
 __all__ = ['WriteToBigTable', 'ReadFromBigtable']
+
+# Process-wide Bigtable clients keyed by project_id. google-cloud-bigtable
+# >=2.42.0 starts a PeriodicExportingMetricReader per classic Client that is
+# not released when the Client is garbage collected
+# (googleapis/google-cloud-python#19597), and Client.close() does not close
+# the internal data client. Keep one Client per project for the process
+# lifetime; do not close entries from DoFn teardown.
+# apache_beam.utils.shared.Shared is a weakref keepalive that can be displaced
+# by another Shared acquire, which would recreate Clients and leak exporter
+# threads. A module-level dict matches Datastore IO's process-wide client
+# cache and holds a strong reference for the worker process lifetime.
+_CLIENT_CACHE_LOCK = threading.Lock()
+_CLIENT_CACHE = {}
+
+
+def _get_shared_client(project_id):
+  """Return a process-wide Bigtable Client for ``project_id``."""
+  with _CLIENT_CACHE_LOCK:
+    client = _CLIENT_CACHE.get(project_id)
+    if client is None:
+      client = Client(
+          project=project_id,
+          client_info=client_info_lib.ClientInfo(
+              user_agent="apache-beam/%s (GPN:Beam)" %
+              beam_version.__version__))
+      _CLIENT_CACHE[project_id] = client
+    return client
+
+
+def _clear_client_cache():
+  """Drop cached clients. For tests only."""
+  with _CLIENT_CACHE_LOCK:
+    _CLIENT_CACHE.clear()
 
 
 class _BigTableWriteFn(beam.DoFn):
@@ -141,11 +175,7 @@ class _BigTableWriteFn(beam.DoFn):
 
   def start_bundle(self):
     if self.table is None:
-      client = Client(
-          project=self.beam_options['project_id'],
-          client_info=client_info_lib.ClientInfo(
-              user_agent="apache-beam/%s (GPN:Beam)" %
-              beam_version.__version__))
+      client = _get_shared_client(self.beam_options['project_id'])
       instance = client.instance(self.beam_options['instance_id'])
       self.table = instance.table(self.beam_options['table_id'])
     self.service_call_metric = self.start_service_call_metrics(
@@ -180,6 +210,15 @@ class _BigTableWriteFn(beam.DoFn):
           self.beam_options['project_id'],
           self.beam_options['instance_id'],
           self.beam_options['table_id'])
+
+  def teardown(self):
+    try:
+      if self.batcher:
+        self.batcher.close()
+    finally:
+      # Drop DoFn-local refs. Do not close the process-wide shared Client.
+      self.batcher = None
+      self.table = None
 
   def display_data(self):
     return {
