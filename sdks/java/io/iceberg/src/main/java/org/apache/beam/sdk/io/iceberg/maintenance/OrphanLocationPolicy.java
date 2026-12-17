@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
+import com.google.common.base.Ascii;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
@@ -41,53 +42,50 @@ import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
-import org.apache.beam.sdk.values.KV;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.actions.DeleteOrphanFiles.PrefixMismatchMode;
-import org.apache.iceberg.actions.FileURI;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
- * Matches files the way Iceberg's Spark {@code DeleteOrphanFiles} action does: by the path of their
- * location, within one table, and then by scheme and authority.
+ * Matches the files of an orphan file cleanup: decides which listed files no file of table metadata
+ * refers to, comparing locations by their path, within one table, and then by scheme and authority.
  *
- * <p>Locations are normalized as in Spark, with Iceberg's {@link FileURI}: a location is parsed as
- * a Hadoop {@link Path}, and its scheme and authority are mapped through the equal schemes and
- * equal authorities, so that, for example, {@code s3a://bucket/x} and {@code s3://bucket/x} are the
- * same file. Files are keyed by table and by the path of the location as Hadoop's {@link Path}
- * normalizes it (repeated and trailing slashes and dot segments are removed, and percent signs are
- * kept literally, so {@code a%20b} and {@code a b} differ), so a location listed with one scheme or
- * authority meets the reachable files with the same path and any scheme or authority. As in Spark,
- * paths are compared case-sensitively.
+ * <p>Each location is parsed as a Hadoop {@link Path}. Files are keyed by the path of the location
+ * as {@link Path} normalizes it: repeated and trailing slashes and dot segments are removed, and
+ * percent signs are kept literally, so {@code a%20b} and {@code a b} differ. Paths are compared
+ * case-sensitively. A listed file therefore meets the referenced files with the same path, whatever
+ * their scheme or authority. Schemes and authorities are compared ignoring case, after mapping them
+ * through the equal schemes and equal authorities, so that, for example, {@code s3a://bucket/x} and
+ * {@code s3://bucket/x} are the same file. {@code s3a} and {@code s3n} are equal to {@code s3} by
+ * default.
  *
- * <p>For each candidate, the reachable files with the same path decide:
+ * <p>For each listed file, the referenced files with the same path decide:
  *
  * <ul>
- *   <li>With none, the candidate is an orphan and is deleted.
- *   <li>If any of them matches the candidate's scheme and authority, the candidate is kept. As in
- *       {@link FileURI}, a reachable file without a scheme or authority matches any, and the
- *       comparison ignores case.
+ *   <li>With none, the listed file is an orphan and is deleted.
+ *   <li>If any of them matches its scheme and authority, it is kept. A referenced location without
+ *       a scheme or authority matches any.
  *   <li>Otherwise, the {@link PrefixMismatchMode} decides: {@link PrefixMismatchMode#DELETE DELETE}
- *       deletes the candidate, {@link PrefixMismatchMode#IGNORE IGNORE} keeps it, and {@link
- *       PrefixMismatchMode#ERROR ERROR} keeps it and reports each conflicting pair of reachable and
- *       listed schemes or authorities, as {@code (reachable, listed)}.
+ *       deletes it, {@link PrefixMismatchMode#IGNORE IGNORE} keeps it, and {@link
+ *       PrefixMismatchMode#ERROR ERROR} keeps it and reports each conflicting pair of referenced
+ *       and listed schemes or authorities, as {@code (referenced, listed)}. Only {@code ERROR}
+ *       reports conflicts ({@link #reportsConflicts()}), so a policy in that mode must be applied
+ *       with {@link SetDifference#withConflicts}.
  * </ul>
  *
- * <p>Spark judges each pair of a listed file and a reachable file with the same path separately, so
- * a reachable file with a different authority can report a conflict for, or in {@code DELETE} mode
- * delete, a candidate that another reachable file matches. Here, any match protects the candidate,
- * which only differs from Spark when one path is reachable under several schemes or authorities,
- * and is never less safe.
+ * <p>The accumulator holds the distinct schemes and authorities of the referenced files with the
+ * path, which are few, and the distinct listed files, which are usually one.
  *
- * <p>Only {@link PrefixMismatchMode#ERROR ERROR} reports conflicts ({@link #reportsConflicts()}),
- * so a policy in that mode must be applied with {@link SetDifference#withConflicts}.
- *
- * <p>The accumulator holds the distinct schemes and authorities of the reachable files with the
- * path, which are few, and the distinct candidates, which are usually one.
+ * <p>This matches Iceberg's Spark {@code DeleteOrphanFiles} action, which normalizes locations with
+ * Iceberg's {@code FileURI}, with three differences, each of which only keeps more files or rejects
+ * a configuration: any matching referenced file protects a listed file (Spark judges each pair
+ * separately, so a referenced file under another authority can report a conflict for, or delete, a
+ * file that another referenced file matches); schemes and authorities are mapped ignoring case; and
+ * equal-scheme and equal-authority mappings that could not make their values equal are rejected.
  */
 class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Accumulator> {
 
-  /** The schemes that Spark's action treats as equal by default. */
+  /** The schemes that are equal by default, as in Spark's action. */
   static final ImmutableMap<String, String> DEFAULT_EQUAL_SCHEMES =
       ImmutableMap.of("s3n,s3a", "s3");
 
@@ -112,12 +110,11 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
    * @param prefixMismatchMode what to do with a candidate whose path is reachable only under other
    *     schemes or authorities
    * @param equalSchemes schemes to treat as equal, added to {@link #DEFAULT_EQUAL_SCHEMES}; each
-   *     key may list several schemes separated by commas, as in Spark (for example {@code "s3a,s3n"
-   *     -> "s3"})
+   *     key may list several schemes separated by commas (for example {@code "s3a,s3n" -> "s3"})
    * @param equalAuthorities authorities to treat as equal, in the same form
    * @throws IllegalArgumentException if a map is invalid ({@link #flatten}), or if a scheme or
    *     authority is mapped to a value that is itself mapped to another value: each is mapped only
-   *     once, as in Iceberg's {@link FileURI}, so such chains would not make the values equal
+   *     once, so such chains would not make the values equal
    */
   static OrphanLocationPolicy of(
       PrefixMismatchMode prefixMismatchMode,
@@ -134,8 +131,8 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
   }
 
   /**
-   * Checks that every target of {@code map} is mapped to itself or not at all. {@link FileURI} maps
-   * a scheme or authority once, so with {@code a -> b} and {@code b -> c}, {@code a} becomes {@code
+   * Checks that every target of {@code map} is mapped to itself or not at all. A scheme or
+   * authority is mapped once, so with {@code a -> b} and {@code b -> c}, {@code a} becomes {@code
    * b} and {@code b} becomes {@code c}, and the two never match.
    */
   private static void checkMappedOnce(Map<String, String> map, String description) {
@@ -154,7 +151,8 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
   }
 
   /**
-   * Splits keys that list several values separated by commas, as Spark's action does.
+   * Splits keys that list several values separated by commas, as Spark's action does, and
+   * lowercases keys and values, since schemes and authorities are compared ignoring case.
    *
    * @throws IllegalArgumentException if a key or value is null or blank, or if one split key is
    *     mapped to two different values
@@ -165,10 +163,11 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
     for (Map.Entry<String, String> entry : map.entrySet()) {
       String keys = checkArgumentNotNull(entry.getKey(), "Keys must not be null: %s", map);
       String value =
-          checkArgumentNotNull(entry.getValue(), "Values must not be null: %s", map).trim();
+          lowercase(
+              checkArgumentNotNull(entry.getValue(), "Values must not be null: %s", map).trim());
       checkArgument(!value.isEmpty(), "Values must not be blank: %s", map);
       boolean anyKey = false;
-      for (String key : COMMA_SPLITTER.split(keys)) {
+      for (String key : COMMA_SPLITTER.split(lowercase(keys))) {
         anyKey = true;
         @Nullable String previous = flattened.put(key, value);
         checkArgument(
@@ -183,19 +182,40 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
     return ImmutableMap.copyOf(flattened);
   }
 
-  /** Returns {@code location} normalized as Spark's action normalizes it. */
-  FileURI normalize(String location) {
-    URI uri = new Path(location).toUri();
-    return new FileURI(uri, equalSchemes, equalAuthorities);
+  /**
+   * Lowercases ASCII letters only. Schemes and authorities are ASCII in practice, and unlike {@link
+   * String#toLowerCase}, this cannot turn two values that compare equal ignoring case into values
+   * that do not.
+   */
+  private static String lowercase(String value) {
+    return Ascii.toLowerCase(value);
   }
 
-  /** Returns the table identifier and the normalized path of the location. */
+  /**
+   * Returns the scheme and authority of {@code location}, lowercased and mapped through the equal
+   * schemes and equal authorities.
+   */
+  Prefix prefix(String location) {
+    URI uri = new Path(location).toUri();
+    return new Prefix(
+        map(uri.getScheme(), equalSchemes), map(uri.getAuthority(), equalAuthorities));
+  }
+
+  private static @Nullable String map(@Nullable String component, Map<String, String> equal) {
+    if (component == null) {
+      return null;
+    }
+    String lowercased = lowercase(component);
+    return equal.getOrDefault(lowercased, lowercased);
+  }
+
+  /** Returns the normalized path of the location, the key within its table. */
   @Override
-  KV<String, String> key(FileInfo file) {
+  String key(FileInfo file) {
     // Hadoop's Path rejects locations without a hierarchical path, which fails the pipeline rather
     // than deleting anything; the fallback to the location itself is only defensive.
-    @Nullable String path = normalize(file.getPath()).getPath();
-    return KV.of(file.getTableIdentifier(), path == null ? file.getPath() : path);
+    @Nullable String path = new Path(file.getPath()).toUri().getPath();
+    return path == null ? file.getPath() : path;
   }
 
   @Override
@@ -211,7 +231,7 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
   @Override
   public Accumulator addInput(Accumulator accumulator, FileInfo file) {
     if (file.getReachable()) {
-      accumulator.reachable.add(Prefix.of(normalize(file.getPath())));
+      accumulator.reachable.add(prefix(file.getPath()));
     } else {
       accumulator.candidates.putIfAbsent(file.getPath(), file);
     }
@@ -232,13 +252,16 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
 
   @Override
   public SetDifference.Decision extractOutput(Accumulator accumulator) {
+    if (accumulator.reachable.isEmpty()) {
+      // Nothing refers to the path, so every listed file with it is an orphan.
+      return new SetDifference.Decision(
+          new ArrayList<>(accumulator.candidates.values()), !accumulator.candidates.isEmpty());
+    }
     List<FileInfo> toDelete = new ArrayList<>();
     Set<String> conflicts = new TreeSet<>();
     for (FileInfo candidate : accumulator.candidates.values()) {
-      Prefix listed = Prefix.of(normalize(candidate.getPath()));
-      if (accumulator.reachable.isEmpty()) {
-        toDelete.add(candidate);
-      } else if (accumulator.reachable.stream().anyMatch(reachable -> reachable.matches(listed))) {
+      Prefix listed = prefix(candidate.getPath());
+      if (anyMatches(accumulator.reachable, listed)) {
         continue;
       } else if (prefixMismatchMode == PrefixMismatchMode.DELETE) {
         toDelete.add(candidate);
@@ -255,6 +278,15 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
     }
     return new SetDifference.Decision(
         toDelete, !accumulator.candidates.isEmpty(), new ArrayList<>(conflicts));
+  }
+
+  private static boolean anyMatches(Set<Prefix> reachable, Prefix listed) {
+    for (Prefix prefix : reachable) {
+      if (prefix.matches(listed)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Renders a conflict as Iceberg's {@code Pair} renders, as in Spark's error message. */
@@ -283,19 +315,16 @@ class OrphanLocationPolicy extends SetDifference.Policy<OrphanLocationPolicy.Acc
       this.authority = authority;
     }
 
-    static Prefix of(FileURI uri) {
-      @Nullable String scheme = uri.getScheme();
-      @Nullable String authority = uri.getAuthority();
-      return new Prefix(scheme, authority);
-    }
-
     /** Whether a reachable file with this prefix matches a listed file with {@code listed}. */
     boolean matches(Prefix listed) {
       return componentMatches(scheme, listed.scheme)
           && componentMatches(authority, listed.authority);
     }
 
-    /** As {@link FileURI#schemeMatch} and {@link FileURI#authorityMatch} compare. */
+    /**
+     * Whether a referenced component matches a listed one: a missing or empty referenced component
+     * matches any, and the comparison ignores case.
+     */
     static boolean componentMatches(@Nullable String reachable, @Nullable String listed) {
       return reachable == null || reachable.isEmpty() || reachable.equalsIgnoreCase(listed);
     }

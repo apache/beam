@@ -214,6 +214,34 @@ public class OrphanLocationPolicyTest {
   }
 
   @Test
+  public void testEqualSchemesAndAuthoritiesIgnoreCase() {
+    // The default s3a -> s3 applies to S3A too.
+    SetDifference.Decision defaults =
+        decide(PrefixMismatchMode.DELETE, reachable("S3A://bucket/x"), listed("s3://bucket/x"));
+    assertTrue(defaults.toDelete().isEmpty());
+    // Mapped values are compared ignoring case, whatever case the maps use.
+    OrphanLocationPolicy policy =
+        OrphanLocationPolicy.of(
+            PrefixMismatchMode.DELETE,
+            ImmutableMap.of("GS", "GCS"),
+            ImmutableMap.of("NN1,nn2", "NN"));
+    assertTrue(
+        decide(policy, reachable("gs://bucket/x"), listed("Gcs://bucket/x")).toDelete().isEmpty());
+    assertTrue(
+        decide(policy, reachable("hdfs://nn1/x"), listed("hdfs://NN2/x")).toDelete().isEmpty());
+    // Conflicts are reported in lowercase.
+    assertEquals(
+        ImmutableList.of("(nn1, nn3)"),
+        decide(PrefixMismatchMode.ERROR, reachable("hdfs://NN1/x"), listed("hdfs://nn3/x"))
+            .conflicts());
+    // Only ASCII letters are lowercased, so values that compare equal ignoring case still match.
+    assertTrue(
+        decide(PrefixMismatchMode.DELETE, reachable("hdfs://\u0130/x"), listed("hdfs://i/x"))
+            .toDelete()
+            .isEmpty());
+  }
+
+  @Test
   public void testLocalLocationSpellingsShareAKey() {
     // Hadoop listings render local files as file:/path, while metadata may use file:///path.
     SetDifference.Decision decision =
@@ -277,23 +305,24 @@ public class OrphanLocationPolicyTest {
   }
 
   @Test
-  public void testKeyIsTableAndNormalizedPath() {
+  public void testKeyIsNormalizedPath() {
+    // SetDifference adds the table to the key, so files of different tables never share a key.
     OrphanLocationPolicy policy = policy(PrefixMismatchMode.ERROR);
-    assertEquals(KV.of(TABLE_A, "/data/x"), policy.key(listed("s3://bucket/data/x")));
+    assertEquals("/data/x", policy.key(listed("s3://bucket/data/x")));
     assertEquals(
         policy.key(listed("s3://bucket/data/x")), policy.key(reachable("s3a://other/data/x")));
-    assertNotEquals(
-        policy.key(listed("s3://bucket/data/x")),
-        policy.key(FileInfo.of("s3://bucket/data/x", FileCategory.UNKNOWN, false, TABLE_B)));
     // Repeated and trailing slashes are removed.
     assertEquals(policy.key(listed("s3://bucket/x")), policy.key(listed("s3://bucket//x/")));
     // Percent signs are kept literally, so an encoded and a decoded spelling differ.
-    assertEquals(KV.of(TABLE_A, "/a%20b"), policy.key(listed("s3://bucket/a%20b")));
+    assertEquals("/a%20b", policy.key(listed("s3://bucket/a%20b")));
     assertNotEquals(policy.key(listed("s3://bucket/a%20b")), policy.key(listed("s3://bucket/a b")));
     // Dot segments are removed.
     assertEquals(
         policy.key(listed("s3://bucket/data/x")),
         policy.key(listed("s3://bucket/data/./tmp/../x")));
+    // Paths are compared case-sensitively.
+    assertNotEquals(
+        policy.key(listed("s3://bucket/data/x")), policy.key(listed("s3://bucket/Data/x")));
   }
 
   @Test
@@ -319,6 +348,13 @@ public class OrphanLocationPolicyTest {
     assertEquals(
         ImmutableMap.of("s3a", "s3", "s3n", "s3", "gs", "gcs"),
         OrphanLocationPolicy.flatten(ImmutableMap.of(" s3a, s3n ,", " s3 ", "gs", "gcs")));
+    // Keys and values are lowercased, and keys that differ only in case are the same key.
+    assertEquals(
+        ImmutableMap.of("s3a", "s3", "nn1", "nn"),
+        OrphanLocationPolicy.flatten(ImmutableMap.of("S3A", "S3", "NN1", "nn")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> OrphanLocationPolicy.flatten(ImmutableMap.of("S3A", "s3", "s3a", "gs")));
     assertEquals(ImmutableMap.of(), OrphanLocationPolicy.flatten(ImmutableMap.of()));
     // The same split key may repeat with the same value, but not with another.
     assertEquals(
@@ -367,6 +403,12 @@ public class OrphanLocationPolicyTest {
                 OrphanLocationPolicy.of(
                     PrefixMismatchMode.ERROR, ImmutableMap.of("s3", "s3a"), ImmutableMap.of()));
     assertTrue(e.getMessage(), e.getMessage().contains("Equal schemes"));
+    // Case does not hide an inversion.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            OrphanLocationPolicy.of(
+                PrefixMismatchMode.ERROR, ImmutableMap.of("s3", "S3A"), ImmutableMap.of()));
     assertThrows(
         IllegalArgumentException.class,
         () ->
@@ -564,7 +606,7 @@ public class OrphanLocationPolicyTest {
     pipelineResult.waitUntilFinish();
 
     assertEquals(2, counter(pipelineResult, SetDifference.CANDIDATES_EMITTED));
-    assertEquals(2, counter(pipelineResult, SetDifference.CANDIDATES_PROTECTED));
+    assertEquals(1, counter(pipelineResult, SetDifference.CANDIDATES_PROTECTED));
     assertEquals(1, counter(pipelineResult, SetDifference.CANDIDATES_CONFLICTING));
   }
 

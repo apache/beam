@@ -19,7 +19,6 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -214,8 +213,8 @@ public class SetDifferenceTest {
    */
   private static class PathOnlyPolicy extends CollectingPolicy {
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), URI.create(file.getPath()).getPath());
+    String key(FileInfo file) {
+      return URI.create(file.getPath()).getPath();
     }
 
     @Override
@@ -248,8 +247,8 @@ public class SetDifferenceTest {
   /** A broken policy that may choose a reachable file. */
   private static class ChooseFirstPolicy extends CollectingPolicy {
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), file.getPath());
+    String key(FileInfo file) {
+      return file.getPath();
     }
 
     @Override
@@ -272,8 +271,8 @@ public class SetDifferenceTest {
   /** A broken policy that reports a conflict without declaring {@code reportsConflicts()}. */
   private static class UndeclaredConflictPolicy extends CollectingPolicy {
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), file.getPath());
+    String key(FileInfo file) {
+      return file.getPath();
     }
 
     @Override
@@ -318,11 +317,11 @@ public class SetDifferenceTest {
   }
 
   @Test
-  public void testExactLocationKeyIsTableAndLocation() {
+  public void testExactLocationKeyIsTheLocation() {
+    // SetDifference adds the table to the key, so files of different tables never share a key.
     SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();
-    assertEquals(KV.of(TABLE_A, "p"), policy.key(candidate("p", TABLE_A)));
+    assertEquals("p", policy.key(candidate("p", TABLE_A)));
     assertEquals(policy.key(candidate("p", TABLE_A)), policy.key(reachable("p", TABLE_A)));
-    assertNotEquals(policy.key(candidate("p", TABLE_A)), policy.key(candidate("p", TABLE_B)));
   }
 
   private static SetDifference.Decision decide(FileInfo... files) {

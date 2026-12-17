@@ -79,9 +79,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * this protects at least the files that comparing both would.
  *
  * <p>Metrics: {@code candidatesEmitted} counts emitted candidates, {@code candidatesProtected}
- * counts keys whose candidates were all kept (protected by a reachable file, or kept because of a
- * conflict), and {@code candidatesConflicting} counts keys whose policy reported conflicts. All are
- * attempted values, so retried bundles may be counted more than once.
+ * counts keys whose candidates were all protected by reachable files, and {@code
+ * candidatesConflicting} counts keys whose policy reported conflicts; a key is counted by at most
+ * one of the last two. All are attempted values, so retried bundles may be counted more than once.
  *
  * <p>A policy may also report conflicts: candidates it kept because it could not decide whether a
  * reachable file matches them. Such a policy ({@link Policy#reportsConflicts()}) must be applied
@@ -101,16 +101,19 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
   /**
    * Decides how files are matched, and which candidates the files sharing a key emit.
    *
-   * <p>A policy is a {@link CombineFn} over the files that share a {@link #key}. Its accumulators
-   * must be mergeable in any order, since runners may combine parts of a key's files on different
-   * workers before merging them.
+   * <p>A policy is a {@link CombineFn} over the files of one table that share a {@link #key}. Files
+   * of different tables never share a key. Its accumulators must be mergeable in any order, since
+   * runners may combine parts of a key's files on different workers before merging them.
    *
    * @param <AccumT> the accumulator type
    */
   abstract static class Policy<AccumT> extends CombineFn<FileInfo, AccumT, Decision> {
 
-    /** Returns the key under which {@code file} is matched against other files. */
-    abstract KV<String, String> key(FileInfo file);
+    /**
+     * Returns the key under which {@code file} is matched against the other files of its table,
+     * such as its location.
+     */
+    abstract String key(FileInfo file);
 
     /**
      * Whether this policy may report conflicts. Such a policy keeps conflicting candidates on the
@@ -287,7 +290,10 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
         files
             .apply(
                 "Key",
-                WithKeys.of((SerializableFunction<FileInfo, KV<String, String>>) policy::key)
+                // Files are matched within their table only, by construction.
+                WithKeys.of(
+                        (SerializableFunction<FileInfo, KV<String, String>>)
+                            file -> KV.of(file.getTableIdentifier(), policy.key(file)))
                     .withKeyType(
                         TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptors.strings())))
             .setCoder(
@@ -337,7 +343,7 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
         output.get(DELETIONS).output(file);
       }
       candidatesEmitted.inc(toDelete.size());
-      if (toDelete.isEmpty() && decision.getValue().hadCandidates()) {
+      if (toDelete.isEmpty() && conflicts.isEmpty() && decision.getValue().hadCandidates()) {
         candidatesProtected.inc();
       }
       if (!conflicts.isEmpty()) {
@@ -384,10 +390,10 @@ class SetDifference extends PTransform<PCollection<FileInfo>, PCollection<FileIn
    */
   static class ExactLocationPolicy extends Policy<ExactLocationPolicy.Accumulator> {
 
-    /** Returns the table identifier and the exact location. */
+    /** Returns the exact location. */
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), file.getPath());
+    String key(FileInfo file) {
+      return file.getPath();
     }
 
     @Override
