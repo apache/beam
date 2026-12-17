@@ -61,9 +61,12 @@ public class BoundedQueueExecutor {
   private static final long REJECTED_RESERVATION_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
 
   private final ThreadPoolExecutor executor;
-  private final long targetBytesOutstanding;
-  private final long hardMaxBytesOutstanding;
-  private final double hardItemLimitFactor;
+  private volatile long targetBytesOutstanding;
+  private volatile long hardMaxBytesOutstanding;
+
+  @GuardedBy("this")
+  private double hardItemLimitFactor;
+
   private final AtomicLong rejectedReservations = new AtomicLong();
   private final AtomicLong nextRejectedReservationLogNanos = new AtomicLong(System.nanoTime());
   private volatile Runnable onCountersDecremented = () -> {};
@@ -90,6 +93,13 @@ public class BoundedQueueExecutor {
 
   private volatile int targetElementsOutstanding;
   private volatile int hardMaxElementsOutstanding;
+
+  // The elements target is the larger of these two.
+  @GuardedBy("this")
+  private int requestedTargetElementsOutstanding;
+
+  @GuardedBy("this")
+  private int minTargetElementsOutstanding;
 
   @GuardedBy("this")
   private int activeCount;
@@ -128,9 +138,13 @@ public class BoundedQueueExecutor {
         "targetBytesOutstanding (%s) must be > 0",
         targetBytesOutstanding);
     checkArgument(
-        hardItemLimitFactor >= 1, "hardItemLimitFactor (%s) must be >= 1", hardItemLimitFactor);
+        Double.isFinite(hardItemLimitFactor) && hardItemLimitFactor >= 1,
+        "hardItemLimitFactor (%s) must be finite and >= 1",
+        hardItemLimitFactor);
     checkArgument(
-        hardByteLimitFactor >= 1, "hardByteLimitFactor (%s) must be >= 1", hardByteLimitFactor);
+        Double.isFinite(hardByteLimitFactor) && hardByteLimitFactor >= 1,
+        "hardByteLimitFactor (%s) must be finite and >= 1",
+        hardByteLimitFactor);
     this.keyGroupWorkIndex = multiKeyBundleEnabled ? new KeyGroupWorkIndex() : null;
     this.maximumPoolSize = initialMaximumPoolSize;
     monitor = new Monitor(useFairMonitor);
@@ -166,11 +180,12 @@ public class BoundedQueueExecutor {
         };
     executor.allowCoreThreadTimeOut(true);
     this.hardItemLimitFactor = hardItemLimitFactor;
+    this.requestedTargetElementsOutstanding = targetElementsOutstanding;
     this.targetElementsOutstanding = targetElementsOutstanding;
     this.targetBytesOutstanding = targetBytesOutstanding;
     this.hardMaxElementsOutstanding =
         Ints.saturatedCast((long) (targetElementsOutstanding * hardItemLimitFactor));
-    this.hardMaxBytesOutstanding = (long) (targetBytesOutstanding * hardByteLimitFactor);
+    this.hardMaxBytesOutstanding = computeHardMaxBytes(targetBytesOutstanding, hardByteLimitFactor);
   }
 
   /**
@@ -317,8 +332,6 @@ public class BoundedQueueExecutor {
         targetElementsOutstanding > 0,
         "targetElementsOutstanding (%s) must be > 0",
         targetElementsOutstanding);
-    int scaledHardMax =
-        Ints.saturatedCast((long) (targetElementsOutstanding * hardItemLimitFactor));
     // For ThreadPoolExecutor, the maximum pool size should always greater than or equal to core
     // pool size.
     if (maximumPoolSize > executor.getCorePoolSize()) {
@@ -329,8 +342,68 @@ public class BoundedQueueExecutor {
       executor.setMaximumPoolSize(maximumPoolSize);
     }
     this.maximumPoolSize = maximumPoolSize;
-    this.targetElementsOutstanding = targetElementsOutstanding;
-    this.hardMaxElementsOutstanding = scaledHardMax;
+    this.requestedTargetElementsOutstanding = targetElementsOutstanding;
+    updateElementLimits();
+  }
+
+  /**
+   * Updates the limits on outstanding work, e.g. when the worker switches GetWork paths.
+   *
+   * <p>The elements target is the larger of {@code minTargetElementsOutstanding} and the target
+   * last passed to the constructor or {@link #setMaximumPoolSize}, so a later pool resize keeps the
+   * minimum. The hard limits are the targets scaled by the given factors.
+   */
+  public void setLimits(
+      int minTargetElementsOutstanding,
+      long targetBytesOutstanding,
+      double hardItemLimitFactor,
+      double hardByteLimitFactor) {
+    checkArgument(
+        minTargetElementsOutstanding >= 0,
+        "minTargetElementsOutstanding (%s) must be >= 0",
+        minTargetElementsOutstanding);
+    checkArgument(
+        targetBytesOutstanding > 0,
+        "targetBytesOutstanding (%s) must be > 0",
+        targetBytesOutstanding);
+    checkArgument(
+        Double.isFinite(hardItemLimitFactor) && hardItemLimitFactor >= 1,
+        "hardItemLimitFactor (%s) must be finite and >= 1",
+        hardItemLimitFactor);
+    checkArgument(
+        Double.isFinite(hardByteLimitFactor) && hardByteLimitFactor >= 1,
+        "hardByteLimitFactor (%s) must be finite and >= 1",
+        hardByteLimitFactor);
+    synchronized (this) {
+      this.minTargetElementsOutstanding = minTargetElementsOutstanding;
+      this.hardItemLimitFactor = hardItemLimitFactor;
+      updateElementLimits();
+      this.targetBytesOutstanding = targetBytesOutstanding;
+      this.hardMaxBytesOutstanding =
+          computeHardMaxBytes(targetBytesOutstanding, hardByteLimitFactor);
+    }
+    monitor.enter();
+    try {
+      // Nothing to update under the monitor. Leaving it makes execute() calls that are blocked on
+      // the previous limits check the new ones. It is entered after the synchronized block because
+      // the executor lock and the monitor are never held together.
+    } finally {
+      monitor.leave();
+    }
+  }
+
+  @GuardedBy("this")
+  private void updateElementLimits() {
+    int target = Math.max(requestedTargetElementsOutstanding, minTargetElementsOutstanding);
+    this.targetElementsOutstanding = target;
+    this.hardMaxElementsOutstanding = Ints.saturatedCast((long) (target * hardItemLimitFactor));
+  }
+
+  private static long computeHardMaxBytes(long targetBytesOutstanding, double hardByteLimitFactor) {
+    if (hardByteLimitFactor == 1.0) {
+      return targetBytesOutstanding;
+    }
+    return Math.max(targetBytesOutstanding, (long) (targetBytesOutstanding * hardByteLimitFactor));
   }
 
   public void shutdown() throws InterruptedException {

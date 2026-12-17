@@ -1065,35 +1065,37 @@ public class BoundedQueueExecutorTest {
 
   @Test
   public void testConstructor_validatesLimits() {
-    // Hard limit factors must be >= 1.
-    Assert.assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new BoundedQueueExecutor(
-                1,
-                60,
-                TimeUnit.SECONDS,
-                /* targetElementsOutstanding= */ 10,
-                /* targetBytesOutstanding= */ 100,
-                /* hardItemLimitFactor= */ 0,
-                /* hardByteLimitFactor= */ 1,
-                new ThreadFactoryBuilder().build(),
-                useFairMonitor,
-                /* multiKeyBundleEnabled= */ false));
-    Assert.assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new BoundedQueueExecutor(
-                1,
-                60,
-                TimeUnit.SECONDS,
-                /* targetElementsOutstanding= */ 10,
-                /* targetBytesOutstanding= */ 100,
-                /* hardItemLimitFactor= */ 1,
-                /* hardByteLimitFactor= */ 0,
-                new ThreadFactoryBuilder().build(),
-                useFairMonitor,
-                /* multiKeyBundleEnabled= */ false));
+    // Hard limit factors must be finite and >= 1.
+    for (double invalidFactor : new double[] {0, Double.POSITIVE_INFINITY, Double.NaN}) {
+      Assert.assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new BoundedQueueExecutor(
+                  1,
+                  60,
+                  TimeUnit.SECONDS,
+                  /* targetElementsOutstanding= */ 10,
+                  /* targetBytesOutstanding= */ 100,
+                  /* hardItemLimitFactor= */ invalidFactor,
+                  /* hardByteLimitFactor= */ 1,
+                  new ThreadFactoryBuilder().build(),
+                  useFairMonitor,
+                  /* multiKeyBundleEnabled= */ false));
+      Assert.assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new BoundedQueueExecutor(
+                  1,
+                  60,
+                  TimeUnit.SECONDS,
+                  /* targetElementsOutstanding= */ 10,
+                  /* targetBytesOutstanding= */ 100,
+                  /* hardItemLimitFactor= */ 1,
+                  /* hardByteLimitFactor= */ invalidFactor,
+                  new ThreadFactoryBuilder().build(),
+                  useFairMonitor,
+                  /* multiKeyBundleEnabled= */ false));
+    }
     // Non-positive target elements or bytes.
     Assert.assertThrows(
         IllegalArgumentException.class,
@@ -1199,6 +1201,228 @@ public class BoundedQueueExecutorTest {
     testExecutor.setMaximumPoolSize(1, 3);
     assertEquals(4, testExecutor.hardMaxElementsOutstanding());
     testExecutor.shutdown();
+  }
+
+  @Test
+  public void testSetLimits_updatesTargetsAndHardLimits() {
+    executor.setLimits(
+        /* minTargetElementsOutstanding= */ 1000,
+        /* targetBytesOutstanding= */ 500,
+        /* hardItemLimitFactor= */ 2,
+        /* hardByteLimitFactor= */ 3);
+    assertEquals(1000, executor.targetElementsOutstanding());
+    assertEquals(2000, executor.hardMaxElementsOutstanding());
+    assertEquals(500, executor.targetBytesOutstanding());
+    assertEquals(1500, executor.hardMaxBytesOutstanding());
+    assertTrue(executor.summaryHtml().contains("Work Queue Size: 0/1000 (hard max 2000)<br>"));
+    assertTrue(executor.summaryHtml().contains("Work Queue Bytes: 0/500 (hard max 1500)<br>"));
+
+    // Without a minimum, the elements target is the one the executor was created with.
+    executor.setLimits(
+        /* minTargetElementsOutstanding= */ 0,
+        /* targetBytesOutstanding= */ 700,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1);
+    assertEquals(DEFAULT_MAX_THREADS + 100, executor.targetElementsOutstanding());
+    assertEquals(DEFAULT_MAX_THREADS + 100, executor.hardMaxElementsOutstanding());
+    assertEquals(700, executor.targetBytesOutstanding());
+    assertEquals(700, executor.hardMaxBytesOutstanding());
+  }
+
+  @Test
+  public void testSetLimits_minTargetElementsOutlivesSetMaximumPoolSize() {
+    executor.setLimits(
+        /* minTargetElementsOutstanding= */ 1000,
+        MAXIMUM_BYTES_OUTSTANDING,
+        /* hardItemLimitFactor= */ 2,
+        /* hardByteLimitFactor= */ 1);
+
+    // A requested target below the minimum keeps the minimum.
+    executor.setMaximumPoolSize(4, 104);
+    assertEquals(4, executor.getMaximumPoolSize());
+    assertEquals(1000, executor.targetElementsOutstanding());
+    assertEquals(2000, executor.hardMaxElementsOutstanding());
+
+    // A requested target above the minimum is used.
+    executor.setMaximumPoolSize(4, 1500);
+    assertEquals(1500, executor.targetElementsOutstanding());
+    assertEquals(3000, executor.hardMaxElementsOutstanding());
+
+    // Dropping the minimum brings back the target last requested.
+    executor.setMaximumPoolSize(4, 104);
+    executor.setLimits(
+        /* minTargetElementsOutstanding= */ 0,
+        MAXIMUM_BYTES_OUTSTANDING,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1);
+    assertEquals(104, executor.targetElementsOutstanding());
+    assertEquals(104, executor.hardMaxElementsOutstanding());
+  }
+
+  @Test
+  public void testSetLimits_unblocksExecuteWaitingOnBytes() throws Exception {
+    CountDownLatch processStart1 = new CountDownLatch(1);
+    CountDownLatch processStart2 = new CountDownLatch(1);
+    CountDownLatch stop = new CountDownLatch(1);
+    ExecutableWork m1 = createSleepProcessWork(processStart1, stop);
+    ExecutableWork m2 = createSleepProcessWork(processStart2, stop);
+    Thread m2Runner = new Thread(() -> executor.execute(m2, 1000));
+    try {
+      executor.execute(m1, MAXIMUM_BYTES_OUTSTANDING);
+      processStart1.await();
+      // m1 uses all of the target bytes, so execute(m2) parks on the monitor without starting m2.
+      m2Runner.start();
+      while (m2Runner.getState() != Thread.State.WAITING) {
+        assertFalse(processStart2.await(5, TimeUnit.MILLISECONDS));
+      }
+      assertEquals(1, executor.elementsOutstanding());
+
+      // Raising the bytes target admits m2 while m1 is still running.
+      executor.setLimits(
+          /* minTargetElementsOutstanding= */ 0,
+          MAXIMUM_BYTES_OUTSTANDING + 1000,
+          /* hardItemLimitFactor= */ 1,
+          /* hardByteLimitFactor= */ 1);
+      assertTrue(processStart2.await(10, TimeUnit.SECONDS));
+      assertEquals(2, executor.elementsOutstanding());
+    } finally {
+      stop.countDown();
+    }
+    m2Runner.join();
+    executor.shutdown();
+  }
+
+  @Test
+  public void testSetLimits_tryReserveFollowsNewHardLimits() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 2,
+            /* targetBytesOutstanding= */ 100,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
+            new ThreadFactoryBuilder().setDaemon(true).build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+    ExecutableWork work1 = workWithBytes(10);
+    ExecutableWork work2 = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(work1));
+    assertTrue(testExecutor.tryReserve(work2));
+    // The hard limits equal the targets, so a third element is rejected.
+    assertFalse(testExecutor.tryReserve(workWithBytes(10)));
+
+    // Elements: target 2, hard max 4. Bytes: target 100, hard max 150.
+    testExecutor.setLimits(
+        /* minTargetElementsOutstanding= */ 0,
+        /* targetBytesOutstanding= */ 100,
+        /* hardItemLimitFactor= */ 2,
+        /* hardByteLimitFactor= */ 1.5);
+    ExecutableWork work3 = workWithBytes(10);
+    ExecutableWork work4 = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(work3));
+    assertTrue(testExecutor.tryReserve(work4));
+    // Element 5 is rejected at the hard max of 4, with only 40 bytes outstanding.
+    assertFalse(testExecutor.tryReserve(workWithBytes(10)));
+
+    // With 2 elements and 20 bytes outstanding, 130 more bytes reach the hard max of 150 bytes.
+    testExecutor.cancelReserve(work3);
+    testExecutor.cancelReserve(work4);
+    ExecutableWork work130 = workWithBytes(130);
+    assertTrue(testExecutor.tryReserve(work130));
+    // One more byte is rejected, with only 3 elements outstanding.
+    assertFalse(testExecutor.tryReserve(workWithBytes(1)));
+    assertEquals(3, testExecutor.rejectedReservations());
+
+    testExecutor.cancelReserve(work1);
+    testExecutor.cancelReserve(work2);
+    testExecutor.cancelReserve(work130);
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testSetLimits_validatesArguments() {
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ -1,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 1));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 0,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 1));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 0.5,
+                /* hardByteLimitFactor= */ 1));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 0.5));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ Double.POSITIVE_INFINITY,
+                /* hardByteLimitFactor= */ 1));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ Double.POSITIVE_INFINITY));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ Double.NaN,
+                /* hardByteLimitFactor= */ 1));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            executor.setLimits(
+                /* minTargetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ Double.NaN));
+    // Rejected limits are not applied.
+    assertEquals(DEFAULT_MAX_THREADS + 100, executor.targetElementsOutstanding());
+    assertEquals(MAXIMUM_BYTES_OUTSTANDING, executor.targetBytesOutstanding());
+  }
+
+  @Test
+  public void testSetLimits_preservesExactHardMaxBytesAboveDoublePrecision() {
+    // Converting this to a double rounds it up to (1L << 53) + 4.
+    long largeTargetBytes = (1L << 53) + 3;
+    executor.setLimits(
+        /* minTargetElementsOutstanding= */ 0,
+        largeTargetBytes,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1);
+    assertEquals(largeTargetBytes, executor.targetBytesOutstanding());
+    assertEquals(largeTargetBytes, executor.hardMaxBytesOutstanding());
   }
 
   @Test
