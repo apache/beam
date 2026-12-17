@@ -17,6 +17,7 @@
  */
 
 const github = require("./githubUtils");
+const { NO_MATCHING_LABEL } = require("./constants");
 
 export class Pr {
   public commentedAboutFailingChecks: boolean;
@@ -138,7 +139,7 @@ export class Pr {
     preferredLabel: string,
     candidateLabels: string[] = [],
     approvers: string[] = [],
-    fallbackLabel: string = "No Matching Label"
+    fallbackLabel: string = NO_MATCHING_LABEL
   ): string {
     const approverSet = new Set(
       (approvers || []).map((a) => (a || "").toLowerCase()).filter(Boolean)

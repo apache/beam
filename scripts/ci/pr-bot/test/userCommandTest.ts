@@ -1321,6 +1321,63 @@ describe("userCommand authorization", function () {
     assert.equal(saved224.needsCommitter, false);
     assert.equal(saved224.queuedAt, 0);
   });
+
+  it("searches occupied area labels on committer opt-out without clobbering active non-approving reviewers", async function () {
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      225: {
+        reviewersAssignedForLabels: {
+          Go: "non-committer-a",
+          "no-matching-label": "committer1",
+        },
+        committerAssigned: true,
+      },
+    });
+    const requested: string[][] = [];
+    const payload = makePayload(225, "committer1");
+    payload.issue.labels = [{ name: "Go" }];
+
+    await processCommand(
+      payload,
+      "committer1",
+      "assign to next reviewer",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: () => [],
+        getOrderedReviewersForLabels: (_labels: any, exclusionList: string[]) => [
+          {
+            label: "Go",
+            reviewers: ["go-committer"].filter(
+              (r) => !exclusionList.includes(r)
+            ),
+          },
+        ],
+        getFallbackReviewers: () => ["fallback-committer"],
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async (u) =>
+          u === "committer1" || u === "go-committer" || u === "fallback-committer",
+        approvedByFn: async () => [],
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async (_pr, revs) => {
+          requested.push(revs);
+        },
+        removeRequestedReviewersFn: async () => {},
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(requested, [["go-committer"]]);
+    const saved = await stateClient.getPrState(225);
+    assert.equal(saved.reviewersAssignedForLabels.Go, "non-committer-a");
+    assert.equal(
+      saved.reviewersAssignedForLabels["no-matching-label"],
+      "go-committer"
+    );
+    assert.equal(saved.committerAssigned, true);
+  });
 });
 
 export {};

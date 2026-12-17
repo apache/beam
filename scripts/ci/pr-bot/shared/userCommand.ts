@@ -365,7 +365,8 @@ async function assignToNextReviewer(
               (c: { label: string; reviewers: string[] }) =>
                 c.label.toLowerCase() !== labelOfReviewer.toLowerCase() &&
                 c.label !== NO_MATCHING_LABEL &&
-                !occupiedLabels.has(c.label.toLowerCase())
+                (needsCommitterReplacement ||
+                  !occupiedLabels.has(c.label.toLowerCase()))
             )
         : [];
     const candidatePools: { label: string; reviewers: string[] }[] = [
@@ -458,10 +459,14 @@ async function assignToNextReviewer(
         prState.queuedAt = prState.queuedAt || nowMs;
         prState.commentedAboutQueue = true;
         prState.bypassGatesForQueue = true;
+        const queueDisplayLabel =
+          labelOfReviewer === NO_MATCHING_LABEL
+            ? otherLabelCandidates[0]?.label || labelOfReviewer
+            : labelOfReviewer;
         await addPrComment(
           pullNumber,
           commentStrings.queuedForReview(
-            labelOfReviewer,
+            queueDisplayLabel,
             rateLimitConfig.maxReviewsPerWindow,
             rateLimitConfig.windowDays,
             needsCommitterReplacement || Boolean(prState.needsCommitter)
@@ -502,10 +507,16 @@ async function assignToNextReviewer(
       chosenReviewer,
       eligibleFallbackBackups
     );
-    if (targetLabel !== labelOfReviewer) {
-      delete prState.reviewersAssignedForLabels[labelOfReviewer];
-    }
-    prState.reviewersAssignedForLabels[targetLabel] = chosenReviewer;
+    delete prState.reviewersAssignedForLabels[labelOfReviewer];
+    const storageLabel = needsCommitterReplacement
+      ? prState.getCommitterStorageLabel(
+          targetLabel,
+          candidatePools.map((c) => c.label),
+          priorApprovers,
+          NO_MATCHING_LABEL
+        )
+      : targetLabel;
+    prState.reviewersAssignedForLabels[storageLabel] = chosenReviewer;
     if (needsCommitterReplacement) {
       prState.committerAssigned = true;
       prState.needsCommitter = false;
@@ -514,7 +525,7 @@ async function assignToNextReviewer(
       prState.needsCommitter = false;
     }
     const backupReviewersForLabels: { [key: string]: string } = backupReviewer
-      ? { [targetLabel]: backupReviewer }
+      ? { [storageLabel]: backupReviewer }
       : {};
 
     // Comment assigning reviewer
