@@ -18,11 +18,57 @@
 
 const github = require("./githubUtils");
 const commentStrings = require("./commentStrings");
-const { BOT_NAME } = require("./constants");
+const { BOT_NAME, MANUAL_REVIEW_COMMAND } = require("./constants");
 const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 
+// Matches a manual reviewer request command such as `r: @alice` or `(r: @alice)`
+// (expects lowercased input): requires start-of-string, whitespace, or an opening
+// bracket/paren before `r:`, optional horizontal spaces/tabs, and `@` followed by
+// an alphanumeric GitHub username prefix (avoiding false positives like `error: @foo`).
 const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{])r:[ \t]*@[a-z0-9]/;
+
+// Strips Markdown blockquotes (`> ...`) and fenced code blocks (``` or ~~~)
+// line-by-line so quoted replies or code snippets mentioning bot commands
+// (e.g., `R: @username`) are not treated as live commands.
+function stripQuotedAndFencedLines(text: string): string {
+  const keptLines: string[] = [];
+  let activeFenceChar = "";
+  let activeFenceLen = 0;
+
+  for (const line of (text || "").split(/\r?\n/)) {
+    const trimmed = line.trimStart();
+    if (!activeFenceChar) {
+      if (trimmed.startsWith(">")) {
+        continue;
+      }
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+      if (fenceMatch) {
+        const fence = fenceMatch[1];
+        const infoString = fenceMatch[2];
+        // CommonMark: backtick fence info strings cannot contain backticks
+        // (so inline literals like ```foo``` do not open a fenced block).
+        if (fence[0] !== "`" || !infoString.includes("`")) {
+          activeFenceChar = fence[0];
+          activeFenceLen = fence.length;
+          continue;
+        }
+      }
+      keptLines.push(line);
+    } else {
+      const closingFence = trimmed.match(/^(`{3,}|~{3,})\s*$/);
+      if (
+        closingFence &&
+        closingFence[1][0] === activeFenceChar &&
+        closingFence[1].length >= activeFenceLen
+      ) {
+        activeFenceChar = "";
+        activeFenceLen = 0;
+      }
+    }
+  }
+  return keptLines.join("\n");
+}
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
@@ -69,13 +115,7 @@ export async function processCommand(
   const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
-  commentText = (commentText || "")
-    .replace(/^\s*>.*$/gm, "")
-    .replace(
-      /^[ \t]*(?:(`{3,})[^`\n]*\n[\s\S]*?^[ \t]*\1`*|(~{3,})(?!~)[^\n]*\n[\s\S]*?^[ \t]*\2~*)[ \t]*\r?$/gm,
-      ""
-    )
-    .toLowerCase();
+  commentText = stripQuotedAndFencedLines(commentText).toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
   const assignedByLower = new Map<string, string>();
@@ -118,7 +158,7 @@ export async function processCommand(
         await addPrComment(
           pullNumber,
           commentStrings.externalCommandNotAllowed(
-            "r: @username",
+            MANUAL_REVIEW_COMMAND,
             assignedReviewers,
             false
           )
