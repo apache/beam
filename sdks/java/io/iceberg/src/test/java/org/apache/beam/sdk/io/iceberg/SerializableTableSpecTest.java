@@ -390,10 +390,17 @@ public class SerializableTableSpecTest {
             .setFileIoJson(FileIOParser.toJson(fileIO))
             .build();
 
-    // Each side input update decodes new copies of the spec, and each copy resolves its FileIO.
-    for (int i = 0; i < 3; i++) {
+    // Each side input update decodes new copies of the spec, and the copies share one FileIO. The
+    // decoded copies are kept reachable, so the shared FileIO isn't released in between.
+    List<SerializableTableSpec> decodedSpecs = new ArrayList<>();
+    SerializableTableSpec first = CoderUtils.clone(SerializableTableSpec.getCoder(), spec);
+    decodedSpecs.add(first);
+    FileIO sharedFileIO = first.getFileIO(new Configuration());
+    assertEquals(secret, sharedFileIO.properties().get("custom.token"));
+    for (int i = 0; i < 2; i++) {
       SerializableTableSpec decoded = CoderUtils.clone(SerializableTableSpec.getCoder(), spec);
-      assertEquals(secret, decoded.getFileIO(new Configuration()).properties().get("custom.token"));
+      decodedSpecs.add(decoded);
+      assertSame(sharedFileIO, decoded.getFileIO(new Configuration()));
     }
     // A spec with different FileIO JSON doesn't share the FileIO, but shares the cached secret.
     InMemoryFileIO otherFileIO = new InMemoryFileIO();
@@ -405,13 +412,14 @@ public class SerializableTableSpecTest {
             "value"));
     SerializableTableSpec otherSpec =
         spec.toBuilder().setFileIoJson(FileIOParser.toJson(otherFileIO)).build();
-    assertEquals(
-        secret,
-        CoderUtils.clone(SerializableTableSpec.getCoder(), otherSpec)
-            .getFileIO(new Configuration())
-            .properties()
-            .get("custom.token"));
+    SerializableTableSpec decodedOther =
+        CoderUtils.clone(SerializableTableSpec.getCoder(), otherSpec);
+    decodedSpecs.add(decodedOther);
+    FileIO otherResolved = decodedOther.getFileIO(new Configuration());
+    assertNotSame(sharedFileIO, otherResolved);
+    assertEquals(secret, otherResolved.properties().get("custom.token"));
     assertEquals(1, TestSecretRegistrar.fetches(secret));
+    assertEquals(4, decodedSpecs.size());
   }
 
   @Test
