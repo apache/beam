@@ -470,7 +470,7 @@ describe("checks", function () {
     assert.deepEqual(partialState.autoRetriedRuns, { "sha-partial:702": 1 });
   });
 
-  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, and exhausts retry budget on permanent 4xx errors", async function () {
+  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, exhausts budget on permanent 4xx, and preserves budget on rate-limit 403", async function () {
     const retried: number[] = [];
     const mockClient = {
       rest: {
@@ -480,6 +480,12 @@ describe("checks", function () {
             if (run_id === 803) {
               throw Object.assign(new Error("Archived workflow run"), {
                 status: 422,
+              });
+            }
+            if (run_id === 804) {
+              throw Object.assign(new Error("API rate limit exceeded"), {
+                status: 403,
+                response: { headers: { "x-ratelimit-remaining": "0" } },
               });
             }
             retried.push(run_id);
@@ -505,6 +511,13 @@ describe("checks", function () {
           id: 803,
           workflow_id: 3,
           name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 804,
+          workflow_id: 4,
+          name: "PreCommit Go",
           status: "completed",
           conclusion: "failure",
         },
