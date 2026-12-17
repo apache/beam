@@ -15,6 +15,25 @@
 # limitations under the License.
 #
 
+"""Microbenchmarks for univariate anomaly detection trackers.
+
+This module is intentionally not named ``*_test.py`` so it is not collected
+during standard ``pytest`` unit test runs (see ``sdks/python/pytest.ini``).
+
+To run all benchmarks explicitly from ``sdks/python/``::
+
+  python -m apache_beam.ml.anomaly.univariate.perf_benchmark
+  # or with pytest:
+  pytest -s apache_beam/ml/anomaly/univariate/perf_benchmark.py
+
+To run a single benchmark method::
+
+  python -m unittest \\
+      apache_beam.ml.anomaly.univariate.perf_benchmark.PerfTest.test_mean_perf
+  # or with pytest:
+  pytest -s apache_beam/ml/anomaly/univariate/perf_benchmark.py::PerfTest::test_mean_perf
+"""
+
 import logging
 import random
 import statistics
