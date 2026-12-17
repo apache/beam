@@ -201,9 +201,10 @@ class _BigTableWriteFn(beam.DoFn):
     self.batcher.mutate(row)
 
   def finish_bundle(self):
-    if self.batcher:
-      self.batcher.close()
-      self.batcher = None
+    batcher = self.batcher
+    self.batcher = None
+    if batcher:
+      batcher.close()
       # Report Lineage metrics on write
       Lineage.sinks().add(
           'bigtable',

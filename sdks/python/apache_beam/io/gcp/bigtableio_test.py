@@ -531,6 +531,26 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
 
+  def test_teardown_does_not_retry_failed_finish_bundle_close(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    with patch.object(MutationsBatcher,
+                      'close',
+                      side_effect=Exception('error on close')) as mock_close:
+      with self.assertRaises(Exception):
+        write_fn.finish_bundle()
+      mock_close.assert_called_once()
+      write_fn.teardown()
+      mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+
   def test_teardown_after_finish_bundle_clears_table(self):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID,
