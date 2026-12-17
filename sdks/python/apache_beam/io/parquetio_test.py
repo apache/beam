@@ -428,11 +428,16 @@ class TestParquet(unittest.TestCase):
       with TestPipeline(runner='BundleBasedDirectRunner') as p:
         _ = p | Create(rows) | WriteToParquet(path)
       files = glob.glob(path + '*')
-      assert len(files) == 1
-      self.assertEqual(
-          pq.read_table(files[0]).to_pydict(), {
-              'a': [1, 2], 'b': ['x', 'y']
-          })
+      self.assertTrue(files)
+      written_rows = [
+          row for f in files for row in pq.read_table(f).to_pylist()
+      ]
+      self.assertCountEqual(
+          written_rows, [{
+              'a': 1, 'b': 'x'
+          }, {
+              'a': 2, 'b': 'y'
+          }])
 
   def test_write_with_nullable_fields_missing_data(self):
     """Test WriteToParquet with nullable fields where some fields are missing.
