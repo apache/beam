@@ -710,6 +710,39 @@ describe("checks", function () {
       deferredRetry: true,
     });
     assert.deepEqual(alreadyRunningState.autoRetriedRuns, {});
+
+    // Active (queued/in_progress) non-excluded workflow run visible in listWorkflowRunsForRepo
+    // must return deferredRetry: true when no unrecoverable completed failure exists.
+    const activeRunClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async () => {
+            throw new Error("should not rerun an already-active workflow");
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 841,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "in_progress",
+          conclusion: null,
+        },
+      ],
+    };
+    const activeRunResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-active-run",
+      { autoRetriedRuns: {} },
+      activeRunClient
+    );
+    assert.deepEqual(activeRunResult, {
+      retriedRunIds: [],
+      deferredRetry: true,
+    });
   });
 });
 
