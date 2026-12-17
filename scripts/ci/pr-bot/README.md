@@ -29,15 +29,19 @@ The bot consists of three core workflows and a persistent state tracking system:
 
 ### 1. New PR Processing (`processNewPrs.ts`)
 * Runs periodically on a schedule (every 30 minutes).
-* Checks eligible open PRs (skips WIP, drafts, closed, PRs < 20 minutes old, PRs with notifications silenced, or PRs labeled `awaiting triage`).
-* Once CI checks pass, assigns reviewers based on configured label mappings in `.github/REVIEWERS.yml` (prioritizing least-recently-assigned reviewers).
+* Checks eligible open PRs (skips WIP, drafts, closed, PRs < 20 minutes old without non-gate labels, PRs with notifications silenced, or PRs labeled `awaiting triage`).
+* Gates human reviewer assignment on three checks before assigning:
+  1. **Author review attestation** (checked `- [x] I, the PR author, have personally reviewed every line of this PR.` checkbox; automated bot PRs are exempt).
+  2. **Automated review clearance** (`ready-for-human` label; automated bot PRs are exempt).
+  3. **Passing CI checks**, with bounded auto-retry (up to 1 rerun per commit SHA + workflow run) for failed/timed-out non-lint PreCommit workflows before posting a failing-checks notice.
+* Once all gates pass, assigns reviewers based on configured label mappings in `.github/REVIEWERS.yml` (prioritizing least-recently-assigned reviewers).
 * If a non-committer reviewer approves, automatically assigns a committer for final review and merge.
 * Sets `Next Action: Reviewers` label.
 
 ### 2. PR Updates & Commands (`processPrUpdate.ts`)
 * Triggered on PR pushes (`synchronize`), draft transitions (`converted_to_draft`, `ready_for_review`), and comments (`issue_comment: created`).
 * Shifts attention to author (`Next Action: Author`) when a PR is marked as draft (`converted_to_draft`) and back to reviewers (`Next Action: Reviewers`) when taken out of draft (`ready_for_review`) or when the author pushes new commits or posts comments on a non-draft PR.
-* When a PR is marked `ready_for_review` and has no reviewers assigned yet, immediately assigns reviewers if it already has matching reviewer labels and passing CI checks.
+* When a PR is marked `ready_for_review` and has no reviewers assigned yet, immediately runs `processPull` so reviewers are assigned if all gates (author attestation, `ready-for-human`, matching labels, and passing CI checks) are satisfied.
 * Removes `slow-review` label upon receiving a comment from a non-author reviewer.
 * Processes commands like `assign to next reviewer`, `waiting on author`, `stop reviewer notifications`, `assign set of reviewers`, and `remind me after tests pass`.
 

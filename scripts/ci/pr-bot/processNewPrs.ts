@@ -871,7 +871,7 @@ export async function processPull(
       }
       return;
     }
-    const { retriedRunIds } = await retryFailedRunsFn(
+    const { retriedRunIds, deferredRetry } = await retryFailedRunsFn(
       REPO_OWNER,
       REPO,
       pull.head.sha,
@@ -883,6 +883,12 @@ export async function processPull(
         `PR ${pull.number}: auto-retried failed PreCommit workflow run(s): ${retriedRunIds.join(", ")}`
       );
       await stateClient.writePrState(pull.number, prState);
+      return;
+    }
+    if (deferredRetry) {
+      console.log(
+        `PR ${pull.number}: transient error while checking/retrying PreCommit runs; deferring failing-checks notice`
+      );
       return;
     }
     return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
