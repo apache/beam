@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.testing.ExpectedLogs;
@@ -647,7 +648,7 @@ public class PlanRewriteFnTest {
   @Test
   public void testSpecKeepsSecretPlaceholders() {
     append(createTable("secrets", 2), file("secrets.parquet"));
-    String placeholder = "${type:TestSecret;secret:plan-token}";
+    String placeholder = "${type:UpperCaseTestSecret;secret:plan-token}";
     IcebergCatalogConfig catalogConfig =
         IcebergCatalogConfig.builder()
             .setCatalogName("name")
@@ -665,8 +666,12 @@ public class PlanRewriteFnTest {
         new PlanRewriteFn(catalogConfig, ImmutableList.of(), ImmutableList.of(), REWRITE_ALL)
             .plan("default.secrets", REWRITE_ALL);
 
-    // The spec is output to a PCollection, so its FileIO JSON has the placeholder, not the secret
-    String fileIoJson = checkStateNotNull(planned.spec).getFileIoJson();
+    // The spec is output to a PCollection, so its FileIO JSON has the placeholder, not the
+    // secret. Its FileIO gets the resolved value.
+    SerializableTableSpec spec = checkStateNotNull(planned.spec);
+    String fileIoJson = spec.getFileIoJson();
     assertEquals(placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+    assertFalse(fileIoJson, fileIoJson.contains("PLAN-TOKEN"));
+    assertEquals("PLAN-TOKEN", spec.getFileIO().properties().get("custom.token"));
   }
 }

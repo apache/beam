@@ -218,7 +218,7 @@ public class TableMetadataDriverTest implements Serializable {
   @Test
   public void testSpecOutputKeepsSecretPlaceholders() {
     getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
-    String placeholder = "${type:TestSecret;secret:driver-token}";
+    String placeholder = "${type:UpperCaseTestSecret;secret:driver-token}";
     IcebergCatalogConfig secretConfig =
         IcebergCatalogConfig.builder()
             .setCatalogName("hadoop")
@@ -252,10 +252,11 @@ public class TableMetadataDriverTest implements Serializable {
             elements -> {
               SerializableTableSpec spec =
                   checkNotNull(Iterables.getOnlyElement(elements).getValue());
+              String fileIoJson = spec.getFileIoJson();
               assertEquals(
-                  placeholder,
-                  FileIOParser.fromJson(spec.getFileIoJson()).properties().get("custom.token"));
-              assertEquals("driver-token", spec.getFileIO().properties().get("custom.token"));
+                  placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+              assertFalse(fileIoJson, fileIoJson.contains("DRIVER-TOKEN"));
+              assertEquals("DRIVER-TOKEN", spec.getFileIO().properties().get("custom.token"));
               return null;
             });
 
