@@ -212,6 +212,51 @@ public class SecretTest {
   }
 
   @Test
+  public void testResolvePlaceholdersWithCacheRetriesFailedFetch() {
+    String secret = "fail-once-" + System.nanoTime();
+    String placeholder = "${type:FailOnceTestSecret;secret:" + secret + "}";
+    // The first fetch fails with its original exception, and the failure is not cached.
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> Secret.resolvePlaceholders(placeholder, true));
+    assertTrue(exception.getMessage().contains("Simulated failure"));
+    // The next call fetches again and caches the value.
+    assertEquals(secret, Secret.resolvePlaceholders(placeholder, true));
+    assertEquals(secret, Secret.resolvePlaceholders(placeholder, true));
+    assertEquals(2, TestSecretRegistrar.fetches(secret));
+  }
+
+  @Test
+  public void testResolvePlaceholdersWithoutCacheAfterCacheFetchesEachTime() {
+    String secret = "cached-then-uncached-" + System.nanoTime();
+    String placeholder = "${type:CountingTestSecret;secret:" + secret + "}";
+    assertEquals(secret, Secret.resolvePlaceholders(placeholder, true));
+    // A cached secret doesn't affect calls without caching.
+    assertEquals(secret, Secret.resolvePlaceholders(placeholder, false));
+    assertEquals(secret, Secret.resolvePlaceholders(placeholder));
+    assertEquals(3, TestSecretRegistrar.fetches(secret));
+  }
+
+  @Test
+  public void testResolvePlaceholdersWithCacheAndMultiplePlaceholders() {
+    String first = "multi-first-" + System.nanoTime();
+    String second = "multi-second-" + System.nanoTime();
+    String value =
+        "${type:CountingTestSecret;secret:"
+            + first
+            + "}:${type:CountingTestSecret;secret:"
+            + first
+            + "}:${type:CountingTestSecret;secret:"
+            + second
+            + "}";
+    for (int i = 0; i < 2; i++) {
+      assertEquals(first + ":" + first + ":" + second, Secret.resolvePlaceholders(value, true));
+    }
+    assertEquals(1, TestSecretRegistrar.fetches(first));
+    assertEquals(1, TestSecretRegistrar.fetches(second));
+  }
+
+  @Test
   public void testRawSecretStr() {
     Secret secret = new RawSecret("STATIC_SECRET_");
     assertEquals("STATIC_SECRET_", secret.getString(true));
