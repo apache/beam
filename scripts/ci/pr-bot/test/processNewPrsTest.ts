@@ -333,6 +333,25 @@ describe("processNewPrs gating", function () {
     assert.equal(comments.length, 1);
     assert(comments[0].includes("Checks are failing"));
     assert.deepEqual(requested, []);
+
+    // Transient retry error (deferredRetry: true) must NOT post failing-checks notice.
+    const deferredState = new FakeStateClient({});
+    const deferredComments: string[] = [];
+    await processPull(makePull({ number: 308 }), fakeReviewerConfig, deferredState, {
+      ...deps,
+      retryFailedPreCommitRunsFn: async () => ({
+        retriedRunIds: [],
+        deferredRetry: true,
+      }),
+      addPrCommentFn: async (_pr: number, body: string) => {
+        deferredComments.push(body);
+      },
+    });
+    assert.deepEqual(deferredComments, []);
+    assert.equal(
+      (await deferredState.getPrState(308)).commentedAboutFailingChecks,
+      false
+    );
   });
 
   it("persists cleared gate flags before early return and ignores bot-only requested_reviewers", async function () {

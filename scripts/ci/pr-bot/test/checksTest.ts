@@ -179,6 +179,11 @@ describe("checks", function () {
     assert.equal(shouldExcludeCheck({ name: "Java JMH" }), true);
     assert.equal(shouldExcludeCheck({ name: "Analyze (java-kotlin)" }), true);
     assert.equal(
+      shouldExcludeCheck({ name: "Run Change Point Analysis." }),
+      true
+    );
+    assert.equal(shouldExcludeCheck({ name: "CodeQL" }), true);
+    assert.equal(
       shouldExcludeCheck({
         name: "PreCommit Integration and Load Test Framework",
       }),
@@ -422,9 +427,9 @@ describe("checks", function () {
       { autoRetriedRuns: {} },
       errorClient
     );
-    assert.deepEqual(errorResult.retriedRunIds, []);
+    assert.deepEqual(errorResult, { retriedRunIds: [], deferredRetry: true });
 
-    // If reRunWorkflowFailedJobs fails for one run, continue retrying other failed runs.
+    // If reRunWorkflowFailedJobs fails with a transient 5xx for one run, continue retrying other failed runs.
     const partialRetried: number[] = [];
     const partialErrorClient = {
       rest: {
@@ -432,7 +437,7 @@ describe("checks", function () {
           listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
           reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
             if (run_id === 701) {
-              throw new Error("HTTP 403");
+              throw Object.assign(new Error("HTTP 502"), { status: 502 });
             }
             partialRetried.push(run_id);
           },
@@ -466,88 +471,147 @@ describe("checks", function () {
       partialErrorClient
     );
     assert.deepEqual(partialResult.retriedRunIds, [702]);
+    assert.equal(partialResult.deferredRetry, true);
     assert.deepEqual(partialRetried, [702]);
     assert.deepEqual(partialState.autoRetriedRuns, { "sha-partial:702": 1 });
   });
 
-  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, preserves budget on rate-limit 403, and stops retrying on permanent 4xx", async function () {
-    const retried: number[] = [];
-    const mockClient = {
-      rest: {
-        actions: {
-          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
-          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
-            if (run_id === 804) {
-              throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
-                status: 403,
-                response: { headers: { "x-ratelimit-remaining": "4999" } },
-              });
-            }
-            if (run_id === 803) {
-              throw Object.assign(new Error("Archived workflow run"), {
-                status: 422,
-              });
-            }
-            retried.push(run_id);
+  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, breaks on rate-limit 403/429 with deferredRetry, and exhausts budget on permanent 403/404/422", async function () {
+    // Rate-limit 403 (secondary message, x-ratelimit-remaining: 0, retry-after) and 429 break with deferredRetry and preserve budget.
+    for (const [label, err] of [
+      [
+        "secondary-403",
+        Object.assign(new Error("You have exceeded a secondary rate limit"), {
+          status: 403,
+          response: { headers: { "x-ratelimit-remaining": "4999" } },
+        }),
+      ],
+      [
+        "header-remaining-403",
+        Object.assign(new Error("Forbidden"), {
+          status: 403,
+          response: { headers: { "x-ratelimit-remaining": "0" } },
+        }),
+      ],
+      [
+        "retry-after-403",
+        Object.assign(new Error("Forbidden"), {
+          status: 403,
+          response: { headers: { "retry-after": "60" } },
+        }),
+      ],
+      [
+        "http-429",
+        Object.assign(new Error("Too Many Requests"), { status: 429 }),
+      ],
+    ] as const) {
+      const attempted: number[] = [];
+      const rateLimitClient = {
+        rest: {
+          actions: {
+            listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+            reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+              attempted.push(run_id);
+              throw err;
+            },
           },
         },
-      },
-      paginate: async () => [
-        {
-          id: 801,
-          workflow_id: 1,
-          name: "Java JMH",
-          status: "completed",
-          conclusion: "failure",
-        },
-        {
-          id: 802,
-          workflow_id: 2,
-          name: "PreCommit Java",
-          status: "completed",
-          conclusion: "timed_out",
-        },
-        {
-          id: 804,
-          workflow_id: 4,
-          name: "PreCommit Go",
-          status: "completed",
-          conclusion: "failure",
-        },
-        {
-          id: 803,
-          workflow_id: 3,
-          name: "PreCommit Python",
-          status: "completed",
-          conclusion: "failure",
-        },
-        {
-          id: 805,
-          workflow_id: 5,
-          name: "PreCommit SQL",
-          status: "completed",
-          conclusion: "failure",
-        },
-      ],
-    };
+        paginate: async () => [
+          {
+            id: 811,
+            workflow_id: 1,
+            name: "PreCommit Java",
+            status: "completed",
+            conclusion: "failure",
+          },
+          {
+            id: 812,
+            workflow_id: 2,
+            name: "PreCommit Go",
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+      };
+      const rlState: { autoRetriedRuns: { [key: string]: number } } = {
+        autoRetriedRuns: {},
+      };
+      const rlResult = await retryFailedPreCommitRuns(
+        "apache",
+        "beam",
+        `sha-${label}`,
+        rlState,
+        rateLimitClient
+      );
+      assert.deepEqual(rlResult, { retriedRunIds: [], deferredRetry: true });
+      assert.deepEqual(attempted, [811]);
+      assert.deepEqual(rlState.autoRetriedRuns, {});
+    }
 
-    const prState: { autoRetriedRuns: { [key: string]: number } } = {
-      autoRetriedRuns: {},
-    };
-    const result = await retryFailedPreCommitRuns(
-      "apache",
-      "beam",
-      "sha-timeout",
-      prState,
-      mockClient
-    );
-    assert.deepEqual(result.retriedRunIds, [802]);
-    assert.deepEqual(retried, [802]);
-    // 804 (secondary rate limit 403) preserves budget; 803 (422) exhausts budget and stops before 805.
-    assert.deepEqual(prState.autoRetriedRuns, {
-      "sha-timeout:802": 1,
-      "sha-timeout:803": 1,
-    });
+    // Permanent 403 (non-rate-limit), 404, and 422 exhaust budget and stop retrying remaining runs.
+    for (const status of [403, 404, 422]) {
+      const retried: number[] = [];
+      const permClient = {
+        rest: {
+          actions: {
+            listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+            reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+              if (run_id === 803) {
+                throw Object.assign(new Error(`HTTP ${status}`), { status });
+              }
+              retried.push(run_id);
+            },
+          },
+        },
+        paginate: async () => [
+          {
+            id: 801,
+            workflow_id: 1,
+            name: "Java JMH",
+            status: "completed",
+            conclusion: "failure",
+          },
+          {
+            id: 802,
+            workflow_id: 2,
+            name: "PreCommit Java",
+            status: "completed",
+            conclusion: "timed_out",
+          },
+          {
+            id: 803,
+            workflow_id: 3,
+            name: "PreCommit Python",
+            status: "completed",
+            conclusion: "failure",
+          },
+          {
+            id: 805,
+            workflow_id: 5,
+            name: "PreCommit SQL",
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+      };
+
+      const prState: { autoRetriedRuns: { [key: string]: number } } = {
+        autoRetriedRuns: {},
+      };
+      const result = await retryFailedPreCommitRuns(
+        "apache",
+        "beam",
+        `sha-perm-${status}`,
+        prState,
+        permClient
+      );
+      assert.deepEqual(result, { retriedRunIds: [802] });
+      assert.deepEqual(retried, [802]);
+      assert.deepEqual(prState.autoRetriedRuns, {
+        [`sha-perm-${status}:802`]: 1,
+        [`sha-perm-${status}:803`]: 1,
+      });
+    }
   });
 });
 

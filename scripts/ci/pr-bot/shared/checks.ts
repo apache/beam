@@ -63,6 +63,8 @@ const EXCLUDED_CHECK_SUBSTRINGS = [
   "beam_java_jmh",
   "java jmh",
   "analyze (",
+  "change point analysis",
+  "codeql",
 ];
 
 // Deterministic lint, format, license, and workflow checks should not be
@@ -276,8 +278,9 @@ export async function retryFailedPreCommitRuns(
   prState: { autoRetriedRuns?: { [key: string]: number } },
   githubClient?: any,
   maxRetriesPerRun: number = MAX_AUTO_RETRIES_PER_RUN
-): Promise<{ retriedRunIds: number[] }> {
+): Promise<{ retriedRunIds: number[]; deferredRetry?: boolean }> {
   const retriedRunIds: number[] = [];
+  let deferredRetry = false;
   if (!headSha) {
     return { retriedRunIds };
   }
@@ -318,7 +321,7 @@ export async function retryFailedPreCommitRuns(
     console.log(
       `Unable to list workflow runs for ${headSha} (best effort): ${err}`
     );
-    return { retriedRunIds };
+    return { retriedRunIds, deferredRetry: true };
   }
 
   const newestRunByWorkflow = new Map<string | number, any>();
@@ -385,6 +388,10 @@ export async function retryFailedPreCommitRuns(
       console.log(
         `Unable to auto-retry failed workflow run ${run.id} (${run.name}) (best effort): ${err}`
       );
+      if (isRateLimit403 || status === 429) {
+        deferredRetry = true;
+        break;
+      }
       if (
         (status === 403 && !isRateLimit403) ||
         status === 404 ||
@@ -393,8 +400,9 @@ export async function retryFailedPreCommitRuns(
         prState.autoRetriedRuns[retryKey] = maxRetriesPerRun;
         break;
       }
+      deferredRetry = true;
     }
   }
 
-  return { retriedRunIds };
+  return deferredRetry ? { retriedRunIds, deferredRetry: true } : { retriedRunIds };
 }
