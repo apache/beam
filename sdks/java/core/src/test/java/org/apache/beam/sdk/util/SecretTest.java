@@ -137,6 +137,14 @@ public class SecretTest {
   }
 
   @Test
+  public void testResolvePlaceholdersWithCacheTrimsAndQuotesSpecialChars() {
+    String value = "key=${type:TestSecret;secret:  cached$1\\path\n}";
+    for (int i = 0; i < 2; i++) {
+      assertEquals("key=cached$1\\path", Secret.resolvePlaceholders(value, true));
+    }
+  }
+
+  @Test
   public void testResolvePlaceholdersLeavesNonSecretPlaceholdersUnchanged() {
     // Without a 'type' parameter, ${...} is not a secret placeholder, e.g. Hadoop variables.
     for (String value :

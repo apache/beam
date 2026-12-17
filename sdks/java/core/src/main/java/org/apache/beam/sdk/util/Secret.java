@@ -68,8 +68,9 @@ public abstract class Secret implements Serializable {
 
   /**
    * Secret values cached per JVM by {@link #resolvePlaceholders(String, boolean)}, keyed by secret
-   * option. Only successfully fetched values are cached, and the least recently used are evicted
-   * beyond {@link #SECRET_CACHE_SIZE} secrets.
+   * option. Only successfully fetched values are cached. Values are evicted as the cache approaches
+   * {@link #SECRET_CACHE_SIZE} entries; Guava enforces the limit per internal segment, so evictions
+   * can start before the cache is full.
    */
   private static final Cache<String, String> SECRET_CACHE =
       CacheBuilder.newBuilder().maximumSize(SECRET_CACHE_SIZE).build();
@@ -374,9 +375,9 @@ public abstract class Secret implements Serializable {
    *   <li>Values are shared only between identical secret options, e.g. {@code
    *       type:GcpSecret;version_name:...} and {@code version_name:...;type:GcpSecret} are cached
    *       separately.
-   *   <li>Values are kept until the process exits, or until they are evicted when more than 128
-   *       secrets are cached. A secret that is rotated in the secret manager is then only picked up
-   *       by new processes.
+   *   <li>Values are kept until the process exits, or until they are evicted as the cache
+   *       approaches 128 entries. A secret that is rotated in the secret manager is only picked up
+   *       after its value is evicted, or by new processes.
    *   <li>A failed fetch is not cached, so it is retried the next time.
    * </ul>
    *
@@ -400,20 +401,23 @@ public abstract class Secret implements Serializable {
           cacheSecrets ? getCachedSecretValue(secretOption) : fetchSecretValue(secretOption);
       // Quote regex replacement metacharacters ('$' and '\') so they are not interpreted as
       // group references.
-      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue.trim()));
+      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue));
     } while (matcher.find());
     matcher.appendTail(resolved);
     return resolved.toString();
   }
 
-  /** Parses a secret option and fetches the value of the secret. */
+  /**
+   * Parses a secret option and fetches the value of the secret, without leading and trailing
+   * whitespace (e.g. a trailing newline stored in a secret manager).
+   */
   private static String fetchSecretValue(String secretOption) {
     String secretValue = parseSecretOption(secretOption).getString();
     if (secretValue == null) {
       throw new IllegalStateException(
           "Resolved secret value cannot be null for secret option: " + secretOption);
     }
-    return secretValue;
+    return secretValue.trim();
   }
 
   /**
@@ -432,7 +436,8 @@ public abstract class Secret implements Serializable {
       if (cause instanceof Error) {
         throw (Error) cause;
       }
-      throw new RuntimeException("Failed to fetch secret for secret option: " + secretOption, e);
+      throw new RuntimeException(
+          "Failed to fetch secret for secret option: " + secretOption, cause != null ? cause : e);
     }
   }
 }
