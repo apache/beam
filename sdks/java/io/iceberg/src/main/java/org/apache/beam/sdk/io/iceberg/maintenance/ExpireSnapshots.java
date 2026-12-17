@@ -56,7 +56,7 @@ import org.joda.time.Instant;
 
 /**
  * Expires old snapshots from Iceberg tables and deletes the files that only the expired snapshots
- * referenced, as Iceberg's Spark {@code ExpireSnapshots} action does.
+ * referenced.
  *
  * <p>The input is a bounded collection of table identifiers, in the dotted form ({@code db.table})
  * or the JSON form accepted by {@link org.apache.beam.sdk.io.iceberg.IcebergUtils}. The output has
@@ -75,9 +75,9 @@ import org.joda.time.Instant;
  *
  * <h3>Options</h3>
  *
- * <p>The options mirror Iceberg's {@link org.apache.iceberg.ExpireSnapshots} API. As in Iceberg's
- * Spark action, an option that is not set is not passed to Iceberg, so the table's own retention
- * applies: {@code history.expire.max-snapshot-age-ms} (5 days by default) and {@code
+ * <p>The options mirror Iceberg's {@link org.apache.iceberg.ExpireSnapshots} API. An option that is
+ * not set is not passed to Iceberg, so the table's own retention applies: {@code
+ * history.expire.max-snapshot-age-ms} (5 days by default) and {@code
  * history.expire.min-snapshots-to-keep} (1 by default). The age and count options are defaults for
  * branches that do not set their own retention, and snapshots referenced by retained branches and
  * tags are never expired. Without {@link #expireOlderThan}, the age cutoff is computed by Iceberg
@@ -115,9 +115,9 @@ import org.joda.time.Instant;
  * planned, which keeps this window small. A table whose commit succeeded in an earlier attempt
  * reports no expired snapshots in its result.
  *
- * <p>By default, a table that fails any step fails the pipeline, as the Spark action fails. Tables
- * in the same pipeline that were already committed are not rolled back, and their unreferenced
- * files remain until an orphan file cleanup removes them.
+ * <p>By default, a table that fails any step fails the pipeline. Tables in the same pipeline that
+ * were already committed are not rolled back, and their unreferenced files remain until an orphan
+ * file cleanup removes them.
  *
  * <p>With {@link #withErrorHandler}, a table that fails validation, the commit, or the metadata
  * read that follows the commit is instead sent to the error handler as a {@link BadRecord} whose
@@ -142,10 +142,19 @@ import org.joda.time.Instant;
  *
  * <h3>Concurrent commits</h3>
  *
- * <p>As in the Spark action, the table's metadata is captured just before the expiration is
- * committed, and a concurrent commit may land in between. A snapshot that another writer adds is
- * never treated as expired. A snapshot that another writer expires first is treated as expired, and
- * its files are deleted only if no snapshot retained after the commit references them.
+ * <p>The table's metadata is captured just before the expiration is committed, and a concurrent
+ * commit may land in between. A snapshot that another writer adds is never treated as expired. A
+ * snapshot that another writer expires first is treated as expired, and its files are deleted only
+ * if no snapshot retained after the commit references them.
+ *
+ * <h3>Comparison with Spark</h3>
+ *
+ * <p>This transform matches Iceberg's Spark {@code ExpireSnapshots} action, which expires snapshots
+ * from one table, with these differences: many tables are processed in one pipeline, each with its
+ * own result; every table is validated before any table is committed; failed tables can be sent to
+ * an error handler instead of failing the pipeline; the result also counts the expired snapshots;
+ * file deletion can be turned off with {@link #cleanExpiredFiles}; and files are deleted in batches
+ * of {@link #withDeleteBatchSize} rather than with a custom delete function.
  */
 @AutoValue
 public abstract class ExpireSnapshots

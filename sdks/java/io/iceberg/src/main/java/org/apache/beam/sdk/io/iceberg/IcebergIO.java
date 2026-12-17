@@ -441,7 +441,7 @@ public class IcebergIO {
   /**
    * Returns an {@link ExpireSnapshots} transform, which expires old snapshots from the tables named
    * by a bounded {@code PCollection<String>} of table identifiers and deletes the files that only
-   * the expired snapshots referenced, as Iceberg's Spark {@code ExpireSnapshots} action does.
+   * the expired snapshots referenced.
    *
    * <pre>{@code
    * PCollection<KV<String, ExpireSnapshotsResult>> results =
