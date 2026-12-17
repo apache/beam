@@ -584,7 +584,10 @@ class Sessions(WindowFn):
   def merge(self, merge_context: WindowFn.MergeContext) -> None:
     to_merge: list[IntervalWindow] = []
     union: Optional[IntervalWindow] = None
-    for w in sorted(merge_context.windows, key=lambda w: (w.start, w.end)):
+    # Sort on the same coordinates that intersects() and union() compare.
+    windows = sorted(
+        merge_context.windows, key=lambda w: (w._start_micros, w._end_micros))
+    for w in windows:
       if union is not None and union.intersects(w):
         to_merge.append(w)
         union = union.union(w)

@@ -235,6 +235,9 @@ class WindowTest(unittest.TestCase):
     expected = [merged((0, 10), (5, 15))]
     self.assertEqual(expected, merge((0, 10), (0, 0), (5, 15)))
 
+    self.assertEqual([], merge())
+    self.assertEqual([], merge((0, 10)))
+
   def test_sliding_windows(self):
     with TestPipeline() as p:
       pcoll = self.timestamped_key_values(p, 'key', 1, 2, 3)
