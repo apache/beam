@@ -44,7 +44,6 @@ import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseFileScanTask;
-import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
@@ -91,7 +90,12 @@ public class PlanRewriteFnTest {
         .setCatalogName("name")
         .setCatalogProperties(
             ImmutableMap.of(
-                "type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP, "warehouse", warehouse.location))
+                "catalog-impl",
+                TestCatalog.class.getName(),
+                "warehouse",
+                warehouse.location,
+                TestCatalog.REFUSE_SCANS,
+                "true"))
         .build();
   }
 
