@@ -175,6 +175,10 @@ public final class StreamingDataflowWorker {
   // Upper bound on the default bytes target when GetWork budgeting is enabled.
   private static final long MAX_BUDGETED_TARGET_BYTES = 2L << 30; // 2g
 
+  // Default bundles target on DirectPath when GetWork budgeting is enabled, unless the number of
+  // threads + 100 is larger.
+  private static final int BUDGETED_TARGET_BUNDLES = 10_000;
+
   /** Maximum number of failure stacktraces to report in each update sent to backend. */
   private static final int MAX_FAILURES_TO_REPORT_IN_UPDATE = 1000;
 
@@ -305,6 +309,7 @@ public final class StreamingDataflowWorker {
     // direct path, streaming engine cloud path, or streaming appliance.
     if (options.isEnableStreamingEngine()) {
       if (options.getIsWindmillServiceDirectPathEnabled()) {
+        applyGetWorkPathLimits(options, workUnitExecutor, /* directPath= */ true);
         harnessFactoryOutput =
             createFanOutStreamingEngineWorkerHarness(
                 clientId,
@@ -577,6 +582,7 @@ public final class StreamingDataflowWorker {
       LOG.info("Switching connectivity type from CLOUDPATH to DIRECTPATH");
       LOG.debug("Shutting down to SingleSourceWorkerHarness");
       this.streamingWorkerHarness.get().shutdown();
+      applyGetWorkPathLimits(options, workUnitExecutor, /* directPath= */ true);
       newHarnessFactoryOutput =
           createFanOutStreamingEngineWorkerHarness(
               this.clientId,
@@ -599,6 +605,7 @@ public final class StreamingDataflowWorker {
         getWorkBudgetRefresher.pause();
       }
       streamingWorkerHarness.get().shutdown();
+      applyGetWorkPathLimits(options, workUnitExecutor, /* directPath= */ false);
       newHarnessFactoryOutput =
           createSingleSourceWorkerHarness(
               this.clientId,
@@ -1292,17 +1299,50 @@ public final class StreamingDataflowWorker {
             options, StreamingWorkScheduler.STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT);
   }
 
+  /**
+   * Sets the work executor limits for the GetWork path that is about to start. With GetWork
+   * budgeting, DirectPath admits work above its targets without blocking and has a larger bundles
+   * target, while CloudPath keeps the limits it has without budgeting. Does nothing when budgeting
+   * is disabled.
+   */
+  private static void applyGetWorkPathLimits(
+      DataflowWorkerHarnessOptions options, BoundedQueueExecutor workExecutor, boolean directPath) {
+    if (!isGetWorkBudgetingEnabled(options)) {
+      return;
+    }
+    long maxHeapBytes = Runtime.getRuntime().maxMemory();
+    if (directPath) {
+      int maxBundles = options.getMaxBundlesFromWindmillOutstanding();
+      workExecutor.setLimits(
+          maxBundles > 0 ? 0 : BUDGETED_TARGET_BUNDLES,
+          chooseMaxBytesOutstanding(options, maxHeapBytes, /* budgeted= */ true),
+          /* hardItemLimitFactor= */ 2,
+          /* hardByteLimitFactor= */ 2);
+    } else {
+      workExecutor.setLimits(
+          /* minTargetElementsOutstanding= */ 0,
+          chooseMaxBytesOutstanding(options, maxHeapBytes, /* budgeted= */ false),
+          /* hardItemLimitFactor= */ 1,
+          /* hardByteLimitFactor= */ 1);
+    }
+  }
+
   private static long chooseMaxBytesOutstanding(DataflowWorkerHarnessOptions options) {
     return chooseMaxBytesOutstanding(options, Runtime.getRuntime().maxMemory());
   }
 
   @VisibleForTesting
   static long chooseMaxBytesOutstanding(DataflowWorkerHarnessOptions options, long maxHeapBytes) {
+    return chooseMaxBytesOutstanding(options, maxHeapBytes, isGetWorkBudgetingEnabled(options));
+  }
+
+  private static long chooseMaxBytesOutstanding(
+      DataflowWorkerHarnessOptions options, long maxHeapBytes, boolean budgeted) {
     long maxMem = options.getMaxBytesFromWindmillOutstanding();
     if (maxMem > 0) {
       return maxMem;
     }
-    if (!isGetWorkBudgetingEnabled(options)) {
+    if (!budgeted) {
       return maxHeapBytes / 2;
     }
     // Never budget less than a single GetWork fetch, or more than MAX_BUDGETED_TARGET_BYTES.

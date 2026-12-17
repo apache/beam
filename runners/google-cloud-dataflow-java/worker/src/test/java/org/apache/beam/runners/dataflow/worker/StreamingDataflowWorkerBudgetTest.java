@@ -19,9 +19,14 @@ package org.apache.beam.runners.dataflow.worker;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.api.services.dataflow.Dataflow;
 import com.google.api.services.dataflow.model.MapTask;
 import com.google.api.services.dataflow.model.ParallelInstruction;
 import com.google.common.collect.ImmutableList;
@@ -30,9 +35,12 @@ import com.google.common.collect.Iterables;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.streaming.ComputationState;
@@ -40,13 +48,18 @@ import org.apache.beam.runners.dataflow.worker.streaming.ExecutableWork;
 import org.apache.beam.runners.dataflow.worker.streaming.RefreshableWork;
 import org.apache.beam.runners.dataflow.worker.streaming.Watermarks;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
+import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalConfig;
 import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalConfigHandleImpl;
+import org.apache.beam.runners.dataflow.worker.streaming.harness.FanOutStreamingEngineWorkerHarness;
+import org.apache.beam.runners.dataflow.worker.streaming.harness.SingleSourceWorkerHarness;
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingCounters;
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingWorkerHarness;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
+import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ConnectivityType;
 import org.apache.beam.runners.dataflow.worker.windmill.WindmillServerStub;
+import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream.GetWorkStream;
 import org.apache.beam.runners.dataflow.worker.windmill.client.commits.CompleteCommit;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.GetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillChannels;
@@ -66,6 +79,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 
 /**
  * End-to-end verification tests for GetWork budget replenishment against active and queued work in
@@ -75,6 +89,8 @@ import org.junit.runners.JUnit4;
 public class StreamingDataflowWorkerBudgetTest {
   // Disables the Windmill health check timer, whose non-daemon thread would outlive the test.
   private static final int NO_HEALTH_CHECKS = -1;
+  // The default DirectPath bundles target with GetWork budgeting, as in StreamingDataflowWorker.
+  private static final int BUDGETED_TARGET_BUNDLES = 10_000;
 
   @Rule public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
 
@@ -113,12 +129,29 @@ public class StreamingDataflowWorkerBudgetTest {
 
   private StreamingDataflowWorker createTestWorker(
       int targetBundles, long targetBytes, @Nullable MemoryMonitor memoryMonitor) {
+    return createTestWorker(
+        targetBundles,
+        targetBytes,
+        /* harnessThreads= */ 1,
+        mock(WindmillServerStub.class),
+        new StreamingGlobalConfigHandleImpl(),
+        memoryMonitor);
+  }
+
+  /** A {@code targetBundles} or {@code targetBytes} of 0 leaves that limit at its default. */
+  private StreamingDataflowWorker createTestWorker(
+      int targetBundles,
+      long targetBytes,
+      int harnessThreads,
+      WindmillServerStub windmillServer,
+      StreamingGlobalConfigHandleImpl globalConfigHandle,
+      @Nullable MemoryMonitor memoryMonitor) {
     DataflowWorkerHarnessOptions options =
         PipelineOptionsFactory.fromArgs(
                 "--experiments=enable_streaming_engine,streaming_engine_getwork_budgeting",
                 "--maxBundlesFromWindmillOutstanding=" + targetBundles,
                 "--maxBytesFromWindmillOutstanding=" + targetBytes,
-                "--numberOfWorkerHarnessThreads=1")
+                "--numberOfWorkerHarnessThreads=" + harnessThreads)
             .as(DataflowWorkerHarnessOptions.class);
     options.setAppName("StreamingDataflowWorkerBudgetTest");
     options.setJobId("test_job");
@@ -128,6 +161,8 @@ public class StreamingDataflowWorkerBudgetTest {
     options.setEnableStreamingEngine(true);
     options.setIsWindmillServiceDirectPathEnabled(true);
     options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
+    // Keeps the debug capture that a harness switch starts from calling the Dataflow service.
+    options.setDataflowClient(mock(Dataflow.class));
 
     MapTask mapTask =
         new MapTask()
@@ -135,11 +170,9 @@ public class StreamingDataflowWorkerBudgetTest {
             .setSystemName("system_1")
             .setInstructions(ImmutableList.<ParallelInstruction>of());
 
-    StreamingGlobalConfigHandleImpl globalConfigHandle = new StreamingGlobalConfigHandleImpl();
-
     return StreamingDataflowWorker.forTesting(
         ImmutableMap.of(),
-        mock(WindmillServerStub.class),
+        windmillServer,
         ImmutableList.of(mapTask),
         IntrinsicMapTaskExecutorFactory.defaultFactory(),
         mock(WorkUnitClient.class),
@@ -479,7 +512,7 @@ public class StreamingDataflowWorkerBudgetTest {
             mock(MemoryMonitor.class));
 
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
-    int expectedTargetElements = 4 + 100;
+    int expectedTargetElements = BUDGETED_TARGET_BUNDLES;
     long expectedTargetBytes =
         Math.max(64L << 20, Math.min(Runtime.getRuntime().maxMemory() / 10, 2L << 30));
 
@@ -511,6 +544,207 @@ public class StreamingDataflowWorkerBudgetTest {
     executor.setMaximumPoolSize(4, expectedTargetElements + 10);
     assertThat(StreamingDataflowWorker.totalDirectPathGetWorkBudget(options, executor).items())
         .isEqualTo(expectedTargetElements + 10);
+  }
+
+  @Test
+  public void testDefaultBudgetSizing_usesThreadsPlus100WhenLargerThanBudgetedBundles() {
+    int harnessThreads = BUDGETED_TARGET_BUNDLES;
+    StreamingDataflowWorker worker =
+        createTestWorker(
+            /* targetBundles= */ 0,
+            /* targetBytes= */ 0,
+            harnessThreads,
+            mock(WindmillServerStub.class),
+            new StreamingGlobalConfigHandleImpl(),
+            mock(MemoryMonitor.class));
+
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    assertThat(executor.targetElementsOutstanding()).isEqualTo(harnessThreads + 100);
+    assertThat(executor.hardMaxElementsOutstanding()).isEqualTo((harnessThreads + 100) * 2);
+  }
+
+  @Test
+  public void testHarnessSwitch_executorLimitsFollowActiveGetWorkPath() throws Exception {
+    long maxHeapBytes = Runtime.getRuntime().maxMemory();
+    checkExecutorLimitsAcrossHarnessSwitches(
+        /* targetBundles= */ 0,
+        /* targetBytes= */ 0,
+        /* cloudPathBundles= */ 4 + 100,
+        /* cloudPathBytes= */ maxHeapBytes / 2,
+        /* directPathBundles= */ BUDGETED_TARGET_BUNDLES,
+        /* directPathBytes= */ Math.max(64L << 20, Math.min(maxHeapBytes / 10, 2L << 30)));
+  }
+
+  @Test
+  public void testHarnessSwitch_explicitLimitsApplyOnBothGetWorkPaths() throws Exception {
+    checkExecutorLimitsAcrossHarnessSwitches(
+        /* targetBundles= */ 50,
+        /* targetBytes= */ 1_000_000L,
+        /* cloudPathBundles= */ 50,
+        /* cloudPathBytes= */ 1_000_000L,
+        /* directPathBundles= */ 50,
+        /* directPathBytes= */ 1_000_000L);
+  }
+
+  @Test
+  public void testExplicitMaxBundles_followsDynamicScaleDownOnDirectPath() {
+    StreamingDataflowWorker worker = createTestWorker(/* targetBundles= */ 500, /* targetBytes= */ 0);
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    assertThat(executor.targetElementsOutstanding()).isEqualTo(500);
+    assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(1000);
+
+    // An explicit --maxBundlesFromWindmillOutstanding must not act as a floor on DirectPath when
+    // StreamingWorkerStatusReporter scales the pool down dynamically.
+    executor.setMaximumPoolSize(4, 104);
+    assertThat(executor.targetElementsOutstanding()).isEqualTo(104);
+    assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(208);
+  }
+
+  /**
+   * Starts a DirectPath worker with 4 threads and the given limits, where 0 selects the default.
+   * Switches it to CloudPath and back, and checks the executor limits after each switch: CloudPath
+   * has the limits and the GetWork request it has without budgeting, with hard limits equal to the
+   * targets, and DirectPath has hard limits of twice its targets. Work queued behind its key before
+   * each switch still runs and releases its executor counts afterwards.
+   */
+  private void checkExecutorLimitsAcrossHarnessSwitches(
+      int targetBundles,
+      long targetBytes,
+      int cloudPathBundles,
+      long cloudPathBytes,
+      int directPathBundles,
+      long directPathBytes)
+      throws Exception {
+    // Records each CloudPath GetWork request. The stream it returns stays open until the harness
+    // interrupts the dispatch thread on shutdown.
+    BlockingQueue<Windmill.GetWorkRequest> cloudPathRequests = new LinkedBlockingQueue<>();
+    GetWorkStream cloudPathStream = mock(GetWorkStream.class);
+    when(cloudPathStream.awaitTermination(anyInt(), any()))
+        .thenAnswer(
+            invocation -> {
+              new CountDownLatch(1).await();
+              return true;
+            });
+    WindmillServerStub windmillServer = mock(WindmillServerStub.class);
+    when(windmillServer.getWorkStream(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              cloudPathRequests.add(invocation.getArgument(0));
+              return cloudPathStream;
+            });
+    StreamingGlobalConfigHandleImpl globalConfigHandle =
+        mock(StreamingGlobalConfigHandleImpl.class);
+    StreamingDataflowWorker worker =
+        createTestWorker(
+            targetBundles,
+            targetBytes,
+            /* harnessThreads= */ 4,
+            windmillServer,
+            globalConfigHandle,
+            mock(MemoryMonitor.class));
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    ComputationState computationState =
+        worker.getComputationStateCache().get("computation_1").get();
+    CountDownLatch releaseDirectPathWork = new CountDownLatch(1);
+    CountDownLatch releaseCloudPathWork = new CountDownLatch(1);
+
+    worker.start();
+    try {
+      ArgumentCaptor<Consumer<StreamingGlobalConfig>> configObservers =
+          ArgumentCaptor.forClass(Consumer.class);
+      verify(globalConfigHandle, atLeastOnce()).registerConfigObserver(configObservers.capture());
+
+      // Reserved DirectPath work queued behind its key keeps its reservation across the switch.
+      activateQueuedWork(
+          computationState, releaseDirectPathWork, /* firstToken= */ 1, /* reserve= */ true);
+      assertThat(executor.elementsOutstanding()).isEqualTo(2);
+
+      switchConnectivityType(
+          worker, configObservers.getAllValues(), ConnectivityType.CONNECTIVITY_TYPE_CLOUDPATH);
+      assertThat(worker.getStreamingWorkerHarness()).isInstanceOf(SingleSourceWorkerHarness.class);
+      assertThat(executor.targetElementsOutstanding()).isEqualTo(cloudPathBundles);
+      assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(cloudPathBundles);
+      assertThat(executor.targetBytesOutstanding()).isEqualTo(cloudPathBytes);
+      assertThat(executor.hardMaxBytesOutstanding()).isEqualTo(cloudPathBytes);
+      Windmill.GetWorkRequest cloudPathRequest = cloudPathRequests.poll(30, TimeUnit.SECONDS);
+      assertThat(cloudPathRequest).isNotNull();
+      assertThat(cloudPathRequest.getMaxItems()).isEqualTo(cloudPathBundles);
+      assertThat(cloudPathRequest.getMaxBytes()).isEqualTo(64L << 20);
+      // The queued work still runs and releases exactly its reservation under the new limits.
+      releaseDirectPathWork.countDown();
+      awaitOutstanding(executor, ImmutableList.of());
+
+      // Work queued on the blocking CloudPath path holds no reservation and still runs after the
+      // switch back to DirectPath.
+      activateQueuedWork(
+          computationState, releaseCloudPathWork, /* firstToken= */ 3, /* reserve= */ false);
+      assertThat(executor.elementsOutstanding()).isEqualTo(1);
+
+      switchConnectivityType(
+          worker, configObservers.getAllValues(), ConnectivityType.CONNECTIVITY_TYPE_DIRECTPATH);
+      assertThat(worker.getStreamingWorkerHarness())
+          .isInstanceOf(FanOutStreamingEngineWorkerHarness.class);
+      assertThat(executor.targetElementsOutstanding()).isEqualTo(directPathBundles);
+      assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(directPathBundles * 2);
+      assertThat(executor.targetBytesOutstanding()).isEqualTo(directPathBytes);
+      assertThat(executor.hardMaxBytesOutstanding()).isEqualTo(directPathBytes * 2);
+      releaseCloudPathWork.countDown();
+      awaitOutstanding(executor, ImmutableList.of());
+    } finally {
+      releaseDirectPathWork.countDown();
+      releaseCloudPathWork.countDown();
+      worker.stop();
+    }
+  }
+
+  /**
+   * Activates two work items for one key: the first runs until {@code release} counts down and the
+   * second queues behind it. {@code reserve} selects the reservation path used for DirectPath work
+   * instead of the blocking path.
+   */
+  private static void activateQueuedWork(
+      ComputationState computationState, CountDownLatch release, long firstToken, boolean reserve) {
+    ExecutableWork running =
+        ExecutableWork.create(
+            createWork("queued_key", 1, firstToken),
+            (w, handle) -> {
+              try {
+                release.await(30, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              computationState.completeWorkAndScheduleNextWorkForKey(w.getShardedKey(), w.id());
+            });
+    ExecutableWork queued =
+        ExecutableWork.create(
+            createWork("queued_key", 1, firstToken + 1),
+            (w, handle) ->
+                computationState.completeWorkAndScheduleNextWorkForKey(w.getShardedKey(), w.id()));
+    if (reserve) {
+      assertThat(computationState.tryActivateWork(running)).isTrue();
+      assertThat(computationState.tryActivateWork(queued)).isTrue();
+    } else {
+      assertThat(computationState.activateWork(running)).isTrue();
+      assertThat(computationState.activateWork(queued)).isTrue();
+    }
+  }
+
+  /** Delivers a job setting with {@code connectivityType} and waits for the harness switch. */
+  private static void switchConnectivityType(
+      StreamingDataflowWorker worker,
+      List<Consumer<StreamingGlobalConfig>> configObservers,
+      ConnectivityType connectivityType)
+      throws Exception {
+    StreamingGlobalConfig config =
+        StreamingGlobalConfig.builder()
+            .setUserWorkerJobSettings(
+                Windmill.UserWorkerRunnerV1Settings.newBuilder()
+                    .setConnectivityType(connectivityType)
+                    .build())
+            .build();
+    configObservers.forEach(observer -> observer.accept(config));
+    // The switch runs on the harness switch executor, so this task completes after it.
+    worker.getHarnessSwitchExecutor().submit(() -> {}).get(30, TimeUnit.SECONDS);
   }
 
   @Test
