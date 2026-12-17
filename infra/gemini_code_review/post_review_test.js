@@ -105,6 +105,7 @@ test('postReview: posts COMMENT summary and applies ready-for-human when 0 findi
       assert.deepEqual(h.reviews[0].comments, []);
       assert.match(h.reviews[0].body, /No issues found\./);
       assert.deepEqual(h.addedLabels, [
+        { issue_number: 101, labels: ['reviewed-by-gemini'] },
         { issue_number: 101, labels: ['ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
@@ -152,6 +153,7 @@ test('postReview: posts COMMENT and applies ready-for-human when only Low/Nit fi
       assert.equal(h.reviews[0].comments.length, 2);
       assert.doesNotMatch(h.reviews[0].body, /Action required before human review/);
       assert.deepEqual(h.addedLabels, [
+        { issue_number: 102, labels: ['reviewed-by-gemini'] },
         { issue_number: 102, labels: ['ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
@@ -195,7 +197,9 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
         assert.match(h.reviews[0].body, /may not assign a human reviewer/);
         assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
         assert.match(h.reviews[0].body, /ready-for-human/);
-        assert.deepEqual(h.addedLabels, []);
+        assert.deepEqual(h.addedLabels, [
+          { issue_number: 103, labels: ['reviewed-by-gemini'] },
+        ]);
         assert.deepEqual(h.removedLabels, [
           { issue_number: 103, name: 'ready-for-human' },
         ]);
@@ -233,7 +237,9 @@ test('postReview: detects blocking severity prefix embedded in item.body when it
       });
       assert.equal(h.reviews.length, 1);
       assert.match(h.reviews[0].body, /Action required before human review/);
-      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 109, labels: ['reviewed-by-gemini'] },
+      ]);
       assert.deepEqual(h.removedLabels, [
         { issue_number: 109, name: 'ready-for-human' },
       ]);
@@ -292,7 +298,9 @@ test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bo
       assert.match(h.reviews[0].body, /unresolved Critical\/High\/Medium finding/);
       assert.match(h.reviews[0].body, /may not assign a human reviewer/);
       assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
-      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 104, labels: ['reviewed-by-gemini'] },
+      ]);
     }
   );
 });
@@ -341,6 +349,7 @@ test('postReview: ignores reply comments and applies ready-for-human when prior 
       assert.equal(h.reviews[0].event, 'COMMENT');
       assert.match(h.reviews[0].body, /All clean\./);
       assert.deepEqual(h.addedLabels, [
+        { issue_number: 105, labels: ['reviewed-by-gemini'] },
         { issue_number: 105, labels: ['ready-for-human'] },
       ]);
     }

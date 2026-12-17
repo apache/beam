@@ -28,8 +28,8 @@ export class Pr {
   public committerAssigned: boolean;
   public needsCommitter: boolean;
   public reviewersAssignedAt: number;
-  public commentedAboutMissingAttestation: boolean;
-  public commentedAboutAutomatedReview: boolean;
+  public lastMissingAttestationCommentAt: number;
+  public lastAutomatedReviewCommentAt: number;
   public queuedAt: number;
   public commentedAboutQueue: boolean;
   public bypassGatesForQueue: boolean;
@@ -44,8 +44,8 @@ export class Pr {
     this.committerAssigned = false;
     this.needsCommitter = false;
     this.reviewersAssignedAt = 0;
-    this.commentedAboutMissingAttestation = false;
-    this.commentedAboutAutomatedReview = false;
+    this.lastMissingAttestationCommentAt = 0;
+    this.lastAutomatedReviewCommentAt = 0;
     this.queuedAt = 0;
     this.commentedAboutQueue = false;
     this.bypassGatesForQueue = false;
@@ -82,13 +82,13 @@ export class Pr {
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
       }
-      if ("commentedAboutMissingAttestation" in propertyDictionary) {
-        this.commentedAboutMissingAttestation =
-          propertyDictionary["commentedAboutMissingAttestation"];
+      if ("lastMissingAttestationCommentAt" in propertyDictionary) {
+        this.lastMissingAttestationCommentAt =
+          Number(propertyDictionary["lastMissingAttestationCommentAt"]) || 0;
       }
-      if ("commentedAboutAutomatedReview" in propertyDictionary) {
-        this.commentedAboutAutomatedReview =
-          propertyDictionary["commentedAboutAutomatedReview"];
+      if ("lastAutomatedReviewCommentAt" in propertyDictionary) {
+        this.lastAutomatedReviewCommentAt =
+          Number(propertyDictionary["lastAutomatedReviewCommentAt"]) || 0;
       }
       if ("queuedAt" in propertyDictionary) {
         this.queuedAt = propertyDictionary["queuedAt"];

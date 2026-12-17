@@ -23,7 +23,6 @@ const { ReviewerRateLimiter } = require("../shared/reviewerRateLimiter");
 const {
   getPrPriorityTier,
   hasAuthorReviewAttestation,
-  hasAutomatedReviewBeenPosted,
   needsProcessed,
   processOpenPulls,
   processPull,
@@ -109,80 +108,9 @@ describe("processNewPrs gating", function () {
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
 
-  it("matches automated blocking reviews only for the current head commit SHA and newest Gemini review", async function () {
-    const mockClient = {
-      rest: { pulls: { listReviews: "listReviews" } },
-      paginate: async () => [
-        {
-          id: 1,
-          user: { login: "github-actions[bot]" },
-          commit_id: "oldsha",
-          submitted_at: "2026-12-03T10:00:00Z",
-          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
-        },
-        {
-          id: 2,
-          user: { login: "github-actions[bot]" },
-          commit_id: "newsha",
-          submitted_at: "2026-12-03T11:00:00Z",
-          body: "Unrelated bot workflow review",
-        },
-        {
-          id: 3,
-          user: { login: "gemini-code-assist[bot]" },
-          commit_id: "newsha",
-          submitted_at: "2026-12-03T11:05:00Z",
-          body: "Marketplace app review",
-        },
-        {
-          id: 4,
-          user: { login: "github-actions[bot]" },
-          commit_id: "cleansha",
-          submitted_at: "2026-12-03T11:10:00Z",
-          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
-        },
-        {
-          id: 5,
-          user: { login: "github-actions[bot]" },
-          commit_id: "cleansha",
-          submitted_at: "2026-12-03T11:20:00Z",
-          body: "Looks good!\n*Tip: Comment `/gemini review`*",
-        },
-        {
-          id: 6,
-          user: { login: "github-actions[bot]" },
-          commit_id: null,
-          submitted_at: "2026-12-03T11:30:00Z",
-          body: "Review summary\n*Action required before human review: fix issues*\n*Tip: Comment `/gemini review`*",
-        },
-      ],
-    };
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-    assert.equal(
-      await hasAutomatedReviewBeenPosted(
-        makePull({ head: { sha: "newsha" } }),
-        mockClient
-      ),
-      false
-    );
-    // Latest review on cleansha has no blocking footer (e.g. clean re-review racing with stale labels).
-    assert.equal(
-      await hasAutomatedReviewBeenPosted(
-        makePull({ head: { sha: "cleansha" } }),
-        mockClient
-      ),
-      false
-    );
-    assert.equal(
-      await hasAutomatedReviewBeenPosted(
-        makePull({ head: { sha: "oldsha" } }),
-        mockClient
-      ),
-      true
-    );
-  });
-
-  it("holds human PRs (committers and non-committers) without attestation and posts one-time notice", async function () {
+  it("holds human PRs (committers and non-committers) without attestation and reminds at most once per week", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     const requested: string[][] = [];
@@ -192,10 +120,8 @@ describe("processNewPrs gating", function () {
       body: UNATTESTED_BODY,
     });
 
-    const deps = {
-      nowMs: NOW,
+    const baseDeps = {
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
       },
@@ -205,23 +131,50 @@ describe("processNewPrs gating", function () {
       nextActionReviewersFn: async () => {},
     };
 
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: NOW,
+    });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("personally reviewed every line"));
+    assert(comments[0].includes("PR template"));
+    assert.equal(
+      (await stateClient.getPrState(301)).lastMissingAttestationCommentAt,
+      NOW
+    );
 
-    // Running again while still unchecked must not post a duplicate comment.
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    // Running again 6 days later while still unchecked must not post a duplicate comment.
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: NOW + 6 * ONE_DAY_MS,
+    });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 1);
 
-    // Checking the attestation unblocks assignment.
+    // Running again 7 days later posts a weekly reminder and updates the timestamp.
+    const WEEK_LATER = NOW + 7 * ONE_DAY_MS;
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: WEEK_LATER,
+    });
+    assert.deepEqual(requested, []);
+    assert.equal(comments.length, 2);
+    assert.equal(
+      (await stateClient.getPrState(301)).lastMissingAttestationCommentAt,
+      WEEK_LATER
+    );
+
+    // Checking the attestation unblocks assignment and resets the timestamp.
     pull.body = ATTESTED_BODY;
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: WEEK_LATER + 1000,
+    });
     assert.equal(requested.length, 1);
     assert.equal(
-      (await stateClient.getPrState(301)).commentedAboutMissingAttestation,
-      false
+      (await stateClient.getPrState(301)).lastMissingAttestationCommentAt,
+      0
     );
   });
 
@@ -238,7 +191,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -249,20 +201,17 @@ describe("processNewPrs gating", function () {
     assert.equal(requested.length, 1);
   });
 
-  it("holds human PRs until ready-for-human label is applied and comments only once after automated review posts", async function () {
+  it("holds human PRs until ready-for-human label is applied and reminds weekly once reviewed-by-gemini is present", async function () {
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     const requested: string[][] = [];
-    let automatedReviewExists = false;
     const pull = makePull({
       number: 303,
       labels: [{ name: "Python" }],
     });
 
-    const deps = {
-      nowMs: NOW,
+    const baseDeps = {
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => automatedReviewExists,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
       },
@@ -272,29 +221,57 @@ describe("processNewPrs gating", function () {
       nextActionReviewersFn: async () => {},
     };
 
-    // Automated review still pending -> hold silently without commenting.
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    // Gemini review still pending (no reviewed-by-gemini label) -> hold silently without commenting.
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: NOW,
+    });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 0);
 
-    // Automated review posted blocking findings (no ready-for-human) -> post one-time notice.
-    automatedReviewExists = true;
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    // Gemini reviewed with blocking findings (reviewed-by-gemini present, ready-for-human absent) -> comment.
+    pull.labels.push({ name: "reviewed-by-gemini" });
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: NOW,
+    });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("ready-for-human"));
+    assert.equal(
+      (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
+      NOW
+    );
 
-    // Subsequent sweep does not duplicate the notice.
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    // Subsequent sweep within 7 days does not duplicate the notice.
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: NOW + 6 * ONE_DAY_MS,
+    });
     assert.equal(comments.length, 1);
 
-    // Adding ready-for-human unblocks assignment.
+    // Sweep after 7 days posts a weekly reminder.
+    const WEEK_LATER = NOW + 7 * ONE_DAY_MS;
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: WEEK_LATER,
+    });
+    assert.equal(comments.length, 2);
+    assert.equal(
+      (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
+      WEEK_LATER
+    );
+
+    // Adding ready-for-human unblocks assignment and resets the timestamp.
     pull.labels.push({ name: "ready-for-human" });
-    await processPull(pull, fakeReviewerConfig, stateClient, deps);
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: WEEK_LATER + 1000,
+    });
     assert.equal(requested.length, 1);
     assert.equal(
-      (await stateClient.getPrState(303)).commentedAboutAutomatedReview,
-      false
+      (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
+      0
     );
   });
 
@@ -371,7 +348,6 @@ describe("processNewPrs gating", function () {
         nowMs: NOW,
         isCommitterFn: async () => false,
         getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-        hasAutomatedReviewFn: async () => false,
         addPrCommentFn: async () => {},
         requestPrReviewersFn: async (prNum: number) => {
           assignedOrder.push(prNum);
@@ -424,7 +400,6 @@ describe("processNewPrs gating", function () {
     const commonDeps = {
       isCommitterFn: async (u: string) => u === "committer1",
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (prNum: number) => {
         assigned.push(prNum);
@@ -556,7 +531,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, config, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
       },
@@ -611,25 +585,24 @@ describe("processNewPrs gating", function () {
     assert.deepEqual(committerChecks, []);
   });
 
-  it("persists cleared gate flags before early return and ignores bot-only requested_reviewers", async function () {
+  it("persists cleared gate reminder timestamps before early return and ignores bot-only requested_reviewers", async function () {
     const stateClient = new FakeStateClient({
       305: {
-        commentedAboutMissingAttestation: true,
-        commentedAboutAutomatedReview: true,
+        lastMissingAttestationCommentAt: NOW - 1000,
+        lastAutomatedReviewCommentAt: NOW - 1000,
       },
     });
     const requested: string[][] = [];
     const pull = makePull({
       number: 305,
       labels: [{ name: "Python" }],
-      requested_reviewers: [{ login: "gemini-code-assist[bot]", type: "Bot" }],
+      requested_reviewers: [{ login: "dependabot[bot]", type: "Bot" }],
     });
 
-    // Gate 1 clears commentedAboutMissingAttestation and persists even though Gate 2 returns early.
+    // Gate 1 clears lastMissingAttestationCommentAt and persists even though Gate 2 returns early.
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -637,20 +610,19 @@ describe("processNewPrs gating", function () {
       nextActionReviewersFn: async () => {},
     });
     assert.equal(
-      (await stateClient.getPrState(305)).commentedAboutMissingAttestation,
-      false
+      (await stateClient.getPrState(305)).lastMissingAttestationCommentAt,
+      0
     );
     assert.equal(
-      (await stateClient.getPrState(305)).commentedAboutAutomatedReview,
-      true
+      (await stateClient.getPrState(305)).lastAutomatedReviewCommentAt,
+      NOW - 1000
     );
 
-    // Gate 2 clears commentedAboutAutomatedReview and persists even though CI checks are still in_progress.
+    // Gate 2 clears lastAutomatedReviewCommentAt and persists even though CI checks are still in_progress.
     pull.labels.push({ name: "ready-for-human" });
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: false, succeeded: false }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -658,8 +630,8 @@ describe("processNewPrs gating", function () {
       nextActionReviewersFn: async () => {},
     });
     assert.equal(
-      (await stateClient.getPrState(305)).commentedAboutAutomatedReview,
-      false
+      (await stateClient.getPrState(305)).lastAutomatedReviewCommentAt,
+      0
     );
     assert.deepEqual(requested, []);
 
@@ -667,7 +639,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -677,12 +648,13 @@ describe("processNewPrs gating", function () {
     assert.equal(requested.length, 1);
   });
 
-  it("keeps 20-minute LabelPrs grace period when only ready-for-human, Next Action, or empty labels are present", function () {
+  it("keeps 20-minute LabelPrs grace period when only ready-for-human, reviewed-by-gemini, Next Action, or empty labels are present", function () {
     const recentPull = makePull({
       number: 306,
       created_at: new Date(NOW - 5 * 60000).toISOString(),
       labels: [
         { name: "ready-for-human" },
+        { name: "reviewed-by-gemini" },
         { name: "Next Action: Author" },
         { name: "" },
       ],
@@ -708,7 +680,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, fakeReviewerConfig, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
       },
@@ -786,7 +757,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, config, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -827,7 +797,6 @@ describe("processNewPrs gating", function () {
           scenario === "gate3"
             ? { completed: false, succeeded: false }
             : { completed: true, succeeded: true },
-        hasAutomatedReviewFn: async () => false,
         addPrCommentFn: async () => {},
         removeLabelFn: async (_pr: number, labelName: string) => {
           removedLabels.push(labelName);
@@ -950,7 +919,6 @@ describe("processNewPrs gating", function () {
       isCommitterFn,
       approvedByFn: async () => ["prior-approver"],
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
         requested.push(reviewers);
@@ -1151,7 +1119,6 @@ describe("processNewPrs gating", function () {
       approvedByFn: async (p: any) =>
         p.number === 417 ? ["non-committer-approver"] : [],
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (prNum: number) => {
         assignedOrder.push(prNum);

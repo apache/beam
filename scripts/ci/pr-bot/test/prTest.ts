@@ -58,10 +58,10 @@ describe("Pr", function () {
   });
 
   describe("gating fields", function () {
-    it("should default gating flags cleanly", function () {
+    it("should default gating reminder timestamps to 0", function () {
       const testPr = new Pr({});
-      assert.equal(testPr.commentedAboutMissingAttestation, false);
-      assert.equal(testPr.commentedAboutAutomatedReview, false);
+      assert.equal(testPr.lastMissingAttestationCommentAt, 0);
+      assert.equal(testPr.lastAutomatedReviewCommentAt, 0);
       assert.equal(testPr.needsCommitter, false);
       assert.equal(testPr.queuedAt, 0);
       assert.equal(testPr.commentedAboutQueue, false);
@@ -70,18 +70,20 @@ describe("Pr", function () {
     });
 
     it("should deserialize gating/queue fields and copy arrays without aliasing", function () {
+      const ts1 = 1700000000000;
+      const ts2 = 1700000100000;
       const sourceOptedOut = ["alice"];
       const testPr = new Pr({
-        commentedAboutMissingAttestation: true,
-        commentedAboutAutomatedReview: true,
+        lastMissingAttestationCommentAt: ts1,
+        lastAutomatedReviewCommentAt: ts2,
         needsCommitter: true,
         queuedAt: 1700000000000,
         commentedAboutQueue: true,
         bypassGatesForQueue: true,
         optedOutReviewers: sourceOptedOut,
       });
-      assert.equal(testPr.commentedAboutMissingAttestation, true);
-      assert.equal(testPr.commentedAboutAutomatedReview, true);
+      assert.equal(testPr.lastMissingAttestationCommentAt, ts1);
+      assert.equal(testPr.lastAutomatedReviewCommentAt, ts2);
       assert.equal(testPr.needsCommitter, true);
       assert.equal(testPr.queuedAt, 1700000000000);
       assert.equal(testPr.commentedAboutQueue, true);
