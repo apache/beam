@@ -378,8 +378,9 @@ class IntervalJoinTest(unittest.TestCase):
           ]))
 
   def test_buffer_limit_fails_pipeline(self):
+    # Assert the SDK exception before a job service wraps worker errors.
     with self.assertRaisesRegex(RuntimeError, 'max_buffered_records_per_key'):
-      with TestPipeline() as p:
+      with TestPipeline(runner='BundleBasedDirectRunner') as p:
         left = p | 'Left' >> beam.Create([
             _record('k', 0, 'first'),
             _record('k', 0, 'second'),
@@ -452,7 +453,7 @@ class IntervalJoinTest(unittest.TestCase):
 
   def test_rejects_invalid_timestamps(self):
     with self.assertRaisesRegex(ValueError, 'timestamp field'):
-      with TestPipeline() as p:
+      with TestPipeline(runner='BundleBasedDirectRunner') as p:
         left = p | 'Left' >> beam.Create([_record('k', 'invalid', 'left')])
         right = (p | 'Right' >> beam.Create([]).with_output_types(Record))
         _ = {
@@ -467,7 +468,7 @@ class IntervalJoinTest(unittest.TestCase):
 
   def test_rejects_timestamps_outside_assigned_window(self):
     with self.assertRaisesRegex(ValueError, 'assigned window'):
-      with TestPipeline() as p:
+      with TestPipeline(runner='BundleBasedDirectRunner') as p:
         left = (
             p
             | 'Left' >> beam.Create([
