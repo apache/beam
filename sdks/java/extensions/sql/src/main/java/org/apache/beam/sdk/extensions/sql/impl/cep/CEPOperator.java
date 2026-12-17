@@ -17,11 +17,11 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.cep;
 
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlOperator;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 /**
  * The {@code CEPOperator} records the operators (i.e. functions) in the {@code DEFINE} clause of

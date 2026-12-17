@@ -24,6 +24,12 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.primitives.Ints;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -52,16 +58,13 @@ import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
+import org.apache.iceberg.BeamBaseIncrementalChangelogScan;
 import org.apache.iceberg.ChangelogOperation;
+import org.apache.iceberg.ChangelogScanTask;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.IncrementalChangelogScan;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
@@ -75,6 +78,7 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.joda.time.Instant;
@@ -115,8 +119,10 @@ public class IncrementalChangelogSourceTest {
               required(3, "ts", Types.TimestampType.withoutZone()),
               required(4, "tstz", Types.TimestampType.withZone()),
               required(5, "bytes", Types.FixedType.ofLength(2)),
-              optional(6, "data", Types.StringType.get())),
-          ImmutableSet.of(1, 2, 3, 4, 5));
+              optional(6, "data", Types.StringType.get()),
+              required(7, "ts_ns", Types.TimestampNanoType.withoutZone()),
+              required(8, "tstz_ns", Types.TimestampNanoType.withZone())),
+          ImmutableSet.of(1, 2, 3, 4, 5, 7, 8));
 
   /** Columns for a key of {@code name} alone or of {@code name} and {@code id}. */
   private static final org.apache.iceberg.Schema STRING_KEY_SCHEMA =
@@ -466,7 +472,7 @@ public class IncrementalChangelogSourceTest {
               INTERNAL_FORM_KEY_SCHEMA,
               null,
               ImmutableMap.of(
-                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+                  TableProperties.FORMAT_VERSION, "3", TableProperties.SPLIT_SIZE, splitSize));
       DataFile oldKeyed =
           commitAppend(
               keyed,
@@ -726,6 +732,65 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  /**
+   * An equality delete on a column that is dropped later still applies, both as an added delete and
+   * as an existing one. Position deletes make the existing and added deletes read different extra
+   * columns, and a new column takes the dropped column's name.
+   */
+  @Test
+  public void equalityDeletesApplyAfterTheirColumnIsDropped() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    table.updateSchema().addColumn("x", Types.LongType.get()).commit();
+    DataFile file =
+        commitAppend(
+            table,
+            "data.parquet",
+            ImmutableList.of(
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 1L, "data", "a", "x", 10L)),
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 2L, "data", "b", "x", 20L)),
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 3L, "data", "c", "x", 30L))));
+    commitPositionDelete(table, file, 0L);
+    org.apache.iceberg.Schema xSchema = table.schema().select("x");
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(new int[] {3})
+            .equalityDeleteRowSchema(xSchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table.io().newOutputFile(file.location() + ".eq-deletes.parquet")),
+                table.spec(),
+                null);
+    try (writer) {
+      writer.write(TestFixtures.createRecord(xSchema, ImmutableMap.of("x", 20L)));
+    }
+    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+    long from = table.currentSnapshot().snapshotId();
+    commitPositionDelete(table, file, 2L);
+    table.updateSchema().deleteColumn("x").commit();
+    table.updateSchema().addColumn("x", Types.StringType.get()).commit();
+
+    // row 1 is deleted before the range. In it, row 2 is deleted by the equality delete, then
+    // row 3 by position
+    IcebergScanConfig scanConfig =
+        baseConfigBuilder(table, tableId)
+            .setFromSnapshotInclusive(from)
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build();
+
+    PAssert.that(
+            pipeline
+                .apply(new IncrementalChangelogSource(scanConfig))
+                .apply(ParDo.of(new FormatValueKindAndRow())))
+        .containsInAnyOrder("DELETE:2:b", "DELETE:3:c");
+
+    pipeline.run().waitUntilFinish();
+  }
+
   @Test
   public void watermarkColumnRestampsProjectedRows() throws Exception {
     TableIdentifier tableId = tableId();
@@ -981,6 +1046,31 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  /**
+   * Maintenance can expire the parent of the oldest snapshot kept, which a scan of that snapshot
+   * still names as its exclusive start.
+   */
+  @Test
+  public void scanWhoseStartSnapshotExpired() throws Exception {
+    Table table = warehouse.createTable(tableId(), CDC_SCHEMA, null, tableProperties());
+    DataFile file = commitAppend(table, "a.parquet", records(1L, "a"));
+    long append = table.currentSnapshot().snapshotId();
+    table.newDelete().deleteFile(file).commit();
+    // keep the files, so that the remaining snapshot can still be read
+    table.expireSnapshots().expireSnapshotId(append).cleanExpiredFiles(false).commit();
+
+    IncrementalChangelogScan scan =
+        new BeamBaseIncrementalChangelogScan(table)
+            .fromSnapshotExclusive(append)
+            .toSnapshot(table.currentSnapshot().snapshotId());
+    List<ChangelogScanTask> tasks;
+    try (CloseableIterable<ChangelogScanTask> planned = scan.planFiles()) {
+      tasks = ImmutableList.copyOf(planned);
+    }
+    assertEquals(1, tasks.size());
+    assertEquals(ChangelogOperation.DELETE, tasks.get(0).operation());
+  }
+
   private DataFile commitOverwrite(
       Table table, String fileName, DataFile replaced, Record... replacements) throws IOException {
     DataFile file =
@@ -1033,7 +1123,7 @@ public class IncrementalChangelogSourceTest {
             .build()
             .newPositionDeleteWriter(
                 EncryptedFiles.plainAsEncryptedOutput(
-                    table.io().newOutputFile(file.location() + ".deletes.parquet")),
+                    table.io().newOutputFile(file.location() + ".pos-" + position + ".parquet")),
                 table.spec(),
                 file.partition());
     try (writer) {
@@ -1097,7 +1187,9 @@ public class IncrementalChangelogSourceTest {
             "ts", LocalDateTime.of(2024, 1, n, 0, 0),
             "tstz", OffsetDateTime.of(2024, 1, n, 0, 0, 0, 0, ZoneOffset.UTC),
             "bytes", new byte[] {0, (byte) n},
-            "data", data));
+            "data", data,
+            "ts_ns", LocalDateTime.of(2024, 1, 1, 0, 0, 0, n),
+            "tstz_ns", OffsetDateTime.of(2024, 1, 1, 0, 0, 0, n, ZoneOffset.UTC)));
   }
 
   private static Record stringKeyRecord(String name, long id, String data) {

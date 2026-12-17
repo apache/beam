@@ -19,6 +19,7 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming;
 
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.HashSet;
 import java.util.Map;
@@ -44,7 +45,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;

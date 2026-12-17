@@ -18,9 +18,9 @@
 package org.apache.beam.sdk.util;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 /** Test {@link SecretRegistrar} for unit and cross-language tests. */
 @AutoService(SecretRegistrar.class)

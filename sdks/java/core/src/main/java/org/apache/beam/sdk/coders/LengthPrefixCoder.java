@@ -17,19 +17,19 @@
  */
 package org.apache.beam.sdk.coders;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.ref.SoftReference;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import org.apache.beam.sdk.util.StripedObjectPool;
 import org.apache.beam.sdk.util.VarInt;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.ByteStreams;
-import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A {@link Coder} which is able to take any existing coder and wrap it such that it is only invoked
@@ -41,54 +41,26 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 public class LengthPrefixCoder<T> extends StructuredCoder<T> {
 
   private static final int MAX_POOLED_BUFFER_SIZE = 64 * 1024;
-  private static final int MAX_POOL_DEPTH = 4;
 
-  // Held via SoftReference so pooled buffers can be reclaimed under memory pressure and do not
-  // create a strong ThreadLocalMap -> BufferPool -> ClassLoader retention cycle.
-  private static final ThreadLocal<@Nullable SoftReference<BufferPool>> BUFFER_POOL =
-      new ThreadLocal<>();
-
-  private static BufferPool getBufferPool() {
-    @Nullable SoftReference<BufferPool> ref = BUFFER_POOL.get();
-    @Nullable BufferPool pool = (ref != null) ? ref.get() : null;
-    if (pool == null) {
-      pool = new BufferPool();
-      BUFFER_POOL.set(new SoftReference<>(pool));
-    }
-    return pool;
-  }
-
-  private static final class BufferPool {
-    private @Nullable ReusableByteArrayOutputStream head;
-    private int depth;
-
-    ReusableByteArrayOutputStream acquire() {
-      ReusableByteArrayOutputStream buf = head;
-      if (buf != null) {
-        head = buf.next;
-        buf.next = null;
-        depth--;
-        return buf;
-      }
-      return new ReusableByteArrayOutputStream();
-    }
-
-    void release(ReusableByteArrayOutputStream buf) {
-      if (buf.capacity() <= MAX_POOLED_BUFFER_SIZE && depth < MAX_POOL_DEPTH) {
-        buf.resetFast();
-        buf.next = head;
-        head = buf;
-        depth++;
-      }
-    }
-  }
+  // Bounded core-sized striped pool so idle/IO-blocked threads retain zero buffers and JVM-wide
+  // pooled memory is capped at <= 64 * 64 KB = 4 MB without ThreadLocal -> ClassLoader retention.
+  @VisibleForTesting
+  static final StripedObjectPool<ReusableByteArrayOutputStream> BUFFER_POOL =
+      StripedObjectPool.coreSized(
+          ReusableByteArrayOutputStream::new,
+          bos -> {
+            if (bos.capacity() > MAX_POOLED_BUFFER_SIZE) {
+              return false;
+            }
+            bos.resetFast();
+            return true;
+          });
 
   private static final class ReusableByteArrayOutputStream extends OutputStream {
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private byte[] buf = new byte[256];
     private int count;
-    @Nullable ReusableByteArrayOutputStream next;
 
     private void ensureCapacity(long minCapacity) {
       if (minCapacity <= buf.length) {
@@ -157,14 +129,13 @@ public class LengthPrefixCoder<T> extends StructuredCoder<T> {
       valueCoder.encode(value, outStream, Context.NESTED);
       return;
     }
-    BufferPool pool = getBufferPool();
-    ReusableByteArrayOutputStream bos = pool.acquire();
+    ReusableByteArrayOutputStream bos = BUFFER_POOL.acquire();
     try {
       valueCoder.encode(value, bos, Context.OUTER);
       VarInt.encode(bos.sizeFast(), outStream);
       bos.writeToStream(outStream);
     } finally {
-      pool.release(bos);
+      BUFFER_POOL.release(bos);
     }
   }
 

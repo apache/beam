@@ -49,7 +49,7 @@ dependencies {
   testImplementation library.java.jackson_databind
   testImplementation library.java.joda_time
   testImplementation library.java.junit
-  testImplementation library.java.vendored_guava_32_1_2_jre
+  testImplementation library.java.guava
   // Depending on outputs so integrationTest can run with only test dependencies.
   // This enables us to test the JDBC jar being loaded on a custom classloader.
   integrationTest sourceSets.test.output

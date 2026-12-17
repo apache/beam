@@ -665,6 +665,63 @@ class SchemaTest(unittest.TestCase):
             schema_registry=SchemaTypeRegistry()),
         PythonCallableWithSource)
 
+  def test_geo_types_map_to_logical_types(self):
+    field_type = typing_to_runner_api(schemas.Geometry())
+    self.assertEqual(
+        field_type,
+        schema_pb2.FieldType(
+            logical_type=schema_pb2.LogicalType(
+                urn=common_urns.geometry.urn,
+                representation=typing_to_runner_api(bytes),
+                argument_type=typing_to_runner_api(str),
+                argument=schema_pb2.FieldValue(
+                    atomic_value=schema_pb2.AtomicTypeValue(
+                        string='OGC:CRS84')))))
+    self.assertEqual(
+        schemas.LogicalType.from_runner_api(field_type.logical_type),
+        schemas.Geometry())
+
+    # a geography's argument is a row, here as Java sends it
+    string = schema_pb2.FieldType(atomic_type=schema_pb2.STRING)
+    java_geography = schema_pb2.LogicalType(
+        urn=common_urns.geography.urn,
+        representation=typing_to_runner_api(bytes),
+        argument_type=schema_pb2.FieldType(
+            row_type=schema_pb2.RowType(
+                schema=schema_pb2.Schema(
+                    fields=[
+                        schema_pb2.Field(name='crs', type=string),
+                        schema_pb2.Field(name='algorithm', type=string),
+                    ]))),
+        argument=schema_pb2.FieldValue(
+            row_value=schema_pb2.Row(
+                values=[
+                    schema_pb2.FieldValue(
+                        atomic_value=schema_pb2.AtomicTypeValue(string=value))
+                    for value in ('EPSG:4269', 'karney')
+                ])))
+    for geography in [
+        schemas.LogicalType.from_runner_api(java_geography),
+        schemas.Geography('EPSG:4269', 'KARNEY'),
+    ]:
+      round_trip = schemas.LogicalType.from_runner_api(
+          typing_to_runner_api(geography).logical_type)
+      self.assertEqual(round_trip, schemas.Geography('EPSG:4269', 'karney'))
+    self.assertEqual(schemas.Geography().argument(), ('OGC:CRS84', 'spherical'))
+    self.assertEqual(
+        len({schemas.Geography(), schemas.Geography('OGC:CRS84', 'SPHERICAL')}),
+        1)
+    self.assertNotEqual(
+        schemas.Geography(), schemas.Geography('OGC:CRS84', 'karney'))
+    self.assertNotEqual(schemas.Geometry(), schemas.Geometry('EPSG:4326'))
+    self.assertEqual(repr(schemas.Geometry()), "Geometry('OGC:CRS84')")
+    self.assertEqual(
+        repr(schemas.Geography()), "Geography('OGC:CRS84', 'spherical')")
+    self.assertRaises(ValueError, schemas.Geometry, '')
+    self.assertRaises(ValueError, schemas.Geography, '')
+    self.assertRaises(ValueError, schemas.Geography, algorithm=None)
+    self.assertRaises(ValueError, schemas.Geography, algorithm='planar')
+
   def test_trivial_example(self):
     MyCuteClass = NamedTuple(
         'MyCuteClass',

@@ -1323,7 +1323,11 @@ class _CustomBigQueryStorageSource(BoundedSource):
           self._get_quota_project_id())
       stream_count = self._get_stream_count(bq, desired_bundle_size)
 
-      parent = 'projects/{}'.format(self.table_reference.projectId)
+      # Bill the read session to the pipeline's project, like the Java SDK
+      # does: the table may be in a project the user can only read from, such
+      # as bigquery-public-data.
+      parent = 'projects/{}'.format(
+          self._get_project() or self.table_reference.projectId)
       read_session = storage_client.create_read_session(
           parent=parent,
           read_session=requested_session,

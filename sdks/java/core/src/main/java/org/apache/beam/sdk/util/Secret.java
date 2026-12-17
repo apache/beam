@@ -19,6 +19,8 @@ package org.apache.beam.sdk.util;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -26,9 +28,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +47,14 @@ public abstract class Secret implements Serializable {
 
   private static final Set<String> SUPPORTED_TYPES;
   private static final Map<String, SecretRegistrar.SecretFactory> SECRET_FACTORIES;
+
+  /**
+   * Matches an inline secret placeholder: {@code ${...}} whose content has a {@code type}
+   * parameter, i.e. the content starts with {@code type:} or has {@code ;type:} in it. Group 1 is
+   * the content, which is parsed with {@link #parseSecretOption(String)}.
+   */
+  private static final Pattern SECRET_PLACEHOLDER_PATTERN =
+      Pattern.compile("\\$\\{((?:[^};]*;)*type:[^}]*)\\}");
 
   static {
     TreeSet<String> supportedTypes = new TreeSet<>();
@@ -303,5 +313,52 @@ public abstract class Secret implements Serializable {
    */
   public static Secret fromJson(@Nullable String spec) {
     return fromJson(spec, null);
+  }
+
+  /**
+   * Replaces inline secret placeholders in a string with the values of the secrets.
+   *
+   * <p>A placeholder is {@code ${<secret option>}}, where the secret option is a string accepted by
+   * {@link #parseSecretOption(String)} and must have a {@code type} parameter, e.g. {@code
+   * ${type:GcpSecret;version_name:projects/my-project/secrets/my-secret/versions/latest}}. A string
+   * can have any number of placeholders mixed with other text, e.g. {@code Bearer ${type:...}} or
+   * {@code ${type:...}:${type:...}}.
+   *
+   * <p>Only {@code ${...}} with a {@code type} parameter is a placeholder. Other {@code ${...}},
+   * such as {@code ${env.HOME}} for Hadoop variable expansion, are left unchanged. The parameter
+   * name must be exactly {@code type}, without surrounding whitespace.
+   *
+   * <p>Parameter values may contain {@code ':'} (e.g. ARNs or URLs), but cannot contain {@code ';'}
+   * or {@code '}'}. There is no escape syntax for a literal placeholder.
+   *
+   * <p>Leading and trailing whitespace (e.g. a trailing newline stored in a secret manager) is
+   * removed from each secret value. Secrets are fetched each time this method is called.
+   *
+   * @param value The string that may contain secret placeholders.
+   * @return The string with each placeholder replaced by the value of its secret, or {@code value}
+   *     itself if it has no placeholders.
+   * @throws IllegalArgumentException if a placeholder is not a valid secret option, e.g. it has an
+   *     unsupported secret type or a malformed parameter.
+   */
+  public static String resolvePlaceholders(String value) {
+    Matcher matcher = SECRET_PLACEHOLDER_PATTERN.matcher(value);
+    if (!matcher.find()) {
+      return value;
+    }
+    // Use StringBuffer for Java 8 compatibility with Matcher#appendReplacement.
+    StringBuffer resolved = new StringBuffer();
+    do {
+      String secretOption = Preconditions.checkStateNotNull(matcher.group(1));
+      String secretValue = parseSecretOption(secretOption).getString();
+      if (secretValue == null) {
+        throw new IllegalStateException(
+            "Resolved secret value cannot be null for secret option: " + secretOption);
+      }
+      // Quote regex replacement metacharacters ('$' and '\') so they are not interpreted as
+      // group references.
+      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue.trim()));
+    } while (matcher.find());
+    matcher.appendTail(resolved);
+    return resolved.toString();
   }
 }

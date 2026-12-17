@@ -29,7 +29,7 @@ dependencies {
   implementation library.java.reactor_core
   implementation library.java.reactive_streams
   implementation library.java.jackson_databind
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
   testImplementation library.java.junit
   testImplementation library.java.hamcrest

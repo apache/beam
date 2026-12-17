@@ -1,0 +1,392 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const postReview = require('./post_review.js');
+
+function withTempWorkspace(files, fn) {
+  const origCwd = process.cwd();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-post-review-'));
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    }
+    process.chdir(dir);
+    return Promise.resolve(fn(dir)).finally(() => {
+      process.chdir(origCwd);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  } catch (err) {
+    process.chdir(origCwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function makeHarness({ removeNotFound = false } = {}) {
+  const reviews = [];
+  const addedLabels = [];
+  const removedLabels = [];
+  const logs = [];
+  const warnings = [];
+  const github = {
+    rest: {
+      pulls: {
+        createReview: async (payload) => {
+          reviews.push(payload);
+        },
+      },
+      issues: {
+        addLabels: async ({ issue_number, labels }) => {
+          addedLabels.push({ issue_number, labels });
+        },
+        removeLabel: async ({ issue_number, name }) => {
+          if (removeNotFound) {
+            const err = new Error('Not Found');
+            err.status = 404;
+            throw err;
+          }
+          removedLabels.push({ issue_number, name });
+        },
+      },
+    },
+  };
+  const core = {
+    info: (m) => logs.push(m),
+    warning: (m) => warnings.push(m),
+  };
+  const context = { repo: { owner: 'apache', repo: 'beam' } };
+  return { github, core, context, reviews, addedLabels, removedLabels, logs, warnings };
+}
+
+test('postReview: posts COMMENT summary and applies ready-for-human when 0 findings', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'No issues found.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '101', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.deepEqual(h.reviews[0].comments, []);
+      assert.match(h.reviews[0].body, /No issues found\./);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 101, labels: ['ready-for-human'] },
+      ]);
+      assert.deepEqual(h.removedLabels, []);
+    }
+  );
+});
+
+test('postReview: posts COMMENT and applies ready-for-human when only Low/Nit findings exist', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Minor nit notes only.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 10,
+            side: 'RIGHT',
+            severity: '🟢 Nit',
+            body: 'Consider adding a docstring.',
+          },
+          {
+            path: 'foo.py',
+            line: 14,
+            side: 'RIGHT',
+            severity: 'Low',
+            body: 'Minor naming suggestion.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '102', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.equal(h.reviews[0].comments.length, 2);
+      assert.doesNotMatch(h.reviews[0].body, /Action required before human review/);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 102, labels: ['ready-for-human'] },
+      ]);
+      assert.deepEqual(h.removedLabels, []);
+    }
+  );
+});
+
+test('postReview: removes ready-for-human and posts guidance when Critical, High, or Medium findings exist', async () => {
+  for (const severity of ['🔴 Critical', '🟠 High', '🟡 Medium']) {
+    await withTempWorkspace(
+      {
+        'gemini_response.txt': JSON.stringify({
+          summary: 'Found a blocking issue.',
+          comments: [
+            {
+              path: 'foo.py',
+              line: 12,
+              side: 'RIGHT',
+              severity,
+              body: 'Null dereference on empty batch.',
+            },
+          ],
+        }),
+        'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+        'pr_context/valid_lines.json': JSON.stringify({
+          'foo.py': { left: [], right: [[1, 20]] },
+        }),
+      },
+      async () => {
+        const h = makeHarness();
+        await postReview({
+          github: h.github,
+          context: h.context,
+          core: h.core,
+          env: { PR_NUMBER: '103', DRY_RUN: 'false' },
+        });
+        assert.equal(h.reviews.length, 1);
+        assert.equal(h.reviews[0].event, 'COMMENT');
+        assert.match(h.reviews[0].body, /Action required before human review/);
+        assert.match(h.reviews[0].body, /mark addressed review threads as resolved/);
+        assert.match(h.reviews[0].body, /may not assign a human reviewer/);
+        assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
+        assert.match(h.reviews[0].body, /ready-for-human/);
+        assert.deepEqual(h.addedLabels, []);
+        assert.deepEqual(h.removedLabels, [
+          { issue_number: 103, name: 'ready-for-human' },
+        ]);
+      }
+    );
+  }
+});
+
+test('postReview: detects blocking severity prefix embedded in item.body when item.severity is omitted', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Found a blocking issue.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 12,
+            side: 'RIGHT',
+            body: '**🟠 High**: Null dereference on empty batch.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '109', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.match(h.reviews[0].body, /Action required before human review/);
+      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.removedLabels, [
+        { issue_number: 109, name: 'ready-for-human' },
+      ]);
+    }
+  );
+});
+
+test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bot thread in pr_context/threads.json is unresolved', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'No new findings.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'dddddddddddddddddddddddddddddddddddddddd',
+      'pr_context/valid_lines.json': '{}',
+      'pr_context/threads.json': JSON.stringify({
+        reviews: [],
+        inline_comments: [
+          {
+            id: 500,
+            in_reply_to_id: null,
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🟡 Medium**: Resource leak still unaddressed.',
+          },
+          {
+            id: 501,
+            in_reply_to_id: 500,
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🟡 Medium**: Reply should not be double-counted.',
+          },
+        ],
+        issue_comments: [],
+      }),
+    },
+    async () => {
+      assert.equal(
+        postReview.countPriorUnresolvedBlockingThreads(
+          JSON.parse(fs.readFileSync('pr_context/threads.json', 'utf8'))
+        ),
+        1
+      );
+      const h = makeHarness({ removeNotFound: true });
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '104', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.match(h.reviews[0].body, /unresolved Critical\/High\/Medium finding/);
+      assert.match(h.reviews[0].body, /may not assign a human reviewer/);
+      assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
+      assert.deepEqual(h.addedLabels, []);
+    }
+  );
+});
+
+test('postReview: ignores reply comments and applies ready-for-human when prior blocking bot thread is resolved', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'All clean.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+      'pr_context/valid_lines.json': '{}',
+      'pr_context/threads.json': JSON.stringify({
+        reviews: [],
+        inline_comments: [
+          {
+            id: 600,
+            in_reply_to_id: null,
+            user: 'github-actions[bot]',
+            isResolved: true,
+            isOutdated: false,
+            body: '**🔴 Critical**: Fixed in follow-up commit.',
+          },
+          {
+            id: 601,
+            in_reply_to_id: 600,
+            user: 'github-actions[bot]',
+            isResolved: false,
+            isOutdated: false,
+            body: '**🔴 Critical**: Reply comment is ignored by in_reply_to_id guard.',
+          },
+        ],
+        issue_comments: [],
+      }),
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '105', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.equal(h.reviews[0].event, 'COMMENT');
+      assert.match(h.reviews[0].body, /All clean\./);
+      assert.deepEqual(h.addedLabels, [
+        { issue_number: 105, labels: ['ready-for-human'] },
+      ]);
+    }
+  );
+});
+
+test('postReview: fails closed on malformed or non-review JSON payloads and performs no mutations in DRY_RUN', async () => {
+  const invalidPayloads = [
+    'Unstructured non-JSON fallback text',
+    'null',
+    '[]',
+    '{}',
+    '{"error": "rate limited"}',
+    '{"summary": "missing comments array"}',
+  ];
+  for (const payload of invalidPayloads) {
+    await withTempWorkspace(
+      {
+        'gemini_response.txt': payload,
+        'pr_context/head_sha.txt': 'ffffffffffffffffffffffffffffffffffffffff',
+        'pr_context/valid_lines.json': '{}',
+      },
+      async () => {
+        const h1 = makeHarness();
+        await postReview({
+          github: h1.github,
+          context: h1.context,
+          core: h1.core,
+          env: { PR_NUMBER: '106', DRY_RUN: 'false' },
+        });
+        assert.equal(h1.reviews.length, 1);
+        assert.equal(h1.reviews[0].event, 'COMMENT');
+        assert.deepEqual(h1.addedLabels, []);
+        assert.deepEqual(h1.removedLabels, []);
+
+        const h2 = makeHarness();
+        await postReview({
+          github: h2.github,
+          context: h2.context,
+          core: h2.core,
+          env: { PR_NUMBER: '106', DRY_RUN: 'true' },
+        });
+        assert.equal(h2.reviews.length, 0);
+        assert.deepEqual(h2.addedLabels, []);
+        assert.deepEqual(h2.removedLabels, []);
+      }
+    );
+  }
+});
