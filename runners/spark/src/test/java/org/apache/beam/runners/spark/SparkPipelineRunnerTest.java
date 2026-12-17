@@ -20,7 +20,13 @@ package org.apache.beam.runners.spark;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
@@ -31,6 +37,7 @@ import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
+import org.apache.spark.streaming.api.java.JavaStreamingContext;
 import org.junit.After;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -137,5 +144,52 @@ public class SparkPipelineRunnerTest {
         contextRule.getSparkContext().sc().isStopped());
     assertFalse(GlobalWatermarkHolder.hasWatermarks());
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), is(0L));
+  }
+
+  @Test
+  public void testAwaitAndStopStreamingContextStopsUngracefullyOnFailureAndPreservesPrimaryError()
+      throws Exception {
+    JavaStreamingContext mockJssc = mock(JavaStreamingContext.class);
+    RuntimeException primaryError = new RuntimeException("batch failure");
+    when(mockJssc.awaitTerminationOrTimeout(1000L)).thenThrow(primaryError);
+    RuntimeException stopError = new RuntimeException("stop failure");
+    doThrow(stopError).when(mockJssc).stop(false, false);
+
+    RuntimeException thrown =
+        assertThrows(
+            RuntimeException.class,
+            () -> SparkPipelineRunner.awaitAndStopStreamingContext(mockJssc, 1000L));
+    assertSame(primaryError, thrown);
+    assertThat(thrown.getSuppressed().length, is(1));
+    assertSame(stopError, thrown.getSuppressed()[0]);
+    verify(mockJssc).start();
+    verify(mockJssc).stop(false, false);
+  }
+
+  @Test
+  public void testAwaitAndStopStreamingContextStopsUngracefullyAndRestoresInterruptOnInterrupt()
+      throws Exception {
+    JavaStreamingContext mockJssc = mock(JavaStreamingContext.class);
+    when(mockJssc.awaitTerminationOrTimeout(1000L)).thenThrow(new InterruptedException("canceled"));
+
+    try {
+      SparkPipelineRunner.awaitAndStopStreamingContext(mockJssc, 1000L);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+    verify(mockJssc).start();
+    verify(mockJssc).stop(false, false);
+  }
+
+  @Test
+  public void testAwaitAndStopStreamingContextHonorsGracefulConfigOnNormalCompletion()
+      throws Exception {
+    JavaStreamingContext mockJssc = mock(JavaStreamingContext.class);
+    when(mockJssc.awaitTerminationOrTimeout(1000L)).thenReturn(true);
+
+    SparkPipelineRunner.awaitAndStopStreamingContext(mockJssc, 1000L);
+    verify(mockJssc).start();
+    verify(mockJssc).stop(false);
   }
 }

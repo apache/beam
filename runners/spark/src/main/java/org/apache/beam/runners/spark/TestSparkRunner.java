@@ -137,7 +137,12 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
             FileUtils.deleteDirectory(new File(testSparkOptions.getCheckpointDir()));
           }
         } catch (IOException e) {
-          throw new RuntimeException("Failed to clear checkpoint tmp dir.", e);
+          if (primaryFailure != null) {
+            primaryFailure.addSuppressed(e);
+            LOG.warn("Failed to clear checkpoint tmp dir during failure cleanup.", e);
+          } else {
+            throw new RuntimeException("Failed to clear checkpoint tmp dir.", e);
+          }
         }
       }
     } else {

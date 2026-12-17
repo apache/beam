@@ -25,6 +25,7 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -84,5 +85,36 @@ public class TestSparkRunnerTest {
     verify(mockResult).stop();
     assertFalse(GlobalWatermarkHolder.hasWatermarks());
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), is(0L));
+  }
+
+  @Test
+  public void testStreamingFailureSkipsStopWhenResultAlreadyStopped() throws Exception {
+    TestSparkPipelineOptions options = PipelineOptionsFactory.as(TestSparkPipelineOptions.class);
+    options.setStreaming(true);
+    options.setCheckpointDir(temporaryFolder.newFolder("cp-stopped").getAbsolutePath());
+    options.setDeleteCheckpointDir(true);
+
+    SparkPipelineResult mockResult = mock(SparkPipelineResult.class);
+    when(mockResult.getState()).thenReturn(PipelineResult.State.STOPPED);
+    RuntimeException primaryError = new RuntimeException("already stopped failure");
+    when(mockResult.waitUntilFinish(any())).thenThrow(primaryError);
+
+    PipelineRunner<SparkPipelineResult> stubDelegate =
+        new PipelineRunner<SparkPipelineResult>() {
+          @Override
+          public SparkPipelineResult run(Pipeline p) {
+            GlobalWatermarkHolder.add(
+                1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+            return mockResult;
+          }
+        };
+
+    Pipeline pipeline = Pipeline.create(options);
+    TestSparkRunner runner = new TestSparkRunner(options, stubDelegate);
+
+    RuntimeException thrown = assertThrows(RuntimeException.class, () -> runner.run(pipeline));
+    assertSame(primaryError, thrown);
+    verify(mockResult, never()).stop();
+    assertFalse(GlobalWatermarkHolder.hasWatermarks());
   }
 }

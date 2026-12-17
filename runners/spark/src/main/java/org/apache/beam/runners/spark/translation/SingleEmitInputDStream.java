@@ -46,7 +46,8 @@ import scala.Option;
 public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
 
   // Matches the pre-existing default serialVersionUID so Spark checkpoints written prior to
-  // adding forceWatermarkSync deserialize cleanly with forceWatermarkSync defaulting to false.
+  // adding forceWatermarkSync and watermarkSyncTimeoutMs deserialize cleanly (defaulting to
+  // false and 0L, respectively).
   private static final long serialVersionUID = -5142818036475991641L;
 
   private static final Logger LOG = LoggerFactory.getLogger(SingleEmitInputDStream.class);
