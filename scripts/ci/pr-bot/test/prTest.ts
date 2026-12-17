@@ -57,8 +57,8 @@ describe("Pr", function () {
     });
   });
 
-  describe("gating and auto-retry fields", function () {
-    it("should default gating flags and autoRetriedRuns cleanly", function () {
+  describe("gating fields", function () {
+    it("should default gating flags cleanly", function () {
       const testPr = new Pr({});
       assert.equal(testPr.commentedAboutMissingAttestation, false);
       assert.equal(testPr.commentedAboutAutomatedReview, false);
@@ -67,11 +67,9 @@ describe("Pr", function () {
       assert.equal(testPr.commentedAboutQueue, false);
       assert.equal(testPr.bypassGatesForQueue, false);
       assert.deepEqual(testPr.optedOutReviewers, []);
-      assert.deepEqual(testPr.autoRetriedRuns, {});
     });
 
-    it("should deserialize gating/queue fields and copy arrays/maps without aliasing", function () {
-      const sourceRetries = { "sha1:100": 1 };
+    it("should deserialize gating/queue fields and copy arrays without aliasing", function () {
       const sourceOptedOut = ["alice"];
       const testPr = new Pr({
         commentedAboutMissingAttestation: true,
@@ -81,7 +79,6 @@ describe("Pr", function () {
         commentedAboutQueue: true,
         bypassGatesForQueue: true,
         optedOutReviewers: sourceOptedOut,
-        autoRetriedRuns: sourceRetries,
       });
       assert.equal(testPr.commentedAboutMissingAttestation, true);
       assert.equal(testPr.commentedAboutAutomatedReview, true);
@@ -92,9 +89,6 @@ describe("Pr", function () {
       assert.deepEqual(testPr.optedOutReviewers, ["alice"]);
       testPr.optedOutReviewers.push("bob");
       assert.deepEqual(sourceOptedOut, ["alice"]);
-      assert.deepEqual(testPr.autoRetriedRuns, { "sha1:100": 1 });
-      testPr.autoRetriedRuns["sha1:200"] = 1;
-      assert.deepEqual(sourceRetries, { "sha1:100": 1 });
 
       // Non-array / null optedOutReviewers in stored JSON must default safely to [].
       const malformedPr = new Pr({ optedOutReviewers: null });

@@ -33,7 +33,7 @@ The bot consists of three core workflows and a persistent state tracking system:
 * Gates human reviewer assignment on three checks before assigning:
   1. **Author review attestation** (checked `- [x] I, the PR author, have personally reviewed every line of this PR.` checkbox; automated bot PRs are exempt).
   2. **Automated review clearance** (`ready-for-human` label; automated bot PRs are exempt).
-  3. **Passing CI checks**, with bounded auto-retry (up to 1 rerun per commit SHA + workflow run) for failed/timed-out non-lint PreCommit workflows before posting a failing-checks notice.
+  3. **Passing CI checks**.
 * Once all gates pass, assigns reviewers based on configured label mappings in `.github/REVIEWERS.yml` (prioritizing least-recently-assigned reviewers).
 * If a non-committer reviewer approves, automatically assigns a committer for final review and merge.
 * Sets `Next Action: Reviewers` label.

@@ -30,7 +30,6 @@ export class Pr {
   public reviewersAssignedAt: number;
   public commentedAboutMissingAttestation: boolean;
   public commentedAboutAutomatedReview: boolean;
-  public autoRetriedRuns: { [key: string]: number };
   public queuedAt: number;
   public commentedAboutQueue: boolean;
   public bypassGatesForQueue: boolean;
@@ -47,7 +46,6 @@ export class Pr {
     this.reviewersAssignedAt = 0;
     this.commentedAboutMissingAttestation = false;
     this.commentedAboutAutomatedReview = false;
-    this.autoRetriedRuns = {};
     this.queuedAt = 0;
     this.commentedAboutQueue = false;
     this.bypassGatesForQueue = false;
@@ -91,9 +89,6 @@ export class Pr {
       if ("commentedAboutAutomatedReview" in propertyDictionary) {
         this.commentedAboutAutomatedReview =
           propertyDictionary["commentedAboutAutomatedReview"];
-      }
-      if ("autoRetriedRuns" in propertyDictionary) {
-        this.autoRetriedRuns = { ...propertyDictionary["autoRetriedRuns"] };
       }
       if ("queuedAt" in propertyDictionary) {
         this.queuedAt = propertyDictionary["queuedAt"];

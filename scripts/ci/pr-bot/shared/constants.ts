@@ -40,7 +40,6 @@ export const PENDING_REVIEW_QUEUE_LABEL = "pending-review-queue";
 export const USER_IMPACT_BUG_LABEL = "user-impact: bug";
 export const USER_IMPACT_CONFIG_LABEL = "user-impact: config";
 export const USER_IMPACT_FEATURE_LABEL = "user-impact: feature";
-export const MAX_AUTO_RETRIES_PER_RUN = 1;
 export const DEFAULT_MAX_REVIEWS_PER_WINDOW = 10;
 export const DEFAULT_RATE_LIMIT_WINDOW_DAYS = 10;
 export const REVIEWER_ASSIGNMENTS_DIR = "state/reviewer-assignments";
