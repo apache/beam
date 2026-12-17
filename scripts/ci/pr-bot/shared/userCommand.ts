@@ -22,7 +22,7 @@ const { BOT_NAME } = require("./constants");
 const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 
-const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{"'])r:[ \t]*@[a-z0-9]/;
+const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{])r:[ \t]*@[a-z0-9]/;
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;
@@ -70,8 +70,8 @@ export async function processCommand(
 
   const pullNumber = payload.issue?.number || payload.pull_request?.number;
   commentText = (commentText || "")
-    .replace(/```[\s\S]*?```/g, "")
     .replace(/^\s*>.*$/gm, "")
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*\r?$/gm, "")
     .toLowerCase();
 
   let prState = await stateClient.getPrState(pullNumber);
