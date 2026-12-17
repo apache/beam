@@ -288,7 +288,9 @@ export function reviewerRemovedNoReplacement(
   windowDays: number
 ): string {
   const area =
-    label === NO_MATCHING_LABEL ? "fallback reviewers" : `\`${label}\``;
+    label === NO_MATCHING_LABEL
+      ? "fallback reviewers"
+      : `\`${label}\` (and any other eligible matching labels or fallback reviewers)`;
   return (
     `Removed \`${removedReviewer}\` from this PR and refunded their review slot. ` +
     `All other configured reviewers for ${area} are currently at their rolling review capacity ` +

@@ -800,12 +800,17 @@ async function assignReviewerSet(
   }
 
   if (!chosenReviewer) {
-    if (
-      github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
-    ) {
-      await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+    const hasRemainingHumanReviewers =
+      existingAssignedReviewers.length > 0 ||
+      existingRequestedReviewers.length > 0;
+    if (!hasRemainingHumanReviewers) {
+      if (
+        github.hasLabel({ labels: existingLabels }, NEXT_ACTION_REVIEWERS_LABEL)
+      ) {
+        await removeLabel(pullNumber, NEXT_ACTION_REVIEWERS_LABEL);
+      }
+      prState.nextAction = "";
     }
-    prState.nextAction = "";
     if (
       !github.hasLabel({ labels: existingLabels }, PENDING_REVIEW_QUEUE_LABEL)
     ) {
@@ -843,10 +848,18 @@ async function assignReviewerSet(
     chosenReviewer,
     eligibleFallbackBackups
   );
+  const storageLabel = prState.needsCommitter
+    ? prState.getCommitterStorageLabel(
+        chosenLabel,
+        orderedCandidates.map((c) => c.label),
+        priorApprovers,
+        NO_MATCHING_LABEL
+      )
+    : chosenLabel;
   reviewerStateToUpdate[chosenLabel] = chosenReviewersState;
-  prState.reviewersAssignedForLabels[chosenLabel] = chosenReviewer;
+  prState.reviewersAssignedForLabels[storageLabel] = chosenReviewer;
   if (backupReviewer) {
-    backupReviewersForLabels[chosenLabel] = backupReviewer;
+    backupReviewersForLabels[storageLabel] = backupReviewer;
   }
 
   const newlyAssignedReviewers = prState.needsCommitter
@@ -885,7 +898,9 @@ async function assignReviewerSet(
 
   await nextActionReviewers(pullNumber, labelsForNextAction);
   prState.nextAction = "Reviewers";
-  prState.reviewersAssignedAt = nowMs;
+  prState.reviewersAssignedAt = prState.needsCommitter
+    ? prState.reviewersAssignedAt || nowMs
+    : nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
   prState.bypassGatesForQueue = false;

@@ -452,6 +452,9 @@ async function processOldPrs() {
 
   const reviewerAssignments = await stateClient.getReviewerAssignmentsState();
   for (const pull of openPulls) {
+    if (typeof stateClient.syncReviewerAssignmentsFromDisk === "function") {
+      stateClient.syncReviewerAssignmentsFromDisk(reviewerAssignments);
+    }
     await processPull(
       pull,
       reviewerConfig,

@@ -526,6 +526,42 @@ describe("PersistentState", function () {
       env.cleanup();
     }
   });
+
+  it("refreshes in-memory ReviewerRateLimiter when commitStateToRepo rebases remote reviewer updates", async function () {
+    const origCwd = process.cwd();
+    const env = createTempStateRepos();
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    try {
+      const worker1 = env.cloneShallow("worker1");
+      const worker2 = env.cloneShallow("worker2");
+
+      // Worker 2 loads an empty ReviewerRateLimiter snapshot before Worker 1 pushes bob's assignment.
+      process.chdir(worker2);
+      const state2 = new PersistentState();
+      const assignments2 = await state2.getReviewerAssignmentsState();
+      assert.equal(assignments2.getRecentCount("bob", 10, NOW), 0);
+
+      // Worker 1 assigns bob to PR 901 and pushes.
+      process.chdir(worker1);
+      const state1 = new PersistentState();
+      const assignments1 = await state1.getReviewerAssignmentsState();
+      assignments1.recordAssignment("bob", 901, NOW - 500);
+      await state1.writeReviewerAssignmentsState(assignments1);
+
+      // Worker 2 writes a PR state file; commitStateToRepo hits a push rejection and rebases bob.json onto disk.
+      process.chdir(worker2);
+      await state2.writePrState(902, { nextAction: "Reviewers" });
+
+      // Calling syncReviewerAssignmentsFromDisk before the next PR in the sweep must reload bob's count.
+      assert.equal(state2.syncReviewerAssignmentsFromDisk(assignments2), true);
+      assert.equal(assignments2.getRecentCount("bob", 10, NOW), 1);
+      // Calling again without another rebase is a no-op.
+      assert.equal(state2.syncReviewerAssignmentsFromDisk(assignments2), false);
+    } finally {
+      process.chdir(origCwd);
+      env.cleanup();
+    }
+  });
 });
 
 export {};

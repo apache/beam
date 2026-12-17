@@ -706,8 +706,14 @@ export async function processPull(
         return;
       }
 
+      const storageLabel = prState.getCommitterStorageLabel(
+        targetLabel,
+        orderedCandidates.map((c) => c.label),
+        approvers,
+        NO_MATCHING_LABEL
+      );
       reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
-      prState.reviewersAssignedForLabels[targetLabel] = chosenCommitter;
+      prState.reviewersAssignedForLabels[storageLabel] = chosenCommitter;
       prState.committerAssigned = true;
       prState.needsCommitter = false;
       prState.reviewersAssignedAt = prState.reviewersAssignedAt || nowMs;
@@ -899,8 +905,14 @@ export async function processPull(
           }
           return;
         }
+        const storageLabel = prState.getCommitterStorageLabel(
+          targetLabel,
+          escalationCandidates.map((c) => c.label),
+          approvers,
+          NO_MATCHING_LABEL
+        );
         reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
-        prState.reviewersAssignedForLabels[targetLabel] = chosenCommitter;
+        prState.reviewersAssignedForLabels[storageLabel] = chosenCommitter;
         prState.committerAssigned = true;
         prState.needsCommitter = false;
         reviewerAssignments.recordAssignment(
@@ -1054,7 +1066,7 @@ export async function processPull(
       }
       if (deferredRetry) {
         console.log(
-          `PR ${pull.number}: transient error while checking/retrying PreCommit runs; deferring failing-checks notice`
+          `PR ${pull.number}: PreCommit runs are still active or encountered a transient retry error; deferring failing-checks notice`
         );
         if (queueCleared) {
           await stateClient.writePrState(pull.number, prState);
@@ -1327,6 +1339,9 @@ export async function processOpenPulls(
 
   const ordered = sortPullsByPriority(candidates);
   for (const entry of ordered) {
+    if (typeof stateClient.syncReviewerAssignmentsFromDisk === "function") {
+      stateClient.syncReviewerAssignmentsFromDisk(reviewerAssignments);
+    }
     await processPull(entry.pull, reviewerConfig, stateClient, {
       ...deps,
       reviewerAssignments,

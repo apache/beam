@@ -348,8 +348,16 @@ export async function retryFailedPreCommitRuns(
     if (!run?.id || shouldExcludeCheck({ name: run?.name || "" })) {
       continue;
     }
-    if (run.status !== "completed") {
+    if (
+      run.status === "queued" ||
+      run.status === "in_progress" ||
+      run.status === "requested" ||
+      run.status === "pending"
+    ) {
       hasActiveRun = true;
+      continue;
+    }
+    if (run.status !== "completed") {
       continue;
     }
     if (

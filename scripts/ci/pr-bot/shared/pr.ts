@@ -130,6 +130,49 @@ export class Pr {
     return "";
   }
 
+  // Picks a label key under `reviewersAssignedForLabels` for storing a newly
+  // assigned committer without clobbering an active, non-approving reviewer.
+  // Allows replacing a label whose current reviewer is in `approvers`, else
+  // prefers an unoccupied matching label, else falls back to `fallbackLabel`.
+  getCommitterStorageLabel(
+    preferredLabel: string,
+    candidateLabels: string[] = [],
+    approvers: string[] = [],
+    fallbackLabel: string = "No Matching Label"
+  ): string {
+    const approverSet = new Set(
+      (approvers || []).map((a) => (a || "").toLowerCase()).filter(Boolean)
+    );
+    const isOccupiedByActiveNonApprover = (label: string): boolean => {
+      const target = (label || "").toLowerCase();
+      for (const [existingLabel, existingReviewer] of Object.entries(
+        this.reviewersAssignedForLabels || {}
+      )) {
+        if (
+          existingLabel.toLowerCase() === target &&
+          existingReviewer &&
+          !approverSet.has(existingReviewer.toLowerCase())
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (preferredLabel && !isOccupiedByActiveNonApprover(preferredLabel)) {
+      return preferredLabel;
+    }
+    for (const candidate of candidateLabels || []) {
+      if (candidate && !isOccupiedByActiveNonApprover(candidate)) {
+        return candidate;
+      }
+    }
+    if (fallbackLabel && !isOccupiedByActiveNonApprover(fallbackLabel)) {
+      return fallbackLabel;
+    }
+    return preferredLabel || fallbackLabel;
+  }
+
   // Returns whether any of the assigned reviewers are committers
   async isAnyAssignedReviewerCommitter(): Promise<boolean> {
     const labels = Object.keys(this.reviewersAssignedForLabels);

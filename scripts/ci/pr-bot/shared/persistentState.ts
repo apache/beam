@@ -33,6 +33,7 @@ function getReviewerAssignmentsFileName(reviewerLower: string): string {
 }
 
 const MAX_PUSH_ATTEMPTS = 3;
+let remoteSyncVersion = 0;
 
 function getPrFileName(prNumber) {
   return `pr-${prNumber}.json`.toLowerCase();
@@ -98,6 +99,7 @@ export async function commitStateToRepo(
           "pr-bot-state",
         ]);
       }
+      remoteSyncVersion += 1;
     }
   }
   return true;
@@ -164,9 +166,23 @@ export class PersistentState {
   // so concurrent updates to different reviewers rebase cleanly without conflicts.
   async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
     await this.ensureCorrectBranch();
-    return new ReviewerRateLimiter({
+    const limiter = new ReviewerRateLimiter({
       assignments: this.readAllReviewerAssignmentsFromDisk(),
     });
+    limiter._remoteSyncVersion = remoteSyncVersion;
+    return limiter;
+  }
+
+  // Refreshes an in-memory ReviewerRateLimiter from disk whenever any state
+  // write (`commitStateToRepo` or `writeReviewerAssignmentsState`) rebased or
+  // merged remote commits since `stateObj` was last synchronized.
+  syncReviewerAssignmentsFromDisk(stateObj: any): boolean {
+    if (!stateObj || stateObj._remoteSyncVersion === remoteSyncVersion) {
+      return false;
+    }
+    stateObj.assignments = this.readAllReviewerAssignmentsFromDisk();
+    stateObj._remoteSyncVersion = remoteSyncVersion;
+    return true;
   }
 
   // Persists only modified reviewers' assignment files under
@@ -206,7 +222,7 @@ export class PersistentState {
       mergedByReviewer: Map<string, any[]>,
       rebased: boolean
     ) => {
-      if (rebased) {
+      if (rebased || stateObj._remoteSyncVersion !== remoteSyncVersion) {
         stateObj.assignments = this.readAllReviewerAssignmentsFromDisk();
       }
       for (const [key, entries] of mergedByReviewer.entries()) {
@@ -216,6 +232,7 @@ export class PersistentState {
           stateObj.assignments[key] = entries;
         }
       }
+      stateObj._remoteSyncVersion = remoteSyncVersion;
       if (typeof stateObj.clearDirtyReviewers === "function") {
         stateObj.clearDirtyReviewers();
       }
@@ -276,6 +293,7 @@ export class PersistentState {
             "pr-bot-state",
           ]);
           await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          remoteSyncVersion += 1;
           didRebase = true;
           attempt--;
           continue;
@@ -309,6 +327,7 @@ export class PersistentState {
           "pr-bot-state",
         ]);
         await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+        remoteSyncVersion += 1;
         didRebase = true;
       }
     }

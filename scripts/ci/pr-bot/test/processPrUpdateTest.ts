@@ -278,7 +278,8 @@ describe("processPrUpdate queue handling", function () {
     const saved = await stateClient.getPrState(607);
     assert.equal(saved.committerAssigned, true);
     assert.equal(saved.needsCommitter, false);
-    assert.equal(saved.reviewersAssignedForLabels.Python, "committer1");
+    assert.equal(saved.reviewersAssignedForLabels.Python, "non-committer-a");
+    assert(saved.getLabelForReviewer("committer1"));
   });
 
   it("does not add a duplicate label entry when re-requesting an already-assigned reviewer on a multi-label PR", async function () {

@@ -1446,6 +1446,50 @@ describe("processNewPrs gating", function () {
     const saved = await stateClient.getPrState(423);
     assert.deepEqual(saved.reviewersAssignedForLabels, { Java: "java-rev" });
   });
+
+  it("does not overwrite an active non-approving reviewer key when assigning a committer on a multi-label PR", async function () {
+    const stateClient = new FakeStateClient({
+      424: {
+        reviewersAssignedForLabels: { spanner: "non-committer-a" },
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: NOW - 1000,
+      },
+    });
+    const requested: string[][] = [];
+    const pull424 = makePull({
+      number: 424,
+      labels: [{ name: "spanner" }, { name: "Java" }, { name: "pending-review-queue" }],
+      requested_reviewers: [{ login: "non-committer-a", type: "User" }],
+    });
+    const multiLabelConfig = {
+      ...fakeReviewerConfig,
+      getOrderedReviewersForLabels: () => [
+        { label: "spanner", reviewers: ["committer-spanner"] },
+        { label: "Java", reviewers: ["committer-java"] },
+      ],
+      getFallbackReviewers: () => [],
+    };
+
+    await processPull(pull424, multiLabelConfig, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async (u) => u.startsWith("committer"),
+      approvedByFn: async () => [],
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr, revs) => {
+        requested.push(revs);
+      },
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(requested, [["committer-spanner"]]);
+    const saved = await stateClient.getPrState(424);
+    assert.equal(saved.reviewersAssignedForLabels.spanner, "non-committer-a");
+    assert.equal(saved.reviewersAssignedForLabels.Java, "committer-spanner");
+    assert.equal(saved.getLabelForReviewer("non-committer-a"), "spanner");
+    assert.equal(saved.getLabelForReviewer("committer-spanner"), "Java");
+  });
 });
 
 export {};

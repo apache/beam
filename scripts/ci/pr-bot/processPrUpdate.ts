@@ -316,12 +316,29 @@ export async function handleReviewRequested(
         (await isCommitter(requestedReviewer.login)) &&
         !prState.getLabelForReviewer(requestedReviewer.login)
       ) {
-        const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-          pull.labels,
-          [pull.user.login]
+        const orderedCandidates: { label: string; reviewers: string[] }[] =
+          typeof reviewerConfig.getOrderedReviewersForLabels === "function"
+            ? reviewerConfig.getOrderedReviewersForLabels(pull.labels, [
+                pull.user.login,
+              ])
+            : Object.entries(
+                reviewerConfig.getReviewersForLabels(pull.labels, [
+                  pull.user.login,
+                ])
+              ).map(([label, reviewers]) => ({
+                label,
+                reviewers: reviewers as string[],
+              }));
+        const candidateLabels = orderedCandidates.map((c) => c.label);
+        const preferredLabel = candidateLabels[0] || NO_MATCHING_LABEL;
+        const storageLabel = prState.getCommitterStorageLabel(
+          preferredLabel,
+          candidateLabels,
+          [],
+          NO_MATCHING_LABEL
         );
-        const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-        prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
+        prState.reviewersAssignedForLabels[storageLabel] =
+          requestedReviewer.login;
       }
       prState.committerAssigned = true;
       prState.needsCommitter = false;
