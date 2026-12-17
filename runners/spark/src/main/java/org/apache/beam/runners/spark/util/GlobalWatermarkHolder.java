@@ -76,6 +76,11 @@ public class GlobalWatermarkHolder {
   private static volatile LoadingCache<String, Map<Integer, SparkWatermarks>> watermarkCache = null;
   private static volatile long lastWatermarkedBatchTime = 0;
   private static volatile long lastTimedOutWatermarkBatchTime = 0;
+  private static long generation = 0;
+
+  private static synchronized long currentGeneration() {
+    return generation;
+  }
 
   public static synchronized void add(int sourceId, SparkWatermarks sparkWatermarks) {
     Queue<SparkWatermarks> timesQueue = sourceTimes.get(sourceId);
@@ -186,16 +191,27 @@ public class GlobalWatermarkHolder {
     advance("N/A");
   }
 
-  private static synchronized long advanceForBatch(final long currentBatchTime) {
-    if (sourceTimes.isEmpty()) {
-      return lastWatermarkedBatchTime;
+  private static synchronized void advanceForBatch(
+      final long currentBatchTime, final long listenerGeneration) {
+    if (listenerGeneration != generation) {
+      LOG.debug(
+          "Ignoring stale batch completion event for timestamp {} "
+              + "(listener generation {}, current generation {}).",
+          currentBatchTime,
+          listenerGeneration,
+          generation);
+      return;
     }
     advance(Long.toString(currentBatchTime));
     // make sure to update the last watermarked batch time AFTER the watermarks have already
     // been updated (i.e., after the call to GlobalWatermarkHolder.advance(...))
     // in addition, the watermark's block in the BlockManager is updated in an asynchronous manner
     lastWatermarkedBatchTime = Math.max(lastWatermarkedBatchTime, currentBatchTime);
-    return lastWatermarkedBatchTime;
+    LOG.info(
+        "Batch with timestamp: {} has completed, watermarks have been updated "
+            + "(lastWatermarkedBatchTime: {}).",
+        currentBatchTime,
+        lastWatermarkedBatchTime);
   }
 
   /**
@@ -335,6 +351,7 @@ public class GlobalWatermarkHolder {
   }
 
   public static synchronized void clear() {
+    generation++;
     sourceTimes.clear();
     lastWatermarkedBatchTime = 0;
     lastTimedOutWatermarkBatchTime = 0;
@@ -401,8 +418,11 @@ public class GlobalWatermarkHolder {
 
   /** Advance the WMs onBatchCompleted event. */
   public static class WatermarkAdvancingStreamingListener extends JavaStreamingListener {
-    private static final Logger LOG =
-        LoggerFactory.getLogger(WatermarkAdvancingStreamingListener.class);
+    private final long listenerGeneration;
+
+    public WatermarkAdvancingStreamingListener() {
+      this.listenerGeneration = currentGeneration();
+    }
 
     private long timeOf(JavaBatchInfo info) {
       return info.batchTime().milliseconds();
@@ -411,13 +431,7 @@ public class GlobalWatermarkHolder {
     @Override
     public void onBatchCompleted(JavaStreamingListenerBatchCompleted batchCompleted) {
       final long currentBatchTime = timeOf(batchCompleted.batchInfo());
-      final long updatedBatchTime = GlobalWatermarkHolder.advanceForBatch(currentBatchTime);
-
-      LOG.info(
-          "Batch with timestamp: {} has completed, watermarks have been updated "
-              + "(lastWatermarkedBatchTime: {}).",
-          currentBatchTime,
-          updatedBatchTime);
+      GlobalWatermarkHolder.advanceForBatch(currentBatchTime, listenerGeneration);
     }
   }
 }

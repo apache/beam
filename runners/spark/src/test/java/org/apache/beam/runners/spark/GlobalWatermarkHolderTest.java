@@ -283,7 +283,8 @@ public class GlobalWatermarkHolderTest {
     JavaStreamingListenerBatchCompleted event = mock(JavaStreamingListenerBatchCompleted.class);
     when(event.batchInfo()).thenReturn(batchInfo);
 
-    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+    WatermarkAdvancingStreamingListener listener = new WatermarkAdvancingStreamingListener();
+    listener.onBatchCompleted(event);
 
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(1000L));
     assertThat(GlobalWatermarkHolder.get(0L).get(1), notNullValue());
@@ -298,9 +299,23 @@ public class GlobalWatermarkHolderTest {
     assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
     assertThat(GlobalWatermarkHolder.get(0L).isEmpty(), equalTo(true));
 
-    // A trailing async batch-completed event after clear() must not repopulate
-    // lastWatermarkedBatchTime when no watermarks are registered.
-    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+    // A trailing async batch-completed event from a pre-clear() listener must be ignored even
+    // after a new run registers watermarks.
+    listener.onBatchCompleted(event);
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(0L));
+
+    GlobalWatermarkHolder.add(
+        2,
+        new SparkWatermarks(
+            instant.plus(Duration.millis(15)), instant.plus(Duration.millis(20)), instant));
+    listener.onBatchCompleted(event);
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(0L));
+    assertThat(GlobalWatermarkHolder.get(0L).isEmpty(), equalTo(true));
+
+    // A fresh listener created after clear() must still advance lastWatermarkedBatchTime even when
+    // sourceTimes is empty (e.g., TestDStream / WatermarkSyncedDStream on batch 0).
+    GlobalWatermarkHolder.clear();
+    new WatermarkAdvancingStreamingListener().onBatchCompleted(event);
+    assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(1000L));
   }
 }

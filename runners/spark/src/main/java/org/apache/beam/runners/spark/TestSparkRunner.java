@@ -22,6 +22,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.isOneOf;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.File;
 import java.io.IOException;
@@ -63,10 +64,15 @@ public final class TestSparkRunner extends PipelineRunner<SparkPipelineResult> {
 
   private static final Logger LOG = LoggerFactory.getLogger(TestSparkRunner.class);
   private final PipelineOptions options;
-  private final SparkRunner delegate;
+  private final PipelineRunner<SparkPipelineResult> delegate;
 
   private TestSparkRunner(PipelineOptions options) {
-    this.delegate = SparkRunner.fromOptions(options);
+    this(options, SparkRunner.fromOptions(options));
+  }
+
+  @VisibleForTesting
+  TestSparkRunner(PipelineOptions options, PipelineRunner<SparkPipelineResult> delegate) {
+    this.delegate = delegate;
     this.options = options;
   }
 
