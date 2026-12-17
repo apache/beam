@@ -309,9 +309,10 @@ async function assignToNextReviewer(
         !github.isBotLogin(r) &&
         r.toLowerCase() !== commentAuthor.toLowerCase()
     );
-    const priorApprovers = prState.committerAssigned
-      ? await getApprovedReviewers(pullNumber, deps)
-      : [];
+    const priorApprovers =
+      prState.committerAssigned || prState.needsCommitter
+        ? await getApprovedReviewers(pullNumber, deps)
+        : [];
 
     // If a committer was previously recorded as assigned and neither the PR
     // author, any other remaining/requested reviewer, nor any prior approver
@@ -344,7 +345,7 @@ async function assignToNextReviewer(
       ...otherRequestedReviewers,
       ...priorApprovers,
     ].filter(Boolean);
-    let availableReviewers = reviewerConfig.getReviewersForLabel(
+    const primaryReviewers = reviewerConfig.getReviewersForLabel(
       labelOfReviewer,
       exclusionList
     );
@@ -352,27 +353,79 @@ async function assignToNextReviewer(
       reviewerConfig.getFallbackReviewers(exclusionList);
     const existingLabels =
       payload.issue?.labels || payload.pull_request?.labels || [];
-    let chosenReviewer = needsCommitterReplacement
-      ? await reviewerAssignments.selectCommitterWithCapacity(
-          availableReviewers,
-          fallbackReviewers,
-          reviewersState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          isCommitter,
-          nowMs
-        )
-      : reviewerAssignments.selectReviewerWithCapacity(
-          availableReviewers,
-          reviewersState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          nowMs
-        ) ||
-        reviewerAssignments.selectReviewerWithCapacity(
-          fallbackReviewers,
-          reviewersState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          nowMs
-        );
+    const occupiedLabels = new Set(
+      Object.keys(prState.reviewersAssignedForLabels || {})
+        .filter((l) => l.toLowerCase() !== labelOfReviewer.toLowerCase())
+        .map((l) => l.toLowerCase())
+    );
+    const otherLabelCandidates: { label: string; reviewers: string[] }[] =
+      typeof reviewerConfig.getOrderedReviewersForLabels === "function"
+        ? reviewerConfig
+            .getOrderedReviewersForLabels(existingLabels, exclusionList)
+            .filter(
+              (c: { label: string; reviewers: string[] }) =>
+                c.label.toLowerCase() !== labelOfReviewer.toLowerCase() &&
+                c.label !== NO_MATCHING_LABEL &&
+                !occupiedLabels.has(c.label.toLowerCase())
+            )
+        : [];
+    const candidatePools: { label: string; reviewers: string[] }[] = [
+      { label: labelOfReviewer, reviewers: primaryReviewers },
+      ...otherLabelCandidates,
+    ];
+
+    let targetLabel = labelOfReviewer;
+    let targetReviewersState = reviewersState;
+    let targetAvailableReviewers = primaryReviewers;
+    let chosenReviewer = "";
+
+    for (const candidate of candidatePools) {
+      const stateForLabel =
+        candidate.label === labelOfReviewer
+          ? reviewersState
+          : await stateClient.getReviewersForLabelState(candidate.label);
+      const picked = needsCommitterReplacement
+        ? await reviewerAssignments.selectCommitterWithCapacity(
+            candidate.reviewers,
+            [],
+            stateForLabel.dateOfLastReviewAssignment,
+            rateLimitConfig,
+            isCommitter,
+            nowMs
+          )
+        : reviewerAssignments.selectReviewerWithCapacity(
+            candidate.reviewers,
+            stateForLabel.dateOfLastReviewAssignment,
+            rateLimitConfig,
+            nowMs
+          );
+      if (picked) {
+        targetLabel = candidate.label;
+        targetReviewersState = stateForLabel;
+        targetAvailableReviewers = candidate.reviewers;
+        chosenReviewer = picked;
+        break;
+      }
+    }
+
+    if (!chosenReviewer) {
+      chosenReviewer = needsCommitterReplacement
+        ? await reviewerAssignments.selectCommitterWithCapacity(
+            [],
+            fallbackReviewers,
+            reviewersState.dateOfLastReviewAssignment,
+            rateLimitConfig,
+            isCommitter,
+            nowMs
+          )
+        : reviewerAssignments.selectReviewerWithCapacity(
+            fallbackReviewers,
+            reviewersState.dateOfLastReviewAssignment,
+            rateLimitConfig,
+            nowMs
+          );
+    }
+
     if (!chosenReviewer) {
       delete prState.reviewersAssignedForLabels[labelOfReviewer];
       if (needsCommitterReplacement) {
@@ -411,7 +464,7 @@ async function assignToNextReviewer(
             labelOfReviewer,
             rateLimitConfig.maxReviewsPerWindow,
             rateLimitConfig.windowDays,
-            needsCommitterReplacement
+            needsCommitterReplacement || Boolean(prState.needsCommitter)
           )
         );
       } else {
@@ -432,10 +485,10 @@ async function assignToNextReviewer(
       return;
     }
 
-    reviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
+    targetReviewersState.dateOfLastReviewAssignment[chosenReviewer] = nowMs;
     reviewerAssignments.recordAssignment(chosenReviewer, pullNumber, nowMs);
     const eligibleBackups = reviewerAssignments.filterEligibleReviewers(
-      availableReviewers,
+      targetAvailableReviewers,
       rateLimitConfig,
       nowMs
     );
@@ -444,12 +497,15 @@ async function assignToNextReviewer(
       rateLimitConfig,
       nowMs
     );
-    let backupReviewer = reviewersState.getBackupReviewer(
+    let backupReviewer = targetReviewersState.getBackupReviewer(
       eligibleBackups,
       chosenReviewer,
       eligibleFallbackBackups
     );
-    prState.reviewersAssignedForLabels[labelOfReviewer] = chosenReviewer;
+    if (targetLabel !== labelOfReviewer) {
+      delete prState.reviewersAssignedForLabels[labelOfReviewer];
+    }
+    prState.reviewersAssignedForLabels[targetLabel] = chosenReviewer;
     if (needsCommitterReplacement) {
       prState.committerAssigned = true;
       prState.needsCommitter = false;
@@ -458,7 +514,7 @@ async function assignToNextReviewer(
       prState.needsCommitter = false;
     }
     const backupReviewersForLabels: { [key: string]: string } = backupReviewer
-      ? { [labelOfReviewer]: backupReviewer }
+      ? { [targetLabel]: backupReviewer }
       : {};
 
     // Comment assigning reviewer
@@ -508,8 +564,8 @@ async function assignToNextReviewer(
     }
     await stateClient.writePrState(pullNumber, prState);
     await stateClient.writeReviewersForLabelState(
-      labelOfReviewer,
-      reviewersState
+      targetLabel,
+      targetReviewersState
     );
   }
 }

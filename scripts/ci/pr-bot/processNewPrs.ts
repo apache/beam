@@ -1076,13 +1076,9 @@ export async function processPull(
   );
   let reviewerStateToUpdate: { [key: string]: any } = {};
   let backupReviewersForLabels: { [key: string]: string } = {};
-  const priorApprovers = prState.needsCommitter
-    ? await getApprovers(pull)
-    : [];
   const exclusionList = [
     pull.user.login,
     ...(prState.optedOutReviewers || []),
-    ...priorApprovers,
   ].filter(Boolean);
   const orderedCandidates: { label: string; reviewers: string[] }[] =
     typeof reviewerConfig.getOrderedReviewersForLabels === "function"
@@ -1109,21 +1105,12 @@ export async function processPull(
       candidate.label
     );
     loadedStates[candidate.label] = reviewersState;
-    const picked = prState.needsCommitter
-      ? await reviewerAssignments.selectCommitterWithCapacity(
-          candidate.reviewers,
-          [],
-          reviewersState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          isCommitter,
-          nowMs
-        )
-      : reviewerAssignments.selectReviewerWithCapacity(
-          candidate.reviewers,
-          reviewersState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          nowMs
-        );
+    const picked = reviewerAssignments.selectReviewerWithCapacity(
+      candidate.reviewers,
+      reviewersState.dateOfLastReviewAssignment,
+      rateLimitConfig,
+      nowMs
+    );
     if (picked) {
       chosenLabel = candidate.label;
       chosenReviewer = picked;
@@ -1138,21 +1125,12 @@ export async function processPull(
     const primaryState =
       loadedStates[primaryLabel] ||
       (await stateClient.getReviewersForLabelState(primaryLabel));
-    const picked = prState.needsCommitter
-      ? await reviewerAssignments.selectCommitterWithCapacity(
-          [],
-          fallbackReviewers,
-          primaryState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          isCommitter,
-          nowMs
-        )
-      : reviewerAssignments.selectReviewerWithCapacity(
-          fallbackReviewers,
-          primaryState.dateOfLastReviewAssignment,
-          rateLimitConfig,
-          nowMs
-        );
+    const picked = reviewerAssignments.selectReviewerWithCapacity(
+      fallbackReviewers,
+      primaryState.dateOfLastReviewAssignment,
+      rateLimitConfig,
+      nowMs
+    );
     if (picked) {
       chosenLabel = primaryLabel;
       chosenReviewer = picked;
@@ -1181,7 +1159,7 @@ export async function processPull(
           primaryLabel,
           rateLimitConfig.maxReviewsPerWindow,
           rateLimitConfig.windowDays,
-          Boolean(prState.needsCommitter)
+          false
         )
       );
       prState.commentedAboutQueue = true;
@@ -1220,20 +1198,13 @@ export async function processPull(
   }
 
   console.log(`Assigning reviewers for PR ${pull.number}`);
-  if (prState.needsCommitter && assignedReviewers.length === 1) {
-    await addPrComment(
-      pull.number,
-      commentStrings.assignCommitter(assignedReviewers[0])
-    );
-  } else {
-    await addPrComment(
-      pull.number,
-      commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
-        labels: pull.labels,
-        backupReviewers: backupReviewersForLabels,
-      })
-    );
-  }
+  await addPrComment(
+    pull.number,
+    commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
+      labels: pull.labels,
+      backupReviewers: backupReviewersForLabels,
+    })
+  );
   await requestPrReviewers(pull.number, assignedReviewers);
 
   if (github.hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
@@ -1250,10 +1221,6 @@ export async function processPull(
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
   prState.bypassGatesForQueue = false;
-  if (prState.needsCommitter) {
-    prState.committerAssigned = true;
-    prState.needsCommitter = false;
-  }
 
   if (typeof stateClient.writeReviewerAssignmentsState === "function") {
     await stateClient.writeReviewerAssignmentsState(reviewerAssignments);

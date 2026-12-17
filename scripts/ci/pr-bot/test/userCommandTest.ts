@@ -1168,6 +1168,98 @@ describe("userCommand authorization", function () {
     assert.equal(saved2.queuedAt, 0);
     assert.equal(saved2.commentedAboutQueue, false);
   });
+
+  it("checks other matching labels before fallbackReviewers on assign to next reviewer and moves the label key", async function () {
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      222: {
+        reviewersAssignedForLabels: { spanner: "nielm" },
+      },
+    });
+    const requested: string[][] = [];
+    const payload = makePayload(222, "nielm");
+    payload.issue.labels = [{ name: "spanner" }, { name: "bigtable" }];
+
+    await processCommand(
+      payload,
+      "nielm",
+      "assign to next reviewer",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: (label: string) =>
+          label === "spanner" ? [] : ["igorbernstein2"],
+        getOrderedReviewersForLabels: () => [
+          { label: "spanner", reviewers: [] },
+          { label: "bigtable", reviewers: ["igorbernstein2"] },
+        ],
+        getFallbackReviewers: () => ["fallback-committer"],
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async () => false,
+        addPrCommentFn: async () => {},
+        requestPrReviewersFn: async (_pr, revs) => {
+          requested.push(revs);
+        },
+        removeRequestedReviewersFn: async () => {},
+        nextActionReviewersFn: async () => {},
+      }
+    );
+
+    assert.deepEqual(requested, [["igorbernstein2"]]);
+    const saved = await stateClient.getPrState(222);
+    assert.deepEqual(saved.reviewersAssignedForLabels, {
+      bigtable: "igorbernstein2",
+    });
+  });
+
+  it("excludes prior approvers and uses committer wording when needsCommitter is true on assign to next reviewer", async function () {
+    const NOW = Date.parse("2026-12-15T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      223: {
+        reviewersAssignedForLabels: { Python: "bob" },
+        committerAssigned: false,
+        needsCommitter: true,
+      },
+    });
+    const comments: string[] = [];
+    const requested: string[][] = [];
+    const payload = makePayload(223, "bob");
+    payload.issue.labels = [{ name: "Python" }];
+
+    await processCommand(
+      payload,
+      "bob",
+      "assign to next reviewer",
+      stateClient,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: (_label: string, exclusionList: string[]) =>
+          ["alice"].filter((r) => !exclusionList.includes(r)),
+        getFallbackReviewers: () => [],
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async () => false,
+        approvedByFn: async () => ["alice"],
+        addPrCommentFn: async (_pr, body) => {
+          comments.push(body);
+        },
+        requestPrReviewersFn: async (_pr, revs) => {
+          requested.push(revs);
+        },
+        removeRequestedReviewersFn: async () => {},
+        addLabelsFn: async () => {},
+        removeLabelFn: async () => {},
+      }
+    );
+
+    // alice was excluded because she already approved; no other reviewer exists, so PR queues with committer wording.
+    assert.equal(requested.length, 0);
+    assert.equal(comments.length, 1);
+    assert(comments[0].includes("All configured committers"));
+  });
 });
 
 export {};

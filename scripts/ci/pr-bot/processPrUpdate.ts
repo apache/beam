@@ -350,7 +350,10 @@ export async function recordManualReviewRequest(
   ]);
   const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
   let stateChanged = false;
-  if (!prState.reviewersAssignedForLabels[label]) {
+  if (
+    !prState.getLabelForReviewer(requestedReviewer.login) &&
+    !prState.reviewersAssignedForLabels[label]
+  ) {
     prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
     stateChanged = true;
   }

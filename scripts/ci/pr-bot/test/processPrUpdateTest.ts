@@ -280,6 +280,37 @@ describe("processPrUpdate queue handling", function () {
     assert.equal(saved.needsCommitter, false);
     assert.equal(saved.reviewersAssignedForLabels.Python, "committer1");
   });
+
+  it("does not add a duplicate label entry when re-requesting an already-assigned reviewer on a multi-label PR", async function () {
+    const stateClient = new FakeStateClient({
+      608: {
+        reviewersAssignedForLabels: { Java: "java-rev" },
+      },
+    });
+    const multiLabelConfig = {
+      getReviewersForLabels: () => ({ spanner: ["nielm"] }),
+    };
+    const pull = {
+      number: 608,
+      user: { login: "author1" },
+      labels: [{ name: "spanner" }, { name: "Java" }],
+      requested_reviewers: [{ login: "java-rev", type: "User" }],
+    };
+
+    await handleReviewRequested(
+      {},
+      pull,
+      { login: "java-rev", type: "User" },
+      multiLabelConfig,
+      stateClient,
+      {
+        clearPendingQueueStateFn: async () => {},
+        setNextActionReviewersFn: async () => {},
+      }
+    );
+    const saved = await stateClient.getPrState(608);
+    assert.deepEqual(saved.reviewersAssignedForLabels, { Java: "java-rev" });
+  });
 });
 
 export {};
