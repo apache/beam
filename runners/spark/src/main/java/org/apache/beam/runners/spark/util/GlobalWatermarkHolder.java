@@ -75,6 +75,7 @@ public class GlobalWatermarkHolder {
 
   private static volatile LoadingCache<String, Map<Integer, SparkWatermarks>> watermarkCache = null;
   private static volatile long lastWatermarkedBatchTime = 0;
+  private static volatile long lastTimedOutWatermarkBatchTime = 0;
 
   public static synchronized void add(int sourceId, SparkWatermarks sparkWatermarks) {
     Queue<SparkWatermarks> timesQueue = sourceTimes.get(sourceId);
@@ -102,6 +103,14 @@ public class GlobalWatermarkHolder {
 
   public static long getLastWatermarkedBatchTime() {
     return lastWatermarkedBatchTime;
+  }
+
+  public static synchronized void markWatermarkSyncTimedOut(long batchTimeMs) {
+    lastTimedOutWatermarkBatchTime = Math.max(lastTimedOutWatermarkBatchTime, batchTimeMs);
+  }
+
+  public static long getLastTimedOutWatermarkBatchTime() {
+    return lastTimedOutWatermarkBatchTime;
   }
 
   /**
@@ -325,6 +334,7 @@ public class GlobalWatermarkHolder {
   public static synchronized void clear() {
     sourceTimes.clear();
     lastWatermarkedBatchTime = 0;
+    lastTimedOutWatermarkBatchTime = 0;
     writeLocalWatermarkCopy(null);
     LoadingCache<String, Map<Integer, SparkWatermarks>> cache = watermarkCache;
     watermarkCache = null;

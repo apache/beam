@@ -36,6 +36,7 @@ import java.util.Set;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.runners.spark.SparkPipelineOptions;
+import org.apache.beam.runners.spark.SparkPortableStreamingPipelineOptions;
 import org.apache.beam.runners.spark.coders.CoderHelpers;
 import org.apache.beam.runners.spark.metrics.MetricsAccumulator;
 import org.apache.beam.runners.spark.stateful.SparkGroupAlsoByWindowViaWindowSet;
@@ -157,9 +158,13 @@ public final class SparkStreamingPortablePipelineTranslator
             .parallelize(CoderHelpers.toByteArrays(windowedValues, windowCoder))
             .map(CoderHelpers.fromByteFunction(windowCoder));
 
+    long watermarkSyncTimeoutMs = getWatermarkSyncTimeoutMs(context);
     final SingleEmitInputDStream<WindowedValue<byte[]>> inputDStream =
         new SingleEmitInputDStream<>(
-            context.getStreamingContext().ssc(), emptyByteArrayRDD.rdd(), true);
+            context.getStreamingContext().ssc(),
+            emptyByteArrayRDD.rdd(),
+            true,
+            watermarkSyncTimeoutMs);
 
     final JavaDStream<WindowedValue<byte[]>> stream =
         JavaDStream.fromDStream(inputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
@@ -309,10 +314,11 @@ public final class SparkStreamingPortablePipelineTranslator
     if (inputsMap.isEmpty()) {
       final JavaRDD<WindowedValue<T>> emptyRDD = context.getSparkContext().emptyRDD();
       final SingleEmitInputDStream<WindowedValue<T>> singleEmitInputDStream =
-          new SingleEmitInputDStream<>(context.getStreamingContext().ssc(), emptyRDD.rdd(), true);
+          new SingleEmitInputDStream<>(context.getStreamingContext().ssc(), emptyRDD.rdd());
       unifiedStreams =
           JavaDStream.fromDStream(singleEmitInputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
     } else {
+      long watermarkSyncTimeoutMs = getWatermarkSyncTimeoutMs(context);
       List<JavaDStream<WindowedValue<T>>> dStreams = new ArrayList<>();
       for (String inputId : inputsMap.values()) {
         Dataset dataset = context.popDataset(inputId);
@@ -326,7 +332,8 @@ public final class SparkStreamingPortablePipelineTranslator
               new SingleEmitInputDStream<WindowedValue<T>>(
                   context.getStreamingContext().ssc(),
                   ((BoundedDataset) dataset).getRDD().rdd(),
-                  true);
+                  true,
+                  watermarkSyncTimeoutMs);
           final JavaDStream<WindowedValue<T>> dStream =
               JavaDStream.fromDStream(
                   singleEmitInputDStream, JavaSparkContext$.MODULE$.fakeClassTag());
@@ -341,6 +348,14 @@ public final class SparkStreamingPortablePipelineTranslator
 
     context.pushDataset(
         getOutputId(transformNode), new UnboundedDataset<>(unifiedStreams, streamSources));
+  }
+
+  private static long getWatermarkSyncTimeoutMs(SparkStreamingTranslationContext context) {
+    return context
+        .getSerializableOptions()
+        .get()
+        .as(SparkPortableStreamingPipelineOptions.class)
+        .getWatermarkSyncTimeoutMs();
   }
 
   private static <T> void translateReshuffle(

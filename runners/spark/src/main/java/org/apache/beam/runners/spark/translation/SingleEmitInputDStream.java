@@ -17,7 +17,6 @@
  */
 package org.apache.beam.runners.spark.translation;
 
-import com.google.common.annotations.VisibleForTesting;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.spark.util.GlobalWatermarkHolder;
 import org.apache.spark.api.java.JavaSparkContext$;
@@ -73,8 +72,9 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
    * batch completes (assuming {@code validTime.milliseconds() > 0}, matching Spark's epoch-ms batch
    * times and {@link GlobalWatermarkHolder}'s {@code 0} sentinel). Synchronization occurs once
    * between the initial emitted batch and the following batch (subsequent batches return an empty
-   * RDD without blocking Spark's {@code JobGenerator}), and is bounded by a 60-second timeout (and
-   * exits early if {@link #stop()} is called or the underlying {@code SparkContext} is stopped).
+   * RDD without blocking Spark's {@code JobGenerator}), and is bounded by {@link
+   * #DEFAULT_WATERMARK_SYNC_TIMEOUT_MS} (shared across streams for the same emitted batch time, and
+   * exiting early if {@link #stop()} is called or the underlying {@code SparkContext} is stopped).
    * Note that during Spark's graceful shutdown ({@code StreamingContext.stop(false, true)}), {@code
    * JobGenerator} drains in-flight batch generation before invoking {@link #stop()}, so if the
    * initial batch failed without firing {@code onBatchCompleted}, the wait is bounded by the
@@ -84,8 +84,14 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
     this(ssc, rdd, forceWatermarkSync, DEFAULT_WATERMARK_SYNC_TIMEOUT_MS);
   }
 
-  @VisibleForTesting
-  SingleEmitInputDStream(
+  /**
+   * Creates a {@link SingleEmitInputDStream} with a custom watermark synchronization timeout.
+   *
+   * <p>Values {@code <= 0} fall back to {@link #DEFAULT_WATERMARK_SYNC_TIMEOUT_MS}. See {@link
+   * #SingleEmitInputDStream(StreamingContext, RDD, boolean)} for watermark synchronization
+   * semantics.
+   */
+  public SingleEmitInputDStream(
       StreamingContext ssc, RDD<T> rdd, boolean forceWatermarkSync, long watermarkSyncTimeoutMs) {
     super(ssc, rdd, JavaSparkContext$.MODULE$.fakeClassTag());
     this.forceWatermarkSync = forceWatermarkSync;
@@ -107,6 +113,9 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
         waitForEmittedBatch(validTime);
         pendingWatermarkSync = false;
       }
+      if (isContextStopped()) {
+        return Option.empty();
+      }
       return Option.apply(this.emptyRDD());
     } else {
       this.emitted = true;
@@ -126,8 +135,10 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
     while (!stopped
         && !isContextStopped()
         && GlobalWatermarkHolder.hasWatermarks()
-        && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < emittedBatchTimeMs) {
+        && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < emittedBatchTimeMs
+        && GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime() < emittedBatchTimeMs) {
       if (System.nanoTime() - startNanos >= timeoutNanos) {
+        GlobalWatermarkHolder.markWatermarkSyncTimedOut(emittedBatchTimeMs);
         LOG.warn(
             "Timed out after {} ms waiting for watermark to advance to emitted batch time {} "
                 + "(lastWatermarkedBatchTime={}); continuing batch {}.",

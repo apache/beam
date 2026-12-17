@@ -313,7 +313,7 @@ public class SingleEmitInputDStreamTest implements Serializable {
   }
 
   @Test
-  public void singleEmitInputDStreamRespectsTimeoutAndStopSafeguards() throws Exception {
+  public void singleEmitInputDStreamRespectsTimeoutAndSharesAcrossStreams() {
     JavaSparkContext jsc = sparkContext.getSparkContext();
     JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
     JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo", "bar"));
@@ -322,29 +322,53 @@ public class SingleEmitInputDStreamTest implements Serializable {
         1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
 
     // Timeout safeguard waits for the configured timeout before exiting when watermarks never
-    // advance, and clears pendingWatermarkSync so Batch 2+ do not wait another timeout.
-    long timeoutMs = 100L;
-    SingleEmitInputDStream<String> timedOutDStream =
+    // advance, clears pendingWatermarkSync so Batch 2+ do not wait again, and shares the timeout
+    // across other SingleEmitInputDStream instances for the same emitted batch time.
+    long timeoutMs = 500L;
+    SingleEmitInputDStream<String> firstStream =
         new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, timeoutMs);
-    timedOutDStream.compute(new Time(1000L));
+    SingleEmitInputDStream<String> secondStream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 30_000L);
+    firstStream.compute(new Time(1000L));
+    secondStream.compute(new Time(1000L));
+
     long secondStartNanos = System.nanoTime();
-    Option<RDD<String>> timedOutSecond = timedOutDStream.compute(new Time(2000L));
+    Option<RDD<String>> timedOutSecond = firstStream.compute(new Time(2000L));
     long secondElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - secondStartNanos);
-    assertThat(secondElapsedMs, is(greaterThanOrEqualTo(timeoutMs - 20L)));
+    assertThat(secondElapsedMs, is(greaterThanOrEqualTo(timeoutMs - 50L)));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(1000L));
     assertThat(
         JavaRDD.fromRDD(timedOutSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
         empty());
 
     // Batch 2 must return promptly even though lastWatermarkedBatchTime is still 0 < 1000.
     long thirdStartNanos = System.nanoTime();
-    Option<RDD<String>> timedOutThird = timedOutDStream.compute(new Time(3000L));
+    Option<RDD<String>> timedOutThird = firstStream.compute(new Time(3000L));
     long thirdElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - thirdStartNanos);
     assertThat(thirdElapsedMs, is(lessThan(timeoutMs)));
     assertThat(
         JavaRDD.fromRDD(timedOutThird.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
         empty());
 
-    // stop() unblocks an in-progress wait.
+    // Second stream sharing emittedBatchTimeMs = 1000 must not stack another 30s timeout.
+    long peerStartNanos = System.nanoTime();
+    Option<RDD<String>> peerSecond = secondStream.compute(new Time(2000L));
+    long peerElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - peerStartNanos);
+    assertThat(peerElapsedMs, is(lessThan(timeoutMs)));
+    assertThat(
+        JavaRDD.fromRDD(peerSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
+        empty());
+  }
+
+  @Test
+  public void singleEmitInputDStreamUnblocksWhenStopped() throws Exception {
+    JavaSparkContext jsc = sparkContext.getSparkContext();
+    JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
+    JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo", "bar"));
+
+    GlobalWatermarkHolder.add(
+        1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+
     SingleEmitInputDStream<String> stoppableDStream =
         new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 30_000L);
     stoppableDStream.compute(new Time(1000L));
@@ -364,6 +388,41 @@ public class SingleEmitInputDStreamTest implements Serializable {
     stoppableDStream.stop();
     assertTrue(finished.await(5, TimeUnit.SECONDS));
     worker.join(5000);
+  }
+
+  @Test
+  public void singleEmitInputDStreamUnblocksWhenSparkContextStopped() throws Exception {
+    JavaSparkContext jsc = sparkContext.getSparkContext();
+    JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
+    JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo", "bar"));
+
+    GlobalWatermarkHolder.add(
+        1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+
+    SingleEmitInputDStream<String> dstream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 30_000L);
+    dstream.compute(new Time(1000L));
+
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch finished = new CountDownLatch(1);
+    AtomicReference<Option<RDD<String>>> resultRef = new AtomicReference<>();
+    Thread worker =
+        new Thread(
+            () -> {
+              started.countDown();
+              resultRef.set(dstream.compute(new Time(2000L)));
+              finished.countDown();
+            });
+    worker.start();
+    assertTrue(started.await(5, TimeUnit.SECONDS));
+    assertFalse(finished.await(50, TimeUnit.MILLISECONDS));
+
+    // Stopping the underlying SparkContext without calling dstream.stop() must unblock the wait
+    // and return Option.empty() instead of calling emptyRDD() on a stopped SparkContext.
+    jsc.stop();
+    assertTrue(finished.await(5, TimeUnit.SECONDS));
+    worker.join(5000);
+    assertTrue(resultRef.get().isEmpty());
   }
 
   @Test

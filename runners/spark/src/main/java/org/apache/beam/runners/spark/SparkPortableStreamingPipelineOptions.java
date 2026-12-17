@@ -31,4 +31,13 @@ public interface SparkPortableStreamingPipelineOptions
   Long getStreamingTimeoutMs();
 
   void setStreamingTimeoutMs(Long value);
+
+  @Description(
+      "Maximum time in milliseconds for SingleEmitInputDStream to wait for the initial emitted "
+          + "batch's watermark to advance before generating the next batch. Default is 60000ms "
+          + "(60s).")
+  @Default.Long(60_000L)
+  Long getWatermarkSyncTimeoutMs();
+
+  void setWatermarkSyncTimeoutMs(Long value);
 }

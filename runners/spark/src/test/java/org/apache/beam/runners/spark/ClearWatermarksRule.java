@@ -28,6 +28,11 @@ public class ClearWatermarksRule extends ExternalResource {
     clearWatermarks();
   }
 
+  @Override
+  protected void after() {
+    clearWatermarks();
+  }
+
   private void clearWatermarks() {
     GlobalWatermarkHolder.clear();
   }

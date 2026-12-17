@@ -288,8 +288,13 @@ public class GlobalWatermarkHolderTest {
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(1000L));
     assertThat(GlobalWatermarkHolder.get(0L).get(1), notNullValue());
 
+    GlobalWatermarkHolder.markWatermarkSyncTimedOut(1000L);
+    GlobalWatermarkHolder.markWatermarkSyncTimedOut(500L);
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), equalTo(1000L));
+
     GlobalWatermarkHolder.clear();
     assertThat(GlobalWatermarkHolder.getLastWatermarkedBatchTime(), equalTo(0L));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), equalTo(0L));
     assertThat(GlobalWatermarkHolder.hasWatermarks(), equalTo(false));
     assertThat(GlobalWatermarkHolder.get(0L).isEmpty(), equalTo(true));
   }
