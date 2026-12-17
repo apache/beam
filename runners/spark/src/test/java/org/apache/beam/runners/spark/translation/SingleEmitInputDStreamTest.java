@@ -256,7 +256,11 @@ public class SingleEmitInputDStreamTest implements Serializable {
 
     // Even though lastWatermarkedBatchTime (0) < 1000, no watermarks exist so this returns
     // immediately.
+    long startNanos = System.nanoTime();
     Option<RDD<String>> second = dstream.compute(new Time(2000L));
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    assertThat(elapsedMs, is(lessThan(5_000L)));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
     assertThat(
         JavaRDD.fromRDD(second.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(), empty());
   }
@@ -274,7 +278,11 @@ public class SingleEmitInputDStreamTest implements Serializable {
     dstream.compute(new Time(1000L));
 
     // Must not wait when forceWatermarkSync is false.
+    long startNanos = System.nanoTime();
     Option<RDD<String>> second = dstream.compute(new Time(2000L));
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    assertThat(elapsedMs, is(lessThan(5_000L)));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
     assertThat(
         JavaRDD.fromRDD(second.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(), empty());
   }
@@ -354,10 +362,42 @@ public class SingleEmitInputDStreamTest implements Serializable {
     long peerStartNanos = System.nanoTime();
     Option<RDD<String>> peerSecond = secondStream.compute(new Time(2000L));
     long peerElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - peerStartNanos);
-    assertThat(peerElapsedMs, is(lessThan(timeoutMs)));
+    assertThat(peerElapsedMs, is(lessThan(2_500L)));
     assertThat(
         JavaRDD.fromRDD(peerSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
         empty());
+  }
+
+  @Test
+  public void singleEmitInputDStreamNegativeTimeoutFallsBackToDefault() throws Exception {
+    JavaSparkContext jsc = sparkContext.getSparkContext();
+    JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
+    JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo", "bar"));
+
+    GlobalWatermarkHolder.add(
+        1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
+
+    SingleEmitInputDStream<String> dstream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, -1L);
+    dstream.compute(new Time(1000L));
+
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch finished = new CountDownLatch(1);
+    Thread worker =
+        new Thread(
+            () -> {
+              started.countDown();
+              dstream.compute(new Time(2000L));
+              finished.countDown();
+            });
+    worker.start();
+    assertTrue(started.await(5, TimeUnit.SECONDS));
+    assertFalse(finished.await(150, TimeUnit.MILLISECONDS));
+
+    completeBatch(1000L);
+    assertTrue(finished.await(5, TimeUnit.SECONDS));
+    worker.join(5000);
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
   }
 
   @Test
@@ -474,12 +514,16 @@ public class SingleEmitInputDStreamTest implements Serializable {
 
       // Recovered DStream has already emitted before checkpointing, so subsequent batches return
       // empty RDDs immediately without blocking even when GlobalWatermarkHolder has watermarks.
+      long startNanos = System.nanoTime();
       Option<RDD<String>> recoveredFirst = recoveredDStream.compute(new Time(1000L));
       assertThat(
           JavaRDD.fromRDD(recoveredFirst.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
           empty());
 
       Option<RDD<String>> recoveredSecond = recoveredDStream.compute(new Time(2000L));
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+      assertThat(elapsedMs, is(lessThan(5_000L)));
+      assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
       assertThat(
           JavaRDD.fromRDD(recoveredSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag())
               .collect(),

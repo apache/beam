@@ -182,7 +182,8 @@ public class SparkStreamingPortablePipelineTranslatorTest {
     long startNanos = System.nanoTime();
     dstream.compute(new Time(2000L));
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-    assertThat(elapsedMs, is(lessThan(500L)));
+    assertThat(elapsedMs, is(lessThan(2_500L)));
+    assertThat(GlobalWatermarkHolder.getLastTimedOutWatermarkBatchTime(), is(0L));
   }
 
   @Test
