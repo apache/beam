@@ -191,13 +191,12 @@ class TestVespaConverter(unittest.TestCase):
     doc = self._convert(_item(dense=[1.0]), content_field=None)
     self.assertNotIn("content", doc["fields"])
 
-  def test_all_metadata_copied_by_default(self):
+  def test_no_metadata_by_default(self):
     doc = self._convert(
         _item(dense=[1.0], metadata={
             "source": "a.pdf", "page": 3
         }))
-    self.assertEqual(doc["fields"]["source"], "a.pdf")
-    self.assertEqual(doc["fields"]["page"], 3)
+    self.assertEqual(set(doc["fields"]), {"embedding", "content"})
 
   def test_metadata_fields_rename_and_filter(self):
     doc = self._convert(
@@ -212,10 +211,6 @@ class TestVespaConverter(unittest.TestCase):
     self.assertEqual(doc["fields"]["page_no"], 3)
     self.assertNotIn("skip", doc["fields"])
     self.assertNotIn("never", doc["fields"])
-
-  def test_metadata_collision_raises(self):
-    with self.assertRaises(ValueError):
-      self._convert(_item(dense=[1.0], metadata={"content": "x"}))
 
   def test_int_id_stringified(self):
     item = _item(dense=[1.0])
@@ -365,7 +360,8 @@ class TestVespaWritePipeline(unittest.TestCase):
       config = VespaWriteConfig(
           connection_params=_params(),
           schema="doc",
-          sparse_embedding_field="sparse")
+          sparse_embedding_field="sparse",
+          metadata_fields={"lang": "lang"})
       with TestPipeline() as p:
         _ = (
             p

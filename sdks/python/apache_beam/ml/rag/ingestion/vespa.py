@@ -98,13 +98,15 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
     - sparse embedding -> ``sparse_embedding_field`` as ``{"<index>": value}``
       (short form of a mapped tensor such as ``tensor<float>(token{})``)
     - ``content_string`` -> ``content_field``
-    - metadata -> top-level fields, renamed with ``metadata_fields``
+    - metadata -> only the keys listed in ``metadata_fields``, written as
+      top-level fields under the mapped names (no metadata by default)
 
   Every written field must exist in the deployed schema. Unlike Qdrant
   payloads, Vespa rejects unknown fields with HTTP 400, which fails the bundle.
   A 400 is not transient, so the runner's retries fail the same way (in
-  streaming the pipeline keeps retrying). Set ``metadata_fields`` when item
-  metadata may contain keys the schema does not define.
+  streaming the pipeline keeps retrying). Make sure every target in
+  ``metadata_fields``, and every field ``fields_fn`` returns, is defined in
+  the schema.
 
   Args:
     connection_params: VespaConnectionParameters.
@@ -114,12 +116,16 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
     dense_embedding_field: Field for the dense embedding. ``None`` skips it.
     sparse_embedding_field: Field for the sparse embedding. ``None`` skips it.
     metadata_fields: Mapping of metadata key -> Vespa field. Only listed keys
-      are written. ``None`` writes every metadata key under its own name, so
-      the schema must define a field for every key that can occur.
+      are written; keys missing from an item are skipped. ``None`` (the
+      default) writes no metadata.
     fields_fn: Optional function that builds the whole ``fields`` dict from an
       item. Overrides all of the field options above.
-    operation_type: ``"put"`` (replaces the document) or ``"update"``
-      (partial update that assigns the written fields, with ``create=true``).
+    operation_type: ``"put"`` (replaces the whole document) or ``"update"``
+      (partial update with ``create=true``). An update assigns only the fields
+      this write produces and leaves every other field unchanged, so those can
+      go stale: for example a metadata key missing from the new item, the
+      sparse embedding of an item that has none, or content when
+      ``content_field`` is ``None``. Use ``"put"`` to replace the document.
     batch_size: Number of documents buffered before a flush. Each flush
       (including the one at the end of every bundle) opens a new connection
       pool, so very small bundles pay connection setup more often.
@@ -225,21 +231,12 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
       if self.content_field:
         fields[self.content_field] = item.content_string
 
+      # __post_init__ ensures metadata targets are distinct from each other
+      # and from the content and embedding fields.
       metadata = item.metadata or {}
-      if self.metadata_fields is None:
-        mapped = dict(metadata)
-      else:
-        mapped = {
-            vespa_field: metadata[key]
-            for key, vespa_field in self.metadata_fields.items()
-            if key in metadata
-        }
-      for vespa_field, value in mapped.items():
-        if vespa_field in fields:
-          raise ValueError(
-              f"Metadata field '{vespa_field}' collides with a content or "
-              f"embedding field for item {doc_id}")
-        fields[vespa_field] = value
+      for key, vespa_field in (self.metadata_fields or {}).items():
+        if key in metadata:
+          fields[vespa_field] = metadata[key]
       return {"id": doc_id, "fields": fields}
 
     return convert

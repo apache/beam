@@ -171,7 +171,7 @@ class TestVespaIngestion(unittest.TestCase):
             metadata={"source": "a.pdf"}),
         _item("full-2", dense=[0.0, -1.0], metadata={"source": "b.pdf"}),
     ]
-    self._write(items)
+    self._write(items, metadata_fields={"source": "source"})
 
     fields = self._get("full-1")
     self.assertEqual(fields["content"], "content of full-1")
@@ -196,7 +196,8 @@ class TestVespaIngestion(unittest.TestCase):
     self.assertEqual(self._get(doc_id)["content"], f"content of {doc_id}")
 
   def test_update_creates_missing_and_updates_existing(self):
-    self._write([_item("upd-1", dense=[1.0, 0.0], metadata={"source": "a"})])
+    self._write([_item("upd-1", dense=[1.0, 0.0], metadata={"source": "a"})],
+                metadata_fields={"source": "source"})
     self._write([
         _item(
             "upd-1",
@@ -205,7 +206,8 @@ class TestVespaIngestion(unittest.TestCase):
             text="new content"),
         _item("upd-2", dense=[1.0, 1.0]),
     ],
-                operation_type="update")
+                operation_type="update",
+                metadata_fields={"source": "source"})
 
     fields = self._get("upd-1")
     self.assertEqual(fields["source"], "b")
@@ -234,7 +236,10 @@ class TestVespaIngestion(unittest.TestCase):
               metadata={
                   "source": "a.pdf", "page": 3
               })
-      ])
+      ],
+                  metadata_fields={
+                      "source": "source", "page": "page"
+                  })
     self.assertIsNone(self._get("unknown-1"))
 
   def test_dense_dimension_mismatch_fails(self):
