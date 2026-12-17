@@ -70,10 +70,15 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
    * <p>When {@code forceWatermarkSync} is {@code true}, {@link
    * GlobalWatermarkHolder.WatermarkAdvancingStreamingListener} must be registered on {@code ssc} so
    * {@link GlobalWatermarkHolder#getLastWatermarkedBatchTime()} advances after the initial emitted
-   * batch completes. Synchronization occurs once between the initial emitted batch and the
-   * following batch (subsequent batches return an empty RDD without blocking Spark's {@code
-   * JobGenerator}), and is guarded by a bounded timeout and shutdown checks to prevent deadlocking
-   * {@code JobGenerator} if the initial batch fails to advance watermarks.
+   * batch completes (assuming {@code validTime.milliseconds() > 0}, matching Spark's epoch-ms batch
+   * times and {@link GlobalWatermarkHolder}'s {@code 0} sentinel). Synchronization occurs once
+   * between the initial emitted batch and the following batch (subsequent batches return an empty
+   * RDD without blocking Spark's {@code JobGenerator}), and is bounded by a 60-second timeout (and
+   * exits early if {@link #stop()} is called or the underlying {@code SparkContext} is stopped).
+   * Note that during Spark's graceful shutdown ({@code StreamingContext.stop(false, true)}), {@code
+   * JobGenerator} drains in-flight batch generation before invoking {@link #stop()}, so if the
+   * initial batch failed without firing {@code onBatchCompleted}, the wait is bounded by the
+   * timeout.
    */
   public SingleEmitInputDStream(StreamingContext ssc, RDD<T> rdd, boolean forceWatermarkSync) {
     this(ssc, rdd, forceWatermarkSync, DEFAULT_WATERMARK_SYNC_TIMEOUT_MS);
@@ -105,7 +110,7 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
       return Option.apply(this.emptyRDD());
     } else {
       this.emitted = true;
-      if (forceWatermarkSync && validTime != null) {
+      if (forceWatermarkSync && validTime != null && validTime.milliseconds() > 0) {
         emittedBatchTimeMs = validTime.milliseconds();
         pendingWatermarkSync = true;
       }
@@ -116,12 +121,13 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
   private void waitForEmittedBatch(Time validTime) {
     long timeoutMs =
         watermarkSyncTimeoutMs > 0 ? watermarkSyncTimeoutMs : DEFAULT_WATERMARK_SYNC_TIMEOUT_MS;
-    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    long startNanos = System.nanoTime();
+    long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
     while (!stopped
         && !isContextStopped()
         && GlobalWatermarkHolder.hasWatermarks()
         && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < emittedBatchTimeMs) {
-      if (System.nanoTime() >= deadlineNanos) {
+      if (System.nanoTime() - startNanos >= timeoutNanos) {
         LOG.warn(
             "Timed out after {} ms waiting for watermark to advance to emitted batch time {} "
                 + "(lastWatermarkedBatchTime={}); continuing batch {}.",
@@ -144,7 +150,7 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
     // Do not call ssc.getState() here: it synchronizes on StreamingContext, which deadlocks
     // against StreamingContext.stop() -> DStreamGraph.stop() while JobGenerator holds DStreamGraph.
     StreamingContext ssc = this.context();
-    return ssc != null && ssc.sparkContext().isStopped();
+    return ssc != null && ssc.sparkContext() != null && ssc.sparkContext().isStopped();
   }
 
   private RDD<T> emptyRDD() {

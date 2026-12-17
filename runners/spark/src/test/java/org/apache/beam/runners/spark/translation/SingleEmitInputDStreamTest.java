@@ -19,8 +19,10 @@ package org.apache.beam.runners.spark.translation;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -192,7 +194,7 @@ public class SingleEmitInputDStreamTest implements Serializable {
     GlobalWatermarkHolder.add(
         1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
 
-    // First batch records lastValidTimeMs = 1000 and emits data immediately.
+    // First batch records emittedBatchTimeMs = 1000 and emits data immediately.
     Option<RDD<String>> first = dstream.compute(new Time(1000L));
     List<String> firstCollect =
         JavaRDD.fromRDD(first.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect();
@@ -319,13 +321,27 @@ public class SingleEmitInputDStreamTest implements Serializable {
     GlobalWatermarkHolder.add(
         1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
 
-    // Timeout safeguard exits without advancing watermarks.
+    // Timeout safeguard waits for the configured timeout before exiting when watermarks never
+    // advance, and clears pendingWatermarkSync so Batch 2+ do not wait another timeout.
+    long timeoutMs = 100L;
     SingleEmitInputDStream<String> timedOutDStream =
-        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 50L);
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, timeoutMs);
     timedOutDStream.compute(new Time(1000L));
+    long secondStartNanos = System.nanoTime();
     Option<RDD<String>> timedOutSecond = timedOutDStream.compute(new Time(2000L));
+    long secondElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - secondStartNanos);
+    assertThat(secondElapsedMs, is(greaterThanOrEqualTo(timeoutMs - 20L)));
     assertThat(
         JavaRDD.fromRDD(timedOutSecond.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
+        empty());
+
+    // Batch 2 must return promptly even though lastWatermarkedBatchTime is still 0 < 1000.
+    long thirdStartNanos = System.nanoTime();
+    Option<RDD<String>> timedOutThird = timedOutDStream.compute(new Time(3000L));
+    long thirdElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - thirdStartNanos);
+    assertThat(thirdElapsedMs, is(lessThan(timeoutMs)));
+    assertThat(
+        JavaRDD.fromRDD(timedOutThird.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
         empty());
 
     // stop() unblocks an in-progress wait.
@@ -370,14 +386,15 @@ public class SingleEmitInputDStreamTest implements Serializable {
 
     GlobalWatermarkHolder.add(
         1, new SparkWatermarks(new Instant(0), new Instant(10), new Instant(0)));
-    Option<RDD<String>> initial = dstream.compute(null);
-    assertThat(
-        JavaRDD.fromRDD(initial.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
-        hasItems("foo", "bar"));
 
+    // Start streaming context without a pre-start compute(null) so Batch 0 emits with a real Time
+    // and exercises live watermark synchronization via WatermarkAdvancingStreamingListener.
     jssc.start();
-    jssc.awaitTerminationOrTimeout(1000);
+    jssc.awaitTerminationOrTimeout(1500);
     jssc.stop(true, true);
+    assertTrue(
+        "Expected WatermarkAdvancingStreamingListener to advance watermarks during live batches",
+        GlobalWatermarkHolder.getLastWatermarkedBatchTime() > 0L);
 
     GlobalWatermarkHolder.clear();
     JavaStreamingContext recoveredJssc =

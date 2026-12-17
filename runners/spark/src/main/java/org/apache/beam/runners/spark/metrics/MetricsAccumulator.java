@@ -133,9 +133,14 @@ public class MetricsAccumulator {
   }
 
   private static void checkpoint() throws IOException {
-    FileSystem fs = fileSystem;
-    Path path = checkpointFilePath;
-    MetricsContainerStepMapAccumulator accum = instance;
+    final FileSystem fs;
+    final Path path;
+    final MetricsContainerStepMapAccumulator accum;
+    synchronized (MetricsAccumulator.class) {
+      fs = fileSystem;
+      path = checkpointFilePath;
+      accum = instance;
+    }
     if (path != null && fs != null && accum != null) {
       Checkpoint.writeObject(fs, path, accum.value());
     }
