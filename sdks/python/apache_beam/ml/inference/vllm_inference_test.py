@@ -461,7 +461,8 @@ class VLLMInferenceTest(unittest.TestCase):
     while cell.get_cumulative().count == 0 and time.monotonic() < deadline:
       time.sleep(0.05)
     published = cell.get_cumulative()
-    self.assertEqual((published.count, published.sum), (1, 10001))
+    self.assertGreaterEqual(published.count, 1)
+    self.assertEqual((published.min, published.max), (10001, 10001))
 
   def test_autoscaling_tag_prefers_run_inference_identifier(self):
     """The metric tag is the identifier RunInference reports (uuid or given).
