@@ -187,14 +187,14 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
                   jssc.awaitTerminationOrTimeout(timeout);
                 } catch (InterruptedException e) {
                   LOG.warn("Streaming context interrupted, shutting down.", e);
-                } catch (RuntimeException | Error t) {
+                } catch (Throwable t) {
                   primaryFailure = t;
                   throw t;
                 } finally {
                   if (primaryFailure != null) {
                     try {
                       jssc.stop();
-                    } catch (RuntimeException | Error stopError) {
+                    } catch (Throwable stopError) {
                       primaryFailure.addSuppressed(stopError);
                     }
                   } else {

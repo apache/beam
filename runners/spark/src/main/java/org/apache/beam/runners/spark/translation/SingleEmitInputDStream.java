@@ -112,7 +112,11 @@ public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
         waitForEmittedBatch(validTime);
         pendingWatermarkSync = false;
       }
-      if (stopped || isContextStopped()) {
+      // Only return Option.empty() when SparkContext itself is stopped (emptyRDD() would throw).
+      // Returning Option.empty() while SparkContext is still alive (e.g., after stop() during
+      // graceful shutdown) causes UnionDStream.compute() to fail with "Could not generate RDD
+      // from a parent for unifying".
+      if (isContextStopped()) {
         return Option.empty();
       }
       return Option.apply(this.emptyRDD());

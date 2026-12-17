@@ -445,7 +445,10 @@ public class SingleEmitInputDStreamTest implements Serializable {
       worker.interrupt();
       worker.join(5000);
     }
-    assertTrue(resultRef.get().isEmpty());
+    assertTrue(resultRef.get().isDefined());
+    assertThat(
+        JavaRDD.fromRDD(resultRef.get().get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
+        empty());
   }
 
   @Test
@@ -510,9 +513,12 @@ public class SingleEmitInputDStreamTest implements Serializable {
 
     // Start streaming context without a pre-start compute(null) so Batch 0 emits with a real Time
     // and exercises live watermark synchronization via WatermarkAdvancingStreamingListener.
-    jssc.start();
-    jssc.awaitTerminationOrTimeout(1500);
-    jssc.stop(true, true);
+    try {
+      jssc.start();
+      jssc.awaitTerminationOrTimeout(1500);
+    } finally {
+      jssc.stop(true, true);
+    }
     assertTrue(
         "Expected WatermarkAdvancingStreamingListener to advance watermarks during live batches",
         GlobalWatermarkHolder.getLastWatermarkedBatchTime() > 0L);
