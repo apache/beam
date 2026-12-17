@@ -470,22 +470,22 @@ describe("checks", function () {
     assert.deepEqual(partialState.autoRetriedRuns, { "sha-partial:702": 1 });
   });
 
-  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, exhausts budget on permanent 4xx, and preserves budget on rate-limit 403", async function () {
+  it("retries timed_out PreCommit runs, ignores excluded Java JMH failures, preserves budget on rate-limit 403, and stops retrying on permanent 4xx", async function () {
     const retried: number[] = [];
     const mockClient = {
       rest: {
         actions: {
           listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
           reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            if (run_id === 804) {
+              throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
+                status: 403,
+                response: { headers: { "x-ratelimit-remaining": "4999" } },
+              });
+            }
             if (run_id === 803) {
               throw Object.assign(new Error("Archived workflow run"), {
                 status: 422,
-              });
-            }
-            if (run_id === 804) {
-              throw Object.assign(new Error("API rate limit exceeded"), {
-                status: 403,
-                response: { headers: { "x-ratelimit-remaining": "0" } },
               });
             }
             retried.push(run_id);
@@ -508,6 +508,13 @@ describe("checks", function () {
           conclusion: "timed_out",
         },
         {
+          id: 804,
+          workflow_id: 4,
+          name: "PreCommit Go",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
           id: 803,
           workflow_id: 3,
           name: "PreCommit Python",
@@ -515,9 +522,9 @@ describe("checks", function () {
           conclusion: "failure",
         },
         {
-          id: 804,
-          workflow_id: 4,
-          name: "PreCommit Go",
+          id: 805,
+          workflow_id: 5,
+          name: "PreCommit SQL",
           status: "completed",
           conclusion: "failure",
         },
@@ -536,6 +543,7 @@ describe("checks", function () {
     );
     assert.deepEqual(result.retriedRunIds, [802]);
     assert.deepEqual(retried, [802]);
+    // 804 (secondary rate limit 403) preserves budget; 803 (422) exhausts budget and stops before 805.
     assert.deepEqual(prState.autoRetriedRuns, {
       "sha-timeout:802": 1,
       "sha-timeout:803": 1,

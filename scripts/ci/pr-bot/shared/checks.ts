@@ -374,20 +374,25 @@ export async function retryFailedPreCommitRuns(
     } catch (err: any) {
       const status = err?.status ?? err?.response?.status;
       const headers = err?.response?.headers || {};
+      const errMessage = String(
+        err?.response?.data?.message || err?.message || ""
+      ).toLowerCase();
       const isRateLimit403 =
         status === 403 &&
         (String(headers["x-ratelimit-remaining"]) === "0" ||
-          Boolean(headers["retry-after"]));
+          Boolean(headers["retry-after"]) ||
+          errMessage.includes("rate limit"));
+      console.log(
+        `Unable to auto-retry failed workflow run ${run.id} (${run.name}) (best effort): ${err}`
+      );
       if (
         (status === 403 && !isRateLimit403) ||
         status === 404 ||
         status === 422
       ) {
         prState.autoRetriedRuns[retryKey] = maxRetriesPerRun;
+        break;
       }
-      console.log(
-        `Unable to auto-retry failed workflow run ${run.id} (${run.name}) (best effort): ${err}`
-      );
     }
   }
 

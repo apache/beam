@@ -316,6 +316,15 @@ async function processPrUpdate() {
         console.log("Comment wasnt just created, skipping");
         return;
       }
+      const commentAuthor = payload.sender?.login;
+      if (
+        commentAuthor === BOT_NAME ||
+        isBotUser(payload.sender) ||
+        isBotLogin(commentAuthor)
+      ) {
+        console.log(`Ignoring comment from bot user ${commentAuthor}`);
+        return;
+      }
       const pull = (
         await getGitHubClient().rest.pulls.get({
           owner: REPO_OWNER,
