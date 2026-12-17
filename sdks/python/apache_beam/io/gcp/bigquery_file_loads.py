@@ -30,6 +30,7 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 
 import hashlib
 import io
+import json
 import logging
 import random
 import time
@@ -387,7 +388,7 @@ class UpdateDestinationSchema(beam.DoFn):
       quota_project_id=None,
       bigquery_job_labels=None):
     self.project = project
-    self.bigquery_job_labels = bigquery_job_labels or {}
+    self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self._test_client = test_client
     self._quota_project_id = quota_project_id
     self._write_disposition = write_disposition
@@ -405,6 +406,7 @@ class UpdateDestinationSchema(beam.DoFn):
     return {
         'write_disposition': str(self._write_disposition),
         'additional_bq_params': str(self._additional_bq_parameters),
+        'bigquery_job_labels': json.dumps(self.bigquery_job_labels),
     }
 
   def process(self, element, schema_mod_job_name_prefix):
@@ -535,7 +537,7 @@ class TriggerCopyJobs(beam.DoFn):
       quota_project_id=None,
       bigquery_job_labels=None):
     self.project = project
-    self.bigquery_job_labels = bigquery_job_labels or {}
+    self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self.create_disposition = create_disposition
     self.write_disposition = write_disposition
     self.test_client = test_client
@@ -547,6 +549,7 @@ class TriggerCopyJobs(beam.DoFn):
 
   def display_data(self):
     return {
+        'bigquery_job_labels': json.dumps(self.bigquery_job_labels),
         'launchesBigQueryJobs': DisplayDataItem(
             True, label="This Dataflow job launches bigquery jobs.")
     }
@@ -694,7 +697,7 @@ class TriggerLoadJobs(beam.DoFn):
       bigquery_job_labels=None):
     self.schema = schema
     self.project = project
-    self.bigquery_job_labels = bigquery_job_labels or {}
+    self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self.test_client = test_client
     self.quota_project_id = quota_project_id
     self.temporary_tables = temporary_tables
@@ -717,6 +720,7 @@ class TriggerLoadJobs(beam.DoFn):
         'create_disposition': str(self.create_disposition),
         'write_disposition': str(self.write_disposition),
         'additional_bq_params': str(self.additional_bq_parameters),
+        'bigquery_job_labels': json.dumps(self.bigquery_job_labels),
         'schema': str(self.schema),
         'launchesBigQueryJobs': DisplayDataItem(
             True, label="This Dataflow job launches bigquery jobs."),
@@ -995,7 +999,7 @@ class BigQueryBatchFileLoads(beam.PTransform):
       bigquery_job_labels=None):
     self.destination = destination
     self.project = project
-    self.bigquery_job_labels = bigquery_job_labels or {}
+    self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self.create_disposition = create_disposition
     self.write_disposition = write_disposition
     self.triggering_frequency = triggering_frequency

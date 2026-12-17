@@ -415,22 +415,26 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
           'schema_update',
           80, ['ALLOW_FIELD_ADDITION'], {'load', 'copy', 'schema_update'}),
   ])
-  @mock.patch('apache_beam.io.gcp.bigquery_tools.BigQueryWrapper')
+  @mock.patch.object(BigQueryWrapper, '_bigquery_client')
   def test_bigquery_job_labels(
       self,
       unused_name,
       max_partition_size,
       schema_update_options,
       expected_job_types,
-      mock_wrapper):
-    labels = {'environment': 'test'}
-    client = mock_wrapper.return_value
-    job = bigquery_api.JobReference(projectId='project', jobId='load_job')
-    client.perform_load_job.return_value = job
-    client._insert_copy_job.return_value = job
-    client.get_table.return_value.schema = bigquery_api.TableSchema()
-    client.get_job.return_value.configuration.load.schema = (
-        bigquery_tools.get_bq_tableschema(_ELEMENTS_SCHEMA))
+      mock_client):
+    jobs = {}
+
+    def insert_job(request, upload=None):
+      job = request.job
+      job.status = bigquery_api.JobStatus(state='DONE')
+      jobs[job.jobReference.jobId] = job
+      return job
+
+    client = mock_client.return_value
+    client.jobs.Insert.side_effect = insert_job
+    client.jobs.Get.side_effect = lambda request: jobs[request.jobId]
+    client.tables.Get.return_value.schema = bigquery_api.TableSchema()
 
     with TestPipeline('FnApiRunner') as p:
       _ = p | beam.Create(_ELEMENTS) | bigquery.WriteToBigQuery(
@@ -442,21 +446,19 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
           max_file_size=45,
           max_partition_size=max_partition_size,
           schema_update_options=schema_update_options,
-          bigquery_job_labels=labels)
+          bigquery_job_labels={'environment': 'test'})
 
-    load_jobs = client.perform_load_job.call_args_list
-    copy_jobs = client._insert_copy_job.call_args_list
-    job_types = {
-        'schema_update' if 'source_stream' in c.kwargs else 'load'
-        for c in load_jobs
-    }
-    if copy_jobs:
-      job_types.add('copy')
+    job_types = set()
+    for job in jobs.values():
+      config = job.configuration
+      if config.copy:
+        job_types.add('copy')
+      else:
+        job_types.add('load' if config.load.sourceUris else 'schema_update')
+      labels = {p.key: p.value for p in config.labels.additionalProperties}
+      self.assertEqual('test', labels['environment'])
+      self.assertIn('step_name', labels)
     self.assertEqual(expected_job_types, job_types)
-    for job_call in load_jobs + copy_jobs:
-      job_labels = job_call.kwargs['job_labels']
-      self.assertEqual('test', job_labels['environment'])
-      self.assertIn('step_name', job_labels)
 
   @parameterized.expand([
       ('append', BigQueryDisposition.WRITE_APPEND),
