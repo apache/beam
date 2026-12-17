@@ -14,7 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import bz2
 import glob
+import gzip
 import importlib
 import math
 import os
@@ -128,6 +130,54 @@ A     B
     with beam.Pipeline() as p:
       pcoll = p | beam.io.ReadFromCsv(input + 'empty.csv')
       assert_that(pcoll, equal_to([]))
+
+  @parameterized.expand([
+      ('gzip', 'csv.gz', gzip.compress, False),
+      ('bzip2', 'csv.bz2', bz2.compress, False),
+      ('gzip_splittable', 'csv.gz', gzip.compress, True),
+  ])
+  def test_read_compressed_csv(self, _, suffix, compress, splittable):
+    rows = [(ix, f'row {ix}') for ix in range(100)]
+    contents = 'id,name\n' + ''.join(f'{ix},{name}\n' for ix, name in rows)
+    input = self.temp_dir()
+    with open(f'{input}tmp.{suffix}', 'wb') as fout:
+      fout.write(compress(contents.encode('utf-8')))
+    with beam.Pipeline() as p:
+      pcoll = p | beam.io.ReadFromCsv(
+          f'{input}tmp.{suffix}', splittable=splittable)
+      assert_that(pcoll | beam.Map(tuple), equal_to(rows))
+
+  @parameterized.expand([
+      ('before_read', 0),
+      ('after_first_frame', 1),
+  ])
+  def test_read_compressed_csv_split(self, _, frames_before_split):
+    # Whenever a split arrives, every row must be read exactly once.
+    input = self.temp_dir()
+    with open(f'{input}tmp.csv.gz', 'wb') as fout:
+      fout.write(gzip.compress(b'id\n' + b'1\n' * 100))
+    readable_file = fileio.ReadableFile(
+        beam.io.filesystems.FileSystems.match([f'{input}tmp.csv.gz'
+                                               ])[0].metadata_list[0])
+    dofn = io._ReadFromPandasDoFn(
+        pd.read_csv, (), {'chunksize': 10},
+        binary=True,
+        incremental=True,
+        splitter=io._TextFileSplitter((), {}))
+    path_indices = {readable_file.metadata.path: 0}
+    tracker = dofn.create_tracker(dofn.initial_restriction(readable_file))
+    frames = dofn.process(readable_file, path_indices, tracker=tracker)
+    rows = sum(len(next(frames)) for _ in range(frames_before_split))
+    split = tracker.try_split(0)
+    rows += sum(len(df) for df in frames)
+    tracker.check_done()
+    if split:
+      _, residual = split
+      tracker = dofn.create_tracker(residual)
+      frames = dofn.process(readable_file, path_indices, tracker=tracker)
+      rows += sum(len(df) for df in frames)
+      tracker.check_done()
+    self.assertEqual(rows, 100)
 
   def test_sharding_parameters(self):
     data = pd.DataFrame({'label': ['11a', '37a', '389a'], 'rank': [0, 1, 2]})
