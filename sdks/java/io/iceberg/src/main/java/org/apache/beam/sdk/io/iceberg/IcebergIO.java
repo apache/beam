@@ -441,7 +441,7 @@ public class IcebergIO {
   /**
    * Returns a {@link DeleteOrphanFiles} transform, which deletes the files under the locations of
    * the tables named by a bounded {@code PCollection<String>} of table identifiers that table
-   * metadata does not reference, as Iceberg's Spark {@code DeleteOrphanFiles} action does.
+   * metadata does not reference.
    *
    * <pre>{@code
    * DeleteOrphanFiles.Output output =

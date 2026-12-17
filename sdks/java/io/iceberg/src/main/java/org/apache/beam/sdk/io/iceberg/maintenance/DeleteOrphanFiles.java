@@ -71,8 +71,7 @@ import org.joda.time.Duration;
 import org.joda.time.Instant;
 
 /**
- * Deletes the files under Iceberg table locations that table metadata does not reference, as
- * Iceberg's Spark {@code DeleteOrphanFiles} action does.
+ * Deletes the files under Iceberg table locations that table metadata does not reference.
  *
  * <p>The input is a bounded collection of table identifiers, in the dotted form ({@code db.table})
  * or the JSON form accepted by {@link
@@ -103,17 +102,17 @@ import org.joda.time.Instant;
  * manifest lists, manifests, data files and delete files of every snapshot, including snapshots
  * that only branches or tags keep, the current metadata file and the metadata files in its metadata
  * log, the version hint file, and every statistics and partition statistics file. A listed file
- * that nothing references is an orphan. As in Spark, metadata files older than the current metadata
- * log are orphans.
+ * that nothing references is an orphan, including metadata files older than the current metadata
+ * log.
  *
- * <p>Locations are compared as in Spark: by their path, within one table, and then by scheme and
- * authority. Schemes and authorities can be declared equal with {@link #equalSchemes} and {@link
- * #equalAuthorities}; {@code s3a} and {@code s3n} are equal to {@code s3} by default. A listed file
- * whose path is referenced only under other schemes or authorities is a conflict, handled as {@link
- * #prefixMismatchMode} says: by default ({@link PrefixMismatchMode#ERROR ERROR}) the table fails
- * and nothing is deleted from it. Paths are compared case-sensitively, so on a case-insensitive or
- * Unicode-normalizing local file system a referenced file listed under another spelling is an
- * orphan.
+ * <p>Locations are compared by their path, within one table, and then by scheme and authority,
+ * ignoring the case of schemes and authorities. Schemes and authorities can be declared equal with
+ * {@link #equalSchemes} and {@link #equalAuthorities}; {@code s3a} and {@code s3n} are equal to
+ * {@code s3} by default. A listed file whose path is referenced only under other schemes or
+ * authorities is a conflict, handled as {@link #prefixMismatchMode} says: by default ({@link
+ * PrefixMismatchMode#ERROR ERROR}) the table fails and nothing is deleted from it. Paths are
+ * compared case-sensitively, so on a case-insensitive or Unicode-normalizing local file system a
+ * referenced file listed under another spelling is an orphan.
  *
  * <p>Files are listed with a Hadoop {@code FileSystem} by default, which needs a Hadoop file system
  * for the table's scheme (there is none for {@code s3://}; {@code s3a://} needs {@code hadoop-aws})
@@ -124,28 +123,27 @@ import org.joda.time.Instant;
  *
  * <h3>Failure semantics</h3>
  *
- * <p>By default, a table that fails fails the pipeline, as the Spark action fails. Nothing is
- * deleted from a table with conflicts, but other tables in the same pipeline may already have had
- * their orphans deleted. With {@link #withErrorHandler}, a table that cannot be planned (for
- * example, it does not exist, its identifier is malformed, garbage collection is disabled, or its
- * format version is not supported) or that has conflicts is instead sent to the error handler as a
- * {@link BadRecord} whose record is the table identifier, and the other tables continue. Nothing is
- * deleted from a table that fails, and it has no result. Failures to list a table's location or to
- * read its manifest lists or manifests still fail the pipeline, possibly after other tables'
- * orphans were deleted.
+ * <p>By default, a table that fails fails the pipeline. Nothing is deleted from a table with
+ * conflicts, but other tables in the same pipeline may already have had their orphans deleted. With
+ * {@link #withErrorHandler}, a table that cannot be planned (for example, it does not exist, its
+ * identifier is malformed, garbage collection is disabled, or its format version is not supported)
+ * or that has conflicts is instead sent to the error handler as a {@link BadRecord} whose record is
+ * the table identifier, and the other tables continue. Nothing is deleted from a table that fails,
+ * and it has no result. Failures to list a table's location or to read its manifest lists or
+ * manifests still fail the pipeline, possibly after other tables' orphans were deleted.
  *
  * <p>Failed deletions do not fail the pipeline: they are logged and counted in the {@code
- * failedFileDeletions} metric. As in Spark, the result counts every orphan found, including files
- * whose deletion failed. Some {@code FileIO} implementations do not report every failed deletion.
+ * failedFileDeletions} metric. The result counts every orphan found, including files whose deletion
+ * failed. Some {@code FileIO} implementations do not report every failed deletion.
  *
  * <h3>Safety</h3>
  *
  * <p>Table metadata is read once, when each table is planned. A file written before the cutoff but
  * committed after that read is not referenced by the metadata that was read, and is deleted if it
- * is listed. As in Spark, do not run orphan file cleanup concurrently with commits that add such
- * files, for example adding existing files to a table, and set the cutoff at least as far in the
- * past as the longest a writer may take between writing a file and committing it. A cutoff closer
- * to the present than that can delete files that are about to be committed, corrupting the table.
+ * is listed. Do not run orphan file cleanup concurrently with commits that add such files, for
+ * example adding existing files to a table, and set the cutoff at least as far in the past as the
+ * longest a writer may take between writing a file and committing it. A cutoff closer to the
+ * present than that can delete files that are about to be committed, corrupting the table.
  *
  * <p>The default cutoff is computed when the pipeline is constructed. For a pipeline that is
  * constructed long before it runs, such as a template, the default cutoff is further in the past
@@ -163,12 +161,25 @@ import org.joda.time.Instant;
  *
  * <p>The input is processed in the global window, whatever its windowing, so that each table is
  * planned once. The outputs are in the global window.
+ *
+ * <h3>Comparison with Spark</h3>
+ *
+ * <p>This transform matches Iceberg's Spark {@code DeleteOrphanFiles} action, which cleans one
+ * table, with these differences: many tables are processed in one pipeline, each with its own
+ * result; failed tables can be sent to an error handler instead of failing the pipeline; the whole
+ * table location is always listed, as there is no {@code location} or {@code compareToFileList}
+ * option; files are deleted in batches of {@link #withDeleteBatchSize}, and {@link #dryRun} skips
+ * deletion, rather than using a custom delete function; and conflicts are judged more
+ * conservatively. A listed file that any referenced file matches is kept, even if other referenced
+ * files with the same path differ in scheme or authority; equal-scheme and equal-authority mappings
+ * apply whatever the case of the scheme or authority; and mappings that could not make their values
+ * equal are rejected instead of silently leaving the values different.
  */
 @AutoValue
 public abstract class DeleteOrphanFiles
     extends PTransform<PCollection<String>, DeleteOrphanFiles.Output> {
 
-  /** The default age of the files that are deleted, as in Spark. */
+  /** The default age of the files that are deleted. */
   static final long DEFAULT_OLDER_THAN_MILLIS = TimeUnit.DAYS.toMillis(3);
 
   /** Describes a table with conflicts. */
@@ -245,7 +256,7 @@ public abstract class DeleteOrphanFiles
 
   /**
    * Only deletes files last modified before {@code timestamp}. Defaults to three days before the
-   * pipeline is constructed, as in Spark.
+   * pipeline is constructed.
    *
    * <p>Files newer than the cutoff may belong to commits in progress. Set it at least as far in the
    * past as the longest a writer may take between writing a file and committing it: a cutoff closer
@@ -278,14 +289,17 @@ public abstract class DeleteOrphanFiles
 
   /**
    * Schemes to treat as equal, in addition to {@code s3a} and {@code s3n}, which are equal to
-   * {@code s3}. A key may list several schemes separated by commas, as in Spark (for example {@code
-   * "s3a,s3n" -> "s3"}). Replaces any schemes set before.
+   * {@code s3}. A key may list several schemes separated by commas (for example {@code "s3a,s3n" ->
+   * "s3"}). Replaces any schemes set before.
+   *
+   * <p>Schemes are compared ignoring case, so keys and values may be given in any case, and keys
+   * that differ only in case name the same scheme.
    *
    * <p>Each scheme is mapped only once, so every equal scheme must be mapped directly to the same
    * final scheme: a scheme may not be mapped to a scheme that is itself mapped to another one,
    * including through the defaults (for example, {@code "s3" -> "s3a"} would swap {@code s3} and
-   * {@code s3a}; map {@code "s3,s3a,s3n" -> "s3a"} instead). Unlike Spark, such mappings, and other
-   * invalid ones, are rejected rather than silently making the schemes differ.
+   * {@code s3a}; map {@code "s3,s3a,s3n" -> "s3a"} instead). Such mappings, and other invalid ones,
+   * are rejected rather than silently making the schemes differ.
    *
    * @throws IllegalArgumentException if a key or value is null or blank, if a scheme is mapped to
    *     two different values, or if a scheme is mapped to a scheme that is itself mapped to another
@@ -298,7 +312,8 @@ public abstract class DeleteOrphanFiles
 
   /**
    * Authorities to treat as equal, in the same form and with the same rules as {@link
-   * #equalSchemes}, without defaults. Replaces any authorities set before.
+   * #equalSchemes}, without defaults. Replaces any authorities set before. Like schemes,
+   * authorities are compared ignoring case.
    *
    * @throws IllegalArgumentException if a key or value is null or blank, if an authority is mapped
    *     to two different values, or if an authority is mapped to an authority that is itself mapped
@@ -638,7 +653,7 @@ public abstract class DeleteOrphanFiles
 
   /**
    * Fails each table with conflicts, or sends it to the {@link BadRecordRouter}, with a {@link
-   * ValidationException} listing its conflicts, as Spark's action reports them.
+   * ValidationException} listing its conflicts.
    */
   private static class ReportConflictsFn extends DoFn<KV<String, Iterable<String>>, Void> {
     static final TupleTag<Void> NONE = new TupleTag<Void>() {};
