@@ -31,7 +31,7 @@ jobs:
       statuses: read
     # Don't run on forks
     if: github.repository == 'apache/beam'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ubuntu-24.04, small]
     steps:
       - uses: actions/checkout@v7
         with:
