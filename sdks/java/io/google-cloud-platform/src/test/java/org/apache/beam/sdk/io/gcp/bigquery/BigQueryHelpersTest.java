@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import com.google.api.client.util.Data;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
@@ -42,6 +44,7 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.extensions.gcp.util.BackOffAdapter;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.PendingJob;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.PendingJobManager;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.RetryJobId;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
@@ -616,5 +619,79 @@ public class BigQueryHelpersTest {
     String jsonClusteringFields = "[\"column1\", \"column2\", \"column3\"]";
 
     assertEquals(clustering, BigQueryHelpers.clusteringFromJsonFields(jsonClusteringFields));
+  }
+
+  @Test
+  public void testPendingJobRunJobPropagatesInterrupt() throws Exception {
+    // Verify that PendingJob.runJob() re-throws immediately when the thread is interrupted,
+    // rather than swallowing the exception and entering retry logic.
+    AtomicInteger executeCallCount = new AtomicInteger(0);
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    PendingJob pendingJob =
+        new PendingJob(
+            retryId -> {
+              executeCallCount.incrementAndGet();
+              throw new RuntimeException("simulated failure");
+            },
+            retryId -> null, // pollJob - not used in this test
+            retryId -> {
+              lookupCallCount.incrementAndGet();
+              return null;
+            },
+            10,
+            "INTERRUPT_TEST");
+
+    Thread.currentThread().interrupt();
+    try {
+      pendingJob.runJob();
+      fail("Expected RuntimeException to propagate when thread is interrupted");
+    } catch (RuntimeException e) {
+      assertEquals("simulated failure", e.getMessage());
+    }
+
+    // The interrupt flag must still be set after the call.
+    assertTrue(
+        "Thread interrupt flag should be preserved",
+        Thread.currentThread().isInterrupted());
+    // Clear interrupt flag for subsequent tests.
+    Thread.interrupted();
+
+    // executeJob should have been called exactly once.
+    assertEquals(1, executeCallCount.get());
+    // lookupJob should NOT have been called because the interrupt short-circuited retry.
+    assertEquals(0, lookupCallCount.get());
+  }
+
+  @Test
+  public void testGetRetryJobIdPropagatesInterrupt() {
+    // Verify that getRetryJobId() re-throws immediately when the thread is interrupted,
+    // rather than catching the exception and returning a retry result.
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    RetryJobId jobId = new RetryJobId("INTERRUPT_RETRY_TEST", 0);
+
+    Thread.currentThread().interrupt();
+    try {
+      BigQueryHelpers.getRetryJobId(
+          jobId,
+          retryId -> {
+            lookupCallCount.incrementAndGet();
+            throw new RuntimeException("simulated lookup failure");
+          });
+      fail("Expected RuntimeException to propagate when thread is interrupted");
+    } catch (RuntimeException e) {
+      assertEquals("simulated lookup failure", e.getMessage());
+    }
+
+    // The interrupt flag must still be set after the call.
+    assertTrue(
+        "Thread interrupt flag should be preserved",
+        Thread.currentThread().isInterrupted());
+    // Clear interrupt flag for subsequent tests.
+    Thread.interrupted();
+
+    // lookupJob should have been called exactly once; the interrupt prevented retry.
+    assertEquals(1, lookupCallCount.get());
   }
 }

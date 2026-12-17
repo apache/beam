@@ -688,6 +688,9 @@ public class BigQueryHelpers {
     try {
       datasetService.getDataset(table.getProjectId(), table.getDatasetId());
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException) && errorExtractor.itemNotFound((IOException) e)) {
         throw new IllegalArgumentException(
