@@ -371,7 +371,6 @@ describe("processNewPrs gating", function () {
         nowMs: NOW,
         isCommitterFn: async () => false,
         getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-        retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
         hasAutomatedReviewFn: async () => false,
         addPrCommentFn: async () => {},
         requestPrReviewersFn: async (prNum: number) => {
@@ -425,7 +424,6 @@ describe("processNewPrs gating", function () {
     const commonDeps = {
       isCommitterFn: async (u: string) => u === "committer1",
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (prNum: number) => {
@@ -558,7 +556,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, config, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async (_pr: number, body: string) => {
         comments.push(body);
@@ -789,7 +786,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull, config, stateClient, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -831,7 +827,6 @@ describe("processNewPrs gating", function () {
           scenario === "gate3"
             ? { completed: false, succeeded: false }
             : { completed: true, succeeded: true },
-        retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
         hasAutomatedReviewFn: async () => false,
         addPrCommentFn: async () => {},
         removeLabelFn: async (_pr: number, labelName: string) => {
@@ -955,7 +950,6 @@ describe("processNewPrs gating", function () {
       isCommitterFn,
       approvedByFn: async () => ["prior-approver"],
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
@@ -1157,7 +1151,6 @@ describe("processNewPrs gating", function () {
       approvedByFn: async (p: any) =>
         p.number === 417 ? ["non-committer-approver"] : [],
       getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
-      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
       hasAutomatedReviewFn: async () => false,
       addPrCommentFn: async () => {},
       requestPrReviewersFn: async (prNum: number) => {
@@ -1173,8 +1166,8 @@ describe("processNewPrs gating", function () {
     assert.equal((await stateClient.getPrState(417)).needsCommitter, false);
   });
 
-  it("persists cleared queue metadata on deferredRetry and preserves committer-queued bypassGatesForQueue PRs", async function () {
-    // 1. Queued PR hitting deferredRetry persists queuedAt = 0 and commentedAboutQueue = false.
+  it("persists cleared queue metadata on failing checks and preserves committer-queued bypassGatesForQueue PRs", async function () {
+    // 1. Queued PR hitting failing checks persists queuedAt = 0 and commentedAboutQueue = false.
     const stateClient1 = new FakeStateClient({
       419: { queuedAt: NOW - 5000, commentedAboutQueue: true },
     });
@@ -1190,10 +1183,6 @@ describe("processNewPrs gating", function () {
     await processPull(pull419, fakeReviewerConfig, stateClient1, {
       nowMs: NOW,
       getChecksStatusFn: async () => ({ completed: true, succeeded: false }),
-      retryFailedPreCommitRunsFn: async () => ({
-        retriedRunIds: [],
-        deferredRetry: true,
-      }),
       removeLabelFn: async (_pr: number, label: string) => {
         removed1.push(label);
       },
