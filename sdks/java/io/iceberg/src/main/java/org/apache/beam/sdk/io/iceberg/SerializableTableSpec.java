@@ -280,11 +280,16 @@ public abstract class SerializableTableSpec implements Serializable {
         if (local == null) {
           KV<String, @Nullable List<String>> key =
               KV.of(getFileIoJson(), getStorageCredentialJsons());
-          // The FileIO JSON may have secret placeholders (see fromTable). Resolve them before
-          // taking the SHARED_FILE_IOS lock, since fetching a secret can call a secret manager.
-          String resolvedFileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
-          SharedFileIO shared = acquireSharedFileIO(key, resolvedFileIoJson, conf);
-          CLEANER.register(this, () -> release(key, shared));
+          SharedFileIO shared = acquireExistingSharedFileIO(key);
+          if (shared == null) {
+            // The FileIO JSON may have secret placeholders (see fromTable). Resolve them only for
+            // a new FileIO, and before taking the SHARED_FILE_IOS lock, since fetching a secret can
+            // call a secret manager.
+            String resolvedFileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
+            shared = acquireSharedFileIO(key, resolvedFileIoJson, conf);
+          }
+          SharedFileIO acquired = shared;
+          CLEANER.register(this, () -> release(key, acquired));
           cachedFileIO = local = shared.fileIO;
         }
       }
@@ -295,6 +300,22 @@ public abstract class SerializableTableSpec implements Serializable {
     return local;
   }
 
+  /** Returns the shared {@link FileIO} for this key, acquired for this spec, if there is one. */
+  private static @Nullable SharedFileIO acquireExistingSharedFileIO(
+      KV<String, @Nullable List<String>> key) {
+    synchronized (SHARED_FILE_IOS) {
+      SharedFileIO shared = SHARED_FILE_IOS.get(key);
+      if (shared != null) {
+        shared.specs++;
+      }
+      return shared;
+    }
+  }
+
+  /**
+   * Returns the shared {@link FileIO} for this key, acquired for this spec, creating it from {@code
+   * resolvedFileIoJson} if another spec didn't create it in the meantime.
+   */
   private SharedFileIO acquireSharedFileIO(
       KV<String, @Nullable List<String>> key,
       String resolvedFileIoJson,

@@ -395,6 +395,22 @@ public class SerializableTableSpecTest {
       SerializableTableSpec decoded = CoderUtils.clone(SerializableTableSpec.getCoder(), spec);
       assertEquals(secret, decoded.getFileIO(new Configuration()).properties().get("custom.token"));
     }
+    // A spec with different FileIO JSON doesn't share the FileIO, but shares the cached secret.
+    InMemoryFileIO otherFileIO = new InMemoryFileIO();
+    otherFileIO.initialize(
+        ImmutableMap.of(
+            "custom.token",
+            "${type:CountingTestSecret;secret:" + secret + "}",
+            "custom.other",
+            "value"));
+    SerializableTableSpec otherSpec =
+        spec.toBuilder().setFileIoJson(FileIOParser.toJson(otherFileIO)).build();
+    assertEquals(
+        secret,
+        CoderUtils.clone(SerializableTableSpec.getCoder(), otherSpec)
+            .getFileIO(new Configuration())
+            .properties()
+            .get("custom.token"));
     assertEquals(1, TestSecretRegistrar.fetches(secret));
   }
 
