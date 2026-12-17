@@ -997,6 +997,88 @@ describe("userCommand authorization", function () {
     assert.equal(saved.committerAssigned, true);
     assert.equal(saved.needsCommitter, false);
   });
+
+  it("excludes prior committer approver on assign to next reviewer and uses committer wording when queueing", async function () {
+    const NOW = Date.parse("2026-12-10T12:00:00Z");
+    const stateClient = new FakeStateClient({
+      219: {
+        reviewersAssignedForLabels: { Python: "non-committer1" },
+        committerAssigned: true,
+      },
+    });
+    const config = {
+      ...fakeReviewerConfig,
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["non-committer1", "committer-approver", "bob"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const requested: string[][] = [];
+    await processCommand(
+      makePayload(219, "non-committer1"),
+      "non-committer1",
+      "assign to next reviewer",
+      stateClient,
+      config,
+      {
+        nowMs: NOW,
+        isCommitterFn: async (u) => u === "committer-approver",
+        approvedByFn: async () => ["committer-approver"],
+        addPrCommentFn: async () => {},
+        removeRequestedReviewersFn: async () => {},
+        requestPrReviewersFn: async (_pr, reviewers) => {
+          requested.push(reviewers);
+        },
+        nextActionReviewersFn: async () => {},
+      }
+    );
+    // committer-approver already approved so committer requirement is satisfied and they are excluded; picks bob.
+    assert.deepEqual(requested, [["bob"]]);
+
+    // When a committer opts out and all committers are capped, queue comment says "All configured committers".
+    const stateClient2 = new FakeStateClient({
+      220: {
+        reviewersAssignedForLabels: { Python: "committer1" },
+        committerAssigned: true,
+      },
+    });
+    const comments2: string[] = [];
+    await processCommand(
+      makePayload(220, "committer1"),
+      "committer1",
+      "assign to next reviewer",
+      stateClient2,
+      {
+        ...fakeReviewerConfig,
+        getReviewersForLabel: () => [],
+        getFallbackReviewers: () => [],
+        getRateLimitConfig: () => ({
+          maxReviewsPerWindow: 1,
+          windowDays: 10,
+          reviewerOverrides: {},
+        }),
+      },
+      {
+        nowMs: NOW,
+        isCommitterFn: async (u) => u === "committer1",
+        approvedByFn: async () => [],
+        addPrCommentFn: async (_pr, body) => {
+          comments2.push(body);
+        },
+        removeRequestedReviewersFn: async () => {},
+        addLabelsFn: async () => {},
+        removeLabelFn: async () => {},
+      }
+    );
+    assert.equal(comments2.length, 1);
+    assert(comments2[0].includes("All configured committers"));
+  });
 });
 
 export {};

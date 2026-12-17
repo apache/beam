@@ -21,6 +21,7 @@ const { Pr } = require("../shared/pr");
 const {
   clearPendingQueueState,
   handleReadyForReview,
+  handleReviewRequested,
   recordManualReviewRequest,
 } = require("../processPrUpdate");
 
@@ -149,6 +150,64 @@ describe("processPrUpdate queue handling", function () {
     const saved = await stateClient.getPrState(604);
     assert.equal(saved.reviewersAssignedForLabels["Python"], "alice");
     assert.equal(saved.reviewersAssignedAt, NOW);
+  });
+
+  it("handleReadyForReview fails closed and defers when Search API throws a rate-limit error", async function () {
+    const stateClient = new FakeStateClient({});
+    let processPullCalled = false;
+    const pull = {
+      number: 605,
+      draft: false,
+      labels: [{ name: "Python" }],
+      requested_reviewers: [],
+    };
+    const mockClient = {
+      rest: {
+        search: {
+          issuesAndPullRequests: async () => {
+            throw Object.assign(new Error("API rate limit exceeded"), {
+              status: 403,
+            });
+          },
+        },
+      },
+    };
+
+    await handleReadyForReview({}, pull, {}, stateClient, {
+      githubClient: mockClient,
+      processPullFn: async () => {
+        processPullCalled = true;
+      },
+    });
+
+    assert.equal(processPullCalled, false);
+  });
+
+  it("handleReviewRequested does not clear pending-review-queue when requestedReviewer is undefined and no reviewers are assigned", async function () {
+    const stateClient = new FakeStateClient({
+      606: { queuedAt: 123456789, commentedAboutQueue: true },
+    });
+    let cleared = false;
+    let shifted = false;
+    const pull = {
+      number: 606,
+      user: { login: "author1" },
+      labels: [{ name: "Python" }, { name: "pending-review-queue" }],
+      requested_reviewers: [],
+    };
+
+    await handleReviewRequested({}, pull, undefined, {}, stateClient, {
+      clearPendingQueueStateFn: async () => {
+        cleared = true;
+      },
+      setNextActionReviewersFn: async () => {
+        shifted = true;
+      },
+    });
+
+    assert.equal(cleared, false);
+    assert.equal(shifted, false);
+    assert.equal((await stateClient.getPrState(606)).queuedAt, 123456789);
   });
 });
 

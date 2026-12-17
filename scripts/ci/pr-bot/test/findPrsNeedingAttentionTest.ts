@@ -313,6 +313,37 @@ describe("findPrsNeedingAttention", function () {
     assert.equal(saved.commentedAboutQueue, false);
     assert.equal(saved.nextAction, "Author");
   });
+
+  it("skips slow-review flagging when a PR is queued waiting for committer capacity", async function () {
+    const stateClient = new FakeStateClient({
+      506: {
+        reviewersAssignedForLabels: { Python: "non-committer" },
+        committerAssigned: false,
+        needsCommitter: true,
+        queuedAt: NOW - 8 * ONE_DAY_MS,
+      },
+    });
+    let slowReviewChecked = false;
+    const pull = {
+      number: 506,
+      draft: false,
+      user: { login: "author1", type: "User" },
+      labels: [{ name: "Python" }, { name: "Next Action: Reviewers" }],
+      requested_reviewers: [{ login: "non-committer", type: "User" }],
+      created_at: new Date(NOW - 10 * ONE_DAY_MS).toISOString(),
+      updated_at: new Date(NOW - 8 * ONE_DAY_MS).toISOString(),
+    };
+
+    await processPull(pull, makeConfig(), stateClient, stateClient.reviewerAssignments, {
+      nowMs: NOW,
+      isSlowReviewFn: async () => {
+        slowReviewChecked = true;
+        return true;
+      },
+    });
+
+    assert.equal(slowReviewChecked, false);
+  });
 });
 
 export {};

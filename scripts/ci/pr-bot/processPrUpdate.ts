@@ -227,12 +227,20 @@ export async function handleReadyForReview(
   }
 
   const client = deps.githubClient || getGitHubClient();
-  const queuedSearch = (
-    await client.rest.search.issuesAndPullRequests({
-      q: `repo:${REPO_OWNER}/${REPO} is:pr is:open is:unmerged -is:draft label:"${PENDING_REVIEW_QUEUE_LABEL}"`,
-      per_page: 1,
-    })
-  ).data;
+  let queuedSearch: any;
+  try {
+    queuedSearch = (
+      await client.rest.search.issuesAndPullRequests({
+        q: `repo:${REPO_OWNER}/${REPO} is:pr is:open is:unmerged -is:draft label:"${PENDING_REVIEW_QUEUE_LABEL}"`,
+        per_page: 1,
+      })
+    ).data;
+  } catch (err) {
+    console.log(
+      `PR ${pull.number}: unable to check '${PENDING_REVIEW_QUEUE_LABEL}' via Search API (${err}); deferring assignment to prioritized sweep`
+    );
+    return;
+  }
   if (
     (queuedSearch?.total_count || 0) > 0 ||
     (queuedSearch?.items || []).length > 0
@@ -244,6 +252,47 @@ export async function handleReadyForReview(
   }
 
   await runProcessPull(pull, reviewerConfig, stateClient);
+}
+
+export interface ReviewRequestedDeps {
+  clearPendingQueueStateFn?: typeof clearPendingQueueState;
+  setNextActionReviewersFn?: typeof setNextActionReviewers;
+  nowMs?: number;
+}
+
+export async function handleReviewRequested(
+  payload: any,
+  pull: any,
+  requestedReviewer: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  deps: ReviewRequestedDeps = {}
+) {
+  const clearQueue = deps.clearPendingQueueStateFn ?? clearPendingQueueState;
+  const shiftToReviewers =
+    deps.setNextActionReviewersFn ?? setNextActionReviewers;
+  if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
+    console.log(`Ignoring bot reviewer request for ${requestedReviewer.login}`);
+    return;
+  }
+  if (
+    !requestedReviewer?.login &&
+    !(await areReviewersAssigned(pull, stateClient))
+  ) {
+    console.log(
+      `Ignoring review_requested event on PR ${pull.number} with no resolved human reviewer`
+    );
+    return;
+  }
+  await recordManualReviewRequest(
+    pull,
+    requestedReviewer,
+    reviewerConfig,
+    stateClient,
+    deps.nowMs
+  );
+  await clearQueue(pull, stateClient);
+  await shiftToReviewers(payload, pull, stateClient);
 }
 
 export async function recordManualReviewRequest(
@@ -358,20 +407,13 @@ async function processPrUpdate() {
       } else if (action === "review_requested") {
         console.log("Processing review_requested action");
         const requestedReviewer = getRequestedReviewerFromPayload(payload);
-        if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
-          console.log(
-            `Ignoring bot reviewer request for ${requestedReviewer.login}`
-          );
-        } else {
-          await recordManualReviewRequest(
-            pull,
-            requestedReviewer,
-            reviewerConfig,
-            stateClient
-          );
-          await clearPendingQueueState(pull, stateClient);
-          await setNextActionReviewers(payload, pull, stateClient);
-        }
+        await handleReviewRequested(
+          payload,
+          pull,
+          requestedReviewer,
+          reviewerConfig,
+          stateClient
+        );
       } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
         await clearPendingQueueState(pull, stateClient);

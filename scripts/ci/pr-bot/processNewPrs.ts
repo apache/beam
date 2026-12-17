@@ -501,13 +501,15 @@ export async function processPull(
     );
 
   if (hasReviewersAssignedForLabels || hasGithubReviewers) {
-    const queueClearedForAssigned = await clearPendingQueueLabelAndFields(
-      pull,
-      prState,
-      removeLabel
-    );
-    if (queueClearedForAssigned) {
-      await stateClient.writePrState(pull.number, prState);
+    if (!prState.needsCommitter) {
+      const queueClearedForAssigned = await clearPendingQueueLabelAndFields(
+        pull,
+        prState,
+        removeLabel
+      );
+      if (queueClearedForAssigned) {
+        await stateClient.writePrState(pull.number, prState);
+      }
     }
 
     if (prState.committerAssigned) {
@@ -518,6 +520,117 @@ export async function processPull(
     }
 
     const approvers = await getApprovers(pull);
+
+    // If a prior committer escalation was deferred due to capacity or a
+    // committer opted out while another non-committer remains assigned,
+    // assign a committer directly instead of requiring an approver to still
+    // appear in reviewersAssignedForLabels / requested_reviewers.
+    if (prState.needsCommitter) {
+      let anyAssignedCommitter = false;
+      for (const assigned of Object.values(
+        prState.reviewersAssignedForLabels || {}
+      ) as string[]) {
+        if (await isCommitter(assigned)) {
+          anyAssignedCommitter = true;
+          break;
+        }
+      }
+      let anyApproverCommitter = false;
+      for (const approver of approvers || []) {
+        if (await isCommitter(approver)) {
+          anyApproverCommitter = true;
+          break;
+        }
+      }
+      if (
+        (await isCommitter(pull.user.login)) ||
+        anyAssignedCommitter ||
+        anyApproverCommitter ||
+        (await isAnyGithubReviewerCommitter(pull, isCommitter))
+      ) {
+        console.log(
+          "Author or reviewer is committer, not forwarding to another committer"
+        );
+        prState.committerAssigned = true;
+        prState.needsCommitter = false;
+        await clearPendingQueueLabelAndFields(pull, prState, removeLabel);
+        await stateClient.writePrState(pull.number, prState);
+        return;
+      }
+
+      const exclusionList = [
+        pull.user.login,
+        ...(approvers || []),
+        ...(prState.optedOutReviewers || []),
+        ...(Object.values(
+          prState.reviewersAssignedForLabels || {}
+        ) as string[]),
+        ...((pull.requested_reviewers || [])
+          .filter((r: any) => Boolean(r?.login) && !github.isBotUser(r))
+          .map((r: any) => r.login) as string[]),
+      ].filter(Boolean);
+      const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+        pull.labels,
+        exclusionList
+      );
+      const targetLabel =
+        Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+      const candidateReviewers = reviewersForLabels[targetLabel] || [];
+      const fallbackReviewers =
+        reviewerConfig.getFallbackReviewers(exclusionList);
+      let reviewersState = await stateClient.getReviewersForLabelState(
+        targetLabel
+      );
+      const reviewerAssignments = await loadReviewerAssignments(
+        stateClient,
+        deps.reviewerAssignments
+      );
+      const chosenCommitter =
+        await reviewerAssignments.selectCommitterWithCapacity(
+          candidateReviewers,
+          fallbackReviewers,
+          reviewersState.dateOfLastReviewAssignment,
+          rateLimitConfig,
+          isCommitter,
+          nowMs
+        );
+      if (!chosenCommitter) {
+        console.log(
+          `PR ${pull.number}: all candidate committers for ${targetLabel} are at rolling review capacity; keeping committer escalation queued`
+        );
+        if (!prState.queuedAt) {
+          prState.queuedAt = nowMs;
+          await stateClient.writePrState(pull.number, prState);
+        }
+        return;
+      }
+
+      reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
+      prState.reviewersAssignedForLabels[targetLabel] = chosenCommitter;
+      prState.committerAssigned = true;
+      prState.needsCommitter = false;
+      reviewerAssignments.recordAssignment(chosenCommitter, pull.number, nowMs);
+
+      await addPrComment(
+        pull.number,
+        commentStrings.assignCommitter(chosenCommitter)
+      );
+      await requestPrReviewers(pull.number, [chosenCommitter]);
+      await clearPendingQueueLabelAndFields(pull, prState, removeLabel);
+      await nextActionReviewers(pull.number, pull.labels);
+      prState.nextAction = REVIEWERS_ACTION;
+
+      await stateClient.writePrState(pull.number, prState);
+      await stateClient.writeReviewersForLabelState(
+        targetLabel,
+        reviewersState
+      );
+      if (typeof stateClient.writeReviewerAssignmentsState === "function") {
+        await stateClient.writeReviewerAssignmentsState(reviewerAssignments);
+      }
+      return;
+    }
+
     if (!approvers || approvers.length == 0) {
       console.log(
         `Skipping PR ${pull.number} because reviewers are assigned but haven't approved`
@@ -614,6 +727,11 @@ export async function processPull(
           console.log(
             `PR ${pull.number}: all candidate committers for ${labelOfReviewer} are at rolling review capacity; deferring final-approval assignment`
           );
+          prState.needsCommitter = true;
+          if (!prState.queuedAt) {
+            prState.queuedAt = nowMs;
+          }
+          await stateClient.writePrState(pull.number, prState);
           return;
         }
         reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
@@ -632,6 +750,7 @@ export async function processPull(
           commentStrings.assignCommitter(chosenCommitter)
         );
         await requestPrReviewers(pull.number, [chosenCommitter]);
+        await clearPendingQueueLabelAndFields(pull, prState, removeLabel);
         await nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
 
@@ -837,7 +956,8 @@ export async function processPull(
           commentStrings.queuedForReview(
             label,
             rateLimitConfig.maxReviewsPerWindow,
-            rateLimitConfig.windowDays
+            rateLimitConfig.windowDays,
+            Boolean(prState.needsCommitter)
           )
         );
         prState.commentedAboutQueue = true;

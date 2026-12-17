@@ -1063,6 +1063,149 @@ describe("processNewPrs gating", function () {
     assert.equal((await stateClient.getPrState(414)).queuedAt, 0);
     assert.equal((await stateClient.getPrState(415)).queuedAt, 0);
   });
+
+  it("resolves needsCommitter without deadlocking when another non-committer remains in requested_reviewers", async function () {
+    const stateClient = new FakeStateClient({
+      416: {
+        reviewersAssignedForLabels: {},
+        committerAssigned: false,
+        needsCommitter: true,
+        optedOutReviewers: ["committer1"],
+        queuedAt: NOW - 2000,
+      },
+    });
+    const config = {
+      getReviewersForLabels: (_labels: any[], exclude: string[]) => ({
+        Python: ["committer1", "non-committer-a", "non-committer-b", "committer2"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      }),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 2,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const requested: string[][] = [];
+    const comments: string[] = [];
+    const pull = makePull({
+      number: 416,
+      user: { login: "ext-author", type: "User" },
+      requested_reviewers: [{ login: "non-committer-b", type: "User" }],
+    });
+
+    await processPull(pull, config, stateClient, {
+      nowMs: NOW,
+      isCommitterFn: async (u: string) =>
+        u === "committer1" || u === "committer2",
+      approvedByFn: async () => ["non-committer-a"],
+      addPrCommentFn: async (_pr: number, body: string) => {
+        comments.push(body);
+      },
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(requested, [["committer2"]]);
+    assert.equal(comments.length, 1);
+    const saved = await stateClient.getPrState(416);
+    assert.equal(saved.committerAssigned, true);
+    assert.equal(saved.needsCommitter, false);
+    assert.equal(saved.queuedAt, 0);
+  });
+
+  it("preserves Tier 0 FIFO priority for deferred committer escalation ahead of later-queued Tier 0 PRs", async function () {
+    const T1 = NOW;
+    const T2 = NOW + 60_000;
+    const stateClient = new FakeStateClient({
+      417: {
+        reviewersAssignedForLabels: { Python: "non-committer-approver" },
+        committerAssigned: false,
+      },
+      418: {
+        queuedAt: T2,
+        commentedAboutQueue: true,
+      },
+    });
+    // committer1 is at 1/1 cap initially.
+    stateClient.reviewerAssignments.recordAssignment("committer1", 900, T1 - 1000);
+
+    const config = {
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["committer1"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      getReviewersForLabels: (_labels: any[], exclude: string[]) => ({
+        Python: ["committer1"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      }),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const isCommitterFn = async (u: string) =>
+      u === "committer1" || u === "committer-author";
+
+    const approvedPr = makePull({
+      number: 417,
+      user: { login: "ext-author", type: "User" },
+      requested_reviewers: [{ login: "non-committer-approver", type: "User" }],
+    });
+    const laterTier0Pr = makePull({
+      number: 418,
+      user: { login: "committer-author", type: "User" },
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "pending-review-queue" },
+      ],
+    });
+
+    // At T1, approvedPr defers committer escalation and stamps queuedAt = T1, needsCommitter = true.
+    await processPull(approvedPr, config, stateClient, {
+      nowMs: T1,
+      isCommitterFn,
+      approvedByFn: async () => ["non-committer-approver"],
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+    const deferred = await stateClient.getPrState(417);
+    assert.equal(deferred.queuedAt, T1);
+    assert.equal(deferred.needsCommitter, true);
+
+    // Free 1 slot on committer1 -> processOpenPulls must assign PR #417 (queuedAt T1) ahead of PR #418 (queuedAt T2).
+    stateClient.reviewerAssignments.removeAssignment("committer1", 900);
+    const assignedOrder: number[] = [];
+    await processOpenPulls([laterTier0Pr, approvedPr], config, stateClient, {
+      nowMs: T2 + 1000,
+      isCommitterFn,
+      approvedByFn: async (p: any) =>
+        p.number === 417 ? ["non-committer-approver"] : [],
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      retryFailedPreCommitRunsFn: async () => ({ retriedRunIds: [] }),
+      hasAutomatedReviewFn: async () => false,
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (prNum: number) => {
+        assignedOrder.push(prNum);
+      },
+      addLabelsFn: async () => {},
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    });
+
+    assert.deepEqual(assignedOrder, [417]);
+    assert.equal((await stateClient.getPrState(417)).committerAssigned, true);
+    assert.equal((await stateClient.getPrState(417)).needsCommitter, false);
+  });
 });
 
 export {};

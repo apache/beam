@@ -298,7 +298,10 @@ export async function processPull(
     (pull.requested_reviewers || []).some(
       (r: any) => Boolean(r?.login) && !github.isBotUser(r)
     );
-  if (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL) && !hasAssignedReviewer) {
+  if (
+    (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL) && !hasAssignedReviewer) ||
+    (prState.needsCommitter && !prState.committerAssigned && prState.queuedAt > 0)
+  ) {
     console.log(`Skipping PR ${pull.number} - in pending-review-queue`);
     return;
   }
