@@ -27,7 +27,9 @@ from apache_beam.io.restriction_trackers import OffsetRange
 from apache_beam.io.restriction_trackers import OffsetRestrictionTracker
 from apache_beam.io.watermark_estimators import ManualWatermarkEstimator
 from apache_beam.options.pipeline_options import PipelineOptions
+from apache_beam.runners.common import DoFnContext
 from apache_beam.runners.common import DoFnSignature
+from apache_beam.runners.common import OutputHandler
 from apache_beam.runners.common import PerWindowInvoker
 from apache_beam.runners.sdf_utils import SplitResultPrimary
 from apache_beam.runners.sdf_utils import SplitResultResidual
@@ -727,6 +729,69 @@ class PerWindowInvokerSplitTest(unittest.TestCase):
     ],
                      residuals)
     self.assertEqual(stop_index, 2)
+
+  @parameterized.expand([
+      ('stop_at_window_1', 0, 1),
+      ('stop_at_window_2', 1, 2),
+  ])
+  def test_window_observing_early_stop_clears_tracker_before_lock_release(
+      self, _, split_window_index, expected_stop_index):
+    class NoOpOutputHandler(OutputHandler):
+      def handle_process_outputs(
+          self, windowed_input_element, results, watermark_estimator=None):
+        list(results or ())
+
+    class OffsetProvider(TestOffsetRestrictionProvider):
+      def create_tracker(self, restriction):
+        return OffsetRestrictionTracker(restriction)
+
+    test_case = self
+    processed_windows = []
+    observed_after_early_stop = []
+
+    class WindowObservingSdf(DoFn):
+      def process(
+          self,
+          element,
+          w=DoFn.WindowParam,
+          tracker=DoFn.RestrictionParam(OffsetProvider())):
+        processed_windows.append(w)
+        test_case.assertTrue(tracker.try_claim(0))
+        test_case.assertTrue(tracker.try_claim(99))
+        if len(processed_windows) - 1 == split_window_index:
+          split_result = invoker.try_split(0.0)
+          test_case.assertIsNotNone(split_result)
+        yield element
+
+    class InterceptingPerWindowInvoker(PerWindowInvoker):
+      def _should_process_window_for_sdf(
+          self, windowed_value, additional_kwargs, window_index=None):
+        should_process = super()._should_process_window_for_sdf(
+            windowed_value, additional_kwargs, window_index)
+        if not should_process:
+          observed_after_early_stop.append((
+              window_index,
+              self.current_element_progress(),
+              self.try_split(0.0),
+              self.try_split(0.5),
+          ))
+        return should_process
+
+    invoker = InterceptingPerWindowInvoker(
+        NoOpOutputHandler(),
+        DoFnSignature(WindowObservingSdf()),
+        DoFnContext('test'), [], [], {},
+        None,
+        None)
+
+    invoker.invoke_process(
+        self.windowed_value,
+        restriction=self.restriction,
+        watermark_estimator_state=self.watermark_estimator_state)
+
+    self.assertEqual(len(processed_windows), expected_stop_index)
+    self.assertEqual(
+        observed_after_early_stop, [(expected_stop_index, None, None, None)])
 
 
 if __name__ == '__main__':

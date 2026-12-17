@@ -55,6 +55,8 @@ var filteredCases = []struct{ filter, reason string }{
 	{"30ea5a25-dcd8-4cdb-abeb-5332d15ab4b9", "https://github.com/apache/beam/issues/21206: Support encoding position."},
 	{"beam:logical_type:timestamp:v1", "https://github.com/apache/beam/issues/39684: Support timestamp."},
 	{"beam:logical_type:datetime:v1", "https://github.com/apache/beam/issues/39684: Support datetime."},
+	{"beam:logical_type:geometry:v1", "https://github.com/apache/beam/issues/39684: Support geometry."},
+	{"beam:logical_type:geography:v1", "https://github.com/apache/beam/issues/39684: Support geography."},
 }
 
 // Coder is a representation a serialized beam coder.

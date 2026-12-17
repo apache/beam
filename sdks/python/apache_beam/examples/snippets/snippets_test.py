@@ -64,6 +64,7 @@ from apache_beam.transforms.trigger import AfterWatermark
 from apache_beam.transforms.trigger import Repeatedly
 from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import TimestampedValue
+from apache_beam.typehints import schemas
 from apache_beam.utils.windowed_value import WindowedValue
 
 # Protect against environments where apitools library is not available.
@@ -1417,6 +1418,100 @@ class PTransformTest(unittest.TestCase):
     with TestPipeline() as p:
       lengths = p | beam.Create(["a", "ab", "abc"]) | ComputeWordLengths()
       assert_that(lengths, equal_to([1, 2, 3]))
+
+
+class LogicalTypeTest(unittest.TestCase):
+  """Tests for the logical type examples in the programming guide."""
+  def setUp(self):
+    # Registering a logical type changes a process-wide registry, so give each
+    # test its own copy.
+    self._logical_types = schemas.LogicalType._known_logical_types
+    schemas.LogicalType._known_logical_types = self._logical_types.copy()
+
+  def tearDown(self):
+    schemas.LogicalType._known_logical_types = self._logical_types
+
+  def test_timestamp_nanos_logical_type(self):
+    # [START schema_logical_type]
+    import typing
+
+    import numpy as np
+
+    from apache_beam.typehints.schemas import LogicalType
+    from apache_beam.typehints.schemas import NoArgumentLogicalType
+
+    # The underlying schema type used to represent the logical type.
+    class TimestampNanosRepresentation(typing.NamedTuple):
+      seconds: np.int64
+      nanos: np.int32
+
+    # A logical type that uses NumPy's datetime64 as its language type.
+    @LogicalType.register_logical_type
+    class TimestampNanos(NoArgumentLogicalType[np.datetime64,
+                                               TimestampNanosRepresentation]):
+      @classmethod
+      def urn(cls):
+        # A unique identifier for this logical type.
+        return 'example:logical_type:timestamp_nanos:v1'
+
+      @classmethod
+      def language_type(cls):
+        return np.datetime64
+
+      @classmethod
+      def representation_type(cls):
+        return TimestampNanosRepresentation
+
+      # Convert a datetime64 to the underlying representation. Called by Beam
+      # when necessary.
+      def to_representation_type(self, value):
+        nanos_since_epoch = int(value.astype('datetime64[ns]').astype(np.int64))
+        seconds, nanos = divmod(nanos_since_epoch, 10**9)
+        return TimestampNanosRepresentation(seconds, nanos)
+
+      # Convert the underlying representation to a datetime64. Called by Beam
+      # when necessary.
+      def to_language_type(self, value):
+        return np.datetime64(value.seconds * 10**9 + value.nanos, 'ns')
+
+    # [END schema_logical_type]
+
+    # [START schema_logical_type_use]
+    class Event(typing.NamedTuple):
+      name: str
+      # Schema inference uses the TimestampNanos logical type for this field.
+      time: np.datetime64
+
+    # Encode Event elements as schema rows.
+    beam.coders.registry.register_row(Event)
+    # [END schema_logical_type_use]
+
+    schema = schemas.schema_from_element_type(Event)
+    self.assertEqual(
+        schema.fields[1].type.logical_type.urn, TimestampNanos.urn())
+
+    events = [
+        Event('a', np.datetime64('2026-01-02T03:04:05.123456789', 'ns')),
+        Event('b', np.datetime64('1969-12-31T23:59:59.999999999', 'ns')),
+    ]
+    coder = coders.RowCoder(schema)
+    for event in events:
+      self.assertEqual(event, coder.decode(coder.encode(event)))
+
+    def to_event(name, time):
+      return Event(name, np.datetime64(time, 'ns'))
+
+    expected = [('a', '2026-01-02T03:04:05.123456789'),
+                ('b', '1969-12-31T23:59:59.999999999')]
+    with TestPipeline() as p:
+      times = (
+          p
+          | beam.Create(expected)
+          | beam.MapTuple(to_event).with_output_types(Event)
+          # Reshuffle so that the events are encoded with the schema's coder.
+          | beam.Reshuffle()
+          | beam.Map(lambda event: (event.name, str(event.time))))
+      assert_that(times, equal_to(expected))
 
 
 class SlowlyChangingSideInputsTest(unittest.TestCase):

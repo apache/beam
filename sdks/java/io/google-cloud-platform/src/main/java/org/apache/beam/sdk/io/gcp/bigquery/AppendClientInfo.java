@@ -26,7 +26,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
-import com.google.protobuf.Message;
+import com.google.protobuf.UnsafeByteOperations;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -163,11 +163,10 @@ abstract class AppendClientInfo {
 
   public ByteString encodeUnknownFields(TableRow unknown, boolean ignoreUnknownValues)
       throws TableRowToStorageApiProto.SchemaConversionException {
-    Message msg =
+    byte[] encoded =
         Preconditions.checkArgumentNotNull(
-            TableRowToStorageApiProto.messageFromTableRow(
-                getSchemaInformation(),
-                getDescriptorIgnoreRequired(),
+            TableRowProtoEncoder.encode(
+                getCompiledSchemaIgnoreRequired(),
                 unknown,
                 ignoreUnknownValues,
                 true,
@@ -175,7 +174,13 @@ abstract class AppendClientInfo {
                 null,
                 null,
                 TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT));
-    return msg.toByteString();
+    return UnsafeByteOperations.unsafeWrap(encoded);
+  }
+
+  @Memoized
+  CompiledMessageSchema getCompiledSchemaIgnoreRequired() {
+    return CompiledMessageSchema.compile(
+        getJsonTableSchema(), getSchemaInformation(), getDescriptorIgnoreRequired());
   }
 
   @Memoized

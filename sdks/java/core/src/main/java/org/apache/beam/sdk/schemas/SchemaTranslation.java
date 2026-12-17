@@ -55,6 +55,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PythonCallable;
@@ -120,6 +122,8 @@ public class SchemaTranslation {
           .put(Date.IDENTIFIER, Date.class)
           .put(Timestamp.IDENTIFIER, Timestamp.class)
           .put(DateTime.IDENTIFIER, DateTime.class)
+          .put(Geometry.IDENTIFIER, Geometry.class)
+          .put(Geography.IDENTIFIER, Geography.class)
           .put(NullType.IDENTIFIER, NullType.class)
           .build();
 
