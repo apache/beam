@@ -45,7 +45,7 @@ DEFAULT_INPUT_NUMBERS = 500
 # expected counts have arrived, or PUBSUB_TIMEOUT_SECS have passed, so the test
 # ends as soon as the output is complete.
 WAIT_UNTIL_FINISH_DURATION = 60 * 1000  # in milliseconds
-PUBSUB_TIMEOUT_SECS = 25 * 60
+PUBSUB_TIMEOUT_SECS = 10 * 60
 
 
 class StreamingWordCountIT(unittest.TestCase):
