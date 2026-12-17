@@ -746,11 +746,15 @@ describe("processNewPrs gating", function () {
     assert.equal(requested.length, 1);
   });
 
-  it("keeps 20-minute LabelPrs grace period when ready-for-human is the only label", function () {
+  it("keeps 20-minute LabelPrs grace period when only ready-for-human, Next Action, or empty labels are present", function () {
     const recentPull = makePull({
       number: 306,
       created_at: new Date(NOW - 5 * 60000).toISOString(),
-      labels: [{ name: "ready-for-human" }],
+      labels: [
+        { name: "ready-for-human" },
+        { name: "Next Action: Author" },
+        { name: "" },
+      ],
     });
     assert.equal(needsProcessed(recentPull, new Pr({}), NOW), false);
 

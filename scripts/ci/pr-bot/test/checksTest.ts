@@ -612,6 +612,52 @@ describe("checks", function () {
         [`sha-perm-${status}:803`]: 1,
       });
     }
+
+    // Transient 502 on run 1 followed by permanent 422 on run 2 must clear deferredRetry
+    // so processPull persists the exhausted budget and calls notifyChecksFailed.
+    const mixedClient = {
+      rest: {
+        actions: {
+          listWorkflowRunsForRepo: "listWorkflowRunsForRepo",
+          reRunWorkflowFailedJobs: async ({ run_id }: { run_id: number }) => {
+            if (run_id === 821) {
+              throw Object.assign(new Error("HTTP 502"), { status: 502 });
+            }
+            if (run_id === 822) {
+              throw Object.assign(new Error("HTTP 422"), { status: 422 });
+            }
+          },
+        },
+      },
+      paginate: async () => [
+        {
+          id: 821,
+          workflow_id: 1,
+          name: "PreCommit Java",
+          status: "completed",
+          conclusion: "failure",
+        },
+        {
+          id: 822,
+          workflow_id: 2,
+          name: "PreCommit Python",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    };
+    const mixedState: { autoRetriedRuns: { [key: string]: number } } = {
+      autoRetriedRuns: {},
+    };
+    const mixedResult = await retryFailedPreCommitRuns(
+      "apache",
+      "beam",
+      "sha-mixed-502-422",
+      mixedState,
+      mixedClient
+    );
+    assert.deepEqual(mixedResult, { retriedRunIds: [] });
+    assert.deepEqual(mixedState.autoRetriedRuns, { "sha-mixed-502-422:822": 1 });
   });
 });
 
