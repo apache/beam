@@ -112,7 +112,7 @@ jobs:
         working-directory: ./sdks/python
         shell: bash
         run: |
-          tox -c tox.ini exec -e "${TOX_ENV_NAME}" -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
           rm -f counts*
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
