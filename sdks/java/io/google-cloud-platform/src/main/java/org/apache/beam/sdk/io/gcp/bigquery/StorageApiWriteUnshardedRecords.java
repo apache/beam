@@ -338,14 +338,17 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         MultiOutputReceiver o)
         throws Exception {
       writeRecordsDoFnImpl.dynamicDestinations.setSideInputAccessorFromProcessContext(c);
-      org.joda.time.Instant startTimeForLocalRetry = org.joda.time.Instant.now();
-      // TODO: Once the processing-time clock is accessible in @OnWindowExpiration, compute
-      // targetDeadline using the processing-time clock instead of Instant.now() so it matches
-      // Timer.getCurrentRelativeTime() in TestStream.
-      org.joda.time.Instant targetDeadline =
-          (writeRecordsDoFnImpl.autoUpdateSchemaStrictTimeout != null)
-              ? startTimeForLocalRetry.plus(writeRecordsDoFnImpl.autoUpdateSchemaStrictTimeout)
-              : BoundedWindow.TIMESTAMP_MAX_VALUE;
+      org.joda.time.@Nullable Instant startTimeForLocalRetry = null;
+      org.joda.time.Instant targetDeadline = BoundedWindow.TIMESTAMP_MAX_VALUE;
+      org.joda.time.@Nullable Duration strictTimeout =
+          writeRecordsDoFnImpl.autoUpdateSchemaStrictTimeout;
+      if (strictTimeout != null) {
+        startTimeForLocalRetry = org.joda.time.Instant.now();
+        // TODO: Once the processing-time clock is accessible in @OnWindowExpiration, compute
+        // targetDeadline using the processing-time clock instead of Instant.now() so it matches
+        // Timer.getCurrentRelativeTime() in TestStream.
+        targetDeadline = startTimeForLocalRetry.plus(strictTimeout);
+      }
 
       Iterable<KV<DestinationT, StoragePayloadWithDeadline>> mismatchedRows =
           writeRecordsDoFnImpl.processElement(
@@ -402,6 +405,7 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
       ProtoRows protoRows;
       List<org.joda.time.Instant> timestamps;
       List<@Nullable TableRow> failsafeTableRows;
+      final long payloadBytes;
 
       int failureCount;
 
@@ -409,12 +413,14 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
           long offset,
           ProtoRows protoRows,
           List<org.joda.time.Instant> timestamps,
-          List<@Nullable TableRow> failsafeTableRows) {
+          List<@Nullable TableRow> failsafeTableRows,
+          long payloadBytes) {
         this.offset = offset;
         this.protoRows = protoRows;
         this.timestamps = timestamps;
         this.failureCount = 0;
         this.failsafeTableRows = failsafeTableRows;
+        this.payloadBytes = payloadBytes;
       }
     }
 
@@ -449,6 +455,8 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
 
       private final boolean includeCdcColumns;
       private final SchemaChangeDetectorHelper schemaChangeDetectorHelper;
+      private @Nullable RetryManager<AppendRowsResponse, AppendRowsContext> pipelinedRetryManager;
+      private long inFlightBytes = 0L;
 
       public DestinationState(
           DestinationT destination,
@@ -682,8 +690,23 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
       }
 
       void addMessage(StoragePayloadWithDeadline payload) throws Exception {
-        maybeTickleCache();
+        if ((pendingMessages.size() & 4095) == 0) {
+          maybeTickleCache();
+        }
         pendingMessages.add(payload);
+      }
+
+      RetryManager<AppendRowsResponse, AppendRowsContext> getOrCreatePipelinedRetryManager() {
+        if (pipelinedRetryManager == null) {
+          pipelinedRetryManager =
+              new RetryManager<>(
+                  Duration.standardSeconds(1),
+                  Duration.standardSeconds(20),
+                  maxRetries,
+                  BigQuerySinkMetrics.throttledTimeCounter(
+                      BigQuerySinkMetrics.RpcMethod.APPEND_ROWS));
+        }
+        return pipelinedRetryManager;
       }
 
       long flush(
@@ -692,6 +715,23 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
           DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver,
           DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver,
           BiConsumer<DestinationT, StoragePayloadWithDeadline> bufferMismatchedRow)
+          throws Exception {
+        return flush(
+            retryManager,
+            startTimeForLocalRetry,
+            failedRowsReceiver,
+            successfulRowsReceiver,
+            bufferMismatchedRow,
+            false);
+      }
+
+      long flush(
+          RetryManager<AppendRowsResponse, AppendRowsContext> retryManager,
+          org.joda.time.@Nullable Instant startTimeForLocalRetry,
+          DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver,
+          DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver,
+          BiConsumer<DestinationT, StoragePayloadWithDeadline> bufferMismatchedRow,
+          boolean runImmediately)
           throws Exception {
         if (pendingMessages.isEmpty()) {
           return 0;
@@ -800,306 +840,315 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
           offset = this.currentOffset;
           this.currentOffset += rowsToProcess.getProtoRows().getSerializedRowsCount();
         }
+        long payloadBytes = rowsToProcess.getProtoRows().getSerializedSize();
         AppendRowsContext appendRowsContext =
             new AppendRowsContext(
                 offset,
                 rowsToProcess.getProtoRows(),
                 rowsToProcess.getTimestamps(),
-                rowsToProcess.getFailsafeTableRows());
+                rowsToProcess.getFailsafeTableRows(),
+                payloadBytes);
+        if (runImmediately) {
+          this.inFlightBytes += payloadBytes;
+        }
 
-        retryManager.addOperation(
-            c -> {
-              if (c.protoRows.getSerializedRowsCount() == 0) {
-                // This might happen if all rows in a batch failed and were sent to the failed-rows
-                // PCollection.
-                return ApiFutures.immediateFuture(AppendRowsResponse.newBuilder().build());
-              }
-              try {
-                StreamAppendClient writeStream =
-                    Preconditions.checkStateNotNull(
-                        getAppendClientInfo(true, null).getStreamAppendClient());
-                ApiFuture<AppendRowsResponse> response =
-                    writeStream.appendRows(c.offset, c.protoRows);
-                inflightWaitSecondsDistribution.update(writeStream.getInflightWaitSeconds());
-                if (!usingMultiplexing) {
-                  if (writeStream.getInflightWaitSeconds() > 5) {
-                    LOG.warn(
-                        "Storage Api write delay more than {} seconds.",
-                        writeStream.getInflightWaitSeconds());
+        RetryManager.Operation<AppendRowsResponse, AppendRowsContext> op =
+            new RetryManager.Operation<>(
+                c -> {
+                  if (c.protoRows.getSerializedRowsCount() == 0) {
+                    // This might happen if all rows in a batch failed and were sent to the
+                    // failed-rows PCollection.
+                    return ApiFutures.immediateFuture(AppendRowsResponse.newBuilder().build());
                   }
-                }
-                return response;
-              } catch (Exception e) {
-                return ApiFutures.immediateFailedFuture(e);
-              }
-            },
-            contexts -> {
-              AppendRowsContext failedContext =
-                  Preconditions.checkStateNotNull(Iterables.getFirst(contexts, null));
-              BigQuerySinkMetrics.reportFailedRPCMetrics(
-                  failedContext, BigQuerySinkMetrics.RpcMethod.APPEND_ROWS, shortTableUrn);
-              String errorCode =
-                  BigQuerySinkMetrics.throwableToGRPCCodeString(failedContext.getError());
-
-              if (failedContext.getError() != null
-                  && failedContext.getError() instanceof Exceptions.AppendSerializationError) {
-                Exceptions.AppendSerializationError error =
-                    Preconditions.checkStateNotNull(
-                        (Exceptions.AppendSerializationError) failedContext.getError());
-
-                Set<Integer> failedRowIndices = error.getRowIndexToErrorMessage().keySet();
-                for (int failedIndex : failedRowIndices) {
-                  // Convert the message to a TableRow and send it to the failedRows collection.
-                  BigQueryStorageApiInsertError element = null;
-                  org.joda.time.Instant timestamp = failedContext.timestamps.get(failedIndex);
                   try {
-                    TableRow failedRow = failedContext.failsafeTableRows.get(failedIndex);
-                    if (failedRow == null) {
-                      ByteString protoBytes =
-                          failedContext.protoRows.getSerializedRows(failedIndex);
-                      AppendClientInfo aci = Preconditions.checkStateNotNull(this.appendClientInfo);
-                      failedRow = aci.toTableRow(protoBytes, Predicates.alwaysTrue());
+                    StreamAppendClient writeStream =
+                        Preconditions.checkStateNotNull(
+                            getAppendClientInfo(true, null).getStreamAppendClient());
+                    ApiFuture<AppendRowsResponse> response =
+                        writeStream.appendRows(c.offset, c.protoRows);
+                    inflightWaitSecondsDistribution.update(writeStream.getInflightWaitSeconds());
+                    if (!usingMultiplexing) {
+                      if (writeStream.getInflightWaitSeconds() > 5) {
+                        LOG.warn(
+                            "Storage Api write delay more than {} seconds.",
+                            writeStream.getInflightWaitSeconds());
+                      }
                     }
-                    element =
-                        new BigQueryStorageApiInsertError(
-                            failedRow,
-                            error.getRowIndexToErrorMessage().get(failedIndex),
-                            tableDestination.getTableReference());
+                    return response;
                   } catch (Exception e) {
-                    LOG.error(
-                        "Failed to insert row and could not parse the result! Insert error: {}.",
-                        error.getRowIndexToErrorMessage().get(failedIndex),
-                        e);
+                    return ApiFutures.immediateFailedFuture(e);
                   }
-                  // output outside try {} clause to avoid suppress downstream Exception
-                  if (element != null) {
-                    failedRowsReceiver.outputWithTimestamp(element, timestamp);
-                  }
-                }
-                int numRowsFailed = failedRowIndices.size();
-                rowsSentToFailedRowsCollection.inc(numRowsFailed);
-                BigQuerySinkMetrics.appendRowsRowStatusCounter(
-                        BigQuerySinkMetrics.RowStatus.FAILED, errorCode, shortTableUrn)
-                    .inc(numRowsFailed);
+                },
+                contexts -> {
+                  DoFn.OutputReceiver<BigQueryStorageApiInsertError> activeFailedReceiver =
+                      activeFailedRowsReceiver != null
+                          ? activeFailedRowsReceiver
+                          : failedRowsReceiver;
+                  AppendRowsContext failedContext =
+                      Preconditions.checkStateNotNull(Iterables.getFirst(contexts, null));
+                  BigQuerySinkMetrics.reportFailedRPCMetrics(
+                      failedContext, BigQuerySinkMetrics.RpcMethod.APPEND_ROWS, shortTableUrn);
+                  String errorCode =
+                      BigQuerySinkMetrics.throwableToGRPCCodeString(failedContext.getError());
 
-                // Remove the failed row from the payload, so we retry the batch without the failed
-                // rows.
-                ProtoRows.Builder retryRows = ProtoRows.newBuilder();
-                List<org.joda.time.Instant> retryTimestamps = Lists.newArrayList();
-                List<@Nullable TableRow> retryFailsafeTableRows = Lists.newArrayList();
-                for (int i = 0; i < failedContext.protoRows.getSerializedRowsCount(); ++i) {
-                  if (!failedRowIndices.contains(i)) {
-                    ByteString rowBytes = failedContext.protoRows.getSerializedRows(i);
-                    retryRows.addSerializedRows(rowBytes);
-                    retryTimestamps.add(failedContext.timestamps.get(i));
-                    retryFailsafeTableRows.add(failedContext.failsafeTableRows.get(i));
-                  }
-                }
-                failedContext.protoRows = retryRows.build();
-                failedContext.timestamps = retryTimestamps;
-                failedContext.failsafeTableRows = retryFailsafeTableRows;
-                int numRowsRetried = failedContext.protoRows.getSerializedRowsCount();
-                BigQuerySinkMetrics.appendRowsRowStatusCounter(
-                        BigQuerySinkMetrics.RowStatus.RETRIED, errorCode, shortTableUrn)
-                    .inc(numRowsRetried);
+                  if (failedContext.getError() != null
+                      && failedContext.getError() instanceof Exceptions.AppendSerializationError) {
+                    Exceptions.AppendSerializationError error =
+                        Preconditions.checkStateNotNull(
+                            (Exceptions.AppendSerializationError) failedContext.getError());
 
-                if (!this.useDefaultStream) {
-                  // Since we removed rows, we need to update the insert offsets for all remaining
-                  // rows.
-                  long newOffset = failedContext.offset;
-                  for (AppendRowsContext context : contexts) {
-                    context.offset = newOffset;
-                    newOffset += context.protoRows.getSerializedRowsCount();
-                  }
-                  this.currentOffset = newOffset;
-                }
-                return RetryType.RETRY_ALL_OPERATIONS;
-              }
-
-              LOG.warn(
-                  "Append to stream {} by client #{} failed with error, operations will be retried.\n{}",
-                  streamName,
-                  clientNumber,
-                  retrieveErrorDetails(contexts));
-              failedContext.failureCount += 1;
-
-              boolean quotaError = false;
-              Throwable error = failedContext.getError();
-              Status.Code statusCode = Status.Code.OK;
-              if (error != null) {
-                statusCode = Status.fromThrowable(error).getCode();
-                quotaError = statusCode.equals(Status.Code.RESOURCE_EXHAUSTED);
-              }
-
-              // Schema mismatched exceptions can happen if the table was recently updated. Since
-              // vortex caches schemas
-              // we might see the new schema before vortex does. In this case, we simply need to
-              // retry.
-              // Note: ConnectionWorker in google-cloud-bigquerystorage already converts the gRPC
-              // error via Exceptions.toStorageException(), which strips the gRPC Status trailers.
-              // Calling Exceptions.toStorageException() a second time on a StorageException returns
-              // null, so we must check instanceof Exceptions.StorageException first.
-              Exceptions.@Nullable StorageException storageException = null;
-              if (error instanceof Exceptions.StorageException) {
-                storageException = (Exceptions.StorageException) error;
-              } else if (error != null) {
-                Optional<Throwable> handledCause =
-                    Throwables.getCausalChain(error).stream()
-                        .filter(cause -> cause instanceof Exceptions.StorageException)
-                        .findAny();
-                if (handledCause.isPresent()) {
-                  storageException = (Exceptions.StorageException) handledCause.get();
-                } else {
-                  storageException = Exceptions.toStorageException(error);
-                }
-              }
-              boolean schemaMismatchError =
-                  (storageException instanceof Exceptions.SchemaMismatchedException);
-              if (!schemaMismatchError && error != null) {
-                // There's no special error code for missing required fields, and that can also
-                // happen due to vortex
-                // being delayed at seeing a new schema. We're forced to parse the description to
-                // determine that this
-                // has happened.
-                Status status = Status.fromThrowable(error);
-                if (status.getCode() == Status.Code.INVALID_ARGUMENT) {
-                  String description = status.getDescription();
-                  schemaMismatchError =
-                      description != null
-                          && (description.contains("incompatible fields")
-                              || description.contains(
-                                  "Input schema has more fields than BigQuery schema"));
-                }
-              }
-              if (schemaMismatchError) {
-                LOG.info(
-                    "Vortex failed stream open due to incompatible fields. This is likely because the Bigtable "
-                        + "schema was recently updated and Vortex hasn't noticed yet, so retrying. error {}",
-                    Preconditions.checkStateNotNull(error).toString());
-              }
-
-              int allowedRetry;
-
-              if (!quotaError) {
-                // This forces us to close and reopen all gRPC connections to Storage API on error,
-                // which empirically fixes random stuckness issues.
-                invalidateAppendClient(true);
-                allowedRetry = schemaMismatchError ? 35 : 5;
-              } else {
-                allowedRetry = 35;
-              }
-
-              // Maximum number of times we retry before we fail the work item.
-              if (failedContext.failureCount > allowedRetry) {
-                String errorMessage =
-                    String.format(
-                        "More than %d attempts to call AppendRows failed. Last encountered error: %s",
-                        allowedRetry, error != null ? error.toString() : "unknown");
-                if (statusCode == Status.Code.PERMISSION_DENIED
-                    || statusCode == Status.Code.NOT_FOUND) {
-                  errorMessage +=
-                      ". Please check if the destination table exists and if the service account has the "
-                          + "bigquery.tables.updateData permission.";
-                }
-                throw new RuntimeException(errorMessage, error);
-              }
-
-              // The following errors are known to be persistent, so always fail the work item in
-              // this case.
-              boolean isOffsetError =
-                  storageException instanceof Exceptions.OffsetOutOfRange
-                      || storageException instanceof Exceptions.OffsetAlreadyExists;
-              if (isOffsetError
-                  || statusCode == Status.Code.OUT_OF_RANGE
-                  || statusCode == Status.Code.ALREADY_EXISTS) {
-                if (isOffsetError && !this.useDefaultStream && failedContext.offset >= 0) {
-                  throw new RuntimeException(
-                      String.format(
-                          "Append to stream %s failed with invalid offset of %d. Error: %s",
-                          this.streamName,
-                          failedContext.offset,
-                          error != null ? error.toString() : "unknown"),
-                      error);
-                }
-                throw new RuntimeException(
-                    String.format(
-                        "Append to stream %s failed with Status Code %s. Error: %s",
-                        this.streamName, statusCode, error != null ? error.toString() : "unknown"),
-                    error);
-              }
-
-              boolean streamWriterClosed = error instanceof Exceptions.StreamWriterClosedException;
-              boolean hasPersistentErrors =
-                  failedContext.getError() instanceof Exceptions.StreamFinalizedException
-                      || statusCode.equals(Status.Code.INVALID_ARGUMENT)
-                      || (!this.useDefaultStream && statusCode.equals(Status.Code.NOT_FOUND))
-                      || (statusCode.equals(Status.Code.FAILED_PRECONDITION)
-                          && !streamWriterClosed);
-              hasPersistentErrors = hasPersistentErrors && !schemaMismatchError;
-              if (hasPersistentErrors) {
-                throw new RuntimeException(
-                    String.format(
-                        "Append to stream %s failed with Status Code %s. The stream may not exist.",
-                        this.streamName, statusCode),
-                    error);
-              }
-              // TODO: Only do this on explicit NOT_FOUND errors once BigQuery reliably produces
-              // them.
-              try {
-                tryCreateTable.call();
-              } catch (Exception e) {
-                throw new RuntimeException(e);
-              }
-
-              int numRowsRetried = failedContext.protoRows.getSerializedRowsCount();
-              BigQuerySinkMetrics.appendRowsRowStatusCounter(
-                      BigQuerySinkMetrics.RowStatus.RETRIED, errorCode, shortTableUrn)
-                  .inc(numRowsRetried);
-
-              appendFailures.inc();
-              return RetryType.RETRY_ALL_OPERATIONS;
-            },
-            c -> {
-              int numRecordsAppended = c.protoRows.getSerializedRowsCount();
-              recordsAppended.inc(numRecordsAppended);
-              BigQuerySinkMetrics.appendRowsRowStatusCounter(
-                      BigQuerySinkMetrics.RowStatus.SUCCESSFUL,
-                      BigQuerySinkMetrics.OK,
-                      shortTableUrn)
-                  .inc(numRecordsAppended);
-
-              BigQuerySinkMetrics.reportSuccessfulRpcMetrics(
-                  c, BigQuerySinkMetrics.RpcMethod.APPEND_ROWS, shortTableUrn);
-
-              if (successfulRowsReceiver != null) {
-                Descriptor descriptor = null;
-                try {
-                  descriptor =
-                      Preconditions.checkStateNotNull(appendClientInfo).getWrappedDescriptor();
-                } catch (DescriptorValidationException e) {
-                  LOG.warn(
-                      "Failure getting proto descriptor. Successful output will not be produced.",
-                      e);
-                }
-                if (descriptor != null) {
-                  for (int i = 0; i < c.protoRows.getSerializedRowsCount(); ++i) {
-                    ByteString rowBytes = c.protoRows.getSerializedRowsList().get(i);
-                    TableRow row;
-                    try {
-                      row =
-                          Preconditions.checkStateNotNull(appendClientInfo)
-                              .toTableRow(rowBytes, successfulRowsPredicate);
-                    } catch (Exception e) {
-                      LOG.warn("Failure parsing TableRow", e);
-                      continue;
+                    Set<Integer> failedRowIndices = error.getRowIndexToErrorMessage().keySet();
+                    for (int failedIndex : failedRowIndices) {
+                      // Convert the message to a TableRow and send it to the failedRows collection.
+                      BigQueryStorageApiInsertError element = null;
+                      org.joda.time.Instant timestamp = failedContext.timestamps.get(failedIndex);
+                      try {
+                        TableRow failedRow = failedContext.failsafeTableRows.get(failedIndex);
+                        if (failedRow == null) {
+                          ByteString protoBytes =
+                              failedContext.protoRows.getSerializedRows(failedIndex);
+                          AppendClientInfo aci =
+                              Preconditions.checkStateNotNull(this.appendClientInfo);
+                          failedRow = aci.toTableRow(protoBytes, Predicates.alwaysTrue());
+                        }
+                        element =
+                            new BigQueryStorageApiInsertError(
+                                failedRow,
+                                error.getRowIndexToErrorMessage().get(failedIndex),
+                                tableDestination.getTableReference());
+                      } catch (Exception e) {
+                        LOG.error(
+                            "Failed to insert row and could not parse the result! Insert error: {}.",
+                            error.getRowIndexToErrorMessage().get(failedIndex),
+                            e);
+                      }
+                      // output outside try {} clause to avoid suppress downstream Exception
+                      if (element != null) {
+                        activeFailedReceiver.outputWithTimestamp(element, timestamp);
+                      }
                     }
-                    org.joda.time.Instant timestamp = c.timestamps.get(i);
-                    successfulRowsReceiver.outputWithTimestamp(row, timestamp);
+                    int numRowsFailed = failedRowIndices.size();
+                    rowsSentToFailedRowsCollection.inc(numRowsFailed);
+                    BigQuerySinkMetrics.appendRowsRowStatusCounter(
+                            BigQuerySinkMetrics.RowStatus.FAILED, errorCode, shortTableUrn)
+                        .inc(numRowsFailed);
+
+                    // Remove the failed row from the payload, so we retry the batch without the
+                    // failed rows.
+                    ProtoRows.Builder retryRows = ProtoRows.newBuilder();
+                    List<org.joda.time.Instant> retryTimestamps = Lists.newArrayList();
+                    List<@Nullable TableRow> retryFailsafeTableRows = Lists.newArrayList();
+                    for (int i = 0; i < failedContext.protoRows.getSerializedRowsCount(); ++i) {
+                      if (!failedRowIndices.contains(i)) {
+                        ByteString rowBytes = failedContext.protoRows.getSerializedRows(i);
+                        retryRows.addSerializedRows(rowBytes);
+                        retryTimestamps.add(failedContext.timestamps.get(i));
+                        retryFailsafeTableRows.add(failedContext.failsafeTableRows.get(i));
+                      }
+                    }
+                    failedContext.protoRows = retryRows.build();
+                    failedContext.timestamps = retryTimestamps;
+                    failedContext.failsafeTableRows = retryFailsafeTableRows;
+                    int numRowsRetried = failedContext.protoRows.getSerializedRowsCount();
+                    BigQuerySinkMetrics.appendRowsRowStatusCounter(
+                            BigQuerySinkMetrics.RowStatus.RETRIED, errorCode, shortTableUrn)
+                        .inc(numRowsRetried);
+
+                    if (!this.useDefaultStream) {
+                      // Since we removed rows, we need to update the insert offsets for all
+                      // remaining rows.
+                      long newOffset = failedContext.offset;
+                      for (AppendRowsContext context : contexts) {
+                        context.offset = newOffset;
+                        newOffset += context.protoRows.getSerializedRowsCount();
+                      }
+                      this.currentOffset = newOffset;
+                    }
+                    return RetryType.RETRY_ALL_OPERATIONS;
                   }
-                }
-              }
-            },
-            appendRowsContext);
+
+                  LOG.warn(
+                      "Append to stream {} by client #{} failed with error, operations will be retried.\n{}",
+                      streamName,
+                      clientNumber,
+                      retrieveErrorDetails(contexts));
+                  failedContext.failureCount += 1;
+
+                  boolean quotaError = false;
+                  Throwable error = failedContext.getError();
+                  Status.Code statusCode = Status.Code.OK;
+                  if (error != null) {
+                    statusCode = Status.fromThrowable(error).getCode();
+                    quotaError = statusCode.equals(Status.Code.RESOURCE_EXHAUSTED);
+                  }
+
+                  // Schema mismatched exceptions can happen if the table was recently updated.
+                  // Since vortex caches schemas we might see the new schema before vortex does.
+                  Exceptions.@Nullable StorageException storageException = null;
+                  if (error instanceof Exceptions.StorageException) {
+                    storageException = (Exceptions.StorageException) error;
+                  } else if (error != null) {
+                    Optional<Throwable> handledCause =
+                        Throwables.getCausalChain(error).stream()
+                            .filter(cause -> cause instanceof Exceptions.StorageException)
+                            .findAny();
+                    if (handledCause.isPresent()) {
+                      storageException = (Exceptions.StorageException) handledCause.get();
+                    } else {
+                      storageException = Exceptions.toStorageException(error);
+                    }
+                  }
+                  boolean schemaMismatchError =
+                      (storageException instanceof Exceptions.SchemaMismatchedException);
+                  if (!schemaMismatchError && error != null) {
+                    Status status = Status.fromThrowable(error);
+                    if (status.getCode() == Status.Code.INVALID_ARGUMENT) {
+                      String description = status.getDescription();
+                      schemaMismatchError =
+                          description != null
+                              && (description.contains("incompatible fields")
+                                  || description.contains(
+                                      "Input schema has more fields than BigQuery schema"));
+                    }
+                  }
+                  if (schemaMismatchError) {
+                    LOG.info(
+                        "Vortex failed stream open due to incompatible fields. This is likely because the Bigtable "
+                            + "schema was recently updated and Vortex hasn't noticed yet, so retrying. error {}",
+                        Preconditions.checkStateNotNull(error).toString());
+                  }
+
+                  int allowedRetry;
+
+                  if (!quotaError) {
+                    invalidateAppendClient(true);
+                    allowedRetry = schemaMismatchError ? 35 : 5;
+                  } else {
+                    allowedRetry = 35;
+                  }
+
+                  if (failedContext.failureCount > allowedRetry) {
+                    String errorMessage =
+                        String.format(
+                            "More than %d attempts to call AppendRows failed. Last encountered error: %s",
+                            allowedRetry, error != null ? error.toString() : "unknown");
+                    if (statusCode == Status.Code.PERMISSION_DENIED
+                        || statusCode == Status.Code.NOT_FOUND) {
+                      errorMessage +=
+                          ". Please check if the destination table exists and if the service account has the "
+                              + "bigquery.tables.updateData permission.";
+                    }
+                    throw new RuntimeException(errorMessage, error);
+                  }
+
+                  boolean isOffsetError =
+                      storageException instanceof Exceptions.OffsetOutOfRange
+                          || storageException instanceof Exceptions.OffsetAlreadyExists;
+                  if (isOffsetError
+                      || statusCode == Status.Code.OUT_OF_RANGE
+                      || statusCode == Status.Code.ALREADY_EXISTS) {
+                    if (isOffsetError && !this.useDefaultStream && failedContext.offset >= 0) {
+                      throw new RuntimeException(
+                          String.format(
+                              "Append to stream %s failed with invalid offset of %d. Error: %s",
+                              this.streamName,
+                              failedContext.offset,
+                              error != null ? error.toString() : "unknown"),
+                          error);
+                    }
+                    throw new RuntimeException(
+                        String.format(
+                            "Append to stream %s failed with Status Code %s. Error: %s",
+                            this.streamName,
+                            statusCode,
+                            error != null ? error.toString() : "unknown"),
+                        error);
+                  }
+
+                  boolean streamWriterClosed =
+                      error instanceof Exceptions.StreamWriterClosedException;
+                  boolean hasPersistentErrors =
+                      failedContext.getError() instanceof Exceptions.StreamFinalizedException
+                          || statusCode.equals(Status.Code.INVALID_ARGUMENT)
+                          || (!this.useDefaultStream && statusCode.equals(Status.Code.NOT_FOUND))
+                          || (statusCode.equals(Status.Code.FAILED_PRECONDITION)
+                              && !streamWriterClosed);
+                  hasPersistentErrors = hasPersistentErrors && !schemaMismatchError;
+                  if (hasPersistentErrors) {
+                    throw new RuntimeException(
+                        String.format(
+                            "Append to stream %s failed with Status Code %s. The stream may not exist.",
+                            this.streamName, statusCode),
+                        error);
+                  }
+                  try {
+                    tryCreateTable.call();
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+
+                  int numRowsRetried = failedContext.protoRows.getSerializedRowsCount();
+                  BigQuerySinkMetrics.appendRowsRowStatusCounter(
+                          BigQuerySinkMetrics.RowStatus.RETRIED, errorCode, shortTableUrn)
+                      .inc(numRowsRetried);
+
+                  appendFailures.inc();
+                  return RetryType.RETRY_ALL_OPERATIONS;
+                },
+                c -> {
+                  if (runImmediately) {
+                    this.inFlightBytes = Math.max(0L, this.inFlightBytes - c.payloadBytes);
+                  }
+                  int numRecordsAppended = c.protoRows.getSerializedRowsCount();
+                  recordsAppended.inc(numRecordsAppended);
+                  BigQuerySinkMetrics.appendRowsRowStatusCounter(
+                          BigQuerySinkMetrics.RowStatus.SUCCESSFUL,
+                          BigQuerySinkMetrics.OK,
+                          shortTableUrn)
+                      .inc(numRecordsAppended);
+
+                  BigQuerySinkMetrics.reportSuccessfulRpcMetrics(
+                      c, BigQuerySinkMetrics.RpcMethod.APPEND_ROWS, shortTableUrn);
+
+                  DoFn.@Nullable OutputReceiver<TableRow> activeSuccessReceiver =
+                      activeSuccessfulRowsReceiver != null
+                          ? activeSuccessfulRowsReceiver
+                          : successfulRowsReceiver;
+                  if (activeSuccessReceiver != null) {
+                    Descriptor descriptor = null;
+                    try {
+                      descriptor =
+                          Preconditions.checkStateNotNull(appendClientInfo).getWrappedDescriptor();
+                    } catch (DescriptorValidationException e) {
+                      LOG.warn(
+                          "Failure getting proto descriptor. Successful output will not be produced.",
+                          e);
+                    }
+                    if (descriptor != null) {
+                      for (int i = 0; i < c.protoRows.getSerializedRowsCount(); ++i) {
+                        ByteString rowBytes = c.protoRows.getSerializedRowsList().get(i);
+                        TableRow row;
+                        try {
+                          row =
+                              Preconditions.checkStateNotNull(appendClientInfo)
+                                  .toTableRow(rowBytes, successfulRowsPredicate);
+                        } catch (Exception e) {
+                          LOG.warn("Failure parsing TableRow", e);
+                          continue;
+                        }
+                        org.joda.time.Instant timestamp = c.timestamps.get(i);
+                        activeSuccessReceiver.outputWithTimestamp(row, timestamp);
+                      }
+                    }
+                  }
+                },
+                r -> true,
+                appendRowsContext);
+        if (runImmediately) {
+          retryManager.addAndRunOperation(op);
+        } else {
+          retryManager.addOperation(op);
+        }
         maybeTickleCache();
         return rowsToProcess.getProtoRows().getSerializedRowsCount();
       }
@@ -1172,7 +1221,15 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
       }
     }
 
+    private static final int MAX_IN_FLIGHT_FLUSHES = 8;
+    private static final long MAX_IN_FLIGHT_BYTES = 16L * 1024L * 1024L;
+
     @Nullable Map<DestinationT, DestinationState> destinations = Maps.newHashMap();
+    private transient @Nullable DestinationT lastDestination;
+    private transient @Nullable DestinationState lastDestinationState;
+    private transient DoFn.@Nullable OutputReceiver<BigQueryStorageApiInsertError>
+        activeFailedRowsReceiver;
+    private transient DoFn.@Nullable OutputReceiver<TableRow> activeSuccessfulRowsReceiver;
     final TwoLevelMessageConverterCache<DestinationT, ElementT> messageConverters;
     private transient @Nullable DatasetService maybeDatasetService;
     private transient @Nullable WriteStreamService maybeWriteStreamService;
@@ -1241,6 +1298,10 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
               && numPendingRecords > 0);
     }
 
+    private boolean canPipelineFlushes() {
+      return !autoUpdateSchema && mismatchedRowsTag == null && successfulRowsTag == null;
+    }
+
     Iterable<KV<DestinationT, StoragePayloadWithDeadline>> flushIfNecessary(
         DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver,
         DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver,
@@ -1249,12 +1310,71 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         throws Exception {
       if (shouldFlush(recordBytes)) {
         forcedFlushes.inc();
-        // Too much memory being used. Flush the state and wait for it to drain out.
-        // TODO(reuvenlax): Consider waiting for memory usage to drop instead of waiting for all the
-        // appends to finish.
+        if (canPipelineFlushes()) {
+          flushAsyncPipelined(failedRowsReceiver, successfulRowsReceiver, startTimeForLocalRetry);
+          return Collections.emptyList();
+        }
+        // Fallback synchronous flush when autoUpdateSchema / mismatchedRowsTag is active.
         return flushAll(failedRowsReceiver, successfulRowsReceiver, startTimeForLocalRetry);
       }
       return Collections.emptyList();
+    }
+
+    private void flushAsyncPipelined(
+        DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver,
+        DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver,
+        org.joda.time.@Nullable Instant startTimeForLocalRetry)
+        throws Exception {
+      this.activeFailedRowsReceiver = failedRowsReceiver;
+      this.activeSuccessfulRowsReceiver = successfulRowsReceiver;
+      try {
+        Map<DestinationT, DestinationState> destMap = Preconditions.checkStateNotNull(destinations);
+        for (DestinationState destinationState : destMap.values()) {
+          if (destinationState.pipelinedRetryManager != null) {
+            destinationState.pipelinedRetryManager.drainCompleted();
+          }
+          if (!destinationState.pendingMessages.isEmpty()) {
+            RetryManager<AppendRowsResponse, AppendRowsContext> rm =
+                destinationState.getOrCreatePipelinedRetryManager();
+            destinationState.flush(
+                rm,
+                startTimeForLocalRetry,
+                failedRowsReceiver,
+                successfulRowsReceiver,
+                (d, m) -> {},
+                true);
+          }
+        }
+        numPendingRecords = 0;
+        numPendingRecordBytes = 0;
+
+        // Enforce bounded concurrency and memory across in-flight async AppendRows RPCs.
+        while (true) {
+          int totalOps = 0;
+          long totalBytes = 0L;
+          @Nullable DestinationState heaviest = null;
+          int heaviestOps = 0;
+          for (DestinationState ds : destMap.values()) {
+            if (ds.pipelinedRetryManager != null) {
+              int ops = ds.pipelinedRetryManager.getRemainingOperationCount();
+              totalOps += ops;
+              totalBytes += ds.inFlightBytes;
+              if (ops > heaviestOps) {
+                heaviestOps = ops;
+                heaviest = ds;
+              }
+            }
+          }
+          if (heaviest == null
+              || (totalOps < MAX_IN_FLIGHT_FLUSHES && totalBytes < MAX_IN_FLIGHT_BYTES)) {
+            break;
+          }
+          Preconditions.checkStateNotNull(heaviest.pipelinedRetryManager).awaitHead();
+        }
+      } finally {
+        this.activeFailedRowsReceiver = null;
+        this.activeSuccessfulRowsReceiver = null;
+      }
     }
 
     Iterable<KV<DestinationT, StoragePayloadWithDeadline>> flushAll(
@@ -1262,45 +1382,78 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver,
         org.joda.time.@Nullable Instant startTimeForLocalRetry)
         throws Exception {
-      List<KV<DestinationT, StoragePayloadWithDeadline>> mismatchedRows = Lists.newArrayList();
-      List<RetryManager<AppendRowsResponse, AppendRowsContext>> retryManagers =
-          Lists.newArrayListWithCapacity(Preconditions.checkStateNotNull(destinations).size());
-      long numRowsWritten = 0;
-      for (DestinationState destinationState :
-          Preconditions.checkStateNotNull(destinations).values()) {
-        RetryManager<AppendRowsResponse, AppendRowsContext> retryManager =
-            new RetryManager<>(
-                Duration.standardSeconds(1),
-                Duration.standardSeconds(20),
-                maxRetries,
-                BigQuerySinkMetrics.throttledTimeCounter(
-                    BigQuerySinkMetrics.RpcMethod.APPEND_ROWS));
-        retryManagers.add(retryManager);
-        numRowsWritten +=
-            destinationState.flush(
-                retryManager,
-                startTimeForLocalRetry,
-                failedRowsReceiver,
-                successfulRowsReceiver,
-                (d, m) -> mismatchedRows.add(KV.of(d, m)));
-        retryManager.run(false);
-      }
-      if (numRowsWritten > 0) {
-        // TODO(reuvenlax): Can we await in parallel instead? Failure retries aren't triggered until
-        // await is called, so
-        // this approach means that if one call fais, it has to wait for all prior calls to complete
-        // before a retry happens.
-        for (RetryManager<AppendRowsResponse, AppendRowsContext> retryManager : retryManagers) {
-          retryManager.await();
+      this.activeFailedRowsReceiver = failedRowsReceiver;
+      this.activeSuccessfulRowsReceiver = successfulRowsReceiver;
+      try {
+        Map<DestinationT, DestinationState> destMap = Preconditions.checkStateNotNull(destinations);
+        if (canPipelineFlushes()) {
+          for (DestinationState destinationState : destMap.values()) {
+            if (destinationState.pipelinedRetryManager != null) {
+              destinationState.pipelinedRetryManager.drainCompleted();
+            }
+            if (!destinationState.pendingMessages.isEmpty()) {
+              RetryManager<AppendRowsResponse, AppendRowsContext> rm =
+                  destinationState.getOrCreatePipelinedRetryManager();
+              destinationState.flush(
+                  rm,
+                  startTimeForLocalRetry,
+                  failedRowsReceiver,
+                  successfulRowsReceiver,
+                  (d, m) -> {},
+                  true);
+            }
+          }
+          for (DestinationState destinationState : destMap.values()) {
+            if (destinationState.pipelinedRetryManager != null) {
+              destinationState.pipelinedRetryManager.await();
+              destinationState.inFlightBytes = 0L;
+            }
+          }
+          for (DestinationState destinationState : destMap.values()) {
+            destinationState.postFlush();
+          }
+          numPendingRecords = 0;
+          numPendingRecordBytes = 0;
+          return Collections.emptyList();
         }
+
+        List<KV<DestinationT, StoragePayloadWithDeadline>> mismatchedRows = Lists.newArrayList();
+        List<RetryManager<AppendRowsResponse, AppendRowsContext>> retryManagers =
+            Lists.newArrayListWithCapacity(destMap.size());
+        long numRowsWritten = 0;
+        for (DestinationState destinationState : destMap.values()) {
+          RetryManager<AppendRowsResponse, AppendRowsContext> retryManager =
+              new RetryManager<>(
+                  Duration.standardSeconds(1),
+                  Duration.standardSeconds(20),
+                  maxRetries,
+                  BigQuerySinkMetrics.throttledTimeCounter(
+                      BigQuerySinkMetrics.RpcMethod.APPEND_ROWS));
+          retryManagers.add(retryManager);
+          numRowsWritten +=
+              destinationState.flush(
+                  retryManager,
+                  startTimeForLocalRetry,
+                  failedRowsReceiver,
+                  successfulRowsReceiver,
+                  (d, m) -> mismatchedRows.add(KV.of(d, m)));
+          retryManager.run(false);
+        }
+        if (numRowsWritten > 0) {
+          for (RetryManager<AppendRowsResponse, AppendRowsContext> retryManager : retryManagers) {
+            retryManager.await();
+          }
+        }
+        for (DestinationState destinationState : destMap.values()) {
+          destinationState.postFlush();
+        }
+        numPendingRecords = 0;
+        numPendingRecordBytes = 0;
+        return mismatchedRows;
+      } finally {
+        this.activeFailedRowsReceiver = null;
+        this.activeSuccessfulRowsReceiver = null;
       }
-      for (DestinationState destinationState :
-          Preconditions.checkStateNotNull(destinations).values()) {
-        destinationState.postFlush();
-      }
-      numPendingRecords = 0;
-      numPendingRecordBytes = 0;
-      return mismatchedRows;
     }
 
     DatasetService getDatasetService(PipelineOptions pipelineOptions) {
@@ -1321,6 +1474,8 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
 
     public void startBundle() throws IOException {
       destinations = Maps.newHashMap();
+      lastDestination = null;
+      lastDestinationState = null;
       numPendingRecords = 0;
       numPendingRecordBytes = 0;
     }
@@ -1371,6 +1526,11 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         messageConverter =
             messageConverters.get(
                 destination, dynamicDestinations, options, datasetService, writeStreamService);
+        Lineage.getSinks()
+            .add(
+                "bigquery",
+                BigQueryHelpers.dataCatalogSegments(
+                    tableDestination1.getTableReference(), bigQueryOptions));
         return new DestinationState(
             destination,
             tableDestination1,
@@ -1441,35 +1601,41 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         org.joda.time.@Nullable Instant startTimeForLocalRetry,
         DoFn.MultiOutputReceiver o)
         throws Exception {
-      DatasetService initializedDatasetService = getDatasetService(pipelineOptions);
-      WriteStreamService initializedWriteStreamService = getWriteStreamService(pipelineOptions);
-      DestinationState state =
-          Preconditions.checkStateNotNull(destinations)
-              .computeIfAbsent(
-                  element.getKey(),
-                  destination ->
-                      createDestinationState(
-                          pipelineOptions,
-                          destination,
-                          usesCdc,
-                          initializedDatasetService,
-                          initializedWriteStreamService,
-                          pipelineOptions.as(BigQueryOptions.class)));
-      Lineage.getSinks()
-          .add(
-              "bigquery",
-              BigQueryHelpers.dataCatalogSegments(
-                  state.getTableDestination().getTableReference(),
-                  pipelineOptions.as(BigQueryOptions.class)));
-
-      DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver = o.get(failedRowsTag);
-      DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver =
-          (successfulRowsTag != null) ? o.get(successfulRowsTag) : null;
+      DestinationT key = element.getKey();
+      DestinationState state = lastDestinationState;
+      DestinationT cachedDest = lastDestination;
+      if (state == null || cachedDest == null || !(cachedDest == key || cachedDest.equals(key))) {
+        DatasetService initializedDatasetService = getDatasetService(pipelineOptions);
+        WriteStreamService initializedWriteStreamService = getWriteStreamService(pipelineOptions);
+        state =
+            Preconditions.checkStateNotNull(destinations)
+                .computeIfAbsent(
+                    key,
+                    destination ->
+                        createDestinationState(
+                            pipelineOptions,
+                            destination,
+                            usesCdc,
+                            initializedDatasetService,
+                            initializedWriteStreamService,
+                            pipelineOptions.as(BigQueryOptions.class)));
+        lastDestination = key;
+        lastDestinationState = state;
+      }
 
       int recordBytes = element.getValue().getStoragePayload().getPayload().length;
-      Iterable<KV<DestinationT, StoragePayloadWithDeadline>> mismatchedRows =
-          flushIfNecessary(
-              failedRowsReceiver, successfulRowsReceiver, startTimeForLocalRetry, recordBytes);
+      Iterable<KV<DestinationT, StoragePayloadWithDeadline>> mismatchedRows;
+      if (shouldFlush(recordBytes)) {
+        DoFn.OutputReceiver<BigQueryStorageApiInsertError> failedRowsReceiver =
+            o.get(failedRowsTag);
+        DoFn.@Nullable OutputReceiver<TableRow> successfulRowsReceiver =
+            (successfulRowsTag != null) ? o.get(successfulRowsTag) : null;
+        mismatchedRows =
+            flushIfNecessary(
+                failedRowsReceiver, successfulRowsReceiver, startTimeForLocalRetry, recordBytes);
+      } else {
+        mismatchedRows = Collections.emptyList();
+      }
       state.addMessage(element.getValue());
       ++numPendingRecords;
       numPendingRecordBytes += recordBytes;
@@ -1502,12 +1668,16 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
         destinations.values().forEach(DestinationState::teardown);
         destinations.clear();
         this.destinations = null;
+        this.lastDestination = null;
+        this.lastDestinationState = null;
       }
       return mismatchedRows;
     }
 
     public void teardown() {
       destinations = null;
+      lastDestination = null;
+      lastDestinationState = null;
       try {
         if (maybeWriteStreamService != null) {
           maybeWriteStreamService.close();
