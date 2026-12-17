@@ -1,7 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
   "reviewersAssignedForLabels": {
-    "no-matching-label": "tvalentyn"
+    "no-matching-label": "tvalentyn",
+    "python": "tvalentyn"
   },
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
