@@ -213,6 +213,7 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
       throws Exception {
     TableOperations operations;
     TableMetadata before;
+    List<Snapshot> beforeSnapshots;
     org.apache.iceberg.ExpireSnapshots expiration;
     try {
       // Plan from current metadata, on a table instance of our own: the instances in TableCache
@@ -225,6 +226,7 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
       operations = operations(table, tableIdentifier);
       // The metadata objects are immutable, so each captures the table at one point in time.
       before = operations.current();
+      beforeSnapshots = before.snapshots();
       expiration = configure(table, options);
     } catch (RuntimeException e) {
       route(badRecordRouter, output, tableIdentifier, e, FAILED_BEFORE_COMMIT);
@@ -250,7 +252,7 @@ class PlanExpireSnapshotsFn extends DoFn<String, SnapshotDescriptor> {
       for (Snapshot snapshot : after.snapshots()) {
         retainedIds.add(snapshot.snapshotId());
       }
-      for (Snapshot snapshot : before.snapshots()) {
+      for (Snapshot snapshot : beforeSnapshots) {
         if (!retainedIds.contains(snapshot.snapshotId())) {
           expired.add(snapshot);
         }

@@ -636,6 +636,48 @@ public class PlanExpireSnapshotsFnTest {
   }
 
   @Test
+  public void testExpiresWithLazilyLoadedSnapshots() throws Exception {
+    // As with a REST catalog that loads only referenced snapshots, the snapshot list is loaded
+    // from the table's state when it is first read, so it must be read before the commit.
+    String tableId = "default." + FailingCatalog.LAZY_SNAPSHOTS;
+    List<Snapshot> snapshots = appendSnapshots(createTable(FailingCatalog.LAZY_SNAPSHOTS), 3);
+
+    PCollectionTuple planned =
+        pipeline
+            .apply(Create.of(tableId))
+            .apply(
+                ParDo.of(
+                        new PlanExpireSnapshotsFn(
+                            FailingCatalog.config(warehouse.location),
+                            options()
+                                .setExpireOlderThanMillis(Long.MAX_VALUE)
+                                .setRetainLast(1)
+                                .build()))
+                    .withOutputTags(
+                        PlanExpireSnapshotsFn.SNAPSHOTS,
+                        TupleTagList.of(PlanExpireSnapshotsFn.EXPIRED_COUNTS)));
+    planned
+        .get(PlanExpireSnapshotsFn.SNAPSHOTS)
+        .setCoder(SchemaRegistry.createDefault().getSchemaCoder(SnapshotDescriptor.class));
+    planned
+        .get(PlanExpireSnapshotsFn.EXPIRED_COUNTS)
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarLongCoder.of()));
+
+    PAssert.that(planned.get(PlanExpireSnapshotsFn.EXPIRED_COUNTS))
+        .containsInAnyOrder(KV.of(tableId, 2L));
+    PAssert.that(summaries(planned))
+        .containsInAnyOrder(
+            summary(tableId, snapshots.get(0).snapshotId(), false),
+            summary(tableId, snapshots.get(1).snapshotId(), false),
+            summary(tableId, snapshots.get(2).snapshotId(), true));
+    pipeline.run().waitUntilFinish();
+
+    assertEquals(
+        ImmutableList.of(snapshots.get(2).snapshotId()),
+        ids(reload(FailingCatalog.LAZY_SNAPSHOTS).snapshots()));
+  }
+
+  @Test
   public void testCommitFailureFailsWithoutRouter() throws Exception {
     List<Snapshot> snapshots =
         appendSnapshots(
