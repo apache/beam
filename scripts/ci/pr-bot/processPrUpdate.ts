@@ -269,16 +269,13 @@ async function processPrUpdate() {
         } else {
           if (requestedReviewer?.login) {
             let prState = await stateClient.getPrState(pull.number);
-            const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-              pull.labels,
-              [pull.user.login]
-            );
-            const label =
-              Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-            if (
-              !prState.getLabelForReviewer(requestedReviewer.login) &&
-              !prState.reviewersAssignedForLabels[label]
-            ) {
+            if (Object.keys(prState.reviewersAssignedForLabels).length === 0) {
+              const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+                pull.labels,
+                [pull.user.login]
+              );
+              const label =
+                Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
               prState.reviewersAssignedForLabels[label] =
                 requestedReviewer.login;
               await stateClient.writePrState(pull.number, prState);
