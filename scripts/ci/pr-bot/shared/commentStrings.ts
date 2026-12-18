@@ -250,7 +250,7 @@ export function missingAuthorAttestation(): string {
   return (
     `Holding human reviewer assignment until the author review attestation in the PR description is checked:\n\n` +
     `\`- [x] I, the PR author, have personally reviewed every line of this PR.\`\n\n` +
-    `Please edit the PR description to confirm you have reviewed every line of the change — you can copy the line above directly from the PR template (see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). ` +
+    `Please edit the PR description to confirm you have reviewed every line of the change — you can copy the checked line above into your PR description (or check the matching checkbox in the PR template; see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). ` +
     `Once checked, \`pr-bot\` will automatically proceed with reviewer assignment.`
   );
 }

@@ -79,30 +79,34 @@ function isValidReviewPayload(obj) {
   );
 }
 
-async function syncReadyForHumanLabel({
+async function syncReviewLabels({
   github,
   context,
   core,
   prNumber,
-  shouldApply,
-  dryRun,
+  shouldApplyReadyForHuman,
 }) {
-  if (dryRun) {
-    core.info(
-      `[DRY RUN] Would ${shouldApply ? 'add' : 'remove'} label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
-    );
-    return;
-  }
-
-  if (shouldApply) {
+  if (shouldApplyReadyForHuman) {
+    const labels = [REVIEWED_BY_GEMINI_LABEL, READY_FOR_HUMAN_LABEL];
     await github.rest.issues.addLabels({
       owner: context.repo.owner,
       repo: context.repo.repo,
       issue_number: prNumber,
-      labels: [READY_FOR_HUMAN_LABEL],
+      labels,
     });
-    core.info(`Added label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`);
+    core.info(
+      `Added labels \`${REVIEWED_BY_GEMINI_LABEL}\` and \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
+    );
   } else {
+    await github.rest.issues.addLabels({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      labels: [REVIEWED_BY_GEMINI_LABEL],
+    });
+    core.info(
+      `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
+    );
     try {
       await github.rest.issues.removeLabel({
         owner: context.repo.owner,
@@ -319,6 +323,7 @@ async function postReview({ github, context, core, env = process.env }) {
       `Validated inline comments: ${inlineComments.length}`,
       `Unplaced notes: ${unplacedNotes.length}`,
       `Blocking findings (new=${newBlockingCount}, prior=${priorBlockingCount}): ${totalBlockingCount}`,
+      `Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`: ${!parseFailed}`,
       `Would apply \`${READY_FOR_HUMAN_LABEL}\`: ${readyForHuman}`,
       '--- REVIEW BODY ---',
       reviewBody,
@@ -347,6 +352,7 @@ async function postReview({ github, context, core, env = process.env }) {
         `- **Validated inline comments:** ${inlineComments.length}`,
         `- **Unplaced notes:** ${unplacedNotes.length}`,
         `- **Blocking findings (Critical/High/Medium):** ${totalBlockingCount} (new=${newBlockingCount}, prior=${priorBlockingCount})`,
+        `- **Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`:** ${!parseFailed}`,
         `- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${readyForHuman}`,
         '- **Posted to GitHub:** No (`dry_run=true`)',
         '',
@@ -406,28 +412,12 @@ async function postReview({ github, context, core, env = process.env }) {
   }
 
   if (!parseFailed) {
-    if (!dryRun) {
-      await github.rest.issues.addLabels({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: prNumber,
-        labels: [REVIEWED_BY_GEMINI_LABEL],
-      });
-      core.info(
-        `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
-      );
-    } else {
-      core.info(
-        `[DRY RUN] Would add label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
-      );
-    }
-    await syncReadyForHumanLabel({
+    await syncReviewLabels({
       github,
       context,
       core,
       prNumber,
-      shouldApply: readyForHuman,
-      dryRun,
+      shouldApplyReadyForHuman: readyForHuman,
     });
   }
 }

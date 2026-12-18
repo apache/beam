@@ -169,6 +169,25 @@ export class Pr {
     return preferredLabel || fallbackLabel;
   }
 
+  // Removes any entries in `reviewersAssignedForLabels` whose reviewer is in
+  // `approvers` (case-insensitively), preventing already-approved non-committers
+  // from remaining orphaned when committer escalation spills to another label.
+  removeApprovedReviewers(approvers: string[] = []): void {
+    const approverSet = new Set(
+      (approvers || []).map((a) => (a || "").toLowerCase()).filter(Boolean)
+    );
+    if (approverSet.size === 0) {
+      return;
+    }
+    for (const [label, reviewer] of Object.entries(
+      this.reviewersAssignedForLabels || {}
+    )) {
+      if (reviewer && approverSet.has(reviewer.toLowerCase())) {
+        delete this.reviewersAssignedForLabels[label];
+      }
+    }
+  }
+
   // Returns whether any of the assigned reviewers are committers
   async isAnyAssignedReviewerCommitter(): Promise<boolean> {
     const labels = Object.keys(this.reviewersAssignedForLabels);

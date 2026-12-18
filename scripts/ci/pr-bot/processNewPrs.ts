@@ -646,6 +646,7 @@ export async function processPull(
         approvers,
         NO_MATCHING_LABEL
       );
+      prState.removeApprovedReviewers(approvers);
       reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
       prState.reviewersAssignedForLabels[storageLabel] = chosenCommitter;
       prState.committerAssigned = true;
@@ -845,6 +846,7 @@ export async function processPull(
           approvers,
           NO_MATCHING_LABEL
         );
+        prState.removeApprovedReviewers(approvers);
         reviewersState.dateOfLastReviewAssignment[chosenCommitter] = nowMs;
         prState.reviewersAssignedForLabels[storageLabel] = chosenCommitter;
         prState.committerAssigned = true;
@@ -886,8 +888,7 @@ export async function processPull(
     let remindCheckState = await getChecksStatusFn(
       REPO_OWNER,
       REPO,
-      pull.head.sha,
-      deps.githubClient
+      pull.head.sha
     );
     return await remindIfChecksCompleted(
       pull,
@@ -1018,6 +1019,14 @@ export async function processPull(
         }));
   const fallbackReviewers = reviewerConfig.getFallbackReviewers(exclusionList);
   if (orderedCandidates.length === 0) {
+    const queueCleared = await clearPendingQueueLabelAndFields(
+      pull,
+      prState,
+      removeLabel
+    );
+    if (queueCleared) {
+      await stateClient.writePrState(pull.number, prState);
+    }
     return;
   }
 
@@ -1144,7 +1153,7 @@ export async function processPull(
   }
   await nextActionReviewers(pull.number, pull.labels);
   prState.nextAction = "Reviewers";
-  prState.reviewersAssignedAt = nowMs;
+  prState.reviewersAssignedAt = prState.reviewersAssignedAt || nowMs;
   prState.queuedAt = 0;
   prState.commentedAboutQueue = false;
   prState.bypassGatesForQueue = false;
