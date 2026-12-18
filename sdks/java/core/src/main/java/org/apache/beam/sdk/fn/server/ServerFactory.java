@@ -117,7 +117,9 @@ public abstract class ServerFactory {
   /**
    * Creates a {@link Server gRPC Server} using the default server factory.
    *
-   * <p>The server is created listening any open port on "localhost".
+   * <p>{@link #create} listens on the host and port in the service descriptor. {@link
+   * #allocateAddressAndCreate} listens on loopback unless the factory was created with {@link
+   * ServerFactory#createWithUrlFactoryAndPortSupplierOnAllInterfaces}.
    */
   public static class InetSocketAddressServerFactory extends ServerFactory {
     private final UrlFactory urlFactory;
@@ -169,9 +171,7 @@ public abstract class ServerFactory {
           getClass().getSimpleName(),
           ServerFactory.class.getSimpleName(),
           serviceDescriptor.getUrl());
-      // Listens on all interfaces; only the port of the descriptor URL is used for binding.
-      return createServer(
-          services, NettyServerBuilder.forPort(((InetSocketAddress) socketAddress).getPort()));
+      return createServer(services, NettyServerBuilder.forAddress(socketAddress));
     }
 
     private static Server createServer(List<BindableService> services, NettyServerBuilder builder)

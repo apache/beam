@@ -73,7 +73,11 @@ public abstract class JobServerDriver implements Runnable {
 
   /** Configuration for the jobServer. */
   public static class ServerConfiguration {
-    @Option(name = "--job-host", usage = "The job server host name")
+    @Option(
+        name = "--job-host",
+        usage =
+            "The host name or address to listen on. Use 0.0.0.0 to listen on all interfaces."
+                + " Job and artifact services with dynamic ports listen on loopback.")
     private String host = "localhost";
 
     @Option(
