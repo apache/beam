@@ -465,7 +465,6 @@ public class BeamFnDataGrpcClientTest {
 
       clientFactory.close();
       assertTrue(waitForServerCancel.await(5, TimeUnit.SECONDS));
-      channel.shutdown();
       assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS));
 
       expectedMultiplexerLogs.verifyNotLogged(
