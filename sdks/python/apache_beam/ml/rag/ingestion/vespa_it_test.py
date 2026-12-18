@@ -105,41 +105,34 @@ class TestVespaIngestion(unittest.TestCase):
     cls._container = DockerContainer(VESPA_IMAGE).with_exposed_ports(
         _CONTAINER_PORT, _CONFIG_SERVER_PORT)
     cls._container.start()
-    try:
-      host = cls._container.get_container_host_ip()
-      config_url = (
-          f"http://{host}:"
-          f"{cls._container.get_exposed_port(_CONFIG_SERVER_PORT)}")
-      port = int(cls._container.get_exposed_port(_CONTAINER_PORT))
-      container_url = f"http://{host}:{port}"
+    cls.addClassCleanup(cls._container.stop)
+    host = cls._container.get_container_host_ip()
+    config_url = (
+        f"http://{host}:"
+        f"{cls._container.get_exposed_port(_CONFIG_SERVER_PORT)}")
+    port = int(cls._container.get_exposed_port(_CONTAINER_PORT))
+    container_url = f"http://{host}:{port}"
 
-      _wait_until(
-          lambda: requests.get(f"{config_url}/state/v1/health", timeout=5).
-          status_code == 200,
-          "the Vespa config server")
-      response = requests.post(
-          f"{config_url}/application/v2/tenant/default/prepareandactivate",
-          headers={"Content-Type": "application/zip"},
-          data=_application_package().to_zip().getvalue(),
-          timeout=120)
-      response.raise_for_status()
-      # A 404 for an unknown id means the content cluster is serving.
-      _wait_until(
-          lambda: requests.get(
-              f"{container_url}/document/v1/{SCHEMA}/{SCHEMA}/docid/probe",
-              timeout=5).status_code == 404,
-          "the Vespa container")
+    _wait_until(
+        lambda: requests.get(f"{config_url}/state/v1/health", timeout=5).
+        status_code == 200,
+        "the Vespa config server")
+    response = requests.post(
+        f"{config_url}/application/v2/tenant/default/prepareandactivate",
+        headers={"Content-Type": "application/zip"},
+        data=_application_package().to_zip().getvalue(),
+        timeout=120)
+    response.raise_for_status()
+    # A 404 for an unknown id means the content cluster is serving.
+    _wait_until(
+        lambda: requests.get(
+            f"{container_url}/document/v1/{SCHEMA}/{SCHEMA}/docid/probe",
+            timeout=5).status_code == 404,
+        "the Vespa container")
 
-      cls._connection_params = VespaConnectionParameters(
-          url=f"http://{host}", port=port)
-      cls._app = Vespa(url=f"http://{host}", port=port)
-    except Exception:
-      cls._container.stop()
-      raise
-
-  @classmethod
-  def tearDownClass(cls):
-    cls._container.stop()
+    cls._connection_params = VespaConnectionParameters(
+        url=f"http://{host}", port=port)
+    cls._app = Vespa(url=f"http://{host}", port=port)
 
   def _config(self, **kwargs):
     return VespaWriteConfig(

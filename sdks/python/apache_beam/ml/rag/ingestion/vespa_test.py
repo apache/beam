@@ -78,6 +78,30 @@ class TestVespaConnectionParameters(unittest.TestCase):
       with self.subTest(token=token), self.assertRaises(ValueError):
         VespaConnectionParameters(url="https://x", auth_token=token)
 
+  def test_non_string_token_raises(self):
+    for token in (b"tok", 123):
+      with self.subTest(token=token), self.assertRaises(ValueError):
+        VespaConnectionParameters(url="https://x", auth_token=token)
+
+  def test_blank_cert_or_key_raises(self):
+    for kwargs in (
+        {"cert": ""},
+        {"cert": "", "key": "", "auth_token": "t"},
+        {"cert": " ", "key": " "},
+    ):
+      with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+        VespaConnectionParameters(url="https://x", **kwargs)
+
+  def test_repr_hides_credentials(self):
+    params = VespaConnectionParameters(
+        url="https://x",
+        auth_token="secret-token",
+        additional_headers={"Authorization": "secret-header"})
+    config = VespaWriteConfig(connection_params=params, schema="doc")
+    for text in (repr(params), repr(config)):
+      self.assertNotIn("secret-token", text)
+      self.assertNotIn("secret-header", text)
+
   def test_cert_without_key_raises(self):
     with self.assertRaises(ValueError):
       VespaConnectionParameters(url="https://x", cert="c.pem")
@@ -108,6 +132,25 @@ class TestVespaWriteConfig(unittest.TestCase):
   def test_empty_namespace_raises(self):
     with self.assertRaises(ValueError):
       VespaWriteConfig(connection_params=_params(), schema="doc", namespace="")
+
+  def test_blank_identifiers_raise(self):
+    for option in (
+        {"schema": " "},
+        {"namespace": " "},
+        {"content_field": " "},
+        {"content_field": 5},
+        {"dense_embedding_field": " "},
+        {"sparse_embedding_field": " "},
+        {"metadata_fields": {"a": " "}},
+    ):
+      kwargs = {"schema": "doc", **option}
+      with self.subTest(option=option), self.assertRaises(ValueError):
+        VespaWriteConfig(connection_params=_params(), **kwargs)
+
+  def test_non_callable_fields_fn_raises(self):
+    with self.assertRaises(ValueError):
+      VespaWriteConfig(
+          connection_params=_params(), schema="doc", fields_fn="not callable")
 
   def test_invalid_feed_options_raise(self):
     for option in ({"max_queue_size": 0}, {"max_workers": 0},
@@ -253,6 +296,15 @@ class TestVespaConverter(unittest.TestCase):
     self.assertNotIn("skip", doc["fields"])
     self.assertNotIn("never", doc["fields"])
 
+  def test_empty_dense_embedding_raises(self):
+    with self.assertRaisesRegex(ValueError, "must not be empty"):
+      self._convert(_item(dense=[]))
+
+  def test_duplicate_sparse_indices_raise(self):
+    with self.assertRaisesRegex(ValueError, "duplicate indices"):
+      self._convert(
+          _item(sparse=([3, 3], [0.5, 1.5])), sparse_embedding_field="sparse")
+
   def test_int_id_stringified(self):
     item = _item(dense=[1.0])
     item.id = 42
@@ -380,14 +432,22 @@ class TestVespaWriteFn(unittest.TestCase):
     self.assertEqual([len(docs) for docs, _ in self.fed], [2, 2, 1])
 
   def test_feed_kwargs(self):
-    fn = self._fn(namespace="ns", max_workers=3)
+    fn = self._fn(
+        namespace="ns",
+        max_queue_size=11,
+        max_workers=3,
+        max_connections=5,
+        num_retries_429=7)
     fn.process({"id": "1", "fields": {}})
     fn.finish_bundle()
     _, kwargs = self.fed[0]
     self.assertEqual(kwargs["schema"], "doc")
     self.assertEqual(kwargs["namespace"], "ns")
     self.assertEqual(kwargs["operation_type"], "feed")
+    self.assertEqual(kwargs["max_queue_size"], 11)
     self.assertEqual(kwargs["max_workers"], 3)
+    self.assertEqual(kwargs["max_connections"], 5)
+    self.assertEqual(kwargs["num_retries_429"], 7)
     self.assertNotIn("create", kwargs)
 
   def test_update_uses_create(self):
@@ -446,6 +506,7 @@ class TestVespaWriteFn(unittest.TestCase):
     data = self._fn(batch_size=7).display_data()
     self.assertEqual(data["schema"], "doc")
     self.assertEqual(data["batch_size"], 7)
+    self.assertEqual(data["operation_type"], "put")
 
 
 @unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed")

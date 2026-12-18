@@ -54,6 +54,10 @@ _SUPPORTED_OPERATIONS = ("put", "update")
 _MAX_REPORTED_FAILURES = 5
 
 
+def _is_non_blank(value: Any) -> bool:
+  return isinstance(value, str) and bool(value.strip())
+
+
 @dataclass
 class VespaConnectionParameters:
   """Connection settings for a Vespa container (data plane) endpoint.
@@ -77,19 +81,24 @@ class VespaConnectionParameters:
   port: Optional[int] = None
   cert: Optional[str] = None
   key: Optional[str] = None
-  auth_token: Optional[Union[str, Secret]] = None
-  additional_headers: dict[str, str] = field(default_factory=dict)
+  auth_token: Optional[Union[str, Secret]] = field(default=None, repr=False)
+  additional_headers: dict[str, str] = field(default_factory=dict, repr=False)
 
   def __post_init__(self):
-    if not self.url or not self.url.strip():
+    if not _is_non_blank(self.url):
       raise ValueError("url must be provided for Vespa")
     if self.port is not None and not 1 <= self.port <= 65535:
       raise ValueError(f"port must be between 1 and 65535, got {self.port}")
-    if bool(self.cert) != bool(self.key):
+    for name in ("cert", "key"):
+      value = getattr(self, name)
+      if value is not None and not _is_non_blank(value):
+        raise ValueError(f"{name} must be a non-empty string or None")
+    if (self.cert is None) != (self.key is None):
       raise ValueError("cert and key must be provided together")
-    if isinstance(self.auth_token, str) and not self.auth_token.strip():
+    if self.auth_token is not None and not (isinstance(self.auth_token, Secret)
+                                            or _is_non_blank(self.auth_token)):
       raise ValueError("auth_token must be a non-empty string, Secret or None")
-    if self.auth_token is not None and self.cert:
+    if self.auth_token is not None and self.cert is not None:
       raise ValueError("Use either mTLS (cert/key) or auth_token, not both")
 
 
@@ -154,7 +163,7 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
   num_retries_429: int = 10
 
   def __post_init__(self):
-    if not self.schema:
+    if not _is_non_blank(self.schema):
       raise ValueError("schema must be provided")
     if self.operation_type not in _SUPPORTED_OPERATIONS:
       raise ValueError(
@@ -162,7 +171,7 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
           f"got {self.operation_type!r}")
     if self.batch_size <= 0:
       raise ValueError("batch_size must be a positive integer")
-    if self.namespace is not None and not self.namespace:
+    if self.namespace is not None and not _is_non_blank(self.namespace):
       raise ValueError("namespace must be a non-empty string or None")
     for name in ("max_queue_size", "max_workers", "max_connections"):
       if getattr(self, name) <= 0:
@@ -172,13 +181,15 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
     # fields_fn overrides the field options, so only check them without it.
     if self.fields_fn is None:
       self._validate_field_options()
+    elif not callable(self.fields_fn):
+      raise ValueError("fields_fn must be callable or None")
 
   def _validate_field_options(self):
     for name in ("content_field",
                  "dense_embedding_field",
                  "sparse_embedding_field"):
       value = getattr(self, name)
-      if value is not None and not value:
+      if value is not None and not _is_non_blank(value):
         raise ValueError(f"{name} must be a non-empty string or None")
     if not (self.dense_embedding_field or self.sparse_embedding_field):
       raise ValueError(
@@ -194,7 +205,7 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
           f"content and embedding fields must be distinct, got {reserved}")
     if self.metadata_fields:
       targets = list(self.metadata_fields.values())
-      if any(not isinstance(t, str) or not t for t in targets):
+      if not all(_is_non_blank(t) for t in targets):
         raise ValueError(
             f"metadata_fields values must be non-empty strings, got {targets}")
       duplicates = sorted({t for t in targets if targets.count(t) > 1})
@@ -228,6 +239,9 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
       fields: dict[str, Any] = {}
       wrote_embedding = False
       if self.dense_embedding_field and item.dense_embedding is not None:
+        if len(item.dense_embedding) == 0:
+          raise ValueError(
+              f"Dense embedding of item {doc_id} must not be empty")
         fields[self.dense_embedding_field] = [
             float(v) for v in item.dense_embedding
         ]
@@ -238,10 +252,11 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
           raise ValueError(
               f"Sparse embedding of item {doc_id} has {len(indices)} indices "
               f"but {len(values)} values")
-        fields[self.sparse_embedding_field] = {
-            str(i): float(v)
-            for i, v in zip(indices, values)
-        }
+        sparse = {str(i): float(v) for i, v in zip(indices, values)}
+        if len(sparse) != len(indices):
+          raise ValueError(
+              f"Sparse embedding of item {doc_id} contains duplicate indices")
+        fields[self.sparse_embedding_field] = sparse
         wrote_embedding = True
       if not wrote_embedding:
         raise ValueError(
