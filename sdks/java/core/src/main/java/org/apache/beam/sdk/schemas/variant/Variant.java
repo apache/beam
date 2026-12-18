@@ -236,12 +236,12 @@ public final class Variant implements Serializable {
       case BASIC_TYPE_OBJECT:
         {
           ContainerLayout layout = objectLayout();
-          return layout.dataStart - pos + layout.offset(layout.numElements);
+          return checkedSize((long) (layout.dataStart - pos) + layout.offset(layout.numElements));
         }
       case BASIC_TYPE_ARRAY:
         {
           ContainerLayout layout = arrayLayout();
-          return layout.dataStart - pos + layout.offset(layout.numElements);
+          return checkedSize((long) (layout.dataStart - pos) + layout.offset(layout.numElements));
         }
       default:
         switch (vh) {
@@ -275,11 +275,21 @@ public final class Variant implements Serializable {
             return 17;
           case VariantEncoding.PRIMITIVE_BINARY:
           case VariantEncoding.PRIMITIVE_STRING:
-            return 5 + readUnsigned(valueBuffer, pos + 1, 4);
+            return checkedSize(5L + readUnsigned(valueBuffer, pos + 1, 4));
           default:
             throw new MalformedVariantException("Unknown Variant primitive type " + vh);
         }
     }
+  }
+
+  private int checkedSize(long size) {
+    if (size < 0 || size > valueBuffer.length - pos) {
+      throw new MalformedVariantException(
+          String.format(
+              "Variant value is truncated: header requires %d bytes, got %d",
+              size, valueBuffer.length - pos));
+    }
+    return (int) size;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -502,7 +512,14 @@ public final class Variant implements Serializable {
       this.idSize = idSize;
       this.offsetStart = offsetStart;
       this.offsetSize = offsetSize;
-      this.dataStart = offsetStart + (numElements + 1) * offsetSize;
+      long dataStartLong = (long) offsetStart + ((long) numElements + 1L) * offsetSize;
+      if (dataStartLong > valueBuffer.length) {
+        throw new MalformedVariantException(
+            String.format(
+                "Variant container header exceeds buffer length: need %d bytes, got %d",
+                dataStartLong, valueBuffer.length));
+      }
+      this.dataStart = (int) dataStartLong;
     }
 
     int offset(int i) {
@@ -526,8 +543,14 @@ public final class Variant implements Serializable {
     int numSize = isLarge ? 4 : 1;
     int numElements = readUnsigned(valueBuffer, pos + 1, numSize);
     int idStart = pos + 1 + numSize;
-    return new ContainerLayout(
-        numElements, idStart, idSize, idStart + numElements * idSize, offsetSize);
+    long offsetStartLong = (long) idStart + (long) numElements * idSize;
+    if (offsetStartLong > valueBuffer.length) {
+      throw new MalformedVariantException(
+          String.format(
+              "Variant object header exceeds buffer length: need %d bytes, got %d",
+              offsetStartLong, valueBuffer.length));
+    }
+    return new ContainerLayout(numElements, idStart, idSize, (int) offsetStartLong, offsetSize);
   }
 
   private ContainerLayout arrayLayout() {

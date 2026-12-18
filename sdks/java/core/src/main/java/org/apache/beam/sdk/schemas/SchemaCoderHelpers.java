@@ -276,11 +276,17 @@ class SchemaCoderHelpers {
    */
   private static final class VariantFallbackLogicalTypeCoder
       extends LogicalTypeCoder<Variant, Row> {
-    private final Coder<Row> rowCoder;
 
     VariantFallbackLogicalTypeCoder(VariantLogicalType logicalType, Coder<Row> rowCoder) {
       super(logicalType, rowCoder);
-      this.rowCoder = rowCoder;
+    }
+
+    @Override
+    public void encode(Variant value, OutputStream outStream) throws CoderException, IOException {
+      if (value == null) {
+        throw new CoderException("cannot encode a null Variant");
+      }
+      super.encode(value, outStream);
     }
 
     @Override
@@ -294,13 +300,28 @@ class SchemaCoderHelpers {
 
     @Override
     public boolean equals(@Nullable Object o) {
-      return o instanceof VariantFallbackLogicalTypeCoder
-          && rowCoder.equals(((VariantFallbackLogicalTypeCoder) o).rowCoder);
+      if (!(o instanceof VariantFallbackLogicalTypeCoder)) {
+        return false;
+      }
+      VariantFallbackLogicalTypeCoder other = (VariantFallbackLogicalTypeCoder) o;
+      Schema thisSchema = logicalType.getBaseType().getRowSchema();
+      Schema otherSchema = other.logicalType.getBaseType().getRowSchema();
+      return baseTypeCoder.equals(other.baseTypeCoder)
+          && thisSchema.isStaticEncoding() == otherSchema.isStaticEncoding()
+          && thisSchema.isEncodingPositionsOverridden()
+              == otherSchema.isEncodingPositionsOverridden()
+          && thisSchema.getEncodingPositions().equals(otherSchema.getEncodingPositions());
     }
 
     @Override
     public int hashCode() {
-      return 31 * VariantFallbackLogicalTypeCoder.class.hashCode() + rowCoder.hashCode();
+      Schema schema = logicalType.getBaseType().getRowSchema();
+      return Objects.hash(
+          VariantFallbackLogicalTypeCoder.class,
+          baseTypeCoder,
+          schema.isStaticEncoding(),
+          schema.isEncodingPositionsOverridden(),
+          schema.getEncodingPositions());
     }
   }
 
@@ -458,8 +479,8 @@ class SchemaCoderHelpers {
   }
 
   private static class LogicalTypeCoder<InputT, BaseT> extends Coder<InputT> {
-    private final LogicalType<InputT, BaseT> logicalType;
-    private final Coder<BaseT> baseTypeCoder;
+    protected final LogicalType<InputT, BaseT> logicalType;
+    protected final Coder<BaseT> baseTypeCoder;
     private final boolean isDateTime;
 
     LogicalTypeCoder(LogicalType<InputT, BaseT> logicalType, Coder baseTypeCoder) {

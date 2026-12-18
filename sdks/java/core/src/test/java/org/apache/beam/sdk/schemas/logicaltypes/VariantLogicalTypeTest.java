@@ -19,6 +19,8 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -39,6 +41,7 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.RowWireCodec;
+import org.apache.beam.sdk.schemas.JavaBeanSchema;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -208,6 +211,21 @@ public class VariantLogicalTypeTest {
     public Variant payload;
   }
 
+  /**
+   * A JavaBean with a List of Variant field, used to check bean/collection inference fails clearly.
+   */
+  public static class BeanWithVariantList {
+    private List<Variant> items = Collections.emptyList();
+
+    public List<Variant> getItems() {
+      return items;
+    }
+
+    public void setItems(List<Variant> items) {
+      this.items = items;
+    }
+  }
+
   @Test
   public void testSchemaInferenceForVariantFieldsFailsClearly() {
     UnsupportedOperationException e =
@@ -215,6 +233,12 @@ public class VariantLogicalTypeTest {
             UnsupportedOperationException.class,
             () -> new JavaFieldSchema().schemaFor(TypeDescriptor.of(PojoWithVariant.class)));
     assertTrue(e.getMessage(), e.getMessage().contains("SqlTypes.VARIANT"));
+
+    UnsupportedOperationException beanErr =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> new JavaBeanSchema().schemaFor(TypeDescriptor.of(BeanWithVariantList.class)));
+    assertTrue(beanErr.getMessage(), beanErr.getMessage().contains("SqlTypes.VARIANT"));
 
     UnsupportedOperationException topLevel =
         assertThrows(
@@ -267,9 +291,19 @@ public class VariantLogicalTypeTest {
     longStringVal[1] = (byte) textBytes.length;
     System.arraycopy(textBytes, 0, longStringVal, 5, textBytes.length);
     Variant large = Variant.of(new byte[] {0x01, 0x00, 0x00}, longStringVal);
+    // Large metadata (> 64 bytes) paired with a small inline value exercises flushing metadata
+    // first and then flushing the trailing inline value bytes.
+    byte[] bigKey = "k".repeat(80).getBytes(StandardCharsets.UTF_8);
+    byte[] bigMeta = new byte[4 + bigKey.length];
+    bigMeta[0] = 0x11; // v1, sorted, 1-byte offsets
+    bigMeta[1] = 0x01; // 1 key
+    bigMeta[2] = 0x00;
+    bigMeta[3] = (byte) bigKey.length;
+    System.arraycopy(bigKey, 0, bigMeta, 4, bigKey.length);
+    Variant largeMetadataSmallValue = Variant.of(bigMeta, new byte[] {0x0c, 7});
     Variant nested = PAYLOAD.getField("os");
 
-    for (Variant sample : Arrays.asList(PAYLOAD, nested, large)) {
+    for (Variant sample : Arrays.asList(PAYLOAD, nested, large, largeMetadataSmallValue)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       coder.encode(sample, out);
       byte[] encoded = out.toByteArray();
@@ -316,12 +350,29 @@ public class VariantLogicalTypeTest {
         () ->
             RowWireCodec.readVariant(
                 new ByteArrayInputStream(new byte[] {2, 0, -1, -1, -1, -1, 15})));
+    // Crafted payloads whose length/offset would overflow 32-bit int in valueSize().
+    byte[] overflowString = new byte[] {(byte) (16 << 2), -1, -1, -1, 0x7F};
+    assertThrows(
+        MalformedVariantException.class,
+        () -> Variant.of(new byte[] {0x01, 0x00, 0x00}, overflowString));
+    assertThrows(
+        CoderException.class,
+        () ->
+            RowWireCodec.readVariant(
+                new ByteArrayInputStream(
+                    new byte[] {2, 0, 3, 1, 0, 0, 5, (byte) (16 << 2), -1, -1, -1, 0x7F})));
+    byte[] overflowArray = new byte[] {0x0F, 0x00, -1, -1, -1, 0x7F};
+    assertThrows(
+        MalformedVariantException.class,
+        () -> Variant.of(new byte[] {0x01, 0x00, 0x00}, overflowArray));
   }
 
   @Test
   public void testFallbackCoderWhenEncodingPositionsOverridden() throws Exception {
     VariantLogicalType overridden = SerializableUtils.clone(new VariantLogicalType());
     Schema overriddenBase = overridden.getBaseType().getRowSchema();
+    // Assign a fresh UUID so RowCoderGenerator does not cache under BASE_SCHEMA's UUID.
+    overriddenBase.setUUID(UUID.randomUUID());
     Map<String, Integer> positions = new HashMap<>();
     positions.put(VariantLogicalType.VALUE_FIELD, 0);
     positions.put(VariantLogicalType.METADATA_FIELD, 1);
@@ -333,9 +384,31 @@ public class VariantLogicalTypeTest {
     assertEquals(coder1, coder2);
     assertEquals(coder1.hashCode(), coder2.hashCode());
 
-    ByteArrayOutputStream out = new ByteArrayOutputStream();
-    coder1.encode(PAYLOAD, out);
-    assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(out.toByteArray())));
+    // Swapped encoding positions must produce the swapped-order bytes, distinct from the direct
+    // coder's (metadata, value) bytes.
+    ByteArrayOutputStream fallbackOut = new ByteArrayOutputStream();
+    coder1.encode(PAYLOAD, fallbackOut);
+    ByteArrayOutputStream expectedSwapped = new ByteArrayOutputStream();
+    RowCoder.of(overriddenBase).encode(overridden.toBaseType(PAYLOAD), expectedSwapped);
+    assertArrayEquals(expectedSwapped.toByteArray(), fallbackOut.toByteArray());
+    ByteArrayOutputStream directOut = new ByteArrayOutputStream();
+    SchemaCoder.coderForFieldType(FieldType.logicalType(SqlTypes.VARIANT))
+        .encode(PAYLOAD, directOut);
+    assertFalse(Arrays.equals(directOut.toByteArray(), fallbackOut.toByteArray()));
+    assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(fallbackOut.toByteArray())));
+
+    // Null encode throws CoderException, matching the direct coder.
+    assertThrows(CoderException.class, () -> coder1.encode(null, new ByteArrayOutputStream()));
+
+    // Distinct encoding-position overrides must not compare equal.
+    VariantLogicalType normalOrder = SerializableUtils.clone(new VariantLogicalType());
+    Schema normalBase = normalOrder.getBaseType().getRowSchema();
+    normalBase.setUUID(UUID.randomUUID());
+    Map<String, Integer> normalPositions = new HashMap<>();
+    normalPositions.put(VariantLogicalType.METADATA_FIELD, 0);
+    normalPositions.put(VariantLogicalType.VALUE_FIELD, 1);
+    normalBase.setEncodingPositions(normalPositions);
+    assertNotEquals(coder1, SchemaCoder.coderForFieldType(FieldType.logicalType(normalOrder)));
 
     // Malformed Variant bytes must still be wrapped in CoderException on the fallback path.
     Row badRow =
