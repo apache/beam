@@ -228,35 +228,39 @@ public final class Variant implements Serializable {
 
   /** Total encoded size of this value in bytes, without copying the underlying slice. */
   public int valueSize() {
+    return checkedSize(rawValueSize());
+  }
+
+  private long rawValueSize() {
     int header = header();
     int vh = valueHeader(header);
     switch (basicType(header)) {
       case BASIC_TYPE_SHORT_STRING:
-        return 1 + vh;
+        return 1L + vh;
       case BASIC_TYPE_OBJECT:
         {
           ContainerLayout layout = objectLayout();
-          return checkedSize((long) (layout.dataStart - pos) + layout.offset(layout.numElements));
+          return (long) (layout.dataStart - pos) + layout.offset(layout.numElements);
         }
       case BASIC_TYPE_ARRAY:
         {
           ContainerLayout layout = arrayLayout();
-          return checkedSize((long) (layout.dataStart - pos) + layout.offset(layout.numElements));
+          return (long) (layout.dataStart - pos) + layout.offset(layout.numElements);
         }
       default:
         switch (vh) {
           case VariantEncoding.PRIMITIVE_NULL:
           case VariantEncoding.PRIMITIVE_TRUE:
           case VariantEncoding.PRIMITIVE_FALSE:
-            return 1;
+            return 1L;
           case VariantEncoding.PRIMITIVE_INT8:
-            return 2;
+            return 2L;
           case VariantEncoding.PRIMITIVE_INT16:
-            return 3;
+            return 3L;
           case VariantEncoding.PRIMITIVE_INT32:
           case VariantEncoding.PRIMITIVE_DATE:
           case VariantEncoding.PRIMITIVE_FLOAT:
-            return 5;
+            return 5L;
           case VariantEncoding.PRIMITIVE_INT64:
           case VariantEncoding.PRIMITIVE_DOUBLE:
           case VariantEncoding.PRIMITIVE_TIMESTAMP:
@@ -264,18 +268,18 @@ public final class Variant implements Serializable {
           case VariantEncoding.PRIMITIVE_TIME:
           case VariantEncoding.PRIMITIVE_TIMESTAMP_NANOS:
           case VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ_NANOS:
-            return 9;
+            return 9L;
           case VariantEncoding.PRIMITIVE_DECIMAL4:
-            return 6;
+            return 6L;
           case VariantEncoding.PRIMITIVE_DECIMAL8:
-            return 10;
+            return 10L;
           case VariantEncoding.PRIMITIVE_DECIMAL16:
-            return 18;
+            return 18L;
           case VariantEncoding.PRIMITIVE_UUID:
-            return 17;
+            return 17L;
           case VariantEncoding.PRIMITIVE_BINARY:
           case VariantEncoding.PRIMITIVE_STRING:
-            return checkedSize(5L + readUnsigned(valueBuffer, pos + 1, 4));
+            return 5L + readUnsigned(valueBuffer, pos + 1, 4);
           default:
             throw new MalformedVariantException("Unknown Variant primitive type " + vh);
         }

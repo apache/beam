@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -266,7 +267,11 @@ class SchemaCoderHelpers {
       if (value == null) {
         throw new CoderException("cannot encode a null Variant");
       }
-      return RowWireCodec.sizeOfVariant(value);
+      try {
+        return RowWireCodec.sizeOfVariant(value);
+      } catch (IllegalArgumentException e) {
+        throw new CoderException("Failed to encode Variant", e);
+      }
     }
   }
 
@@ -286,7 +291,11 @@ class SchemaCoderHelpers {
       if (value == null) {
         throw new CoderException("cannot encode a null Variant");
       }
-      super.encode(value, outStream);
+      try {
+        super.encode(value, outStream);
+      } catch (IllegalArgumentException e) {
+        throw new CoderException("Failed to encode Variant", e);
+      }
     }
 
     @Override
@@ -299,6 +308,43 @@ class SchemaCoderHelpers {
     }
 
     @Override
+    public boolean consistentWithEquals() {
+      return true;
+    }
+
+    @Override
+    public Object structuralValue(Variant value) {
+      return value;
+    }
+
+    @Override
+    public void registerByteSizeObserver(Variant value, ElementByteSizeObserver observer)
+        throws Exception {
+      if (value == null) {
+        throw new CoderException("cannot encode a null Variant");
+      }
+      try {
+        super.registerByteSizeObserver(value, observer);
+      } catch (IllegalArgumentException e) {
+        throw new CoderException("Failed to encode Variant", e);
+      }
+    }
+
+    private static int[] effectiveEncodingOrder(Schema schema) {
+      if (schema.getUUID() != null) {
+        return RowCoderGenerator.resolveEncodingPosToRowIndex(schema);
+      }
+      int fieldCount = schema.getFieldCount();
+      int[] order = new int[fieldCount];
+      Map<String, Integer> positions = schema.getEncodingPositions();
+      for (int i = 0; i < fieldCount; i++) {
+        Integer pos = positions.get(schema.getField(i).getName());
+        order[pos != null ? pos : i] = i;
+      }
+      return order;
+    }
+
+    @Override
     public boolean equals(@Nullable Object o) {
       if (!(o instanceof VariantFallbackLogicalTypeCoder)) {
         return false;
@@ -308,9 +354,7 @@ class SchemaCoderHelpers {
       Schema otherSchema = other.logicalType.getBaseType().getRowSchema();
       return baseTypeCoder.equals(other.baseTypeCoder)
           && thisSchema.isStaticEncoding() == otherSchema.isStaticEncoding()
-          && thisSchema.isEncodingPositionsOverridden()
-              == otherSchema.isEncodingPositionsOverridden()
-          && thisSchema.getEncodingPositions().equals(otherSchema.getEncodingPositions());
+          && Arrays.equals(effectiveEncodingOrder(thisSchema), effectiveEncodingOrder(otherSchema));
     }
 
     @Override
@@ -320,8 +364,7 @@ class SchemaCoderHelpers {
           VariantFallbackLogicalTypeCoder.class,
           baseTypeCoder,
           schema.isStaticEncoding(),
-          schema.isEncodingPositionsOverridden(),
-          schema.getEncodingPositions());
+          Arrays.hashCode(effectiveEncodingOrder(schema)));
     }
   }
 

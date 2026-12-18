@@ -23,6 +23,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -397,10 +398,19 @@ public class VariantLogicalTypeTest {
     assertFalse(Arrays.equals(directOut.toByteArray(), fallbackOut.toByteArray()));
     assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(fallbackOut.toByteArray())));
 
-    // Null encode throws CoderException, matching the direct coder.
+    // Null encode and byte-size observation throw CoderException, matching the direct coder.
     assertThrows(CoderException.class, () -> coder1.encode(null, new ByteArrayOutputStream()));
+    ElementByteSizeObserver noopObserver =
+        new ElementByteSizeObserver() {
+          @Override
+          protected void reportElementSize(long elementByteSize) {}
+        };
+    assertThrows(CoderException.class, () -> coder1.registerByteSizeObserver(null, noopObserver));
+    assertTrue(coder1.consistentWithEquals());
+    assertSame(PAYLOAD, coder1.structuralValue(PAYLOAD));
 
-    // Distinct encoding-position overrides must not compare equal.
+    // Distinct encoding-position overrides must not compare equal (both via setEncodingPositions
+    // and via global RowCoder.overrideEncodingPositions).
     VariantLogicalType normalOrder = SerializableUtils.clone(new VariantLogicalType());
     Schema normalBase = normalOrder.getBaseType().getRowSchema();
     normalBase.setUUID(UUID.randomUUID());
@@ -409,6 +419,26 @@ public class VariantLogicalTypeTest {
     normalPositions.put(VariantLogicalType.VALUE_FIELD, 1);
     normalBase.setEncodingPositions(normalPositions);
     assertNotEquals(coder1, SchemaCoder.coderForFieldType(FieldType.logicalType(normalOrder)));
+
+    VariantLogicalType globalSwapped = SerializableUtils.clone(new VariantLogicalType());
+    Schema globalSwappedBase = globalSwapped.getBaseType().getRowSchema();
+    UUID swappedUuid = UUID.randomUUID();
+    globalSwappedBase.setUUID(swappedUuid);
+    RowCoder.overrideEncodingPositions(swappedUuid, positions);
+
+    VariantLogicalType globalNormal = SerializableUtils.clone(new VariantLogicalType());
+    Schema globalNormalBase = globalNormal.getBaseType().getRowSchema();
+    UUID normalUuid = UUID.randomUUID();
+    globalNormalBase.setUUID(normalUuid);
+    RowCoder.overrideEncodingPositions(normalUuid, normalPositions);
+
+    Coder<Variant> globalSwappedCoder =
+        SchemaCoder.coderForFieldType(FieldType.logicalType(globalSwapped));
+    Coder<Variant> globalNormalCoder =
+        SchemaCoder.coderForFieldType(FieldType.logicalType(globalNormal));
+    assertNotEquals(globalSwappedCoder, globalNormalCoder);
+    assertEquals(coder1, globalSwappedCoder);
+    assertEquals(coder1.hashCode(), globalSwappedCoder.hashCode());
 
     // Malformed Variant bytes must still be wrapped in CoderException on the fallback path.
     Row badRow =
@@ -419,6 +449,52 @@ public class VariantLogicalTypeTest {
     RowCoder.of(overriddenBase).encode(badRow, badOut);
     assertThrows(
         CoderException.class, () -> coder1.decode(new ByteArrayInputStream(badOut.toByteArray())));
+  }
+
+  @Test
+  public void testNestedTruncatedOrCorruptChildThrowsOnSizeAndEncode() {
+    // 1-element array whose outer header/offsets are valid (total data = 2 bytes), but whose
+    // child slice at pos=4 is truncated or has an unknown primitive type id.
+    byte[] meta = new byte[] {0x01, 0x00, 0x00};
+    // Short string declaring length 10 ((10 << 2) | 1 = 0x29), only 2 bytes available.
+    Variant truncShortStr =
+        Variant.of(meta, new byte[] {0x03, 0x01, 0x00, 0x02, 0x29, 'a'}).getElement(0);
+    // Fixed-width INT64 (6 << 2 = 0x18, needs 9 bytes), only 2 bytes available.
+    Variant truncInt64 =
+        Variant.of(meta, new byte[] {0x03, 0x01, 0x00, 0x02, 0x18, 0x01}).getElement(0);
+    // Unknown primitive type id 21 (21 << 2 = 0x54).
+    Variant unknownPrim =
+        Variant.of(meta, new byte[] {0x03, 0x01, 0x00, 0x02, 0x54, 0x00}).getElement(0);
+
+    Coder<Variant> directCoder =
+        SchemaCoder.coderForFieldType(FieldType.logicalType(SqlTypes.VARIANT));
+    VariantLogicalType overridden = SerializableUtils.clone(new VariantLogicalType());
+    Schema overriddenBase = overridden.getBaseType().getRowSchema();
+    overriddenBase.setUUID(UUID.randomUUID());
+    Map<String, Integer> positions = new HashMap<>();
+    positions.put(VariantLogicalType.VALUE_FIELD, 0);
+    positions.put(VariantLogicalType.METADATA_FIELD, 1);
+    overriddenBase.setEncodingPositions(positions);
+    Coder<Variant> fallbackCoder = SchemaCoder.coderForFieldType(FieldType.logicalType(overridden));
+
+    ElementByteSizeObserver noopObserver =
+        new ElementByteSizeObserver() {
+          @Override
+          protected void reportElementSize(long elementByteSize) {}
+        };
+    for (Variant corrupt : Arrays.asList(truncShortStr, truncInt64, unknownPrim)) {
+      assertThrows(MalformedVariantException.class, corrupt::valueSize);
+      assertThrows(MalformedVariantException.class, corrupt::value);
+      assertThrows(
+          CoderException.class, () -> directCoder.encode(corrupt, new ByteArrayOutputStream()));
+      assertThrows(
+          CoderException.class, () -> directCoder.registerByteSizeObserver(corrupt, noopObserver));
+      assertThrows(
+          CoderException.class, () -> fallbackCoder.encode(corrupt, new ByteArrayOutputStream()));
+      assertThrows(
+          CoderException.class,
+          () -> fallbackCoder.registerByteSizeObserver(corrupt, noopObserver));
+    }
   }
 
   @Test

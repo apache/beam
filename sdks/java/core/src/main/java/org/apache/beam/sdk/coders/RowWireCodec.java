@@ -1266,13 +1266,21 @@ public final class RowWireCodec {
     if (value == null) {
       throw new CoderException("cannot encode a null Variant");
     }
+    byte[] metadata;
+    byte[] valueBytes;
+    try {
+      metadata = value.metadata();
+      valueBytes = value.value();
+    } catch (IllegalArgumentException e) {
+      throw new CoderException("Failed to encode Variant", e);
+    }
     ScratchPool pool = scratchPool();
     byte[] buf = pool.acquire();
     try {
       buf[0] = 2;
       buf[1] = 0;
-      int pos = packBytes(value.metadata(), buf, 2, out);
-      pos = packBytes(value.value(), buf, pos, out);
+      int pos = packBytes(metadata, buf, 2, out);
+      pos = packBytes(valueBytes, buf, pos, out);
       if (pos > 0) {
         out.write(buf, 0, pos);
       }
