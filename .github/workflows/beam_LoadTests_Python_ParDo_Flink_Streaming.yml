@@ -96,7 +96,7 @@ jobs:
         run: |
           echo "datetime=$(date '+%m%d%H%M%S' --utc)" >> $GITHUB_OUTPUT
       # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
-      - name: run ParDo Flink Streaming Python Load Test 1 (10 iterations)
+      - name: run ParDo Flink Streaming Python Load Test 5 (10 iterations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -104,7 +104,7 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.pardo_test \
             -Prunner=PortableRunner \
             -PpythonVersion=3.11 \
-            '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Flink_Streaming_test_arguments_1 }} --job_name=load-tests-python-flink-streaming-pardo-1-${{ steps.datetime.outputs.datetime }}' \
+            '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Flink_Streaming_test_arguments_1 }} --job_name=load-tests-python-flink-streaming-pardo-5-${{ steps.datetime.outputs.datetime }}' \
       - name: run ParDo Flink Streaming Python Load Test 2 (200 iterations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -114,7 +114,7 @@ jobs:
             -Prunner=PortableRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Flink_Streaming_test_arguments_2 }} --job_name=load-tests-python-flink-streaming-pardo-2-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Flink Streaming Python Load Test 3 (10 counters)
+      - name: run ParDo Flink Streaming Python Load Test 3 (10 counter operations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -123,7 +123,7 @@ jobs:
             -Prunner=PortableRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Flink_Streaming_test_arguments_3 }} --job_name=load-tests-python-flink-streaming-pardo-3-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Flink Streaming Python Load Test 4 (100 counters)
+      - name: run ParDo Flink Streaming Python Load Test 4 (100 counter operations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -132,7 +132,7 @@ jobs:
             -Prunner=PortableRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Flink_Streaming_test_arguments_4 }} --job_name=load-tests-python-flink-streaming-pardo-4-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Flink Streaming Python Load Test 5 (5 iterations)
+      - name: run ParDo Flink Streaming Python Load Test 6 (5 iterations, 10 counter operations, 3 counters)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run

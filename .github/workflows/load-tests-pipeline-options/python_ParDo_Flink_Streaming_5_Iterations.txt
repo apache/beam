@@ -16,9 +16,9 @@
 
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_flink_streaming_pardo_6
---influx_measurement=python_streaming_pardo_6
---input_options=''{\\"num_records\\":2000000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
+--metrics_table=python_flink_streaming_pardo_6_cal_r1
+--influx_measurement=python_streaming_pardo_6_cal_r1
+--input_options=''{\\"num_records\\":3000000,\\"key_size\\":10,\\"value_size\\":90,\\"algorithm\\":\\"lcg\\"}''
 --iterations=5
 --number_of_counter_operations=10
 --number_of_counters=3
