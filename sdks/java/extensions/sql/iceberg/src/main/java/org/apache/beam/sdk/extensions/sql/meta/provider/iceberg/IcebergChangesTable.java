@@ -17,9 +17,11 @@
  */
 package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,7 @@ import org.apache.beam.sdk.extensions.sql.meta.BeamSqlTableFilter;
 import org.apache.beam.sdk.extensions.sql.meta.ChangeRange;
 import org.apache.beam.sdk.extensions.sql.meta.ProjectSupport;
 import org.apache.beam.sdk.extensions.sql.meta.SchemaBaseBeamTable;
+import org.apache.beam.sdk.extensions.sql.meta.provider.ManagedOptions;
 import org.apache.beam.sdk.io.iceberg.IcebergCdcReadSchemaTransformProvider;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
@@ -41,15 +44,14 @@ import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
 /**
  * The changes of an Iceberg table, for a {@code CHANGES(...)} call, read through {@link
- * Managed#ICEBERG_CDC}. Rows carry their change kind as their {@code ValueKind}, and the {@code
- * include_metadata_columns} option appends metadata columns.
+ * Managed#ICEBERG_CDC}. Rows carry their change kind as their {@code ValueKind}. The metadata
+ * columns that the query names, and those that the {@code include_metadata_columns} option lists,
+ * are appended to the table's columns.
  *
  * <p>The range becomes the CDC read's {@code from_snapshot} and {@code to_snapshot}, or its {@code
  * from_timestamp} and {@code to_timestamp}. The read checks them against the table when the
@@ -94,7 +96,7 @@ class IcebergChangesTable extends SchemaBaseBeamTable {
   }
 
   static IcebergChangesTable of(
-      IcebergTable table, ChangeRange range, Map<String, Object> options) {
+      IcebergTable table, ChangeRange range, Map<String, Object> options, List<String> named) {
     Map<String, Object> checked =
         ManagedOptions.check(options, READ_CONFIG_SCHEMA, ownedOptions(range), "a CHANGES read");
 
@@ -109,7 +111,7 @@ class IcebergChangesTable extends SchemaBaseBeamTable {
     }
 
     Schema tableSchema = table.getSchema();
-    List<String> metadataColumns = metadataColumns(checked, tableSchema);
+    List<String> metadataColumns = metadataColumns(checked, named, tableSchema);
     Schema.Builder schema = Schema.builder().addFields(tableSchema.getFields());
     metadataColumns.forEach(column -> schema.addField(IcebergCdcMetadataColumns.beamField(column)));
 
@@ -139,9 +141,10 @@ class IcebergChangesTable extends SchemaBaseBeamTable {
         .build();
   }
 
-  /** The requested metadata columns, in the canonical order of the CDC source. */
+  /** The metadata columns that the option lists or the query names, in the CDC source's order. */
   @SuppressWarnings("unchecked")
-  private static List<String> metadataColumns(Map<String, Object> options, Schema tableSchema) {
+  private static List<String> metadataColumns(
+      Map<String, Object> options, List<String> named, Schema tableSchema) {
     List<String> requested =
         (List<String>) options.getOrDefault(INCLUDE_METADATA_COLUMNS, ImmutableList.of());
     for (String column : requested) {
@@ -156,7 +159,7 @@ class IcebergChangesTable extends SchemaBaseBeamTable {
           column);
     }
     return IcebergCdcMetadataColumns.SUPPORTED_COLUMNS.stream()
-        .filter(requested::contains)
+        .filter(column -> requested.contains(column) || named.contains(column))
         .collect(ImmutableList.toImmutableList());
   }
 

@@ -27,7 +27,20 @@ jobs:
     permissions:
       issues: write
       pull-requests: write
+      actions: write
     steps:
+    - name: Determine scan order
+      id: order
+      shell: bash
+      run: |
+        day=$(date -u +%d)
+        if (( 10#$day % 2 == 1 )); then
+          ascending=true
+        else
+          ascending=false
+        fi
+        echo "UTC day ${day}: ascending=${ascending}"
+        echo "ascending=${ascending}" >> "$GITHUB_OUTPUT"
     - uses: actions/stale@v11
       with:
         repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -44,3 +57,4 @@ jobs:
         exempt-pr-labels: "pinned,security"
         exempt-issue-labels: "pinned,security"
         operations-per-run: 100
+        ascending: ${{ steps.order.outputs.ascending }}

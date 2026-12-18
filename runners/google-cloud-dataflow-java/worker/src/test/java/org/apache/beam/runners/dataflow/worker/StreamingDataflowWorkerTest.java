@@ -59,6 +59,14 @@ import com.google.api.services.dataflow.model.WorkItem;
 import com.google.api.services.dataflow.model.WorkItemStatus;
 import com.google.api.services.dataflow.model.WriteInstruction;
 import com.google.auto.value.AutoValue;
+import com.google.common.cache.CacheStats;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.primitives.UnsignedLong;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.ServerSocket;
@@ -194,14 +202,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.TextFormat;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheStats;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedLong;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Uninterruptibles;
 import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
@@ -3541,6 +3541,118 @@ public class StreamingDataflowWorkerTest {
     worker.stop();
   }
 
+  private static class HookPrintFn extends DoFn<ValueWithRecordId<KV<Integer, Integer>>, String> {
+    private static final AtomicReference<Consumer<KV<Integer, Integer>>> ON_PROCESS_ELEMENT =
+        new AtomicReference<>();
+
+    @ProcessElement
+    public void processElement(ProcessContext c) {
+      KV<Integer, Integer> elem = c.element().getValue();
+      Consumer<KV<Integer, Integer>> hook = ON_PROCESS_ELEMENT.get();
+      if (hook != null) {
+        hook.accept(elem);
+      }
+      c.output(elem.getKey() + ":" + elem.getValue());
+    }
+  }
+
+  @Test
+  public void testUnboundedSources_sourceBytesIsolatedFromCounterExtractionAndConcurrentWork()
+      throws Exception {
+    List<Integer> finalizeTracker = Lists.newArrayList();
+    TestCountingSource.setFinalizeTracker(finalizeTracker);
+    AtomicReference<Iterable<CounterUpdate>> midBundleCounters = new AtomicReference<>();
+    HookPrintFn.ON_PROCESS_ELEMENT.set(
+        elem ->
+            // Simulate StreamingWorkerStatusReporter extracting modified delta counters after the
+            // ReadOperation has emitted the element, before WorkItemCommitRequest is built.
+            midBundleCounters.set(Lists.newArrayList(buildCounters())));
+
+    StreamingDataflowWorker worker =
+        makeWorker(
+            defaultWorkerParams()
+                .setInstructions(makeUnboundedSourcePipeline(2, new HookPrintFn()))
+                .publishCounters()
+                .build());
+    worker.start();
+
+    try {
+      server
+          .whenGetWorkCalled()
+          .thenReturn(
+              buildInput(
+                  "work {"
+                      + "  computation_id: \"computation\""
+                      + "  input_data_watermark: 0"
+                      + "  work {"
+                      + "    key: \"0000000000000001\""
+                      + "    sharding_key: 1"
+                      + "    work_token: 1"
+                      + "    cache_token: 1"
+                      + "  }"
+                      + "}",
+                  null));
+
+      Map<Long, Windmill.WorkItemCommitRequest> result = server.waitForAndGetCommits(1);
+      assertEquals(36L, result.get(1L).getSourceBytesProcessed());
+      assertNull(
+          getCounter(midBundleCounters.get(), "dataflow_source_bytes_processed-computation"));
+
+      // Verify concurrent work items on the same computation track distinct source_bytes_processed
+      // values independently without racing on a shared counter: sharding_key 2 starts fresh and
+      // reads 2 elements (36 bytes), while sharding_key 3 resumes from checkpoint 0 and reads 1
+      // element (18 bytes).
+      server.clearCommitsReceived();
+      CountDownLatch bothFinishedReading = new CountDownLatch(2);
+      HookPrintFn.ON_PROCESS_ELEMENT.set(
+          elem -> {
+            if (elem.getValue() == 1) {
+              bothFinishedReading.countDown();
+              try {
+                if (!bothFinishedReading.await(10, TimeUnit.SECONDS)) {
+                  throw new AssertionError("Timed out waiting for concurrent source work items");
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+              }
+            }
+          });
+
+      server
+          .whenGetWorkCalled()
+          .thenReturn(
+              buildInput(
+                  "work {"
+                      + "  computation_id: \"computation\""
+                      + "  input_data_watermark: 0"
+                      + "  work {"
+                      + "    key: \"0000000000000002\""
+                      + "    sharding_key: 2"
+                      + "    work_token: 2"
+                      + "    cache_token: 2"
+                      + "  }"
+                      + "  work {"
+                      + "    key: \"0000000000000003\""
+                      + "    sharding_key: 3"
+                      + "    work_token: 3"
+                      + "    cache_token: 3"
+                      + "    source_state {"
+                      + "      state: \"\000\""
+                      + "    }"
+                      + "  }"
+                      + "}",
+                  null));
+
+      result = server.waitForAndGetCommits(2);
+      assertEquals(36L, result.get(2L).getSourceBytesProcessed());
+      assertEquals(18L, result.get(3L).getSourceBytesProcessed());
+    } finally {
+      HookPrintFn.ON_PROCESS_ELEMENT.set(null);
+      worker.stop();
+    }
+  }
+
   @Test
   public void testUnboundedSourcesDrain() throws Exception {
     List<Integer> finalizeTracker = Lists.newArrayList();
@@ -4692,12 +4804,10 @@ public class StreamingDataflowWorkerTest {
   public void testLatencyAttributionToQueuedState() throws Exception {
     final int workToken = 3232; // A unique id makes it easier to search logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
-            makeDoFnInstruction(
-                new FakeSlowDoFn(clock, Duration.millis(1000)), 0, StringUtf8Coder.of()),
+            makeDoFnInstruction(blockingFn, 0, StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
     StreamingDataflowWorker worker =
@@ -4708,8 +4818,6 @@ public class StreamingDataflowWorkerTest {
                     // item in state QUEUED until the first work item is committed.
                     "--numberOfWorkerHarnessThreads=1")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
@@ -4720,34 +4828,39 @@ public class StreamingDataflowWorkerTest {
         .whenGetWorkCalled()
         .thenReturn(makeInput(workToken + 1, 0 /* timestamp */))
         .thenReturn(makeInput(workToken, 1 /* timestamp */));
-    server.waitForAndGetCommits(2);
 
+    Duration queuedDuration;
+    try {
+      BlockingFn.counter().acquire(1);
+      queuedDuration = awrSink.awaitIncreasingDurations(workToken, State.QUEUED, 2);
+    } finally {
+      BlockingFn.blocker().countDown();
+    }
+    server.waitForAndGetCommits(2);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.QUEUED));
-    assertEquals(Duration.ZERO, awrSink.getLatencyAttributionDuration(workToken + 1, State.QUEUED));
+    assertTrue(awrSink.getUpdateCount(workToken, State.QUEUED) >= 2);
+    assertTrue(queuedDuration.isLongerThan(Duration.ZERO));
+    assertTrue(
+        awrSink
+            .getLatencyAttributionDuration(workToken + 1, State.QUEUED)
+            .isShorterThan(queuedDuration));
   }
 
   @Test
   public void testLatencyAttributionToActiveState() throws Exception {
     final int workToken = 4242; // A unique id makes it easier to search logs.
 
-    FakeClock clock = new FakeClock();
-    // Inject processing latency on the fake clock in the worker via FakeSlowDoFn.
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
-            makeDoFnInstruction(
-                new FakeSlowDoFn(clock, Duration.millis(1000)), 0, StringUtf8Coder.of()),
+            makeDoFnInstruction(blockingFn, 0, StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
     StreamingDataflowWorker worker =
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
@@ -4755,19 +4868,25 @@ public class StreamingDataflowWorkerTest {
         new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
-    server.waitForAndGetCommits(1);
 
+    Duration activeDuration;
+    try {
+      BlockingFn.counter().acquire(1);
+      activeDuration = awrSink.awaitIncreasingDurations(workToken, State.ACTIVE, 2);
+    } finally {
+      BlockingFn.blocker().countDown();
+    }
+    server.waitForAndGetCommits(1);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.ACTIVE));
+    assertTrue(awrSink.getUpdateCount(workToken, State.ACTIVE) >= 2);
+    assertTrue(activeDuration.isLongerThan(Duration.ZERO));
   }
 
   @Test
   public void testLatencyAttributionToReadingState() throws Exception {
     final int workToken = 5454; // A unique id makes it easier to find logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
@@ -4778,46 +4897,48 @@ public class StreamingDataflowWorkerTest {
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
-    // Inject latency on the fake clock when the server receives a GetData call that isn't
-    // only for refreshing active work.
+    // Hold the non-refresh GetData call until multiple heartbeats report increasing READING time.
+    AtomicReference<ActiveWorkRefreshSink> awrSinkRef = new AtomicReference<>();
     ActiveWorkRefreshSink awrSink =
         new ActiveWorkRefreshSink(
             (request) -> {
-              clock.sleep(Duration.millis(1000));
+              awrSinkRef.get().awaitIncreasingDurations(workToken, State.READING, 2);
               return emptyDataResponder(request);
             });
+    awrSinkRef.set(awrSink);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0 /* timestamp */));
     server.waitForAndGetCommits(1);
-
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.READING));
+    assertTrue(awrSink.getUpdateCount(workToken, State.READING) >= 2);
+    assertTrue(
+        awrSink
+            .getLatencyAttributionDuration(workToken, State.READING)
+            .isLongerThan(Duration.ZERO));
   }
 
   @Test
   public void testLatencyAttributionToCommittingState() throws Exception {
     final int workToken = 6464; // A unique id makes it easier to find logs.
 
-    FakeClock clock = new FakeClock();
     List<ParallelInstruction> instructions =
         Arrays.asList(
             makeSourceInstruction(StringUtf8Coder.of()),
             makeSinkInstruction(StringUtf8Coder.of(), 0));
 
-    // Inject latency on the fake clock when the server receives a CommitWork call.
+    ActiveWorkRefreshSink awrSink =
+        new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
 
+    // Hold CommitWork until multiple heartbeats report increasing COMMITTING time.
     server
         .whenCommitWorkCalled()
         .answerByDefault(
             (request) -> {
-              clock.sleep(Duration.millis(1000));
+              awrSink.awaitIncreasingDurations(workToken, State.COMMITTING, 2);
               return Windmill.CommitWorkResponse.getDefaultInstance();
             });
 
@@ -4825,21 +4946,17 @@ public class StreamingDataflowWorkerTest {
         makeWorker(
             defaultWorkerParams("--activeWorkRefreshPeriodMillis=100")
                 .setInstructions(instructions)
-                .setClock(clock)
-                .setExecutorSupplier(clock::newFakeScheduledExecutor)
                 .build());
     worker.start();
 
-    ActiveWorkRefreshSink awrSink =
-        new ActiveWorkRefreshSink(StreamingDataflowWorkerTest::emptyDataResponder);
     server.whenGetDataCalled().answerByDefault(awrSink::getData).delayEachResponseBy(Duration.ZERO);
     server.whenGetWorkCalled().thenReturn(makeInput(workToken, 0L /* microseconds */));
     server.waitForAndGetCommits(1);
-
+    Duration committingDuration = awrSink.awaitIncreasingDurations(workToken, State.COMMITTING, 2);
     worker.stop();
 
-    assertEquals(
-        Duration.millis(1000), awrSink.getLatencyAttributionDuration(workToken, State.COMMITTING));
+    assertTrue(awrSink.getUpdateCount(workToken, State.COMMITTING) >= 2);
+    assertTrue(committingDuration.isLongerThan(Duration.ZERO));
   }
 
   @Test
@@ -6430,14 +6547,59 @@ public class StreamingDataflowWorkerTest {
     private final Function<GetDataRequest, GetDataResponse> responder;
     private final Map<Long, EnumMap<LatencyAttribution.State, Duration>> totalDurations =
         new HashMap<>();
+    private final Map<Long, EnumMap<LatencyAttribution.State, Integer>> updateCounts =
+        new HashMap<>();
 
     ActiveWorkRefreshSink(Function<GetDataRequest, GetDataResponse> responder) {
       this.responder = responder;
     }
 
-    Duration getLatencyAttributionDuration(long workToken, LatencyAttribution.State state) {
+    synchronized Duration getLatencyAttributionDuration(
+        long workToken, LatencyAttribution.State state) {
       EnumMap<LatencyAttribution.State, Duration> durations = totalDurations.get(workToken);
       return durations == null ? Duration.ZERO : durations.getOrDefault(state, Duration.ZERO);
+    }
+
+    synchronized int getUpdateCount(long workToken, LatencyAttribution.State state) {
+      EnumMap<LatencyAttribution.State, Integer> counts = updateCounts.get(workToken);
+      return counts == null ? 0 : counts.getOrDefault(state, 0);
+    }
+
+    synchronized Duration awaitIncreasingDurations(
+        long workToken, LatencyAttribution.State state, int minUpdates) {
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      try {
+        while (getUpdateCount(workToken, state) < minUpdates) {
+          long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          if (remainingMillis <= 0) {
+            break;
+          }
+          wait(remainingMillis);
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeException(e);
+      }
+      return getLatencyAttributionDuration(workToken, state);
+    }
+
+    // Track the max duration per (workToken, state) and count strictly increasing non-zero
+    // updates so tests can verify multiple heartbeats advance latency attribution.
+    private void recordLatencyAttributions(long workToken, List<LatencyAttribution> attributions) {
+      EnumMap<LatencyAttribution.State, Duration> durations =
+          totalDurations.computeIfAbsent(
+              workToken, unused -> new EnumMap<>(LatencyAttribution.State.class));
+      for (LatencyAttribution la : attributions) {
+        Duration cur = Duration.millis(la.getTotalDurationMillis());
+        Duration prev = durations.getOrDefault(la.getState(), Duration.ZERO);
+        if (!cur.isLongerThan(prev)) {
+          continue;
+        }
+        durations.put(la.getState(), cur);
+        updateCounts
+            .computeIfAbsent(workToken, unused -> new EnumMap<>(LatencyAttribution.State.class))
+            .merge(la.getState(), 1, Integer::sum);
+      }
     }
 
     boolean isActiveWorkRefresh(GetDataRequest request) {
@@ -6466,34 +6628,21 @@ public class StreamingDataflowWorkerTest {
       if (!isActiveWorkRefresh(request)) {
         return responder.apply(request);
       }
-      for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
-        for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
-          for (LatencyAttribution la : keyedRequest.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    keyedRequest.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+      synchronized (this) {
+        for (ComputationGetDataRequest computationRequest : request.getRequestsList()) {
+          for (KeyedGetDataRequest keyedRequest : computationRequest.getRequestsList()) {
+            recordLatencyAttributions(
+                keyedRequest.getWorkToken(), keyedRequest.getLatencyAttributionList());
           }
         }
-      }
-      for (ComputationHeartbeatRequest heartbeatRequest :
-          request.getComputationHeartbeatRequestList()) {
-        for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
-          for (LatencyAttribution la : heartbeat.getLatencyAttributionList()) {
-            EnumMap<LatencyAttribution.State, Duration> durations =
-                totalDurations.computeIfAbsent(
-                    heartbeat.getWorkToken(),
-                    (Long workToken) ->
-                        new EnumMap<LatencyAttribution.State, Duration>(
-                            LatencyAttribution.State.class));
-            Duration cur = Duration.millis(la.getTotalDurationMillis());
-            durations.compute(la.getState(), (s, d) -> d == null || d.isShorterThan(cur) ? cur : d);
+        for (ComputationHeartbeatRequest heartbeatRequest :
+            request.getComputationHeartbeatRequestList()) {
+          for (HeartbeatRequest heartbeat : heartbeatRequest.getHeartbeatRequestsList()) {
+            recordLatencyAttributions(
+                heartbeat.getWorkToken(), heartbeat.getLatencyAttributionList());
           }
         }
+        notifyAll();
       }
       return emptyDataResponder(request);
     }

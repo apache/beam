@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.extensions.sql.meta.provider.delta;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.service.AutoService;
 import org.apache.beam.sdk.extensions.sql.meta.BeamSqlTable;
@@ -39,6 +39,15 @@ import org.apache.beam.sdk.extensions.sql.meta.provider.TableProvider;
  * TYPE 'delta'
  * LOCATION '/path/to/delta/orders'
  * TBLPROPERTIES '{"version": 1}'
+ * }</pre>
+ *
+ * <p>The changes of a table with Change Data Feed enabled ({@code delta.enableChangeDataFeed =
+ * true}) can be read with {@code CHANGES(...)}, from a start version or timestamp up to an optional
+ * end version or timestamp:
+ *
+ * <pre>{@code
+ * SELECT * FROM CHANGES(orders, 2, 5)
+ * WITH ('include_metadata_columns' = ARRAY['_change_type', '_commit_version'])
  * }</pre>
  */
 @AutoService(TableProvider.class)

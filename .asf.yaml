@@ -48,8 +48,34 @@ github:
     merge: true
     rebase: false
 
+  pull_requests:
+    # Limit open non-draft PRs per user without write access to keep review queues manageable.
+    # Committers and users with write access are not affected. See AI_POLICY.md and #41911.
+    creation_cap:
+      enabled: true
+      max_open_pull_requests: 3
+      include_drafts: false
+      # Trusted repeat external contributors exempt from the cap.
+      # Note: asfyaml syncs GitHub's bypass list to match this list verbatim; every login must be valid.
+      bypass_users:
+        - aIbrahiim
+        - AMOOOMA
+        - jk-shah
+        - bvolpato
+        - acrites
+        - arunpandianp
+        - tarun-google
+        - tkaymak
+        - junaiddshaukat
+        - sjvanrossum
+        - mutianf
+        - prodriguezdefino
+        - iht
+
   protected_branches:
     master: {}
+    release-2.79: {}
+    release-2.78.0-postrelease: {}
     release-2.78: {}
     release-2.77.0-postrelease: {}
     release-2.77: {}
@@ -136,7 +162,7 @@ github:
     release-2.12.0: {}
     release-2.11.0: {}
     release-2.10.0: {}
-    release-2.8.0: {}
+    release-2.9.0: {}
     release-2.8.0: {}
     release-2.7.0: {}
     release-2.6.0: {}

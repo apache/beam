@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.util.construction;
 
+import com.google.common.base.MoreObjects;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Objects;
@@ -36,7 +37,6 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.PValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -528,7 +528,8 @@ public class PTransformMatchers {
       if (PTransformTranslation.WRITE_FILES_TRANSFORM_URN.equals(
           PTransformTranslation.urnForTransformOrNull(application.getTransform()))) {
         try {
-          return WriteFilesTranslation.isRunnerDeterminedSharding((AppliedPTransform) application);
+          return WriteFilesTranslation.isRunnerDeterminedSharding((AppliedPTransform) application)
+              && !WriteFilesTranslation.isAutoSharded((AppliedPTransform) application);
         } catch (IOException exc) {
           throw new RuntimeException(
               String.format(

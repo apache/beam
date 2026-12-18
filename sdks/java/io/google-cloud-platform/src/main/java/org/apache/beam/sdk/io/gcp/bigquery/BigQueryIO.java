@@ -17,15 +17,15 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.MoreObjects.firstNonNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.resolveTempLocation;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryResourceNaming.createTempTableReference;
 import static org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter.BAD_RECORD_TAG;
 import static org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter.RECORDING_ROUTER;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.firstNonNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.client.json.JsonFactory;
 import com.google.api.services.bigquery.model.Clustering;
@@ -48,6 +48,17 @@ import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ProtoSchemaConverter;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.cloud.bigquery.storage.v1.ReadStream;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Function;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Predicates;
+import com.google.common.base.Strings;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -156,17 +167,6 @@ import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Function;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Suppliers;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.slf4j.Logger;
@@ -3053,6 +3053,8 @@ public class BigQueryIO {
 
     abstract @Nullable ValueProvider<String> getLoadJobProjectId();
 
+    abstract @Nullable ValueProvider<String> getLoadJobReservation();
+
     abstract @Nullable InsertRetryPolicy getFailedInsertRetryPolicy();
 
     abstract @Nullable ValueProvider<String> getCustomGcsTempLocation();
@@ -3173,6 +3175,8 @@ public class BigQueryIO {
       abstract Builder<T> setMethod(Write.Method method);
 
       abstract Builder<T> setLoadJobProjectId(ValueProvider<String> loadJobProjectId);
+
+      abstract Builder<T> setLoadJobReservation(ValueProvider<String> loadJobReservation);
 
       abstract Builder<T> setFailedInsertRetryPolicy(InsertRetryPolicy retryPolicy);
 
@@ -3677,6 +3681,31 @@ public class BigQueryIO {
     }
 
     /**
+     * Sets the reservation passed to BigQuery load jobs, including schema-update load jobs, and any
+     * copy jobs created by the {@link Method#FILE_LOADS} write. BigQuery's use of the reservation
+     * for copy jobs may differ from its use for load jobs. The resource name must be in the form
+     * {@code projects/{project}/locations/{location}/reservations/{reservation}}. If not set,
+     * BigQuery selects a reservation according to its assignment rules.
+     *
+     * <p>This is only applicable when the resolved write method is {@link Method#FILE_LOADS}.
+     */
+    public Write<T> withLoadJobReservation(String loadJobReservation) {
+      checkArgument(loadJobReservation != null, "loadJobReservation cannot be null");
+      checkArgument(!loadJobReservation.isEmpty(), "loadJobReservation cannot be empty");
+      return withLoadJobReservation(StaticValueProvider.of(loadJobReservation));
+    }
+
+    /**
+     * Same as {@link #withLoadJobReservation(String)}, with a runtime value. If the provider
+     * resolves to {@code null}, BigQuery selects a reservation according to its assignment rules.
+     * An empty value is invalid.
+     */
+    public Write<T> withLoadJobReservation(ValueProvider<String> loadJobReservation) {
+      checkArgument(loadJobReservation != null, "loadJobReservation cannot be null");
+      return toBuilder().setLoadJobReservation(loadJobReservation).build();
+    }
+
+    /**
      * Choose the frequency at which file writes are triggered.
      *
      * <p>This is only applicable when the write method is set to {@link Method#FILE_LOADS} or
@@ -4123,9 +4152,7 @@ public class BigQueryIO {
       checkArgument(
           1
               == Iterables.size(
-                  allToArgs.stream()
-                      .filter(Predicates.notNull()::apply)
-                      .collect(Collectors.toList())),
+                  allToArgs.stream().filter(Predicates.notNull()).collect(Collectors.toList())),
           "Exactly one of jsonTableRef, tableFunction, or dynamicDestinations must be set");
 
       List<?> allSchemaArgs =
@@ -4133,14 +4160,16 @@ public class BigQueryIO {
       checkArgument(
           2
               > Iterables.size(
-                  allSchemaArgs.stream()
-                      .filter(Predicates.notNull()::apply)
-                      .collect(Collectors.toList())),
+                  allSchemaArgs.stream().filter(Predicates.notNull()).collect(Collectors.toList())),
           "No more than one of jsonSchema, schemaFromView, or dynamicDestinations may be set");
 
       // Perform some argument checks
       BigQueryOptions bqOptions = input.getPipeline().getOptions().as(BigQueryOptions.class);
       Write.Method method = resolveMethod(input);
+      checkArgument(
+          getLoadJobReservation() == null || method == Method.FILE_LOADS,
+          "withLoadJobReservation is only supported when using FILE_LOADS, but the method was %s.",
+          method);
       if (input.isBounded() == IsBounded.UNBOUNDED) {
         if (method == Write.Method.FILE_LOADS || method == Write.Method.STORAGE_WRITE_API) {
           Duration triggeringFrequency =
@@ -4562,6 +4591,7 @@ public class BigQueryIO {
                 destinationCoder,
                 getCustomGcsTempLocation(),
                 getLoadJobProjectId(),
+                getLoadJobReservation(),
                 getIgnoreUnknownValues(),
                 elementCoder,
                 rowWriterFactory,

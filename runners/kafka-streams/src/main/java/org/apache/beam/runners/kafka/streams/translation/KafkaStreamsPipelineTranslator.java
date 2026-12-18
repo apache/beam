@@ -18,6 +18,9 @@
 package org.apache.beam.runners.kafka.streams.translation;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import java.util.Map;
 import java.util.Set;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
@@ -32,9 +35,6 @@ import org.apache.beam.sdk.util.construction.graph.PipelineNode;
 import org.apache.beam.sdk.util.construction.graph.QueryablePipeline;
 import org.apache.beam.sdk.util.construction.graph.TrivialNativeTransformExpander;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 
 /**
  * Translates a portable Beam pipeline into a Kafka Streams {@link
@@ -148,8 +148,7 @@ public class KafkaStreamsPipelineTranslator {
           .getComponentsBuilder()
           .putTransforms(
               entry.getKey(),
-              transform
-                  .toBuilder()
+              transform.toBuilder()
                   .setSpec(
                       RunnerApi.FunctionSpec.newBuilder()
                           .setUrn(PTransformTranslation.READ_TRANSFORM_URN)

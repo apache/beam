@@ -20,17 +20,13 @@
 For internal use only, no backward compatibility guarantees.
 """
 
-# ruff: noqa: UP006
 import collections.abc
 import dataclasses
+from collections.abc import Callable
+from collections.abc import Sequence
 from functools import partial
 from typing import Any
-from typing import Callable
-from typing import Dict
-from typing import List
 from typing import Optional
-from typing import Sequence
-from typing import Tuple
 from typing import Union
 from typing import get_args
 from typing import get_origin
@@ -147,7 +143,7 @@ def _beam_fieldtype_from_arrow_type(
 
 
 def _option_as_arrow_metadata(beam_option: schema_pb2.Option, *,
-                              prefix: bytes) -> Tuple[bytes, bytes]:
+                              prefix: bytes) -> tuple[bytes, bytes]:
   return (
       prefix + beam_option.name.encode('UTF-8'),
       beam_option.SerializeToString())
@@ -271,7 +267,7 @@ else:
 
 def _arrow_type_from_beam_fieldtype(
     beam_fieldtype: schema_pb2.FieldType,
-) -> Tuple[pa.DataType, Optional[Dict[bytes, bytes]]]:
+) -> tuple[pa.DataType, Optional[dict[bytes, bytes]]]:
   # Note this function is not concerned with beam_fieldtype.nullable, as
   # nullability is a property of the Field in Arrow.
   type_info = beam_fieldtype.WhichOneof("type_info")
@@ -335,7 +331,7 @@ def _from_arrow_value_fn(typ) -> Optional[Callable[[Any], Any]]:
     not_none = [arg for arg in args if arg is not type(None)]
     return _from_arrow_value_fn(not_none[0]) if len(not_none) == 1 else None
   if origin in (list,
-                collections.abc.Sequence,
+                Sequence,
                 collections.abc.MutableSequence,
                 collections.abc.Iterable,
                 collections.abc.Collection) and args:
@@ -413,7 +409,7 @@ class PyarrowBatchConverter(BatchConverter):
         values[name] = convert(values[name])
       yield self._element_type.user_type(**values)
 
-  def combine_batches(self, batches: List[pa.Table]):
+  def combine_batches(self, batches: list[pa.Table]):
     return pa.concat_tables(batches)
 
   def get_length(self, batch: pa.Table):
@@ -461,7 +457,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
       for val in batch:
         yield self._convert(val.as_py())
 
-  def combine_batches(self, batches: List[pa.Array]):
+  def combine_batches(self, batches: list[pa.Array]):
     return pa.concat_arrays(batches)
 
   def get_length(self, batch: pa.Array):

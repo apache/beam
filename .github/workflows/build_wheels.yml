@@ -28,7 +28,7 @@ on:
     paths: ['sdks/python/**', 'model/**', 'release/**']
   pull_request:
     branches: ['master', 'release-*']
-    paths: ['sdks/python/**', 'model/**', 'release/**']
+    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
@@ -40,6 +40,8 @@ env:
   # Use github.* context; workflow env is not bash-evaluated.
   GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ github.ref_name }}/${{ github.sha }}-${{ github.run_id }}/"
 
+permissions:
+  contents: read
 
 jobs:
 
@@ -49,7 +51,6 @@ jobs:
     runs-on: [self-hosted, ubuntu-24.04, main]
     env:
       EVENT_NAME: ${{ github.event_name }}
-      # Keep in sync with py_version matrix value below - if changed, change that as well.
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
     outputs:
       gcp-variables-set: ${{ steps.check_gcp_variables.outputs.gcp-variables-set }}
@@ -220,12 +221,10 @@ jobs:
         run: gcloud storage cp -r --predefined-acl=publicRead source/* ${GCP_PATH}
 
   build_wheels:
-    name: Build python ${{matrix.py_version}} wheels on ${{matrix.os_python.arch}} for ${{ matrix.os_python.os }}
+    name: Build python wheels on ${{ matrix.os_python.arch }} for ${{ matrix.os_python.os }}
     needs:
       - check_env_variables
       - build_source
-    env:
-      CIBW_ARCHS_LINUX: ${{matrix.os_python.arch}}
     runs-on: ${{ matrix.os_python.runner }}
     timeout-minutes: 480
     strategy:
@@ -235,11 +234,14 @@ jobs:
           {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, main], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
           {"os": "macos-15", "runner": "macos-15", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
           {"os": "windows-latest", "runner": "windows-latest", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
-          {"os": "ubuntu-24.04", "runner": "ubuntu-22.04", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64" }
+          {"os": "ubuntu-24.04", "runner": "ubuntu-24.04-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64", cibw_archs: "auto" }
         ]
-        # Keep in sync (remove asterisks) with PY_VERSIONS_FULL env var above - if changed, change that as well.
-        py_version: ["cp311-", "cp312-", "cp313-", "cp314-"]
     steps:
+    - name: Checkout GitHub Actions
+      uses: actions/checkout@v7
+      with:
+        sparse-checkout: .github/actions
+        persist-credentials: false
     - name: Download python source distribution from artifacts
       uses: actions/download-artifact@v8
       with:
@@ -256,83 +258,38 @@ jobs:
       with:
         python-version: '3.11'
     - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
-      if: ${{matrix.os_python.arch == 'aarch64'}}
+      # Only needed when cross-compiling, i.e. for rows that don't build
+      # natively (the aarch64 row now sets cibw_archs and runs on an arm64
+      # runner).
+      if: ${{ matrix.os_python.arch == 'aarch64' && !matrix.os_python.cibw_archs }}
       name: Set up QEMU
-    - name: Install cibuildwheel
-      # note: sync cibuildwheel version with gradle task sdks:python:bdistPy* steps
-      run: pip install cibuildwheel==3.4.0 setuptools
-    - name: Build wheel
-      # Only build wheel if it is one of the target versions for this platform, otherwise no-op
-      if: ${{ contains(matrix.os_python.python, matrix.py_version) }}
-      working-directory: apache-beam-source
-      env:
-        CIBW_BUILD: ${{ matrix.py_version }}*
-        # TODO: https://github.com/apache/beam/issues/23048
-        CIBW_SKIP: "*-musllinux_*"
-        CIBW_BEFORE_BUILD: pip install cython==0.29.36 numpy --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools
-      # note(https://github.com/pypa/cibuildwheel/issues/1692): cibuildwheel appears to timeout occasionally.
-      run: |
-        cibuildwheel --print-build-identifiers
-        for attempt in 1 2 3; do
-          if cibuildwheel --output-dir wheelhouse; then
-            exit 0
-          fi
-          echo "cibuildwheel failed on attempt ${attempt}. Will retry."
-          rm -rf wheelhouse
-        done
-        exit 1
-      shell: bash
-    - name: install sha512sum on MacOS
-      if: startsWith(matrix.os_python.os, 'macos')
-      run: brew install coreutils
-    - name: Add checksums
-      if: ${{ contains(matrix.os_python.python, matrix.py_version) }}
-      working-directory: apache-beam-source/wheelhouse/
-      run: |
-        for file in *.whl; do
-          sha512sum $file > ${file}.sha512
-        done
-      shell: bash
+    - name: Build wheels
+      uses: ./.github/actions/build-python-wheels
+      with:
+        package-dir: apache-beam-source
+        output-dir: apache-beam-source/wheelhouse
+        build-identifiers: "${{ matrix.os_python.python }}"
+        # Native arm64 runners build for their own architecture, so the aarch64
+        # leg sets cibw_archs to "auto" instead of the emulated CIBW_ARCHS_LINUX.
+        archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
     - name: Upload wheels as artifacts
-      if: ${{ contains(matrix.os_python.python, matrix.py_version) }}
       uses: actions/upload-artifact@v7
       with:
-        name: wheelhouse-${{ matrix.py_version }}${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
+        name: wheelhouse-${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
         path: apache-beam-source/wheelhouse/
     - name: Build RC wheels
-      # Only build wheel if it is one of the target versions for this platform, otherwise no-op
-      if: ${{ needs.build_source.outputs.is_rc == 1 && contains(matrix.os_python.python, matrix.py_version) }}
-      working-directory: apache-beam-source-rc
-      env:
-        CIBW_BUILD: ${{ matrix.py_version }}*
-        # TODO: https://github.com/apache/beam/issues/23048
-        CIBW_SKIP: "*-musllinux_*"
-        CIBW_BEFORE_BUILD: pip install cython==0.29.36 numpy --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools
-      # note(https://github.com/pypa/cibuildwheel/issues/1692): cibuildwheel appears to timeout occasionally.
-      run: |
-        cibuildwheel --print-build-identifiers
-        for attempt in 1 2 3; do
-          if cibuildwheel --output-dir wheelhouse; then
-            exit 0
-          fi
-          echo "cibuildwheel failed on attempt ${attempt}. Will retry."
-          rm -rf wheelhouse
-        done
-        exit 1
-      shell: bash
-    - name: Add RC checksums
       if: ${{ needs.build_source.outputs.is_rc == 1 }}
-      working-directory: apache-beam-source-rc/wheelhouse/
-      run: |
-        for file in *.whl; do
-          sha512sum $file > ${file}.sha512
-        done
-      shell: bash
+      uses: ./.github/actions/build-python-wheels
+      with:
+        package-dir: apache-beam-source-rc
+        output-dir: apache-beam-source-rc/wheelhouse
+        build-identifiers: "${{ matrix.os_python.python }}"
+        archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
     - name: Upload RC wheels as artifacts
       if: ${{ needs.build_source.outputs.is_rc == 1 }}
       uses: actions/upload-artifact@v7
       with:
-        name: wheelhouse-rc${{ needs.build_source.outputs.rc_num }}-${{ matrix.py_version }}${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
+        name: wheelhouse-rc${{ needs.build_source.outputs.rc_num }}-${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
         path: apache-beam-source-rc/wheelhouse/
 
   upload_wheels_to_gcs:

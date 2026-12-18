@@ -20,9 +20,11 @@
 # pytype: skip-file
 
 import concurrent.futures
+import concurrent.futures.process
 import copy
 import inspect
 import logging
+import numbers
 import random
 import sys
 import time
@@ -341,7 +343,7 @@ class RestrictionProvider(object):
   def truncate(self, element, restriction):
     """Truncates the provided restriction into a restriction representing a
     finite amount of work when the pipeline is
-    `draining <https://docs.google.com/document/d/1NExwHlj-2q2WUGhSO4jTu8XGhDPmm3cllSN8IMmWci8/edit#> for additional details about drain.>_`.  # pylint: disable=line-too-long
+    `draining <https://beam.apache.org/documentation/programming-guide/#truncating-during-drain>`_.  # pylint: disable=line-too-long
     By default, if the restriction is bounded then the restriction will be
     returned otherwise None will be returned.
 
@@ -548,8 +550,8 @@ class _ContextParam(_DoFnParam):
           "A context manager constructor (not a fully constructed context "
           "manager) must be passed to avoid issues with one-shot managers. "
           "For example, "
-          "write {class_name}(tempfile.TemporaryDirectory, args=(...)) "
-          "rather than {class_name}(tempfile.TemporaryDirectory(...))")
+          f"write {class_name}(tempfile.TemporaryDirectory, args=(...)) "
+          f"rather than {class_name}(tempfile.TemporaryDirectory(...))")
     super().__init__(f'{class_name}_{name or id(self)}')
     self.context_manager_constructor = context_manager_constructor
     self.args = args
@@ -1715,8 +1717,8 @@ class ParDo(PTransformWithSideInputs):
 
       if input_batch_type is None:
         raise TypeError(
-            "process_batch method on {self.fn!r} does not have "
-            "an input type annoation")
+            f"process_batch method on {self.fn!r} does not have "
+            "an input type annotation")
 
       try:
         # Generate a batch converter to convert between the input type and the
@@ -1739,7 +1741,7 @@ class ParDo(PTransformWithSideInputs):
         # TODO: Mention process method in this error
         raise TypeError(
             f"process_batch method on {self.fn!r} does not have "
-            "a return type annoation")
+            "a return type annotation")
 
       # Generate a batch converter to convert between the output type and the
       # (batch) output type of process_batch
@@ -2696,8 +2698,15 @@ class _SubprocessDoFn(DoFn):
 
   def _call_remote(self, method, *args, **kwargs):
     if self._pool is None:
-      self._pool = concurrent.futures.ProcessPoolExecutor(1)
-      self._pool.submit(self._remote_init, self._serialized_fn).result()
+      for attempt in range(3):
+        self._pool = concurrent.futures.ProcessPoolExecutor(1)
+        try:
+          self._pool.submit(self._remote_init, self._serialized_fn).result()
+          break
+        except concurrent.futures.process.BrokenProcessPool:
+          self._terminate_pool()
+          if attempt == 2:
+            raise
     try:
       return self._pool.submit(method, *args, **kwargs).result(
           self._timeout if method == self._remote_process else None)
@@ -3670,6 +3679,7 @@ class GroupBy(PTransform):
 
   def expand(self, pcoll):
     input_type = pcoll.element_type or typing.Any
+    key_func = self._key_func()
     # Map(lambda) produces a label formatted like this, but it cannot be
     # changed without breaking update compat. Here, we pin to the transform
     # name used in the 2.68 release to avoid breaking changes when the line
@@ -3677,7 +3687,7 @@ class GroupBy(PTransform):
     return (
         pcoll
         | "Map(<lambda at core.py:3503>)" >>
-        Map(lambda x: (self._key_func()(x), x)).with_output_types(
+        Map(lambda x: (key_func(x), x)).with_output_types(
             typehints.Tuple[self._key_type_hint(input_type), input_type])
         | GroupByKey())
 
@@ -3829,13 +3839,14 @@ class Partition(PTransformWithSideInputs):
     """A DoFn that applies a PartitionFn."""
     def process(self, element, partitionfn, n, *args, **kwargs):
       partition = partitionfn.partition_for(element, n, *args, **kwargs)
-      import numbers
-      if isinstance(partition,
-                    bool) or not isinstance(partition, numbers.Integral):
-        raise ValueError(
-            f"PartitionFn yielded a '{type(partition).__name__}' "
-            "when it should only yield integers")
-      if not 0 <= int(partition) < n:
+      if type(partition) is not int:
+        if isinstance(partition,
+                      bool) or not isinstance(partition, numbers.Integral):
+          raise ValueError(
+              f"PartitionFn yielded a '{type(partition).__name__}' "
+              "when it should only yield integers")
+        partition = int(partition)
+      if not 0 <= partition < n:
         raise ValueError(
             'PartitionFn specified out-of-bounds partition index: '
             '%d not in [0, %d)' % (partition, n))

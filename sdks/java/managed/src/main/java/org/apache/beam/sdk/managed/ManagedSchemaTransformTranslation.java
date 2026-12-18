@@ -22,19 +22,31 @@ import static org.apache.beam.sdk.schemas.transforms.SchemaTransformTranslation.
 import static org.apache.beam.sdk.util.construction.PTransformTranslation.TransformPayloadTranslator;
 
 import com.google.auto.service.AutoService;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.util.construction.TransformPayloadTranslatorRegistrar;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 public class ManagedSchemaTransformTranslation {
   static class ManagedSchemaTransformTranslator
       extends SchemaTransformPayloadTranslator<ManagedSchemaTransform> {
+    private final ManagedSchemaTransformProvider provider;
+
+    ManagedSchemaTransformTranslator() {
+      this(new ManagedSchemaTransformProvider());
+    }
+
+    @VisibleForTesting
+    ManagedSchemaTransformTranslator(ManagedSchemaTransformProvider provider) {
+      this.provider = provider;
+    }
+
     @Override
     public SchemaTransformProvider provider() {
-      return new ManagedSchemaTransformProvider(null);
+      return provider;
     }
 
     @Override
