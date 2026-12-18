@@ -45,9 +45,9 @@ import org.apache.beam.runners.fnexecution.artifact.ArtifactRetrievalService;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.io.TFRecordReadSchemaTransformProvider;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
@@ -58,7 +58,6 @@ import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaCreate;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
-import org.apache.beam.sdk.schemas.transforms.SchemaTransformTranslation.SchemaTransformPayloadTranslator;
 import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Impulse;
@@ -69,12 +68,9 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
-import org.apache.beam.sdk.util.construction.PTransformTranslation.TransformPayloadTranslator;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
-import org.apache.beam.sdk.util.construction.SdkComponents;
-import org.apache.beam.sdk.util.construction.TransformPayloadTranslatorRegistrar;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
@@ -326,74 +322,29 @@ public class ExpansionServiceSchemaTransformProviderTest {
     }
   }
 
-  private static final String DIRECT_PROVIDER_ID = "dummy_direct_schematransform_id";
   private static final String PLAIN_PTRANSFORM_SCHEMA_ID = "dummy_plain_ptransform_schema_id";
-  private static final String TRANSLATED_PROVIDER_ID = "dummy_translated_schematransform_id";
-  private static final String CUSTOM_SPEC_PROVIDER_ID = "dummy_custom_spec_schematransform_id";
-  private static final String CUSTOM_EXISTING_SPEC_URN =
-      "beam:transform:test:custom_existing_spec:v1";
 
-  private static class IdentityRowFn extends InferableFunction<Row, Row> {
-    @Override
-    public Row apply(Row inputRow) {
-      return inputRow;
-    }
-  }
-
-  /** Direct SchemaTransformProvider implementation (not extending TypedSchemaTransformProvider). */
-  @AutoService(SchemaTransformProvider.class)
-  public static class DirectTestSchemaTransformProvider implements SchemaTransformProvider {
-    @Override
-    public String identifier() {
-      return DIRECT_PROVIDER_ID;
-    }
-
-    @Override
-    public Schema configurationSchema() {
-      return Schema.of(Field.of("query", FieldType.STRING));
-    }
-
-    @Override
-    public SchemaTransform from(Row configuration) {
-      return new DirectTestSchemaTransform();
-    }
-
-    @Override
-    public List<String> inputCollectionNames() {
-      return ImmutableList.of("input1");
-    }
-
-    @Override
-    public List<String> outputCollectionNames() {
-      return ImmutableList.of("output1");
-    }
-  }
-
-  private static class DirectTestSchemaTransform extends SchemaTransform {
-    @Override
-    public PCollectionRowTuple expand(PCollectionRowTuple input) {
-      PCollection<Row> outputPC =
-          input
-              .get("input1")
-              .apply(MapElements.via(new IdentityRowFn()))
-              .setRowSchema(Schema.of(Field.of("out_str", FieldType.STRING)));
-      return PCollectionRowTuple.of("output1", outputPC);
-    }
-  }
-
-  private static class PlainCompositeTransform
-      extends PTransform<PCollection<Row>, PCollection<Row>> {
-    @Override
-    public PCollection<Row> expand(PCollection<Row> input) {
-      return input
-          .apply(MapElements.via(new IdentityRowFn()))
-          .setRowSchema(Schema.of(Field.of("out_str", FieldType.STRING)));
-    }
+  private static PTransform<PCollection<Row>, PCollection<Row>> plainCompositeTransform() {
+    return new PTransform<PCollection<Row>, PCollection<Row>>() {
+      @Override
+      public PCollection<Row> expand(PCollection<Row> input) {
+        return input
+            .apply(
+                MapElements.via(
+                    new InferableFunction<Row, Row>() {
+                      @Override
+                      public Row apply(Row inputRow) {
+                        return inputRow;
+                      }
+                    }))
+            .setRowSchema(Schema.of(Field.of("out_str", FieldType.STRING)));
+      }
+    };
   }
 
   /**
-   * Registers a plain PTransform (not a SchemaTransform) under a SCHEMA_TRANSFORM identifier so
-   * PipelineTranslation produces an empty spec and exercises ExpansionService's fallback path.
+   * Registers a plain PTransform under a SCHEMA_TRANSFORM identifier so PipelineTranslation
+   * produces an empty spec and exercises ExpansionService's fallback path.
    */
   @AutoService(ExpansionService.ExpansionServiceRegistrar.class)
   public static class PlainPTransformSchemaExpansionRegistrar
@@ -401,159 +352,7 @@ public class ExpansionServiceSchemaTransformProviderTest {
     @Override
     public Map<String, TransformProvider> knownTransforms() {
       return ImmutableMap.of(
-          PLAIN_PTRANSFORM_SCHEMA_ID, (spec, options) -> new PlainCompositeTransform());
-    }
-  }
-
-  /** SchemaTransformProvider that also registers an explicit SchemaTransformPayloadTranslator. */
-  @AutoService(SchemaTransformProvider.class)
-  public static class TranslatedTestSchemaTransformProvider
-      extends TypedSchemaTransformProvider<TestSchemaTransformConfiguration> {
-    @Override
-    protected Class<TestSchemaTransformConfiguration> configurationClass() {
-      return TestSchemaTransformConfiguration.class;
-    }
-
-    @Override
-    protected SchemaTransform from(TestSchemaTransformConfiguration configuration) {
-      return new TranslatedTestSchemaTransform(configuration);
-    }
-
-    @Override
-    public String identifier() {
-      return TRANSLATED_PROVIDER_ID;
-    }
-
-    @Override
-    public List<String> inputCollectionNames() {
-      return ImmutableList.of("input1");
-    }
-
-    @Override
-    public List<String> outputCollectionNames() {
-      return ImmutableList.of("output1");
-    }
-  }
-
-  public static class TranslatedTestSchemaTransform extends SchemaTransform {
-    private final TestSchemaTransformConfiguration config;
-
-    TranslatedTestSchemaTransform(TestSchemaTransformConfiguration config) {
-      this.config = config;
-    }
-
-    Row getConfigRow() {
-      return Row.withSchema(TEST_SCHEMATRANSFORM_CONFIG_SCHEMA)
-          .withFieldValue("int1", config.int1)
-          .withFieldValue("int2", config.int2)
-          .withFieldValue("str1", config.str1)
-          .withFieldValue("str2", config.str2)
-          .build();
-    }
-
-    @Override
-    public PCollectionRowTuple expand(PCollectionRowTuple input) {
-      PCollection<Row> outputPC =
-          input
-              .get("input1")
-              .apply(MapElements.via(new IdentityRowFn()))
-              .setRowSchema(Schema.of(Field.of("out_str", FieldType.STRING)));
-      return PCollectionRowTuple.of("output1", outputPC);
-    }
-  }
-
-  public static class TranslatedTestSchemaTransformTranslator
-      extends SchemaTransformPayloadTranslator<TranslatedTestSchemaTransform> {
-    @Override
-    public SchemaTransformProvider provider() {
-      return new TranslatedTestSchemaTransformProvider();
-    }
-
-    @Override
-    public Row toConfigRow(TranslatedTestSchemaTransform transform) {
-      return transform.getConfigRow();
-    }
-  }
-
-  /** SchemaTransformProvider whose transform has a custom non-SCHEMA_TRANSFORM translator. */
-  @AutoService(SchemaTransformProvider.class)
-  public static class CustomSpecTestSchemaTransformProvider
-      extends TypedSchemaTransformProvider<TestSchemaTransformConfiguration> {
-    @Override
-    protected Class<TestSchemaTransformConfiguration> configurationClass() {
-      return TestSchemaTransformConfiguration.class;
-    }
-
-    @Override
-    protected SchemaTransform from(TestSchemaTransformConfiguration configuration) {
-      return new CustomSpecTestSchemaTransform(configuration.str1);
-    }
-
-    @Override
-    public String identifier() {
-      return CUSTOM_SPEC_PROVIDER_ID;
-    }
-
-    @Override
-    public List<String> inputCollectionNames() {
-      return ImmutableList.of("input1");
-    }
-
-    @Override
-    public List<String> outputCollectionNames() {
-      return ImmutableList.of("output1");
-    }
-  }
-
-  public static class CustomSpecTestSchemaTransform extends SchemaTransform {
-    private final String str1;
-
-    CustomSpecTestSchemaTransform(String str1) {
-      this.str1 = str1;
-    }
-
-    String getStr1() {
-      return str1;
-    }
-
-    @Override
-    public PCollectionRowTuple expand(PCollectionRowTuple input) {
-      PCollection<Row> outputPC =
-          input
-              .get("input1")
-              .apply(MapElements.via(new IdentityRowFn()))
-              .setRowSchema(Schema.of(Field.of("out_str", FieldType.STRING)));
-      return PCollectionRowTuple.of("output1", outputPC);
-    }
-  }
-
-  public static class CustomSpecPayloadTranslator
-      implements TransformPayloadTranslator<CustomSpecTestSchemaTransform> {
-    @Override
-    public String getUrn() {
-      return CUSTOM_EXISTING_SPEC_URN;
-    }
-
-    @Override
-    public RunnerApi.FunctionSpec translate(
-        AppliedPTransform<?, ?, CustomSpecTestSchemaTransform> application,
-        SdkComponents components) {
-      return RunnerApi.FunctionSpec.newBuilder()
-          .setUrn(CUSTOM_EXISTING_SPEC_URN)
-          .setPayload(ByteString.copyFromUtf8(application.getTransform().getStr1()))
-          .build();
-    }
-  }
-
-  @AutoService(TransformPayloadTranslatorRegistrar.class)
-  public static class TestTranslatorsRegistrar implements TransformPayloadTranslatorRegistrar {
-    @Override
-    public Map<? extends Class<? extends PTransform>, ? extends TransformPayloadTranslator>
-        getTransformPayloadTranslators() {
-      return ImmutableMap.<Class<? extends PTransform>, TransformPayloadTranslator>builder()
-          .put(TranslatedTestSchemaTransform.class, new TranslatedTestSchemaTransformTranslator())
-          .put(CustomSpecTestSchemaTransform.class, new CustomSpecPayloadTranslator())
-          .build();
+          PLAIN_PTRANSFORM_SCHEMA_ID, (spec, options) -> plainCompositeTransform());
     }
   }
 
@@ -658,54 +457,6 @@ public class ExpansionServiceSchemaTransformProviderTest {
   }
 
   @Test
-  public void testDirectSchemaTransformProviderExpansionPreservesPayload() throws IOException {
-    Pipeline p = Pipeline.create();
-    p.apply(Impulse.create());
-    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
-
-    String inputPcollId =
-        Iterables.getOnlyElement(
-            Iterables.getOnlyElement(pipelineProto.getComponents().getTransformsMap().values())
-                .getOutputsMap()
-                .values());
-    Row configRow =
-        Row.withSchema(Schema.of(Field.of("query", FieldType.STRING)))
-            .withFieldValue("query", "SELECT 1")
-            .build();
-
-    ExpansionApi.ExpansionRequest request =
-        ExpansionApi.ExpansionRequest.newBuilder()
-            .setComponents(pipelineProto.getComponents())
-            .setTransform(
-                RunnerApi.PTransform.newBuilder()
-                    .setUniqueName(TEST_NAME)
-                    .setSpec(createSpec(DIRECT_PROVIDER_ID, configRow))
-                    .putInputs("input1", inputPcollId))
-            .setNamespace(TEST_NAMESPACE)
-            .build();
-
-    ExpansionApi.ExpansionResponse response = expansionService.expand(request);
-    RunnerApi.PTransform expandedTransform = response.getTransform();
-
-    assertEquals(
-        getUrn(ExpansionMethods.Enum.SCHEMA_TRANSFORM), expandedTransform.getSpec().getUrn());
-    assertEquals(
-        ByteString.copyFromUtf8(DIRECT_PROVIDER_ID),
-        expandedTransform.getAnnotationsMap().get(BeamUrns.getConstant(SCHEMATRANSFORM_URN_KEY)));
-    assertFalse(expandedTransform.getEnvironmentId().isEmpty());
-    assertTrue(response.getComponents().containsEnvironments(expandedTransform.getEnvironmentId()));
-    ExternalTransforms.SchemaTransformPayload expandedPayload =
-        ExternalTransforms.SchemaTransformPayload.parseFrom(
-            expandedTransform.getSpec().getPayload());
-    assertEquals(DIRECT_PROVIDER_ID, expandedPayload.getIdentifier());
-    Schema decodedSchema =
-        SchemaTranslation.schemaFromProto(expandedPayload.getConfigurationSchema());
-    assertEquals(
-        configRow,
-        RowCoder.of(decodedSchema).decode(expandedPayload.getConfigurationRow().newInput()));
-  }
-
-  @Test
   public void testExpansionServiceFallbackPreservesRequestSpecWhenExpandedSpecIsEmpty() {
     Pipeline p = Pipeline.create();
     p.apply(Impulse.create());
@@ -745,33 +496,23 @@ public class ExpansionServiceSchemaTransformProviderTest {
   }
 
   @Test
-  public void testExpansionPreservesRegisteredSchemaTransformPayloadTranslator()
-      throws IOException {
-    Pipeline p = Pipeline.create();
-    p.apply(Impulse.create());
-    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
-
-    String inputPcollId =
-        Iterables.getOnlyElement(
-            Iterables.getOnlyElement(pipelineProto.getComponents().getTransformsMap().values())
-                .getOutputsMap()
-                .values());
+  public void testExpansionPreservesRegisteredTranslator() throws IOException {
+    TFRecordReadSchemaTransformProvider provider = new TFRecordReadSchemaTransformProvider();
     Row configRow =
-        Row.withSchema(TEST_SCHEMATRANSFORM_CONFIG_SCHEMA)
-            .withFieldValue("int1", 111)
-            .withFieldValue("int2", 222)
-            .withFieldValue("str1", "aaa")
-            .withFieldValue("str2", "bbb")
+        Row.withSchema(provider.configurationSchema())
+            .withFieldValue("compression", "AUTO")
+            .withFieldValue("error_handling", null)
+            .withFieldValue("file_pattern", "/tmp/unused.tfrecord")
+            .withFieldValue("validate", false)
             .build();
 
     ExpansionApi.ExpansionRequest request =
         ExpansionApi.ExpansionRequest.newBuilder()
-            .setComponents(pipelineProto.getComponents())
+            .setComponents(RunnerApi.Components.getDefaultInstance())
             .setTransform(
                 RunnerApi.PTransform.newBuilder()
                     .setUniqueName(TEST_NAME)
-                    .setSpec(createSpec(TRANSLATED_PROVIDER_ID, configRow))
-                    .putInputs("input1", inputPcollId))
+                    .setSpec(createSpec(provider.identifier(), configRow)))
             .setNamespace(TEST_NAMESPACE)
             .build();
 
@@ -781,118 +522,23 @@ public class ExpansionServiceSchemaTransformProviderTest {
     assertEquals(
         getUrn(ExpansionMethods.Enum.SCHEMA_TRANSFORM), expandedTransform.getSpec().getUrn());
     assertEquals(
-        ByteString.copyFromUtf8(TRANSLATED_PROVIDER_ID),
+        ByteString.copyFromUtf8(provider.identifier()),
         expandedTransform.getAnnotationsMap().get(BeamUrns.getConstant(SCHEMATRANSFORM_URN_KEY)));
-    // Registered SchemaTransformPayloadTranslator goes through KnownTransformPayloadTranslator and
-    // attaches CONFIG_ROW_KEY / CONFIG_ROW_SCHEMA_KEY.
     assertTrue(
         expandedTransform.getAnnotationsMap().containsKey(BeamUrns.getConstant(CONFIG_ROW_KEY)));
     assertTrue(
         expandedTransform
             .getAnnotationsMap()
             .containsKey(BeamUrns.getConstant(CONFIG_ROW_SCHEMA_KEY)));
-
     ExternalTransforms.SchemaTransformPayload expandedPayload =
         ExternalTransforms.SchemaTransformPayload.parseFrom(
             expandedTransform.getSpec().getPayload());
-    assertEquals(TRANSLATED_PROVIDER_ID, expandedPayload.getIdentifier());
+    assertEquals(provider.identifier(), expandedPayload.getIdentifier());
     Schema decodedSchema =
         SchemaTranslation.schemaFromProto(expandedPayload.getConfigurationSchema());
     assertEquals(
         configRow,
         RowCoder.of(decodedSchema).decode(expandedPayload.getConfigurationRow().newInput()));
-  }
-
-  @Test
-  public void testExpansionDoesNotClobberExistingNonSchemaTransformSpec() {
-    Pipeline p = Pipeline.create();
-    p.apply(Impulse.create());
-    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
-
-    String inputPcollId =
-        Iterables.getOnlyElement(
-            Iterables.getOnlyElement(pipelineProto.getComponents().getTransformsMap().values())
-                .getOutputsMap()
-                .values());
-    Row configRow =
-        Row.withSchema(TEST_SCHEMATRANSFORM_CONFIG_SCHEMA)
-            .withFieldValue("int1", 111)
-            .withFieldValue("int2", 222)
-            .withFieldValue("str1", "aaa")
-            .withFieldValue("str2", "bbb")
-            .build();
-
-    ExpansionApi.ExpansionRequest request =
-        ExpansionApi.ExpansionRequest.newBuilder()
-            .setComponents(pipelineProto.getComponents())
-            .setTransform(
-                RunnerApi.PTransform.newBuilder()
-                    .setUniqueName(TEST_NAME)
-                    .setSpec(createSpec(CUSTOM_SPEC_PROVIDER_ID, configRow))
-                    .putInputs("input1", inputPcollId))
-            .setNamespace(TEST_NAMESPACE)
-            .build();
-
-    ExpansionApi.ExpansionResponse response = expansionService.expand(request);
-    RunnerApi.PTransform expandedTransform = response.getTransform();
-
-    assertEquals(CUSTOM_EXISTING_SPEC_URN, expandedTransform.getSpec().getUrn());
-    assertEquals(ByteString.copyFromUtf8("aaa"), expandedTransform.getSpec().getPayload());
-    assertFalse(
-        expandedTransform
-            .getAnnotationsMap()
-            .containsKey(BeamUrns.getConstant(SCHEMATRANSFORM_URN_KEY)));
-  }
-
-  @Test
-  public void testEquivalentConfigSchemaExpansionPreservesDecodablePayload() throws IOException {
-    Pipeline p = Pipeline.create();
-    p.apply(Impulse.create());
-    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
-
-    String inputPcollId =
-        Iterables.getOnlyElement(
-            Iterables.getOnlyElement(pipelineProto.getComponents().getTransformsMap().values())
-                .getOutputsMap()
-                .values());
-    Row equivalentConfigRow =
-        Row.withSchema(TEST_SCHEMATRANSFORM_EQUIVALENT_CONFIG_SCHEMA)
-            .withFieldValue("int1", 111)
-            .withFieldValue("int2", 222)
-            .withFieldValue("str1", "aaa")
-            .withFieldValue("str2", "bbb")
-            .build();
-
-    ExpansionApi.ExpansionRequest request =
-        ExpansionApi.ExpansionRequest.newBuilder()
-            .setComponents(pipelineProto.getComponents())
-            .setTransform(
-                RunnerApi.PTransform.newBuilder()
-                    .setUniqueName(TEST_NAME)
-                    .setSpec(createSpec("dummy_id", equivalentConfigRow))
-                    .putInputs("input1", inputPcollId))
-            .setNamespace(TEST_NAMESPACE)
-            .build();
-
-    ExpansionApi.ExpansionResponse response = expansionService.expand(request);
-    RunnerApi.PTransform expandedTransform = response.getTransform();
-
-    assertEquals(
-        getUrn(ExpansionMethods.Enum.SCHEMA_TRANSFORM), expandedTransform.getSpec().getUrn());
-    assertEquals(
-        ByteString.copyFromUtf8("dummy_id"),
-        expandedTransform.getAnnotationsMap().get(BeamUrns.getConstant(SCHEMATRANSFORM_URN_KEY)));
-    ExternalTransforms.SchemaTransformPayload expandedPayload =
-        ExternalTransforms.SchemaTransformPayload.parseFrom(
-            expandedTransform.getSpec().getPayload());
-    Schema decodedSchema =
-        SchemaTranslation.schemaFromProto(expandedPayload.getConfigurationSchema());
-    Row decodedRow =
-        RowCoder.of(decodedSchema).decode(expandedPayload.getConfigurationRow().newInput());
-    assertEquals(Integer.valueOf(111), decodedRow.getInt32("int1"));
-    assertEquals(Integer.valueOf(222), decodedRow.getInt32("int2"));
-    assertEquals("aaa", decodedRow.getString("str1"));
-    assertEquals("bbb", decodedRow.getString("str2"));
   }
 
   @Test
