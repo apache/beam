@@ -105,8 +105,7 @@ test('postReview: posts COMMENT summary and applies ready-for-human when 0 findi
       assert.deepEqual(h.reviews[0].comments, []);
       assert.match(h.reviews[0].body, /No issues found\./);
       assert.deepEqual(h.addedLabels, [
-        { issue_number: 101, labels: ['reviewed-by-gemini'] },
-        { issue_number: 101, labels: ['ready-for-human'] },
+        { issue_number: 101, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
     }
@@ -153,8 +152,7 @@ test('postReview: posts COMMENT and applies ready-for-human when only Low/Nit fi
       assert.equal(h.reviews[0].comments.length, 2);
       assert.doesNotMatch(h.reviews[0].body, /Action required before human review/);
       assert.deepEqual(h.addedLabels, [
-        { issue_number: 102, labels: ['reviewed-by-gemini'] },
-        { issue_number: 102, labels: ['ready-for-human'] },
+        { issue_number: 102, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
     }
@@ -349,8 +347,7 @@ test('postReview: ignores reply comments and applies ready-for-human when prior 
       assert.equal(h.reviews[0].event, 'COMMENT');
       assert.match(h.reviews[0].body, /All clean\./);
       assert.deepEqual(h.addedLabels, [
-        { issue_number: 105, labels: ['reviewed-by-gemini'] },
-        { issue_number: 105, labels: ['ready-for-human'] },
+        { issue_number: 105, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
     }
   );

@@ -40,7 +40,6 @@ const AUTHOR_ATTESTATION_CHECKED_REGEX =
 const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface ProcessPullDeps {
-  githubClient?: any;
   getChecksStatusFn?: (
     owner: string,
     repo: string,
@@ -383,8 +382,7 @@ export async function processPull(
     let remindCheckState = await getChecksStatusFn(
       REPO_OWNER,
       REPO,
-      pull.head.sha,
-      deps.githubClient
+      pull.head.sha
     );
     return await remindIfChecksCompleted(
       pull,
