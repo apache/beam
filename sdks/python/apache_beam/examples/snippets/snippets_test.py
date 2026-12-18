@@ -655,12 +655,14 @@ class SnippetsTest(unittest.TestCase):
         tokens=[
             token('Cats', 0, 1),
             token('sleep', 5, 1),
-            token('Dogs', 12, 3),
-            token('run', 17, 3),
+            token('.', 10, 1),
+            token('Dogs', 12, 4),
+            token('run', 17, 4),
+            token('.', 20, 4),
         ])
     self.assertEqual(
         snippets.analyze_dependency_tree(response),
-        [{'sleep': ['Cats', 'sleep']}, {'run': ['Dogs', 'run']}])
+        [{'sleep': ['Cats', 'sleep', '.']}, {'run': ['Dogs', 'run', '.']}])
 
   def test_model_custom_source(self):
     snippets.model_custom_source(100)
