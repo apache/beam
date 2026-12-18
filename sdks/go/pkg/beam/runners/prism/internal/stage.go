@@ -225,6 +225,13 @@ progress:
 				break progress // exit progress loop on close.
 			}
 		case <-progTick.C:
+			if wk == nil {
+				// Runner transforms are executed by prism itself and have no SDK
+				// worker to request progress from. Their bundle response and data
+				// channels are already closed, but if this goroutine was delayed
+				// by more than a tick, select may pick the ticker first.
+				continue progress
+			}
 			ticked = true
 			resp, err := b.Progress(ctx, wk)
 			if err != nil {
