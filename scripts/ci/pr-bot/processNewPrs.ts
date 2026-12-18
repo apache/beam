@@ -58,26 +58,27 @@ export interface ProcessPullDeps {
   nowMs?: number;
 }
 
-function stripFencedCodeBlocks(markdown: string): string {
+function stripFencesAndBlockHtmlComments(markdown: string): string {
   const lines = markdown.split(/\r?\n/);
   const out: string[] = [];
   let inFenceChar = "";
   let inFenceLen = 0;
+  let inBlockHtmlComment = false;
+
   for (const line of lines) {
-    if (!inFenceChar) {
-      const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
-      if (openMatch) {
-        const fence = openMatch[1];
-        const info = openMatch[2];
-        // CommonMark: backtick info strings cannot contain backticks.
-        if (fence[0] !== "`" || !info.includes("`")) {
-          inFenceChar = fence[0];
-          inFenceLen = fence.length;
-          continue;
+    if (inBlockHtmlComment) {
+      const closeIdx = line.indexOf("-->");
+      if (closeIdx !== -1) {
+        inBlockHtmlComment = false;
+        const remainder = line.slice(closeIdx + 3);
+        if (remainder.trim() !== "") {
+          out.push(remainder);
         }
       }
-      out.push(line);
-    } else {
+      continue;
+    }
+
+    if (inFenceChar) {
       const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
       if (
         closeMatch &&
@@ -87,20 +88,103 @@ function stripFencedCodeBlocks(markdown: string): string {
         inFenceChar = "";
         inFenceLen = 0;
       }
+      continue;
     }
+
+    // CommonMark §4.6 HTML block type 2: line starting with `<!--` hides until `-->` or EOF.
+    const commentStartMatch = line.match(/^[ \t]*<!--/);
+    if (commentStartMatch) {
+      const afterStart = line.slice(commentStartMatch[0].length);
+      const closeIdx = afterStart.indexOf("-->");
+      if (closeIdx === -1) {
+        inBlockHtmlComment = true;
+      } else {
+        const remainder = afterStart.slice(closeIdx + 3);
+        if (remainder.trim() !== "") {
+          out.push(remainder);
+        }
+      }
+      continue;
+    }
+
+    const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const fence = openMatch[1];
+      const info = openMatch[2];
+      // CommonMark: backtick info strings cannot contain backticks.
+      if (fence[0] !== "`" || !info.includes("`")) {
+        inFenceChar = fence[0];
+        inFenceLen = fence.length;
+        continue;
+      }
+    }
+
+    out.push(line);
   }
+
   return out.join("\n");
 }
 
 function stripInlineCodeSpans(markdown: string): string {
-  // Replace inline backtick code spans (e.g. `<!--` or `` `foo` ``) so
-  // literal HTML comment markers inside code spans do not swallow prose.
-  return markdown.replace(/(`+)([\s\S]*?)\1/g, " ");
+  // CommonMark §6.1 inline code-span scanner:
+  // - spans cannot cross blank lines (paragraphs are scanned independently)
+  // - backslash-escaped backticks outside spans are literal
+  // - an opening run of N backticks closes only on a run of exact length N
+  // - unclosed runs remain literal text
+  const paragraphs = markdown.split(/\r?\n[ \t]*\r?\n/);
+  const strippedParagraphs = paragraphs.map((para) => {
+    let out = "";
+    let i = 0;
+    while (i < para.length) {
+      if (para[i] === "\\" && i + 1 < para.length && para[i + 1] === "`") {
+        out += "\\`";
+        i += 2;
+        continue;
+      }
+      if (para[i] === "`") {
+        let openEnd = i;
+        while (openEnd < para.length && para[openEnd] === "`") {
+          openEnd++;
+        }
+        const tickLen = openEnd - i;
+        let j = openEnd;
+        let closeStart = -1;
+        while (j < para.length) {
+          if (para[j] === "`") {
+            let runEnd = j;
+            while (runEnd < para.length && para[runEnd] === "`") {
+              runEnd++;
+            }
+            if (runEnd - j === tickLen) {
+              closeStart = j;
+              j = runEnd;
+              break;
+            }
+            j = runEnd;
+          } else {
+            j++;
+          }
+        }
+        if (closeStart !== -1) {
+          out += " ";
+          i = j;
+        } else {
+          out += para.slice(i, openEnd);
+          i = openEnd;
+        }
+        continue;
+      }
+      out += para[i];
+      i++;
+    }
+    return out;
+  });
+  return strippedParagraphs.join("\n\n");
 }
 
 export function hasAuthorReviewAttestation(body?: string): boolean {
-  const withoutFences = stripFencedCodeBlocks(body || "");
-  const withoutInlineCode = stripInlineCodeSpans(withoutFences);
+  const withoutBlocks = stripFencesAndBlockHtmlComments(body || "");
+  const withoutInlineCode = stripInlineCodeSpans(withoutBlocks);
   const sanitized = withoutInlineCode.replace(/<!--[\s\S]*?-->/g, "");
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(sanitized);
 }
@@ -445,6 +529,15 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
     );
+    let gate1StateChanged = false;
+    if (
+      prState.firstAwaitingAutomatedReviewAt ||
+      prState.lastAutomatedReviewFallbackCommentAt
+    ) {
+      prState.firstAwaitingAutomatedReviewAt = 0;
+      prState.lastAutomatedReviewFallbackCommentAt = 0;
+      gate1StateChanged = true;
+    }
     if (
       !prState.lastMissingAttestationCommentAt ||
       nowMs - prState.lastMissingAttestationCommentAt >=
@@ -455,6 +548,9 @@ export async function processPull(
         commentStrings.missingAuthorAttestation()
       );
       prState.lastMissingAttestationCommentAt = nowMs;
+      gate1StateChanged = true;
+    }
+    if (gate1StateChanged) {
       await stateClient.writePrState(pull.number, prState);
     }
     return;

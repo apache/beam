@@ -61,17 +61,25 @@ describe("Pr", function () {
       const testPr = new Pr({});
       assert.equal(testPr.lastMissingAttestationCommentAt, 0);
       assert.equal(testPr.lastAutomatedReviewCommentAt, 0);
+      assert.equal(testPr.firstAwaitingAutomatedReviewAt, 0);
+      assert.equal(testPr.lastAutomatedReviewFallbackCommentAt, 0);
     });
 
     it("should deserialize gating reminder timestamps", function () {
       const ts1 = 1700000000000;
       const ts2 = 1700000100000;
+      const ts3 = 1700000200000;
+      const ts4 = 1700000300000;
       const testPr = new Pr({
         lastMissingAttestationCommentAt: ts1,
         lastAutomatedReviewCommentAt: ts2,
+        firstAwaitingAutomatedReviewAt: ts3,
+        lastAutomatedReviewFallbackCommentAt: ts4,
       });
       assert.equal(testPr.lastMissingAttestationCommentAt, ts1);
       assert.equal(testPr.lastAutomatedReviewCommentAt, ts2);
+      assert.equal(testPr.firstAwaitingAutomatedReviewAt, ts3);
+      assert.equal(testPr.lastAutomatedReviewFallbackCommentAt, ts4);
     });
   });
 });

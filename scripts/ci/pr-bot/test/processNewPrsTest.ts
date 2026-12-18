@@ -154,6 +154,34 @@ describe("processNewPrs gating", function () {
       ),
       true
     );
+    // Multi-backtick inline code span wrapping a longer backtick run does not swallow attestation.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "Discusses `` ``` `` fences.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n\nRan `npm test`."
+      ),
+      true
+    );
+    // Escaped or stray backtick before attestation does not swallow across paragraphs.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "Mentions \\` backtick.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n\nRan `npm test`."
+      ),
+      true
+    );
+    // Unclosed block HTML comment at line start hides attestation to EOF.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "<!-- unclosed block comment\n- [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
+    // Unclosed triple-backtick inside a closed HTML comment does not swallow attestation below.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "<!--\n```md\n-->\n- [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      true
+    );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
@@ -358,14 +386,57 @@ describe("processNewPrs gating", function () {
     assert.equal(stalledComments.length, 1);
     assert(stalledComments[0].includes("/gemini review"));
 
-    // Once reviewed-by-gemini arrives with blocking findings, still posts blocking-findings notice.
+    // Duplicate fallback notice is suppressed within 7 days and re-sent after 7 days.
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 6 * ONE_DAY_MS,
+    });
+    assert.equal(stalledComments.length, 1);
+
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS,
+    });
+    assert.equal(stalledComments.length, 2);
+
+    // Falling back behind Gate 1 clears firstAwaitingAutomatedReviewAt and lastAutomatedReviewFallbackCommentAt.
+    stalledPull.body = UNATTESTED_BODY;
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 1000,
+    });
+    assert.equal(
+      (await stateClient.getPrState(304)).firstAwaitingAutomatedReviewAt,
+      0
+    );
+    assert.equal(
+      (await stateClient.getPrState(304)).lastAutomatedReviewFallbackCommentAt,
+      0
+    );
+
+    // Re-attesting starts a fresh Gate 2 hold timer, and once reviewed-by-gemini arrives with blocking findings, posts blocking-findings notice.
+    stalledPull.body = ATTESTED_BODY;
     stalledPull.labels.push({ name: "reviewed-by-gemini" });
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 60 * 1000,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 2000,
     });
-    assert.equal(stalledComments.length, 2);
-    assert(stalledComments[1].includes("automated review findings remain open"));
+    assert(
+      stalledComments[stalledComments.length - 1].includes(
+        "automated review findings remain open"
+      )
+    );
+
+    // Adding ready-for-human clears Gate 2 hold/fallback timestamps back to 0.
+    stalledPull.labels.push({ name: "ready-for-human" });
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 3000,
+    });
+    const cleared304 = await stateClient.getPrState(304);
+    assert.equal(cleared304.firstAwaitingAutomatedReviewAt, 0);
+    assert.equal(cleared304.lastAutomatedReviewFallbackCommentAt, 0);
+    assert.equal(cleared304.lastAutomatedReviewCommentAt, 0);
   });
 
   it("persists cleared gate reminder timestamps before early return and ignores bot-only requested_reviewers", async function () {

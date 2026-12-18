@@ -186,6 +186,8 @@ async function setNextActionAuthor(
   await nextActionAuthor(pull.number, existingLabels);
   let prState = await stateClient.getPrState(pull.number);
   prState.nextAction = AUTHOR_ACTION;
+  prState.firstAwaitingAutomatedReviewAt = 0;
+  prState.lastAutomatedReviewFallbackCommentAt = 0;
   await stateClient.writePrState(pull.number, prState);
 }
 
