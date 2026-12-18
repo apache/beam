@@ -97,7 +97,8 @@ If your pipeline relies on one or more individual Python files or non-Python dat
 
 To stage individual files, run your pipeline with the `--files_to_stage` (or `--file_to_stage`) pipeline option:
 
-        --files_to_stage="/path/to/my_module.py,/path/to/data_config.json"
+        --files_to_stage="/path/to/my_module.py"
+        --files_to_stage="/path/to/data_config.json"
 
 When the pipeline runs, the runner uploads these files and makes them available on the workers in the worker's staged files directory.
 
