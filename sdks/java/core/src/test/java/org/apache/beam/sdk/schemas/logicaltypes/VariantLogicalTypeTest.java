@@ -19,20 +19,26 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.coders.RowWireCodec;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -42,6 +48,7 @@ import org.apache.beam.sdk.schemas.variant.MalformedVariantException;
 import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.schemas.variant.VariantType;
 import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.junit.Test;
@@ -235,10 +242,110 @@ public class VariantLogicalTypeTest {
     assertArrayEquals(rowBytes.toByteArray(), directBytes.toByteArray());
     assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(directBytes.toByteArray())));
 
-    // Constructing a RowCoder must not mutate static BASE_SCHEMA's UUID.
-    java.util.UUID baseUuidBefore = VariantLogicalType.BASE_SCHEMA.getUUID();
-    RowCoder.of(EVENT_SCHEMA);
+    // Cloning a schema must isolate the logical type's base schema from static BASE_SCHEMA.
+    UUID baseUuidBefore = VariantLogicalType.BASE_SCHEMA.getUUID();
+    Schema clonedEventSchema = SerializableUtils.clone(EVENT_SCHEMA);
+    Schema clonedBaseSchema =
+        clonedEventSchema
+            .getField("payload")
+            .getType()
+            .getLogicalType()
+            .getBaseType()
+            .getRowSchema();
+    assertNotSame(VariantLogicalType.BASE_SCHEMA, clonedBaseSchema);
+    clonedBaseSchema.setUUID(UUID.randomUUID());
     assertEquals(baseUuidBefore, VariantLogicalType.BASE_SCHEMA.getUUID());
+  }
+
+  @Test
+  public void testDirectCoderByteSizeAndLargePayload() throws Exception {
+    Coder<Variant> coder = SchemaCoder.coderForFieldType(FieldType.logicalType(SqlTypes.VARIANT));
+    // Long string > 128 bytes exercises packBytes flush-and-return-0 and multi-byte VarInt sizing.
+    byte[] textBytes = "x".repeat(200).getBytes(StandardCharsets.UTF_8);
+    byte[] longStringVal = new byte[5 + textBytes.length];
+    longStringVal[0] = (byte) (16 << 2); // PRIMITIVE_STRING
+    longStringVal[1] = (byte) textBytes.length;
+    System.arraycopy(textBytes, 0, longStringVal, 5, textBytes.length);
+    Variant large = Variant.of(new byte[] {0x01, 0x00, 0x00}, longStringVal);
+    Variant nested = PAYLOAD.getField("os");
+
+    for (Variant sample : Arrays.asList(PAYLOAD, nested, large)) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      coder.encode(sample, out);
+      byte[] encoded = out.toByteArray();
+      assertEquals(sample, coder.decode(new ByteArrayInputStream(encoded)));
+      assertEquals(encoded.length, RowWireCodec.sizeOfVariant(sample));
+
+      long[] observed = new long[1];
+      ElementByteSizeObserver observer =
+          new ElementByteSizeObserver() {
+            @Override
+            protected void reportElementSize(long elementByteSize) {
+              observed[0] += elementByteSize;
+            }
+          };
+      coder.registerByteSizeObserver(sample, observer);
+      observer.advance();
+      assertEquals(encoded.length, observed[0]);
+    }
+  }
+
+  @Test
+  public void testReadVariantRejectsCorruptWireStreams() {
+    // Truncated stream (EOF).
+    assertThrows(
+        CoderException.class,
+        () -> RowWireCodec.readVariant(new ByteArrayInputStream(new byte[0])));
+    assertThrows(
+        CoderException.class,
+        () -> RowWireCodec.readVariant(new ByteArrayInputStream(new byte[] {2})));
+    // Fewer than 2 fields.
+    assertThrows(
+        CoderException.class,
+        () -> RowWireCodec.readVariant(new ByteArrayInputStream(new byte[] {1, 0})));
+    // Null-bitmap bits set for metadata (0x01) or value (0x02).
+    assertThrows(
+        CoderException.class,
+        () -> RowWireCodec.readVariant(new ByteArrayInputStream(new byte[] {2, 1, 0x01})));
+    assertThrows(
+        CoderException.class,
+        () -> RowWireCodec.readVariant(new ByteArrayInputStream(new byte[] {2, 1, 0x02})));
+    // Negative byte[] length (-1 as 5-byte VarInt).
+    assertThrows(
+        CoderException.class,
+        () ->
+            RowWireCodec.readVariant(
+                new ByteArrayInputStream(new byte[] {2, 0, -1, -1, -1, -1, 15})));
+  }
+
+  @Test
+  public void testFallbackCoderWhenEncodingPositionsOverridden() throws Exception {
+    VariantLogicalType overridden = SerializableUtils.clone(new VariantLogicalType());
+    Schema overriddenBase = overridden.getBaseType().getRowSchema();
+    Map<String, Integer> positions = new HashMap<>();
+    positions.put(VariantLogicalType.VALUE_FIELD, 0);
+    positions.put(VariantLogicalType.METADATA_FIELD, 1);
+    overriddenBase.setEncodingPositions(positions);
+
+    FieldType fieldType = FieldType.logicalType(overridden);
+    Coder<Variant> coder1 = SchemaCoder.coderForFieldType(fieldType);
+    Coder<Variant> coder2 = SchemaCoder.coderForFieldType(fieldType);
+    assertEquals(coder1, coder2);
+    assertEquals(coder1.hashCode(), coder2.hashCode());
+
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    coder1.encode(PAYLOAD, out);
+    assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(out.toByteArray())));
+
+    // Malformed Variant bytes must still be wrapped in CoderException on the fallback path.
+    Row badRow =
+        Row.withSchema(overriddenBase)
+            .addValues(new byte[] {0x02, 0x00, 0x00}, new byte[] {0x00})
+            .build();
+    ByteArrayOutputStream badOut = new ByteArrayOutputStream();
+    RowCoder.of(overriddenBase).encode(badRow, badOut);
+    assertThrows(
+        CoderException.class, () -> coder1.decode(new ByteArrayInputStream(badOut.toByteArray())));
   }
 
   @Test

@@ -1262,26 +1262,17 @@ public final class RowWireCodec {
     return new UUID(msb, lsb);
   }
 
-  public static int packVariant(@Nullable Variant value, byte[] buf, int pos, OutputStream out)
-      throws IOException {
+  public static void writeVariant(@Nullable Variant value, OutputStream out) throws IOException {
     if (value == null) {
       throw new CoderException("cannot encode a null Variant");
     }
-    if (pos >= FLUSH_LIMIT) {
-      out.write(buf, 0, pos);
-      pos = 0;
-    }
-    buf[pos++] = 2;
-    buf[pos++] = 0;
-    pos = packBytes(value.metadata(), buf, pos, out);
-    return packBytes(value.value(), buf, pos, out);
-  }
-
-  public static void writeVariant(@Nullable Variant value, OutputStream out) throws IOException {
     ScratchPool pool = scratchPool();
     byte[] buf = pool.acquire();
     try {
-      int pos = packVariant(value, buf, 0, out);
+      buf[0] = 2;
+      buf[1] = 0;
+      int pos = packBytes(value.metadata(), buf, 2, out);
+      pos = packBytes(value.value(), buf, pos, out);
       if (pos > 0) {
         out.write(buf, 0, pos);
       }
@@ -2015,7 +2006,8 @@ public final class RowWireCodec {
   }
 
   public static long sizeOfVariant(Variant v) {
-    return 2L + sizeOfBytes(v.metadata()) + sizeOfBytes(v.value());
+    int valueLen = v.valueSize();
+    return 2L + sizeOfBytes(v.metadata()) + VarInt.getLength(valueLen) + valueLen;
   }
 
   public static long sizeOfNanosInstant(java.time.Instant i) {

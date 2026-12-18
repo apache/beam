@@ -226,8 +226,8 @@ public final class Variant implements Serializable {
     return getType() == VariantType.NULL;
   }
 
-  /** Total encoded size of this value in bytes. */
-  int valueSize() {
+  /** Total encoded size of this value in bytes, without copying the underlying slice. */
+  public int valueSize() {
     int header = header();
     int vh = valueHeader(header);
     switch (basicType(header)) {
