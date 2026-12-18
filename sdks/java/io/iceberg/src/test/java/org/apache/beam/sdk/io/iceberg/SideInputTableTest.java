@@ -70,7 +70,7 @@ public class SideInputTableTest {
     assertThrows(NullPointerException.class, () -> new SideInputTable(null));
     TableIdentifier tableId = TableIdentifier.of("default", "null_check_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     assertThrows(
         NullPointerException.class, () -> new SideInputTable(spec, (Map<String, String>) null));
   }
@@ -95,7 +95,7 @@ public class SideInputTableTest {
             .withProperties(properties)
             .create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec, ImmutableMap.of());
 
     assertEquals(realTable.name(), sideInputTable.name());
@@ -125,7 +125,7 @@ public class SideInputTableTest {
     Table realTable =
         catalog.buildTable(tableId, TestFixtures.SCHEMA).withPartitionSpec(partitionSpec).create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     PartitionKey partitionKey = new PartitionKey(sideInputTable.spec(), sideInputTable.schema());
@@ -152,7 +152,7 @@ public class SideInputTableTest {
     TableIdentifier tableId = TableIdentifier.of("default", "unpartitioned_writer_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     PartitionKey partitionKey = new PartitionKey(sideInputTable.spec(), sideInputTable.schema());
@@ -182,7 +182,7 @@ public class SideInputTableTest {
   public void testUnsupportedAndNoOpOperationsThrowExceptions() {
     TableIdentifier tableId = TableIdentifier.of("default", "mutations_test_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     // Refresh & Snapshot operations must throw UnsupportedOperationException
@@ -225,8 +225,8 @@ public class SideInputTableTest {
     Table realTable1 = catalog.createTable(tableId1, TestFixtures.SCHEMA);
     Table realTable2 = catalog.createTable(tableId2, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec1 = SerializableTableSpec.fromTable(tableId1, realTable1);
-    SerializableTableSpec spec2 = SerializableTableSpec.fromTable(tableId2, realTable2);
+    SerializableTableSpec spec1 = TestFixtures.tableSpec(tableId1, realTable1);
+    SerializableTableSpec spec2 = TestFixtures.tableSpec(tableId2, realTable2);
 
     SideInputTable table1a = new SideInputTable(spec1);
     SideInputTable table1b = new SideInputTable(spec1);
@@ -243,7 +243,7 @@ public class SideInputTableTest {
   public void testSideInputTableWithHadoopConfiguration() {
     TableIdentifier tableId = TableIdentifier.of("default", "side_input_hadoop_conf_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
 
     Configuration conf = new Configuration();
     conf.set("custom.sideinput.prop", "custom-value-456");
@@ -263,7 +263,7 @@ public class SideInputTableTest {
             .setConfigProperties(ImmutableMap.of("catalog.conf.prop", "val-789"))
             .build();
 
-    SerializableTableSpec specFromConfig = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec specFromConfig = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable tableFromCatalogConfig = new SideInputTable(specFromConfig, catalogConfig);
     FileIO ioFromConfig = tableFromCatalogConfig.io();
     assertNotNull(ioFromConfig);
@@ -271,7 +271,7 @@ public class SideInputTableTest {
     assertEquals("val-789", ((HadoopConfigurable) ioFromConfig).getConf().get("catalog.conf.prop"));
 
     // Test constructor accepting EncryptionManager and hadoopConf
-    SerializableTableSpec specWithEncryption = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec specWithEncryption = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable tableWithEncryptionAndConf =
         new SideInputTable(specWithEncryption, PlaintextEncryptionManager.instance(), conf);
     FileIO ioWithEncryption = tableWithEncryptionAndConf.io();
