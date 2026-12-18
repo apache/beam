@@ -27,7 +27,6 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -70,7 +69,6 @@ import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
 import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
-import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.ReadableInstant;
 
@@ -275,103 +273,6 @@ class SchemaCoderHelpers {
     }
   }
 
-  /**
-   * Fallback coder for {@link VariantLogicalType} when direct row encoding cannot be used, wrapping
-   * invalid-byte {@link IllegalArgumentException}s in {@link CoderException}.
-   */
-  private static final class VariantFallbackLogicalTypeCoder
-      extends LogicalTypeCoder<Variant, Row> {
-
-    VariantFallbackLogicalTypeCoder(VariantLogicalType logicalType, Coder<Row> rowCoder) {
-      super(logicalType, rowCoder);
-    }
-
-    @Override
-    public void encode(Variant value, OutputStream outStream) throws CoderException, IOException {
-      if (value == null) {
-        throw new CoderException("cannot encode a null Variant");
-      }
-      try {
-        super.encode(value, outStream);
-      } catch (IllegalArgumentException e) {
-        throw new CoderException("Failed to encode Variant", e);
-      }
-    }
-
-    @Override
-    public Variant decode(InputStream inStream) throws CoderException, IOException {
-      try {
-        return super.decode(inStream);
-      } catch (IllegalArgumentException e) {
-        throw new CoderException("Failed to decode Variant", e);
-      }
-    }
-
-    @Override
-    public boolean consistentWithEquals() {
-      return true;
-    }
-
-    @Override
-    public Object structuralValue(Variant value) {
-      if (value == null) {
-        throw new IllegalArgumentException(
-            "Unable to encode element 'null' with VariantFallbackLogicalTypeCoder.");
-      }
-      return value;
-    }
-
-    @Override
-    public void registerByteSizeObserver(Variant value, ElementByteSizeObserver observer)
-        throws Exception {
-      if (value == null) {
-        throw new CoderException("cannot encode a null Variant");
-      }
-      try {
-        super.registerByteSizeObserver(value, observer);
-      } catch (IllegalArgumentException e) {
-        throw new CoderException("Failed to encode Variant", e);
-      }
-    }
-
-    private static int[] effectiveEncodingOrder(Schema schema) {
-      if (schema.getUUID() != null) {
-        return RowCoderGenerator.resolveEncodingPosToRowIndex(schema);
-      }
-      int fieldCount = schema.getFieldCount();
-      int[] order = new int[fieldCount];
-      Map<String, Integer> positions = schema.getEncodingPositions();
-      for (int i = 0; i < fieldCount; i++) {
-        Integer pos = positions.get(schema.getField(i).getName());
-        order[pos != null ? pos : i] = i;
-      }
-      return order;
-    }
-
-    @Override
-    public boolean equals(@Nullable Object o) {
-      if (!(o instanceof VariantFallbackLogicalTypeCoder)) {
-        return false;
-      }
-      VariantFallbackLogicalTypeCoder other = (VariantFallbackLogicalTypeCoder) o;
-      Schema thisSchema = logicalType.getBaseType().getRowSchema();
-      Schema otherSchema = other.logicalType.getBaseType().getRowSchema();
-      return baseTypeCoder.equals(other.baseTypeCoder)
-          && thisSchema.isStaticEncoding() == otherSchema.isStaticEncoding()
-          && Arrays.equals(effectiveEncodingOrder(thisSchema), effectiveEncodingOrder(otherSchema));
-    }
-
-    @Override
-    public int hashCode() {
-      Schema schema = logicalType.getBaseType().getRowSchema();
-      return Objects.hash(
-          VariantFallbackLogicalTypeCoder.class,
-          baseTypeCoder,
-          schema.isStaticEncoding(),
-          Arrays.hashCode(effectiveEncodingOrder(schema)));
-    }
-  }
-
   /** Direct zero-Row-alloc coder for {@link Timestamp} matching {@code beam:coder:row:v1}. */
   private static final class TimestampLogicalTypeCoder extends DirectLogicalTypeCoder<Instant> {
     private final int precision;
@@ -526,8 +427,8 @@ class SchemaCoderHelpers {
   }
 
   private static class LogicalTypeCoder<InputT, BaseT> extends Coder<InputT> {
-    protected final LogicalType<InputT, BaseT> logicalType;
-    protected final Coder<BaseT> baseTypeCoder;
+    private final LogicalType<InputT, BaseT> logicalType;
+    private final Coder<BaseT> baseTypeCoder;
     private final boolean isDateTime;
 
     LogicalTypeCoder(LogicalType<InputT, BaseT> logicalType, Coder baseTypeCoder) {
@@ -606,13 +507,9 @@ class SchemaCoderHelpers {
     if (clazz == UuidLogicalType.class && canUseDirectRowEncoding(UuidLogicalType.UUID_SCHEMA)) {
       return UuidLogicalTypeCoder.INSTANCE;
     }
-    if (clazz == VariantLogicalType.class) {
-      Schema baseSchema = logicalType.getBaseType().getRowSchema();
-      if (baseSchema != null && canUseDirectRowEncoding(baseSchema)) {
-        return VariantLogicalTypeCoder.INSTANCE;
-      }
-      return new VariantFallbackLogicalTypeCoder(
-          (VariantLogicalType) logicalType, coderForFieldType(logicalType.getBaseType()));
+    if (clazz == VariantLogicalType.class
+        && canUseDirectRowEncoding(VariantLogicalType.BASE_SCHEMA)) {
+      return VariantLogicalTypeCoder.INSTANCE;
     }
     if (clazz == Timestamp.class) {
       Schema baseSchema = logicalType.getBaseType().getRowSchema();

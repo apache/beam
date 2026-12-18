@@ -17,7 +17,6 @@
  */
 package org.apache.beam.sdk.schemas.logicaltypes;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.schemas.Schema;
@@ -66,18 +65,6 @@ public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
 
   private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(BASE_SCHEMA);
 
-  // Kept as an instance field so cloning a schema copies this instance's base schema instead of
-  // mutating static BASE_SCHEMA's UUID.
-  private final Schema baseSchema;
-
-  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient volatile Schema.@Nullable FieldType cachedBaseType;
-
-  public VariantLogicalType() {
-    this.baseSchema = BASE_SCHEMA;
-    this.cachedBaseType = BASE_TYPE;
-  }
-
   @Override
   public String getIdentifier() {
     return IDENTIFIER;
@@ -90,18 +77,13 @@ public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
 
   @Override
   public Schema.FieldType getBaseType() {
-    Schema.FieldType baseType = cachedBaseType;
-    if (baseType == null) {
-      baseType = Schema.FieldType.row(baseSchema);
-      cachedBaseType = baseType;
-    }
-    return baseType;
+    return BASE_TYPE;
   }
 
   @Override
   public Row toBaseType(Variant input) {
     // metadata() and value() are never null, so the values can be attached without validation.
-    return Row.attachValues(baseSchema, input.metadata(), input.value());
+    return Row.attachValues(BASE_SCHEMA, input.metadata(), input.value());
   }
 
   @Override

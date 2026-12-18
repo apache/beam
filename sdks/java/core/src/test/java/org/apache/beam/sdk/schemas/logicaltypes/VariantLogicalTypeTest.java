@@ -19,11 +19,7 @@ package org.apache.beam.sdk.schemas.logicaltypes;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -33,10 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.UUID;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
@@ -266,20 +259,6 @@ public class VariantLogicalTypeTest {
         .encode(SqlTypes.VARIANT.toBaseType(PAYLOAD), rowBytes);
     assertArrayEquals(rowBytes.toByteArray(), directBytes.toByteArray());
     assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(directBytes.toByteArray())));
-
-    // Cloning a schema must isolate the logical type's base schema from static BASE_SCHEMA.
-    UUID baseUuidBefore = VariantLogicalType.BASE_SCHEMA.getUUID();
-    Schema clonedEventSchema = SerializableUtils.clone(EVENT_SCHEMA);
-    Schema clonedBaseSchema =
-        clonedEventSchema
-            .getField("payload")
-            .getType()
-            .getLogicalType()
-            .getBaseType()
-            .getRowSchema();
-    assertNotSame(VariantLogicalType.BASE_SCHEMA, clonedBaseSchema);
-    clonedBaseSchema.setUUID(UUID.randomUUID());
-    assertEquals(baseUuidBefore, VariantLogicalType.BASE_SCHEMA.getUUID());
   }
 
   @Test
@@ -369,90 +348,6 @@ public class VariantLogicalTypeTest {
   }
 
   @Test
-  public void testFallbackCoderWhenEncodingPositionsOverridden() throws Exception {
-    VariantLogicalType overridden = SerializableUtils.clone(new VariantLogicalType());
-    Schema overriddenBase = overridden.getBaseType().getRowSchema();
-    // Assign a fresh UUID so RowCoderGenerator does not cache under BASE_SCHEMA's UUID.
-    overriddenBase.setUUID(UUID.randomUUID());
-    Map<String, Integer> positions = new HashMap<>();
-    positions.put(VariantLogicalType.VALUE_FIELD, 0);
-    positions.put(VariantLogicalType.METADATA_FIELD, 1);
-    overriddenBase.setEncodingPositions(positions);
-
-    FieldType fieldType = FieldType.logicalType(overridden);
-    Coder<Variant> coder1 = SchemaCoder.coderForFieldType(fieldType);
-    Coder<Variant> coder2 = SchemaCoder.coderForFieldType(fieldType);
-    assertEquals(coder1, coder2);
-    assertEquals(coder1.hashCode(), coder2.hashCode());
-
-    // Swapped encoding positions must produce the swapped-order bytes, distinct from the direct
-    // coder's (metadata, value) bytes.
-    ByteArrayOutputStream fallbackOut = new ByteArrayOutputStream();
-    coder1.encode(PAYLOAD, fallbackOut);
-    ByteArrayOutputStream expectedSwapped = new ByteArrayOutputStream();
-    RowCoder.of(overriddenBase).encode(overridden.toBaseType(PAYLOAD), expectedSwapped);
-    assertArrayEquals(expectedSwapped.toByteArray(), fallbackOut.toByteArray());
-    ByteArrayOutputStream directOut = new ByteArrayOutputStream();
-    SchemaCoder.coderForFieldType(FieldType.logicalType(SqlTypes.VARIANT))
-        .encode(PAYLOAD, directOut);
-    assertFalse(Arrays.equals(directOut.toByteArray(), fallbackOut.toByteArray()));
-    assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(fallbackOut.toByteArray())));
-
-    // Null encode and byte-size observation throw CoderException, matching the direct coder.
-    assertThrows(CoderException.class, () -> coder1.encode(null, new ByteArrayOutputStream()));
-    ElementByteSizeObserver noopObserver =
-        new ElementByteSizeObserver() {
-          @Override
-          protected void reportElementSize(long elementByteSize) {}
-        };
-    assertThrows(CoderException.class, () -> coder1.registerByteSizeObserver(null, noopObserver));
-    assertTrue(coder1.consistentWithEquals());
-    assertSame(PAYLOAD, coder1.structuralValue(PAYLOAD));
-    assertThrows(IllegalArgumentException.class, () -> coder1.structuralValue(null));
-
-    // Distinct encoding-position overrides must not compare equal (both via setEncodingPositions
-    // and via global RowCoder.overrideEncodingPositions).
-    VariantLogicalType normalOrder = SerializableUtils.clone(new VariantLogicalType());
-    Schema normalBase = normalOrder.getBaseType().getRowSchema();
-    normalBase.setUUID(UUID.randomUUID());
-    Map<String, Integer> normalPositions = new HashMap<>();
-    normalPositions.put(VariantLogicalType.METADATA_FIELD, 0);
-    normalPositions.put(VariantLogicalType.VALUE_FIELD, 1);
-    normalBase.setEncodingPositions(normalPositions);
-    assertNotEquals(coder1, SchemaCoder.coderForFieldType(FieldType.logicalType(normalOrder)));
-
-    VariantLogicalType globalSwapped = SerializableUtils.clone(new VariantLogicalType());
-    Schema globalSwappedBase = globalSwapped.getBaseType().getRowSchema();
-    UUID swappedUuid = UUID.randomUUID();
-    globalSwappedBase.setUUID(swappedUuid);
-    RowCoder.overrideEncodingPositions(swappedUuid, positions);
-
-    VariantLogicalType globalNormal = SerializableUtils.clone(new VariantLogicalType());
-    Schema globalNormalBase = globalNormal.getBaseType().getRowSchema();
-    UUID normalUuid = UUID.randomUUID();
-    globalNormalBase.setUUID(normalUuid);
-    RowCoder.overrideEncodingPositions(normalUuid, normalPositions);
-
-    Coder<Variant> globalSwappedCoder =
-        SchemaCoder.coderForFieldType(FieldType.logicalType(globalSwapped));
-    Coder<Variant> globalNormalCoder =
-        SchemaCoder.coderForFieldType(FieldType.logicalType(globalNormal));
-    assertNotEquals(globalSwappedCoder, globalNormalCoder);
-    assertEquals(coder1, globalSwappedCoder);
-    assertEquals(coder1.hashCode(), globalSwappedCoder.hashCode());
-
-    // Malformed Variant bytes must still be wrapped in CoderException on the fallback path.
-    Row badRow =
-        Row.withSchema(overriddenBase)
-            .addValues(new byte[] {0x02, 0x00, 0x00}, new byte[] {0x00})
-            .build();
-    ByteArrayOutputStream badOut = new ByteArrayOutputStream();
-    RowCoder.of(overriddenBase).encode(badRow, badOut);
-    assertThrows(
-        CoderException.class, () -> coder1.decode(new ByteArrayInputStream(badOut.toByteArray())));
-  }
-
-  @Test
   public void testNestedTruncatedOrCorruptChildThrowsOnSizeAndEncode() {
     // 1-element array whose outer header/offsets are valid (total data = 2 bytes), but whose
     // child slice at pos=4 is truncated or has an unknown primitive type id.
@@ -469,15 +364,6 @@ public class VariantLogicalTypeTest {
 
     Coder<Variant> directCoder =
         SchemaCoder.coderForFieldType(FieldType.logicalType(SqlTypes.VARIANT));
-    VariantLogicalType overridden = SerializableUtils.clone(new VariantLogicalType());
-    Schema overriddenBase = overridden.getBaseType().getRowSchema();
-    overriddenBase.setUUID(UUID.randomUUID());
-    Map<String, Integer> positions = new HashMap<>();
-    positions.put(VariantLogicalType.VALUE_FIELD, 0);
-    positions.put(VariantLogicalType.METADATA_FIELD, 1);
-    overriddenBase.setEncodingPositions(positions);
-    Coder<Variant> fallbackCoder = SchemaCoder.coderForFieldType(FieldType.logicalType(overridden));
-
     ElementByteSizeObserver noopObserver =
         new ElementByteSizeObserver() {
           @Override
@@ -490,11 +376,6 @@ public class VariantLogicalTypeTest {
           CoderException.class, () -> directCoder.encode(corrupt, new ByteArrayOutputStream()));
       assertThrows(
           CoderException.class, () -> directCoder.registerByteSizeObserver(corrupt, noopObserver));
-      assertThrows(
-          CoderException.class, () -> fallbackCoder.encode(corrupt, new ByteArrayOutputStream()));
-      assertThrows(
-          CoderException.class,
-          () -> fallbackCoder.registerByteSizeObserver(corrupt, noopObserver));
     }
   }
 
