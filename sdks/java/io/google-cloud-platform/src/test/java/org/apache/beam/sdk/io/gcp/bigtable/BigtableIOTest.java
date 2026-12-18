@@ -37,10 +37,22 @@ import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.NotFoundException;
 import com.google.auto.value.AutoValue;
 import com.google.bigtable.v2.Cell;
 import com.google.bigtable.v2.Column;
@@ -75,6 +87,7 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.coders.Coder;
@@ -104,6 +117,7 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -1574,6 +1588,212 @@ public class BigtableIOTest {
         throw (IOException) e.getCause();
       }
     }
+  }
+
+  private BigtableIO.BigtableWriterFn newWriterFn(
+      BigtableServiceFactory.BigtableServiceEntry serviceEntry,
+      BigtableService.Writer firstWriter,
+      BigtableService.Writer... moreWriters)
+      throws IOException {
+    BigtableServiceFactory factory = mock(BigtableServiceFactory.class);
+    BigtableService mockService = mock(BigtableService.class);
+    when(serviceEntry.getService()).thenReturn(mockService);
+    when(mockService.openForWriting(any())).thenReturn(firstWriter, moreWriters);
+    when(factory.getServiceForWriting(any(), any(), any(), any())).thenReturn(serviceEntry);
+    return new BigtableIO.BigtableWriterFn(
+        factory,
+        BigtableConfig.builder().setValidate(false).build(),
+        BigtableWriteOptions.builder().build(),
+        bigtableCoder,
+        BadRecordRouter.THROWING_ROUTER);
+  }
+
+  private DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.StartBundleContext
+      mockStartContext() {
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.StartBundleContext startContext =
+        mock(DoFn.StartBundleContext.class);
+    when(startContext.getPipelineOptions()).thenReturn(PipelineOptionsFactory.create());
+    return startContext;
+  }
+
+  private DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.ProcessContext
+      mockProcessContext() {
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.ProcessContext processContext =
+        mock(DoFn.ProcessContext.class);
+    when(processContext.element()).thenReturn(makeWrite("key", "value"));
+    return processContext;
+  }
+
+  private static NotFoundException newNotFoundException() {
+    return new NotFoundException(
+        new RuntimeException("not found"), GrpcStatusCode.of(io.grpc.Status.Code.NOT_FOUND), false);
+  }
+
+  @Test
+  public void testWriterFnTearDownLogsCloseFailuresAndClearsResources() throws IOException {
+    BigtableService.Writer writer = mock(BigtableService.Writer.class);
+    BigtableServiceFactory.BigtableServiceEntry serviceEntry =
+        mock(BigtableServiceFactory.BigtableServiceEntry.class);
+    doThrow(new IOException("Fake IOException in close()")).when(writer).close();
+    doThrow(new RuntimeException("Fake RuntimeException in service close()"))
+        .when(serviceEntry)
+        .close();
+
+    BigtableIO.BigtableWriterFn writerFn = newWriterFn(serviceEntry, writer);
+    writerFn.startBundle(mockStartContext());
+
+    writerFn.tearDown();
+    logged.verifyWarn("Failed to close Bigtable writer during teardown");
+    logged.verifyWarn("Failed to close Bigtable service during teardown");
+
+    // Both references were cleared, so a second tearDown() is a no-op.
+    writerFn.tearDown();
+    verify(writer, times(1)).close();
+    verify(serviceEntry, times(1)).close();
+  }
+
+  @Test
+  public void testWriterFnTearDownPreservesInterruptAroundServiceClose() throws IOException {
+    BigtableService.Writer writer = mock(BigtableService.Writer.class);
+    BigtableServiceFactory.BigtableServiceEntry serviceEntry =
+        mock(BigtableServiceFactory.BigtableServiceEntry.class);
+    AtomicBoolean writerSawInterrupted = new AtomicBoolean(false);
+    AtomicBoolean serviceSawInterrupted = new AtomicBoolean(true);
+    doAnswer(
+            invocation -> {
+              writerSawInterrupted.set(Thread.currentThread().isInterrupted());
+              throw new IOException(new InterruptedException("cancelled"));
+            })
+        .when(writer)
+        .close();
+    doAnswer(
+            invocation -> {
+              serviceSawInterrupted.set(Thread.currentThread().isInterrupted());
+              return null;
+            })
+        .when(serviceEntry)
+        .close();
+
+    BigtableIO.BigtableWriterFn writerFn = newWriterFn(serviceEntry, writer);
+    writerFn.startBundle(mockStartContext());
+
+    Thread.currentThread().interrupt();
+    try {
+      writerFn.tearDown();
+      assertTrue(writerSawInterrupted.get());
+      assertFalse(serviceSawInterrupted.get());
+      assertTrue(Thread.interrupted());
+    } finally {
+      Thread.interrupted();
+    }
+    verify(writer, times(1)).close();
+    verify(serviceEntry, times(1)).close();
+  }
+
+  @Test
+  public void testWriterFnFinishBundleCloseFailureClearsWriterBeforeTearDown() throws IOException {
+    BigtableService.Writer writer = mock(BigtableService.Writer.class);
+    BigtableServiceFactory.BigtableServiceEntry serviceEntry =
+        mock(BigtableServiceFactory.BigtableServiceEntry.class);
+    doThrow(new IOException("Fake IOException in close()")).when(writer).close();
+
+    BigtableIO.BigtableWriterFn writerFn = newWriterFn(serviceEntry, writer);
+    writerFn.startBundle(mockStartContext());
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.FinishBundleContext
+        finishContext = mock(DoFn.FinishBundleContext.class);
+
+    IOException e = assertThrows(IOException.class, () -> writerFn.finishBundle(finishContext));
+    assertEquals("Fake IOException in close()", e.getMessage());
+
+    writerFn.tearDown();
+    verify(writer, times(1)).close();
+    verify(serviceEntry, times(1)).close();
+  }
+
+  @Test
+  public void testWriterFnLateCallbackAfterFailedFinishBundleDoesNotAffectNextBundle()
+      throws Exception {
+    BigtableService.Writer writer1 = mock(BigtableService.Writer.class);
+    BigtableService.Writer writer2 = mock(BigtableService.Writer.class);
+    BigtableServiceFactory.BigtableServiceEntry serviceEntry =
+        mock(BigtableServiceFactory.BigtableServiceEntry.class);
+
+    CompletableFuture<MutateRowResponse> bundle1DataErrFuture = new CompletableFuture<>();
+    CompletableFuture<MutateRowResponse> bundle1OtherErrFuture = new CompletableFuture<>();
+    when(writer1.writeRecord(any()))
+        .thenReturn(bundle1DataErrFuture)
+        .thenReturn(bundle1OtherErrFuture);
+    doThrow(new IOException("Fake IOException in close()")).when(writer1).close();
+    when(writer2.writeRecord(any()))
+        .thenReturn(CompletableFuture.completedFuture(MutateRowResponse.getDefaultInstance()));
+
+    BigtableIO.BigtableWriterFn writerFn = newWriterFn(serviceEntry, writer1, writer2);
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.StartBundleContext startContext =
+        mockStartContext();
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.ProcessContext processContext =
+        mockProcessContext();
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.FinishBundleContext
+        finishContext = mock(DoFn.FinishBundleContext.class);
+
+    // Bundle 1 enqueues one failure before finishBundle() and leaves one write pending on close.
+    writerFn.startBundle(startContext);
+    writerFn.processElement(processContext, GlobalWindow.INSTANCE);
+    writerFn.processElement(processContext, GlobalWindow.INSTANCE);
+    bundle1OtherErrFuture.completeExceptionally(new RuntimeException("bundle 1 error"));
+    assertThrows(IOException.class, () -> writerFn.finishBundle(finishContext));
+
+    // Late data-exception callback after failed finishBundle() (before bundle 2 starts) is ignored.
+    bundle1DataErrFuture.completeExceptionally(newNotFoundException());
+    verify(writer1, never()).writeSingleRecord(any());
+
+    // Bundle 2 starts with a fresh failures queue and writer, and completes cleanly.
+    writerFn.startBundle(startContext);
+    writerFn.processElement(processContext, GlobalWindow.INSTANCE);
+    writerFn.finishBundle(finishContext);
+    writerFn.tearDown();
+
+    verify(writer2, never()).writeSingleRecord(any());
+    verify(writer1, times(1)).close();
+    verify(writer2, times(1)).close();
+  }
+
+  @Test
+  public void testWriterFnAbortedBundleReplacesWriterAndTearDownSuppressesLateCallbacks()
+      throws Exception {
+    BigtableService.Writer writer1 = mock(BigtableService.Writer.class);
+    BigtableService.Writer writer2 = mock(BigtableService.Writer.class);
+    BigtableServiceFactory.BigtableServiceEntry serviceEntry =
+        mock(BigtableServiceFactory.BigtableServiceEntry.class);
+
+    CompletableFuture<MutateRowResponse> bundle1Future = new CompletableFuture<>();
+    CompletableFuture<MutateRowResponse> bundle2Future = new CompletableFuture<>();
+    when(writer1.writeRecord(any())).thenReturn(bundle1Future);
+    when(writer2.writeRecord(any())).thenReturn(bundle2Future);
+    doThrow(new IOException("stale writer close failed")).when(writer1).close();
+
+    BigtableIO.BigtableWriterFn writerFn = newWriterFn(serviceEntry, writer1, writer2);
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.StartBundleContext startContext =
+        mockStartContext();
+    DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult>.ProcessContext processContext =
+        mockProcessContext();
+
+    // Bundle 1 aborts without finishBundle(); bundle 2 closes stale writer1 and opens writer2.
+    writerFn.startBundle(startContext);
+    writerFn.processElement(processContext, GlobalWindow.INSTANCE);
+    writerFn.startBundle(startContext);
+    logged.verifyWarn("Failed to close Bigtable writer during startBundle");
+    verify(writer1, times(1)).close();
+
+    // Bundle 2 tears down without finishBundle(); late callbacks from both bundles are ignored.
+    writerFn.processElement(processContext, GlobalWindow.INSTANCE);
+    writerFn.tearDown();
+    bundle1Future.completeExceptionally(newNotFoundException());
+    bundle2Future.completeExceptionally(newNotFoundException());
+
+    verify(writer1, never()).writeSingleRecord(any());
+    verify(writer2, never()).writeSingleRecord(any());
+    verify(writer2, times(1)).close();
+    verify(serviceEntry, times(1)).close();
   }
 
   /** Tests that when writing an element fails, the write fails. */
