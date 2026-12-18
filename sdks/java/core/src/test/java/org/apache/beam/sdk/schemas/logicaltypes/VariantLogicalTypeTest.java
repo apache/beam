@@ -27,12 +27,16 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import org.apache.beam.model.pipeline.v1.SchemaApi;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.schemas.variant.MalformedVariantException;
 import org.apache.beam.sdk.schemas.variant.Variant;
@@ -204,6 +208,89 @@ public class VariantLogicalTypeTest {
             UnsupportedOperationException.class,
             () -> new JavaFieldSchema().schemaFor(TypeDescriptor.of(PojoWithVariant.class)));
     assertTrue(e.getMessage(), e.getMessage().contains("SqlTypes.VARIANT"));
+
+    UnsupportedOperationException topLevel =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> new JavaFieldSchema().schemaFor(TypeDescriptor.of(Variant.class)));
+    assertTrue(topLevel.getMessage(), topLevel.getMessage().contains("SqlTypes.VARIANT"));
+  }
+
+  @Test
+  public void testDirectCoderEqualityDeterminismAndWireFormat() throws Exception {
+    FieldType variantFieldType = FieldType.logicalType(SqlTypes.VARIANT);
+    Coder<Variant> coder1 = SchemaCoder.coderForFieldType(variantFieldType);
+    Coder<Variant> coder2 = SchemaCoder.coderForFieldType(variantFieldType);
+    assertEquals(coder1, coder2);
+    assertEquals(coder1.hashCode(), coder2.hashCode());
+    coder1.verifyDeterministic();
+    assertTrue(coder1.consistentWithEquals());
+
+    // Encoded bytes must match the beam:coder:row:v1 representation of ROW<metadata, value>.
+    ByteArrayOutputStream directBytes = new ByteArrayOutputStream();
+    coder1.encode(PAYLOAD, directBytes);
+    ByteArrayOutputStream rowBytes = new ByteArrayOutputStream();
+    RowCoder.of(VariantLogicalType.BASE_SCHEMA)
+        .encode(SqlTypes.VARIANT.toBaseType(PAYLOAD), rowBytes);
+    assertArrayEquals(rowBytes.toByteArray(), directBytes.toByteArray());
+    assertEquals(PAYLOAD, coder1.decode(new ByteArrayInputStream(directBytes.toByteArray())));
+
+    // Constructing a RowCoder must not mutate static BASE_SCHEMA's UUID.
+    java.util.UUID baseUuidBefore = VariantLogicalType.BASE_SCHEMA.getUUID();
+    RowCoder.of(EVENT_SCHEMA);
+    assertEquals(baseUuidBefore, VariantLogicalType.BASE_SCHEMA.getUUID());
+  }
+
+  @Test
+  public void testRowCoderRoundTripAfterProtoTranslationWithMapAndNestedRow() throws Exception {
+    Schema innerSchema = Schema.builder().addLogicalTypeField("v", SqlTypes.VARIANT).build();
+    Schema schema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addMapField("by_key", FieldType.STRING, FieldType.logicalType(SqlTypes.VARIANT))
+            .addRowField("nested", innerSchema)
+            .build();
+    // Portable worker path: schema arrives from proto with UUIDs populated.
+    Schema fromProto =
+        SchemaTranslation.schemaFromProto(SchemaTranslation.schemaToProto(schema, true));
+    Row innerRow =
+        Row.withSchema(fromProto.getField("nested").getType().getRowSchema())
+            .addValue(PAYLOAD)
+            .build();
+    Row row =
+        Row.withSchema(fromProto)
+            .addValues(1L, Collections.singletonMap("k", NUMBER), innerRow)
+            .build();
+
+    RowCoder coder = RowCoder.of(fromProto);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    coder.encode(row, out);
+    Row decoded = coder.decode(new ByteArrayInputStream(out.toByteArray()));
+    assertEquals(row, decoded);
+    assertEquals(NUMBER, decoded.<String, Variant>getMap("by_key").get("k"));
+    assertEquals(PAYLOAD, decoded.getRow("nested").getLogicalTypeValue("v", Variant.class));
+  }
+
+  @Test
+  public void testRowCoderRejectsMalformedVariantWireBytes() throws Exception {
+    // Encode a valid ROW<metadata, value> whose Variant bytes are malformed (bad version 2).
+    Schema rawSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addRowField("payload", VariantLogicalType.BASE_SCHEMA)
+            .build();
+    Row badPayloadRow =
+        Row.withSchema(VariantLogicalType.BASE_SCHEMA)
+            .addValues(new byte[] {0x02, 0x00, 0x00}, new byte[] {0x00})
+            .build();
+    Row rawRow = Row.withSchema(rawSchema).addValues(1L, badPayloadRow).build();
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    RowCoder.of(rawSchema).encode(rawRow, out);
+
+    RowCoder variantCoder = RowCoder.of(EVENT_SCHEMA);
+    assertThrows(
+        CoderException.class,
+        () -> variantCoder.decode(new ByteArrayInputStream(out.toByteArray())));
   }
 
   @Test

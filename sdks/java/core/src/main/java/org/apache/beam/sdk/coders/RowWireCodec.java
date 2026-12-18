@@ -44,6 +44,7 @@ import java.util.RandomAccess;
 import java.util.UUID;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.VarInt;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -1261,6 +1262,45 @@ public final class RowWireCodec {
     return new UUID(msb, lsb);
   }
 
+  public static int packVariant(@Nullable Variant value, byte[] buf, int pos, OutputStream out)
+      throws IOException {
+    if (value == null) {
+      throw new CoderException("cannot encode a null Variant");
+    }
+    if (pos >= FLUSH_LIMIT) {
+      out.write(buf, 0, pos);
+      pos = 0;
+    }
+    buf[pos++] = 2;
+    buf[pos++] = 0;
+    pos = packBytes(value.metadata(), buf, pos, out);
+    return packBytes(value.value(), buf, pos, out);
+  }
+
+  public static void writeVariant(@Nullable Variant value, OutputStream out) throws IOException {
+    ScratchPool pool = scratchPool();
+    byte[] buf = pool.acquire();
+    try {
+      int pos = packVariant(value, buf, 0, out);
+      if (pos > 0) {
+        out.write(buf, 0, pos);
+      }
+    } finally {
+      pool.release(buf);
+    }
+  }
+
+  public static Variant readVariant(InputStream in) throws IOException {
+    try {
+      expectTwoNonNullFields(in, "Variant", false);
+      byte[] metadata = readBytes(in);
+      byte[] value = readBytes(in);
+      return Variant.of(metadata, value);
+    } catch (IllegalArgumentException e) {
+      throw new CoderException("Failed to decode Variant", e);
+    }
+  }
+
   public static int packNanosInstant(
       java.time.@Nullable Instant value, byte[] buf, int pos, OutputStream out) throws IOException {
     if (value == null) {
@@ -1972,6 +2012,10 @@ public final class RowWireCodec {
     return 2L
         + VarInt.getLength(u.getMostSignificantBits())
         + VarInt.getLength(u.getLeastSignificantBits());
+  }
+
+  public static long sizeOfVariant(Variant v) {
+    return 2L + sizeOfBytes(v.metadata()) + sizeOfBytes(v.value());
   }
 
   public static long sizeOfNanosInstant(java.time.Instant i) {

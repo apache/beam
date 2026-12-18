@@ -100,6 +100,11 @@ public class StaticSchemaInference {
       TypeDescriptor<?> typeDescriptor,
       FieldValueTypeSupplier fieldValueTypeSupplier,
       Map<TypeDescriptor<?>, Schema> alreadyVisitedSchemas) {
+    if (typeDescriptor.getRawType().equals(Variant.class)) {
+      throw new UnsupportedOperationException(
+          "Schema inference is not supported for Variant fields yet. Declare the field with"
+              + " SqlTypes.VARIANT in an explicit schema.");
+    }
     if (alreadyVisitedSchemas.containsKey(typeDescriptor)) {
       Schema existingSchema = alreadyVisitedSchemas.get(typeDescriptor);
       if (existingSchema == null) {
