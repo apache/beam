@@ -162,7 +162,8 @@ class ReadFromAvro(PTransform):
     self._source = _FastAvroSource(
         file_pattern, min_bundle_size, validate=validate)
     if as_rows:
-      path = FileSystems.match([file_pattern], [1])[0].metadata_list[0].path
+      path = FileSystems.match([self._source._pattern.get()],
+                               [1])[0].metadata_list[0].path
       with FileSystems.open(path) as fin:
         avro_schema = fastavro.reader(fin).writer_schema
         beam_schema = avro_schema_to_beam_schema(avro_schema)
