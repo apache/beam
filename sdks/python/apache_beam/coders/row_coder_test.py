@@ -990,6 +990,13 @@ class RowCoderTest(unittest.TestCase):
           dc_coder.schema.fields[1].type.logical_type.urn, PYTHON_ANY_URN)
       self.assertEqual(dc_coder.decode(dc_coder.encode(dc_row)), dc_row)
 
+      map_row = ProtoMapRow(msg_map={"a": msg, "b": None})
+      map_coder = coders_registry.get_coder(ProtoMapRow)
+      self.assertEqual(
+          map_coder.schema.fields[0].type.map_type.value_type.logical_type.urn,
+          PYTHON_ANY_URN)
+      self.assertEqual(map_coder.decode(map_coder.encode(map_row)), map_row)
+
       tuple_coder = coders_registry.get_coder(ProtoTupleRow)
       tuple_schema = (
           tuple_coder.schema.fields[0].type.logical_type.representation.

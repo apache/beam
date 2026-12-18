@@ -40,7 +40,7 @@ Imposes a mapping between common Python types and Beam portable schemas
   Decimal       <-----> LogicalType(urn="beam:logical_type:fixed_decimal:v1")
   tuple[T, ...] <-----> LogicalType(urn="beam:logical_type:var_tuple:v1")
   tuple[T1, T2] <-----> LogicalType(urn="beam:logical_type:fixed_tuple:v1")
-  protobuf.Message
+  protobuf.Message subclass (concrete, importable)
                 <-----> LogicalType(urn="beam:logical_type:pythonsdk_proto:v1")
   Mapping       <-----> MapType
   Sequence      <-----> ArrayType
