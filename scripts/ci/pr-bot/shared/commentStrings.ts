@@ -251,11 +251,20 @@ export function missingAuthorAttestation(): string {
     `Holding human reviewer assignment until the author review attestation in the PR description is checked:\n\n` +
     `\`- [x] I, the PR author, have personally reviewed every line of this PR.\`\n\n` +
     `Please edit the PR description to confirm you have reviewed every line of the change — you can copy the checked line above into your PR description (or check the matching checkbox in the PR template; see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). ` +
-    `Once checked, \`pr-bot\` will automatically proceed with reviewer assignment.`
+    `Once checked, \`pr-bot\` will proceed with reviewer assignment once automated review (\`ready-for-human\`) and CI checks pass.`
   );
 }
 
-export function awaitingAutomatedReview(): string {
+export function awaitingAutomatedReview(
+  hasReviewedByGemini: boolean = true
+): string {
+  if (!hasReviewedByGemini) {
+    return (
+      `Holding human reviewer assignment because this PR does not yet have the \`ready-for-human\` label and automated review has not completed. ` +
+      `Please comment \`/gemini review\` to trigger automated review (or ask a Beam committer to apply \`ready-for-human\` directly). ` +
+      `If you need help, please reach out to [dev@beam.apache.org](https://beam.apache.org/community/contact-us/).`
+    );
+  }
   return (
     `Holding human reviewer assignment while automated review findings remain open (this PR does not yet have the \`ready-for-human\` label). ` +
     `Please address the Critical/High/Medium findings posted by the automated review (and mark addressed review threads as resolved) and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`

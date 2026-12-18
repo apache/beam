@@ -96,13 +96,37 @@ describe("processNewPrs gating", function () {
     getFallbackReviewers: () => ["carol"],
   };
 
-  it("matches checked author review attestation case-insensitively", function () {
+  it("matches checked author review attestation case-insensitively and ignores comments/code blocks", function () {
     assert.equal(hasAuthorReviewAttestation(ATTESTED_BODY), true);
     assert.equal(
       hasAuthorReviewAttestation(
         "- [X] I, the PR author, have personally reviewed every line of this PR."
       ),
       true
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "* [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      true
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "+ [x] I, the PR author, have personally reviewed every line of this PR. <!-- note -->"
+      ),
+      true
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "<!-- - [x] I, the PR author, have personally reviewed every line of this PR. -->\n- [ ] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```md\n- [x] I, the PR author, have personally reviewed every line of this PR.\n```\n- [ ] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
     );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
@@ -207,6 +231,7 @@ describe("processNewPrs gating", function () {
     const requested: string[][] = [];
     const pull = makePull({
       number: 303,
+      created_at: new Date(NOW - 30 * 60 * 1000).toISOString(),
       labels: [{ name: "Python" }],
     });
 
@@ -273,6 +298,23 @@ describe("processNewPrs gating", function () {
       (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
       0
     );
+
+    // If reviewed-by-gemini is never applied and PR is older than 2 hours, posts /gemini review fallback guidance.
+    const stalledPull = makePull({
+      number: 304,
+      created_at: new Date(NOW - 3 * 60 * 60 * 1000).toISOString(),
+      labels: [{ name: "Python" }],
+    });
+    const stalledComments: string[] = [];
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      addPrCommentFn: async (_pr: number, body: string) => {
+        stalledComments.push(body);
+      },
+      nowMs: NOW,
+    });
+    assert.equal(stalledComments.length, 1);
+    assert(stalledComments[0].includes("/gemini review"));
   });
 
   it("classifies priority tiers and drains queue in priority + FIFO order under rolling cap", async function () {
