@@ -459,6 +459,7 @@ class AvroBase(object):
       expected_fraction = restriction.range_tracker().fraction_consumed()
       self.assertGreater(expected_fraction, 0)
       progress = tracker.current_progress().with_completed(count)
+      self.assertEqual(progress.completed_work, count)
       self.assertAlmostEqual(
           progress.completed_work / progress.total_work, expected_fraction)
       fractions.add(expected_fraction)
