@@ -480,11 +480,33 @@ public class BigQueryIOTranslationTest {
         new BigQueryIOTranslation.BigQueryIOReadTranslator();
     Row row = translator.toConfigRow(readTransform);
 
-    PipelineOptions options = PipelineOptionsFactory.create();
-    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.80.0");
     BigQueryIO.TypedRead<TableRow> readTransformFromRow =
-        (BigQueryIO.TypedRead<TableRow>) translator.fromConfigRow(row, options);
+        (BigQueryIO.TypedRead<TableRow>)
+            translator.fromConfigRow(row, PipelineOptionsFactory.create());
 
     assertEquals(TypedRead.ExportCompression.DEFLATE, readTransformFromRow.getExportCompression());
+  }
+
+  @Test
+  public void testReadOldReadConfigWithoutExportCompression() {
+    BigQueryIOTranslation.BigQueryIOReadTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator();
+    Row row =
+        translator.toConfigRow(
+            BigQueryIO.readTableRows().from("dummyproject:dummydataset.dummytable"));
+    Schema.Builder schema = Schema.builder();
+    Map<String, Object> values = new HashMap<>();
+    for (Schema.Field field : row.getSchema().getFields()) {
+      if (!field.getName().equals("export_compression")) {
+        schema.addField(field);
+        values.put(field.getName(), row.getValue(field.getName()));
+      }
+    }
+    Row oldRow = Row.withSchema(schema.build()).withFieldValues(values).build();
+
+    BigQueryIO.TypedRead<?> restored =
+        translator.fromConfigRow(oldRow, PipelineOptionsFactory.create());
+
+    assertNull(restored.getExportCompression());
   }
 }

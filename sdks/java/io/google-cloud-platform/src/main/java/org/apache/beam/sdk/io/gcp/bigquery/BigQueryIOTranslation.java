@@ -345,9 +345,8 @@ public class BigQueryIOTranslation {
               builder.setDirectReadPicosTimestampPrecision(
                   (TimestampPrecision) fromByteArray(timestampPrecisionBytes));
         }
-        if (TransformUpgrader.compareVersions(updateCompatibilityBeamVersion, "2.80.0") >= 0) {
-          // This property was added for Beam 2.80.0 hence not available when
-          // upgrading the transform from previous Beam versions.
+        // Rows written before Beam 2.80.0 do not have this field.
+        if (configRow.getSchema().hasField("export_compression")) {
           byte[] exportCompressionBytes = configRow.getBytes("export_compression");
           if (exportCompressionBytes != null) {
             builder =
