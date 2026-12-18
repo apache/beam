@@ -18,10 +18,12 @@
 import datetime
 import unittest
 from typing import NamedTuple
+from typing import Optional
 from unittest.mock import Mock
 
 import apache_beam as beam
 from apache_beam.coders import coders
+from apache_beam.coders import registry
 from apache_beam.internal import pickler
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_stream import TestStream
@@ -30,9 +32,12 @@ from apache_beam.testing.util import equal_to
 from apache_beam.transforms import window
 from apache_beam.transforms.interval_join import IntervalJoin
 from apache_beam.transforms.interval_join import _as_timestamp
+from apache_beam.transforms.interval_join import _normalize_key_type
 from apache_beam.transforms.interval_join import _PrepareRecordFn
 from apache_beam.transforms.interval_join import _timer_timestamp
 from apache_beam.transforms.window import TimestampedValue
+from apache_beam.typehints import typehints
+from apache_beam.typehints.schemas import named_fields_from_element_type
 from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import Timestamp
 
@@ -53,6 +58,37 @@ class IntKeyRecord(NamedTuple):
   key: int
   event_time: float
   value: str
+
+
+class FloatKeyRecord(NamedTuple):
+  key: float
+  event_time: float
+  value: str
+
+
+class TimestampKeyRecord(NamedTuple):
+  key: Timestamp
+  event_time: float
+  value: str
+
+
+class OptionalStringKeyRecord(NamedTuple):
+  key: Optional[str]
+  event_time: float
+  value: str
+
+
+class LeftRecord(NamedTuple):
+  key: str
+  left_time: float
+  left_value: str
+
+
+class RightRecord(NamedTuple):
+  key: str
+  right_time: float
+  right_value: int
+  extra: str
 
 
 class _SplitInputs(beam.DoFn):
@@ -565,12 +601,12 @@ class IntervalJoinTest(unittest.TestCase):
       with self.subTest(requested=requested):
         self.assertEqual(_timer_timestamp(requested).micros, expected)
 
-  def test_timer_respects_element_timestamp_and_window_maximum(self):
+  def test_timer_respects_element_timestamp_and_window_end(self):
     assigned_window = window.IntervalWindow(0, 10)
     state_coder = coders.TupleCoder(
         (coders.VarIntCoder(), coders.StrUtf8Coder()))
     for lower, upper, side, event_time, expected in (
-        (0, 20, 'left', 5_000_000, assigned_window.max_timestamp()),
+        (0, 20, 'left', 5_000_000, assigned_window.end),
         (2, 4, 'right', 5_000_001, Timestamp(micros=5_001_000)),
         (-4, -2, 'left', 5_000_001, Timestamp(micros=5_001_000))):
       with self.subTest(lower=lower, upper=upper):
@@ -593,7 +629,7 @@ class IntervalJoinTest(unittest.TestCase):
 
   def test_terminal_cleanup_clears_left_and_right_state(self):
     assigned_window = window.IntervalWindow(0, 10)
-    terminal_timestamp = assigned_window.max_timestamp()
+    terminal_timestamp = assigned_window.end
     event_timestamp_micros = 5_000_000
     join = IntervalJoin(
         key='key',
@@ -610,9 +646,7 @@ class IntervalJoinTest(unittest.TestCase):
     state_coder = coders.TupleCoder(
         (coders.VarIntCoder(), coders.StrUtf8Coder()))
     dofn = join._create_dofn(state_coder, state_coder)
-    encoded_timestamp = coders.TimestampCoder().decode(
-        coders.TimestampCoder().encode(terminal_timestamp))
-    for fired_timestamp in (terminal_timestamp, encoded_timestamp):
+    for fired_timestamp in (terminal_timestamp, ):
       with self.subTest(fired_timestamp=fired_timestamp):
         left_state = _BagState([(event_timestamp_micros, 'left')])
         right_state = _BagState([(event_timestamp_micros, 'right')])
@@ -914,6 +948,207 @@ class IntervalJoinTest(unittest.TestCase):
         with self.subTest(message=message):
           with self.assertRaisesRegex(error, message):
             join.expand(inputs)
+
+  def test_schema_derived_key_types_select_deterministic_coders(self):
+    cases = (
+        (IntKeyRecord, 7, coders.VarIntCoder),
+        (FloatKeyRecord, 7.5, coders.FloatCoder),
+        (TimestampKeyRecord, Timestamp(7), coders.TimestampCoder),
+        (OptionalStringKeyRecord, 'k', coders.NullableCoder),
+    )
+    for record_type, key_value, coder_type in cases:
+      with self.subTest(record_type=record_type):
+        fields = dict(named_fields_from_element_type(record_type))
+        normalized = _normalize_key_type(fields['key'])
+        coder = registry.get_coder(normalized)
+        self.assertIsInstance(coder, coder_type)
+        self.assertTrue(coder.is_deterministic())
+
+        left_record = record_type(key_value, 0, 'left')
+        right_record = record_type(key_value, 5, 'right')
+        with TestPipeline() as p:
+          left = p | 'Left' >> beam.Create([left_record])
+          right = p | 'Right' >> beam.Create([right_record])
+          result = {
+              'left': left,
+              'right': right,
+          } | _join(0, 5)
+          assert_that(
+              result,
+              equal_to([beam.Row(left=left_record, right=right_record)]))
+
+  def test_nullable_string_key_rejects_null_key(self):
+    with self.assertRaisesRegex(ValueError,
+                                "left join key field 'key' cannot be None"):
+      with TestPipeline(runner='BundleBasedDirectRunner') as p:
+        left = p | 'Left' >> beam.Create(
+            [OptionalStringKeyRecord(None, 0, 'left')])
+        right = p | 'Right' >> beam.Create(
+            [OptionalStringKeyRecord('k', 0, 'right')])
+        _ = {
+            'left': left,
+            'right': right,
+        } | _join(0, 5)
+
+  def test_heterogeneous_record_schemas_keep_deterministic_key_coder(self):
+    left_record = LeftRecord('k', 0, 'left')
+    right_record = RightRecord('k', 5, 42, 'extra')
+    with self.assertNoLogs('apache_beam.transforms.core', level='WARNING'):
+      with TestPipeline(runner='BundleBasedDirectRunner') as p:
+        left = p | 'Left' >> beam.Create([left_record])
+        right = p | 'Right' >> beam.Create([right_record])
+        result = {
+            'left': left,
+            'right': right,
+        } | IntervalJoin(
+            key='key',
+            left_timestamp='left_time',
+            right_timestamp='right_time',
+            lower_bound=0,
+            upper_bound=10)
+        unified = result.producer.inputs[0]
+        unified_type = unified.element_type
+        self.assertIsInstance(unified_type, typehints.TupleConstraint)
+        key_type, value_type = unified_type.tuple_types
+        self.assertEqual(key_type, str)
+        self.assertIsInstance(value_type, typehints.TupleConstraint)
+        side_type, record_type, timestamp_type = value_type.tuple_types
+        self.assertEqual(side_type, str)
+        self.assertEqual(timestamp_type, int)
+        self.assertIsInstance(record_type, typehints.UnionConstraint)
+        self.assertEqual(
+            set(record_type.inner_types()), {LeftRecord, RightRecord})
+        unified_coder = registry.get_coder(unified_type)
+        self.assertIsInstance(unified_coder.key_coder(), coders.StrUtf8Coder)
+        self.assertTrue(unified_coder.key_coder().is_deterministic())
+        assert_that(
+            result, equal_to([beam.Row(left=left_record, right=right_record)]))
+
+  def test_terminal_deadline_rounds_up_exclusive_window_end(self):
+    assigned_window = window.IntervalWindow(0, 10)
+    state_coder = coders.TupleCoder(
+        (coders.VarIntCoder(), coders.StrUtf8Coder()))
+    for allowed_lateness_micros, expected_micros in (
+        (0, 10_000_000), (1, 10_001_000), (1500, 10_002_000),
+        (2000, 10_002_000)):
+      for side in ('left', 'right'):
+        for event_time in (5_000_000, 9_999_999):
+          with self.subTest(allowed_lateness_micros=allowed_lateness_micros,
+                            side=side,
+                            event_time=event_time):
+            dofn = _join(-10, 10)._create_dofn(
+                state_coder, state_coder, allowed_lateness_micros)
+            expiry = _ValueState()
+            count = _ValueState()
+            timer = _Timer()
+            self.assertEqual(
+                list(
+                    dofn.process(('k', (side, 'record', event_time)),
+                                 left_state=_BagState(),
+                                 right_state=_BagState(),
+                                 next_expiry_state=expiry,
+                                 count_state=count,
+                                 cleanup_timer=timer,
+                                 assigned_window=assigned_window)), [])
+            self.assertEqual(expiry.value, expected_micros)
+            self.assertEqual(
+                timer.timestamps, [Timestamp(micros=expected_micros)])
+
+  def test_terminal_cleanup_waits_for_rounded_deadline_for_both_buffers(self):
+    assigned_window = window.IntervalWindow(0, 10)
+    state_coder = coders.TupleCoder(
+        (coders.VarIntCoder(), coders.StrUtf8Coder()))
+    for allowed_lateness_micros, terminal_micros, early_micros in (
+        (0, 10_000_000, 9_999_000), (1, 10_001_000, 10_000_000)):
+      with self.subTest(allowed_lateness_micros=allowed_lateness_micros):
+        dofn = _join(-10, 10)._create_dofn(
+            state_coder, state_coder, allowed_lateness_micros)
+        left_state = _BagState([(8_000_000, 'left')])
+        right_state = _BagState([(8_000_000, 'right')])
+        next_expiry_state = _ValueState(terminal_micros)
+        count_state = _ValueState(2)
+        cleanup_timer = _Timer()
+
+        dofn.cleanup(
+            left_state=left_state,
+            right_state=right_state,
+            next_expiry_state=next_expiry_state,
+            count_state=count_state,
+            timestamp=Timestamp(micros=early_micros),
+            cleanup_timer=cleanup_timer,
+            assigned_window=assigned_window)
+
+        self.assertEqual(left_state.values, [(8_000_000, 'left')])
+        self.assertEqual(right_state.values, [(8_000_000, 'right')])
+        self.assertEqual(next_expiry_state.value, terminal_micros)
+        self.assertEqual(
+            cleanup_timer.timestamps, [Timestamp(micros=terminal_micros)])
+
+        cleanup_timer.timestamps.clear()
+        dofn.cleanup(
+            left_state=left_state,
+            right_state=right_state,
+            next_expiry_state=next_expiry_state,
+            count_state=count_state,
+            timestamp=Timestamp(micros=terminal_micros),
+            cleanup_timer=cleanup_timer,
+            assigned_window=assigned_window)
+
+        self.assertEqual(left_state.values, [])
+        self.assertEqual(right_state.values, [])
+        self.assertIsNone(next_expiry_state.value)
+        self.assertIsNone(count_state.value)
+        self.assertEqual(cleanup_timer.timestamps, [])
+
+  def test_zero_lateness_preserves_match_before_actual_window_end(self):
+    stream = (
+        TestStream().add_elements([
+            TimestampedValue(('left', _record('k', 9.999999, 'left')),
+                             9.999999),
+        ]).advance_watermark_to(9.999).add_elements([
+            TimestampedValue(('right', _record('k', 9.999999, 'right')),
+                             9.999999),
+        ]).advance_watermark_to_infinity())
+    with TestPipeline() as p:
+      result = _fixed_window_inputs(p, stream) | _join(0, 1)
+      assert_that(
+          result | beam.Map(_observe_match),
+          equal_to([('left', 'right', 9_999_999, 0)]))
+
+  def test_submillisecond_allowed_lateness_preserves_match_and_clears_state(
+      self):
+    stream = (
+        TestStream().add_elements([
+            TimestampedValue(('left', _record('k', 9.999999, 'left')),
+                             9.999999),
+        ]).advance_watermark_to(10).add_elements([
+            TimestampedValue(('right', _record('k', 9.999999, 'right')),
+                             9.999999),
+        ]).advance_watermark_to_infinity())
+    with TestPipeline() as p:
+      result = _fixed_window_inputs(
+          p, stream, allowed_lateness=0.000001) | _join(0, 1)
+      assert_that(
+          result | beam.Map(_observe_match),
+          equal_to([('left', 'right', 9_999_999, 0)]))
+
+  def test_zero_lateness_terminal_cleanup_releases_buffers_after_window_end(
+      self):
+    stream = (
+        TestStream().add_elements([
+            TimestampedValue(('left', _record('left-old', 5, 'left-1')), 5),
+            TimestampedValue(('left', _record('left-old', 6, 'left-2')), 6),
+            TimestampedValue(('right', _record('right-old', 5, 'right-1')), 5),
+            TimestampedValue(('right', _record('right-old', 6, 'right-2')), 6),
+        ]).advance_watermark_to(10).add_elements([
+            TimestampedValue(('right', _record('left-old', 5, 'late-right')),
+                             5),
+            TimestampedValue(('left', _record('right-old', 5, 'late-left')), 5),
+        ]).advance_watermark_to_infinity())
+    with TestPipeline() as p:
+      result = _fixed_window_inputs(p, stream) | _join(
+          -10, 10, max_buffered_records_per_key=2)
+      assert_that(result, equal_to([]))
 
 
 if __name__ == '__main__':

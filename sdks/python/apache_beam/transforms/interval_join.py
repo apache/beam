@@ -19,9 +19,13 @@
 
 import datetime
 import math
+import types
+import typing
 from collections.abc import Mapping
 from typing import Any
 from typing import Optional
+
+import numpy as np
 
 import apache_beam as beam
 from apache_beam.coders import coders
@@ -38,6 +42,58 @@ from apache_beam.utils.windowed_value import WindowedValue
 
 _MICROS_PER_SECOND = 1000000
 _TIMER_GRANULARITY_MICROS = 1000
+
+
+class _TimestampKeyType(typehints.TypeConstraint):
+  """Type hint that selects the deterministic TimestampCoder for keys."""
+  def _consistent_with_check_(self, sub):
+    return sub is Timestamp or isinstance(sub, _TimestampKeyType)
+
+  def type_check(self, instance):
+    if not isinstance(instance, Timestamp):
+      raise typehints.SimpleTypeHintError(
+          f'Expected a Timestamp, got {type(instance).__name__}.')
+
+  def _inner_types(self):
+    yield Timestamp
+
+  def __eq__(self, other):
+    return isinstance(other, _TimestampKeyType)
+
+  def __hash__(self):
+    return hash(_TimestampKeyType)
+
+  def __repr__(self):
+    return 'TimestampKey'
+
+
+_TIMESTAMP_KEY_TYPE = _TimestampKeyType()
+registry.register_coder(_TimestampKeyType, coders.TimestampCoder)
+
+
+def _split_optional_type(typehint):
+  if typehints.is_nullable(typehint):
+    return typehints.get_concrete_type_from_nullable(typehint), True
+  if typing.get_origin(typehint) in (typing.Union, types.UnionType):
+    args = typing.get_args(typehint)
+    non_none = tuple(arg for arg in args if arg is not type(None))
+    if len(non_none) == 1 and len(non_none) != len(args):
+      return non_none[0], True
+  return typehint, False
+
+
+def _normalize_key_type(typehint):
+  base_type, nullable = _split_optional_type(typehint)
+  if isinstance(base_type, type):
+    if issubclass(base_type, np.integer):
+      base_type = int
+    elif issubclass(base_type, np.floating):
+      base_type = float
+    elif base_type is Timestamp:
+      base_type = _TIMESTAMP_KEY_TYPE
+  if nullable:
+    return typehints.Optional[base_type]
+  return base_type
 
 
 def _clamp_timestamp_micros(timestamp_micros: int) -> int:
@@ -164,11 +220,12 @@ class IntervalJoin(beam.PTransform):
   expires a left record after the right-side match horizon, and a right
   record after the corresponding left-side horizon when allowed lateness is
   zero. Those timer deadlines are rounded up to a millisecond boundary and
-  capped at the window's maximum timestamp. With positive allowed lateness,
-  records stay buffered until window end plus allowed lateness so eligible
-  late arrivals can still match. The terminal timer clears all join state for
-  the key and window. Records arriving after cleanup cannot match evicted
-  state.
+  capped at the terminal deadline. The terminal deadline is the exclusive
+  window end plus allowed lateness, rounded up to a millisecond boundary.
+  With positive allowed lateness, records stay buffered until the terminal
+  deadline so eligible late arrivals can still match. The terminal timer
+  clears all join state for the key and window. Records arriving after
+  cleanup cannot match evicted state.
 
   The Python SDK does not currently expose the individual input watermarks to
   a stateful DoFn. Consequently, ``max_watermark_skew`` is rejected rather
@@ -271,8 +328,8 @@ class IntervalJoin(beam.PTransform):
       raise ValueError(
           'Configured timestamp fields must exist in their respective input '
           'schemas.')
-    left_key_type = left_fields[self.key]
-    right_key_type = right_fields[self.key]
+    left_key_type = _normalize_key_type(left_fields[self.key])
+    right_key_type = _normalize_key_type(right_fields[self.key])
     if left_key_type != right_key_type:
       raise ValueError(
           'Join key fields must have the same schema type on both inputs.')
@@ -307,8 +364,16 @@ class IntervalJoin(beam.PTransform):
                 typehints.KV[right_key_type,
                              typehints.Tuple[str, right.element_type, int]]),
     }
-    unified = tuple(
-        prepared.values()) | 'FlattenIntervalJoinInputs' >> beam.Flatten()
+    unified_type = typehints.KV[
+        left_key_type,
+        typehints.Tuple[str,
+                        typehints.Union[left.element_type, right.element_type],
+                        int],
+    ]
+    unified = (
+        tuple(prepared.values())
+        | 'FlattenIntervalJoinInputs' >>
+        beam.Flatten().with_output_types(unified_type))
     return unified | 'MatchIntervalJoinRecords' >> beam.ParDo(
         self._create_dofn(
             left_state_coder,
@@ -323,10 +388,8 @@ class IntervalJoin(beam.PTransform):
     max_records = self.max_buffered_records_per_key
 
     def terminal_deadline(assigned_window):
-      if allowed_lateness_micros > 0:
-        return _clamp_timestamp_micros(
-            assigned_window.end.micros + allowed_lateness_micros)
-      return assigned_window.max_timestamp().micros
+      return _timer_timestamp(
+          assigned_window.end.micros + allowed_lateness_micros).micros
 
     def cleanup_deadline(event_micros, expiry_micros, terminal_micros):
       # An eligible late match can have any timestamp in the window.
@@ -416,14 +479,7 @@ class IntervalJoin(beam.PTransform):
 
         fired_deadline_micros = timestamp.micros
         terminal_micros = terminal_deadline(assigned_window)
-        # The timer coder truncates sub-millisecond timestamps. When the
-        # capped timer fires, recognize its encoded timestamp as terminal too.
-        encoded_terminal_micros = (
-            terminal_micros //
-            _TIMER_GRANULARITY_MICROS) * _TIMER_GRANULARITY_MICROS
-        if (fired_deadline_micros >= terminal_micros or
-            (scheduled_deadline == terminal_micros and
-             fired_deadline_micros == encoded_terminal_micros)):
+        if fired_deadline_micros >= terminal_micros:
           left_state.clear()
           right_state.clear()
           next_expiry_state.clear()
