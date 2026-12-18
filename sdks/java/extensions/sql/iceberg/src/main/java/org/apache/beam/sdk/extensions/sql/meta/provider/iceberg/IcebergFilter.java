@@ -159,26 +159,27 @@ public class IcebergFilter implements BeamSqlTableFilter {
 
   /**
    * Calcite folds {@code IN} / {@code NOT IN} (and equivalent disjunctions) into {@code
-   * SEARCH(expr, Sarg[...])}. {@link BeamSqlUnparseContext} expands point-set and complemented
-   * point-set {@link Sarg}s back into {@code IN} / {@code NOT IN} / {@code =} / {@code <>} (and
-   * {@code IS NULL} when {@code nullAs == TRUE}), which {@link
-   * org.apache.beam.sdk.io.iceberg.FilterUtils} supports.
+   * SEARCH(expr, Sarg[...])}. {@link
+   * org.apache.beam.sdk.extensions.sql.meta.provider.bigquery.BeamSqlUnparseContext} expands
+   * point-set and complemented point-set {@link Sarg}s back into {@code IN} / {@code NOT IN} /
+   * {@code =} / {@code <>} (and {@code IS NULL} when {@code nullAs == TRUE}), which {@link
+   * org.apache.beam.sdk.io.iceberg.FilterUtils} supports for bare column references.
    */
   private Pair<Boolean, Integer> isSupportedSearch(RexCall searchCall) {
     List<RexNode> operands = searchCall.getOperands();
-    if (operands.size() != 2 || !(operands.get(1) instanceof RexLiteral)) {
+    if (operands.size() != 2
+        || !(operands.get(0) instanceof RexInputRef)
+        || !(operands.get(1) instanceof RexLiteral)) {
       return Pair.of(false, 0);
     }
-    Pair<Boolean, Integer> targetSupported = isSupported(operands.get(0));
     Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);
     boolean sargSupported =
         sarg != null
             && !sarg.isAll()
             && !sarg.isNone()
             && sarg.nullAs != RexUnknownAs.FALSE
-            && (sarg.isPoints() || sarg.isComplementedPoints());
-    boolean supported =
-        targetSupported.getLeft() && targetSupported.getRight() < 2 && sargSupported;
-    return Pair.of(supported, targetSupported.getRight());
+            && ((sarg.isPoints() && (!sarg.rangeSet.isEmpty() || sarg.nullAs == RexUnknownAs.TRUE))
+                || (sarg.isComplementedPoints() && !sarg.rangeSet.complement().isEmpty()));
+    return Pair.of(sargSupported, 1);
   }
 }

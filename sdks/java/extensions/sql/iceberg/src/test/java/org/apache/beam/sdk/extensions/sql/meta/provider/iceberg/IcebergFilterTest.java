@@ -19,10 +19,15 @@ package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 
 import static org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider.PUSH_DOWN_OPTION;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
+import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.extensions.sql.TableUtils;
@@ -38,8 +43,21 @@ import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.ImmutableRangeSet;
+import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.Range;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataType;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexBuilder;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUnknownAs;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.NlsString;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
+import org.apache.iceberg.expressions.Expression;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -146,6 +164,148 @@ public class IcebergFilterTest {
 
       assertThat("Query: '" + sql + "'", filter.getNotSupported().isEmpty() == query.getRight());
     }
+  }
+
+  @Test
+  public void testSearchSargGuardsAndNullableConversion() {
+    Schema nullableSchema =
+        Schema.builder()
+            .addNullableInt32Field("id")
+            .addNullableStringField("name")
+            .addNullableBooleanField("b")
+            .build();
+    org.apache.iceberg.Schema icebergSchema =
+        IcebergUtils.beamSchemaToIcebergSchema(nullableSchema);
+
+    RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
+    RexBuilder rexBuilder = new RexBuilder(typeFactory);
+    RelDataType nullableInt =
+        typeFactory.createTypeWithNullability(typeFactory.createSqlType(SqlTypeName.INTEGER), true);
+    RelDataType nullableVarchar =
+        typeFactory.createTypeWithNullability(typeFactory.createSqlType(SqlTypeName.VARCHAR), true);
+    RelDataType nullableBool =
+        typeFactory.createTypeWithNullability(typeFactory.createSqlType(SqlTypeName.BOOLEAN), true);
+    RexNode idRef = rexBuilder.makeInputRef(nullableInt, 0);
+    RexNode nameRef = rexBuilder.makeInputRef(nullableVarchar, 1);
+
+    NlsString valA = rexBuilder.makeLiteral("a").getValueAs(NlsString.class);
+    NlsString valB = rexBuilder.makeLiteral("b").getValueAs(NlsString.class);
+    RelDataType nullableChar =
+        typeFactory.createTypeWithNullability(rexBuilder.makeLiteral("a").getType(), true);
+
+    // 1. Point-set Sarg with nullAs == TRUE (name IN ('a', 'b') OR name IS NULL) -> supported.
+    Sarg<NlsString> pointsWithNull =
+        Sarg.of(
+            RexUnknownAs.TRUE,
+            ImmutableRangeSet.<NlsString>builder()
+                .add(Range.singleton(valA))
+                .add(Range.singleton(valB))
+                .build());
+    RexNode pointsWithNullCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(pointsWithNull, nullableChar));
+    IcebergFilter pointsWithNullFilter =
+        new IcebergFilter(Collections.singletonList(pointsWithNullCall));
+    assertTrue(pointsWithNullFilter.getNotSupported().isEmpty());
+    Map<String, Object> readConfig = new HashMap<>();
+    IcebergTable.putFilter(readConfig, nullableSchema, pointsWithNullFilter);
+    Expression pointsWithNullExpr =
+        FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(
+        pointsWithNullExpr.toString().toLowerCase(), containsString("is_null(ref(name=\"name\"))"));
+    assertThat(
+        pointsWithNullExpr.toString().toLowerCase(),
+        containsString("ref(name=\"name\") in (\"a\", \"b\")"));
+
+    // 2. Complemented point-set Sarg (name NOT IN ('a', 'b')) -> supported.
+    Sarg<NlsString> complementedPoints =
+        Sarg.of(
+            RexUnknownAs.UNKNOWN,
+            ImmutableRangeSet.<NlsString>builder()
+                .add(Range.singleton(valA))
+                .add(Range.singleton(valB))
+                .build()
+                .complement());
+    RexNode complementedCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(complementedPoints, nullableChar));
+    IcebergFilter complementedFilter =
+        new IcebergFilter(Collections.singletonList(complementedCall));
+    assertTrue(complementedFilter.getNotSupported().isEmpty());
+    readConfig.clear();
+    IcebergTable.putFilter(readConfig, nullableSchema, complementedFilter);
+    Expression complementedExpr =
+        FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(complementedExpr, notNullValue());
+
+    // 3. Degenerate empty-range and all-range Sargs with nullAs == UNKNOWN -> unsupported.
+    RexNode emptyUnknown =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            idRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(RexUnknownAs.UNKNOWN, ImmutableRangeSet.<BigDecimal>of()), nullableInt));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(emptyUnknown)).getNotSupported().isEmpty());
+
+    RexNode allUnknown =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            idRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(RexUnknownAs.UNKNOWN, ImmutableRangeSet.<BigDecimal>of(Range.all())),
+                nullableInt));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(allUnknown)).getNotSupported().isEmpty());
+
+    // 4. Sarg with nullAs == FALSE -> unsupported.
+    Sarg<BigDecimal> pointsNullFalse =
+        Sarg.of(RexUnknownAs.FALSE, ImmutableRangeSet.of(Range.singleton(BigDecimal.ONE)));
+    RexNode nullFalseCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            idRef,
+            rexBuilder.makeSearchArgumentLiteral(pointsNullFalse, nullableInt));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(nullFalseCall)).getNotSupported().isEmpty());
+
+    // 5. Non-point range Sarg (e.g. BETWEEN 100 AND 200) -> unsupported.
+    Sarg<BigDecimal> closedRange =
+        Sarg.of(
+            RexUnknownAs.UNKNOWN,
+            ImmutableRangeSet.of(Range.closed(BigDecimal.valueOf(100), BigDecimal.valueOf(200))));
+    RexNode rangeCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            idRef,
+            rexBuilder.makeSearchArgumentLiteral(closedRange, nullableInt));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(rangeCall)).getNotSupported().isEmpty());
+
+    // 6. Non-RexInputRef target ((id > 5) IN (TRUE, FALSE)) -> unsupported.
+    RexNode comparison =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.GREATER_THAN,
+            idRef,
+            rexBuilder.makeExactLiteral(BigDecimal.valueOf(5)));
+    Sarg<Boolean> boolPoints =
+        Sarg.of(
+            RexUnknownAs.UNKNOWN,
+            ImmutableRangeSet.<Boolean>builder()
+                .add(Range.singleton(true))
+                .add(Range.singleton(false))
+                .build());
+    RexNode nonRefTarget =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            comparison,
+            rexBuilder.makeSearchArgumentLiteral(boolPoints, nullableBool));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(nonRefTarget)).getNotSupported().isEmpty());
   }
 
   private static Table getTable(String name, PushDownOptions options) {
