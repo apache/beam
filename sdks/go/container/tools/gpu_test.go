@@ -602,6 +602,65 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("non-libcuda dir with matching conf checks ldconfigOutputHasDirEntry", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		otherDir := filepath.Join(tmp, "other")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, otherDir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nvmlPath := filepath.Join(lib64Dir, "libnvidia-ml.so.1")
+		if err := os.WriteFile(nvmlPath, []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		otherLibPath := filepath.Join(otherDir, "libnvidia-ml.so.1")
+		if err := os.WriteFile(otherLibPath, []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf"), []byte(lib64Dir+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cache hit: ldconfig -p lists an existing file inside lib64Dir -> skips refresh.
+		refreshCalls := 0
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					return []byte("\tlibnvidia-ml.so.1 (libc6,x86-64) => " + nvmlPath + "\n"), nil
+				}
+				refreshCalls++
+				return nil, nil
+			},
+		}
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if refreshCalls != 0 {
+			t.Errorf("expected ldconfig refresh to be skipped on dir-entry cache hit, got %d calls", refreshCalls)
+		}
+
+		// Cache miss: ldconfig -p only lists entries from another dir or stale path -> runs refresh.
+		cfg.runLdconfig = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) == 1 && args[0] == "-p" {
+				return []byte(
+					"\tlibnvidia-ml.so.1 (libc6,x86-64) => " + otherLibPath + "\n" +
+						"\tlibstale.so.1 (libc6,x86-64) => " + filepath.Join(lib64Dir, "missing.so.1") + "\n",
+				), nil
+			}
+			refreshCalls++
+			return nil, nil
+		}
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if refreshCalls != 1 {
+			t.Errorf("expected ldconfig refresh on dir-entry cache miss, got %d calls", refreshCalls)
+		}
+	})
+
 	t.Run("concurrent updates are serialized and refresh once", func(t *testing.T) {
 		if !supportsFileLock {
 			t.Skip("file locking is not supported on this platform")

@@ -18,6 +18,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -204,6 +205,10 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	confPath := filepath.Join(cfg.ldSoConfDir, cfg.ldSoConfFilename)
 	content := []byte(strings.Join(libDirs, "\n") + "\n")
 	existing, readErr := os.ReadFile(confPath)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		logPrintf(ctx, logger, "Skipping ldconfig update (unable to read %s): %v", confPath, readErr)
+		return
+	}
 	hadExisting := readErr == nil
 	confMatches := hadExisting && bytes.Equal(existing, content)
 	if confMatches {
