@@ -56,6 +56,7 @@ from apache_beam.transforms.trigger import DataLossReason
 from apache_beam.transforms.trigger import DefaultTrigger
 from apache_beam.transforms.trigger import GeneralTriggerDriver
 from apache_beam.transforms.trigger import InMemoryUnmergedState
+from apache_beam.transforms.trigger import OrFinally
 from apache_beam.transforms.trigger import Repeatedly
 from apache_beam.transforms.trigger import TriggerFn
 from apache_beam.transforms.trigger import _Never
@@ -716,6 +717,63 @@ class TriggerPipelineTest(unittest.TestCase):
       expected += [] if total_elements % 2 == 0 else [[total_elements - 1]]
 
       assert_that(results, equal_to(expected))
+
+  def test_or_finally_after_processing_time_finishes_window(self):
+    test_options = PipelineOptions(
+        flags=['--allow_unsafe_triggers', '--streaming'])
+    with TestPipeline(options=test_options) as p:
+      # yapf: disable
+      test_stream = (TestStream()
+          .advance_watermark_to(0)
+          .advance_processing_time(1)
+          .add_elements([('key', 0)])
+          # The processing time trigger fires and finishes the window.
+          .advance_processing_time(2)
+          .add_elements([('key', 'dropped-1'), ('key', 'dropped-2')])
+          .advance_processing_time(2)
+          .advance_watermark_to_infinity())
+      # yapf: enable
+
+      results = (
+          p
+          | test_stream
+          | beam.WindowInto(
+              FixedWindows(100),
+              trigger=OrFinally(
+                  Repeatedly(AfterCount(10)), AfterProcessingTime(2)),
+              accumulation_mode=AccumulationMode.DISCARDING)
+          | beam.GroupByKey()
+          | beam.Map(lambda x: x[1]))
+      assert_that(results, equal_to([[0]]))
+
+  def test_or_finally_repeatedly_after_processing_time(self):
+    test_options = PipelineOptions(
+        flags=['--allow_unsafe_triggers', '--streaming'])
+    with TestPipeline(options=test_options) as p:
+      # yapf: disable
+      test_stream = (TestStream()
+          .advance_watermark_to(0)
+          .advance_processing_time(1)
+          .add_elements([('key', 0)])
+          .advance_processing_time(2)
+          .add_elements([('key', 1)])
+          .advance_processing_time(2)
+          .add_elements([('key', 2)])
+          .advance_watermark_to(100)
+          .advance_watermark_to_infinity())
+      # yapf: enable
+
+      results = (
+          p
+          | test_stream
+          | beam.WindowInto(
+              FixedWindows(100),
+              trigger=OrFinally(
+                  Repeatedly(AfterProcessingTime(2)), AfterWatermark()),
+              accumulation_mode=AccumulationMode.DISCARDING)
+          | beam.GroupByKey()
+          | beam.Map(lambda x: x[1]))
+      assert_that(results, equal_to([[0], [1], [2]]))
 
   def test_after_count(self):
     test_options = PipelineOptions(flags=['--allow_unsafe_triggers'])
