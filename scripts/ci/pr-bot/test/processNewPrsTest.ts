@@ -196,6 +196,40 @@ describe("processNewPrs gating", function () {
       ),
       true
     );
+    // CommonMark §4.6 HTML block type 2: trailing text on closing `-->` line is still raw HTML.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "<!-- note --> - [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "<!-- note --> <!--\n- [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
+    // Stripped fence without surrounding blank lines does not merge paragraphs and swallow attestation.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "Fixes ` backtick handling:\n```\ncode\n```\n- [x] I, the PR author, have personally reviewed every line of this PR.\nVerified with `npm test`."
+      ),
+      true
+    );
+    // Inline HTML comment containing an odd backtick does not swallow attestation.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "Summary <!-- note ` -->\n- [x] I, the PR author, have personally reviewed every line of this PR.\nRan `npm test`."
+      ),
+      true
+    );
+    // 4-space indented code block is not a valid task-list checkbox.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "    - [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
