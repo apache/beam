@@ -73,6 +73,7 @@ import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -92,6 +93,7 @@ public class CommitRewriteFnTest {
       ImmutableMap.of(SizeBasedFileRewritePlanner.REWRITE_ALL, "true");
 
   @Before
+  @After
   public void reset() {
     TestFileIO.reset();
     TestCatalog.reset();
@@ -612,9 +614,13 @@ public class CommitRewriteFnTest {
               }));
     }
     go.countDown();
-    Row first = rows.get(0).get();
-    assertEquals(first, rows.get(1).get());
-    executor.shutdown();
+    Row first;
+    try {
+      first = rows.get(0).get();
+      assertEquals(first, rows.get(1).get());
+    } finally {
+      executor.shutdownNow();
+    }
     assertRewrote(concurrent, first, planned(concurrentResults), true);
     concurrentModel.check();
   }
