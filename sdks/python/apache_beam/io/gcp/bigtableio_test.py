@@ -18,6 +18,7 @@
 """Unit tests for Bigtable service."""
 
 import logging
+import os
 import pickle
 import string
 import threading
@@ -640,18 +641,23 @@ class TestWriteBigTable(unittest.TestCase):
     start = threading.Barrier(n_threads)
     construction_started = threading.Event()
     release_construction = threading.Event()
+    expected_client = MagicMock(name='shared_client')
     results = [None] * n_threads
+    errors = []
 
     def client_factory(**kwargs):
       construction_started.set()
       # Hold construction so concurrent callers overlap if the cache lock
       # is missing.
       release_construction.wait(timeout=5.0)
-      return MagicMock()
+      return expected_client
 
     def worker(i):
-      start.wait()
-      results[i] = bigtableio._get_shared_client('proj-concurrent')
+      try:
+        start.wait(timeout=5.0)
+        results[i] = bigtableio._get_shared_client('proj-concurrent')
+      except Exception as exc:  # pylint: disable=broad-except
+        errors.append(exc)
 
     with patch.object(bigtableio, 'Client',
                       side_effect=client_factory) as mock_ctor:
@@ -669,8 +675,10 @@ class TestWriteBigTable(unittest.TestCase):
         for t in threads:
           t.join(timeout=5.0)
 
+    self.assertEqual(errors, [])
+    self.assertTrue(all(not t.is_alive() for t in threads))
     self.assertEqual(mock_ctor.call_count, 1)
-    self.assertTrue(all(client is results[0] for client in results))
+    self.assertTrue(all(client is expected_client for client in results))
 
   def test_get_shared_client_does_not_cache_failed_initialization(self):
     attempts = []
@@ -685,11 +693,77 @@ class TestWriteBigTable(unittest.TestCase):
     with patch.object(bigtableio, 'Client', side_effect=client_factory):
       with self.assertRaises(RuntimeError):
         bigtableio._get_shared_client('proj-fail')
-      self.assertNotIn('proj-fail', bigtableio._CLIENT_CACHE)
+      self.assertEqual(bigtableio._CLIENT_CACHE, {})
       client = bigtableio._get_shared_client('proj-fail')
 
     self.assertIs(client, mock_client)
     self.assertEqual(len(attempts), 2)
+
+  def test_get_shared_client_keys_cache_by_emulator_host(self):
+    clients = {
+        '127.0.0.1:10001': MagicMock(name='emulator_10001'),
+        '127.0.0.1:10002': MagicMock(name='emulator_10002'),
+        None: MagicMock(name='production'),
+    }
+
+    def client_factory(**kwargs):
+      return clients[os.environ.get('BIGTABLE_EMULATOR_HOST')]
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor, \
+         patch.dict(os.environ, {}, clear=False):
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10001'
+      first = bigtableio._get_shared_client('test-project')
+      self.assertIs(bigtableio._get_shared_client('test-project'), first)
+
+      # A different emulator endpoint must not reuse the client bound to
+      # the previous one.
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10002'
+      second = bigtableio._get_shared_client('test-project')
+      self.assertIsNot(second, first)
+      self.assertIs(second, clients['127.0.0.1:10002'])
+
+      # Unsetting the emulator must not reuse an emulator client.
+      del os.environ['BIGTABLE_EMULATOR_HOST']
+      production = bigtableio._get_shared_client('test-project')
+      self.assertIs(production, clients[None])
+      self.assertIsNot(production, first)
+      self.assertIsNot(production, second)
+
+      # Switching back reuses the client created for that endpoint.
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10001'
+      self.assertIs(bigtableio._get_shared_client('test-project'), first)
+
+    self.assertEqual(mock_ctor.call_count, 3)
+    self.assertIs(first, clients['127.0.0.1:10001'])
+
+  def test_get_shared_client_cache_hit_does_not_wait_for_lock(self):
+    cached = MagicMock(name='cached_client')
+    with patch.object(bigtableio, 'Client', return_value=cached):
+      self.assertIs(bigtableio._get_shared_client('proj-hit'), cached)
+
+    lookup_done = threading.Event()
+    result = []
+
+    def lookup():
+      result.append(bigtableio._get_shared_client('proj-hit'))
+      lookup_done.set()
+
+    # Simulate another thread holding the lock while constructing a Client
+    # for a different key.
+    bigtableio._CLIENT_CACHE_LOCK.acquire()
+    try:
+      t = threading.Thread(target=lookup)
+      t.start()
+      finished_without_lock = lookup_done.wait(timeout=5.0)
+    finally:
+      bigtableio._CLIENT_CACHE_LOCK.release()
+    t.join(timeout=5.0)
+
+    self.assertTrue(finished_without_lock)
+    self.assertFalse(t.is_alive())
+    self.assertEqual(len(result), 1)
+    self.assertIs(result[0], cached)
 
 
 if __name__ == '__main__':

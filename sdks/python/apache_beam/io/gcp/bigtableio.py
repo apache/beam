@@ -38,6 +38,7 @@ those generated rows in the table.
 # pytype: skip-file
 
 import logging
+import os
 import struct
 import threading
 
@@ -71,8 +72,9 @@ except ImportError:
 
 __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 
-# Process-wide Bigtable clients keyed by project_id. google-cloud-bigtable
-# >=2.42.0 starts a PeriodicExportingMetricReader per classic Client that is
+# Process-wide Bigtable clients keyed by (project_id, emulator host).
+# google-cloud-bigtable >=2.42.0 starts a PeriodicExportingMetricReader per
+# classic Client that is
 # not released when the Client is garbage collected
 # (googleapis/google-cloud-python#19597), and Client.close() does not close
 # the internal data client. Keep one Client per project for the process
@@ -83,21 +85,37 @@ __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 # worker process lifetime (unlike a TTL cache such as Datastore IO's
 # ttl_cache, which would periodically recreate Clients and leak exporter
 # threads).
+#
+# Client.__init__ reads BIGTABLE_EMULATOR_HOST to decide whether to connect to
+# the emulator or to production Bigtable, so the emulator host is part of the
+# key. Otherwise a process that changes BIGTABLE_EMULATOR_HOST would reuse a
+# client bound to the previous endpoint. On production workers the variable is
+# unset, so there is still one client per project.
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE = {}
 
 
+def _client_cache_key(project_id):
+  return (project_id, os.environ.get('BIGTABLE_EMULATOR_HOST'))
+
+
 def _get_shared_client(project_id):
   """Return a process-wide Bigtable Client for ``project_id``."""
+  cache_key = _client_cache_key(project_id)
+  # Fast path: dict lookups are atomic, so cache hits skip the lock and are
+  # not blocked by Client construction for another key.
+  client = _CLIENT_CACHE.get(cache_key)
+  if client is not None:
+    return client
   with _CLIENT_CACHE_LOCK:
-    client = _CLIENT_CACHE.get(project_id)
+    client = _CLIENT_CACHE.get(cache_key)
     if client is None:
       client = Client(
           project=project_id,
           client_info=client_info_lib.ClientInfo(
               user_agent="apache-beam/%s (GPN:Beam)" %
               beam_version.__version__))
-      _CLIENT_CACHE[project_id] = client
+      _CLIENT_CACHE[cache_key] = client
     return client
 
 
