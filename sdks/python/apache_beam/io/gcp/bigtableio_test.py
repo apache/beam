@@ -539,6 +539,7 @@ class TestWriteBigTable(unittest.TestCase):
       mock_close.assert_called_once()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.service_call_metric)
 
   def test_teardown_logs_close_exception_and_clears_references(self):
     write_fn = bigtableio._BigTableWriteFn(
@@ -561,6 +562,7 @@ class TestWriteBigTable(unittest.TestCase):
             for line in logs.output))
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.service_call_metric)
 
   def test_teardown_does_not_retry_failed_finish_bundle_close(self):
     write_fn = bigtableio._BigTableWriteFn(
@@ -597,6 +599,7 @@ class TestWriteBigTable(unittest.TestCase):
     write_fn.teardown()
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.service_call_metric)
 
   def test_pickle_roundtrip_resets_runtime_state(self):
     write_fn = bigtableio._BigTableWriteFn(
@@ -679,6 +682,33 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertTrue(all(not t.is_alive() for t in threads))
     self.assertEqual(mock_ctor.call_count, 1)
     self.assertTrue(all(client is expected_client for client in results))
+
+  def test_get_shared_client_warms_table_data_client_under_lock(self):
+    observations = []
+
+    class FakeClient:
+      def __init__(self, **kwargs):
+        pass
+
+      @property
+      def table_data_client(self):
+        observations.append({
+            'lock_held': bigtableio._CLIENT_CACHE_LOCK.locked(),
+            'published': self in bigtableio._CLIENT_CACHE.values(),
+        })
+        return object()
+
+    mock_client = FakeClient()
+
+    with patch.object(bigtableio, 'Client', return_value=mock_client):
+      client = bigtableio._get_shared_client('proj-warm')
+      # A cache hit reuses the already warmed client without warming again.
+      self.assertIs(bigtableio._get_shared_client('proj-warm'), client)
+
+    self.assertIs(client, mock_client)
+    # The data client is created exactly once, while the cache lock is held
+    # and before the client is published to the cache.
+    self.assertEqual(observations, [{'lock_held': True, 'published': False}])
 
   def test_get_shared_client_does_not_cache_failed_initialization(self):
     attempts = []

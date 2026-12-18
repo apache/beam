@@ -74,8 +74,7 @@ __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 
 # Process-wide Bigtable clients keyed by (project_id, emulator host).
 # google-cloud-bigtable >=2.42.0 starts a PeriodicExportingMetricReader per
-# classic Client that is
-# not released when the Client is garbage collected
+# classic Client that is not released when the Client is garbage collected
 # (googleapis/google-cloud-python#19597), and Client.close() does not close
 # the internal data client. Keep one Client per project for the process
 # lifetime; do not close entries from DoFn teardown.
@@ -115,6 +114,13 @@ def _get_shared_client(project_id):
           client_info=client_info_lib.ClientInfo(
               user_agent="apache-beam/%s (GPN:Beam)" %
               beam_version.__version__))
+      # google-cloud-bigtable 2.44-2.47 creates the underlying data client
+      # lazily on first access, via an unlocked
+      # ``if self._table_data_client is None`` check. Create it now, while
+      # holding the cache lock and before publishing the client, so that
+      # concurrent worker threads sharing the client cannot each create a
+      # data client and leak the superseded channel.
+      _ = client.table_data_client
       _CLIENT_CACHE[cache_key] = client
     return client
 
@@ -246,6 +252,7 @@ class _BigTableWriteFn(beam.DoFn):
       # Drop DoFn-local refs. Do not close the process-wide shared Client.
       self.batcher = None
       self.table = None
+      self.service_call_metric = None
 
   def display_data(self):
     return {
