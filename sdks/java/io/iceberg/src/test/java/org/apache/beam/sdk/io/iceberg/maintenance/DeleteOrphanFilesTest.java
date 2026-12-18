@@ -28,15 +28,19 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.coders.CoderException;
@@ -64,6 +68,7 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -81,6 +86,8 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.DeleteOrphanFiles.PrefixMismatchMode;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.After;
@@ -610,6 +617,197 @@ public class DeleteOrphanFilesTest {
     assertFalse(exists(table, files[1]));
   }
 
+  @Test
+  public void testConflictDeletesNothingFromOtherTables() {
+    createConflictingTable("conflicting_with_other");
+    Table clean = createTable("clean_with_other");
+    append(clean, "data/live.parquet");
+    String orphan = touch(clean, "data/orphan.parquet");
+
+    clean(deleteOrphanFiles(), "default.conflicting_with_other", "default.clean_with_other");
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+
+    // Every conflict is reported before any file is deleted from any table.
+    assertTrue(causeMentions(e, "(hdfs, file)"));
+    assertTrue(exists(clean, orphan));
+  }
+
+  @Test
+  public void testEqualAuthoritiesApplyToConflicts() {
+    Table table = createTable("equal_authorities");
+    conflictingTables.add(TableIdentifier.of("default", "equal_authorities"));
+    String file = touch(table, "data/conflicting.parquet");
+    assertTrue(file.startsWith("file:/") && !file.startsWith("file://"));
+    String referencedAs = "hdfs://nn1" + file.substring("file:".length());
+    table.newAppend().appendFile(dataFile(table, referencedAs)).commit();
+
+    // The listed file has no authority, which no mapping can give it, so the mapped authority is
+    // still a conflict, and is reported as mapped.
+    clean(
+        deleteOrphanFiles()
+            .equalSchemes(ImmutableMap.of("hdfs", "file"))
+            .equalAuthorities(ImmutableMap.of("nn1", "nn2")),
+        "default.equal_authorities");
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+
+    assertTrue(causeMentions(e, "(nn2, null)"));
+    assertFalse(causeMentions(e, "nn1"));
+    assertFalse(causeMentions(e, "(hdfs, file)"));
+    assertTrue(exists(reload("equal_authorities"), file));
+  }
+
+  @Test
+  public void testEmptyInput() {
+    DeleteOrphanFiles.Output output =
+        pipeline.apply(Create.empty(StringUtf8Coder.of())).apply(deleteOrphanFiles());
+    PAssert.that(output.getResults()).empty();
+    PAssert.that(output.getOrphanFiles()).empty();
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** A {@link HadoopFileIO} that records the number of files in each bulk delete. */
+  public static class RecordingFileIO extends HadoopFileIO {
+    static final Queue<Integer> BULK_DELETE_SIZES = new ConcurrentLinkedQueue<>();
+
+    @Override
+    public void deleteFiles(Iterable<String> paths) {
+      BULK_DELETE_SIZES.add(Iterables.size(paths));
+      super.deleteFiles(paths);
+    }
+  }
+
+  @Test
+  public void testDeletesInBatchesOfTheConfiguredSize() {
+    RecordingFileIO.BULK_DELETE_SIZES.clear();
+    String tableId = "default.batches";
+    Table table = createTable("batches");
+    String live = append(table, "data/live.parquet");
+    List<String> orphans =
+        ImmutableList.of(
+            touch(table, "data/orphan-1.parquet"),
+            touch(table, "data/orphan-2.parquet"),
+            touch(table, "data/orphan-3.parquet"));
+    IcebergCatalogConfig recording =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("recording")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    CatalogProperties.FILE_IO_IMPL,
+                    RecordingFileIO.class.getName()))
+            .build();
+
+    Output output =
+        clean(DeleteOrphanFiles.of(recording).olderThan(FUTURE).withDeleteBatchSize(1), tableId);
+    PAssert.that(output.counts).containsInAnyOrder(KV.of(tableId, 3L));
+    PAssert.that(output.orphanFiles).containsInAnyOrder(keyed(tableId, orphans));
+    PipelineResult result = pipeline.run();
+    result.waitUntilFinish();
+
+    for (String orphan : orphans) {
+      assertFalse(orphan, exists(table, orphan));
+    }
+    assertTrue(exists(table, live));
+    assertEquals(3, counter(result, BatchDeleteFiles.class, BatchDeleteFiles.DELETED_FILES));
+    assertEquals(
+        ImmutableList.of(1, 1, 1), ImmutableList.copyOf(RecordingFileIO.BULK_DELETE_SIZES));
+  }
+
+  @Test
+  public void testOutputsFollowDeletion() {
+    String tableId = "default.after_deletion";
+    Table table = createTable("after_deletion");
+    append(table, "data/live.parquet");
+    String orphan = touch(table, "data/orphan.parquet");
+
+    DeleteOrphanFiles.Output output = pipeline.apply(Create.of(tableId)).apply(deleteOrphanFiles());
+    PCollection<Boolean> orphanFileExists =
+        output
+            .getOrphanFiles()
+            .apply(
+                "OrphanFileExists",
+                MapElements.into(TypeDescriptors.booleans())
+                    .via(kv -> new File(URI.create(kv.getValue())).exists()));
+    PCollection<Boolean> orphanExistsAtResult =
+        output
+            .getResults()
+            .apply(
+                "OrphanExistsAtResult",
+                MapElements.into(TypeDescriptors.booleans())
+                    .via(kv -> new File(URI.create(orphan)).exists()));
+    PAssert.that(orphanFileExists).containsInAnyOrder(false);
+    PAssert.that(orphanExistsAtResult).containsInAnyOrder(false);
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * A {@link HadoopFileIO} that fails to delete files named {@code undeletable*}, without retry.
+   */
+  public static class FailingDeleteFileIO extends HadoopFileIO {
+    @Override
+    public void deleteFile(String path) {
+      if (path.substring(path.lastIndexOf('/') + 1).startsWith("undeletable")) {
+        throw new UncheckedIOException(new IOException("Cannot delete " + path));
+      }
+      super.deleteFile(path);
+    }
+
+    @Override
+    public void deleteFiles(Iterable<String> paths) {
+      int failures = 0;
+      for (String path : paths) {
+        try {
+          deleteFile(path);
+        } catch (RuntimeException e) {
+          failures++;
+        }
+      }
+      if (failures > 0) {
+        throw new BulkDeletionFailureException(failures);
+      }
+    }
+  }
+
+  @Test
+  public void testFailedDeletionsAreCountedAndReported() {
+    String tableId = "default.failed_deletion";
+    Table table = createTable("failed_deletion");
+    append(table, "data/live.parquet");
+    String undeletable = touch(table, "data/undeletable.parquet");
+    String orphan = touch(table, "data/orphan.parquet");
+    IcebergCatalogConfig failingDeletes =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("failing-deletes")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    CatalogProperties.FILE_IO_IMPL,
+                    FailingDeleteFileIO.class.getName()))
+            .build();
+
+    Output output = clean(DeleteOrphanFiles.of(failingDeletes).olderThan(FUTURE), tableId);
+    // Files whose deletion failed are still orphans in the outputs.
+    PAssert.that(output.counts).containsInAnyOrder(KV.of(tableId, 2L));
+    PAssert.that(output.orphanFiles)
+        .containsInAnyOrder(KV.of(tableId, undeletable), KV.of(tableId, orphan));
+    PipelineResult result = pipeline.run();
+    result.waitUntilFinish();
+
+    assertTrue(exists(table, undeletable));
+    assertFalse(exists(table, orphan));
+    assertEquals(1, counter(result, BatchDeleteFiles.class, BatchDeleteFiles.DELETED_FILES));
+    assertEquals(
+        1, counter(result, BatchDeleteFiles.class, BatchDeleteFiles.FAILED_FILE_DELETIONS));
+  }
+
   /** Summarizes each bad record as "record | description | exception". */
   private static class SummarizeBadRecords
       extends PTransform<PCollection<BadRecord>, PCollection<String>> {
@@ -902,5 +1100,9 @@ public class DeleteOrphanFilesTest {
     assertThat(data, not(hasDisplayItem("equalAuthorities")));
     assertThat(
         DisplayData.from(DeleteOrphanFiles.of(catalogConfig())), not(hasDisplayItem("olderThan")));
+    assertThat(
+        DisplayData.from(
+            DeleteOrphanFiles.of(catalogConfig()).equalAuthorities(ImmutableMap.of("nn1", "nn2"))),
+        hasDisplayItem("equalAuthorities", "{nn1=nn2}"));
   }
 }

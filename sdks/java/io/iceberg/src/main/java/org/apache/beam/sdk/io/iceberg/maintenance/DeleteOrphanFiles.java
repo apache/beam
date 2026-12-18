@@ -26,14 +26,13 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.BooleanCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
-import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
 import org.apache.beam.sdk.transforms.Combine;
-import org.apache.beam.sdk.transforms.Count;
 import org.apache.beam.sdk.transforms.Distinct;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
@@ -43,6 +42,7 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.errorhandling.BadRecord;
 import org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter;
@@ -123,18 +123,22 @@ import org.joda.time.Instant;
  *
  * <h3>Failure semantics</h3>
  *
- * <p>By default, a table that fails fails the pipeline. Nothing is deleted from a table with
- * conflicts, but other tables in the same pipeline may already have had their orphans deleted. With
- * {@link #withErrorHandler}, a table that cannot be planned (for example, it does not exist, its
- * identifier is malformed, garbage collection is disabled, or its format version is not supported)
- * or that has conflicts is instead sent to the error handler as a {@link BadRecord} whose record is
- * the table identifier, and the other tables continue. Nothing is deleted from a table that fails,
- * and it has no result. Failures to list a table's location or to read its manifest lists or
- * manifests still fail the pipeline, possibly after other tables' orphans were deleted.
+ * <p>Every table that is planned is listed and compared with its metadata before any file is
+ * deleted from any table. By default, a table that fails, including a table with conflicts, fails
+ * the pipeline before anything is deleted. With {@link #withErrorHandler}, a table that cannot be
+ * planned (for example, it does not exist, its identifier is malformed, garbage collection is
+ * disabled, or its format version is not supported) or that has conflicts is instead sent to the
+ * error handler as a {@link BadRecord} whose record is the table identifier, and the other tables
+ * continue. A malformed identifier is sent each time it appears in the input, and any other table
+ * once. Nothing is deleted from a table that is sent to the error handler, and it has no result.
+ * Failures to list a table's location or to read its manifest lists or manifests still fail the
+ * pipeline, also before anything is deleted.
  *
  * <p>Failed deletions do not fail the pipeline: they are logged and counted in the {@code
  * failedFileDeletions} metric. The result counts every orphan found, including files whose deletion
- * failed. Some {@code FileIO} implementations do not report every failed deletion.
+ * failed. Some {@code FileIO} implementations do not report every failed deletion. Unless {@link
+ * #dryRun} is set, the outputs are emitted only after every orphan file has been deleted or has
+ * failed to be deleted.
  *
  * <h3>Safety</h3>
  *
@@ -382,16 +386,18 @@ public abstract class DeleteOrphanFiles
 
     /**
      * A result for each table that was planned without failing and had no conflicts, keyed by its
-     * canonical identifier, including tables without orphans. With {@link #dryRun}, nothing was
-     * deleted, and the counts are the files that would have been deleted.
+     * canonical identifier, including tables without orphans. Emitted after every orphan file was
+     * deleted or failed to be deleted. With {@link #dryRun}, nothing was deleted, and the counts
+     * are the files that would have been deleted.
      */
     public PCollection<KV<String, DeleteOrphanFilesResult>> getResults() {
       return results;
     }
 
     /**
-     * The location of each orphan file found, keyed by the canonical identifier of its table. With
-     * {@link #dryRun}, the files that would have been deleted.
+     * The location of each orphan file found, keyed by the canonical identifier of its table.
+     * Emitted after every orphan file was deleted or failed to be deleted. With {@link #dryRun},
+     * the files that would have been deleted.
      */
     public PCollection<KV<String, String>> getOrphanFiles() {
       return orphanFiles;
@@ -495,23 +501,28 @@ public abstract class DeleteOrphanFiles
                     OrphanLocationPolicy.of(
                         getPrefixMismatchMode(), getEqualSchemes(), getEqualAuthorities())));
 
-    // A table with conflicts fails, or is sent to the error handler. Its orphans and its result
-    // are dropped by reading the conflicting tables as a side input, which is only ready once
-    // every conflict has been found, so nothing is deleted from it.
-    PCollection<KV<String, String>> conflicts = difference.conflicts();
+    // A table with conflicts fails, or is sent to the error handler, and its orphans and its result
+    // are dropped by reading the reported tables as a side input. Every step that leads to a
+    // deletion reads this side input, which is only ready once every table has been planned,
+    // listed and compared, and every conflict reported. So no file is deleted from any table
+    // before then, and in the default mode a failure in those steps, including a conflict, fails
+    // the pipeline before anything is deleted. The side input is kept in every prefix mismatch
+    // mode, even those that report no conflicts, for this reason.
     PCollectionTuple reported =
-        conflicts
+        difference
+            .conflicts()
             .apply("GroupConflicts", GroupByKey.create())
             .apply(
                 "ReportConflicts",
                 ParDo.of(new ReportConflictsFn(getBadRecordRouter()))
                     .withOutputTags(
-                        ReportConflictsFn.NONE, TupleTagList.of(BadRecordRouter.BAD_RECORD_TAG)));
+                        ReportConflictsFn.REPORTED_TABLES,
+                        TupleTagList.of(BadRecordRouter.BAD_RECORD_TAG)));
     addErrors(reported);
-    PCollectionView<Map<String, Long>> conflictingTables =
-        conflicts
-            .apply("CountConflicts", Count.perKey())
-            .setCoder(KvCoder.of(StringUtf8Coder.of(), VarLongCoder.of()))
+    PCollectionView<Map<String, Boolean>> conflictingTables =
+        reported
+            .get(ReportConflictsFn.REPORTED_TABLES)
+            .setCoder(KvCoder.of(StringUtf8Coder.of(), BooleanCoder.of()))
             .apply("ConflictingTables", View.asMap());
 
     PCollection<FileInfo> orphans =
@@ -535,13 +546,6 @@ public abstract class DeleteOrphanFiles
                             conflictingTables, (String table) -> table))
                     .withSideInputs(conflictingTables))
             .setCoder(StringUtf8Coder.of());
-
-    // A dry run does not apply the deletion step at all.
-    if (!getDryRun()) {
-      orphans.apply(
-          "DeleteOrphans",
-          BatchDeleteFiles.of(getCatalogConfig()).withBatchSize(getDeleteBatchSize()));
-    }
 
     PCollection<KV<String, String>> orphanFiles =
         orphans
@@ -578,6 +582,20 @@ public abstract class DeleteOrphanFiles
             .apply("FlattenResults", Flatten.pCollections())
             .apply("SumPerTable", Combine.perKey(DeleteOrphanFilesResult.sum()))
             .setCoder(keyedResultCoder);
+
+    // A dry run does not apply the deletion step at all. Otherwise, the outputs wait for every
+    // deletion to finish, so that nothing downstream sees them before the files are deleted.
+    if (!getDryRun()) {
+      PCollection<KV<String, FileCategoryCounts>> deleted =
+          orphans.apply(
+              "DeleteOrphans",
+              BatchDeleteFiles.of(getCatalogConfig()).withBatchSize(getDeleteBatchSize()));
+      orphanFiles =
+          orphanFiles
+              .apply("OrphanLocationsAfterDeletion", Wait.on(deleted))
+              .setCoder(stringPairCoder);
+      results = results.apply("ResultsAfterDeletion", Wait.on(deleted)).setCoder(keyedResultCoder);
+    }
     return new Output(pipeline, results, orphanFiles);
   }
 
@@ -653,10 +671,13 @@ public abstract class DeleteOrphanFiles
 
   /**
    * Fails each table with conflicts, or sends it to the {@link BadRecordRouter}, with a {@link
-   * ValidationException} listing its conflicts.
+   * ValidationException} listing its conflicts, and then outputs the table, keyed by its
+   * identifier.
    */
-  private static class ReportConflictsFn extends DoFn<KV<String, Iterable<String>>, Void> {
-    static final TupleTag<Void> NONE = new TupleTag<Void>() {};
+  private static class ReportConflictsFn
+      extends DoFn<KV<String, Iterable<String>>, KV<String, Boolean>> {
+    static final TupleTag<KV<String, Boolean>> REPORTED_TABLES =
+        new TupleTag<KV<String, Boolean>>() {};
 
     private final BadRecordRouter badRecordRouter;
 
@@ -685,16 +706,17 @@ public abstract class DeleteOrphanFiles
                   + " files cannot be recovered. Conflicting schemes and authorities: %s.",
               table, conflicts);
       badRecordRouter.route(output, table, StringUtf8Coder.of(), conflict, CONFLICTS_FOUND);
+      output.get(REPORTED_TABLES).output(KV.of(table, true));
     }
   }
 
   /** Drops the elements of tables with conflicts. */
   private static class DropConflictingTablesFn<T> extends DoFn<T, T> {
-    private final PCollectionView<Map<String, Long>> conflictingTables;
+    private final PCollectionView<Map<String, Boolean>> conflictingTables;
     private final SerializableFunction<T, String> tableIdentifier;
 
     DropConflictingTablesFn(
-        PCollectionView<Map<String, Long>> conflictingTables,
+        PCollectionView<Map<String, Boolean>> conflictingTables,
         SerializableFunction<T, String> tableIdentifier) {
       this.conflictingTables = conflictingTables;
       this.tableIdentifier = tableIdentifier;
