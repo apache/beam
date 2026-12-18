@@ -1047,7 +1047,7 @@ public class FnApiStateAccessorTest {
     bundle2State.write("from-bundle-2");
     accessor.finalizeState();
 
-    // Verify Bundle 2 persisted its update (fresh accessor with new cache token forces state read)
+    // Verify Bundle 2 persisted its update (clearing cache tokens forces a fresh state read)
     cacheTokens.set(Collections.emptyList());
     instructionId.set("bundle-3");
     assertEquals("from-bundle-2", accessor.bindValue("v", spec, StringUtf8Coder.of()).read());
@@ -1055,8 +1055,30 @@ public class FnApiStateAccessorTest {
   }
 
   @Test
-  public void testBundleCacheFallbackUsesWeightedUserStateCacheKeys() {
-    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+  public void testBundleCacheFallbackUsesWeightedUserStateCacheKeys() throws Exception {
+    ByteString encodedWindow = encodeValue(GlobalWindow.Coder.INSTANCE, GlobalWindow.INSTANCE);
+    ByteString encodedKey = encodeNested(StringUtf8Coder.of(), "k1");
+    StateKey rawBagStateKey =
+        StateKey.newBuilder()
+            .setBagUserState(
+                StateKey.BagUserState.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setUserStateId("shared")
+                    .setWindow(encodedWindow)
+                    .setKey(encodedKey))
+            .build();
+    StateKey rawMultimapKeysStateKey =
+        StateKey.newBuilder()
+            .setMultimapKeysUserState(
+                StateKey.MultimapKeysUserState.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setUserStateId("shared")
+                    .setWindow(encodedWindow)
+                    .setKey(encodedKey))
+            .build();
+    FakeBeamFnStateClient fakeClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(), ImmutableMap.of(rawMultimapKeysStateKey, singletonList("mk")));
     StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
     StateSpec<MultimapState<String, String>> multimapSpec =
         StateSpecs.multimap(StringUtf8Coder.of(), StringUtf8Coder.of());
@@ -1084,6 +1106,7 @@ public class FnApiStateAccessorTest {
         .bindOrderedList("shared", orderedListSpec, StringUtf8Coder.of())
         .add(TimestampedValue.of("ol-init", Instant.ofEpochMilli(10)));
     seeder.finalizeState();
+    assertTrue(fakeClient.getData().containsKey(rawBagStateKey));
 
     // Exercise real bundleCache fallback across all three UserStateCacheKeyBase subclasses
     Caches.ClearableCache<Object, Object> bundleCache =
@@ -1103,15 +1126,13 @@ public class FnApiStateAccessorTest {
             keyRefA,
             windowRefA);
 
+    MultimapState<String, String> multimapA =
+        accessorA.bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
     assertThat(
         accessorA.bindBag("shared", bagSpec, StringUtf8Coder.of()).read(),
         containsInAnyOrder("bag-init"));
-    assertThat(
-        accessorA
-            .bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
-            .get("mk")
-            .read(),
-        containsInAnyOrder("mm-init"));
+    assertThat(multimapA.keys().read(), containsInAnyOrder("mk"));
+    assertThat(multimapA.get("mk").read(), containsInAnyOrder("mm-init"));
     assertEquals(
         singletonList(TimestampedValue.of("ol-init", Instant.ofEpochMilli(10))),
         asList(
@@ -1135,17 +1156,25 @@ public class FnApiStateAccessorTest {
             new AtomicReference<>("k1"),
             new AtomicReference<>(GlobalWindow.INSTANCE));
 
+    MultimapState<String, String> multimapB =
+        accessorB.bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
     assertThat(
         accessorB.bindBag("shared", bagSpec, StringUtf8Coder.of()).read(),
         containsInAnyOrder("bag-init"));
-    assertThat(
-        accessorB
-            .bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
-            .get("mk")
-            .read(),
-        containsInAnyOrder("mm-init"));
-    // BagUserState and MultimapUserState serve cached values from bundleCache without RPCs.
+    assertThat(multimapB.keys().read(), containsInAnyOrder("mk"));
+    assertThat(multimapB.get("mk").read(), containsInAnyOrder("mm-init"));
+    // BagUserState and MultimapUserState (both keys() and get()) serve cached values from
+    // bundleCache without RPCs or collisions under the same "shared" state ID.
     assertEquals(callsAfterFirstRead, fakeClient.getCallCount());
+    // Verify bundleCache is keyed by UserStateCacheKeyBase rather than raw Protobuf StateKeys.
+    assertNull(
+        Caches.<StateFetchingIterators.IterableCacheKey, Object>subCache(
+                bundleCache, rawBagStateKey)
+            .peek(StateFetchingIterators.IterableCacheKey.INSTANCE));
+    assertNull(
+        Caches.<StateFetchingIterators.IterableCacheKey, Object>subCache(
+                bundleCache, rawMultimapKeysStateKey)
+            .peek(StateFetchingIterators.IterableCacheKey.INSTANCE));
     // OrderedListUserState still constructs an OrderedListUserStateCacheKey in bundleCache, even
     // though readRange currently uses Caches.noop() internally.
     assertEquals(
