@@ -17,10 +17,12 @@ package local
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +106,76 @@ func TestLocal_direct(t *testing.T) {
 	}
 	if got, want := string(data), string(buf); got != want {
 		t.Errorf("ReadAll() = %v, want %v", got, want)
+	}
+}
+
+func TestOpenSeekable(t *testing.T) {
+	ctx := context.Background()
+	const data = "header-payload-footer"
+	fs := New(ctx)
+	filename := filepath.Join(t.TempDir(), "data")
+	defer fs.Close()
+	if err := filesystem.Write(ctx, fs, filename, []byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	opener, ok := fs.(filesystem.SeekableOpener)
+	if !ok {
+		t.Fatalf("%T lacks SeekableOpener", fs)
+	}
+	reader, err := opener.OpenSeekable(ctx, filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, tc := range []struct {
+		off    int64
+		length int
+		want   string
+		eof    bool
+	}{
+		{15, 6, "footer", false}, {18, 8, "ter", true}, {21, 1, "", true}, {30, 1, "", true}, {0, 0, "", false},
+	} {
+		p := make([]byte, tc.length)
+		n, err := reader.ReadAt(p, tc.off)
+		if n != len(tc.want) || string(p[:n]) != tc.want || (err == io.EOF) != tc.eof || (err != nil && err != io.EOF) {
+			t.Errorf("ReadAt(%d,%d)=(%q,%v), want %q EOF=%v", tc.off, tc.length, p[:n], err, tc.want, tc.eof)
+		}
+	}
+	if _, err := reader.ReadAt(make([]byte, 1), -1); err == nil {
+		t.Error("negative offset accepted")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Go(func() {
+			for j := 0; j < 10; j++ {
+				p := make([]byte, 6)
+				if n, err := reader.ReadAt(p, 15); n != 6 || err != nil || string(p) != "footer" {
+					t.Errorf("concurrent ReadAt=(%q,%d,%v)", p, n, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := opener.OpenSeekable(ctx, filename+"-missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file error=%v", err)
+	}
+	directory, err := opener.OpenSeekable(ctx, filepath.Dir(filename))
+	if directory != nil {
+		directory.Close()
+	}
+	if !errors.Is(err, filesystem.ErrNotSeekable) {
+		t.Errorf("directory open error=%v, want ErrNotSeekable", err)
+	}
+	if err := filesystem.Write(ctx, fs, filename+"-empty", nil); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := opener.OpenSeekable(ctx, filename+"-empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close()
+	if n, err := empty.ReadAt(make([]byte, 1), 0); n != 0 || err != io.EOF {
+		t.Errorf("empty read=%d,%v", n, err)
 	}
 }
 
