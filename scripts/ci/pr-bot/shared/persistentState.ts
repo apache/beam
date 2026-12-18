@@ -180,7 +180,28 @@ export class PersistentState {
     if (!stateObj || stateObj._remoteSyncVersion === remoteSyncVersion) {
       return false;
     }
-    stateObj.assignments = this.readAllReviewerAssignmentsFromDisk();
+    const diskAssignments = this.readAllReviewerAssignmentsFromDisk();
+    if (
+      typeof stateObj.getDirtyReviewers === "function" &&
+      typeof stateObj.mergeReviewerEntries === "function"
+    ) {
+      for (const reviewerKey of stateObj.getDirtyReviewers()) {
+        const key = (reviewerKey || "").toLowerCase();
+        if (!key) {
+          continue;
+        }
+        const merged = stateObj.mergeReviewerEntries(
+          key,
+          diskAssignments[key] || []
+        );
+        if (merged.length === 0) {
+          delete diskAssignments[key];
+        } else {
+          diskAssignments[key] = merged;
+        }
+      }
+    }
+    stateObj.assignments = diskAssignments;
     stateObj._remoteSyncVersion = remoteSyncVersion;
     return true;
   }
@@ -292,7 +313,14 @@ export class PersistentState {
             "origin",
             "pr-bot-state",
           ]);
-          await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          try {
+            await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          } catch (rebaseErr) {
+            await exec.exec("git", ["rebase", "--abort"], {
+              ignoreReturnCode: true,
+            });
+            throw rebaseErr;
+          }
           remoteSyncVersion += 1;
           didRebase = true;
           attempt--;
@@ -320,13 +348,21 @@ export class PersistentState {
         console.log(
           `Push of reviewer assignments to pr-bot-state failed (attempt ${attempt}/${attempts}), resetting and replaying deltas onto origin/pr-bot-state: ${pushErr}`
         );
+        syncedRemoteBeforeNoOp = true;
         await exec.exec("git", [
           "fetch",
           "--deepen=50",
           "origin",
           "pr-bot-state",
         ]);
-        await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+        try {
+          await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+        } catch (rebaseErr) {
+          await exec.exec("git", ["rebase", "--abort"], {
+            ignoreReturnCode: true,
+          });
+          throw rebaseErr;
+        }
         remoteSyncVersion += 1;
         didRebase = true;
       }

@@ -1076,13 +1076,18 @@ describe("userCommand authorization", function () {
     // committer-approver already approved so committer requirement is satisfied and they are excluded; picks bob.
     assert.deepEqual(requested, [["bob"]]);
 
-    // When a committer opts out and all committers are capped, queue comment says "All configured committers".
+    // When a committer opts out and all remaining committers are capped, queue comment says "All configured committers".
     const stateClient2 = new FakeStateClient({
       220: {
         reviewersAssignedForLabels: { Python: "committer1" },
         committerAssigned: true,
       },
     });
+    stateClient2.reviewerAssignments.recordAssignment(
+      "committer2",
+      999,
+      NOW - 1000
+    );
     const comments2: string[] = [];
     await processCommand(
       makePayload(220, "committer1"),
@@ -1091,7 +1096,8 @@ describe("userCommand authorization", function () {
       stateClient2,
       {
         ...fakeReviewerConfig,
-        getReviewersForLabel: () => [],
+        getReviewersForLabel: (_label: string, exclude: string[]) =>
+          ["committer1", "committer2"].filter((r) => !exclude.includes(r)),
         getFallbackReviewers: () => [],
         getRateLimitConfig: () => ({
           maxReviewsPerWindow: 1,
@@ -1101,7 +1107,7 @@ describe("userCommand authorization", function () {
       },
       {
         nowMs: NOW,
-        isCommitterFn: async (u) => u === "committer1",
+        isCommitterFn: async (u) => u === "committer1" || u === "committer2",
         approvedByFn: async () => [],
         addPrCommentFn: async (_pr, body) => {
           comments2.push(body);
@@ -1252,6 +1258,11 @@ describe("userCommand authorization", function () {
         needsCommitter: true,
       },
     });
+    stateClient.reviewerAssignments.recordAssignment(
+      "capped-reviewer",
+      999,
+      NOW - 1000
+    );
     const comments: string[] = [];
     const requested: string[][] = [];
     const payload = makePayload(223, "bob");
@@ -1265,8 +1276,13 @@ describe("userCommand authorization", function () {
       {
         ...fakeReviewerConfig,
         getReviewersForLabel: (_label: string, exclusionList: string[]) =>
-          ["alice"].filter((r) => !exclusionList.includes(r)),
+          ["alice", "capped-reviewer"].filter((r) => !exclusionList.includes(r)),
         getFallbackReviewers: () => [],
+        getRateLimitConfig: () => ({
+          maxReviewsPerWindow: 1,
+          windowDays: 10,
+          reviewerOverrides: {},
+        }),
       },
       {
         nowMs: NOW,

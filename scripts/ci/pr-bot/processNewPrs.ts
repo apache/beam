@@ -104,6 +104,37 @@ async function loadReviewerAssignments(
   return new ReviewerRateLimiter({});
 }
 
+async function hasAnyEligibleCommitter(
+  candidatePools: { label: string; reviewers: string[] }[],
+  fallbackReviewers: string[],
+  isCommitterFn: (username: string) => Promise<boolean>
+): Promise<boolean> {
+  const seen = new Set<string>();
+  const allCandidates: string[] = [];
+  for (const pool of candidatePools || []) {
+    for (const r of pool?.reviewers || []) {
+      const key = (r || "").toLowerCase();
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        allCandidates.push(r);
+      }
+    }
+  }
+  for (const r of fallbackReviewers || []) {
+    const key = (r || "").toLowerCase();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      allCandidates.push(r);
+    }
+  }
+  for (const candidate of allCandidates) {
+    if (await isCommitterFn(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Classifies PR priority for queue draining (lower number = higher priority):
 //   0: Committers and trustedContributors
 //   1: External user-impact: bug
@@ -167,13 +198,50 @@ export function sortPullsByPriority(
   });
 }
 
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = [];
+  let inFenceChar = "";
+  let inFenceLen = 0;
+  for (const line of lines) {
+    if (!inFenceChar) {
+      const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+      if (openMatch) {
+        const fence = openMatch[1];
+        const info = openMatch[2];
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (fence[0] !== "`" || !info.includes("`")) {
+          inFenceChar = fence[0];
+          inFenceLen = fence.length;
+          continue;
+        }
+      }
+      out.push(line);
+    } else {
+      const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === inFenceChar &&
+        closeMatch[1].length >= inFenceLen
+      ) {
+        inFenceChar = "";
+        inFenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function stripInlineCodeSpans(markdown: string): string {
+  // Replace inline backtick code spans (e.g. `<!--` or `` `foo` ``) so
+  // literal HTML comment markers inside code spans do not swallow prose.
+  return markdown.replace(/(`+)([\s\S]*?)\1/g, " ");
+}
+
 export function hasAuthorReviewAttestation(body?: string): boolean {
-  const sanitized = (body || "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(
-      /(^|\r?\n)[ \t]*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*?\r?\n[ \t]*\2[ \t]*(?=\r?\n|$)/g,
-      "\n"
-    );
+  const withoutFences = stripFencedCodeBlocks(body || "");
+  const withoutInlineCode = stripInlineCodeSpans(withoutFences);
+  const sanitized = withoutInlineCode.replace(/<!--[\s\S]*?-->/g, "");
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(sanitized);
 }
 
@@ -317,16 +385,7 @@ async function approvedBy(
   pull: any,
   githubClient?: any
 ): Promise<string[]> {
-  const client = githubClient || github.getGitHubClient();
-  const reviews = await client.rest.pulls.listReviews({
-    owner: REPO_OWNER,
-    repo: REPO,
-    pull_number: pull.number,
-  });
-
-  return reviews.data
-    .filter((review) => review.state == "APPROVED")
-    .map((review) => review.user.login);
+  return await github.getActiveApprovedReviewers(pull.number, githubClient);
 }
 
 /*
@@ -629,6 +688,27 @@ export async function processPull(
       }
 
       if (!chosenCommitter) {
+        if (
+          !(await hasAnyEligibleCommitter(
+            orderedCandidates,
+            fallbackReviewers,
+            isCommitter
+          ))
+        ) {
+          console.log(
+            `PR ${pull.number}: no eligible committers exist after exclusions; clearing pending-review-queue`
+          );
+          const queueCleared = await clearPendingQueueLabelAndFields(
+            pull,
+            prState,
+            removeLabel
+          );
+          if (queueCleared) {
+            await stateClient.writePrState(pull.number, prState);
+          }
+          await addPrComment(pull.number, commentStrings.noLegalReviewers());
+          return;
+        }
         console.log(
           `PR ${pull.number}: all candidate committers for ${targetLabel} (and other matching/fallback labels) are at rolling review capacity; keeping committer escalation queued`
         );
@@ -830,6 +910,27 @@ export async function processPull(
         }
 
         if (!chosenCommitter) {
+          if (
+            !(await hasAnyEligibleCommitter(
+              escalationCandidates,
+              fallbackReviewers,
+              isCommitter
+            ))
+          ) {
+            console.log(
+              `PR ${pull.number}: no eligible committers exist after exclusions; not queueing`
+            );
+            const queueCleared = await clearPendingQueueLabelAndFields(
+              pull,
+              prState,
+              removeLabel
+            );
+            if (queueCleared) {
+              await stateClient.writePrState(pull.number, prState);
+            }
+            await addPrComment(pull.number, commentStrings.noLegalReviewers());
+            return;
+          }
           console.log(
             `PR ${pull.number}: all candidate committers for ${labelOfReviewer} (and other matching/fallback labels) are at rolling review capacity; deferring final-approval assignment`
           );
@@ -953,25 +1054,39 @@ export async function processPull(
       let stateChanged =
         (await clearPendingQueueLabelAndFields(pull, prState, removeLabel)) ||
         stateDirty;
+      if (!prState.firstAwaitingAutomatedReviewAt) {
+        prState.firstAwaitingAutomatedReviewAt = nowMs;
+        stateChanged = true;
+      }
       const hasReviewedByGemini = github.hasLabel(
         pull,
         REVIEWED_BY_GEMINI_LABEL
       );
-      const createdAtMs = Date.parse(pull.created_at || "");
-      const pastFallbackGrace =
-        Number.isFinite(createdAtMs) &&
-        nowMs - createdAtMs >= AUTOMATED_REVIEW_FALLBACK_GRACE_MS;
-      if (
-        (hasReviewedByGemini || pastFallbackGrace) &&
-        (!prState.lastAutomatedReviewCommentAt ||
+      if (hasReviewedByGemini) {
+        if (
+          !prState.lastAutomatedReviewCommentAt ||
           nowMs - prState.lastAutomatedReviewCommentAt >=
+            GATE_REMINDER_INTERVAL_MS
+        ) {
+          await addPrComment(
+            pull.number,
+            commentStrings.awaitingAutomatedReview(true)
+          );
+          prState.lastAutomatedReviewCommentAt = nowMs;
+          stateChanged = true;
+        }
+      } else if (
+        nowMs - prState.firstAwaitingAutomatedReviewAt >=
+          AUTOMATED_REVIEW_FALLBACK_GRACE_MS &&
+        (!prState.lastAutomatedReviewFallbackCommentAt ||
+          nowMs - prState.lastAutomatedReviewFallbackCommentAt >=
             GATE_REMINDER_INTERVAL_MS)
       ) {
         await addPrComment(
           pull.number,
-          commentStrings.awaitingAutomatedReview(hasReviewedByGemini)
+          commentStrings.awaitingAutomatedReview(false)
         );
-        prState.lastAutomatedReviewCommentAt = nowMs;
+        prState.lastAutomatedReviewFallbackCommentAt = nowMs;
         stateChanged = true;
       }
       if (stateChanged) {
@@ -979,8 +1094,14 @@ export async function processPull(
       }
       return;
     }
-    if (prState.lastAutomatedReviewCommentAt) {
+    if (
+      prState.lastAutomatedReviewCommentAt ||
+      prState.firstAwaitingAutomatedReviewAt ||
+      prState.lastAutomatedReviewFallbackCommentAt
+    ) {
       prState.lastAutomatedReviewCommentAt = 0;
+      prState.firstAwaitingAutomatedReviewAt = 0;
+      prState.lastAutomatedReviewFallbackCommentAt = 0;
       stateDirty = true;
     }
 

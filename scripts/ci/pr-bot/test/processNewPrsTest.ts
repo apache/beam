@@ -128,6 +128,46 @@ describe("processNewPrs gating", function () {
       ),
       false
     );
+    // Unclosed fenced block extends to EOF in CommonMark.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```md\n- [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      false
+    );
+    // Longer closing fence closes a shorter opening fence.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```\n- [x] I, the PR author, have personally reviewed every line of this PR.\n````\n"
+      ),
+      false
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```\ncode\n````\n- [x] I, the PR author, have personally reviewed every line of this PR."
+      ),
+      true
+    );
+    // Empty fenced block does not swallow subsequent attestation.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```\n```\n- [x] I, the PR author, have personally reviewed every line of this PR.\n```\nmore code\n```"
+      ),
+      true
+    );
+    // Inline code or fenced block containing `<!--` does not swallow attestation before template footer comment.
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "Fixes parsing of `<!--` markers.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n<!-- Required for all human PRs -->"
+      ),
+      true
+    );
+    assert.equal(
+      hasAuthorReviewAttestation(
+        "```html\n<!-- unclosed in code\n```\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n<!-- footer -->"
+      ),
+      true
+    );
     assert.equal(hasAuthorReviewAttestation(UNATTESTED_BODY), false);
     assert.equal(hasAuthorReviewAttestation(""), false);
   });
@@ -299,22 +339,47 @@ describe("processNewPrs gating", function () {
       0
     );
 
-    // If reviewed-by-gemini is never applied and PR is older than 2 hours, posts /gemini review fallback guidance.
+    // If reviewed-by-gemini is never applied, hold silently on first Gate 2
+    // sweep (even if PR was created > 2h ago as draft), then post /gemini review
+    // fallback guidance once 2h elapses since first Gate 2 hold, without
+    // suppressing the subsequent blocking-findings notice when reviewed-by-gemini arrives.
     const stalledPull = makePull({
       number: 304,
-      created_at: new Date(NOW - 3 * 60 * 60 * 1000).toISOString(),
+      created_at: new Date(NOW - 10 * 60 * 60 * 1000).toISOString(),
       labels: [{ name: "Python" }],
     });
     const stalledComments: string[] = [];
-    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+    const stalledDeps = {
       ...baseDeps,
       addPrCommentFn: async (_pr: number, body: string) => {
         stalledComments.push(body);
       },
+    };
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
       nowMs: NOW,
+    });
+    assert.equal(stalledComments.length, 0);
+    assert.equal(
+      (await stateClient.getPrState(304)).firstAwaitingAutomatedReviewAt,
+      NOW
+    );
+
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000,
     });
     assert.equal(stalledComments.length, 1);
     assert(stalledComments[0].includes("/gemini review"));
+
+    // Once reviewed-by-gemini arrives with blocking findings, still posts blocking-findings notice.
+    stalledPull.labels.push({ name: "reviewed-by-gemini" });
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: NOW + 2 * 60 * 60 * 1000 + 60 * 1000,
+    });
+    assert.equal(stalledComments.length, 2);
+    assert(stalledComments[1].includes("automated review findings remain open"));
   });
 
   it("classifies priority tiers and drains queue in priority + FIFO order under rolling cap", async function () {
@@ -1254,15 +1319,27 @@ describe("processNewPrs gating", function () {
     });
 
     // All remaining committers at capacity -> must stay queued and NOT strip queue via Gates 1-3.
+    stateClient.reviewerAssignments.recordAssignment(
+      "committer-capped",
+      999,
+      NOW - 1000
+    );
     const cappedConfig = {
       ...fakeReviewerConfig,
       getOrderedReviewersForLabels: (_labels: any, exclusionList: string[]) => [
         {
           label: "Python",
-          reviewers: ["committer1"].filter((r) => !exclusionList.includes(r)),
+          reviewers: ["committer1", "committer-capped"].filter(
+            (r) => !exclusionList.includes(r)
+          ),
         },
       ],
       getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
     };
     await processPull(pull421, cappedConfig, stateClient, {
       nowMs: NOW,

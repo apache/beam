@@ -34,6 +34,8 @@ export class Pr {
   public commentedAboutQueue: boolean;
   public bypassGatesForQueue: boolean;
   public optedOutReviewers: string[];
+  public firstAwaitingAutomatedReviewAt: number;
+  public lastAutomatedReviewFallbackCommentAt: number;
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -50,6 +52,8 @@ export class Pr {
     this.commentedAboutQueue = false;
     this.bypassGatesForQueue = false;
     this.optedOutReviewers = [];
+    this.firstAwaitingAutomatedReviewAt = 0;
+    this.lastAutomatedReviewFallbackCommentAt = 0;
 
     if (!propertyDictionary) {
       return;
@@ -103,6 +107,15 @@ export class Pr {
       }
       if (Array.isArray(propertyDictionary["optedOutReviewers"])) {
         this.optedOutReviewers = [...propertyDictionary["optedOutReviewers"]];
+      }
+      if ("firstAwaitingAutomatedReviewAt" in propertyDictionary) {
+        this.firstAwaitingAutomatedReviewAt =
+          Number(propertyDictionary["firstAwaitingAutomatedReviewAt"]) || 0;
+      }
+      if ("lastAutomatedReviewFallbackCommentAt" in propertyDictionary) {
+        this.lastAutomatedReviewFallbackCommentAt =
+          Number(propertyDictionary["lastAutomatedReviewFallbackCommentAt"]) ||
+          0;
       }
     }
   }

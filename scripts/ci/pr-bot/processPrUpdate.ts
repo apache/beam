@@ -22,6 +22,7 @@ const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
   checkIfCommitter,
+  getActiveApprovedReviewers,
   getGitHubClient,
   hasLabel,
   isBotLogin,
@@ -264,6 +265,7 @@ export interface ReviewRequestedDeps {
   clearPendingQueueStateFn?: typeof clearPendingQueueState;
   setNextActionReviewersFn?: typeof setNextActionReviewers;
   isCommitterFn?: (username: string) => Promise<boolean>;
+  approvedByFn?: (pull: any) => Promise<string[]>;
   nowMs?: number;
 }
 
@@ -312,6 +314,16 @@ export async function handleReviewRequested(
       }
     }
     if (hasCommitter) {
+      let approvers: string[] = [];
+      try {
+        approvers = deps.approvedByFn
+          ? await deps.approvedByFn(pull)
+          : await getActiveApprovedReviewers(pull.number);
+      } catch (err) {
+        console.log(
+          `Unable to list existing approvals for PR ${pull.number} (best effort): ${err}`
+        );
+      }
       if (
         (await isCommitter(requestedReviewer.login)) &&
         !prState.getLabelForReviewer(requestedReviewer.login)
@@ -334,11 +346,14 @@ export async function handleReviewRequested(
         const storageLabel = prState.getCommitterStorageLabel(
           preferredLabel,
           candidateLabels,
-          [],
+          approvers,
           NO_MATCHING_LABEL
         );
+        prState.removeApprovedReviewers(approvers);
         prState.reviewersAssignedForLabels[storageLabel] =
           requestedReviewer.login;
+      } else {
+        prState.removeApprovedReviewers(approvers);
       }
       prState.committerAssigned = true;
       prState.needsCommitter = false;

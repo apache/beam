@@ -327,3 +327,56 @@ export function hasLabel(pull: any, labelName: string): boolean {
       labelName.toLowerCase()
   );
 }
+
+// Reduces a chronological list of PR reviews per reviewer (case-insensitively),
+// updating each reviewer's latest decisive state on APPROVED, CHANGES_REQUESTED,
+// or DISMISSED (ignoring COMMENTED/PENDING), and returns logins whose latest
+// decisive state is APPROVED.
+export function reduceActiveApprovedReviewers(reviews: any[]): string[] {
+  const latestByUser = new Map<string, { login: string; state: string }>();
+  for (const review of reviews || []) {
+    const login = review?.user?.login;
+    const state = (review?.state || "").toUpperCase();
+    if (!login) {
+      continue;
+    }
+    if (
+      state === "APPROVED" ||
+      state === "CHANGES_REQUESTED" ||
+      state === "DISMISSED"
+    ) {
+      latestByUser.set(login.toLowerCase(), { login, state });
+    }
+  }
+  const approved: string[] = [];
+  for (const entry of latestByUser.values()) {
+    if (entry.state === "APPROVED") {
+      approved.push(entry.login);
+    }
+  }
+  return approved;
+}
+
+export async function getActiveApprovedReviewers(
+  pullNumber: number,
+  client?: any
+): Promise<string[]> {
+  const ghClient = client || getGitHubClient();
+  const reviews =
+    typeof ghClient.paginate === "function"
+      ? await ghClient.paginate(ghClient.rest.pulls.listReviews, {
+          owner: REPO_OWNER,
+          repo: REPO,
+          pull_number: pullNumber,
+          per_page: 100,
+        })
+      : (
+          await ghClient.rest.pulls.listReviews({
+            owner: REPO_OWNER,
+            repo: REPO,
+            pull_number: pullNumber,
+            per_page: 100,
+          })
+        ).data || [];
+  return reduceActiveApprovedReviewers(reviews);
+}
