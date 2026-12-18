@@ -379,7 +379,7 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
       }
     }
 
-    // Core also drops delete files older than every live data file, which only the summary counts
+    // Core can also drop delete files older than all live data files, which only the summary counts
     long removed =
         PropertyUtil.propertyAsLong(
             stamped.summary(), SnapshotSummary.REMOVED_DELETE_FILES_PROP, 0);
