@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.testing.ExpectedLogs;
@@ -58,6 +59,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.RewriteDataFiles;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.io.FileIOParser;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -641,5 +643,35 @@ public class PlanRewriteFnTest {
     assertEquals(2, hugeChunks.size());
     assertEquals(512 * MIB + 5 * 1024, hugeChunks.get(0).getTasks().get(0).length());
     assertEquals(512 * MIB - 5 * 1024, hugeChunks.get(1).getTasks().get(0).length());
+  }
+
+  @Test
+  public void testSpecKeepsSecretPlaceholders() {
+    append(createTable("secrets", 2), file("secrets.parquet"));
+    String placeholder = "${type:UpperCaseTestSecret;secret:plan-token}";
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    "custom.token",
+                    placeholder))
+            .build();
+
+    PlanRewriteFn.Planned planned =
+        new PlanRewriteFn(catalogConfig, ImmutableList.of(), ImmutableList.of(), REWRITE_ALL)
+            .plan("default.secrets", REWRITE_ALL);
+
+    // The spec is output to a PCollection, so its FileIO JSON has the placeholder, not the
+    // secret. Its FileIO gets the resolved value.
+    SerializableTableSpec spec = checkStateNotNull(planned.spec);
+    String fileIoJson = spec.getFileIoJson();
+    assertEquals(placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+    assertFalse(fileIoJson, fileIoJson.contains("PLAN-TOKEN"));
+    assertEquals("PLAN-TOKEN", spec.getFileIO().properties().get("custom.token"));
   }
 }

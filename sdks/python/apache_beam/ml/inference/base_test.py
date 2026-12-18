@@ -470,6 +470,43 @@ class RunInferenceBaseTest(unittest.TestCase):
     for load_pid, infer_pid in results:
       self.assertEqual(load_pid, infer_pid)
 
+  def test_run_inference_multi_process_shared_without_spawning(self):
+    worker_pid = os.getpid()
+    tag = 'in_proc_pid_test_' + uuid.uuid4().hex
+    self.addCleanup(
+        lambda: multi_process_shared.MultiProcessShared(
+            lambda: None, tag + '0', spawn_process=False).unsafe_hard_delete())
+    dofn = base._RunInferenceDoFn(
+        _PidModelHandler(spawn_model_process=False),
+        FakeClock(),
+        metrics_namespace=None,
+        model_tag=tag)
+    dofn.setup()
+    load_pid, infer_pid = dofn.process([0], None, None)[0]
+    self.assertEqual(load_pid, worker_pid)
+    self.assertEqual(infer_pid, worker_pid)
+    # The owning worker gets a local _SingletonProxy (not a BaseProxy) so
+    # cyclic GC cannot self-deadlock on the MultiProcessShared accepter.
+    self.assertIsInstance(
+        dofn._model.all_models()[0].get_auto_proxy_object(),
+        multi_process_shared._SingletonProxy)
+    # A sibling process still shares the owning worker's model over the proxy.
+    ctx = multiprocessing.get_context('spawn')
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_run_shared_pid_in_sibling, args=(tag, queue))
+    proc.start()
+    try:
+      child_pid, child_load_pid, child_infer_pid = queue.get(timeout=30)
+    finally:
+      proc.join(timeout=10)
+      if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=5)
+    self.assertEqual(proc.exitcode, 0)
+    self.assertNotEqual(child_pid, worker_pid)
+    self.assertEqual(child_load_pid, worker_pid)
+    self.assertEqual(child_infer_pid, worker_pid)
+
   def test_run_inference_unpicklable_data_multi_process_shared(self):
     with self.assertRaisesRegex(Exception, 'Pickling error encountered'):
       with TestPipeline() as pipeline:
@@ -817,6 +854,9 @@ class RunInferenceBaseTest(unittest.TestCase):
       def should_garbage_collect_on_timeout(self):
         return False
 
+      def should_spawn_model_process(self):
+        return False
+
       def update_model_paths(self, model, model_paths=None):
         self.model_paths = model_paths
 
@@ -838,10 +878,20 @@ class RunInferenceBaseTest(unittest.TestCase):
         self.assertTrue(wrapped.override_metrics('test_namespace'))
         self.assertEqual(inner.metrics_namespace, 'test_namespace')
         self.assertFalse(wrapped.should_garbage_collect_on_timeout())
+        self.assertFalse(wrapped.should_spawn_model_process())
         wrapped.update_model_paths(None, 'new/path')
         self.assertEqual(inner.model_paths, 'new/path')
         wrapped.set_environment_vars()
         self.assertTrue(inner.env_vars_set)
+
+    self.assertFalse(
+        base.KeyedModelHandler(
+            HookRecordingModelHandler()).should_spawn_model_process())
+    self.assertTrue(
+        base.KeyedModelHandler([
+            base.KeyModelMapping(['k1'], HookRecordingModelHandler()),
+            base.KeyModelMapping(['k2'], HookRecordingModelHandler()),
+        ]).should_spawn_model_process())
 
   def test_wrapper_model_handlers_override_all_model_handler_methods(self):
     # Wrappers must forward every ModelHandler hook to the handler they wrap,
@@ -3595,8 +3645,9 @@ class _PidModel:
 
 
 class _PidModelHandler(base.ModelHandler[int, tuple[int, int], _PidModel]):
-  def __init__(self, model_copies: int = 1):
+  def __init__(self, model_copies: int = 1, spawn_model_process: bool = True):
     self._model_copies = model_copies
+    self._spawn_model_process = spawn_model_process
 
   def load_model(self) -> _PidModel:
     return _PidModel()
@@ -3607,8 +3658,22 @@ class _PidModelHandler(base.ModelHandler[int, tuple[int, int], _PidModel]):
   def share_model_across_processes(self) -> bool:
     return True
 
+  def should_spawn_model_process(self) -> bool:
+    return self._spawn_model_process
+
   def model_copies(self) -> int:
     return self._model_copies
+
+
+def _run_shared_pid_in_sibling(tag: str, queue) -> None:
+  dofn = base._RunInferenceDoFn(
+      _PidModelHandler(spawn_model_process=False),
+      FakeClock(),
+      metrics_namespace=None,
+      model_tag=tag)
+  dofn.setup()
+  load_pid, infer_pid = dofn.process([0], None, None)[0]
+  queue.put((os.getpid(), load_pid, infer_pid))
 
 
 if __name__ == '__main__':
