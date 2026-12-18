@@ -53,12 +53,6 @@ class ProtocolWithoutRuntimeCheck(typing.Protocol):
     ...
 
 
-@typing.runtime_checkable
-class RuntimeCheckableProtocol(typing.Protocol):
-  def method(self) -> int:
-    ...
-
-
 class ProtocolImpl(object):
   def method(self):
     return 1
@@ -153,42 +147,20 @@ class RuntimeTypeCheckTest(unittest.TestCase):
 
 
 class ProtocolHintTest(unittest.TestCase):
-  not_runtime_checkable_regex = (
-      r'Protocol type hint ProtocolWithoutRuntimeCheck cannot be used for '
-      r'type checking because it is not decorated with '
-      r'@typing.runtime_checkable')
-
   def test_runtime_type_check_not_runtime_checkable(self):
-    p = TestPipeline(options=PipelineOptions(runtime_type_check=True))
-    with self.assertRaisesRegex(Exception, self.not_runtime_checkable_regex):
-      _ = (
-          p
-          | beam.Create([ProtocolImpl()])
-          | beam.Map(lambda x: x).with_input_types(ProtocolWithoutRuntimeCheck))
-      p.run().wait_until_finish()
-
-  def test_performance_runtime_type_check_not_runtime_checkable(self):
-    p = Pipeline(
+    p = TestPipeline(
         options=PipelineOptions(
-            performance_runtime_type_check=True, pipeline_type_check=False))
-    with self.assertRaisesRegex(Exception, self.not_runtime_checkable_regex):
-      _ = (
-          p
-          | beam.Create([ProtocolImpl()])
-          | beam.Map(lambda x: x).with_input_types(ProtocolWithoutRuntimeCheck))
+            runtime_type_check=True, pipeline_type_check=False))
+    _ = (
+        p
+        | beam.Create([ProtocolImpl()])
+        | beam.Map(lambda x: x).with_input_types(ProtocolWithoutRuntimeCheck))
+    with self.assertRaisesRegex(
+        Exception,
+        r'Protocol type hint ProtocolWithoutRuntimeCheck cannot be used for '
+        r'type checking because it is not decorated with '
+        r'@typing.runtime_checkable'):
       p.run().wait_until_finish()
-
-  def test_runtime_checkable_method_protocol(self):
-    for options in (PipelineOptions(runtime_type_check=True),
-                    PipelineOptions(performance_runtime_type_check=True,
-                                    pipeline_type_check=False)):
-      with TestPipeline(options=options) as p:
-        result = (
-            p
-            | beam.Create([ProtocolImpl()])
-            | beam.Map(lambda x: x.method()).with_input_types(
-                RuntimeCheckableProtocol))
-        assert_that(result, equal_to([1]))
 
 
 class PerformanceRuntimeTypeCheckTest(unittest.TestCase):

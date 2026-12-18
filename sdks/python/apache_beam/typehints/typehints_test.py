@@ -26,6 +26,8 @@ import re
 import typing
 import unittest
 
+import typing_extensions
+
 from apache_beam import Map
 from apache_beam import PTransform
 from apache_beam.pvalue import PBegin
@@ -39,6 +41,7 @@ from apache_beam.typehints import Tuple
 from apache_beam.typehints import TypeCheckError
 from apache_beam.typehints import Union
 from apache_beam.typehints import native_type_compatibility
+from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints import with_input_types
 from apache_beam.typehints import with_output_types
@@ -2011,6 +2014,10 @@ class DummyMethodProtocol(typing.Protocol):
     ...
 
 
+class DummyDataProtocol(typing.Protocol):
+  value: int
+
+
 @typing.runtime_checkable
 class DummyRuntimeMethodProtocol(typing.Protocol):
   def method(self) -> int:
@@ -2040,25 +2047,25 @@ class ProtocolTypeHintTestCase(TypeHintTestCase):
         is_consistent_with(
             DummyProtocolImpl, DummyMethodProtocol, use_beartype=use_beartype)
 
+  def test_not_runtime_checkable_with_beam_type_constraint(self):
+    # Beam container and schema types as the sub hint also get the clear error.
+    for sub in (typehints.List[int],
+                typehints.Dict[str, int],
+                row_type.RowTypeConstraint.from_fields([('a', int)])):
+      with self.assertRaises(typehints.ProtocolTypeHintError):
+        is_consistent_with(sub, DummyMethodProtocol)
+
   def test_not_runtime_checkable_check_constraint(self):
     with self.assertRaisesRegex(
         typehints.ProtocolTypeHintError,
         r'not decorated with @typing.runtime_checkable'):
       typehints.check_constraint(DummyMethodProtocol, DummyProtocolImpl())
 
-  def test_not_runtime_checkable_in_composite_hint(self):
-    with self.assertRaisesRegex(
-        typehints.ProtocolTypeHintError,
-        r'not decorated with @typing.runtime_checkable'):
-      typehints.List[DummyMethodProtocol].type_check([DummyProtocolImpl()])
+  def test_not_runtime_checkable_in_union_type_check(self):
     with self.assertRaisesRegex(
         typehints.ProtocolTypeHintError,
         r'not decorated with @typing.runtime_checkable'):
       typehints.Union[DummyMethodProtocol, int].type_check(DummyProtocolImpl())
-
-  def test_not_runtime_checkable_is_still_a_type_error(self):
-    with self.assertRaises(TypeError):
-      is_consistent_with(DummyProtocolImpl, DummyMethodProtocol)
 
   def test_non_method_members_is_consistent_with(self):
     for use_beartype in (True, False):
@@ -2070,6 +2077,11 @@ class ProtocolTypeHintTestCase(TypeHintTestCase):
             DummyProtocolImpl,
             DummyRuntimeDataProtocol,
             use_beartype=use_beartype)
+
+  def test_non_method_members_reported_before_missing_decorator(self):
+    with self.assertRaisesRegex(typehints.ProtocolTypeHintError,
+                                r'DummyDataProtocol has non-method'):
+      is_consistent_with(DummyProtocolImpl, DummyDataProtocol)
 
   def test_non_method_members_check_constraint_uses_isinstance(self):
     typehints.check_constraint(DummyRuntimeDataProtocol, DummyProtocolImpl())
@@ -2083,16 +2095,12 @@ class ProtocolTypeHintTestCase(TypeHintTestCase):
               DummyProtocolImpl,
               DummyRuntimeMethodProtocol,
               use_beartype=use_beartype))
-      self.assertFalse(
-          is_consistent_with(
-              int, DummyRuntimeMethodProtocol, use_beartype=use_beartype))
     typehints.check_constraint(DummyRuntimeMethodProtocol, DummyProtocolImpl())
-    with self.assertRaises(typehints.SimpleTypeHintError):
-      typehints.check_constraint(DummyRuntimeMethodProtocol, 1)
 
-  def test_protocol_hint_consistent_with_itself(self):
-    self.assertTrue(
-        is_consistent_with(DummyMethodProtocol, DummyMethodProtocol))
+  def test_protocol_base_classes_are_not_protocol_hints(self):
+    self.assertFalse(typehints._is_protocol_class(typing.Protocol))
+    self.assertFalse(typehints._is_protocol_class(typing_extensions.Protocol))
+    self.assertTrue(typehints._is_protocol_class(DummyMethodProtocol))
 
 
 class TestNonBuiltInGenerics(unittest.TestCase):

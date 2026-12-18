@@ -92,6 +92,7 @@ __all__ = [
     'Generator',
     'WindowedValue',
     'TypeVariable',
+    'ProtocolTypeHintError',
 ]
 
 # A set of the built-in Python types we don't support, guiding the users
@@ -115,9 +116,13 @@ class ProtocolTypeHintError(TypeError):
 
 
 def _is_protocol_class(hint):
-  return (
-      isinstance(hint, type) and getattr(hint, '_is_protocol', False) and
-      hint is not typing.Protocol)
+  if not (isinstance(hint, type) and getattr(hint, '_is_protocol', False)):
+    return False
+  # Exclude the Protocol base classes themselves (typing.Protocol and, on
+  # Python 3.11+ where it is a distinct object, typing_extensions.Protocol).
+  return not (
+      hint.__name__ == 'Protocol' and
+      hint.__module__ in ('typing', 'typing_extensions'))
 
 
 def _protocol_non_method_members(protocol):
@@ -137,13 +142,9 @@ def _check_protocol_hint(protocol, needs_issubclass):
   is used when comparing type hints, additionally does not support Protocols
   with non-method members.
   """
-  if not getattr(protocol, '_is_runtime_protocol', False):
-    raise ProtocolTypeHintError(
-        'Protocol type hint %s cannot be used for type checking because it is '
-        'not decorated with @typing.runtime_checkable. Decorate it with '
-        '@typing.runtime_checkable, or use a concrete class or typing.Any as '
-        'the type hint instead.' % protocol.__qualname__)
   if needs_issubclass:
+    # Checked first so that users are not told to decorate a Protocol that
+    # would still be rejected afterwards.
     members = _protocol_non_method_members(protocol)
     if members:
       raise ProtocolTypeHintError(
@@ -152,6 +153,12 @@ def _check_protocol_hint(protocol, needs_issubclass):
           'Protocol that only declares methods, or use a concrete class or '
           'typing.Any as the type hint instead.' %
           (protocol.__qualname__, ', '.join(members)))
+  if not getattr(protocol, '_is_runtime_protocol', False):
+    raise ProtocolTypeHintError(
+        'Protocol type hint %s cannot be used for type checking because it is '
+        'not decorated with @typing.runtime_checkable. Decorate it with '
+        '@typing.runtime_checkable, or use a concrete class or typing.Any as '
+        'the type hint instead.' % protocol.__qualname__)
 
 
 class GetitemConstructor(type):
@@ -475,9 +482,13 @@ def check_constraint(type_constraint, object_instance):
   elif not isinstance(type_constraint, type):
     raise RuntimeError("bad type: %s" % (type_constraint, ))
   else:
-    if _is_protocol_class(type_constraint):
-      _check_protocol_hint(type_constraint, needs_issubclass=False)
-    if not isinstance(object_instance, type_constraint):
+    try:
+      is_instance = isinstance(object_instance, type_constraint)
+    except TypeError:
+      if _is_protocol_class(type_constraint):
+        _check_protocol_hint(type_constraint, needs_issubclass=False)
+      raise
+    if not is_instance:
       raise SimpleTypeHintError
 
 
@@ -1575,7 +1586,9 @@ def is_consistent_with(
     return all(is_consistent_with(c, base) for c in sub.union_types)
   elif isinstance(base, TypeConstraint):
     return base._consistent_with_check_(sub)
-  elif isinstance(sub, RowTypeConstraint):
+  if _is_protocol_class(base):
+    _check_protocol_hint(base, needs_issubclass=True)
+  if isinstance(sub, RowTypeConstraint):
     return base == Row
   elif isinstance(sub, TypeConstraint):
     # Nothing but object lives above any type constraints.
@@ -1586,8 +1599,6 @@ def is_consistent_with(
     # Cannot check unsupported parameterized generic which will cause issubclass
     # to fail with an exception.
     return False
-  if _is_protocol_class(base):
-    _check_protocol_hint(base, needs_issubclass=True)
   if use_beartype:
     try:
       return is_subhint(sub, base)
