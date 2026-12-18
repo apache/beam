@@ -16,6 +16,7 @@
 
 """RAG-specific embedding implementations using HuggingFace models."""
 
+import functools
 import io
 from collections.abc import Sequence
 from typing import Optional
@@ -87,11 +88,19 @@ class HuggingfaceTextEmbeddings(EmbeddingsManager):
         inference_args=self.inference_args).with_output_types(EmbeddableItem)
 
 
-def _extract_images(items: Sequence[EmbeddableItem]) -> list:
+def _is_local_path(path: str) -> bool:
+  """Returns True if Beam's FileSystems would read ``path`` from local disk."""
+  # Paths without a scheme go to LocalFileSystem; treat file:// the same way.
+  return FileSystems.get_scheme(path) in (None, 'file')
+
+
+def _extract_images(
+    items: Sequence[EmbeddableItem], allow_local_paths: bool = False) -> list:
   """Extract images from items and convert to PIL.Image objects.
 
-  Supports raw bytes, local file paths, and remote URIs
-  (e.g. gs://, s3://) via Beam's FileSystems.
+  Supports raw bytes and remote URIs (e.g. gs://, s3://) via Beam's
+  FileSystems. Local file paths are read only if ``allow_local_paths``
+  is True; otherwise they raise a ValueError.
   """
   images = []
   for item in items:
@@ -104,6 +113,11 @@ def _extract_images(items: Sequence[EmbeddableItem]) -> list:
     if isinstance(img_data, bytes):
       img = PILImage.open(io.BytesIO(img_data))
     else:
+      if not allow_local_paths and _is_local_path(img_data):
+        raise ValueError(
+            f"Image for {type(item).__name__} {item.id} must be image bytes "
+            f"or a remote URI such as gs://..., got {img_data!r}. Set "
+            "allow_local_paths=True to read local file paths.")
       with FileSystems.open(img_data, 'rb') as f:
         img = PILImage.open(f)
         img.load()
@@ -112,26 +126,42 @@ def _extract_images(items: Sequence[EmbeddableItem]) -> list:
 
 
 def _create_hf_image_adapter(
+    allow_local_paths: bool = False
 ) -> EmbeddingTypeAdapter[EmbeddableItem, EmbeddableItem]:
   """Creates adapter for HuggingFace image embedding.
 
   Extracts content.image from EmbeddableItems and converts
-  to PIL.Image objects. Supports both raw bytes and file paths.
+  to PIL.Image objects. Supports raw bytes and remote URIs,
+  and local file paths if ``allow_local_paths`` is True.
+
+  Args:
+      allow_local_paths: Whether to read string values without
+          a remote filesystem scheme as local file paths.
 
   Returns:
       EmbeddingTypeAdapter for HuggingFace image embedding.
   """
   return EmbeddingTypeAdapter(
-      input_fn=_extract_images, output_fn=_add_embedding_fn)
+      input_fn=functools.partial(
+          _extract_images, allow_local_paths=allow_local_paths),
+      output_fn=_add_embedding_fn)
 
 
 class HuggingfaceImageEmbeddings(EmbeddingsManager):
   def __init__(
-      self, model_name: str, *, max_seq_length: Optional[int] = None, **kwargs):
+      self,
+      model_name: str,
+      *,
+      max_seq_length: Optional[int] = None,
+      allow_local_paths: bool = False,
+      **kwargs):
     """HuggingFace image embeddings for RAG pipelines.
 
     Generates embeddings for images using sentence-transformers
-    models that support image input (e.g. clip-ViT-B-32).
+    models that support image input (e.g. clip-ViT-B-32). Each
+    item's ``content.image`` must be image bytes or a remote URI
+    (e.g. ``gs://...``); local file paths require
+    ``allow_local_paths=True``.
 
     Args:
         model_name: Name of the sentence-transformers model.
@@ -139,6 +169,9 @@ class HuggingfaceImageEmbeddings(EmbeddingsManager):
             https://www.sbert.net/docs/sentence_transformer/pretrained_models.html#image-text-models
         max_seq_length: Maximum sequence length for the model
             if applicable.
+        allow_local_paths: Whether to read string image values
+            without a remote filesystem scheme as local file paths
+            on the worker. Defaults to False.
         **kwargs: Additional arguments passed to
             :class:`~apache_beam.ml.transforms.base.EmbeddingsManager`,
             including:
@@ -159,7 +192,8 @@ class HuggingfaceImageEmbeddings(EmbeddingsManager):
       raise ImportError(
           "Pillow is required to use HuggingfaceImageEmbeddings. "
           "Please install it with `pip install pillow`.")
-    super().__init__(type_adapter=_create_hf_image_adapter(), **kwargs)
+    super().__init__(
+        type_adapter=_create_hf_image_adapter(allow_local_paths), **kwargs)
     self.model_name = model_name
     self.max_seq_length = max_seq_length
 

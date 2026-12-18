@@ -20,6 +20,9 @@ package org.apache.beam.runners.dataflow.worker.windmill.work.processing;
 import static org.apache.beam.runners.dataflow.DataflowRunner.hasExperiment;
 
 import com.google.api.services.dataflow.model.MapTask;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterables;
+import com.google.common.graph.MutableNetwork;
 import java.util.function.Function;
 import org.apache.beam.runners.dataflow.internal.CustomSources;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
@@ -63,9 +66,6 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.fn.IdGenerator;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.graph.MutableNetwork;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -338,7 +338,7 @@ final class ComputationWorkExecutorFactory {
                 NameContext.forStage(mapTask.getStageName()),
                 "other",
                 null,
-                ScopedProfiler.INSTANCE.emptyScope()),
+                ScopedProfiler.fromOptions(options).emptyScope()),
         stageInfo.deltaCounters(),
         options,
         workLatencyTrackingId);

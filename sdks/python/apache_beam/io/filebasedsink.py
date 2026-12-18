@@ -67,6 +67,15 @@ def _delete_literal(paths):
   FileSystems.delete([literal(path) for path in paths])
 
 
+def _format_window_bound(timestamp):
+  """Formats a window bound as %Y-%m-%dT%H-%M-%S for window_utc.
+
+  Uses to_utc_isoformat() to support years outside datetime's range (e.g. end
+  of the global window), dropping any fractional seconds.
+  """
+  return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
+
+
 class FileBasedSink(iobase.Sink):
   """A sink to a GCS or local files.
 
@@ -76,8 +85,14 @@ class FileBasedSink(iobase.Sink):
   If needed, also overwrite :meth:`.open()` and/or :meth:`.close()` to customize
   the file handling or write headers and footers.
 
-  The output of this write is a :class:`~apache_beam.pvalue.PCollection` of
-  all written shards.
+  The output of a write to this sink, and so of the transforms built on it,
+  such as :class:`~apache_beam.io.textio.WriteToText`, is a
+  :class:`~apache_beam.pvalue.PCollection` of ``str`` holding the final path of
+  each file written, one per shard, emitted once that file is in place. For
+  windowed writes, such as streaming writes with **triggering_frequency**, the
+  paths of each window's files are emitted after that window is finalized. If a
+  runner retries the finalization step after some files were already renamed,
+  those files are not emitted again, so the output may not list every file.
   """
 
   # Max number of threads to be used for renaming.
@@ -253,8 +268,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     return ''.join([
         self.file_path_prefix.get(),
         self.shard_name_format % dict(
@@ -272,8 +287,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     prefix = self.file_path_prefix.get()
     suffix = self.file_name_suffix.get()
     if escape:

@@ -19,6 +19,7 @@ package org.apache.beam.runners.dataflow.worker;
 
 import static org.junit.Assert.assertFalse;
 
+import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -46,6 +47,12 @@ public class WindmillStateTestUtils {
         clazz.isAssignableFrom(thisClazz));
 
     visited.add(obj);
+    // Avoid traversing JVM class/classloader metadata internals (e.g. ClassValue/MethodHandle
+    // caches), which cannot hold per-WorkItem state references and trigger JDK module
+    // InaccessibleObjectExceptions when reflected on Java 17+.
+    if (obj instanceof Class || obj instanceof ClassLoader) {
+      return;
+    }
     if (obj instanceof Object[]) {
       Object[] arr = (Object[]) obj;
       for (int i = 0; i < arr.length; i++) {
@@ -61,6 +68,11 @@ public class WindmillStateTestUtils {
       while (currClazz != null) {
         for (Field f : currClazz.getDeclaredFields()) {
           if (Modifier.isStatic(f.getModifiers())) {
+            continue;
+          }
+          // Skip HotSpot's GC-internal global pending-reference list pointer, which temporarily
+          // links unrelated Reference objects across the JVM heap during GC.
+          if (currClazz == Reference.class && "discovered".equals(f.getName())) {
             continue;
           }
 

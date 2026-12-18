@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -26,6 +26,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -52,8 +55,6 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -65,6 +66,11 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.io.FileIOParser;
+import org.apache.iceberg.io.ResolvingFileIO;
+import org.apache.iceberg.io.StorageCredential;
+import org.apache.iceberg.io.SupportsStorageCredentials;
 import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matchers;
@@ -203,6 +209,54 @@ public class TableMetadataDriverTest implements Serializable {
               assertEquals(realTable.schema().asStruct(), spec.getSchema().asStruct());
               assertEquals(realTable.spec(), spec.getPartitionSpec());
               assertNotNull(spec.getFileIO());
+              return null;
+            });
+
+    pipeline.run();
+  }
+
+  @Test
+  public void testSpecOutputKeepsSecretPlaceholders() {
+    getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
+    String placeholder = "${type:UpperCaseTestSecret;secret:driver-token}";
+    IcebergCatalogConfig secretConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("hadoop")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type", "hadoop", "warehouse", warehouseLocation, "custom.token", placeholder))
+            .build();
+
+    PCollection<Row> input =
+        pipeline
+            .apply(
+                Create.of(
+                    Row.withSchema(BEAM_SCHEMA)
+                        .withFieldValue("id", 1L)
+                        .withFieldValue("data", "val")
+                        .withFieldValue("dest", null)
+                        .build()))
+            .setCoder(RowCoder.of(BEAM_SCHEMA));
+
+    PCollection<KV<String, @Nullable SerializableTableSpec>> specs =
+        input.apply(
+            TableMetadataDriver.builder()
+                .setCatalogConfig(secretConfig)
+                .setDynamicDestinations(SINGLE_TABLE_DYNAMIC_DESTINATIONS)
+                .build());
+
+    // The specs are output to a PCollection, so their FileIO JSON has the placeholder, not the
+    // secret. Their FileIO gets the resolved value.
+    PAssert.that(specs)
+        .satisfies(
+            elements -> {
+              SerializableTableSpec spec =
+                  checkNotNull(Iterables.getOnlyElement(elements).getValue());
+              String fileIoJson = spec.getFileIoJson();
+              assertEquals(
+                  placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+              assertFalse(fileIoJson, fileIoJson.contains("DRIVER-TOKEN"));
+              assertEquals("DRIVER-TOKEN", spec.getFileIO().properties().get("custom.token"));
               return null;
             });
 
@@ -427,6 +481,19 @@ public class TableMetadataDriverTest implements Serializable {
     Catalog catalog = getCatalog();
     TableIdentifier tableId = TableIdentifier.of("default", "evolving_side_input_table");
     catalog.createTable(tableId, ICEBERG_SCHEMA);
+    VendingHadoopCatalog.token = "token-1";
+    IcebergCatalogConfig vendingCatalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("vending")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    CatalogProperties.CATALOG_IMPL,
+                    VendingHadoopCatalog.class.getName(),
+                    CatalogProperties.WAREHOUSE_LOCATION,
+                    warehouseLocation,
+                    CatalogProperties.FILE_IO_IMPL,
+                    ResolvingFileIO.class.getName()))
+            .build();
 
     String tableIdStr = "default.evolving_side_input_table";
     Duration refreshInterval = Duration.standardSeconds(2);
@@ -436,6 +503,8 @@ public class TableMetadataDriverTest implements Serializable {
     Row row1 = Row.withSchema(BEAM_SCHEMA).addValues(1L, "initial_data", tableIdStr).build();
     Row row2 = Row.withSchema(BEAM_SCHEMA).addValues(2L, "trigger_update", tableIdStr).build();
     Row row3 = Row.withSchema(BEAM_SCHEMA).addValues(3L, "post_update_data", tableIdStr).build();
+    Row row4 = Row.withSchema(BEAM_SCHEMA).addValues(4L, "rotate_credentials", tableIdStr).build();
+    Row row5 = Row.withSchema(BEAM_SCHEMA).addValues(5L, "post_rotation_data", tableIdStr).build();
 
     TestStream<Row> stream =
         TestStream.create(RowCoder.of(BEAM_SCHEMA))
@@ -445,6 +514,10 @@ public class TableMetadataDriverTest implements Serializable {
             .addElements(row2)
             .advanceProcessingTime(Duration.standardSeconds(3))
             .addElements(row3)
+            .advanceProcessingTime(Duration.standardSeconds(3))
+            .addElements(row4)
+            .advanceProcessingTime(Duration.standardSeconds(3))
+            .addElements(row5)
             .advanceProcessingTime(Duration.standardSeconds(3))
             .advanceWatermarkToInfinity();
 
@@ -472,6 +545,12 @@ public class TableMetadataDriverTest implements Serializable {
                               .commit();
                         } else if ("post_update_data".equals(data)) {
                           ControllableTestClock.setTime(10000L);
+                        } else if ("rotate_credentials".equals(data)) {
+                          // The catalog vends new credentials, but the table doesn't change
+                          ControllableTestClock.setTime(15000L);
+                          VendingHadoopCatalog.token = "token-2";
+                        } else if ("post_rotation_data".equals(data)) {
+                          ControllableTestClock.setTime(20000L);
                         }
                         out.output(row);
                       }
@@ -483,7 +562,7 @@ public class TableMetadataDriverTest implements Serializable {
             "CreateMetadataView",
             TableMetadataDriver.asView(
                 TableMetadataDriver.builder()
-                    .setCatalogConfig(catalogConfig)
+                    .setCatalogConfig(vendingCatalogConfig)
                     .setDynamicDestinations(DYNAMIC_DESTINATIONS)
                     .setRefreshInterval(refreshInterval)
                     .build(),
@@ -497,7 +576,8 @@ public class TableMetadataDriverTest implements Serializable {
                       @ProcessElement
                       public void processElement(
                           @Element Row row, OutputReceiver<String> out, ProcessContext c) {
-                        if ("trigger_update".equals(row.getString("data"))) {
+                        String data = row.getString("data");
+                        if ("trigger_update".equals(data) || "rotate_credentials".equals(data)) {
                           return;
                         }
                         Map<String, SerializableTableSpec> viewMap = c.sideInput(metadataView);
@@ -506,18 +586,44 @@ public class TableMetadataDriverTest implements Serializable {
 
                         SideInputTable sideInputTable = new SideInputTable(spec);
                         boolean hasNewCol = sideInputTable.schema().findField("new_col") != null;
+                        String token =
+                            ((SupportsStorageCredentials) sideInputTable.io())
+                                .credentials()
+                                .get(0)
+                                .config()
+                                .get("token");
                         out.output(
-                            row.getString("data")
+                            data
                                 + ":"
-                                + (hasNewCol ? "UPDATED_SCHEMA" : "INITIAL_SCHEMA"));
+                                + (hasNewCol ? "UPDATED_SCHEMA" : "INITIAL_SCHEMA")
+                                + ":"
+                                + token);
                       }
                     })
                 .withSideInputs(metadataView));
 
     PAssert.that(consumerObserved)
-        .containsInAnyOrder("initial_data:INITIAL_SCHEMA", "post_update_data:UPDATED_SCHEMA");
+        .containsInAnyOrder(
+            "initial_data:INITIAL_SCHEMA:token-1",
+            "post_update_data:UPDATED_SCHEMA:token-1",
+            "post_rotation_data:UPDATED_SCHEMA:token-2");
 
     pipeline.run();
+  }
+
+  /** A Hadoop catalog that vends {@link #token} as a storage credential on every table load. */
+  public static class VendingHadoopCatalog extends HadoopCatalog {
+    static volatile String token = "token-1";
+
+    @Override
+    public Table loadTable(TableIdentifier identifier) {
+      Table table = super.loadTable(identifier);
+      ((SupportsStorageCredentials) table.io())
+          .setCredentials(
+              ImmutableList.of(
+                  StorageCredential.create(table.location(), ImmutableMap.of("token", token))));
+      return table;
+    }
   }
 
   @Test
@@ -1238,13 +1344,13 @@ public class TableMetadataDriverTest implements Serializable {
   public void testMapMergerFnCommutativeAndTimestampAware() {
     TableIdentifier tableIdA = TableIdentifier.of("default", "merge_table_a");
     Table realTableA = getCatalog().createTable(tableIdA, ICEBERG_SCHEMA);
-    SerializableTableSpec baseA = SerializableTableSpec.fromTable(tableIdA, realTableA);
+    SerializableTableSpec baseA = TestFixtures.tableSpec(tableIdA, realTableA);
     SerializableTableSpec specAOld = baseA.toBuilder().setLastUpdatedMillis(1000L).build();
     SerializableTableSpec specANew = baseA.toBuilder().setLastUpdatedMillis(2000L).build();
 
     TableIdentifier tableIdB = TableIdentifier.of("default", "merge_table_b");
     Table realTableB = getCatalog().createTable(tableIdB, ICEBERG_SCHEMA);
-    SerializableTableSpec baseB = SerializableTableSpec.fromTable(tableIdB, realTableB);
+    SerializableTableSpec baseB = TestFixtures.tableSpec(tableIdB, realTableB);
     SerializableTableSpec specB = baseB.toBuilder().setLastUpdatedMillis(1500L).build();
 
     TableMetadataDriver.MapMergerFn fn = new TableMetadataDriver.MapMergerFn();
@@ -1272,7 +1378,7 @@ public class TableMetadataDriverTest implements Serializable {
   public void testMapMergerFnTieBreaksBySchemaIdCommutatively() {
     TableIdentifier tableId = TableIdentifier.of("default", "tie_break_table");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA);
-    SerializableTableSpec baseSpec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec baseSpec = TestFixtures.tableSpec(tableId, realTable);
     SerializableTableSpec specSchema0 =
         baseSpec.toBuilder().setLastUpdatedMillis(1000L).setSchemaId(0).build();
     SerializableTableSpec specSchema1 =

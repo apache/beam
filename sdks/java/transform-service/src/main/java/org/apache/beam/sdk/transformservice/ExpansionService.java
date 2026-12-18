@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.transformservice;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import java.io.IOException;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -32,8 +34,6 @@ import org.apache.beam.sdk.util.construction.DefaultExpansionServiceClientFactor
 import org.apache.beam.sdk.util.construction.ExpansionServiceClientFactory;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannelBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplBase

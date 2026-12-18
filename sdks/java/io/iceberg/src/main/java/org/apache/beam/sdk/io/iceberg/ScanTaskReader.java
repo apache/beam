@@ -30,6 +30,7 @@ import java.util.Queue;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.BoundedSource;
+import org.apache.beam.sdk.io.iceberg.cdc.CdcReadUtils.GenericDeleteFilter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.DataFile;
@@ -39,16 +40,15 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.avro.Avro;
-import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.PlannedDataReader;
 import org.apache.iceberg.data.orc.GenericOrcReader;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.InputFilesDecryptor;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.orc.ORC;
@@ -62,7 +62,7 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
   private final ScanTaskSource source;
   private final Schema beamSchema;
 
-  transient @Nullable FileIO io;
+  transient @Nullable EncryptingFileIO io;
   transient @Nullable InputFilesDecryptor decryptor;
   transient @Nullable Queue<FileScanTask> fileScanTasks;
   transient @Nullable CloseableIterator<Record> currentIterator;
@@ -82,7 +82,7 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
     EncryptionManager encryptionManager = table.encryption();
 
     current = null;
-    io = table.io();
+    io = EncryptingFileIO.combine(table.io(), encryptionManager);
     decryptor = new InputFilesDecryptor(source.getTask(), io, encryptionManager);
     fileScanTasks = new ArrayDeque<>();
     fileScanTasks.addAll(source.getTask().files());
@@ -131,10 +131,11 @@ class ScanTaskReader extends BoundedSource.BoundedReader<Row> {
       GenericDeleteFilter deleteFilter =
           new GenericDeleteFilter(
               checkStateNotNull(io),
-              fileTask,
-              fileTask.schema(),
+              file.location(),
+              ReadUtils.fieldLookup(source.getTable()),
               ReadUtils.withEqualityFields(
-                  fileTask.schema(), requiredSchema, equalityFieldIds(fileTask)));
+                  fileTask.schema(), requiredSchema, equalityFieldIds(fileTask)),
+              fileTask.deletes());
       // also reads the columns that the deletes need: equality fields and the row position
       org.apache.iceberg.Schema readSchema = deleteFilter.requiredSchema();
 

@@ -374,6 +374,193 @@ class HuggingFacePipelineModelHandlerProvider(ModelHandlerProvider):
     return Any
 
 
+# The API key sent to OpenAI-compatible servers that do not require
+# authentication, as the OpenAI client requires an API key to be set. This is
+# the placeholder that vLLM's documentation uses.
+_OPENAI_PLACEHOLDER_API_KEY = 'EMPTY'
+
+
+def _openai_chat_completion_text(result) -> Optional[str]:
+  """Returns the text of the first choice of a chat completion result.
+
+  Only the first choice is returned, even if more than one is requested (e.g.
+  using `n` in inference_args). The text is None if the response has no text
+  content, e.g. for refusals or tool calls.
+  """
+  return result.inference.choices[0].message.content
+
+
+def _openai_embedding_vector(result) -> list[float]:
+  """Returns the embedding of an embedding result as a list of floats."""
+  embedding = result.inference.embedding
+  if isinstance(embedding, str):
+    # E.g. with encoding_format: base64 in inference_args.
+    raise ValueError(
+        'OpenAIModelHandler received an embedding encoded as a string, but '
+        'only embeddings encoded as lists of floats are supported. Remove '
+        'encoding_format from inference_args, or set it to float, or use a '
+        'postprocess function to decode the embedding.')
+  return list(embedding)
+
+
+@ModelHandlerProvider.register_handler_type('OpenAIModelHandler')
+class OpenAIModelHandlerProvider(ModelHandlerProvider):
+  # For each supported request type: the name of the openai_inference request
+  # function to use, and the default postprocess function and its output type.
+  _REQUEST_TYPES = {
+      'chat_completion': (
+          'chat_completion_from_string',
+          _openai_chat_completion_text,
+          Optional[str]),
+      'embedding': (
+          'embedding_from_string', _openai_embedding_vector, list[float]),
+  }
+
+  def __init__(
+      self,
+      model_name: str,
+      request_type: str,
+      preprocess: dict[str, str],
+      postprocess: Optional[dict[str, str]] = None,
+      api_key_secret: Optional[str] = None,
+      base_url: Optional[str] = None,
+      min_batch_size: Optional[int] = None,
+      max_batch_size: Optional[int] = None,
+      max_batch_duration_secs: Optional[int] = None):
+    """
+    ModelHandler for OpenAI models.
+
+    This Model Handler can be used with RunInference to send requests to
+    OpenAI models through the OpenAI API, or to models served by an
+    OpenAI-compatible API (such as vLLM, Ollama or the Azure OpenAI v1 API)
+    through `base_url`.
+
+    The required `preprocess` function maps each input row to the text to
+    send. The inference is the text of the response for `chat_completion`
+    requests, or the embedding, as a list of floats, for `embedding`
+    requests, so that later transforms and sinks can use it directly.
+
+    For example: ::
+
+        - type: RunInference
+          config:
+            inference_args:
+              system: 'Answer in one sentence.'
+            model_handler:
+              type: OpenAIModelHandler
+              config:
+                request_type: chat_completion
+                model_name: gpt-4o-mini
+                api_key_secret: projects/my-project/secrets/openai-key
+                preprocess:
+                  callable: 'lambda row: row.question'
+
+    The API key is read from Google Cloud Secret Manager by the workers when
+    the pipeline is executed, so it is not included in the pipeline. The
+    service account of the workers needs access to the secret, e.g. through
+    the Secret Manager Secret Accessor role
+    (roles/secretmanager.secretAccessor).
+
+    The `inference_args` of RunInference are passed to the OpenAI API, e.g.
+    `temperature` for chat completions, or `dimensions` for embeddings. For
+    chat completions, `system` adds a system message to each request. Without
+    a `postprocess` function, only the first choice of each chat completion
+    is used (even if more are requested using `n`), and only embeddings
+    encoded as floats (the default `encoding_format`) are supported.
+
+    The `openai` package needs to be installed on the workers (for example,
+    using the `requirements_file` pipeline option), but it is not needed for
+    constructing and submitting the pipeline.
+
+    Args:
+      model_name: The model to send requests to, e.g. `gpt-4o-mini` for chat
+        completions, or `text-embedding-3-small` for embeddings.
+      request_type: The type of request to send for each input: either
+        `chat_completion`, to send the text as a user message to the Chat
+        Completions API, or `embedding`, to embed the text using the
+        Embeddings API.
+      preprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the input row to return the text (a string) to
+        send to the model.
+      postprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the PredictionResult output by the ModelHandler
+        before parsing into the output Beam Row under the field name defined
+        by the inference_tag. The `inference` of the PredictionResult is the
+        OpenAI response object: a ChatCompletion for `chat_completion`
+        requests, or an Embedding for `embedding` requests. If not set, the
+        inference is the text content of the first choice for
+        `chat_completion` requests, which is null if the response has no
+        text content (e.g. for refusals or tool calls), or the embedding (a
+        list of floats) for `embedding` requests.
+      api_key_secret: The Google Cloud Secret Manager secret version that
+        contains the OpenAI API key, e.g.
+        `projects/<project>/secrets/<secret>/versions/<version>`. For a
+        secret without a version, e.g. `projects/<project>/secrets/<secret>`,
+        the latest version is used. If neither `api_key_secret` nor
+        `base_url` is set, the `OPENAI_API_KEY` environment variable of the
+        workers is used.
+      base_url: The base URL of an OpenAI-compatible API, e.g.
+        `http://my-vllm-server:8000/v1`, or
+        `https://<resource>.openai.azure.com/openai/v1/` for the Azure OpenAI
+        v1 API. Defaults to the OpenAI API. If `base_url` is set without
+        `api_key_secret`, the placeholder API key `EMPTY` is sent, for servers
+        that do not require authentication.
+      min_batch_size: The minimum batch size to use when batching inputs.
+      max_batch_size: The maximum batch size to use when batching inputs.
+        Defaults to 32 for `chat_completion` requests, which are sent
+        concurrently, and to 2048 for `embedding` requests, the most inputs
+        that the Embeddings API accepts in one request.
+      max_batch_duration_secs: The maximum amount of time to buffer a batch
+        before emitting; used in streaming contexts.
+    """
+    # openai_inference does not import openai, which is only needed by the
+    # workers.
+    from apache_beam.ml.inference import openai_inference
+
+    if request_type not in self._REQUEST_TYPES:
+      raise ValueError(
+          f'Invalid request_type {request_type!r} for OpenAIModelHandler. '
+          f'Supported request types are: {", ".join(self._REQUEST_TYPES)}.')
+    request_fn_name, default_postprocess_fn, output_type = (
+        self._REQUEST_TYPES[request_type])
+    # Used by default_postprocess_fn(), which is called by
+    # ModelHandlerProvider.__init__(), and by inference_output_type().
+    self._default_postprocess_fn = default_postprocess_fn
+    # Matches ModelHandlerProvider.__init__(), which uses the default
+    # postprocess function if postprocess is not set or empty.
+    self._output_type = output_type if not postprocess else Any
+
+    # The OpenAI client requires an API key, which OpenAI-compatible servers
+    # might not, so a placeholder is used for those.
+    api_key = (
+        _OPENAI_PLACEHOLDER_API_KEY
+        if base_url is not None and api_key_secret is None else None)
+
+    _handler = openai_inference.OpenAIModelHandler(
+        model_name=model_name,
+        request_fn=getattr(openai_inference, request_fn_name),
+        api_key=api_key,
+        api_key_secret=api_key_secret,
+        base_url=base_url,
+        min_batch_size=min_batch_size,
+        max_batch_size=max_batch_size,
+        max_batch_duration_secs=max_batch_duration_secs)
+
+    super().__init__(_handler, preprocess, postprocess)
+
+  @staticmethod
+  def validate(model_handler_spec):
+    pass
+
+  def default_postprocess_fn(self):
+    # Returns plain values, rather than OpenAI response objects, that later
+    # transforms and sinks can use.
+    return self._default_postprocess_fn
+
+  def inference_output_type(self):
+    return self._output_type
+
+
 @beam.ptransform.ptransform_fn
 def run_inference(
     pcoll,
@@ -536,6 +723,7 @@ def run_inference(
 
             - [VertexAIModelHandlerJSON](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.VertexAIModelHandlerJSONProvider) # pylint: disable=line-too-long
             - [HuggingFacePipelineModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.HuggingFacePipelineModelHandlerProvider) # pylint: disable=line-too-long
+            - [OpenAIModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.OpenAIModelHandlerProvider) # pylint: disable=line-too-long
     inference_tag: The tag to use for the returned inference. Default is
       'inference'.
     inference_args: Extra arguments for models whose inference call requires

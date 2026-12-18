@@ -110,3 +110,9 @@ release_latest = "2.78.0"
 #   e.g. https://github.com/{{< param branch_repo >}}/path/to/notebook.ipynb
 #   e.g. https://colab.sandbox.google.com/github/{{< param branch_repo >}}/path/to/notebook.ipynb
 branch_repo = "apache/beam/blob/master"
+# Site ID on the ASF-hosted Matomo instance (https://privacy.apache.org/matomo/),
+# used for cookieless page analytics. Leave empty to disable page analytics.
+matomoSiteId = "19"
+# Link preview image for social sites. A page can set its own with `images`
+# in front matter.
+images = ["images/beam_social_card.png"]
