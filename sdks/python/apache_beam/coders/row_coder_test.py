@@ -733,13 +733,15 @@ class RowCoderTest(unittest.TestCase):
     msg = test_message.MessageA(
         field1="hello", field2=[test_message.MessageB(field1=True)])
     msg2 = test_message.MessageA(field1="world")
+    empty_msg = test_message.MessageA()
+    self.assertEqual(empty_msg.SerializeToString(), b"")
     nested_proto = descriptor_pb2.DescriptorProto.ExtensionRange(
         start=100, end=200)
     map_proto = test_message.MessageWithMap()
     map_proto.field1["a"].CopyFrom(msg)
     map_proto.field1["b"].CopyFrom(msg2)
 
-    for opt_msg in [msg, None]:
+    for opt_msg in [msg, empty_msg, None]:
       row = ProtoRow(
           label="test",
           msg=msg,
@@ -747,9 +749,16 @@ class RowCoderTest(unittest.TestCase):
           nested_proto=nested_proto,
           map_proto=map_proto,
           msg_list=[msg],
-          opt_msg_list=[msg, None],
+          opt_msg_list=[msg, empty_msg, None],
           nested_row=NestedProtoRow(msg=msg))
-      self.assertEqual(row, coder.decode(coder.encode(row)))
+      decoded = coder.decode(coder.encode(row))
+      self.assertEqual(row, decoded)
+      if opt_msg is not None:
+        self.assertIsNotNone(decoded.opt_msg)
+      else:
+        self.assertIsNone(decoded.opt_msg)
+      self.assertIsNotNone(decoded.opt_msg_list[1])
+      self.assertIsNone(decoded.opt_msg_list[2])
 
     dc_row = ProtoDataclass(label="dc", msg=msg)
     dc_coder = coders_registry.get_coder(ProtoDataclass)
@@ -844,6 +853,26 @@ class RowCoderTest(unittest.TestCase):
     default_coder = RowCoder.from_type_hint(RequiredProtoRow, None)
     with self.assertRaises(ValueError):
       default_coder.encode(RequiredProtoRow(msg=None))
+
+  def test_row_coder_optional_union_with_proto(self):
+    class OptionalUnionProtoRow(typing.NamedTuple):
+      proto_union: typing.Optional[typing.Union[test_message.MessageA,
+                                                test_message.MessageB]]
+      mixed_union: typing.Optional[typing.Union[test_message.MessageA, str]]
+
+    schema = schema_from_element_type(OptionalUnionProtoRow)
+    for field in schema.fields:
+      self.assertEqual(field.type.logical_type.urn, PYTHON_ANY_URN)
+
+    coder = RowCoder.from_type_hint(OptionalUnionProtoRow, None)
+    for row in [
+        OptionalUnionProtoRow(proto_union=test_message.MessageA(),
+                              mixed_union=test_message.MessageA()),
+        OptionalUnionProtoRow(proto_union=test_message.MessageB(field1=True),
+                              mixed_union="hello"),
+        OptionalUnionProtoRow(proto_union=None, mixed_union=None),
+    ]:
+      self.assertEqual(row, coder.decode(coder.encode(row)))
 
   def test_row_coder_proto_compat_prior_to_2_80(self):
     def _explicit_any_ft():

@@ -2062,9 +2062,15 @@ class ProtoLogicalType(LogicalType[Any, bytes, str]):
     arg_type = logical_type_proto.argument_type.WhichOneof("type_info")
     if (arg_type != "atomic_type" or
         logical_type_proto.argument_type.atomic_type != schema_pb2.STRING):
-      raise ValueError(
-          f"{PROTO_URN} requires a STRING argument, got "
-          f"argument_type={arg_type!r}.")
+      if arg_type == "atomic_type":
+        atomic_val = logical_type_proto.argument_type.atomic_type
+        try:
+          detail = f"atomic_type={schema_pb2.AtomicType.Name(atomic_val)}"
+        except ValueError:
+          detail = f"atomic_type={atomic_val}"
+      else:
+        detail = f"argument_type={arg_type!r}"
+      raise ValueError(f"{PROTO_URN} requires a STRING argument, got {detail}.")
     return cls(logical_type_proto.argument.atomic_value.string)
 
   def __eq__(self, other: Any) -> bool:

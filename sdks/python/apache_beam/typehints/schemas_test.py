@@ -32,6 +32,7 @@ from collections.abc import Sequence
 from typing import Any
 from typing import NamedTuple
 from typing import Optional
+from typing import Union
 
 import numpy as np
 import pytest
@@ -1375,6 +1376,31 @@ class ProtoLogicalTypeTest(unittest.TestCase):
         field_type = typing_to_runner_api(typ)
         self.assertEqual(field_type.logical_type.urn, schemas.PYTHON_ANY_URN)
 
+  def test_optional_union_with_proto_falls_back_to_python_any(self):
+    class _RowWithOptMsgA(NamedTuple):
+      msg: Optional[test_message.MessageA]
+
+    class _RowWithOptMsgB(NamedTuple):
+      msg: Optional[test_message.MessageB]
+
+    opt_a = typing_to_runner_api(Optional[test_message.MessageA])
+    self.assertTrue(opt_a.nullable)
+    self.assertEqual(opt_a.logical_type.urn, schemas.PROTO_URN)
+
+    for typ in (
+        Optional[Union[test_message.MessageA, test_message.MessageB]],
+        Optional[Union[test_message.MessageA, str]],
+    ):
+      with self.subTest(typ=typ):
+        ft = typing_to_runner_api(typ)
+        self.assertTrue(ft.nullable)
+        self.assertEqual(ft.logical_type.urn, schemas.PYTHON_ANY_URN)
+
+    union_row = schemas.union_schema_type([_RowWithOptMsgA, _RowWithOptMsgB])
+    union_ft = typing_to_runner_api(union_row).row_type.schema.fields[0].type
+    self.assertTrue(union_ft.nullable)
+    self.assertEqual(union_ft.logical_type.urn, schemas.PYTHON_ANY_URN)
+
   def test_custom_logical_type_takes_precedence(self):
     saved_registry = schemas.LogicalType._known_logical_types.copy()
     self.addCleanup(
@@ -1430,7 +1456,7 @@ class ProtoLogicalTypeTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       schemas.LogicalType.from_runner_api(
           schema_pb2.LogicalType(urn=schemas.PROTO_URN))
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, 'atomic_type=INT64'):
       schemas.LogicalType.from_runner_api(
           schema_pb2.LogicalType(
               urn=schemas.PROTO_URN,
