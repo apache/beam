@@ -26,6 +26,7 @@ const NEXT_ACTION_AUTHOR_LABEL = 'Next Action: Author';
 const NEXT_ACTION_REVIEWERS_LABEL = 'Next Action: Reviewers';
 const WAITING_ON_AUTHOR_COMMENT =
   'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)';
+const TURN_LIMITED_PATH = path.join('pr_context', 'gemini_turn_limited.txt');
 const BOT_LOGIN = 'github-actions[bot]';
 const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
 const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
@@ -171,6 +172,43 @@ async function setWaitingOnAuthor({ github, context, core, prNumber, dryRun }) {
 async function postReview({ github, context, core, env = process.env }) {
   const prNumber = Number(env.PR_NUMBER);
   const dryRun = env.DRY_RUN === 'true';
+  const turnLimitedNotice = fs.existsSync(TURN_LIMITED_PATH)
+    ? fs.readFileSync(TURN_LIMITED_PATH, 'utf8').trim()
+    : '';
+  if (turnLimitedNotice) {
+    if (dryRun) {
+      core.info(
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and remove \`${READY_FOR_HUMAN_LABEL}\`.\n${turnLimitedNotice}`
+      );
+      if (env.GITHUB_STEP_SUMMARY) {
+        fs.appendFileSync(
+          env.GITHUB_STEP_SUMMARY,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Would remove \`${READY_FOR_HUMAN_LABEL}\`:** true\n\n${turnLimitedNotice}\n`,
+          'utf8'
+        );
+      }
+      return;
+    }
+    await github.rest.issues.createComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      body: turnLimitedNotice,
+    });
+    core.warning(
+      `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (not a PR review on headSha).`
+    );
+    await syncReadyForHumanLabel({
+      github,
+      context,
+      core,
+      prNumber,
+      shouldApply: false,
+      dryRun,
+    });
+    return;
+  }
+
   const rawResponse = fs.existsSync('gemini_response.txt')
     ? fs.readFileSync('gemini_response.txt', 'utf8').trim()
     : '';

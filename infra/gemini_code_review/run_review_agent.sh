@@ -60,7 +60,7 @@ EOF
 # trusted guide is pinned in system memory via context.fileName above.
 
 # --- Pass 1: Adversarial Hunter (high recall, free-form Markdown, no threads.json) ---
-PASS1_MAX_TURNS=80
+PASS1_MAX_TURNS=70
 write_gemini_settings "${PASS1_MAX_TURNS}"
 cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g; s|__PASS1_MAX_TURNS__|${PASS1_MAX_TURNS}|g" > hunter_prompt.txt
 You are Pass 1 (Adversarial Hunter) of an autonomous two-pass Apache Beam code
@@ -102,7 +102,7 @@ Review Pull Request #__PR_NUMBER__ (__PR_URL__) using ONLY the local files in
 EOF
 
 p1_rc=0
-p1_hit_turn_limit=false
+p1_needs_direct_review=false
 npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
   --yolo \
   --model "${GEMINI_MODEL}" \
@@ -113,7 +113,7 @@ npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
 
 if [ "${p1_rc}" -ne 0 ]; then
   if [ "${p1_rc}" -eq 53 ] || jq -e '.error.type == "FatalTurnLimitedError"' gemini_hunter_raw.json >/dev/null 2>&1; then
-    p1_hit_turn_limit=true
+    p1_needs_direct_review=true
     echo "::warning::Pass 1 (Hunter) hit maxSessionTurns (exit ${p1_rc}); continuing with direct Pass 2 review."
     echo "Pass 1 hit maxSessionTurns before completing; inspect pr_context/pr.numbered.diff, pr_context/head_files/, and repo/ directly across all 8 audit buckets." > pr_context/hunter_findings.tmp
   else
@@ -130,6 +130,7 @@ fi
 head -c 120000 pr_context/hunter_findings.tmp > pr_context/hunter_findings.md
 rm -f pr_context/hunter_findings.tmp
 if [ ! -s pr_context/hunter_findings.md ] || [ -z "$(tr -d '[:space:]' < pr_context/hunter_findings.md)" ]; then
+  p1_needs_direct_review=true
   echo "Pass 1 returned empty output; inspect pr_context/ and repo/ directly." > pr_context/hunter_findings.md
 fi
 echo "Pass 1 (Hunter) findings: $(wc -l < pr_context/hunter_findings.md) line(s), $(wc -c < pr_context/hunter_findings.md) byte(s)"
@@ -148,8 +149,8 @@ elif [ -f verifier_only/threads.json ]; then
 fi
 
 # --- Pass 2: Skeptical Verifier & JSON Formatter (high precision, strict JSON) ---
-if [ "${p1_hit_turn_limit}" = "true" ]; then
-  PASS2_MAX_TURNS=65
+if [ "${p1_needs_direct_review}" = "true" ]; then
+  PASS2_MAX_TURNS=50
 else
   PASS2_MAX_TURNS=45
 fi
@@ -221,11 +222,12 @@ npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
 if [ "${p2_rc}" -ne 0 ]; then
   if [ "${p2_rc}" -eq 53 ] || jq -e '.error.type == "FatalTurnLimitedError"' gemini_raw_output.json >/dev/null 2>&1; then
     p2_hit_turn_limit=true
-    echo "::warning::Pass 2 (Verifier) hit maxSessionTurns (exit ${p2_rc}); writing plain-text incomplete-review notice so post_review.js skips ready-for-human."
-    cat << 'EOF' > gemini_response.txt
+    rm -f gemini_response.txt
+    echo "::warning::Pass 2 (Verifier) hit maxSessionTurns (exit ${p2_rc}); writing pr_context/gemini_turn_limited.txt so post_review.js posts an incomplete-review issue comment and removes ready-for-human."
+    cat << 'EOF' > pr_context/gemini_turn_limited.txt
 ## 📋 Review Summary
 
-Automated Gemini code review reached the session turn limit on this PR before completing full verification. No `ready-for-human` label was applied. Please comment `/gemini review` to retry or request a human review.
+Automated Gemini code review reached the session turn limit on this PR before completing full verification. Any existing `ready-for-human` label has been removed. Please comment `/gemini review` to retry or request a human review.
 EOF
   else
     echo "Pass 2 (Verifier) failed with exit code ${p2_rc}."
