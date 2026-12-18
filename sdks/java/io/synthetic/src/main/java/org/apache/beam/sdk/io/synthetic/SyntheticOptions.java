@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.Random;
+import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.KV;
 import org.apache.commons.math3.distribution.ConstantRealDistribution;
 import org.apache.commons.math3.distribution.ExponentialDistribution;
@@ -64,6 +65,8 @@ public class SyntheticOptions implements Serializable {
     CPU,
     MIXED,
   }
+
+  private static final byte[] EMPTY_BYTES = new byte[0];
 
   /**
    * Wrapper over a distribution. Unfortunately commons-math does not provide a common interface
@@ -157,6 +160,9 @@ public class SyntheticOptions implements Serializable {
   /** The seed is used for generating a hash function implementing the 128-bit murmur3 algorithm. */
   @JsonIgnore public int seed = 1;
 
+  /** Optional factory overriding the default {@link Hashing#murmur3_128(int)} hash function. */
+  @JsonIgnore private SerializableFunction<Integer, HashFunction> hashFunctionFactory;
+
   /**
    * The hash function is used to generate seeds that are fed into the random number generators and
    * the sleep time distributions.
@@ -218,12 +224,21 @@ public class SyntheticOptions implements Serializable {
   @JsonDeserialize
   public void setSeed(int seed) {
     this.seed = seed;
+    this.hashFunction = null;
+  }
+
+  /** Sets a custom factory to construct the {@link HashFunction} from {@link #seed}. */
+  public void setHashFunctionFactory(
+      SerializableFunction<Integer, HashFunction> hashFunctionFactory) {
+    this.hashFunctionFactory = hashFunctionFactory;
+    this.hashFunction = null;
   }
 
   public HashFunction hashFunction() {
     // due to field's transiency initialize when null.
     if (hashFunction == null) {
-      this.hashFunction = Hashing.murmur3_128(seed);
+      this.hashFunction =
+          hashFunctionFactory != null ? hashFunctionFactory.apply(seed) : Hashing.murmur3_128(seed);
     }
 
     return hashFunction;
@@ -337,16 +352,16 @@ public class SyntheticOptions implements Serializable {
     Random random = new Random(seed);
 
     byte[] key = new byte[(int) keySizeBytes];
-    // Set the user-key to contain characters other than ordered-code escape characters
-    // (specifically '\0' or '\xff'). The user-key is encoded into the shuffle-key using
-    // ordered-code, and the shuffle-key is then checked for size limit violations. A user-key
-    // consisting of '\0' keySizeBytes would produce a shuffle-key encoding double in size,
-    // which would go over the shuffle-key limit (see b/28770924).
-    for (int i = 0; i < keySizeBytes; ++i) {
-      key[i] = 42;
-    }
     // Determines whether to generate hot key or not.
     if (random.nextDouble() < hotKeyFraction) {
+      // Set the user-key to contain characters other than ordered-code escape characters
+      // (specifically '\0' or '\xff'). The user-key is encoded into the shuffle-key using
+      // ordered-code, and the shuffle-key is then checked for size limit violations. A user-key
+      // consisting of '\0' keySizeBytes would produce a shuffle-key encoding double in size,
+      // which would go over the shuffle-key limit (see b/28770924).
+      for (int i = 0; i < keySizeBytes; ++i) {
+        key[i] = 42;
+      }
       // Generate hot key.
       // An integer is randomly selected from the range [0, numHotKeys-1] with equal probability.
       int randInt = random.nextInt((int) numHotKeys);
@@ -357,8 +372,13 @@ public class SyntheticOptions implements Serializable {
       random.nextBytes(key);
     }
 
-    byte[] val = new byte[(int) valueSizeBytes];
-    random.nextBytes(val);
+    byte[] val;
+    if (valueSizeBytes == 0) {
+      val = EMPTY_BYTES;
+    } else {
+      val = new byte[(int) valueSizeBytes];
+      random.nextBytes(val);
+    }
     return KV.of(key, val);
   }
 

@@ -18,9 +18,12 @@
 package org.apache.beam.sdk.io.synthetic;
 
 import static org.apache.beam.sdk.io.synthetic.SyntheticTestUtils.optionsFromString;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 
 import com.fasterxml.jackson.databind.JsonMappingException;
+import com.google.common.hash.Hashing;
+import org.apache.beam.sdk.values.KV;
 import org.apache.commons.math3.distribution.ExponentialDistribution;
 import org.apache.commons.math3.distribution.NormalDistribution;
 import org.apache.commons.math3.distribution.UniformRealDistribution;
@@ -146,5 +149,21 @@ public class SyntheticOptionsTest {
     options.numHotKeys = 123;
     options.setSeed(12345);
     options.genKvPair(34567);
+  }
+
+  @Test
+  public void testCustomHashFunctionFactory() throws Exception {
+    SyntheticOptions options =
+        optionsFromString(
+            "{\"keySizeBytes\":8,\"valueSizeBytes\":0,\"hotKeyFraction\":0.5,\"numHotKeys\":5}",
+            SyntheticOptions.class);
+    options.setHashFunctionFactory(seed -> Hashing.farmHashFingerprint64());
+    assertEquals(Hashing.farmHashFingerprint64(), options.hashFunction());
+    long h = options.hashFunction().hashLong(42L).asLong();
+    KV<byte[], byte[]> kv1 = options.genKvPair(h);
+    KV<byte[], byte[]> kv2 = options.genKvPair(h);
+    assertEquals(8, kv1.getKey().length);
+    assertEquals(0, kv1.getValue().length);
+    assertArrayEquals(kv1.getKey(), kv2.getKey());
   }
 }
