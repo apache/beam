@@ -75,8 +75,8 @@ impl Coder<SliceGrowingElem> for SliceGrowingCoder {
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _: Context) -> Result<SliceGrowingElem, CoderError> {
-        *reader = &[0u8; 8];
+    fn decode(&self, input: &mut &[u8], _: Context) -> Result<SliceGrowingElem, CoderError> {
+        *input = &[0u8; 8];
         Ok(SliceGrowingElem)
     }
 }
@@ -92,8 +92,8 @@ impl DefaultCoder for SliceGrowingElem {
         Ok(())
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        *reader = &[0u8; 8];
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        *input = &[0u8; 8];
         Ok(Self)
     }
 
@@ -438,6 +438,21 @@ fn length_prefixed_corrupt_inner_frame_fails_fast_as_format() {
             .collect();
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], Err(CoderError::Format(_))));
+    assert_eq!(pulls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn varint_ten_byte_continued_fails_fast_without_pulling_next_page() {
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let reader = counting_reader(vec![vec![0x80; 10], vec![0x00]], Arc::clone(&pulls));
+    let items: Vec<_> =
+        decode_iter::<i64>(&state_backed_iterable(&[], b"state-token"), &reader).collect();
+    assert_eq!(items.len(), 1);
+    assert!(
+        matches!(&items[0], Err(CoderError::Io(err)) if err.kind() == ErrorKind::InvalidData),
+        "expected InvalidData, got {:?}",
+        items[0]
+    );
     assert_eq!(pulls.load(Ordering::Relaxed), 1);
 }
 
