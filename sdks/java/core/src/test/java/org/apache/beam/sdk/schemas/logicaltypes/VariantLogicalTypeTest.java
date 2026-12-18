@@ -408,6 +408,7 @@ public class VariantLogicalTypeTest {
     assertThrows(CoderException.class, () -> coder1.registerByteSizeObserver(null, noopObserver));
     assertTrue(coder1.consistentWithEquals());
     assertSame(PAYLOAD, coder1.structuralValue(PAYLOAD));
+    assertThrows(IllegalArgumentException.class, () -> coder1.structuralValue(null));
 
     // Distinct encoding-position overrides must not compare equal (both via setEncodingPositions
     // and via global RowCoder.overrideEncodingPositions).

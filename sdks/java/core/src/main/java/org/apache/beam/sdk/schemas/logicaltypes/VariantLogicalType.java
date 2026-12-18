@@ -50,6 +50,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * }</pre>
  */
 public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
+  private static final long serialVersionUID = 1L;
   public static final String IDENTIFIER =
       SchemaApi.LogicalTypes.Enum.VARIANT
           .getValueDescriptor()

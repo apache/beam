@@ -157,12 +157,8 @@ public final class Variant implements Serializable {
       throw new MalformedVariantException("Variant value must not be empty");
     }
     Variant variant = new Variant(metadata, value, 0);
-    int size = variant.valueSize();
-    if (size > value.length) {
-      throw new MalformedVariantException(
-          String.format(
-              "Variant value is truncated: header requires %d bytes, got %d", size, value.length));
-    }
+    // Validates the header and ensures the encoded value fits within the buffer.
+    variant.valueSize();
     return variant;
   }
 

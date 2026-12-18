@@ -314,6 +314,10 @@ class SchemaCoderHelpers {
 
     @Override
     public Object structuralValue(Variant value) {
+      if (value == null) {
+        throw new IllegalArgumentException(
+            "Unable to encode element 'null' with VariantFallbackLogicalTypeCoder.");
+      }
       return value;
     }
 
