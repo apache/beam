@@ -159,6 +159,31 @@ describe("userCommand authorization", function () {
     );
     assert.equal(proseProcessed, false);
     assert.deepEqual(comments, []);
+
+    // Positive boundary inputs for MANUAL_REVIEW_REQUEST_REGEX should be recognized.
+    for (const input of [
+      "(R: @alice)",
+      "[R: @alice]",
+      "R:@alice",
+      "**R: @alice**",
+    ]) {
+      const boundaryComments: string[] = [];
+      const res = await processCommand(
+        makePayload(210, "external-author"),
+        "external-author",
+        input,
+        stateClient,
+        fakeReviewerConfig,
+        {
+          isAuthorizedActorFn: async () => false,
+          addPrCommentFn: async (_pr, body) => {
+            boundaryComments.push(body);
+          },
+        }
+      );
+      assert.equal(res, false);
+      assert.equal(boundaryComments.length, 1);
+    }
   });
 
   it("rejects assign set of reviewers and stop reviewer notifications from non-committers", async function () {
@@ -196,6 +221,31 @@ describe("userCommand authorization", function () {
       comments[0].includes("Automated reviewer notifications are currently stopped")
     );
     assert(comments[0].includes("Reviewers currently assigned to this PR: `alice`."));
+
+    // With stopReviewerNotifications: true and no assigned/requested reviewers, omit assigned suffix.
+    const noReviewerComments: string[] = [];
+    await processCommand(
+      makePayload(202, "external-author"),
+      "external-author",
+      "assign set of reviewers",
+      stateClient,
+      fakeReviewerConfig,
+      {
+        isAuthorizedActorFn: async () => false,
+        addPrCommentFn: async (_pr, body) => {
+          noReviewerComments.push(body);
+        },
+      }
+    );
+    assert.equal(noReviewerComments.length, 1);
+    assert(
+      noReviewerComments[0].includes(
+        "Automated reviewer notifications are currently stopped"
+      )
+    );
+    assert(
+      !noReviewerComments[0].includes("Reviewers currently assigned to this PR")
+    );
 
     const stateClient2 = new FakeStateClient({
       203: { reviewersAssignedForLabels: { Python: "bob" } },

@@ -33,11 +33,11 @@ const { StateClient } = require("./persistentState");
 const { ReviewerConfig } = require("./reviewerConfig");
 const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
 
-// Matches a manual reviewer request command such as `r: @alice` or `(r: @alice)`
-// (expects lowercased input): requires start-of-string, whitespace, or an opening
+// Matches a manual reviewer request command such as `r: @alice`, `(r: @alice)`, or `**r: @alice**`
+// (expects lowercased input): requires start-of-string, whitespace, `*`, or an opening
 // bracket/paren before `r:`, optional horizontal spaces/tabs, and `@` followed by
 // an alphanumeric GitHub username prefix (avoiding false positives like `error: @foo`).
-const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{])r:[ \t]*@[a-z0-9]/;
+const MANUAL_REVIEW_REQUEST_REGEX = /(?:^|[\s([{*])r:[ \t]*@[a-z0-9]/;
 
 export interface UserCommandDeps {
   isAuthorizedActorFn?: (username: string) => Promise<boolean>;

@@ -424,6 +424,12 @@ async function processPrUpdate() {
         console.log("Comment wasnt just created, skipping");
         return;
       }
+      if (payload.issue?.state && payload.issue.state !== "open") {
+        console.log(
+          `Ignoring comment on ${payload.issue.state} PR ${pullNumber}`
+        );
+        return;
+      }
       const commentAuthor = payload.sender?.login;
       if (
         commentAuthor === BOT_NAME ||
