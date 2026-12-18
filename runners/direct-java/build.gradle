@@ -61,7 +61,7 @@ configurations {
 }
 
 dependencies {
-  shadow library.java.vendored_guava_32_1_2_jre
+  shadow library.java.guava
   shadow project(path: ":model:pipeline", configuration: "shadow")
   dependOnProjectsAndConfigs.each {
     // For projects producing shadowjar, use the packaged jar as dependency to

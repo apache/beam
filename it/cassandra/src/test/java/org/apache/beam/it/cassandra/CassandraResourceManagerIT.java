@@ -21,12 +21,12 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.apache.beam.it.cassandra.matchers.CassandraAsserts.assertThatCassandraRecords;
 
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.it.testcontainers.TestContainersIntegrationTest;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;

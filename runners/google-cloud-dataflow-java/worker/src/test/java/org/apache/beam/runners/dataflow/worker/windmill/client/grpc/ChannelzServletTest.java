@@ -19,6 +19,8 @@ package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
 import static org.junit.Assert.*;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.net.HostAndPort;
 import java.io.*;
 import java.util.Optional;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
@@ -26,8 +28,6 @@ import org.apache.beam.runners.dataflow.worker.FakeWindmillServer;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessChannelBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 import org.junit.Test;
 import org.junit.rules.ErrorCollector;
 import org.junit.runner.RunWith;

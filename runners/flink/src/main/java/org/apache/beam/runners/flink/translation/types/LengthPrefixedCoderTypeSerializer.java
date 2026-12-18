@@ -17,7 +17,7 @@
  */
 package org.apache.beam.runners.flink.translation.types;
 
-import java.io.ByteArrayOutputStream;
+import com.google.common.base.Preconditions;
 import java.io.EOFException;
 import java.io.IOException;
 import org.apache.beam.sdk.coders.Coder;
@@ -25,8 +25,8 @@ import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
 import org.apache.flink.core.memory.ByteArrayInputStreamWithPos;
+import org.apache.flink.core.memory.ByteArrayOutputStreamWithPos;
 import org.apache.flink.core.memory.DataInputView;
 import org.apache.flink.core.memory.DataOutputView;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -71,7 +71,7 @@ public class LengthPrefixedCoderTypeSerializer<T> extends CoderTypeSerializer<T>
 
   private final @Nullable KvCoder<?, ?> kvCoder;
 
-  private transient @Nullable ExposedByteArrayOutputStream encodeBuffer;
+  private transient @Nullable ByteArrayOutputStreamWithPos encodeBuffer;
 
   private transient byte @Nullable [] decodeBuffer;
 
@@ -126,17 +126,17 @@ public class LengthPrefixedCoderTypeSerializer<T> extends CoderTypeSerializer<T>
       dataOutputView.write(encodedRecord);
       return;
     }
-    ExposedByteArrayOutputStream buffer = encodeBuffer;
+    ByteArrayOutputStreamWithPos buffer = encodeBuffer;
     if (buffer == null) {
-      buffer = new ExposedByteArrayOutputStream();
+      buffer = new ByteArrayOutputStreamWithPos(256);
       encodeBuffer = buffer;
     }
     buffer.reset();
     coder.encode(t, buffer);
-    int length = buffer.size();
+    int length = buffer.getPosition();
     dataOutputView.writeInt(length);
-    dataOutputView.write(buffer.buffer(), 0, length);
-    if (buffer.capacity() > MAX_RETAINED_BUFFER_SIZE) {
+    dataOutputView.write(buffer.getBuf(), 0, length);
+    if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
       encodeBuffer = null;
     }
   }
@@ -229,20 +229,5 @@ public class LengthPrefixedCoderTypeSerializer<T> extends CoderTypeSerializer<T>
         + ", lazyKvValues="
         + lazyKvValues
         + '}';
-  }
-
-  /** A {@link ByteArrayOutputStream} that exposes its buffer to avoid copying it. */
-  private static class ExposedByteArrayOutputStream extends ByteArrayOutputStream {
-    ExposedByteArrayOutputStream() {
-      super(256);
-    }
-
-    byte[] buffer() {
-      return buf;
-    }
-
-    int capacity() {
-      return buf.length;
-    }
   }
 }

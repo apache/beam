@@ -20,6 +20,7 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.batch;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.utils.ScalaInterop.scalaIterator;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.utils.ScalaInterop.tuple;
 
+import com.google.common.collect.AbstractIterator;
 import java.io.Serializable;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -32,7 +33,6 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.WindowedValueMultiReceiver;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.AbstractIterator;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import scala.Function1;
 import scala.Tuple2;

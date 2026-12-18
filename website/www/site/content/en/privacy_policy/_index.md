@@ -15,15 +15,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-Information about your use of this website is collected using server access logs and a tracking cookie. The collected information consists of the following:
+Information about your use of this website is collected using server access logs and [Matomo](https://matomo.org/), a web analytics tool that the Apache Software Foundation hosts itself. The collected information consists of the following:
 
 1. The IP address from which you access the website;
 1. The type of browser and operating system you use to access our site;
 1. The date and time you access our site;
-1. The pages you visit; and
-1. The addresses of pages from where you followed a link to our site.
+1. The pages you visit;
+1. The addresses of pages from where you followed a link to our site; and
+1. The links you follow from our site to other sites.
 
-Part of this information is gathered using a tracking cookie set by the [Google Analytics](https://www.google.com/analytics/) service and handled by Google as described in [their privacy policy](https://policies.google.com/privacy). See your browser documentation for instructions on how to disable the cookie if you prefer not to share this data with Google.
+Matomo doesn't use cookies, removes the last two bytes of your IP address before storing it, and respects your browser's Do Not Track setting. Anyone can view the collected data at [analytics.apache.org](https://analytics.apache.org/). See the [ASF Privacy Policy](https://privacy.apache.org/policies/privacy-policy-public.html) for details.
 
 Apache Beam Playground website may temporarily store and process data submitted by users through the Playground website.
 
