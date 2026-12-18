@@ -95,7 +95,7 @@ If your pipeline uses packages that are not available publicly (e.g. packages th
 
 If your pipeline relies on one or more individual Python files or non-Python data files that do not need to be packaged as a full Python package, you can stage them individually to the remote workers.
 
-To stage individual files, run your pipeline with the `--files_to_stage` (or `--file_to_stage`) pipeline option. This option accepts a list of local file paths:
+To stage individual files, run your pipeline with the `--files_to_stage` (or `--file_to_stage`) pipeline option:
 
         --files_to_stage="/path/to/my_module.py,/path/to/data_config.json"
 
