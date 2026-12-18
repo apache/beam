@@ -1235,6 +1235,18 @@ class WriteFilesTest(_TestCaseWithTempDirCleanUp):
         namer(IntervalWindow(0, 100), None, 1, 5, None, None),
         '/path/to/file'
         '-1970-01-01T00:00:00-1970-01-01T00:01:40-00001-of-00005.txt')
+    # FixedWindows(60) assigns this window to elements that have the timestamp
+    # of the end of the global window. datetime does not support its year.
+    self.assertEqual(
+        namer(
+            IntervalWindow(9223371950400, 9223371950460),
+            None,
+            1,
+            5,
+            None,
+            None),
+        '/path/to/file'
+        '-294247-01-09T04:00:00-294247-01-09T04:01:00-00001-of-00005.txt')
 
 
 if __name__ == '__main__':

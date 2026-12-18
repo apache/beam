@@ -48,16 +48,29 @@ import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
 import org.apache.beam.sdk.schemas.logicaltypes.OneOfType.Value;
+import org.apache.beam.sdk.testing.NeedsRunner;
+import org.apache.beam.sdk.testing.PAssert;
+import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.joda.time.Chronology;
 import org.joda.time.DateTimeFieldType;
 import org.joda.time.DateTimeZone;
 import org.joda.time.ReadableInstant;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /** Unit tests for logical types. */
 public class LogicalTypesTest {
+  /** ISO WKB for POINT (1 2), little-endian. */
+  private static final byte[] POINT = {
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, -16, 63, 0, 0, 0, 0, 0, 0, 0, 64
+  };
+
+  @Rule public final transient TestPipeline pipeline = TestPipeline.create();
+
   @Test
   public void testEnumeration() {
     Map<String, Integer> enumMap = ImmutableMap.of("FIRST", 1, "SECOND", 2);
@@ -569,6 +582,63 @@ public class LogicalTypesTest {
     assertEquals("", dateTime.getArgument());
     LocalDateTime nanos = LocalDateTime.of(2020, 8, 13, 14, 14, 14, 123_456_789);
     assertEquals(nanos, dateTime.toInputType(dateTime.toBaseType(nanos)));
+  }
+
+  @Test
+  public void testGeometryAndGeography() {
+    assertEquals(FieldType.BYTES, Geometry.of().getBaseType());
+    assertEquals(FieldType.BYTES, Geography.of().getBaseType());
+    assertEquals(
+        FieldType.logicalType(Geometry.of("OGC:CRS84")), FieldType.logicalType(Geometry.of()));
+    assertEquals(
+        FieldType.logicalType(Geography.of("OGC:CRS84")), FieldType.logicalType(Geography.of()));
+
+    // the CRS is kept as given
+    assertEquals("ogc:crs84", Geometry.of("ogc:crs84").getCrs());
+    assertNotEquals(
+        FieldType.logicalType(Geometry.of()), FieldType.logicalType(Geometry.of("ogc:crs84")));
+    assertThrows(IllegalArgumentException.class, () -> Geometry.of(""));
+    assertThrows(IllegalArgumentException.class, () -> Geography.of(""));
+    assertThrows(IllegalArgumentException.class, () -> Geography.of("OGC:CRS84", null));
+    assertEquals("a,b", Geography.of("a,b").getCrs());
+
+    // a geography's edge algorithm is part of its type, and spherical by default
+    assertEquals(Geography.EdgeAlgorithm.SPHERICAL, Geography.of().getAlgorithm());
+    assertEquals(
+        FieldType.logicalType(Geography.of()),
+        FieldType.logicalType(Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.SPHERICAL)));
+    assertNotEquals(
+        FieldType.logicalType(Geography.of()),
+        FieldType.logicalType(Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY)));
+
+    // other SDKs send these types without a Java payload
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("shape", Geometry.of())
+            .addLogicalTypeField("place", Geography.of())
+            .addLogicalTypeField("route", Geography.of("EPSG:4326", Geography.EdgeAlgorithm.KARNEY))
+            .build();
+    Schema decoded =
+        SchemaTranslation.schemaFromProto(SchemaTranslation.schemaToProto(schema, false));
+    assertEquals(Geometry.class, decoded.getField("shape").getType().getLogicalType().getClass());
+    assertEquals(Geography.class, decoded.getField("place").getType().getLogicalType().getClass());
+    assertEquals(schema.getField("route").getType(), decoded.getField("route").getType());
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testGeometryAndGeographyRows() {
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("geometry", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("geography", Geography.of())
+            .build();
+    Row row = Row.withSchema(schema).addValues(POINT, POINT).build();
+    Row copy = Row.withSchema(schema).addValues(POINT.clone(), POINT.clone()).build();
+    assertEquals(row.hashCode(), copy.hashCode());
+
+    PAssert.that(pipeline.apply(Create.of(row).withRowSchema(schema))).containsInAnyOrder(row);
+    pipeline.run();
   }
 
   @Test

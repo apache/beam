@@ -201,7 +201,9 @@ Equality deletes are not allowed in v4, and the sink will later be updated to ac
 Start with the **[Iceberg CDC quickstart](/documentation/io/built-in/iceberg-cdc/)**. Before you go
 to production, read its
 [production notes](/documentation/io/built-in/iceberg-cdc/#what-to-know-before-production). For
-the design details, see the [design doc](https://s.apache.org/beam-iceberg-cdc-sink).
+the design details, see the [design doc](https://s.apache.org/beam-iceberg-cdc-sink). To see the
+sink and Beam's CDC source working together, read
+[Stream changes between Iceberg tables with Apache Beam](/blog/iceberg-cdc-sql/).
 
 We'd love to hear how you use this feature. Tell us on the
 [user mailing list](/community/contact-us/) or open an issue on
