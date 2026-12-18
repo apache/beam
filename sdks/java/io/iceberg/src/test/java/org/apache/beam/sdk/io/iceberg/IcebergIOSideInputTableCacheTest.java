@@ -182,8 +182,8 @@ public class IcebergIOSideInputTableCacheTest implements Serializable {
 
     warehouse.createTable(tableId, TestFixtures.SCHEMA);
 
-    // The warehouse is only found if the placeholder is resolved, both by the table metadata
-    // driver and by the writers, which create the FileIO from the side input table spec.
+    // The warehouse is only found if the placeholder is resolved by the table metadata driver
+    // and the committer; writers use the resolved table location from the side-input spec.
     IcebergCatalogConfig secretCatalogConfig =
         IcebergCatalogConfig.builder()
             .setCatalogName("secret_catalog")
