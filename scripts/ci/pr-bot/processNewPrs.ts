@@ -35,7 +35,7 @@ const {
 import { CheckStatus } from "./shared/checks";
 
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
-  /^\s*[-*+]\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
+  /^ {0,3}[-*+]\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
 
 const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const AUTOMATED_REVIEW_FALLBACK_GRACE_MS = 2 * 60 * 60 * 1000;
@@ -67,19 +67,15 @@ function stripFencesAndBlockHtmlComments(markdown: string): string {
 
   for (const line of lines) {
     if (inBlockHtmlComment) {
-      const closeIdx = line.indexOf("-->");
-      if (closeIdx !== -1) {
+      if (line.includes("-->")) {
         inBlockHtmlComment = false;
-        const remainder = line.slice(closeIdx + 3);
-        if (remainder.trim() !== "") {
-          out.push(remainder);
-        }
+        out.push("");
       }
       continue;
     }
 
     if (inFenceChar) {
-      const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if (
         closeMatch &&
         closeMatch[1][0] === inFenceChar &&
@@ -87,27 +83,22 @@ function stripFencesAndBlockHtmlComments(markdown: string): string {
       ) {
         inFenceChar = "";
         inFenceLen = 0;
+        out.push("");
       }
       continue;
     }
 
-    // CommonMark §4.6 HTML block type 2: line starting with `<!--` hides until `-->` or EOF.
-    const commentStartMatch = line.match(/^[ \t]*<!--/);
-    if (commentStartMatch) {
-      const afterStart = line.slice(commentStartMatch[0].length);
-      const closeIdx = afterStart.indexOf("-->");
-      if (closeIdx === -1) {
+    // CommonMark §4.6 HTML block type 2: line starting with `<!--` hides the
+    // entire line (and subsequent lines until a line containing `-->` or EOF).
+    if (/^ {0,3}<!--/.test(line)) {
+      if (line.lastIndexOf("<!--") > line.lastIndexOf("-->")) {
         inBlockHtmlComment = true;
-      } else {
-        const remainder = afterStart.slice(closeIdx + 3);
-        if (remainder.trim() !== "") {
-          out.push(remainder);
-        }
       }
+      out.push("");
       continue;
     }
 
-    const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if (openMatch) {
       const fence = openMatch[1];
       const info = openMatch[2];
@@ -115,6 +106,7 @@ function stripFencesAndBlockHtmlComments(markdown: string): string {
       if (fence[0] !== "`" || !info.includes("`")) {
         inFenceChar = fence[0];
         inFenceLen = fence.length;
+        out.push("");
         continue;
       }
     }
@@ -125,34 +117,64 @@ function stripFencesAndBlockHtmlComments(markdown: string): string {
   return out.join("\n");
 }
 
-function stripInlineCodeSpans(markdown: string): string {
-  // CommonMark §6.1 inline code-span scanner:
-  // - spans cannot cross blank lines (paragraphs are scanned independently)
-  // - backslash-escaped backticks outside spans are literal
-  // - an opening run of N backticks closes only on a run of exact length N
-  // - unclosed runs remain literal text
-  const paragraphs = markdown.split(/\r?\n[ \t]*\r?\n/);
-  const strippedParagraphs = paragraphs.map((para) => {
+function stripInlineCodeAndComments(markdown: string): string {
+  // Split into CommonMark inline-scannable segments separated by blank lines or
+  // block-interrupting lines (ATX headings and unordered list items) so an
+  // unclosed backtick in one block cannot pair across a heading or list item.
+  const lines = markdown.split(/\r?\n/);
+  const segments: string[][] = [];
+  let current: string[] = [];
+  const flush = () => {
+    if (current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+  };
+  for (const line of lines) {
+    if (/^[ \t]*$/.test(line)) {
+      flush();
+      segments.push([""]);
+      continue;
+    }
+    if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t])/.test(line)) {
+      flush();
+    }
+    current.push(line);
+  }
+  flush();
+
+  const stripSegment = (seg: string): string => {
     let out = "";
     let i = 0;
-    while (i < para.length) {
-      if (para[i] === "\\" && i + 1 < para.length && para[i + 1] === "`") {
-        out += "\\`";
+    while (i < seg.length) {
+      if (
+        seg[i] === "\\" &&
+        i + 1 < seg.length &&
+        (seg[i + 1] === "\\" || seg[i + 1] === "`")
+      ) {
+        out += seg.slice(i, i + 2);
         i += 2;
         continue;
       }
-      if (para[i] === "`") {
+      if (seg.startsWith("<!--", i)) {
+        const closeIdx = seg.indexOf("-->", i + 4);
+        if (closeIdx !== -1) {
+          i = closeIdx + 3;
+          continue;
+        }
+      }
+      if (seg[i] === "`") {
         let openEnd = i;
-        while (openEnd < para.length && para[openEnd] === "`") {
+        while (openEnd < seg.length && seg[openEnd] === "`") {
           openEnd++;
         }
         const tickLen = openEnd - i;
         let j = openEnd;
         let closeStart = -1;
-        while (j < para.length) {
-          if (para[j] === "`") {
+        while (j < seg.length) {
+          if (seg[j] === "`") {
             let runEnd = j;
-            while (runEnd < para.length && para[runEnd] === "`") {
+            while (runEnd < seg.length && seg[runEnd] === "`") {
               runEnd++;
             }
             if (runEnd - j === tickLen) {
@@ -169,23 +191,23 @@ function stripInlineCodeSpans(markdown: string): string {
           out += " ";
           i = j;
         } else {
-          out += para.slice(i, openEnd);
+          out += seg.slice(i, openEnd);
           i = openEnd;
         }
         continue;
       }
-      out += para[i];
+      out += seg[i];
       i++;
     }
     return out;
-  });
-  return strippedParagraphs.join("\n\n");
+  };
+
+  return segments.map((segLines) => stripSegment(segLines.join("\n"))).join("\n");
 }
 
 export function hasAuthorReviewAttestation(body?: string): boolean {
   const withoutBlocks = stripFencesAndBlockHtmlComments(body || "");
-  const withoutInlineCode = stripInlineCodeSpans(withoutBlocks);
-  const sanitized = withoutInlineCode.replace(/<!--[\s\S]*?-->/g, "");
+  const sanitized = stripInlineCodeAndComments(withoutBlocks);
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(sanitized);
 }
 
