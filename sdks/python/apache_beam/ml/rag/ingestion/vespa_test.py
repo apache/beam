@@ -305,6 +305,14 @@ class TestVespaConverter(unittest.TestCase):
       self._convert(
           _item(sparse=([3, 3], [0.5, 1.5])), sparse_embedding_field="sparse")
 
+  def test_non_finite_embedding_values_raise(self):
+    for value in (float("nan"), float("inf"), float("-inf")):
+      for item in (_item(dense=[1.0, value]),
+                   _item(sparse=([1, 2], [1.0, value]))):
+        with self.subTest(value=value, embedding=item.embedding):
+          with self.assertRaisesRegex(ValueError, "NaN or infinity"):
+            self._convert(item, sparse_embedding_field="sparse")
+
   def test_int_id_stringified(self):
     item = _item(dense=[1.0])
     item.id = 42

@@ -29,6 +29,7 @@ deployed; this module only feeds documents.
 """
 
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -242,9 +243,11 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
         if len(item.dense_embedding) == 0:
           raise ValueError(
               f"Dense embedding of item {doc_id} must not be empty")
-        fields[self.dense_embedding_field] = [
-            float(v) for v in item.dense_embedding
-        ]
+        dense = [float(v) for v in item.dense_embedding]
+        if not all(map(math.isfinite, dense)):
+          raise ValueError(
+              f"Dense embedding of item {doc_id} contains NaN or infinity")
+        fields[self.dense_embedding_field] = dense
         wrote_embedding = True
       if self.sparse_embedding_field and item.sparse_embedding is not None:
         indices, values = item.sparse_embedding
@@ -256,6 +259,9 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
         if len(sparse) != len(indices):
           raise ValueError(
               f"Sparse embedding of item {doc_id} contains duplicate indices")
+        if not all(map(math.isfinite, sparse.values())):
+          raise ValueError(
+              f"Sparse embedding of item {doc_id} contains NaN or infinity")
         fields[self.sparse_embedding_field] = sparse
         wrote_embedding = True
       if not wrote_embedding:
