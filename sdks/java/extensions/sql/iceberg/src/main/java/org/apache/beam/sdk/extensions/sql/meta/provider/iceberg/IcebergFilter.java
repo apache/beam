@@ -174,7 +174,8 @@ public class IcebergFilter implements BeamSqlTableFilter {
     List<RexNode> operands = searchCall.getOperands();
     if (operands.size() != 2
         || !(operands.get(0) instanceof RexInputRef)
-        || !(operands.get(1) instanceof RexLiteral)) {
+        || !(operands.get(1) instanceof RexLiteral)
+        || ((RexLiteral) operands.get(1)).getTypeName() != SqlTypeName.SARG) {
       return Pair.of(false, 0);
     }
     Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);

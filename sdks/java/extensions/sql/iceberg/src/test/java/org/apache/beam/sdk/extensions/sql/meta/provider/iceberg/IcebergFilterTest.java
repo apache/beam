@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.extensions.sql.TableUtils;
 import org.apache.beam.sdk.extensions.sql.impl.BeamSqlEnv;
@@ -47,11 +48,18 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.ImmutableRangeSet;
 import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.Range;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataType;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexBuilder;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexCall;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexProgram;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexSimplify;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUnknownAs;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUtil;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
@@ -409,6 +417,15 @@ public class IcebergFilterTest {
         new IcebergFilter(Collections.singletonList(nestedOrUnderIsNull))
             .getNotSupported()
             .isEmpty());
+
+    // 9. Malformed SEARCH with non-Sarg literal operand -> unsupported (no AssertionError).
+    RexNode nonSargLiteral =
+        rexBuilder.makeCall(
+            typeFactory.createSqlType(SqlTypeName.BOOLEAN),
+            SqlStdOperatorTable.SEARCH,
+            ImmutableList.of(nameRef, rexBuilder.makeLiteral(true)));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(nonSargLiteral)).getNotSupported().isEmpty());
   }
 
   @Test
@@ -434,8 +451,17 @@ public class IcebergFilterTest {
         nullableEnv.parseQuery(
             "select * from TEST_NULLABLE where name in ('a', 'b') or name is null");
     assertThat(beamRelNode, instanceOf(BeamCalcRel.class));
-    IcebergFilter filter =
-        new IcebergFilter(((BeamCalcRel) beamRelNode).getProgram().split().right);
+    BeamCalcRel calcRel = (BeamCalcRel) beamRelNode;
+    RexBuilder rexBuilder = calcRel.getCluster().getRexBuilder();
+    RexSimplify simplify = new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, RexUtil.EXECUTOR);
+    RexProgram normalized = calcRel.getProgram().normalize(rexBuilder, simplify);
+    List<RexNode> predicates = normalized.split().right;
+    assertTrue(
+        "Expected Calcite RexSimplify to fold OR(IN, IS NULL) into SqlKind.SEARCH with nullAs == RexUnknownAs.TRUE, got: "
+            + predicates,
+        predicates.stream().anyMatch(IcebergFilterTest::containsNullableSearchNode));
+
+    IcebergFilter filter = new IcebergFilter(predicates);
     assertTrue(filter.getNotSupported().isEmpty());
 
     Map<String, Object> readConfig = new HashMap<>();
@@ -446,8 +472,25 @@ public class IcebergFilterTest {
         FilterUtils.convert(expr, IcebergUtils.beamSchemaToIcebergSchema(nullableSchema));
     assertThat(converted.op(), equalTo(Expression.Operation.OR));
     assertThat(converted.toString().toLowerCase(), containsString("is_null(ref(name=\"name\"))"));
-    assertThat(converted.toString(), containsString("\"a\""));
-    assertThat(converted.toString(), containsString("\"b\""));
+    assertThat(
+        converted.toString().toLowerCase(), containsString("ref(name=\"name\") in (\"a\", \"b\")"));
+  }
+
+  private static boolean containsNullableSearchNode(RexNode node) {
+    if (!(node instanceof RexCall)) {
+      return false;
+    }
+    RexCall call = (RexCall) node;
+    if (call.getKind() == SqlKind.SEARCH
+        && call.getOperands().size() == 2
+        && call.getOperands().get(1) instanceof RexLiteral
+        && ((RexLiteral) call.getOperands().get(1)).getTypeName() == SqlTypeName.SARG) {
+      Sarg<?> sarg = ((RexLiteral) call.getOperands().get(1)).getValueAs(Sarg.class);
+      if (sarg != null && sarg.nullAs == RexUnknownAs.TRUE) {
+        return true;
+      }
+    }
+    return call.getOperands().stream().anyMatch(IcebergFilterTest::containsNullableSearchNode);
   }
 
   private static Table getTable(String name, PushDownOptions options) {
