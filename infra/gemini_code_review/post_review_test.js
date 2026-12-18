@@ -46,24 +46,31 @@ function withTempWorkspace(files, fn) {
   }
 }
 
-function makeHarness({ removeNotFound = false } = {}) {
+function makeHarness({ removeNotFound = false, removeError = null } = {}) {
   const reviews = [];
   const addedLabels = [];
   const removedLabels = [];
+  const calls = [];
   const logs = [];
   const warnings = [];
   const github = {
     rest: {
       pulls: {
         createReview: async (payload) => {
+          calls.push('createReview');
           reviews.push(payload);
         },
       },
       issues: {
         addLabels: async ({ issue_number, labels }) => {
+          calls.push(`addLabels:${labels.join(',')}`);
           addedLabels.push({ issue_number, labels });
         },
         removeLabel: async ({ issue_number, name }) => {
+          calls.push(`removeLabel:${name}`);
+          if (removeError) {
+            throw removeError;
+          }
           if (removeNotFound) {
             const err = new Error('Not Found');
             err.status = 404;
@@ -79,7 +86,17 @@ function makeHarness({ removeNotFound = false } = {}) {
     warning: (m) => warnings.push(m),
   };
   const context = { repo: { owner: 'apache', repo: 'beam' } };
-  return { github, core, context, reviews, addedLabels, removedLabels, logs, warnings };
+  return {
+    github,
+    core,
+    context,
+    reviews,
+    addedLabels,
+    removedLabels,
+    calls,
+    logs,
+    warnings,
+  };
 }
 
 test('postReview: posts COMMENT summary and applies ready-for-human when 0 findings', async () => {
@@ -201,9 +218,51 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
         assert.deepEqual(h.removedLabels, [
           { issue_number: 103, name: 'ready-for-human' },
         ]);
+        assert.deepEqual(h.calls, [
+          'createReview',
+          'removeLabel:ready-for-human',
+          'addLabels:reviewed-by-gemini',
+        ]);
       }
     );
   }
+
+  // Non-404 error when removing ready-for-human must fail closed and reject
+  // before adding reviewed-by-gemini.
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Found a blocking issue.',
+        comments: [
+          {
+            path: 'foo.py',
+            line: 12,
+            side: 'RIGHT',
+            severity: '🟠 High',
+            body: 'Blocking bug.',
+          },
+        ],
+      }),
+      'pr_context/head_sha.txt': 'cccccccccccccccccccccccccccccccccccccccc',
+      'pr_context/valid_lines.json': JSON.stringify({
+        'foo.py': { left: [], right: [[1, 20]] },
+      }),
+    },
+    async () => {
+      const err500 = Object.assign(new Error('Server Error'), { status: 500 });
+      const h = makeHarness({ removeError: err500 });
+      await assert.rejects(
+        postReview({
+          github: h.github,
+          context: h.context,
+          core: h.core,
+          env: { PR_NUMBER: '108', DRY_RUN: 'false' },
+        }),
+        /Server Error/
+      );
+      assert.deepEqual(h.addedLabels, []);
+    }
+  );
 });
 
 test('postReview: detects blocking severity prefix embedded in item.body when item.severity is omitted', async () => {

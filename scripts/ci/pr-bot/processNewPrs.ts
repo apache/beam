@@ -58,13 +58,50 @@ export interface ProcessPullDeps {
   nowMs?: number;
 }
 
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = [];
+  let inFenceChar = "";
+  let inFenceLen = 0;
+  for (const line of lines) {
+    if (!inFenceChar) {
+      const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+      if (openMatch) {
+        const fence = openMatch[1];
+        const info = openMatch[2];
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (fence[0] !== "`" || !info.includes("`")) {
+          inFenceChar = fence[0];
+          inFenceLen = fence.length;
+          continue;
+        }
+      }
+      out.push(line);
+    } else {
+      const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === inFenceChar &&
+        closeMatch[1].length >= inFenceLen
+      ) {
+        inFenceChar = "";
+        inFenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function stripInlineCodeSpans(markdown: string): string {
+  // Replace inline backtick code spans (e.g. `<!--` or `` `foo` ``) so
+  // literal HTML comment markers inside code spans do not swallow prose.
+  return markdown.replace(/(`+)([\s\S]*?)\1/g, " ");
+}
+
 export function hasAuthorReviewAttestation(body?: string): boolean {
-  const sanitized = (body || "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(
-      /(^|\r?\n)[ \t]*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*?\r?\n[ \t]*\2[ \t]*(?=\r?\n|$)/g,
-      "\n"
-    );
+  const withoutFences = stripFencedCodeBlocks(body || "");
+  const withoutInlineCode = stripInlineCodeSpans(withoutFences);
+  const sanitized = withoutInlineCode.replace(/<!--[\s\S]*?-->/g, "");
   return AUTHOR_ATTESTATION_CHECKED_REGEX.test(sanitized);
 }
 
@@ -363,12 +400,12 @@ export async function processPull(
         prState.committerAssigned = true;
 
         // Set next action to committer
-        await github.addPrComment(
+        await addPrComment(
           pull.number,
           commentStrings.assignCommitter(chosenCommitter)
         );
-        await github.requestPrReviewers(pull.number, [chosenCommitter]);
-        await github.nextActionReviewers(pull.number, pull.labels);
+        await requestPrReviewers(pull.number, [chosenCommitter]);
+        await nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
 
         // Persist state
@@ -434,30 +471,51 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
     );
+    if (!prState.firstAwaitingAutomatedReviewAt) {
+      prState.firstAwaitingAutomatedReviewAt = nowMs;
+      stateDirty = true;
+    }
     const hasReviewedByGemini = github.hasLabel(pull, REVIEWED_BY_GEMINI_LABEL);
-    const createdAtMs = Date.parse(pull.created_at || "");
-    const pastFallbackGrace =
-      Number.isFinite(createdAtMs) &&
-      nowMs - createdAtMs >= AUTOMATED_REVIEW_FALLBACK_GRACE_MS;
-    if (
-      (hasReviewedByGemini || pastFallbackGrace) &&
-      (!prState.lastAutomatedReviewCommentAt ||
+    if (hasReviewedByGemini) {
+      if (
+        !prState.lastAutomatedReviewCommentAt ||
         nowMs - prState.lastAutomatedReviewCommentAt >=
+          GATE_REMINDER_INTERVAL_MS
+      ) {
+        await addPrComment(
+          pull.number,
+          commentStrings.awaitingAutomatedReview(true)
+        );
+        prState.lastAutomatedReviewCommentAt = nowMs;
+        stateDirty = true;
+      }
+    } else if (
+      nowMs - prState.firstAwaitingAutomatedReviewAt >=
+        AUTOMATED_REVIEW_FALLBACK_GRACE_MS &&
+      (!prState.lastAutomatedReviewFallbackCommentAt ||
+        nowMs - prState.lastAutomatedReviewFallbackCommentAt >=
           GATE_REMINDER_INTERVAL_MS)
     ) {
       await addPrComment(
         pull.number,
-        commentStrings.awaitingAutomatedReview(hasReviewedByGemini)
+        commentStrings.awaitingAutomatedReview(false)
       );
-      prState.lastAutomatedReviewCommentAt = nowMs;
-      await stateClient.writePrState(pull.number, prState);
-    } else if (stateDirty) {
+      prState.lastAutomatedReviewFallbackCommentAt = nowMs;
+      stateDirty = true;
+    }
+    if (stateDirty) {
       await stateClient.writePrState(pull.number, prState);
     }
     return;
   }
-  if (prState.lastAutomatedReviewCommentAt) {
+  if (
+    prState.lastAutomatedReviewCommentAt ||
+    prState.firstAwaitingAutomatedReviewAt ||
+    prState.lastAutomatedReviewFallbackCommentAt
+  ) {
     prState.lastAutomatedReviewCommentAt = 0;
+    prState.firstAwaitingAutomatedReviewAt = 0;
+    prState.lastAutomatedReviewFallbackCommentAt = 0;
     stateDirty = true;
   }
 
