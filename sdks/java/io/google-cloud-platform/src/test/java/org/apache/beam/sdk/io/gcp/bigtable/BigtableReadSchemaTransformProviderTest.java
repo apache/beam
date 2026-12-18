@@ -111,6 +111,7 @@ public class BigtableReadSchemaTransformProviderTest {
 
   @AfterClass
   public static void tearDownEmulator() {
+    BigtableServiceFactory.closeAll();
     if (dataClient != null) {
       dataClient.close();
     }
@@ -176,8 +177,9 @@ public class BigtableReadSchemaTransformProviderTest {
     assertEquals(Schema.TypeName.ROW, elementType.getTypeName());
     Schema keyRangeSchema = elementType.getRowSchema();
     assertNotNull(keyRangeSchema);
-    assertTrue(keyRangeSchema.hasField("start_key"));
-    assertTrue(keyRangeSchema.hasField("end_key"));
+    assertEquals(2, keyRangeSchema.getFieldCount());
+    assertEquals("start_key", keyRangeSchema.getField(0).getName());
+    assertEquals("end_key", keyRangeSchema.getField(1).getName());
     assertTrue(keyRangeSchema.getField("start_key").getType().getNullable());
     assertTrue(keyRangeSchema.getField("end_key").getType().getNullable());
   }

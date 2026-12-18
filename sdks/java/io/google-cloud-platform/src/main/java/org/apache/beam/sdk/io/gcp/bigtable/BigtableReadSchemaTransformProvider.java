@@ -44,6 +44,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldDescription;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldName;
+import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
@@ -125,20 +126,22 @@ public class BigtableReadSchemaTransformProvider
     /**
      * Represents a half-open key range {@code [start_key, end_key)} for Bigtable reads.
      *
-     * <p>Explicit {@link SchemaFieldName} annotations are required because {@link
-     * Schema#toSnakeCase()} and {@link Row#toCamelCase()} do not recurse into {@code ARRAY<ROW>}
-     * elements.
+     * <p>Explicit {@link SchemaFieldName} and {@link SchemaFieldNumber} annotations are required
+     * because {@link Schema#toSnakeCase()}, {@link Row#toCamelCase()}, and {@link Schema#sorted()}
+     * do not recurse into {@code ARRAY<ROW>} elements.
      */
     @DefaultSchema(AutoValueSchema.class)
     @AutoValue
     public abstract static class KeyRange implements Serializable {
       @SchemaFieldName("start_key")
+      @SchemaFieldNumber("0")
       @SchemaFieldDescription(
           "Inclusive start key (UTF-8 string) of the range. If omitted or empty, starts from the"
               + " beginning of the table.")
       public abstract @Nullable String getStartKey();
 
       @SchemaFieldName("end_key")
+      @SchemaFieldNumber("1")
       @SchemaFieldDescription(
           "Exclusive end key (UTF-8 string) of the range. If omitted or empty, reads through the"
               + " end of the table.")
