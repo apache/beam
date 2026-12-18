@@ -1,0 +1,386 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Conversion between the [`FieldValue`] of a [`TypedValue`] and its proto form.
+
+use std::sync::Arc;
+
+use beam_model::pipeline as proto;
+use proto::atomic_type_value::Value as Atomic;
+use proto::field_value::FieldValue as Proto;
+
+use super::error::SchemaError;
+use super::row::{FieldValue, Row};
+use super::types::{AtomicType, FieldType, TypeInfo, TypedValue};
+
+// Manual PartialEq treats top-level None and an empty proto::FieldValue as equal null values
+// while keeping the original proto value intact for round-trips.
+impl PartialEq for TypedValue {
+    fn eq(&self, other: &Self) -> bool {
+        let is_null =
+            |v: &Option<proto::FieldValue>| v.as_ref().is_none_or(|fv| fv.field_value.is_none());
+        self.field_type == other.field_type
+            && ((is_null(&self.value) && is_null(&other.value)) || self.value == other.value)
+    }
+}
+
+impl TypedValue {
+    /// Creates a typed value by encoding `value` into proto form for `field_type`.
+    ///
+    /// For a logical type, pass the value of its representation type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` does not match `field_type`, including inside nested arrays,
+    /// maps, and rows.
+    pub fn new(field_type: FieldType, value: Option<FieldValue>) -> Result<Self, SchemaError> {
+        let proto_value = match value {
+            Some(v) => Some(value_to_proto(&field_type, v)?),
+            None if field_type.nullable => None,
+            None => {
+                return Err(SchemaError::UnexpectedNull {
+                    expected: field_type.to_string(),
+                });
+            }
+        };
+        Ok(Self {
+            field_type,
+            value: proto_value,
+        })
+    }
+
+    /// Decodes the stored proto value as a [`FieldValue`], or `None` if null.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored proto value does not match `field_type` or overflows its
+    /// target numeric type.
+    pub fn value(&self) -> Result<Option<FieldValue>, SchemaError> {
+        value_from_proto(
+            &self.field_type,
+            self.value.as_ref().unwrap_or(&proto::FieldValue::default()),
+        )
+    }
+}
+
+/// Converts a nullable value of `field_type`. An empty proto value is null.
+fn nullable_value_to_proto(
+    field_type: &FieldType,
+    value: Option<FieldValue>,
+) -> Result<proto::FieldValue, SchemaError> {
+    match value {
+        Some(value) => value_to_proto(field_type, value),
+        None if field_type.nullable => Ok(proto::FieldValue::default()),
+        None => Err(SchemaError::UnexpectedNull {
+            expected: field_type.to_string(),
+        }),
+    }
+}
+
+fn mismatch(field_type: &FieldType, actual: &str) -> SchemaError {
+    SchemaError::ValueTypeMismatch {
+        expected: field_type.to_string(),
+        actual: actual.to_string(),
+    }
+}
+
+fn atomic_value_type_name(value: &Atomic) -> &'static str {
+    match value {
+        Atomic::Byte(_) => "BYTE",
+        Atomic::Int16(_) => "INT16",
+        Atomic::Int32(_) => "INT32",
+        Atomic::Int64(_) => "INT64",
+        Atomic::Float(_) => "FLOAT",
+        Atomic::Double(_) => "DOUBLE",
+        Atomic::String(_) => "STRING",
+        Atomic::Boolean(_) => "BOOLEAN",
+        Atomic::Bytes(_) => "BYTES",
+    }
+}
+
+fn proto_value_type_name(value: &Proto) -> &'static str {
+    match value {
+        Proto::AtomicValue(proto::AtomicTypeValue { value: Some(v) }) => atomic_value_type_name(v),
+        Proto::AtomicValue(proto::AtomicTypeValue { value: None }) => "EMPTY_ATOMIC",
+        Proto::ArrayValue(_) => "ARRAY",
+        Proto::IterableValue(_) => "ITERABLE",
+        Proto::MapValue(_) => "MAP",
+        Proto::RowValue(_) => "ROW",
+        Proto::LogicalTypeValue(_) => "LOGICAL",
+    }
+}
+
+/// The type picks the proto variant where one model variant has two proto variants: arrays
+/// and iterables, and logical type values.
+fn value_to_proto(
+    field_type: &FieldType,
+    value: FieldValue,
+) -> Result<proto::FieldValue, SchemaError> {
+    let elements = |element: &FieldType, items: Vec<Option<FieldValue>>| {
+        items
+            .into_iter()
+            .map(|item| nullable_value_to_proto(element, item))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let field_value = match &field_type.type_info {
+        TypeInfo::Atomic(atomic) => Proto::AtomicValue(proto::AtomicTypeValue {
+            value: Some(
+                atomic_to_proto(*atomic, value).map_err(|v| mismatch(field_type, v.type_name()))?,
+            ),
+        }),
+        TypeInfo::Array(element) => match value {
+            FieldValue::Array(items) => Proto::ArrayValue(proto::ArrayTypeValue {
+                element: elements(element, items)?,
+            }),
+            other => return Err(mismatch(field_type, other.type_name())),
+        },
+        TypeInfo::Iterable(element) => match value {
+            FieldValue::Array(items) => Proto::IterableValue(proto::IterableTypeValue {
+                element: elements(element, items)?,
+            }),
+            other => return Err(mismatch(field_type, other.type_name())),
+        },
+        TypeInfo::Map(key_type, value_type) => match value {
+            FieldValue::Map(entries) => Proto::MapValue(proto::MapTypeValue {
+                entries: entries
+                    .into_iter()
+                    .map(|(key, value)| {
+                        Ok(proto::MapTypeEntry {
+                            key: Some(value_to_proto(key_type, key)?),
+                            value: Some(nullable_value_to_proto(value_type, value)?),
+                        })
+                    })
+                    .collect::<Result<_, SchemaError>>()?,
+            }),
+            other => return Err(mismatch(field_type, other.type_name())),
+        },
+        TypeInfo::Row(schema) => match value {
+            FieldValue::Row(row) if Arc::ptr_eq(row.schema(), schema) || row.schema() == schema => {
+                Proto::RowValue(proto::Row {
+                    values: schema
+                        .fields
+                        .iter()
+                        .zip(row.into_values())
+                        .map(|(field, value)| nullable_value_to_proto(&field.field_type, value))
+                        .collect::<Result<_, _>>()?,
+                })
+            }
+            other => return Err(mismatch(field_type, other.type_name())),
+        },
+        TypeInfo::Logical { representation, .. } => {
+            Proto::LogicalTypeValue(Box::new(proto::LogicalTypeValue {
+                value: Some(Box::new(value_to_proto(representation, value)?)),
+            }))
+        }
+    };
+    Ok(proto::FieldValue {
+        field_value: Some(field_value),
+    })
+}
+
+/// Returns `Err(value)` if `value` does not match `atomic`.
+fn atomic_to_proto(atomic: AtomicType, value: FieldValue) -> Result<Atomic, FieldValue> {
+    match atomic {
+        AtomicType::Byte => match value {
+            FieldValue::Byte(v) => Ok(Atomic::Byte(i32::from(v))),
+            other => Err(other),
+        },
+        AtomicType::Int16 => match value {
+            FieldValue::Int16(v) => Ok(Atomic::Int16(i32::from(v))),
+            other => Err(other),
+        },
+        AtomicType::Int32 => match value {
+            FieldValue::Int32(v) => Ok(Atomic::Int32(v)),
+            other => Err(other),
+        },
+        AtomicType::Int64 => match value {
+            FieldValue::Int64(v) => Ok(Atomic::Int64(v)),
+            other => Err(other),
+        },
+        AtomicType::Float => match value {
+            FieldValue::Float(v) => Ok(Atomic::Float(v)),
+            other => Err(other),
+        },
+        AtomicType::Double => match value {
+            FieldValue::Double(v) => Ok(Atomic::Double(v)),
+            other => Err(other),
+        },
+        AtomicType::String => match value {
+            FieldValue::String(v) => Ok(Atomic::String(v)),
+            other => Err(other),
+        },
+        AtomicType::Boolean => match value {
+            FieldValue::Boolean(v) => Ok(Atomic::Boolean(v)),
+            other => Err(other),
+        },
+        AtomicType::Bytes => match value {
+            FieldValue::Bytes(v) => Ok(Atomic::Bytes(v)),
+            other => Err(other),
+        },
+    }
+}
+
+/// Converts a proto value of `field_type`. An empty proto value is null.
+fn value_from_proto(
+    field_type: &FieldType,
+    proto_value: &proto::FieldValue,
+) -> Result<Option<FieldValue>, SchemaError> {
+    let elements = |element: &FieldType, items: &[proto::FieldValue]| {
+        items
+            .iter()
+            .map(|item| value_from_proto(element, item))
+            .collect::<Result<Vec<_>, _>>()
+            .map(FieldValue::Array)
+    };
+    let Some(proto_kind) = &proto_value.field_value else {
+        return field_type
+            .nullable
+            .then_some(None)
+            .ok_or_else(|| SchemaError::UnexpectedNull {
+                expected: field_type.to_string(),
+            });
+    };
+    let decoded = match &field_type.type_info {
+        TypeInfo::Atomic(atomic) => match proto_kind {
+            Proto::AtomicValue(proto::AtomicTypeValue { value: Some(v) }) => {
+                atomic_from_proto(*atomic, v)
+                    .ok_or_else(|| mismatch(field_type, atomic_value_type_name(v)))??
+            }
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Array(element) => match proto_kind {
+            Proto::ArrayValue(array) => elements(element, &array.element)?,
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Iterable(element) => match proto_kind {
+            Proto::IterableValue(iterable) => elements(element, &iterable.element)?,
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Map(key_type, value_type) => match proto_kind {
+            Proto::MapValue(map) => FieldValue::Map(
+                map.entries
+                    .iter()
+                    .map(|entry| {
+                        let key = match entry.key.as_ref() {
+                            Some(key) if key.field_value.is_some() => {
+                                value_from_proto(key_type, key)?.ok_or(SchemaError::NullMapKey)?
+                            }
+                            _ => return Err(SchemaError::NullMapKey),
+                        };
+                        let value = value_from_proto(
+                            value_type,
+                            entry
+                                .value
+                                .as_ref()
+                                .unwrap_or(&proto::FieldValue::default()),
+                        )?;
+                        Ok((key, value))
+                    })
+                    .collect::<Result<_, SchemaError>>()?,
+            ),
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Row(schema) => match proto_kind {
+            Proto::RowValue(row) => {
+                if row.values.len() != schema.fields.len() {
+                    return Err(SchemaError::ValueCountMismatch {
+                        expected: schema.fields.len(),
+                        actual: row.values.len(),
+                    });
+                }
+                let values = schema
+                    .fields
+                    .iter()
+                    .zip(&row.values)
+                    .map(|(field, value)| value_from_proto(&field.field_type, value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                FieldValue::Row(Row::new(Arc::clone(schema), values)?)
+            }
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Logical { representation, .. } => match proto_kind {
+            Proto::LogicalTypeValue(logical) => {
+                let empty = proto::FieldValue::default();
+                let inner = logical.value.as_deref().unwrap_or(&empty);
+                match value_from_proto(representation, inner)? {
+                    Some(value) => value,
+                    None if field_type.nullable => return Ok(None),
+                    None => {
+                        return Err(SchemaError::UnexpectedNull {
+                            expected: field_type.to_string(),
+                        });
+                    }
+                }
+            }
+            other => return Err(mismatch(field_type, proto_value_type_name(other))),
+        },
+    };
+    Ok(Some(decoded))
+}
+
+/// Returns `None` if `value` is not a value of `atomic`, and an error if it is out of range.
+fn atomic_from_proto(
+    atomic: AtomicType,
+    value: &Atomic,
+) -> Option<Result<FieldValue, SchemaError>> {
+    let narrow = |v: i32, convert: fn(i32) -> Option<FieldValue>| {
+        convert(v).ok_or_else(|| SchemaError::ValueOutOfRange {
+            value: v.to_string(),
+            target: atomic.to_string(),
+        })
+    };
+    Some(match atomic {
+        AtomicType::Byte => match value {
+            Atomic::Byte(v) => narrow(*v, |v| i8::try_from(v).ok().map(FieldValue::Byte)),
+            _ => return None,
+        },
+        AtomicType::Int16 => match value {
+            Atomic::Int16(v) => narrow(*v, |v| i16::try_from(v).ok().map(FieldValue::Int16)),
+            _ => return None,
+        },
+        AtomicType::Int32 => match value {
+            Atomic::Int32(v) => Ok(FieldValue::Int32(*v)),
+            _ => return None,
+        },
+        AtomicType::Int64 => match value {
+            Atomic::Int64(v) => Ok(FieldValue::Int64(*v)),
+            _ => return None,
+        },
+        AtomicType::Float => match value {
+            Atomic::Float(v) => Ok(FieldValue::Float(*v)),
+            _ => return None,
+        },
+        AtomicType::Double => match value {
+            Atomic::Double(v) => Ok(FieldValue::Double(*v)),
+            _ => return None,
+        },
+        AtomicType::String => match value {
+            Atomic::String(v) => Ok(FieldValue::String(v.clone())),
+            _ => return None,
+        },
+        AtomicType::Boolean => match value {
+            Atomic::Boolean(v) => Ok(FieldValue::Boolean(*v)),
+            _ => return None,
+        },
+        AtomicType::Bytes => match value {
+            Atomic::Bytes(v) => Ok(FieldValue::Bytes(v.clone())),
+            _ => return None,
+        },
+    })
+}

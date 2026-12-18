@@ -295,7 +295,7 @@ impl Field {
     }
 }
 
-/// Schema that defines the layout and types of a `Row`.
+/// Schema that defines the layout and types of a [`Row`](super::Row).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Schema {
     /// Ordered fields that make up the schema.
@@ -426,7 +426,7 @@ impl SchemaOption {
 
 /// A value together with its schema type: the value of a [`SchemaOption`], or the argument
 /// of a logical type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,
     /// The value in the proto form, so that a value from another SDK round-trips unchanged.
