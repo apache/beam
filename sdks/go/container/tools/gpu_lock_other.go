@@ -17,6 +17,8 @@
 
 package tools
 
+const supportsFileLock = false
+
 func acquireFileLock(lockPath string) (func(), error) {
 	return func() {}, nil
 }

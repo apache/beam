@@ -207,13 +207,17 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	hadExisting := readErr == nil
 	confMatches := hadExisting && bytes.Equal(existing, content)
 	if confMatches {
-		// If libcuda.so.1 is present in libDirs, verify it is already indexed in
-		// /etc/ld.so.cache (handling pre-baked conf files or stale caches).
-		if !dirsContainFile(libDirs, cudaDriverLib) {
-			return
-		}
-		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && ldconfigOutputHasLibrary(string(output), cudaDriverLib) {
-			return
+		// Verify that /etc/ld.so.cache already indexes libraries from libDirs
+		// (handling pre-baked conf files, stale caches, or libcuda.so.1 provided
+		// by another directory such as cuda-compat.conf).
+		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil {
+			if dirsContainFile(libDirs, cudaDriverLib) {
+				if ldconfigOutputHasLibraryInDirs(string(output), cudaDriverLib, libDirs) {
+					return
+				}
+			} else if ldconfigOutputHasDirEntry(string(output), libDirs) {
+				return
+			}
 		}
 	}
 
@@ -311,18 +315,44 @@ func isCudaDriverResolvable(ctx context.Context, cfg gpuEnvConfig, ldLibraryPath
 }
 
 func ldconfigOutputHasLibrary(output, libName string) bool {
+	return ldconfigOutputHasLibraryInDirs(output, libName, nil)
+}
+
+func ldconfigOutputHasLibraryInDirs(output, libName string, dirs []string) bool {
+	allowedDirs := cleanDirSet(dirs)
 	prefix := libName + " "
 	for _, line := range strings.Split(output, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, prefix) {
 			continue
 		}
-		_, target, ok := strings.Cut(trimmed, " => ")
-		if !ok {
+		target := parseLdconfigTarget(trimmed)
+		if target == "" {
 			continue
 		}
-		target = strings.TrimSpace(target)
+		if len(allowedDirs) > 0 {
+			if _, ok := allowedDirs[filepath.Clean(filepath.Dir(target))]; !ok {
+				continue
+			}
+		}
+		if _, err := os.Stat(target); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func ldconfigOutputHasDirEntry(output string, dirs []string) bool {
+	allowedDirs := cleanDirSet(dirs)
+	if len(allowedDirs) == 0 {
+		return false
+	}
+	for _, line := range strings.Split(output, "\n") {
+		target := parseLdconfigTarget(strings.TrimSpace(line))
 		if target == "" {
+			continue
+		}
+		if _, ok := allowedDirs[filepath.Clean(filepath.Dir(target))]; !ok {
 			continue
 		}
 		if _, err := os.Stat(target); err == nil {
@@ -330,6 +360,25 @@ func ldconfigOutputHasLibrary(output, libName string) bool {
 		}
 	}
 	return false
+}
+
+func parseLdconfigTarget(trimmedLine string) string {
+	_, target, ok := strings.Cut(trimmedLine, " => ")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(target)
+}
+
+func cleanDirSet(dirs []string) map[string]struct{} {
+	if len(dirs) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		set[filepath.Clean(d)] = struct{}{}
+	}
+	return set
 }
 
 func logPrintf(ctx context.Context, logger *Logger, format string, args ...any) {

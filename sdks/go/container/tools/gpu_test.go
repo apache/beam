@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -348,8 +349,8 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 	})
 
 	t.Run("unwritable ldSoConfDir skips ldconfig gracefully", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("skipping permission test when running as root")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("skipping directory permission test on Windows or when running as root")
 		}
 		tmp := t.TempDir()
 		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
@@ -393,6 +394,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 	})
 
 	t.Run("lock acquisition failure skips ldconfig gracefully", func(t *testing.T) {
+		if !supportsFileLock {
+			t.Skip("file locking is not supported on this platform")
+		}
 		tmp := t.TempDir()
 		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
 		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
@@ -517,7 +521,91 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("failed ldconfig restores prior conf content", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
+		priorContent := "/previous/nvidia/lib64\n"
+		if err := os.WriteFile(confPath, []byte(priorContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				return []byte("transient error"), errors.New("exit status 1")
+			},
+		}
+
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatalf("expected prior conf file to be preserved: %v", err)
+		}
+		if string(got) != priorContent {
+			t.Errorf("conf content after failed ldconfig = %q, want restored %q", string(got), priorContent)
+		}
+	})
+
+	t.Run("pre-baked conf still refreshes when ldconfig only has libcuda from another dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		compatDir := filepath.Join(tmp, "cuda", "compat")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, compatDir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		compatLib := filepath.Join(compatDir, cudaDriverLib)
+		if err := os.WriteFile(compatLib, []byte("compat-stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf"), []byte(lib64Dir+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		refreshCalls := 0
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					// Cache only has libcuda.so.1 from cuda/compat, not from lib64Dir.
+					return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + compatLib + "\n"), nil
+				}
+				refreshCalls++
+				return nil, nil
+			},
+		}
+
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if refreshCalls != 1 {
+			t.Errorf("expected ldconfig refresh when cached libcuda.so.1 is from an unrelated dir, got %d calls", refreshCalls)
+		}
+	})
+
 	t.Run("concurrent updates are serialized and refresh once", func(t *testing.T) {
+		if !supportsFileLock {
+			t.Skip("file locking is not supported on this platform")
+		}
 		tmp := t.TempDir()
 		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
 		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
@@ -621,14 +709,6 @@ func TestConfigureGPUEnvironment_WarnsWhenGPUAttachedButLibcudaMissing(t *testin
 		t.Fatal(err)
 	}
 
-	danglingDir := filepath.Join(tmp, "dangling")
-	if err := os.MkdirAll(danglingDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), filepath.Join(danglingDir, cudaDriverLib)); err != nil {
-		t.Fatal(err)
-	}
-
 	validOtherLib := filepath.Join(tmp, "libcuda.so.10")
 	if err := os.WriteFile(validOtherLib, []byte("stub"), 0644); err != nil {
 		t.Fatal(err)
@@ -637,6 +717,7 @@ func TestConfigureGPUEnvironment_WarnsWhenGPUAttachedButLibcudaMissing(t *testin
 	cases := []struct {
 		name        string
 		ldPath      string
+		setup       func(t *testing.T) string
 		runLdconfig func(ctx context.Context, args ...string) ([]byte, error)
 	}{
 		{
@@ -654,8 +735,20 @@ func TestConfigureGPUEnvironment_WarnsWhenGPUAttachedButLibcudaMissing(t *testin
 			},
 		},
 		{
-			name:   "dangling symlink in LD_LIBRARY_PATH",
-			ldPath: danglingDir,
+			name: "dangling symlink in LD_LIBRARY_PATH",
+			setup: func(t *testing.T) string {
+				danglingDir := filepath.Join(t.TempDir(), "dangling")
+				if err := os.MkdirAll(danglingDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), filepath.Join(danglingDir, cudaDriverLib)); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlinks not supported without elevated privileges on Windows: %v", err)
+					}
+					t.Fatal(err)
+				}
+				return danglingDir
+			},
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
 				return nil, errors.New("ldconfig not found")
 			},
@@ -678,8 +771,12 @@ func TestConfigureGPUEnvironment_WarnsWhenGPUAttachedButLibcudaMissing(t *testin
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ldPath := tc.ldPath
+			if tc.setup != nil {
+				ldPath = tc.setup(t)
+			}
 			_, getenv, setenv := makeFakeEnv(map[string]string{
-				ldLibraryPathEnv: tc.ldPath,
+				ldLibraryPathEnv: ldPath,
 			})
 			catcher := &logCatcher{}
 			logger := &Logger{client: catcher}
