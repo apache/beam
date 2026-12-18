@@ -188,6 +188,9 @@ class _BigTableWriteFn(beam.DoFn):
     try:
       if self._client is not None:
         self._client.close()
+    except Exception:  # pylint: disable=broad-except
+      _LOGGER.warning(
+          'Failed to close Bigtable client during teardown.', exc_info=True)
     finally:
       self._client = None
       self.table = None

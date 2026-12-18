@@ -330,9 +330,12 @@ class TestWriteBigTable(unittest.TestCase):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
     write_fn.start_bundle()
-    client_factory.return_value.close.side_effect = RuntimeError('close failed')
-    with self.assertRaisesRegex(RuntimeError, 'close failed'):
+    close_error = RuntimeError('close failed')
+    client_factory.return_value.close.side_effect = close_error
+    with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
       write_fn.teardown()
+    self.assertIn('Failed to close Bigtable client', logs.output[0])
+    self.assertIs(logs.records[0].exc_info[1], close_error)
 
     self.assertIsNone(write_fn._client)
     self.assertIsNone(write_fn.table)
