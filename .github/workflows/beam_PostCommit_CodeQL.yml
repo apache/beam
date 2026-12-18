@@ -15,119 +15,37 @@
 
 # Enables code scanning alerts in repo.
 
-name: "CodeQL Advanced"
+name: PostCommit CodeQL
 
 on:
-  push:
-    branches: [ "master" ]
-  pull_request:
-    branches: [ "master" ]
-  workflow_dispatch: 
   schedule:
-    - cron: '25 10 * * 6'
+    - cron: '25 10 * * *'
+  pull_request:
+    paths: ['release/trigger_all_tests.json', '.github/trigger_files/beam_PostCommit_CodeQL.json']
+  workflow_dispatch:
+
+# This allows a subsequently queued workflow run to interrupt previous runs
+concurrency:
+  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login }}'
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  detect-changes:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
-        id: filter
-        with:
-          filters: |
-            actions:
-              - '.github/**'
-            go:
-              - '**/*.go'
-              - '**/go.mod'
-              - '**/go.sum'
-            java-kotlin:
-              - '**/*.java'
-              - '**/*.kt'
-              - '**/*.gradle'
-              - '**/*.gradle.kts'
-              - '**/gradle.properties'
-              - '**/gradlew'
-              - '**/gradlew.bat'
-            javascript-typescript:
-              - '**/*.js'
-              - '**/*.ts'
-              - '**/package.json'
-              - '**/package-lock.json'
-              - '**/tsconfig.json'
-            python:
-              - '**/*.py'
-              - '**/*.pyx'
-              - '**/setup.py'
-              - '**/setup.cfg'
-              - '**/pyproject.toml'
-              - '**/*requirements.txt'
-            rust:
-              - '**/*.rs'
-
-      - name: Generate Matrix
-        id: set-matrix
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          FILTER_ACTIONS: ${{ steps.filter.outputs.actions }}
-          FILTER_GO: ${{ steps.filter.outputs.go }}
-          FILTER_JAVA_KOTLIN: ${{ steps.filter.outputs['java-kotlin'] }}
-          FILTER_JAVASCRIPT_TYPESCRIPT: ${{ steps.filter.outputs['javascript-typescript'] }}
-          FILTER_PYTHON: ${{ steps.filter.outputs.python }}
-          FILTER_RUST: ${{ steps.filter.outputs.rust }}
-        run: |
-          # Full matrix of all CodeQL supported languages and their build modes in Apache Beam.
-          ALL_MATRIX='[
-            {"language": "actions", "build-mode": "none"},
-            {"language": "go", "build-mode": "manual"},
-            {"language": "java-kotlin", "build-mode": "none"},
-            {"language": "javascript-typescript", "build-mode": "none"},
-            {"language": "python", "build-mode": "none"},
-            {"language": "rust", "build-mode": "none"}
-          ]'
-
-          # On periodic scheduled runs (cron) or manual dispatches, scan all languages.
-          if [[ "${EVENT_NAME}" == "schedule" || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            COMPACT_ALL=$(echo "$ALL_MATRIX" | jq -c .)
-            echo "matrix=$COMPACT_ALL" >> $GITHUB_OUTPUT
-          else
-            # Filter ALL_MATRIX entries keeping only entries for languages with path changes.
-            FILTERED=$(echo "$ALL_MATRIX" | jq -c \
-              --arg actions "${FILTER_ACTIONS}" \
-              --arg go "${FILTER_GO}" \
-              --arg java_kotlin "${FILTER_JAVA_KOTLIN}" \
-              --arg javascript_typescript "${FILTER_JAVASCRIPT_TYPESCRIPT}" \
-              --arg python "${FILTER_PYTHON}" \
-              --arg rust "${FILTER_RUST}" \
-              '[.[] | select(
-                (.language == "actions" and $actions == "true") or
-                (.language == "go" and $go == "true") or
-                (.language == "java-kotlin" and $java_kotlin == "true") or
-                (.language == "javascript-typescript" and $javascript_typescript == "true") or
-                (.language == "python" and $python == "true") or
-                (.language == "rust" and $rust == "true")
-              )]')
-            echo "matrix=$FILTERED" >> $GITHUB_OUTPUT
-          fi
-
   analyze:
     name: Analyze (${{ matrix.language }})
-    needs: detect-changes
-    if: needs.detect-changes.outputs.matrix != '[]'
     # Runner size impacts CodeQL analysis time. To learn more, please see:
     #   - https://gh.io/recommended-hardware-resources-for-running-codeql
     #   - https://gh.io/supported-runners-and-hardware-resources
     #   - https://gh.io/using-larger-runners (GitHub.com only)
     # Consider using larger runners or machines with greater resources for possible analysis time improvements.
     runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'schedule' && github.repository == 'apache/beam')
     permissions:
       # required for all workflows
       security-events: write
@@ -142,7 +60,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.detect-changes.outputs.matrix) }}
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: manual
+          - language: java-kotlin
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
+          - language: rust
+            build-mode: none
         # CodeQL supports the following values keywords for 'language': 'actions', 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'rust', 'swift'
         # Use `c-cpp` to analyze code written in C, C++ or both
         # Use 'java-kotlin' to analyze code written in Java, Kotlin or both
@@ -168,6 +98,13 @@ jobs:
           learning/katas/go/go.sum
           learning/tour-of-beam/backend/go.sum
 
+    - name: Set up Java
+      if: matrix.language == 'java-kotlin'
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
     # Add any setup steps before running the `github/codeql-action/init` action.
     # This includes steps like installing compilers or runtimes (`actions/setup-node`
     # or others). This is typically only required for manual builds.
@@ -176,7 +113,7 @@ jobs:
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4.39.5
+      uses: github/codeql-action/init@v4.39.6
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
@@ -219,7 +156,15 @@ jobs:
           exit 1
         fi
 
+    - name: Configure Java environment for CodeQL
+      if: matrix.language == 'java-kotlin'
+      shell: bash
+      run: |
+        # Remove the settings.xml generated by actions/setup-java to avoid a
+        # credential decryption error in Beam's net.linguica.maven-settings plugin.
+        rm -f "${HOME}/.m2/settings.xml"
+
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4.39.5
+      uses: github/codeql-action/analyze@v4.39.6
       with:
         category: "/language:${{matrix.language}}"

@@ -60,12 +60,25 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
   public static final String TIME_FIELD_NAME = "Time";
   public static final Schema DATETIME_SCHEMA =
       Schema.builder().addInt64Field(DATE_FIELD_NAME).addInt64Field(TIME_FIELD_NAME).build();
+  private static final Schema.FieldType BASE_TYPE = Schema.FieldType.row(DATETIME_SCHEMA);
 
   static final int MAX_PRECISION = 9;
 
-  public static final DateTime MILLIS = DateTime.of(3);
-  public static final DateTime MICROS = DateTime.of(6);
-  public static final DateTime NANOS = DateTime.of(9);
+  private static final int[] SCALING_FACTORS = {
+    1_000_000_000, 100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1
+  };
+  private static final DateTime UNSPECIFIED = new DateTime();
+  private static final DateTime[] INSTANCES = new DateTime[MAX_PRECISION + 1];
+
+  static {
+    for (int i = 0; i <= MAX_PRECISION; i++) {
+      INSTANCES[i] = new DateTime(i);
+    }
+  }
+
+  public static final DateTime MILLIS = INSTANCES[3];
+  public static final DateTime MICROS = INSTANCES[6];
+  public static final DateTime NANOS = INSTANCES[9];
 
   // Both are 0 without a precision. Instances serialized before DateTime had one also read as 0.
   private final int precision;
@@ -84,11 +97,21 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
         MAX_PRECISION,
         precision);
     this.precision = precision;
-    this.scalingFactor = (int) Math.pow(10, MAX_PRECISION - precision);
+    this.scalingFactor = SCALING_FACTORS[precision];
   }
 
   public static DateTime of(int precision) {
-    return new DateTime(precision);
+    if (precision < 0 || precision > MAX_PRECISION) {
+      throw invalidPrecision(precision);
+    }
+    return INSTANCES[precision];
+  }
+
+  private static IllegalArgumentException invalidPrecision(int precision) {
+    return new IllegalArgumentException(
+        String.format(
+            "DateTime precision must be between 0 and %s (inclusive), but was %s.",
+            MAX_PRECISION, precision));
   }
 
   /**
@@ -99,7 +122,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
   public static DateTime of(String argument) {
     checkArgument(
         argument.isEmpty(), "DateTime's STRING argument must be empty, but was %s.", argument);
-    return new DateTime();
+    return UNSPECIFIED;
   }
 
   private boolean hasPrecision() {
@@ -123,31 +146,38 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
 
   @Override
   public Schema.FieldType getBaseType() {
-    return Schema.FieldType.row(DATETIME_SCHEMA);
+    return BASE_TYPE;
   }
 
   @Override
+  @SuppressWarnings("JavaLocalDateTimeGetNano")
   public Row toBaseType(LocalDateTime input) {
-    long nanoOfDay = input.toLocalTime().toNanoOfDay();
+    // scalingFactor = 10^(9 - precision) always divides 1_000_000_000, so nano-of-second suffices.
     checkState(
-        !hasPrecision() || nanoOfDay % scalingFactor == 0,
+        scalingFactor <= 1 || input.getNano() % scalingFactor == 0,
         "DateTime logical type was configured with precision %s, but encountered %s, which has "
             + "finer digits.",
         precision,
         input);
-    return Row.withSchema(DATETIME_SCHEMA)
-        .addValues(input.toLocalDate().toEpochDay(), nanoOfDay)
-        .build();
+    return Row.attachValues(
+        DATETIME_SCHEMA, input.toLocalDate().toEpochDay(), input.toLocalTime().toNanoOfDay());
   }
 
   @Override
+  @SuppressWarnings("ReferenceEquality")
   public LocalDateTime toInputType(Row base) {
+    Schema baseSchema = base.getSchema();
+    boolean positional =
+        baseSchema == DATETIME_SCHEMA
+            || (baseSchema.getFieldCount() == 2
+                && DATE_FIELD_NAME.equals(baseSchema.getField(0).getName())
+                && TIME_FIELD_NAME.equals(baseSchema.getField(1).getName()));
     long nanoOfDay =
         checkArgumentNotNull(
-            base.getInt64(TIME_FIELD_NAME),
+            positional ? base.getInt64(1) : base.getInt64(TIME_FIELD_NAME),
             "While trying to convert to LocalDateTime: Row missing time field");
     checkArgument(
-        !hasPrecision() || nanoOfDay % scalingFactor == 0,
+        scalingFactor <= 1 || ((int) (nanoOfDay % 1_000_000_000L)) % scalingFactor == 0,
         "While trying to convert to LocalDateTime: time field %s has digits finer than precision "
             + "%s. This likely indicates data corruption or a precision mismatch.",
         nanoOfDay,
@@ -155,7 +185,7 @@ public class DateTime implements Schema.LogicalType<LocalDateTime, Row> {
     return LocalDateTime.of(
         LocalDate.ofEpochDay(
             checkArgumentNotNull(
-                base.getInt64(DATE_FIELD_NAME),
+                positional ? base.getInt64(0) : base.getInt64(DATE_FIELD_NAME),
                 "While trying to convert to LocalDateTime: Row missing date field")),
         LocalTime.ofNanoOfDay(nanoOfDay));
   }
