@@ -79,8 +79,10 @@ __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 # lifetime; do not close entries from DoFn teardown.
 # apache_beam.utils.shared.Shared is a weakref keepalive that can be displaced
 # by another Shared acquire, which would recreate Clients and leak exporter
-# threads. A module-level dict matches Datastore IO's process-wide client
-# cache and holds a strong reference for the worker process lifetime.
+# threads. A non-evicting module-level dict holds a strong reference for the
+# worker process lifetime (unlike a TTL cache such as Datastore IO's
+# ttl_cache, which would periodically recreate Clients and leak exporter
+# threads).
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE = {}
 
@@ -216,6 +218,12 @@ class _BigTableWriteFn(beam.DoFn):
     try:
       if self.batcher:
         self.batcher.close()
+    except Exception:  # pylint: disable=broad-except
+      # Best-effort: a close failure here must not abort BundleProcessor
+      # shutdown or mask the original bundle exception.
+      _LOGGER.warning(
+          'Failed to close Bigtable MutationsBatcher during teardown.',
+          exc_info=True)
     finally:
       # Drop DoFn-local refs. Do not close the process-wide shared Client.
       self.batcher = None

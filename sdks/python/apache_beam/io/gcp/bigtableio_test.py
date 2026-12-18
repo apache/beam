@@ -20,6 +20,8 @@
 import logging
 import pickle
 import string
+import threading
+import time
 import unittest
 import uuid
 # pytype: skip-file
@@ -31,6 +33,7 @@ from mock import MagicMock
 from mock import patch
 
 import apache_beam as beam
+from apache_beam import version as beam_version
 from apache_beam.internal.metrics.metric import ServiceCallMetric
 from apache_beam.io.gcp import bigtableio
 from apache_beam.io.gcp import resource_identifiers
@@ -510,6 +513,11 @@ class TestWriteBigTable(unittest.TestCase):
         call.kwargs['project'] for call in mock_ctor.call_args_list
     ]
     self.assertEqual(constructed_projects, ['proj-a', 'proj-b'])
+    expected_user_agent = (
+        "apache-beam/%s (GPN:Beam)" % beam_version.__version__)
+    for call in mock_ctor.call_args_list:
+      self.assertEqual(
+          call.kwargs['client_info'].user_agent, expected_user_agent)
     mock_client_a.close.assert_not_called()
     mock_client_b.close.assert_not_called()
 
@@ -528,6 +536,28 @@ class TestWriteBigTable(unittest.TestCase):
     with patch.object(batcher, 'close') as mock_close:
       write_fn.teardown()
       mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+
+  def test_teardown_logs_close_exception_and_clears_references(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    self.assertIsNotNone(write_fn.batcher)
+    batcher = write_fn.batcher
+    with patch.object(batcher, 'close',
+                      side_effect=Exception('error on close')):
+      with self.assertLogs(bigtableio._LOGGER, level='WARNING') as logs:
+        write_fn.teardown()
+    self.assertTrue(
+        any(
+            'Failed to close Bigtable MutationsBatcher during teardown' in line
+            for line in logs.output))
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
 
@@ -575,10 +605,13 @@ class TestWriteBigTable(unittest.TestCase):
         flush_count=1000,
         max_row_bytes=5242880)
     write_fn.table = self.table
+    write_fn.batcher = MagicMock()
+    write_fn.service_call_metric = MagicMock()
     restored = pickle.loads(pickle.dumps(write_fn))
     self.assertEqual(restored.beam_options, write_fn.beam_options)
     self.assertIsNone(restored.table)
     self.assertIsNone(restored.batcher)
+    self.assertIsNone(restored.service_call_metric)
     self.assertEqual(restored.__class__.__name__, '_BigTableWriteFn')
 
   def test_custom_flush_config(self):
@@ -601,6 +634,62 @@ class TestWriteBigTable(unittest.TestCase):
     call_args = mock_init.call_args.kwargs
     assert call_args['flush_count'] == 1001
     assert call_args['max_row_bytes'] == 5000001
+
+  def test_get_shared_client_is_thread_safe(self):
+    n_threads = 8
+    start = threading.Barrier(n_threads)
+    construction_started = threading.Event()
+    release_construction = threading.Event()
+    results = [None] * n_threads
+
+    def client_factory(**kwargs):
+      construction_started.set()
+      # Hold construction so concurrent callers overlap if the cache lock
+      # is missing.
+      release_construction.wait(timeout=5.0)
+      return MagicMock()
+
+    def worker(i):
+      start.wait()
+      results[i] = bigtableio._get_shared_client('proj-concurrent')
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor:
+      threads = [
+          threading.Thread(target=worker, args=(i, )) for i in range(n_threads)
+      ]
+      for t in threads:
+        t.start()
+      try:
+        self.assertTrue(construction_started.wait(timeout=5.0))
+        # Give the remaining threads time to contend on the cache lock.
+        time.sleep(0.05)
+      finally:
+        release_construction.set()
+        for t in threads:
+          t.join(timeout=5.0)
+
+    self.assertEqual(mock_ctor.call_count, 1)
+    self.assertTrue(all(client is results[0] for client in results))
+
+  def test_get_shared_client_does_not_cache_failed_initialization(self):
+    attempts = []
+    mock_client = MagicMock(name='client')
+
+    def client_factory(**kwargs):
+      attempts.append(1)
+      if len(attempts) == 1:
+        raise RuntimeError('transient init failure')
+      return mock_client
+
+    with patch.object(bigtableio, 'Client', side_effect=client_factory):
+      with self.assertRaises(RuntimeError):
+        bigtableio._get_shared_client('proj-fail')
+      self.assertNotIn('proj-fail', bigtableio._CLIENT_CACHE)
+      client = bigtableio._get_shared_client('proj-fail')
+
+    self.assertIs(client, mock_client)
+    self.assertEqual(len(attempts), 2)
 
 
 if __name__ == '__main__':
