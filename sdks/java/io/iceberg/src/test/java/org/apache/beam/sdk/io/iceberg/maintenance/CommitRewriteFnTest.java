@@ -711,8 +711,11 @@ public class CommitRewriteFnTest {
 
     TestFileIO.reset();
     rewrite(committed, options);
-    rewrite(other, options);
     assertEquals(
         1, TestFileIO.OPENED.stream().filter(path -> path.endsWith("cache-eq.parquet")).count());
+    TestFileIO.reset();
+    rewrite(other, options);
+    assertEquals(
+        0, TestFileIO.OPENED.stream().filter(path -> path.endsWith("cache-eq.parquet")).count());
   }
 }
