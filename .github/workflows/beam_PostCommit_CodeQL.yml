@@ -113,7 +113,7 @@ jobs:
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4.39.6
+      uses: github/codeql-action/init@v4.39.7
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
@@ -165,6 +165,6 @@ jobs:
         rm -f "${HOME}/.m2/settings.xml"
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4.39.6
+      uses: github/codeql-action/analyze@v4.39.7
       with:
         category: "/language:${{matrix.language}}"
