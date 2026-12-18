@@ -185,10 +185,13 @@ class _BigTableWriteFn(beam.DoFn):
           self.beam_options['table_id'])
 
   def teardown(self):
-    if self._client is not None:
-      self._client.close()
+    try:
+      if self._client is not None:
+        self._client.close()
+    finally:
       self._client = None
       self.table = None
+      self.batcher = None
 
   def display_data(self):
     return {
