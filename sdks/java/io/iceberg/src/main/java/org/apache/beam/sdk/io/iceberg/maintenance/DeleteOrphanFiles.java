@@ -128,9 +128,10 @@ import org.joda.time.Instant;
  * the pipeline before anything is deleted. With {@link #withErrorHandler}, a table that cannot be
  * planned (for example, it does not exist, its identifier is malformed, garbage collection is
  * disabled, or its format version is not supported) or that has conflicts is instead sent to the
- * error handler as a {@link BadRecord} whose record is the table identifier, and the other tables
- * continue. A malformed identifier is sent each time it appears in the input, and any other table
- * once. Nothing is deleted from a table that is sent to the error handler, and it has no result.
+ * error handler as a {@link BadRecord} whose record is the canonical table identifier (or the raw
+ * input when malformed), and the other tables continue. A malformed identifier is sent each time
+ * it appears in the input, and any other table once. Nothing is deleted from a table that is sent
+ * to the error handler, and it has no result.
  * Failures to list a table's location or to read its manifest lists or manifests still fail the
  * pipeline, also before anything is deleted.
  *
