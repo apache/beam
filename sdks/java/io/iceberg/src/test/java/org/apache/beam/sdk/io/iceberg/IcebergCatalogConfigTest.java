@@ -37,6 +37,7 @@ import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileIOParser;
@@ -142,12 +143,17 @@ public class IcebergCatalogConfigTest {
                     CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
                     CatalogProperties.WAREHOUSE_LOCATION,
                     "${type:TestSecret;secret:" + warehouse + "}"))
+            .setConfigProperties(
+                ImmutableMap.of("fs.s3a.secret.key", "${type:TestSecret;secret:catalog-key}"))
             .build();
 
     config.createTable("db.secret_table", Schema.builder().addInt64Field("id").build(), null, null);
 
     Table table = config.catalog().loadTable(TableIdentifier.of("db", "secret_table"));
     assertTrue(table.location(), table.location().startsWith(warehouse));
+    // The catalog's Hadoop configuration has the resolved config properties.
+    assertEquals(
+        "catalog-key", ((HadoopCatalog) config.catalog()).getConf().get("fs.s3a.secret.key"));
   }
 
   @Test
@@ -222,6 +228,16 @@ public class IcebergCatalogConfigTest {
 
     assertThrows(IllegalArgumentException.class, config::getResolvedCatalogProperties);
     assertThrows(IllegalArgumentException.class, config::catalog);
+
+    IcebergCatalogConfig hadoopConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setConfigProperties(
+                ImmutableMap.of("fs.s3a.secret.key", "${type:UnknownSecretType;x:y}"))
+            .build();
+
+    assertThrows(IllegalArgumentException.class, hadoopConfig::getHadoopConfiguration);
+    assertThrows(IllegalArgumentException.class, hadoopConfig::catalog);
   }
 
   @Test
@@ -232,6 +248,14 @@ public class IcebergCatalogConfigTest {
     // The catalog is built with the resolved properties, so its FileIO has the secret.
     assertEquals(secret, fileIoProperty(config, "custom.token"));
 
+    // Evict the secret from the per-JVM secret cache (128 entries), e.g. as on a long-running
+    // worker. Resolving it again would fetch it again, and could return a rotated value.
+    String fillerPrefix = "restore-filler-" + System.nanoTime() + "-";
+    for (int i = 0; i < 2000; i++) {
+      CatalogSecrets.resolve(
+          ImmutableMap.of("key", "${type:CountingTestSecret;secret:" + fillerPrefix + i + "}"));
+    }
+
     // The value the catalog was built with gets its placeholder back.
     String restored =
         config.restoreSecretPlaceholdersInFileIoJson(
@@ -240,8 +264,12 @@ public class IcebergCatalogConfigTest {
     // Other values, e.g. set by a REST catalog server, are kept.
     String otherJson = fileIoJson(ImmutableMap.of("custom.token", "server-value"));
     assertEquals(otherJson, config.restoreSecretPlaceholdersInFileIoJson(otherJson));
-    // Only building the catalog fetched the secret.
+    // Restoring compared with the properties the catalog was built with: only building the catalog
+    // fetched the secret.
     assertEquals(1, TestSecretRegistrar.fetches(secret));
+    // The secret was evicted: resolving the catalog properties again fetches it again.
+    assertEquals(secret, config.getResolvedCatalogProperties().get("custom.token"));
+    assertEquals(2, TestSecretRegistrar.fetches(secret));
   }
 
   @Test

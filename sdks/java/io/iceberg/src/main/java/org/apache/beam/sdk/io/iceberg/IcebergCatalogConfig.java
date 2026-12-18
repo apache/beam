@@ -109,6 +109,9 @@ public abstract class IcebergCatalogConfig implements Serializable {
    * Constructs and returns a new {@link Configuration} populated with properties from {@link
    * #getConfigProperties()}, with their secret placeholders resolved. Each secret is fetched once
    * per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String, boolean)}).
+   *
+   * <p>The returned configuration can contain secret values, so it must not be serialized or
+   * logged.
    */
   public Configuration getHadoopConfiguration() {
     Configuration config = new Configuration();

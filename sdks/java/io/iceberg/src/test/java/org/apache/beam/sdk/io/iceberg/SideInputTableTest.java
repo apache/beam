@@ -25,6 +25,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableMap;
 import java.util.Map;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -307,5 +308,25 @@ public class SideInputTableTest {
     assertEquals("side-input-secret", conf.get("fs.s3a.secret.key"));
     // Other ${...} are left for Hadoop's own variable expansion.
     assertEquals("${env.HOME}/dir", conf.getRaw("custom.home"));
+  }
+
+  @Test
+  public void testSideInputTableDoesNotResolveCatalogPropertiesOfUnencryptedTables() {
+    TableIdentifier tableId = TableIdentifier.of("default", "side_input_unencrypted_table");
+    Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
+    String secret = "catalog-only-" + System.nanoTime();
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of("token", "${type:CountingTestSecret;secret:" + secret + "}"))
+            .build();
+
+    SideInputTable sideInputTable =
+        new SideInputTable(TestFixtures.tableSpec(tableId, realTable), catalogConfig);
+
+    // Catalog properties are only needed for the KMS client of encrypted tables.
+    assertTrue(sideInputTable.encryption() instanceof PlaintextEncryptionManager);
+    assertEquals(0, TestSecretRegistrar.fetches(secret));
   }
 }
