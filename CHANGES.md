@@ -90,6 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Python) File-based sources and sinks, such as `ReadFromText`, `WriteToText`, `ReadFromAvro` and `WriteToParquet`, now accept `os.PathLike` objects such as `pathlib.Path` for local file paths ([#20580](https://github.com/apache/beam/issues/20580)).
 
 ## Improvements
 
