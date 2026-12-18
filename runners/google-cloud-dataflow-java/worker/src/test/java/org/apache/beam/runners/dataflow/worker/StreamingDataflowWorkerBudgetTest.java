@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
@@ -56,8 +57,11 @@ import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingCounte
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingWorkerHarness;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
+import org.apache.beam.runners.dataflow.worker.windmill.CloudWindmillMetadataServiceV1Alpha1Grpc;
+import org.apache.beam.runners.dataflow.worker.windmill.CloudWindmillServiceV1Alpha1Grpc;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ConnectivityType;
+import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkerMetadataResponse;
 import org.apache.beam.runners.dataflow.worker.windmill.WindmillServerStub;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream.GetWorkStream;
 import org.apache.beam.runners.dataflow.worker.windmill.client.commits.CompleteCommit;
@@ -70,8 +74,12 @@ import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudge
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetRefresher;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetSpender;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
+import org.apache.beam.sdk.extensions.gcp.auth.TestCredential;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessServerBuilder;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -588,7 +596,8 @@ public class StreamingDataflowWorkerBudgetTest {
 
   @Test
   public void testExplicitMaxBundles_followsDynamicScaleDownOnDirectPath() {
-    StreamingDataflowWorker worker = createTestWorker(/* targetBundles= */ 500, /* targetBytes= */ 0);
+    StreamingDataflowWorker worker =
+        createTestWorker(/* targetBundles= */ 500, /* targetBytes= */ 0);
     BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
     assertThat(executor.targetElementsOutstanding()).isEqualTo(500);
     assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(1000);
@@ -598,6 +607,221 @@ public class StreamingDataflowWorkerBudgetTest {
     executor.setMaximumPoolSize(4, 104);
     assertThat(executor.targetElementsOutstanding()).isEqualTo(104);
     assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(208);
+  }
+
+  @Test
+  public void testDispatcherFallback_switchesExecutorLimitsAndBudgetToLegacyAndRestores()
+      throws Exception {
+    String channelName = "StreamingDataflowWorkerBudgetTestDispatcherFallback";
+    CountDownLatch metadataStreamReady = new CountDownLatch(1);
+    AtomicReference<StreamObserver<WorkerMetadataResponse>> metadataObserver =
+        new AtomicReference<>();
+    BlockingQueue<GetWorkBudget> directPathBudgets = new LinkedBlockingQueue<>();
+
+    Server fakeServer =
+        grpcCleanup
+            .register(
+                InProcessServerBuilder.forName(channelName)
+                    .directExecutor()
+                    .addService(
+                        new CloudWindmillMetadataServiceV1Alpha1Grpc
+                            .CloudWindmillMetadataServiceV1Alpha1ImplBase() {
+                          @Override
+                          public StreamObserver<Windmill.WorkerMetadataRequest> getWorkerMetadata(
+                              StreamObserver<WorkerMetadataResponse> responseObserver) {
+                            metadataObserver.set(responseObserver);
+                            metadataStreamReady.countDown();
+                            return new StreamObserver<Windmill.WorkerMetadataRequest>() {
+                              @Override
+                              public void onNext(Windmill.WorkerMetadataRequest value) {}
+
+                              @Override
+                              public void onError(Throwable t) {}
+
+                              @Override
+                              public void onCompleted() {
+                                responseObserver.onCompleted();
+                              }
+                            };
+                          }
+                        })
+                    .addService(
+                        new CloudWindmillServiceV1Alpha1Grpc
+                            .CloudWindmillServiceV1Alpha1ImplBase() {
+                          @Override
+                          public StreamObserver<Windmill.StreamingGetWorkRequest> getWorkStream(
+                              StreamObserver<Windmill.StreamingGetWorkResponseChunk>
+                                  responseObserver) {
+                            AtomicReference<String> streamToken = new AtomicReference<>("");
+                            return new StreamObserver<Windmill.StreamingGetWorkRequest>() {
+                              @Override
+                              public void onNext(Windmill.StreamingGetWorkRequest request) {
+                                // Records each positive budget on streams to DirectPath backends.
+                                long items = request.getRequestExtension().getMaxItems();
+                                long bytes = request.getRequestExtension().getMaxBytes();
+                                if (request.hasRequest()) {
+                                  streamToken.set(request.getRequest().getBackendWorkerToken());
+                                  items = request.getRequest().getMaxItems();
+                                  bytes = request.getRequest().getMaxBytes();
+                                }
+                                if (!streamToken.get().isEmpty() && (items > 0 || bytes > 0)) {
+                                  directPathBudgets.add(
+                                      GetWorkBudget.builder()
+                                          .setItems(items)
+                                          .setBytes(bytes)
+                                          .build());
+                                }
+                              }
+
+                              @Override
+                              public void onError(Throwable t) {}
+
+                              @Override
+                              public void onCompleted() {
+                                responseObserver.onCompleted();
+                              }
+                            };
+                          }
+
+                          @Override
+                          public StreamObserver<Windmill.StreamingGetDataRequest> getDataStream(
+                              StreamObserver<Windmill.StreamingGetDataResponse> responseObserver) {
+                            return new StreamObserver<Windmill.StreamingGetDataRequest>() {
+                              @Override
+                              public void onNext(Windmill.StreamingGetDataRequest value) {}
+
+                              @Override
+                              public void onError(Throwable t) {}
+
+                              @Override
+                              public void onCompleted() {
+                                responseObserver.onCompleted();
+                              }
+                            };
+                          }
+
+                          @Override
+                          public StreamObserver<Windmill.StreamingCommitWorkRequest>
+                              commitWorkStream(
+                                  StreamObserver<Windmill.StreamingCommitResponse>
+                                      responseObserver) {
+                            return new StreamObserver<Windmill.StreamingCommitWorkRequest>() {
+                              @Override
+                              public void onNext(Windmill.StreamingCommitWorkRequest value) {}
+
+                              @Override
+                              public void onError(Throwable t) {}
+
+                              @Override
+                              public void onCompleted() {
+                                responseObserver.onCompleted();
+                              }
+                            };
+                          }
+                        })
+                    .build())
+            .start();
+
+    DataflowWorkerHarnessOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments=enable_streaming_engine,streaming_engine_getwork_budgeting",
+                "--numberOfWorkerHarnessThreads=4")
+            .as(DataflowWorkerHarnessOptions.class);
+    options.setAppName("StreamingDataflowWorkerBudgetTest");
+    options.setJobId("test_job");
+    options.setProject("test_project");
+    options.setWorkerId("test_worker");
+    options.setStreaming(true);
+    options.setEnableStreamingEngine(true);
+    options.setIsWindmillServiceDirectPathEnabled(true);
+    options.setWindmillServiceStreamingRpcHealthCheckPeriodMs(NO_HEALTH_CHECKS);
+    options.setDataflowClient(mock(Dataflow.class));
+    options.setGcpCredential(new TestCredential());
+
+    StreamingDataflowWorker worker =
+        StreamingDataflowWorker.forTesting(
+            ImmutableMap.of(),
+            mock(WindmillServerStub.class),
+            ImmutableList.of(),
+            IntrinsicMapTaskExecutorFactory.defaultFactory(),
+            mock(WorkUnitClient.class),
+            options,
+            /* publishCounters= */ false,
+            mock(HotKeyLogger.class),
+            Instant::now,
+            name -> Executors.newSingleThreadScheduledExecutor(),
+            new StreamingGlobalConfigHandleImpl(),
+            /* localRetryTimeoutMs= */ 1000,
+            StreamingCounters.create(),
+            new FakeWindmillStubFactoryFactory(
+                new FakeWindmillStubFactory(
+                    () -> grpcCleanup.register(WindmillChannels.inProcessChannel(channelName)))),
+            mock(MemoryMonitor.class));
+
+    long maxHeapBytes = Runtime.getRuntime().maxMemory();
+    long legacyBytes = maxHeapBytes / 2;
+    long budgetedBytes = Math.max(64L << 20, Math.min(maxHeapBytes / 10, 2L << 30));
+    BoundedQueueExecutor executor = worker.getWorkUnitExecutor();
+    assertThat(executor.targetElementsOutstanding()).isEqualTo(BUDGETED_TARGET_BUNDLES);
+    assertThat(executor.targetBytesOutstanding()).isEqualTo(budgetedBytes);
+
+    worker.start();
+    try {
+      assertThat(metadataStreamReady.await(30, TimeUnit.SECONDS)).isTrue();
+
+      // 1. Metadata falls back to the dispatcher (no backend worker token): the executor limits
+      // switch to legacy CloudPath values. The fallback stream targets the dispatcher address,
+      // which this test does not serve, so its budget is covered by the harness lifecycle tests.
+      // Port 1 is normally closed, so the stream's connection attempts fail right away.
+      metadataObserver
+          .get()
+          .onNext(
+              WorkerMetadataResponse.newBuilder()
+                  .setMetadataVersion(1)
+                  .setEndpointType(WorkerMetadataResponse.EndpointType.CLOUDPATH)
+                  .addWorkEndpoints(
+                      WorkerMetadataResponse.Endpoint.newBuilder()
+                          .setDirectEndpoint("127.0.0.1:1")
+                          .build())
+                  .build());
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (executor.targetElementsOutstanding() != 4 + 100
+          && System.nanoTime() - deadlineNanos < 0) {
+        Thread.sleep(10);
+      }
+      assertThat(executor.targetElementsOutstanding()).isEqualTo(4 + 100);
+      assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(4 + 100);
+      assertThat(executor.targetBytesOutstanding()).isEqualTo(legacyBytes);
+      assertThat(executor.hardMaxBytesOutstanding()).isEqualTo(legacyBytes);
+
+      // 2. Metadata recovers to DirectPath backends (with backend worker token): executor limits
+      // and stream budget switch back to budgeted DirectPath values.
+      metadataObserver
+          .get()
+          .onNext(
+              WorkerMetadataResponse.newBuilder()
+                  .setMetadataVersion(2)
+                  .setEndpointType(WorkerMetadataResponse.EndpointType.DIRECTPATH)
+                  .addWorkEndpoints(
+                      WorkerMetadataResponse.Endpoint.newBuilder()
+                          .setBackendWorkerToken("backend_1")
+                          .build())
+                  .build());
+      GetWorkBudget directBudget = directPathBudgets.poll(30, TimeUnit.SECONDS);
+      assertThat(directBudget)
+          .isEqualTo(
+              GetWorkBudget.builder()
+                  .setItems(BUDGETED_TARGET_BUNDLES)
+                  .setBytes(budgetedBytes)
+                  .build());
+      assertThat(executor.targetElementsOutstanding()).isEqualTo(BUDGETED_TARGET_BUNDLES);
+      assertThat(executor.hardMaxElementsOutstanding()).isEqualTo(BUDGETED_TARGET_BUNDLES * 2);
+      assertThat(executor.targetBytesOutstanding()).isEqualTo(budgetedBytes);
+      assertThat(executor.hardMaxBytesOutstanding()).isEqualTo(budgetedBytes * 2);
+    } finally {
+      worker.stop();
+      fakeServer.shutdownNow();
+    }
   }
 
   /**

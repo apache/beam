@@ -30,8 +30,13 @@ import static org.mockito.Mockito.when;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -87,11 +92,20 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
               "us-central1-dataflowstreaming-pa.googleapis.com",
               HostAndPort.fromParts("2001:db8:0:bac5:0:0:fed0:82a3", 12345)));
 
+  private static final GetWorkBudget DIRECT_PATH_BUDGET =
+      GetWorkBudget.builder().setItems(10).setBytes(100).build();
+  private static final GetWorkBudget FALLBACK_BUDGET =
+      GetWorkBudget.builder().setItems(400).setBytes(120L << 20).build();
+
   private GrpcWindmillStreamFactory mockStreamFactory;
   private ChannelCachingStubFactory mockStubFactory;
   private GetWorkBudgetDistributor mockBudgetDistributor;
   private AtomicReference<Consumer<WindmillEndpoints>> metadataConsumerRef;
   private Map<String, GetWorkStream> workStreamsByToken;
+  private List<Boolean> directPathActiveChanges;
+  private AtomicBoolean directPathActive;
+  private List<Boolean> directPathStateAtBudgetSupply;
+  private AtomicReference<Runnable> onPathSwitchHook;
   private FanOutStreamingEngineWorkerHarness harness;
 
   @Before
@@ -101,6 +115,10 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     mockBudgetDistributor = mock(GetWorkBudgetDistributor.class);
     metadataConsumerRef = new AtomicReference<>();
     workStreamsByToken = new ConcurrentHashMap<>();
+    directPathActiveChanges = new ArrayList<>();
+    directPathActive = new AtomicBoolean(true);
+    directPathStateAtBudgetSupply = new ArrayList<>();
+    onPathSwitchHook = new AtomicReference<>(() -> {});
 
     GetWorkerMetadataStream mockMetadataStream = mock(GetWorkerMetadataStream.class);
     doAnswer(
@@ -128,7 +146,16 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     harness =
         FanOutStreamingEngineWorkerHarness.forTesting(
             JOB_HEADER,
-            () -> GetWorkBudget.builder().setItems(10).setBytes(100).build(),
+            () -> {
+              directPathStateAtBudgetSupply.add(directPathActive.get());
+              return DIRECT_PATH_BUDGET;
+            },
+            () -> FALLBACK_BUDGET,
+            isDirectPath -> {
+              directPathActive.set(isDirectPath);
+              directPathActiveChanges.add(isDirectPath);
+              onPathSwitchHook.get().run();
+            },
             mockStreamFactory,
             noOpScheduler,
             mockStubFactory,
@@ -467,5 +494,129 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
         10L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(endpoint), ImmutableMap.of());
 
     assertThat(harness.currentBackends().windmillStreams()).isEmpty();
+  }
+
+  @Test
+  public void testDispatcherFallback_usesLegacyBudgetAndSwitchesModeAndSkipsRefresh() {
+    Endpoint direct1 =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
+            .setWorkerToken("direct_token_1")
+            .build();
+    Endpoint direct2 =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_2)
+            .setWorkerToken("direct_token_2")
+            .build();
+    // 1. DirectPath backends use the injected distributor and support periodic refreshBudget().
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(direct1, direct2),
+        ImmutableMap.of());
+    assertThat(directPathActiveChanges).isEmpty();
+    verify(mockBudgetDistributor, times(1)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+
+    harness.refreshBudget();
+    verify(mockBudgetDistributor, times(2)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+
+    // 2. Dispatcher fallback (no workerToken) flips mode to legacy, distributes FALLBACK_BUDGET
+    // directly without calling the active-aware distributor, and makes refreshBudget() a no-op.
+    Endpoint dispatcherFallback = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
+    deliverMetadata(
+        2L,
+        WindmillEndpoints.Type.CLOUDPATH,
+        ImmutableSet.of(dispatcherFallback),
+        ImmutableMap.of());
+    assertThat(directPathActiveChanges).containsExactly(false);
+    verify(mockBudgetDistributor, times(2)).distributeBudget(any(), any());
+    GetWorkStream fallbackStream = workStreamsByToken.get("");
+    assertThat(fallbackStream).isNotNull();
+    verify(fallbackStream, times(1)).setBudget(FALLBACK_BUDGET);
+
+    harness.refreshBudget();
+    verify(mockBudgetDistributor, times(2)).distributeBudget(any(), any());
+    verify(fallbackStream, times(1)).setBudget(any());
+
+    // 3. Transient empty endpoints do not flap executor mode (isDispatcherFallback is false for an
+    // empty set, so the distributor receives the empty collection as usual).
+    deliverMetadata(3L, WindmillEndpoints.Type.CLOUDPATH, ImmutableSet.of(), ImmutableMap.of());
+    assertThat(directPathActiveChanges).containsExactly(false);
+    verify(mockBudgetDistributor, times(3)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+
+    // 4. Recovery back to DirectPath restores DirectPath mode BEFORE reading the budget supplier,
+    // and resumes both active-aware distribution and refreshBudget().
+    directPathStateAtBudgetSupply.clear();
+    deliverMetadata(
+        4L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(direct1), ImmutableMap.of());
+    assertThat(directPathActiveChanges).containsExactly(false, true).inOrder();
+    assertThat(directPathStateAtBudgetSupply).containsExactly(true);
+    verify(mockBudgetDistributor, times(4)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+
+    harness.refreshBudget();
+    verify(mockBudgetDistributor, times(5)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+  }
+
+  @Test
+  public void testDispatcherFallback_limitSwitchIsAtomicWithBackendsForConcurrentRefresh()
+      throws Exception {
+    Endpoint direct1 =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
+            .setWorkerToken("direct_token_1")
+            .build();
+    deliverMetadata(
+        1L, WindmillEndpoints.Type.DIRECTPATH, ImmutableSet.of(direct1), ImmutableMap.of());
+    verify(mockBudgetDistributor, times(1)).distributeBudget(any(), any());
+
+    // While the executor limits switch to the fallback path, a concurrent refresh must wait for the
+    // fallback backends instead of distributing the new targets to the outgoing DirectPath streams.
+    Thread refreshThread = new Thread(harness::refreshBudget);
+    AtomicReference<Thread.State> refreshStateDuringSwitch = new AtomicReference<>();
+    onPathSwitchHook.set(
+        () -> {
+          refreshThread.start();
+          long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+          Thread.State state = refreshThread.getState();
+          while (state != Thread.State.BLOCKED
+              && state != Thread.State.TERMINATED
+              && System.nanoTime() - deadlineNanos < 0) {
+            Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
+            state = refreshThread.getState();
+          }
+          refreshStateDuringSwitch.set(state);
+        });
+    deliverMetadata(
+        2L,
+        WindmillEndpoints.Type.CLOUDPATH,
+        ImmutableSet.of(Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build()),
+        ImmutableMap.of());
+    refreshThread.join(TimeUnit.SECONDS.toMillis(30));
+
+    assertThat(refreshStateDuringSwitch.get()).isEqualTo(Thread.State.BLOCKED);
+    assertThat(refreshThread.isAlive()).isFalse();
+    verify(mockBudgetDistributor, times(1)).distributeBudget(any(), any());
+  }
+
+  @Test
+  public void testMixedTokenedAndTokenlessEndpoints_staysDirectPathAndKeepsRefreshing() {
+    Endpoint direct1 =
+        Endpoint.builder()
+            .setDirectEndpoint(DIRECT_IPV6_ADDRESS_1)
+            .setWorkerToken("direct_token_1")
+            .build();
+    Endpoint tokenless = Endpoint.builder().setDirectEndpoint(DISPATCHER_ADDRESS).build();
+
+    deliverMetadata(
+        1L,
+        WindmillEndpoints.Type.DIRECTPATH,
+        ImmutableSet.of(direct1, tokenless),
+        ImmutableMap.of());
+    assertThat(directPathActiveChanges).isEmpty();
+    verify(mockBudgetDistributor, times(1)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
+
+    // The tokened stream does not extend on receive, so it must keep getting budget refreshes.
+    harness.refreshBudget();
+    verify(mockBudgetDistributor, times(2)).distributeBudget(any(), eq(DIRECT_PATH_BUDGET));
   }
 }

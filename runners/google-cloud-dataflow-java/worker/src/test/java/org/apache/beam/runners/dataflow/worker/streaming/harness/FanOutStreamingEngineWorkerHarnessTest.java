@@ -205,6 +205,8 @@ public class FanOutStreamingEngineWorkerHarnessTest {
         FanOutStreamingEngineWorkerHarness.forTesting(
             JOB_HEADER,
             getWorkBudgetSupplier,
+            getWorkBudgetSupplier,
+            ignored -> {},
             streamFactory,
             workItemScheduler,
             stubFactory,

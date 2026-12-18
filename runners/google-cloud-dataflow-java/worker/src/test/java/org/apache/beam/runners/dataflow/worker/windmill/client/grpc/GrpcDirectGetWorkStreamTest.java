@@ -47,6 +47,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill.ComputationWork
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.StreamingGetWorkResponseChunk;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItem;
 import org.apache.beam.runners.dataflow.worker.windmill.WindmillConnection;
+import org.apache.beam.runners.dataflow.worker.windmill.WindmillEndpoints.Endpoint;
 import org.apache.beam.runners.dataflow.worker.windmill.client.TriggeredScheduledExecutorService;
 import org.apache.beam.runners.dataflow.worker.windmill.client.commits.WorkCommitter;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.GetDataClient;
@@ -1093,10 +1094,9 @@ public class GrpcDirectGetWorkStreamTest {
                   .setScheduledExecutorServiceSupplier(() -> executor)
                   .build()
                   .createDirectGetWorkStream(
-                      WindmillConnection.builder()
-                          .setStubSupplier(
-                              () -> CloudWindmillServiceV1Alpha1Grpc.newStub(inProcessChannel))
-                          .build(),
+                      WindmillConnection.from(
+                          Endpoint.builder().setWorkerToken("backend_worker_token").build(),
+                          ignored -> CloudWindmillServiceV1Alpha1Grpc.newStub(inProcessChannel)),
                       Windmill.GetWorkRequest.newBuilder()
                           .setClientId(TEST_JOB_HEADER.getClientId())
                           .setJobId(TEST_JOB_HEADER.getJobId())
@@ -1153,6 +1153,70 @@ public class GrpcDirectGetWorkStreamTest {
                       .setItems(2)
                       .setBytes((long) item1.getSerializedSize() + item2.getSerializedSize())
                       .build()));
+    } finally {
+      shutdownStreamAndExecutor(executor);
+    }
+  }
+
+  @Test
+  public void testAutoExtendOnReceiveDisabled_dispatcherFallbackStillAutoExtendsOnReceive()
+      throws InterruptedException {
+    DeferrableScheduledExecutorService executor = new DeferrableScheduledExecutorService();
+    try {
+      int expectedRequests = 2;
+      CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
+      TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
+      GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
+      serviceRegistry.addService(testStub);
+
+      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(1).setBytes(100).build();
+      CountDownLatch workScheduled = new CountDownLatch(1);
+      // Empty backend worker token represents a dispatcher CLOUDPATH fallback stream, which must
+      // keep legacy auto-extend-on-receive even when direct-stream auto-extend is disabled.
+      stream =
+          (GrpcDirectGetWorkStream)
+              GrpcWindmillStreamFactory.of(TEST_JOB_HEADER)
+                  .setAutoExtendDirectGetWorkBudgetOnReceive(false)
+                  .setScheduledExecutorServiceSupplier(() -> executor)
+                  .build()
+                  .createDirectGetWorkStream(
+                      WindmillConnection.builder()
+                          .setStubSupplier(
+                              () -> CloudWindmillServiceV1Alpha1Grpc.newStub(inProcessChannel))
+                          .build(),
+                      Windmill.GetWorkRequest.newBuilder()
+                          .setClientId(TEST_JOB_HEADER.getClientId())
+                          .setJobId(TEST_JOB_HEADER.getJobId())
+                          .setProjectId(TEST_JOB_HEADER.getProjectId())
+                          .setWorkerId(TEST_JOB_HEADER.getWorkerId())
+                          .setMaxItems(initialBudget.items())
+                          .setMaxBytes(initialBudget.bytes())
+                          .build(),
+                      mock(HeartbeatSender.class),
+                      mock(GetDataClient.class),
+                      mock(WorkCommitter.class),
+                      (work,
+                          serializedWorkItemSize,
+                          watermarks,
+                          processingContext,
+                          drainMode,
+                          appliedFinalizeIds,
+                          getWorkStreamLatencies) -> workScheduled.countDown());
+      stream.start();
+
+      Windmill.WorkItem item = createWorkItem("k1", 1L);
+      executor.deferring = true;
+      testStub.injectResponse(createResponse(item));
+      assertTrue(workScheduled.await(5, TimeUnit.SECONDS));
+      executor.drainDeferred();
+
+      assertTrue(waitForRequests.await(5, TimeUnit.SECONDS));
+      assertThat(requestObserver.sent()).hasSize(expectedRequests);
+      assertHeader(requestObserver.sent().get(0), initialBudget);
+      assertThat(Iterables.getLast(requestObserver.sent()).getRequestExtension())
+          .isEqualTo(
+              extension(
+                  GetWorkBudget.builder().setItems(1).setBytes(item.getSerializedSize()).build()));
     } finally {
       shutdownStreamAndExecutor(executor);
     }

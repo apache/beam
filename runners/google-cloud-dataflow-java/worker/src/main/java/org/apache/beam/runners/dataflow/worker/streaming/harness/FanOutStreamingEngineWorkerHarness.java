@@ -41,6 +41,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -68,6 +69,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.Channe
 import org.apache.beam.runners.dataflow.worker.windmill.work.WorkItemScheduler;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributor;
+import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributors;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.MoreFutures;
 import org.slf4j.Logger;
@@ -87,6 +89,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private static final String WORKER_METADATA_CONSUMER_THREAD_NAME =
       "WindmillWorkerMetadataConsumerThread";
   private static final String STREAM_MANAGER_THREAD_NAME = "WindmillStreamManager-%d";
+  private static final GetWorkBudgetDistributor FALLBACK_BUDGET_DISTRIBUTOR =
+      GetWorkBudgetDistributors.distributeEvenly();
 
   private final JobHeader jobHeader;
   private final GrpcWindmillStreamFactory streamFactory;
@@ -95,6 +99,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private final GrpcDispatcherClient dispatcherClient;
   private final GetWorkBudgetDistributor getWorkBudgetDistributor;
   private final Supplier<GetWorkBudget> totalGetWorkBudgetSupplier;
+  private final Supplier<GetWorkBudget> fallbackGetWorkBudgetSupplier;
+  private final Consumer<Boolean> onDirectPathActiveChanged;
   private final Function<WindmillStream.CommitWorkStream, WorkCommitter> workCommitterFactory;
   private final ThrottlingGetDataMetricTracker getDataMetricTracker;
   private final ExecutorService windmillStreamManager;
@@ -103,7 +109,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
 
   /**
    * Serializes budget distribution so a refresh cannot distribute a stale backend set after an
-   * endpoint update. Never acquire {@code this} or {@link #metadataLock} while holding it.
+   * endpoint update. Never acquire {@code this} or {@link #metadataLock} while holding it. The
+   * budget suppliers, the distributor and {@code onDirectPathActiveChanged} run while it is held,
+   * so they must not acquire {@code this} or {@link #metadataLock} or call back into this harness.
    */
   private final Object budgetDistributionLock = new Object();
 
@@ -129,11 +137,16 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private boolean started;
 
   @GuardedBy("this")
+  private boolean dispatcherFallbackActive;
+
+  @GuardedBy("this")
   private @Nullable GetWorkerMetadataStream getWorkerMetadataStream = null;
 
   private FanOutStreamingEngineWorkerHarness(
       JobHeader jobHeader,
       Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
+      Supplier<GetWorkBudget> fallbackGetWorkBudgetSupplier,
+      Consumer<Boolean> onDirectPathActiveChanged,
       GrpcWindmillStreamFactory streamFactory,
       WorkItemScheduler workItemScheduler,
       ChannelCachingStubFactory channelCachingStubFactory,
@@ -145,6 +158,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     this.jobHeader = jobHeader;
     this.getDataMetricTracker = getDataMetricTracker;
     this.started = false;
+    this.dispatcherFallbackActive = false;
     this.isShutdown = false;
     this.streamFactory = streamFactory;
     this.workItemScheduler = workItemScheduler;
@@ -160,6 +174,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     this.workerMetadataConsumer = workerMetadataConsumer;
     this.getWorkBudgetDistributor = getWorkBudgetDistributor;
     this.totalGetWorkBudgetSupplier = totalGetWorkBudgetSupplier;
+    this.fallbackGetWorkBudgetSupplier = fallbackGetWorkBudgetSupplier;
+    this.onDirectPathActiveChanged = onDirectPathActiveChanged;
     this.activeMetadataVersion = Long.MIN_VALUE;
     this.activeMetadataType = WindmillEndpoints.Type.UNKNOWN;
     this.pendingMetadataType = WindmillEndpoints.Type.UNKNOWN;
@@ -174,6 +190,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   public static FanOutStreamingEngineWorkerHarness create(
       JobHeader jobHeader,
       Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
+      Supplier<GetWorkBudget> fallbackGetWorkBudgetSupplier,
+      Consumer<Boolean> onDirectPathActiveChanged,
       GrpcWindmillStreamFactory streamingEngineStreamFactory,
       WorkItemScheduler processWorkItem,
       ChannelCachingStubFactory channelCachingStubFactory,
@@ -184,6 +202,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     return new FanOutStreamingEngineWorkerHarness(
         jobHeader,
         totalGetWorkBudgetSupplier,
+        fallbackGetWorkBudgetSupplier,
+        onDirectPathActiveChanged,
         streamingEngineStreamFactory,
         processWorkItem,
         channelCachingStubFactory,
@@ -202,6 +222,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   static FanOutStreamingEngineWorkerHarness forTesting(
       JobHeader jobHeader,
       Supplier<GetWorkBudget> totalGetWorkBudgetSupplier,
+      Supplier<GetWorkBudget> fallbackGetWorkBudgetSupplier,
+      Consumer<Boolean> onDirectPathActiveChanged,
       GrpcWindmillStreamFactory streamFactory,
       WorkItemScheduler processWorkItem,
       ChannelCachingStubFactory stubFactory,
@@ -213,6 +235,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         new FanOutStreamingEngineWorkerHarness(
             jobHeader,
             totalGetWorkBudgetSupplier,
+            fallbackGetWorkBudgetSupplier,
+            onDirectPathActiveChanged,
             streamFactory,
             processWorkItem,
             stubFactory,
@@ -348,22 +372,47 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         createAndStartNewStreams(
                 previousBackends.windmillStreams(), newWindmillEndpoints.windmillEndpoints())
             .join();
+    boolean isDispatcherFallback = isDispatcherFallback(newWindmillEndpoints.windmillEndpoints());
     StreamingEngineBackends newBackends =
         StreamingEngineBackends.builder()
             .setWindmillStreams(newStreams)
             .setGlobalDataStreams(newGlobalDataStreams)
+            .setIsDispatcherFallback(isDispatcherFallback)
             .build();
     // Publish the new work and global data senders and distribute budget before closing displaced
     // streams so concurrent callers do not hit closed streams and replacement streams are not
-    // stalled waiting on old stream teardown.
+    // stalled waiting on old stream teardown. Executor limits switch under the same lock so a
+    // concurrent refreshBudget() never pairs the outgoing backends with the new path's targets.
     synchronized (budgetDistributionLock) {
+      if (!newWindmillEndpoints.windmillEndpoints().isEmpty()
+          && isDispatcherFallback != dispatcherFallbackActive) {
+        onDirectPathActiveChanged.accept(!isDispatcherFallback);
+        dispatcherFallbackActive = isDispatcherFallback;
+      }
       backends.set(newBackends);
-      getWorkBudgetDistributor.distributeBudget(
-          newStreams.values(), totalGetWorkBudgetSupplier.get());
+      if (isDispatcherFallback) {
+        FALLBACK_BUDGET_DISTRIBUTOR.distributeBudget(
+            newStreams.values(), fallbackGetWorkBudgetSupplier.get());
+      } else {
+        getWorkBudgetDistributor.distributeBudget(
+            newStreams.values(), totalGetWorkBudgetSupplier.get());
+      }
     }
     activeMetadataVersion = newWindmillEndpoints.version();
     activeMetadataType = newWindmillEndpoints.type();
     closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
+  }
+
+  /**
+   * Returns whether the work endpoints are the dispatcher fallback, i.e. no endpoint has a backend
+   * worker token. The dispatcher sends either DirectPath backends that all have tokens or only its
+   * own endpoint, so a mixed set is treated as DirectPath and its tokened streams keep their budget
+   * refreshes.
+   */
+  private static boolean isDispatcherFallback(ImmutableSet<Endpoint> endpoints) {
+    return !endpoints.isEmpty()
+        && endpoints.stream()
+            .allMatch(endpoint -> endpoint.workerToken().map(String::isEmpty).orElse(true));
   }
 
   /** Close the streams that are no longer valid asynchronously. */
@@ -528,8 +577,12 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   @Override
   public void refreshBudget() {
     synchronized (budgetDistributionLock) {
+      StreamingEngineBackends currentBackends = backends.get();
+      if (currentBackends.isDispatcherFallback()) {
+        return;
+      }
       getWorkBudgetDistributor.distributeBudget(
-          backends.get().windmillStreams().values(), totalGetWorkBudgetSupplier.get());
+          currentBackends.windmillStreams().values(), totalGetWorkBudgetSupplier.get());
     }
   }
 }

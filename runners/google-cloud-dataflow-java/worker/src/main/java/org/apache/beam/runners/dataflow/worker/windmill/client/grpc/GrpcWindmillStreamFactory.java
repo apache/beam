@@ -296,6 +296,11 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
       GetDataClient getDataClient,
       WorkCommitter workCommitter,
       WorkItemScheduler workItemScheduler) {
+    // Only streams to DirectPath backends (which carry a backend worker token) disable
+    // auto-extend on receive. Dispatcher fallback streams have no token and keep legacy
+    // extend-on-receive behavior because the dispatcher splits and resets budgets across backends.
+    boolean autoExtendOnReceive =
+        autoExtendDirectGetWorkBudgetOnReceive || connection.backendWorkerToken().isEmpty();
     return GrpcDirectGetWorkStream.create(
         connection.backendWorkerToken(),
         responseObserver ->
@@ -306,7 +311,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
         streamRegistry,
         logEveryNStreamFailures,
         requestBatchedGetWorkResponse,
-        autoExtendDirectGetWorkBudgetOnReceive,
+        autoExtendOnReceive,
         heartbeatSender,
         getDataClient,
         workCommitter,

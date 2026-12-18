@@ -437,6 +437,8 @@ public final class StreamingDataflowWorker {
         FanOutStreamingEngineWorkerHarness.create(
             createJobHeader(options, clientId),
             () -> totalDirectPathGetWorkBudget(options, workExecutor),
+            () -> legacyDirectPathGetWorkBudget(options),
+            directPath -> applyGetWorkPathLimits(options, workExecutor, directPath),
             windmillStreamFactory,
             (workItem,
                 serializedWorkItemSize,
@@ -1286,6 +1288,10 @@ public final class StreamingDataflowWorker {
           .setBytes(workExecutor.targetBytesOutstanding())
           .build();
     }
+    return legacyDirectPathGetWorkBudget(options);
+  }
+
+  private static GetWorkBudget legacyDirectPathGetWorkBudget(DataflowWorkerHarnessOptions options) {
     return GetWorkBudget.builder()
         .setItems(chooseMaxBundlesOutstanding(options))
         .setBytes(MAX_DIRECT_PATH_GET_WORK_FETCH_BYTES)
