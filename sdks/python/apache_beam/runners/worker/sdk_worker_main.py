@@ -404,11 +404,14 @@ def _load_main_session(semi_persistent_directory, save_main_session=None):
         " Functions and classes defined in __main__ (the pipeline's main "
         "script, or an interactive session such as a notebook) may fail to "
         "unpickle.")
-    err_msg = ' Functions defined in __main__ (interactive session) will ' \
-      'almost certainly fail.'
+    err_msg = (
+        " Functions and classes defined in __main__ (the pipeline's main "
+        "script, or an interactive session such as a notebook) will almost "
+        "certainly fail to unpickle.")
   elif pickler.is_currently_cloudpickle():
-    warn_msg = ' User registered objects (e.g. schema, logical type) ' \
-        'through registries may not be effective'
+    warn_msg = (
+        ' User registered objects (e.g. schema, logical type) '
+        'through registries may not be effective.')
     err_msg = ''
   if semi_persistent_directory:
     session_file = os.path.join(
