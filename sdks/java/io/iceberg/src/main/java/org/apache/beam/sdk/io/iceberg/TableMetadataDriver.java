@@ -30,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.annotations.Internal;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.MapCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
@@ -42,6 +44,7 @@ import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
+import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Deduplicate;
 import org.apache.beam.sdk.transforms.Distinct;
@@ -229,15 +232,18 @@ public abstract class TableMetadataDriver
               .apply("KeyForGlobalCache", WithKeys.of((Void) null))
               .setCoder(KvCoder.of(VoidCoder.of(), specs.getCoder()))
               .apply("AccumulateCacheMap", ParDo.of(accumulateDoFn))
-              .setCoder(MapCoder.of(StringUtf8Coder.of(), SerializableTableSpec.getCoder()))
+              .setCoder(
+                  KvCoder.of(
+                      VarLongCoder.of(),
+                      MapCoder.of(StringUtf8Coder.of(), SerializableTableSpec.getCoder())))
               .apply(
                   "StreamingCacheWindow",
-                  Window.<Map<String, SerializableTableSpec>>into(new GlobalWindows())
+                  Window.<KV<Long, Map<String, SerializableTableSpec>>>into(new GlobalWindows())
                       .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
-                      .discardingFiredPanes())
+                      .accumulatingFiredPanes())
               .apply(
                   "CreateMetadataSingletonView",
-                  Combine.globally(new MapMergerFn()).asSingletonView());
+                  Combine.globally(new LatestSnapshotCombineFn()).asSingletonView());
         }
 
         return specs
@@ -480,7 +486,7 @@ public abstract class TableMetadataDriver
   static class AccumulateTableMetadataMapDoFn
       extends DoFn<
           KV<Void, KV<String, @Nullable SerializableTableSpec>>,
-          Map<String, SerializableTableSpec>> {
+          KV<Long, Map<String, SerializableTableSpec>>> {
     private static final Logger LOG = LoggerFactory.getLogger(AccumulateTableMetadataMapDoFn.class);
     private static final Counter TABLES_EVICTED_COUNTER =
         Metrics.counter(TableMetadataDriver.class, "tablesEvictedUnused");
@@ -493,6 +499,10 @@ public abstract class TableMetadataDriver
     @StateId("lastSeen")
     private final StateSpec<MapState<String, Long>> lastSeenStateSpec =
         StateSpecs.map(StringUtf8Coder.of(), VarLongCoder.of());
+
+    @StateId("snapshotVersion")
+    private final StateSpec<ValueState<Long>> snapshotVersionStateSpec =
+        StateSpecs.value(VarLongCoder.of());
 
     private final Duration refreshInterval;
     private final Duration cacheTtl;
@@ -511,7 +521,8 @@ public abstract class TableMetadataDriver
         @Element KV<Void, KV<String, @Nullable SerializableTableSpec>> element,
         @StateId("tableCache") MapState<String, SerializableTableSpec> cacheState,
         @StateId("lastSeen") MapState<String, Long> lastSeenState,
-        OutputReceiver<Map<String, SerializableTableSpec>> out) {
+        @StateId("snapshotVersion") ValueState<Long> snapshotVersionState,
+        OutputReceiver<KV<Long, Map<String, SerializableTableSpec>>> out) {
       long now = clock.currentTimeMillis();
       KV<String, @Nullable SerializableTableSpec> kv = element.getValue();
       String tableId = kv.getKey();
@@ -560,7 +571,10 @@ public abstract class TableMetadataDriver
         LOG.info("Evicted unused table '{}' from side-input metadata cache.", expired);
       }
 
-      out.output(Collections.unmodifiableMap(mapSnapshot));
+      @Nullable Long currentVersion = snapshotVersionState.read();
+      long nextVersion = (currentVersion != null ? currentVersion : 0L) + 1L;
+      snapshotVersionState.write(nextVersion);
+      out.output(KV.of(nextVersion, Collections.unmodifiableMap(mapSnapshot)));
     }
   }
 
@@ -580,31 +594,60 @@ public abstract class TableMetadataDriver
     return candidate.getLocation().compareTo(current.getLocation()) > 0;
   }
 
-  static class MapMergerFn extends Combine.BinaryCombineFn<Map<String, SerializableTableSpec>> {
+  /**
+   * Combines versioned cache snapshots by keeping the highest monotonically increasing version.
+   *
+   * <p>Because {@link AccumulateTableMetadataMapDoFn} runs on a single key and emits complete
+   * snapshots with strictly increasing versions, keeping the maximum version with accumulating
+   * panes ensures out-of-order delivery before the global combine cannot overwrite a newer snapshot
+   * with a stale one, while still preserving table evictions and credential refreshes.
+   */
+  static class LatestSnapshotCombineFn
+      extends Combine.CombineFn<
+          KV<Long, Map<String, SerializableTableSpec>>,
+          KV<Long, Map<String, SerializableTableSpec>>,
+          Map<String, SerializableTableSpec>> {
+
     @Override
-    public Map<String, SerializableTableSpec> apply(
-        Map<String, SerializableTableSpec> left, Map<String, SerializableTableSpec> right) {
-      if (left == null || left.isEmpty()) {
-        return right != null ? right : Collections.emptyMap();
-      }
-      if (right == null || right.isEmpty()) {
-        return left;
-      }
-      Map<String, SerializableTableSpec> merged = new HashMap<>(left);
-      for (Map.Entry<String, SerializableTableSpec> entry : right.entrySet()) {
-        String tableId = entry.getKey();
-        SerializableTableSpec rightSpec = entry.getValue();
-        SerializableTableSpec leftSpec = merged.get(tableId);
-        if (leftSpec == null || isNewer(rightSpec, leftSpec)) {
-          merged.put(tableId, rightSpec);
-        }
-      }
-      return Collections.unmodifiableMap(merged);
+    public KV<Long, Map<String, SerializableTableSpec>> createAccumulator() {
+      return KV.of(0L, Collections.emptyMap());
     }
 
     @Override
-    public Map<String, SerializableTableSpec> identity() {
-      return Collections.emptyMap();
+    public KV<Long, Map<String, SerializableTableSpec>> addInput(
+        KV<Long, Map<String, SerializableTableSpec>> mutableAccumulator,
+        KV<Long, Map<String, SerializableTableSpec>> input) {
+      return input.getKey() > mutableAccumulator.getKey() ? input : mutableAccumulator;
+    }
+
+    @Override
+    public KV<Long, Map<String, SerializableTableSpec>> mergeAccumulators(
+        Iterable<KV<Long, Map<String, SerializableTableSpec>>> accumulators) {
+      KV<Long, Map<String, SerializableTableSpec>> latest = createAccumulator();
+      for (KV<Long, Map<String, SerializableTableSpec>> acc : accumulators) {
+        if (acc.getKey() > latest.getKey()) {
+          latest = acc;
+        }
+      }
+      return latest;
+    }
+
+    @Override
+    public Map<String, SerializableTableSpec> extractOutput(
+        KV<Long, Map<String, SerializableTableSpec>> accumulator) {
+      return accumulator.getValue();
+    }
+
+    @Override
+    public Coder<KV<Long, Map<String, SerializableTableSpec>>> getAccumulatorCoder(
+        CoderRegistry registry, Coder<KV<Long, Map<String, SerializableTableSpec>>> inputCoder) {
+      return inputCoder;
+    }
+
+    @Override
+    public Coder<Map<String, SerializableTableSpec>> getDefaultOutputCoder(
+        CoderRegistry registry, Coder<KV<Long, Map<String, SerializableTableSpec>>> inputCoder) {
+      return MapCoder.of(StringUtf8Coder.of(), SerializableTableSpec.getCoder());
     }
   }
 }

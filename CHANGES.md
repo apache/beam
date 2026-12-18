@@ -130,6 +130,7 @@
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 
+* (Java/Python) [IcebergIO] `TableMetadataDriver` now versions streaming table metadata cache snapshots and uses accumulating `Combine.globally` panes to prevent out-of-order metadata regressions. This changes internal DoFn state, windowing accumulation mode, and coders, making it an update-incompatible change for existing streaming pipelines using IcebergIO streaming writes with the side-input table cache enabled (`withSideInputTableCache()` in Java or `use_side_input_table_cache: true` on Managed `ICEBERG` writes); drain and redeploy rather than performing an in-place streaming update ([#42287](https://github.com/apache/beam/pull/42287)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Deprecations
@@ -138,6 +139,7 @@
 
 ## Bugfixes
 
+* (Python) Fixed `WriteToBigTable` leaking Bigtable client-side metrics exporter threads and SDK worker memory by reusing one `Client` per process per project, instead of closing a per-writer client on teardown (which does not release the client's internal data client) ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).
 * (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
@@ -150,7 +152,6 @@
 * (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Python) Fixed vLLM `RunInference` handlers silently dropping their `num_loaded_models_<tag>` GPU autoscaling signal after `#40816` began spawning shared models in dedicated processes, by keeping the vLLM server coordinator in the owning SDK worker process via `ModelHandler.should_spawn_model_process()` ([#42308](https://github.com/apache/beam/pull/42308)).
-* (Python) Fixed `WriteToBigTable` leaking Bigtable client-side metrics exporter threads and SDK worker memory by reusing one `Client` per process per project ([#42291](https://github.com/apache/beam/issues/42291)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

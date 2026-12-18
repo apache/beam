@@ -316,6 +316,74 @@ class TestWriteBigTable(unittest.TestCase):
             f"bigtable:{self._PROJECT_ID}.{self._INSTANCE_ID}.{self._TABLE_ID}"
         ]))
 
+  @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
+  @patch.object(bigtableio, 'Client', autospec=True)
+  def test_teardown_keeps_shared_client_open_after_last_bundle(
+      self, client_factory, batcher_factory):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
+    for _ in range(2):
+      write_fn.start_bundle()
+      write_fn.finish_bundle()
+
+    client_factory.assert_called_once()
+    self.assertEqual(batcher_factory.return_value.close.call_count, 2)
+    # The shared client is reused by other writers in the process, so
+    # teardown must not close it.
+    write_fn.teardown()
+    write_fn.teardown()
+    client_factory.return_value.close.assert_not_called()
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.service_call_metric)
+
+    # A later writer for the same project reuses the cached client.
+    other_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
+    other_fn.start_bundle()
+    other_fn.finish_bundle()
+    other_fn.teardown()
+    client_factory.assert_called_once()
+    client_factory.return_value.close.assert_not_called()
+
+  @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
+  @patch.object(bigtableio, 'Client', autospec=True)
+  def test_teardown_releases_references_when_batcher_close_fails(
+      self, client_factory, batcher_factory):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
+    write_fn.start_bundle()
+    close_error = RuntimeError('close failed')
+    batcher_factory.return_value.close.side_effect = close_error
+    with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
+      write_fn.teardown()
+    self.assertIn('Failed to close Bigtable MutationsBatcher', logs.output[0])
+    self.assertIs(logs.records[0].exc_info[1], close_error)
+
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.service_call_metric)
+    write_fn.teardown()
+    batcher_factory.return_value.close.assert_called_once_with()
+    client_factory.return_value.close.assert_not_called()
+
+  @patch.object(bigtableio, 'Client', autospec=True)
+  def test_teardown_after_partial_start(self, client_factory):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
+    client = client_factory.return_value
+    client.instance.side_effect = RuntimeError('instance unavailable')
+
+    for _ in range(2):
+      with self.assertRaisesRegex(RuntimeError, 'instance unavailable'):
+        write_fn.start_bundle()
+    write_fn.teardown()
+
+    # The client created before the failure stays cached for reuse and is
+    # not closed by teardown.
+    client_factory.assert_called_once()
+    client.close.assert_not_called()
+
   def test_write_metrics(self):
     MetricsEnvironment.process_wide_container().reset()
     write_fn = bigtableio._BigTableWriteFn(
