@@ -537,11 +537,11 @@ public class CommitRewriteFnTest {
   }
 
   /**
-   * M9. A rerun of a landed commit finds its stamp and outputs the same row. It does so after a
-   * response lost once the commit landed, after another writer replaced the outputs, and after the
-   * starting snapshot expired. If main is rolled back between attempts, the rerun lands again and
-   * its row names the new snapshot. When two attempts commit at once, one lands and the other finds
-   * its stamp.
+   * M9. A rerun of a landed commit finds its stamp before committing, and outputs the same row. It
+   * does so after a response lost once the commit landed, after another writer replaced the
+   * outputs, and after the starting snapshot expired. If main is rolled back between attempts, the
+   * rerun lands again and its row names the new snapshot. When two attempts commit at once, one
+   * lands and the other finds its stamp.
    */
   @Test
   public void testRerunsOfALandedCommit() throws Exception {
@@ -556,7 +556,10 @@ public class CommitRewriteFnTest {
         assertThrows(RuntimeException.class, () -> commit("rerun", REWRITE_ALL, results));
     assertCause(lost, CommitStateUnknownException.class);
     TestCatalog.fault = TestCatalog.Fault.NONE;
+    TestFileIO.reset();
     Row row = commit("rerun", REWRITE_ALL, results);
+    // The rerun finds the stamp before it commits, so core doesn't re-read the manifests
+    assertTrue(TestFileIO.OPENED.stream().noneMatch(path -> path.endsWith(".avro")));
     assertRewrote(table, row, planned(results), true);
 
     // After main is rolled back, the rerun lands again and names the new snapshot

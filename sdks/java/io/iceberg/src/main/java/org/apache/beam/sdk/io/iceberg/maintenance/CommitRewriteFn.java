@@ -324,19 +324,25 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     Map<String, String> summary = new HashMap<>(snapshotProperties);
     summary.put(RewriteOptions.RUN_ID_PROPERTY, runId);
     long startMillis = System.currentTimeMillis();
-    @Nullable Snapshot stamped = null;
+    // A rerun of a landed commit finds its stamp here, and skips the commit core would refuse
+    @Nullable Snapshot stamped = findStamp(prefix, table, runId, false);
+    boolean committed = false;
     try {
-      if (useStartingSequenceNumber && table.snapshot(startingSnapshotId) == null) {
-        throw new ValidationException(
-            "%sthe run's starting snapshot %s has expired. Keep snapshots longer than a run takes.",
-            prefix, startingSnapshotId);
+      if (stamped == null) {
+        if (useStartingSequenceNumber && table.snapshot(startingSnapshotId) == null) {
+          throw new ValidationException(
+              "%sthe run's starting snapshot %s has expired. Keep snapshots longer than a run"
+                  + " takes.",
+              prefix, startingSnapshotId);
+        }
+        new RewriteDataFilesCommitManager(
+                table, startingSnapshotId, useStartingSequenceNumber, summary)
+            .commitFileGroups(groups);
+        committed = true;
       }
-      new RewriteDataFilesCommitManager(
-              table, startingSnapshotId, useStartingSequenceNumber, summary)
-          .commitFileGroups(groups);
     } catch (ValidationException e) {
       try {
-        stamped = findStamp(prefix, table, runId);
+        stamped = findStamp(prefix, table, runId, true);
       } catch (RuntimeException lookup) {
         lookup.addSuppressed(e);
         throw lookup;
@@ -365,7 +371,7 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
           e);
     }
     if (stamped == null) {
-      stamped = findStamp(prefix, table, runId);
+      stamped = findStamp(prefix, table, runId, true);
       if (stamped == null) {
         throw new IllegalStateException(
             prefix
@@ -381,9 +387,10 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     rewrittenBytesCount.inc(bytes);
     removedDeleteFilesCount.inc(dvs);
     LOG.info(
-        "{}committed snapshot {}, which replaced {} data files of {} bytes with {} and removed {}"
+        "{}{} snapshot {}, which replaced {} data files of {} bytes with {} and removed {}"
             + " deletion vectors",
         prefix,
+        committed ? "committed" : "another attempt committed",
         stamped.snapshotId(),
         dataFiles,
         bytes,
@@ -405,10 +412,16 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
         + " shows it.";
   }
 
-  /** Returns the snapshot on main whose summary carries the run id, or null when none does. */
-  private static @Nullable Snapshot findStamp(String prefix, Table table, String runId) {
+  /**
+   * Returns the snapshot on main whose summary carries the run id, or null when none does. With
+   * {@code refresh}, it first refreshes the table.
+   */
+  private static @Nullable Snapshot findStamp(
+      String prefix, Table table, String runId, boolean refresh) {
     try {
-      table.refresh();
+      if (refresh) {
+        table.refresh();
+      }
       for (Snapshot snapshot : SnapshotUtil.currentAncestors(table)) {
         Map<String, String> summary = snapshot.summary();
         if (summary != null && runId.equals(summary.get(RewriteOptions.RUN_ID_PROPERTY))) {
