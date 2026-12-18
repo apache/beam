@@ -29,6 +29,7 @@ import apache_beam as beam
 from apache_beam.dataframe import expressions
 from apache_beam.dataframe import frame_base
 from apache_beam.dataframe import frames
+from apache_beam.dataframe import partitionings
 from apache_beam.dataframe.convert import to_dataframe
 from apache_beam.dataframe.doctests import teststring
 from apache_beam.runners.interactive import interactive_beam as ib
@@ -2159,6 +2160,93 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(lambda d: d.groupby(level=1).transform(np.sum), df)
     self._run_test(
         lambda d: d.groupby(level=1).filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_positional_levels(self):
+    for names, level, positions in [
+        (['a', 1], 1, [1]),
+        (['grp', 0], 'grp', [0]),
+        ([True, 'grp'], True, [0]),
+        ([True, 'grp'], 1, [1]),
+        (['a', 'b'], -1, [1]),
+        (['a', 'b'], [0, 0], [0, 0]),
+    ]:
+      with self.subTest(names=names, level=level):
+        index = pd.MultiIndex.from_product([[1, 2], [10, 20]], names=names)
+        df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
+
+        def grouped(d):
+          if isinstance(d, (pd.DataFrame, pd.Series)):
+            positional = d.index.set_names([None, None])
+            return d.groupby([
+                positional.get_level_values(i).rename(names[i])
+                for i in positions
+            ])
+          return d.groupby(level=level)
+
+        self._run_test(lambda d: grouped(d).sum(), df)
+        self._run_test(lambda d: grouped(d).sum(), df.v)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+
+  def test_groupby_boolean_index_name(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['grp', False])
+    df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
+
+    def transform(d):
+      key = d.index.get_level_values('grp') if isinstance(
+          d, pd.DataFrame) else 'grp'
+      return d.groupby(key).transform(np.sum)
+
+    self._run_test(transform, df)
+
+  def test_groupby_partition_options(self):
+    for keys, options in [
+        ([1., 1., np.nan, np.nan], {'dropna': False}),
+        (pd.Categorical(['a', 'b', 'a', 'b'], categories=list('abc')),
+         {'observed': True})
+    ]:
+      with self.subTest(options=options):
+        df = pd.DataFrame({'k': keys, 'v': [1, 2, 3, 4]})
+
+        def grouped(d):
+          return d.groupby('k', **options)
+
+        self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+        self._run_test(lambda d: grouped(d).filter(lambda g: len(g) == 2), df)
+
+  def test_groupby_apply_categorical_key(self):
+    keys = pd.Categorical(['a', 'b', 'b'])
+    df = pd.DataFrame({'k': keys, 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', observed=True).apply(lambda g: g[g.v != 2]),
+        df)
+    df['k'] = df.k.cat.add_categories(['c'])
+    self._run_test(
+        lambda d: d.groupby('k', observed=False).apply(lambda g: g.v.sum()),
+        df,
+        nonparallel=True)
+
+  def test_groupby_apply_missing_key(self):
+    df = pd.DataFrame({'k': [1., np.nan, np.nan], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', dropna=False).apply(lambda g: g[g.v != 2]), df)
+
+  def test_groupby_filter_duplicate_columns(self):
+    df = pd.DataFrame([[1, 10, 'a'], [1, 20, 'b'], [2, 30, 'c']],
+                      columns=['k', 'v', 'v'])
+    self._run_test(
+        lambda d: d.groupby('k').filter(lambda g: len(g) > 1, dropna=False), df)
+
+  def test_groupby_mixed_partition_preservation(self):
+    df = pd.DataFrame({'k': [1, 2], 'v': [2, 3]}).rename_axis('row')
+    deferred, = _get_deferred_args(df)
+    for keys, expected in [(['row', 'k'], True), (['k'], False)]:
+      expr = deferred.groupby(keys).transform(np.sum)._expr
+      available = expressions.output_partitioning(
+          expr.args()[0], partitionings.Index([0]))
+      self.assertEqual(
+          expr.requires_partition_by().is_subpartitioning_of(available),
+          expected)
 
   def test_groupby_filter_with_missing_values(self):
     df = pd.DataFrame({

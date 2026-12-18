@@ -401,26 +401,31 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
 
       index = self._expr.proxy().index
 
-      # Translate to level numbers only
-      grouping_indexes = [
-          l if isinstance(l, int) else index.names.index(l)
-          for l in grouping_indexes
-      ]
+      # Resolve positions once. In pandas a level named 0 or False can
+      # otherwise shadow position 0 during reorder_levels or droplevel.
+      def level_position(key):
+        if pd.api.types.is_integer(key):
+          return range(index.nlevels)[key]
+        return index.names.index(key)
 
-      # Only reductions need the grouped levels moved to the front.
-      # Row-wise operations shuffle the original frame by these positions.
+      grouping_indexes = [level_position(key) for key in grouping_indexes]
       to_group_with_index = self._expr
-      if index.nlevels == 1:
+      if grouping_indexes == list(range(index.nlevels)):
         to_group = self._expr
       else:
-        levels_to_drop = [
-            i for i in range(index.nlevels) if i not in grouping_indexes
-        ]
-        reordered = self.reorder_levels(grouping_indexes + levels_to_drop)
-        if levels_to_drop:
-          reordered = reordered.droplevel(
-              list(range(len(grouping_indexes), index.nlevels)))
-        to_group = reordered._expr
+
+        def select_levels(df):
+          arrays = _index_to_arrays(df.index)
+          selected = [arrays[i] for i in grouping_indexes]
+          if len(selected) == 1:
+            return df.set_axis(selected[0])
+          return df.set_axis(pd.MultiIndex.from_arrays(selected))
+
+        to_group = expressions.ComputedExpression(
+            'select_grouping_levels',
+            select_levels, [self._expr],
+            requires_partition_by=partitionings.Arbitrary(),
+            preserves_partition_by=partitionings.Singleton())
 
     elif callable(by):
 
@@ -561,7 +566,8 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
             'move_grouped_columns_to_index',
             append_grouping_keys, [self._expr],
             requires_partition_by=partitionings.Arbitrary(),
-            preserves_partition_by=partitionings.Singleton())
+            preserves_partition_by=partitionings.Index(
+                list(range(len(index_names)))))
       else:
         to_group_with_index = self._expr
 
@@ -4433,9 +4439,19 @@ class DeferredGroupBy(frame_base.DeferredFrame):
   def ndim(self):
     return self._expr.proxy().ndim
 
+  def _grouping_partitioning(self, levels=None):
+    # Unobserved categories must be emitted once across all partitions.
+    if self._kwargs.get('observed') is not True and any(
+        isinstance(array.dtype, pd.CategoricalDtype)
+        for array in _index_to_arrays(self._ungrouped.proxy().index)):
+      return partitionings.Singleton(reason=(
+          "Aggregations grouped by a categorical column are not currently "
+          "parallelizable (https://github.com/apache/beam/issues/21827)."))
+    return partitionings.Index(levels)
+
   def _partition_grouping(self):
     """Return the original proxy, shuffle levels, and per-partition grouper."""
-    group_keys = self._group_keys
+    options = dict(self._kwargs, group_keys=self._group_keys)
     by = self._grouping_labels
 
     if self._grouping_indexes is None:
@@ -4446,21 +4462,21 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         positional = df.index.set_names([None] * df.index.nlevels)
         key = positional.get_level_values(0).rename(df.index.names[0])
         index = positional.droplevel(0).set_names(df.index.names[1:])
-        return df.set_axis(index).groupby(key, group_keys=group_keys)
+        return df.set_axis(index).groupby(key, **options)
 
       return original, [0], group_by_external_key
 
     def group_by_labels(df):
       # Resolve each name once. An integer name can shadow a position when
       # pandas looks up the corresponding level a second time.
-      if any(pd.api.types.is_integer(name) for name in df.index.names):
+      if any(isinstance(name, (int, np.integer)) for name in df.index.names):
         arrays = _index_to_arrays(df.index)
         keys = [
             key if key in df.columns else arrays[df.index.names.index(key)]
             for key in by
         ]
-        return df.groupby(keys, group_keys=group_keys)
-      return df.groupby(by, group_keys=group_keys)
+        return df.groupby(keys, **options)
+      return df.groupby(by, **options)
 
     if not self._grouping_columns:
       levels = self._grouping_indexes
@@ -4470,10 +4486,11 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         return original, positions, group_by_labels
 
       def group_by_levels(df):
-        if any(pd.api.types.is_integer(name) for name in df.index.names):
+        if any(isinstance(name, (int, np.integer)) for name in df.index.names):
           arrays = _index_to_arrays(df.index)
-          return df.groupby([arrays[i] for i in levels], group_keys=group_keys)
-        return df.groupby(level=levels, group_keys=group_keys)
+          return df.groupby([arrays[i] for i in levels], **options)
+        level = levels[0] if len(levels) == 1 else levels
+        return df.groupby(level=level, **options)
 
       return original, levels, group_by_levels
 
@@ -4498,18 +4515,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     object of the same type as what will be returned when the pipeline is
     processing actual data. If the result is a pandas object it should have the
     same type and name (for a Series) or column types and names (for
-    a DataFrame) as the actual results.
-
-    Note that in pandas, ``apply`` attempts to detect if the index is unmodified
-    in ``func`` (indicating ``func`` is a transform) and drops the duplicate
-    index in the output. To determine this, pandas tests the indexes for
-    equality. However, Beam cannot do this since it is sensitive to the input
-    data; instead this implementation tests if the indexes are equivalent
-    with ``is``. See the `pandas 1.4.0 release notes
-    <https://pandas.pydata.org/docs/dev/whatsnew/v1.4.0.html#groupby-apply-consistent-transform-detection>`_
-    for a good explanation of the distinction between these approaches. In
-    practice, this just means that in some cases the Beam result will have
-    a duplicate index, whereas pandas would have dropped it."""
+    a DataFrame) as the actual results."""
 
     project = _maybe_project_func(self._projection)
     parent_frame, levels, group_partition = self._partition_grouping()
@@ -4520,53 +4526,22 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     fn_input = project(parent_frame)
     result = func(fn_input)
 
-    # By default do_apply will just call pandas apply()
-    # We override it below if necessary
-    do_apply = lambda gb: gb.apply(func, *args, **kwargs)
-
-    if (isinstance(result, pd.core.generic.NDFrame) and
-        result.index is fn_input.index):
-      # Special case where apply fn is a transform
-      # Note we trust that if the user fn produces a proxy with the identical
-      # index, it will produce results with identical indexes at execution
-      # time too
-      proxy = result
-    elif isinstance(result, pd.DataFrame):
-      # apply fn is not a transform, we need to make sure the original index
-      # values are prepended to the result's index
+    categorical_levels = {}
+    if isinstance(result, pd.DataFrame):
       proxy = result[:0]
-
-      # First adjust proxy
-      proxy.index = pd.MultiIndex.from_arrays(
-          _index_to_arrays(self._ungrouped.proxy().index) +
-          _index_to_arrays(proxy.index),
-          names=self._ungrouped.proxy().index.names + proxy.index.names)
-
-      # Then override do_apply function
-      new_index_names = self._ungrouped.proxy().index.names
-      if len(new_index_names) > 1:
-        def add_key_index(key, df):
-          # df is a dataframe or Series representing the result of func for
-          # a single key
-          # key is a tuple with the MultiIndex values for this key
-          df.index = pd.MultiIndex.from_arrays(
-              [[key[i]] * len(df) for i in range(len(new_index_names))] +
-              _index_to_arrays(df.index),
-              names=new_index_names + df.index.names)
-          return df
-      else:
-        def add_key_index(key, df):
-          # df is a dataframe or Series representing the result of func for
-          # a single key
-          df.index = pd.MultiIndex.from_arrays(
-              [[key] * len(df)] + _index_to_arrays(df.index),
-              names=new_index_names + df.index.names)
-          return df
-
-
-      do_apply = lambda gb: pd.concat([
-          add_key_index(k, func(gb.get_group(k), *args, **kwargs))
-          for k in gb.groups.keys()])
+      if self._group_keys:
+        keys = _index_to_arrays(self._ungrouped.proxy().index)
+        categorical_levels = {
+            i: key.dtype
+            for i, key in enumerate(keys)
+            if isinstance(key.dtype, pd.CategoricalDtype)
+        }
+        proxy.index = pd.MultiIndex.from_arrays(
+            keys +
+            _index_to_arrays(proxy.index),
+            names=self._ungrouped.proxy().index.names + proxy.index.names)
+    elif isinstance(result, pd.Series) and result.index is fn_input.index:
+      proxy = result
     elif isinstance(result, pd.Series):
       if isinstance(fn_input, pd.DataFrame):
         # DataFrameGroupBy
@@ -4593,7 +4568,16 @@ class DeferredGroupBy(frame_base.DeferredFrame):
           [], dtype=dtype, name=name, index=self._ungrouped.proxy().index)
 
     def do_partition_apply(df):
-      return do_apply(project(group_partition(df)))
+      # Let pandas build the result index. Looking up groups by key fails
+      # for NaN. With observed=True, pandas trims categories per partition.
+      # Keep a common dtype so concatenating partitions preserves categories.
+      output = project(group_partition(df)).apply(func, *args, **kwargs)
+      if categorical_levels and isinstance(output.index, pd.MultiIndex):
+        index_levels = list(output.index.levels)
+        for i, dtype in categorical_levels.items():
+          index_levels[i] = index_levels[i].astype(dtype)
+        output.index = output.index.set_levels(index_levels)
+      return output
 
     return DeferredDataFrame(
         expressions.ComputedExpression(
@@ -4601,7 +4585,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             do_partition_apply,
             [self._ungrouped_with_index],
             proxy=proxy,
-            requires_partition_by=partitionings.Index(levels),
+            requires_partition_by=self._grouping_partitioning(levels),
             preserves_partition_by=partitionings.Singleton()))
 
 
@@ -4645,13 +4629,16 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     # The final result will have the original indexes
     proxy.index = parent_frame.index
 
+    def do_transform(df):
+      return project(group_partition(df)).transform(fn, *args, **kwargs)
+
     return DeferredDataFrame(
         expressions.ComputedExpression(
             'transform',
-            lambda df: project(group_partition(df)).transform(fn, *args, **kwargs),
+            do_transform,
             [self._ungrouped_with_index],
             proxy=proxy,
-            requires_partition_by=partitionings.Index(levels),
+            requires_partition_by=self._grouping_partitioning(levels),
             preserves_partition_by=(partitionings.Singleton() if
                                     self._grouping_columns or
                                     self._grouping_indexes is None else
@@ -4683,7 +4670,15 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
     def filter_partition(df):
       result = project(group_partition(df)).filter(func, dropna=dropna)
-      return result if dropna else result.astype(proxy.dtypes)
+      if dropna:
+        return result
+      if isinstance(result, pd.DataFrame) and not result.columns.is_unique:
+        # A label-based dtype mapping cannot distinguish duplicate columns.
+        result = result.copy()
+        for i, dtype in enumerate(proxy.dtypes):
+          result.isetitem(i, result.iloc[:, i].astype(dtype))
+        return result
+      return result.astype(proxy.dtypes)
 
     return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
@@ -4691,7 +4686,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             filter_partition,
             [self._ungrouped_with_index],
             proxy=proxy,
-            requires_partition_by=partitionings.Index(levels),
+            requires_partition_by=self._grouping_partitioning(levels),
             preserves_partition_by=partitionings.Singleton()))
 
   @property  # type: ignore
@@ -4818,13 +4813,6 @@ def _liftable_agg(meth, postagg_meth=None):
     if 'min_count' in kwargs:
       return _unliftable_agg(meth)(self, *args, **kwargs)
 
-    to_group = self._ungrouped.proxy().index
-    # With observed=True a partition emits only the categories it holds, so the
-    # aggregation is parallelizable like any other grouping.
-    only_observed_categories = self._kwargs.get('observed') is True
-    is_categorical_grouping = not only_observed_categories and any(
-        isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
-        for i in range(to_group.nlevels))
     grouping_columns = self._grouping_columns
     groupby_kwargs = self._kwargs
     group_keys = self._group_keys
@@ -4852,12 +4840,7 @@ def _liftable_agg(meth, postagg_meth=None):
             _groupby_index(df, [], group_keys, groupby_kwargs),
             post_agg_name)(**kwargs),
         [pre_agg],
-        requires_partition_by=(partitionings.Singleton(reason=(
-            "Aggregations grouped by a categorical column are not currently "
-            "parallelizable (https://github.com/apache/beam/issues/21827)."
-        ))
-                               if is_categorical_grouping
-                               else partitionings.Index()),
+        requires_partition_by=self._grouping_partitioning(),
         preserves_partition_by=partitionings.Arbitrary())
     return frame_base.DeferredFrame.wrap(post_agg)
 
@@ -4871,13 +4854,7 @@ def _unliftable_agg(meth):
   def wrapper(self, *args, **kwargs):
     assert isinstance(self, DeferredGroupBy)
 
-    to_group = self._ungrouped.proxy().index
     group_keys = self._group_keys
-    only_observed_categories = self._kwargs.get('observed') is True
-    is_categorical_grouping = not only_observed_categories and any(
-        isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
-        for i in range(to_group.nlevels))
-
     grouping_columns = self._grouping_columns
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)
@@ -4908,12 +4885,7 @@ def _unliftable_agg(meth):
         lambda df: getattr(grouped(df), agg_name)(**kwargs),
         [self._ungrouped],
         proxy=proxy,
-        requires_partition_by=(partitionings.Singleton(reason=(
-            "Aggregations grouped by a categorical column are not currently "
-            "parallelizable (https://github.com/apache/beam/issues/21827)."
-        ))
-                               if is_categorical_grouping
-                               else partitionings.Index()),
+        requires_partition_by=self._grouping_partitioning(),
         # Some aggregation methods (e.g. corr/cov) add additional index levels.
         # We only preserve the ones that existed _before_ the groupby.
         preserves_partition_by=partitionings.Index(
