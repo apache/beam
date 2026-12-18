@@ -130,14 +130,6 @@ public class SchemaCoder<T> extends CustomCoder<T> {
   }
 
   @Override
-  public boolean isRegisterByteSizeObserverCheap(T value) {
-    if (value == null) {
-      return false;
-    }
-    return getDelegateCoder().isRegisterByteSizeObserverCheap(toRowFunction.apply(value));
-  }
-
-  @Override
   public void registerByteSizeObserver(T value, ElementByteSizeObserver observer) throws Exception {
     getDelegateCoder().registerByteSizeObserver(toRowFunction.apply(value), observer);
   }

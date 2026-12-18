@@ -135,7 +135,7 @@ public class BigQueryFilter implements BeamSqlTableFilter {
             numberOfInputRefs += childSupported.getRight();
           }
           // Predicate functions, where more than one field is involved are unsupported.
-          isSupported = numberOfInputRefs < 2 && childSupported.getLeft();
+          isSupported = isSupported && numberOfInputRefs < 2 && childSupported.getLeft();
         }
       }
     } else if (node instanceof RexInputRef) {

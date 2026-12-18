@@ -28,10 +28,33 @@ import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Types;
 
 public class TestFixtures {
+  /**
+   * A catalog config without catalog properties, so it has no secret placeholders. Used to build
+   * specs of tables that tests don't load from an {@link IcebergCatalogConfig}.
+   */
+  public static final IcebergCatalogConfig CATALOG_CONFIG_WITHOUT_PROPERTIES =
+      IcebergCatalogConfig.builder().setCatalogName("test_catalog").build();
+
+  /** Returns the {@link SerializableTableSpec} of a table without secret placeholders. */
+  public static SerializableTableSpec tableSpec(TableIdentifier tableId, Table table) {
+    return SerializableTableSpec.fromTable(
+        IcebergUtils.tableIdentifierToString(tableId), table, CATALOG_CONFIG_WITHOUT_PROPERTIES);
+  }
+
+  /**
+   * Like {@link #tableSpec(TableIdentifier, Table)}, using {@link Table#name()} as the table
+   * identifier string.
+   */
+  public static SerializableTableSpec tableSpec(Table table) {
+    return SerializableTableSpec.fromTable(table.name(), table, CATALOG_CONFIG_WITHOUT_PROPERTIES);
+  }
+
   public static final Schema SCHEMA =
       new Schema(
           required(1, "id", Types.LongType.get()), optional(2, "data", Types.StringType.get()));

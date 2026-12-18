@@ -28,6 +28,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -66,6 +67,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
@@ -207,6 +209,54 @@ public class TableMetadataDriverTest implements Serializable {
               assertEquals(realTable.schema().asStruct(), spec.getSchema().asStruct());
               assertEquals(realTable.spec(), spec.getPartitionSpec());
               assertNotNull(spec.getFileIO());
+              return null;
+            });
+
+    pipeline.run();
+  }
+
+  @Test
+  public void testSpecOutputKeepsSecretPlaceholders() {
+    getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
+    String placeholder = "${type:UpperCaseTestSecret;secret:driver-token}";
+    IcebergCatalogConfig secretConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("hadoop")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type", "hadoop", "warehouse", warehouseLocation, "custom.token", placeholder))
+            .build();
+
+    PCollection<Row> input =
+        pipeline
+            .apply(
+                Create.of(
+                    Row.withSchema(BEAM_SCHEMA)
+                        .withFieldValue("id", 1L)
+                        .withFieldValue("data", "val")
+                        .withFieldValue("dest", null)
+                        .build()))
+            .setCoder(RowCoder.of(BEAM_SCHEMA));
+
+    PCollection<KV<String, @Nullable SerializableTableSpec>> specs =
+        input.apply(
+            TableMetadataDriver.builder()
+                .setCatalogConfig(secretConfig)
+                .setDynamicDestinations(SINGLE_TABLE_DYNAMIC_DESTINATIONS)
+                .build());
+
+    // The specs are output to a PCollection, so their FileIO JSON has the placeholder, not the
+    // secret. Their FileIO gets the resolved value.
+    PAssert.that(specs)
+        .satisfies(
+            elements -> {
+              SerializableTableSpec spec =
+                  checkNotNull(Iterables.getOnlyElement(elements).getValue());
+              String fileIoJson = spec.getFileIoJson();
+              assertEquals(
+                  placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+              assertFalse(fileIoJson, fileIoJson.contains("DRIVER-TOKEN"));
+              assertEquals("DRIVER-TOKEN", spec.getFileIO().properties().get("custom.token"));
               return null;
             });
 
@@ -1294,13 +1344,13 @@ public class TableMetadataDriverTest implements Serializable {
   public void testMapMergerFnCommutativeAndTimestampAware() {
     TableIdentifier tableIdA = TableIdentifier.of("default", "merge_table_a");
     Table realTableA = getCatalog().createTable(tableIdA, ICEBERG_SCHEMA);
-    SerializableTableSpec baseA = SerializableTableSpec.fromTable(tableIdA, realTableA);
+    SerializableTableSpec baseA = TestFixtures.tableSpec(tableIdA, realTableA);
     SerializableTableSpec specAOld = baseA.toBuilder().setLastUpdatedMillis(1000L).build();
     SerializableTableSpec specANew = baseA.toBuilder().setLastUpdatedMillis(2000L).build();
 
     TableIdentifier tableIdB = TableIdentifier.of("default", "merge_table_b");
     Table realTableB = getCatalog().createTable(tableIdB, ICEBERG_SCHEMA);
-    SerializableTableSpec baseB = SerializableTableSpec.fromTable(tableIdB, realTableB);
+    SerializableTableSpec baseB = TestFixtures.tableSpec(tableIdB, realTableB);
     SerializableTableSpec specB = baseB.toBuilder().setLastUpdatedMillis(1500L).build();
 
     TableMetadataDriver.MapMergerFn fn = new TableMetadataDriver.MapMergerFn();
@@ -1328,7 +1378,7 @@ public class TableMetadataDriverTest implements Serializable {
   public void testMapMergerFnTieBreaksBySchemaIdCommutatively() {
     TableIdentifier tableId = TableIdentifier.of("default", "tie_break_table");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA);
-    SerializableTableSpec baseSpec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec baseSpec = TestFixtures.tableSpec(tableId, realTable);
     SerializableTableSpec specSchema0 =
         baseSpec.toBuilder().setLastUpdatedMillis(1000L).setSchemaId(0).build();
     SerializableTableSpec specSchema1 =

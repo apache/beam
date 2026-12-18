@@ -196,7 +196,7 @@ ml_base_core = [
     'pyod>=0.7.6',  # 0.7.5 crashes setuptools
     # Keep in line with the tensorflow extra and the py*-tensorflow-*
     # environments in tox.ini.
-    'tensorflow>=2.16.0,<2.22',
+    'tensorflow>=2.16.0,<2.23',
     # tensorflow transitive dep, lower versions not compatible with Python3.10+
     'absl-py>=0.12.0',
     # tensorflow-hub<0.16 imports tf.compat.v1.estimator, which was removed in
@@ -671,19 +671,19 @@ if __name__ == '__main__':
           # in https://github.com/apache/beam/blob/master/sdks/python/tox.ini
           # For more info, see
           # https://docs.google.com/document/d/1c84Gc-cZRCfrU8f7kWGsNR2o8oSRjCM-dGHO9KvPWPw/edit?usp=sharing
-          'torch': ['torch>=2.3.0,<2.15.0'],
+          'torch': ['torch>=2.3.0,<2.16.0'],
           'tensorflow': [
               # tensorflow 2.16 is the first release with Keras 3 and
               # Python 3.12 wheels. tensorflow<2.20 requires protobuf<6, which
               # cannot be installed alongside the gcp extra (protobuf>=6.33.5
               # via google-cloud-bigtable).
-              'tensorflow>=2.16.0,<2.22',
+              'tensorflow>=2.16.0,<2.23',
               'absl-py>=0.12.0'
           ],
           'transformers': [
               # Keep in line with the py311-transformers-* environments in
               # tox.ini.
-              'transformers>=4.41.0,!=4.56.*,<5.21.0',
+              'transformers>=4.41.0,!=4.56.*,<5.28.0',
               'tensorflow>=2.12.0',
               # torch>=2.12 Linux wheels require triton>=3.7,
               # which segfaults/aborts when imported after tensorflow.
@@ -711,7 +711,7 @@ if __name__ == '__main__':
               # TensorFlow and PyTorch models.
               'skl2onnx>=1.17.0,<2',
               'tf2onnx>=1.17.0,<1.18',
-              'tensorflow>=2.18.0,<2.22',
+              'tensorflow>=2.18.0,<2.23',
               'torch>=2.3.0,<2.12.0',
               'onnxscript>=0.5.0,<1',
               'absl-py>=0.12.0'
