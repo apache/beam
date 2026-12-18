@@ -2095,6 +2095,61 @@ class GroupByTest(_AbstractFrameTest):
         self._run_test(
             lambda d: d.groupby(keys).filter(lambda g: len(g) > 1), df)
 
+  def test_groupby_integer_label_after_first_key(self):
+    df = pd.DataFrame({
+        'a': ['x', 'x', 'y', 'y'], 0: [10] * 4, 'v': [1, 2, 3, 4]
+    })
+    self._run_test(lambda d: d.groupby(['a', 0]).sum(), df)
+    self._run_test(lambda d: d.groupby(['a', 0])[0].count(), df)
+    indexed = df.rename_axis('row').set_index(['a', 0], append=True)
+
+    def median(d):
+      keys = ['a', 0]
+      if isinstance(d, pd.DataFrame):
+        keys = [d.index.get_level_values(key) for key in keys]
+      return d.groupby(keys).median()
+
+    self._run_test(median, indexed)
+
+  def test_groupby_shadowed_partition_level(self):
+    index = pd.MultiIndex.from_product([['a', 'b'], range(10)],
+                                       names=['grp', 0])
+    df = pd.DataFrame({'v': range(len(index))}, index=index)
+
+    def grouped(d):
+      # Use explicit values for the pandas reference to avoid integer names
+      # shadowing level positions inside pandas itself.
+      key = d.index.get_level_values('grp') if isinstance(
+          d, pd.DataFrame) else 'grp'
+      return d.groupby(key)
+
+    self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+    self._run_test(lambda d: grouped(d).transform(np.sum), df)
+    self._run_test(lambda d: grouped(d).filter(lambda g: len(g) == 10), df)
+
+  def test_groupby_filter_with_missing_values(self):
+    df = pd.DataFrame({
+        'key': ['a', 'a', 'b'], 'val': [1, 2, 3], 'flag': [True, False, True]
+    })
+    self._run_test(
+        lambda d: d.groupby('key').filter(lambda g: len(g) > 1, dropna=False),
+        df)
+    self._run_test(
+        lambda d: d.groupby('key')['val'].filter(
+            lambda g: len(g) > 1, dropna=False),
+        df)
+
+  def test_groupby_snapshots_keys(self):
+    df = pd.DataFrame({'key': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+
+    def transform(d):
+      keys = ['key']
+      grouped = d.groupby(keys)
+      keys.append('v')
+      return grouped['v'].transform(np.sum)
+
+    self._run_test(transform, df)
+
   def test_groupby_integer_column_transform(self):
     df = pd.DataFrame({0: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
     self._run_test(lambda df: df.groupby([0])[0].transform(np.sum), df)
@@ -2251,6 +2306,8 @@ class GroupByTest(_AbstractFrameTest):
     })
 
     self._run_test(lambda df: df.groupby('group').group.count(), df)
+    self._run_test(
+        lambda d: d.groupby('group').agg(key_count=('group', 'count')), df)
     self._run_test(
         lambda df: df.groupby('group')['group'].agg(lambda s: s.min()), df)
     self._run_test(lambda df: df.groupby(['group', 'bar'])['bar'].median(), df)

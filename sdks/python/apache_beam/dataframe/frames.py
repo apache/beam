@@ -511,8 +511,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
           reason="order-sensitive")
 
     elif isinstance(self, DeferredDataFrame):
-      if not isinstance(by, list):
-        by = [by]
+      by = list(by) if isinstance(by, list) else [by]
       # Find the columns that we need to move into the index so we can group by
       # them
       grouping_labels = by
@@ -4336,7 +4335,9 @@ for meth in ('filter', ):
 
 
 def _groupby_index(df, grouping_columns, group_keys, kwargs):
-  if grouping_columns:
+  if grouping_columns or any(
+      isinstance(name, (int, np.integer)) for name in df.index.names):
+    # Extract integer-named levels by position before restoring their names.
     # Group by the actual columns where possible. Pandas then excludes them
     # from default aggregations but keeps them available for explicit selection.
     positional_index = df.index.set_names([None] * df.index.nlevels)
@@ -4436,27 +4437,37 @@ class DeferredGroupBy(frame_base.DeferredFrame):
   def _partition_grouping(self):
     """Return the original proxy, shuffle levels, and per-partition grouper."""
     group_keys = self._group_keys
+    by = self._grouping_labels
+
+    def group_by_labels(df):
+      # Some pandas versions resolve index names to positions and then look
+      # those positions up as names again. Supply the level values directly.
+      if any(isinstance(name, (int, np.integer)) for name in df.index.names):
+        by_values = [
+            key if key in df.columns else df.index.get_level_values(key)
+            for key in by
+        ]
+        return df.groupby(by_values, group_keys=group_keys)
+      return df.groupby(by, group_keys=group_keys)
+
     if not self._grouping_columns:
       levels = self._grouping_indexes
       original = self._ungrouped_with_index.proxy()
-      by = self._grouping_labels
       if by is not None:
         positions = [original.index.names.index(name) for name in levels]
-        return (original, positions,
-                lambda df: df.groupby(by, group_keys=group_keys))
+        return original, positions, group_by_labels
       return (original, levels,
               lambda df: df.groupby(level=levels, group_keys=group_keys))
 
     # append_grouping_keys places the original index before the column keys.
     original = self._ungrouped_with_index.args()[0].proxy()
     names = list(original.index.names)
-    by = self._grouping_labels
     appended = list(range(len(names), len(names) + len(self._grouping_columns)))
     levels = [names.index(name) for name in self._grouping_indexes] + appended
 
     def group_partition(df):
       df = df.droplevel(appended).rename_axis(names)
-      return df.groupby(by, group_keys=group_keys)
+      return group_by_labels(df)
 
     return original, levels, group_partition
 
@@ -4491,8 +4502,9 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     fn_input = project(parent_frame)
     result = func(fn_input)
     def index_to_arrays(index):
-      return [index.get_level_values(level)
-              for level in range(index.nlevels)]
+      positional = index.set_names([None] * index.nlevels)
+      return [positional.get_level_values(i).rename(name)
+              for i, name in enumerate(index.names)]
 
 
     # By default do_apply will just call pandas apply()
@@ -4599,8 +4611,14 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     fn_input = project(parent_frame)
     if self._projection is lib.no_default and self._grouping_columns:
       fn_input = fn_input.drop(columns=self._grouping_columns)
-    result = fn(fn_input)
-    if isinstance(result, pd.core.generic.NDFrame):
+    result = fn(fn_input, *args, **kwargs)
+    if isinstance(fn_input, pd.DataFrame) and isinstance(result, pd.Series):
+      # A reduction on each column is broadcast back to the input rows.
+      proxy = fn_input.copy()
+      for i in range(len(proxy.columns)):
+        value = fn(fn_input.iloc[:, i], *args, **kwargs)
+        proxy.isetitem(i, pd.Series(value).iloc[:0])
+    elif isinstance(result, pd.core.generic.NDFrame):
       proxy = result[:0]
 
     else:
@@ -4621,7 +4639,9 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             [self._ungrouped_with_index],
             proxy=proxy,
             requires_partition_by=partitionings.Index(levels),
-            preserves_partition_by=partitionings.Index(self._grouping_indexes)))
+            preserves_partition_by=(partitionings.Singleton() if
+                                    self._grouping_columns else
+                                    partitionings.Index(levels))))
 
   @frame_base.with_docs_from(DataFrameGroupBy)
   def pipe(self, func, *args, **kwargs):
@@ -4639,12 +4659,17 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
     original, levels, group_partition = self._partition_grouping()
     project = _maybe_project_func(self._projection)
+    proxy = project(original)
+    if not dropna and not func(proxy):
+      # Let pandas choose the missing-value dtype for each projected column.
+      proxy = proxy.reset_index(drop=True).reindex([0]).iloc[:0]
+      proxy.index = original.index
     return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
             'groupby_filter',
             lambda df: project(group_partition(df)).filter(func, dropna=dropna),
             [self._ungrouped_with_index],
-            proxy=project(original),
+            proxy=proxy,
             requires_partition_by=partitionings.Index(levels),
             preserves_partition_by=partitionings.Singleton()))
 
@@ -4803,9 +4828,7 @@ def _liftable_agg(meth, postagg_meth=None):
     post_agg = expressions.ComputedExpression(
         'post_combine_' + post_agg_name,
         lambda df: getattr(
-            df.groupby(level=list(range(df.index.nlevels)),
-                       group_keys=group_keys,
-                       **groupby_kwargs),
+            _groupby_index(df, [], group_keys, groupby_kwargs),
             post_agg_name)(**kwargs),
         [pre_agg],
         requires_partition_by=(partitionings.Singleton(reason=(
