@@ -25,10 +25,13 @@ import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheStats;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.math.LongMath;
 import com.google.common.net.HostAndPort;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.PrintWriter;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -105,7 +108,10 @@ import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.Windmi
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillStubFactoryFactoryImpl;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
+import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributor;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributors;
+import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetRefresher;
+import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetSpender;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.StreamingWorkScheduler;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.FailureTracker;
 import org.apache.beam.runners.dataflow.worker.windmill.work.processing.failures.StreamingApplianceFailureTracker;
@@ -166,6 +172,9 @@ public final class StreamingDataflowWorker {
   /** Maximum total byte budget distributed across GetWork streams in DirectPath mode. */
   private static final long MAX_DIRECT_PATH_GET_WORK_FETCH_BYTES = 120L << 20; // 120m
 
+  // Upper bound on the default bytes target when GetWork budgeting is enabled.
+  private static final long MAX_BUDGETED_TARGET_BYTES = 2L << 30; // 2g
+
   /** Maximum number of failure stacktraces to report in each update sent to backend. */
   private static final int MAX_FAILURES_TO_REPORT_IN_UPDATE = 1000;
 
@@ -212,6 +221,7 @@ public final class StreamingDataflowWorker {
   private final GrpcWindmillStreamFactory windmillStreamFactory;
   private final StreamingWorkScheduler streamingWorkScheduler;
   private final ThrottlingGetDataMetricTracker getDataMetricTracker;
+  private final @Nullable GetWorkBudgetRefresher getWorkBudgetRefresher;
 
   private StreamingDataflowWorker(
       WindmillServerStub windmillServer,
@@ -260,6 +270,17 @@ public final class StreamingDataflowWorker {
     this.clientId = clientId;
     this.windmillServer = windmillServer;
     this.windmillStreamFactory = windmillStreamFactory;
+    @SuppressWarnings("methodref.receiver.bound")
+    GetWorkBudgetRefresher budgetRefresher =
+        isGetWorkBudgetingEnabled(options)
+            ? GetWorkBudgetRefresher.create(this::refreshGetWorkBudget)
+            : null;
+    this.getWorkBudgetRefresher = budgetRefresher;
+    if (budgetRefresher != null) {
+      @SuppressWarnings("methodref.receiver.bound")
+      Runnable requestBudgetRefresh = this::maybeRequestGetWorkBudgetRefresh;
+      workUnitExecutor.setOnCountersDecremented(requestBudgetRefresh);
+    }
     this.streamingWorkScheduler =
         StreamingWorkScheduler.create(
             options,
@@ -401,17 +422,16 @@ public final class StreamingDataflowWorker {
       ThrottlingGetDataMetricTracker getDataMetricTracker,
       MemoryMonitor memoryMonitor,
       GrpcDispatcherClient dispatcherClient) {
+    boolean getWorkBudgetingEnabled = isGetWorkBudgetingEnabled(options);
     WeightedSemaphore<Commit> maxCommitByteSemaphore = Commits.maxCommitByteSemaphore();
     ChannelCache channelCache =
         createChannelCache(options, checkNotNull(configFetcher), dispatcherClient);
-    @SuppressWarnings("methodref.receiver.bound")
+    BoundedQueueExecutor workExecutor = checkNotNull(this.workUnitExecutor);
+    @SuppressWarnings({"methodref.receiver.bound", "method.invocation"})
     FanOutStreamingEngineWorkerHarness fanOutStreamingEngineWorkerHarness =
         FanOutStreamingEngineWorkerHarness.create(
             createJobHeader(options, clientId),
-            GetWorkBudget.builder()
-                .setItems(chooseMaxBundlesOutstanding(options))
-                .setBytes(MAX_DIRECT_PATH_GET_WORK_FETCH_BYTES)
-                .build(),
+            () -> totalDirectPathGetWorkBudget(options, workExecutor),
             windmillStreamFactory,
             (workItem,
                 serializedWorkItemSize,
@@ -419,24 +439,30 @@ public final class StreamingDataflowWorker {
                 processingContext,
                 drainMode,
                 appliedFinalizeIds,
-                getWorkStreamLatencies) ->
-                checkNotNull(computationStateCache)
-                    .get(processingContext.computationId())
-                    .ifPresent(
-                        computationState -> {
-                          memoryMonitor.waitForResources("GetWork");
-                          streamingWorkScheduler.queueAppliedFinalizeIds(appliedFinalizeIds);
-                          streamingWorkScheduler.scheduleWork(
-                              computationState,
-                              workItem,
-                              serializedWorkItemSize,
-                              watermarks,
-                              processingContext,
-                              drainMode,
-                              getWorkStreamLatencies);
-                        }),
+                getWorkStreamLatencies) -> {
+              Optional<ComputationState> computationState =
+                  checkNotNull(computationStateCache).get(processingContext.computationId());
+              if (computationState.isPresent()) {
+                if (!streamingWorkScheduler.usesWorkReservation(processingContext)) {
+                  memoryMonitor.waitForResources("GetWork");
+                }
+                streamingWorkScheduler.queueAppliedFinalizeIds(appliedFinalizeIds);
+                streamingWorkScheduler.scheduleWork(
+                    computationState.get(),
+                    workItem,
+                    serializedWorkItemSize,
+                    watermarks,
+                    processingContext,
+                    drainMode,
+                    getWorkStreamLatencies);
+              } else if (getWorkBudgetingEnabled) {
+                this.maybeRequestGetWorkBudgetRefresh();
+              }
+            },
             ChannelCachingRemoteStubFactory.create(options.getGcpCredential(), channelCache),
-            GetWorkBudgetDistributors.distributeEvenly(),
+            getWorkBudgetingEnabled
+                ? createActiveWorkAwareBudgetDistributor()
+                : GetWorkBudgetDistributors.distributeEvenly(),
             checkNotNull(dispatcherClient),
             commitWorkStream ->
                 StreamingEngineWorkCommitter.builder()
@@ -562,10 +588,16 @@ public final class StreamingDataflowWorker {
               checkNotNull(this.dispatcherClient));
       this.streamingWorkerHarness.set(newHarnessFactoryOutput.streamingWorkerHarness());
       streamingWorkerHarness.get().start();
+      if (getWorkBudgetRefresher != null) {
+        getWorkBudgetRefresher.resume();
+      }
       LOG.debug("Started FanOutStreamingEngineWorkerHarness");
     } else {
       LOG.info("Switching connectivity type from DIRECTPATH to CLOUDPATH");
       LOG.debug("Shutting down FanOutStreamingEngineWorkerHarness");
+      if (getWorkBudgetRefresher != null) {
+        getWorkBudgetRefresher.pause();
+      }
       streamingWorkerHarness.get().shutdown();
       newHarnessFactoryOutput =
           createSingleSourceWorkerHarness(
@@ -599,6 +631,83 @@ public final class StreamingDataflowWorker {
             .build());
     this.statusPages.get().start(this.options);
     LOG.info("Started new StreamingWorkerStatusPages instance.");
+  }
+
+  @VisibleForTesting
+  GetWorkBudgetDistributor createActiveWorkAwareBudgetDistributor(
+      @UnknownInitialization StreamingDataflowWorker this) {
+    GetWorkBudgetDistributor evenDistributor = GetWorkBudgetDistributors.distributeEvenly();
+    return new GetWorkBudgetDistributor() {
+      @Override
+      public <T extends GetWorkBudgetSpender> void distributeBudget(
+          ImmutableCollection<T> budgetSpenders, GetWorkBudget totalGetWorkBudget) {
+        if (budgetSpenders.isEmpty() || totalGetWorkBudget.equals(GetWorkBudget.noBudget())) {
+          return;
+        }
+        GetWorkBudget active = activeAndQueuedGetWorkBudget();
+        long itemThreshold = LongMath.divide(totalGetWorkBudget.items(), 2, RoundingMode.CEILING);
+        long byteThreshold = LongMath.divide(totalGetWorkBudget.bytes(), 2, RoundingMode.CEILING);
+        if ((totalGetWorkBudget.items() > 0 && active.items() >= itemThreshold)
+            || (totalGetWorkBudget.bytes() > 0 && active.bytes() >= byteThreshold)) {
+          // Sets maxGetWorkBudget to (0, 0) without sending extensions or losing active counts.
+          budgetSpenders.forEach(spender -> spender.setBudget(GetWorkBudget.noBudget()));
+          return;
+        }
+        evenDistributor.distributeBudget(budgetSpenders, totalGetWorkBudget.subtract(active));
+      }
+    };
+  }
+
+  /**
+   * Work the worker already holds, as counted by the work executor. This includes work queued
+   * behind its key, since {@link ComputationState#tryActivateWork} reserves executor capacity
+   * before activating work. Work waiting on its commit is not counted; the commit queue limits it.
+   * While the memory monitor reports GC thrashing, reports the full target so no new work is
+   * requested.
+   */
+  @VisibleForTesting
+  GetWorkBudget activeAndQueuedGetWorkBudget() {
+    if (memoryMonitor.memoryMonitor().isThrashing()) {
+      return GetWorkBudget.builder()
+          .setItems(workUnitExecutor.targetElementsOutstanding())
+          .setBytes(workUnitExecutor.targetBytesOutstanding())
+          .build();
+    }
+    return GetWorkBudget.builder()
+        .setItems(workUnitExecutor.elementsOutstanding())
+        .setBytes(workUnitExecutor.bytesOutstanding())
+        .build();
+  }
+
+  @VisibleForTesting
+  void refreshGetWorkBudget() {
+    if (!isGetWorkBudgetingEnabled(options)) {
+      return;
+    }
+    StreamingWorkerHarness harness = this.streamingWorkerHarness.get();
+    if (harness != null) {
+      harness.refreshBudget();
+    }
+  }
+
+  private void maybeRequestGetWorkBudgetRefresh() {
+    if (getWorkBudgetRefresher == null || memoryMonitor.memoryMonitor().isThrashing()) {
+      return;
+    }
+    long itemThreshold =
+        LongMath.divide(workUnitExecutor.targetElementsOutstanding(), 2, RoundingMode.CEILING);
+    long byteThreshold =
+        LongMath.divide(workUnitExecutor.targetBytesOutstanding(), 2, RoundingMode.CEILING);
+    if (workUnitExecutor.elementsOutstanding() < itemThreshold
+        && workUnitExecutor.bytesOutstanding() < byteThreshold) {
+      getWorkBudgetRefresher.requestRefresh();
+    }
+  }
+
+  @VisibleForTesting
+  @Nullable
+  GetWorkBudgetRefresher getWorkBudgetRefresher() {
+    return getWorkBudgetRefresher;
   }
 
   @VisibleForTesting
@@ -907,6 +1016,41 @@ public final class StreamingDataflowWorker {
       int localRetryTimeoutMs,
       StreamingCounters streamingCounters,
       WindmillStubFactoryFactory stubFactory) {
+    return forTesting(
+        prePopulatedStateNameMappings,
+        windmillServer,
+        mapTasks,
+        mapTaskExecutorFactory,
+        workUnitClient,
+        options,
+        publishCounters,
+        hotKeyLogger,
+        clock,
+        executorSupplier,
+        globalConfigHandle,
+        localRetryTimeoutMs,
+        streamingCounters,
+        stubFactory,
+        MemoryMonitor.fromOptions(options));
+  }
+
+  @VisibleForTesting
+  static StreamingDataflowWorker forTesting(
+      Map<String, String> prePopulatedStateNameMappings,
+      WindmillServerStub windmillServer,
+      List<MapTask> mapTasks,
+      DataflowMapTaskExecutorFactory mapTaskExecutorFactory,
+      WorkUnitClient workUnitClient,
+      DataflowWorkerHarnessOptions options,
+      boolean publishCounters,
+      HotKeyLogger hotKeyLogger,
+      Supplier<Instant> clock,
+      Function<String, ScheduledExecutorService> executorSupplier,
+      StreamingGlobalConfigHandleImpl globalConfigHandle,
+      int localRetryTimeoutMs,
+      StreamingCounters streamingCounters,
+      WindmillStubFactoryFactory stubFactory,
+      MemoryMonitor memoryMonitor) {
     ConcurrentMap<String, StageInfo> stageInfo = new ConcurrentHashMap<>();
     MultiKeyBundleOptions multiKeyBundleOptions = MultiKeyBundleOptions.fromOptions(options);
     BoundedQueueExecutor workExecutor = createWorkUnitExecutor(options, multiKeyBundleOptions);
@@ -956,7 +1100,6 @@ public final class StreamingDataflowWorker {
                 workExecutor,
                 stateNameMap,
                 stateCache.forComputation(mapTask.getStageName())));
-    MemoryMonitor memoryMonitor = MemoryMonitor.fromOptions(options);
     FailureTracker failureTracker =
         options.isEnableStreamingEngine()
             ? StreamingEngineFailureTracker.create(
@@ -1027,7 +1170,8 @@ public final class StreamingDataflowWorker {
         multiKeyBundleOptions);
   }
 
-  private static GrpcWindmillStreamFactory.Builder createGrpcwindmillStreamFactoryBuilder(
+  @VisibleForTesting
+  static GrpcWindmillStreamFactory.Builder createGrpcwindmillStreamFactoryBuilder(
       DataflowWorkerHarnessOptions options, long clientId) {
     Duration maxBackoff =
         !options.isEnableStreamingEngine() && options.getLocalWindmillHostport() != null
@@ -1042,7 +1186,8 @@ public final class StreamingDataflowWorker {
             !options.isEnableStreamingEngine()
                 || DataflowRunner.hasExperiment(
                     options, "streaming_engine_disable_new_heartbeat_requests"))
-        .setRequestBatchedGetWorkResponse(options.getWindmillRequestBatchedGetWorkResponse());
+        .setRequestBatchedGetWorkResponse(options.getWindmillRequestBatchedGetWorkResponse())
+        .setAutoExtendDirectGetWorkBudgetOnReceive(!isGetWorkBudgetingEnabled(options));
   }
 
   private static JobHeader createJobHeader(DataflowWorkerHarnessOptions options, long clientId) {
@@ -1058,12 +1203,18 @@ public final class StreamingDataflowWorker {
       DataflowWorkerHarnessOptions options, MultiKeyBundleOptions multiKeyBundleOptions) {
     boolean useFairMonitor =
         DataflowRunner.hasExperiment(options, BOUNDED_QUEUE_EXECUTOR_USE_FAIR_MONITOR_EXPERIMENT);
+    int targetElements = chooseMaxBundlesOutstanding(options);
+    long targetBytes = chooseMaxBytesOutstanding(options);
+    // Budgeting admits work above the targets (up to 2x) instead of blocking the GetWork thread.
+    int hardLimitFactor = isGetWorkBudgetingEnabled(options) ? 2 : 1;
     return new BoundedQueueExecutor(
         chooseMaxThreads(options),
         THREAD_EXPIRATION_TIME_SEC,
         TimeUnit.SECONDS,
-        chooseMaxBundlesOutstanding(options),
-        chooseMaxBytesOutstanding(options),
+        targetElements,
+        targetBytes,
+        /* hardItemLimitFactor= */ hardLimitFactor,
+        /* hardByteLimitFactor= */ hardLimitFactor,
         new ThreadFactoryBuilder().setNameFormat("DataflowWorkUnits-%d").setDaemon(true).build(),
         useFairMonitor,
         multiKeyBundleOptions.multiKeyBundleEnabled());
@@ -1115,9 +1266,48 @@ public final class StreamingDataflowWorker {
     return maxBundles > 0 ? maxBundles : chooseMaxThreads(options) + 100;
   }
 
+  /**
+   * Total GetWork budget split across DirectPath streams. With budgeting it tracks the executor's
+   * current targets; otherwise it is the fixed legacy budget.
+   */
+  @VisibleForTesting
+  static GetWorkBudget totalDirectPathGetWorkBudget(
+      DataflowWorkerHarnessOptions options, BoundedQueueExecutor workExecutor) {
+    if (isGetWorkBudgetingEnabled(options)) {
+      return GetWorkBudget.builder()
+          .setItems(workExecutor.targetElementsOutstanding())
+          .setBytes(workExecutor.targetBytesOutstanding())
+          .build();
+    }
+    return GetWorkBudget.builder()
+        .setItems(chooseMaxBundlesOutstanding(options))
+        .setBytes(MAX_DIRECT_PATH_GET_WORK_FETCH_BYTES)
+        .build();
+  }
+
+  private static boolean isGetWorkBudgetingEnabled(DataflowWorkerHarnessOptions options) {
+    return options.isEnableStreamingEngine()
+        && options.getIsWindmillServiceDirectPathEnabled()
+        && DataflowRunner.hasExperiment(
+            options, StreamingWorkScheduler.STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT);
+  }
+
   private static long chooseMaxBytesOutstanding(DataflowWorkerHarnessOptions options) {
+    return chooseMaxBytesOutstanding(options, Runtime.getRuntime().maxMemory());
+  }
+
+  @VisibleForTesting
+  static long chooseMaxBytesOutstanding(DataflowWorkerHarnessOptions options, long maxHeapBytes) {
     long maxMem = options.getMaxBytesFromWindmillOutstanding();
-    return maxMem > 0 ? maxMem : (Runtime.getRuntime().maxMemory() / 2);
+    if (maxMem > 0) {
+      return maxMem;
+    }
+    if (!isGetWorkBudgetingEnabled(options)) {
+      return maxHeapBytes / 2;
+    }
+    // Never budget less than a single GetWork fetch, or more than MAX_BUDGETED_TARGET_BYTES.
+    return Math.max(
+        MAX_GET_WORK_FETCH_BYTES, Math.min(maxHeapBytes / 10, MAX_BUDGETED_TARGET_BYTES));
   }
 
   private static void enableBigQueryMetrics() {
@@ -1155,6 +1345,16 @@ public final class StreamingDataflowWorker {
     return computationStateCache;
   }
 
+  @VisibleForTesting
+  BoundedQueueExecutor getWorkUnitExecutor() {
+    return workUnitExecutor;
+  }
+
+  @VisibleForTesting
+  void setStreamingWorkerHarnessForTesting(StreamingWorkerHarness harness) {
+    this.streamingWorkerHarness.set(harness);
+  }
+
   public void start() {
     running.set(true);
     configFetcher.start();
@@ -1163,6 +1363,9 @@ public final class StreamingDataflowWorker {
     sampler.start();
     workerStatusReporter.start();
     activeWorkRefresher.start();
+    if (getWorkBudgetRefresher != null) {
+      getWorkBudgetRefresher.start();
+    }
     configFetcher
         .getGlobalConfigHandle()
         .registerConfigObserver(
@@ -1196,6 +1399,9 @@ public final class StreamingDataflowWorker {
     try {
       configFetcher.stop();
       activeWorkRefresher.stop();
+      if (getWorkBudgetRefresher != null) {
+        getWorkBudgetRefresher.stop();
+      }
       statusPages.get().stop();
       running.set(false);
       harnessSwitchExecutor.shutdown();
@@ -1210,7 +1416,8 @@ public final class StreamingDataflowWorker {
     }
   }
 
-  private void onCompleteCommit(CompleteCommit completeCommit) {
+  @VisibleForTesting
+  void onCompleteCommit(CompleteCommit completeCommit) {
     if (completeCommit.status() != Windmill.CommitStatus.OK) {
       readerCache.invalidateReader(
           WindmillComputationKey.create(
