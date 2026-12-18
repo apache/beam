@@ -282,7 +282,9 @@ class TestFileBasedSource(unittest.TestCase):
       FileBasedSource(invalid_file_pattern)
 
   def test_pathlike_file_pattern(self):
-    str_file_pattern = tempfile.NamedTemporaryFile(delete=False).name
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+      str_file_pattern = f.name
+    self.addCleanup(os.remove, str_file_pattern)
     source = FileBasedSource(pathlib.Path(str_file_pattern))
     self.assertIsInstance(source._pattern.value, str)
     self.assertEqual(str_file_pattern, source._pattern.value)

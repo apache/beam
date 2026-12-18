@@ -170,6 +170,13 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
       MyFileBasedSink(
           'prefix', file_name_suffix=123, coder=coders.ToBytesCoder())
 
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'prefix'
+
+    with self.assertRaises(TypeError):
+      MyFileBasedSink(BytesPath(), coder=coders.ToBytesCoder())
+
   def test_final_name_of_window_outside_datetime_range(self):
     # FixedWindows(60) assigns this window to elements that have the timestamp
     # of the end of the global window. datetime does not support its year.

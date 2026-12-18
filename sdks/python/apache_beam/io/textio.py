@@ -36,6 +36,7 @@ from apache_beam.io.filebasedsource import ReadAllFiles
 from apache_beam.io.filesystem import CompressionTypes
 from apache_beam.io.iobase import Read
 from apache_beam.io.iobase import Write
+from apache_beam.options.value_provider import ValueProvider
 from apache_beam.transforms import PTransform
 from apache_beam.transforms.display import DisplayDataItem
 
@@ -840,7 +841,7 @@ class WriteToText(PTransform):
   """
   def __init__(
       self,
-      file_path_prefix: str,
+      file_path_prefix: Union[str, os.PathLike[str], ValueProvider],
       file_name_suffix='',
       append_trailing_newlines=True,
       num_shards=0,
@@ -857,8 +858,11 @@ class WriteToText(PTransform):
     r"""Initialize a :class:`WriteToText` transform.
 
     Args:
-      file_path_prefix (str): The file path to write to. The files written will
-        begin with this prefix, followed by a shard identifier (see
+      file_path_prefix (str): The file path to write to, as a string, an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only), or a
+        :class:`~apache_beam.options.value_provider.ValueProvider`. The files
+        written will begin with this prefix, followed by a shard identifier (see
         **num_shards**), and end in a common extension, if given by
         **file_name_suffix**. In most cases, only this argument is specified and
         **num_shards**, **shard_name_template**, and **file_name_suffix** use
