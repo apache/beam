@@ -97,9 +97,11 @@
 
 ### New Feature
 
+* (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
 * (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
+* (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
 
 ### Performance
 
@@ -122,6 +124,7 @@
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"
 
 * (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#42226](https://github.com/apache/beam/pull/42226)).
+* (Java/Python) `ManagedSchemaTransformProvider` now restricts default transform discovery to registered ones, and introduced `denied` parameters to be filtered out when resolving the underlying SchemaTransform. In particular, for Managed Postgres, MySQL, and SQL Server transforms `driver_class_name` and `driver_jars` are now ignored ([#42264](https://github.com/apache/beam/pull/42264)).
 
 ### Upgrade compatibility
 
@@ -136,14 +139,18 @@
 
 ## Bugfixes
 
+* (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
+* (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).
 * (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
+* (Python) `fileio.WriteToFiles` and file-based sinks such as `WriteToText` no longer fail for elements that were output by preceding transforms with a global window. These elements have the timestamp of the end of the global window, which is in the year 294247 ([#41914](https://github.com/apache/beam/issues/41914)).
 * (Java) Fixed `MongoDbIO` reads with `withBucketAuto(true)` or an `AggregationQuery` failing on large collections with `Sort exceeded memory limit of 104857600 bytes` on MongoDB servers older than 6.0. The connector now sets `allowDiskUse` on its aggregations, as the Python and Go connectors do ([#26495](https://github.com/apache/beam/issues/26495)).
 * (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
+* (Python) Fixed vLLM `RunInference` handlers silently dropping their `num_loaded_models_<tag>` GPU autoscaling signal after `#40816` began spawning shared models in dedicated processes, by keeping the vLLM server coordinator in the owning SDK worker process via `ModelHandler.should_spawn_model_process()` ([#42308](https://github.com/apache/beam/pull/42308)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

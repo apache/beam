@@ -20,7 +20,11 @@ package org.apache.beam.sdk.util;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ExecutionError;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -28,6 +32,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
@@ -55,6 +60,20 @@ public abstract class Secret implements Serializable {
    */
   private static final Pattern SECRET_PLACEHOLDER_PATTERN =
       Pattern.compile("\\$\\{((?:[^};]*;)*type:[^}]*)\\}");
+
+  /**
+   * The maximum number of secret values cached by {@link #resolvePlaceholders(String, boolean)}.
+   */
+  private static final int SECRET_CACHE_SIZE = 128;
+
+  /**
+   * Secret values cached per JVM by {@link #resolvePlaceholders(String, boolean)}, keyed by secret
+   * option. Only successfully fetched values are cached. Values are evicted as the cache approaches
+   * {@link #SECRET_CACHE_SIZE} entries; Guava enforces the limit per internal segment, so evictions
+   * can start before the cache is full.
+   */
+  private static final Cache<String, String> SECRET_CACHE =
+      CacheBuilder.newBuilder().maximumSize(SECRET_CACHE_SIZE).build();
 
   static {
     TreeSet<String> supportedTypes = new TreeSet<>();
@@ -332,7 +351,8 @@ public abstract class Secret implements Serializable {
    * or {@code '}'}. There is no escape syntax for a literal placeholder.
    *
    * <p>Leading and trailing whitespace (e.g. a trailing newline stored in a secret manager) is
-   * removed from each secret value. Secrets are fetched each time this method is called.
+   * removed from each secret value. Secrets are fetched each time this method is called; use {@link
+   * #resolvePlaceholders(String, boolean)} to fetch each secret once per JVM.
    *
    * @param value The string that may contain secret placeholders.
    * @return The string with each placeholder replaced by the value of its secret, or {@code value}
@@ -341,6 +361,34 @@ public abstract class Secret implements Serializable {
    *     unsupported secret type or a malformed parameter.
    */
   public static String resolvePlaceholders(String value) {
+    return resolvePlaceholders(value, false);
+  }
+
+  /**
+   * Like {@link #resolvePlaceholders(String)}, optionally caching the secrets.
+   *
+   * <p>If {@code cacheSecrets} is true, each secret is fetched once per JVM and its value is kept
+   * in memory, shared by all callers that use the same secret option. This avoids calling the
+   * secret manager each time, e.g. for properties that are resolved whenever a client is created.
+   *
+   * <ul>
+   *   <li>Values are shared only between identical secret options, e.g. {@code
+   *       type:GcpSecret;version_name:...} and {@code version_name:...;type:GcpSecret} are cached
+   *       separately.
+   *   <li>Values are kept until the process exits, or until they are evicted as the cache
+   *       approaches 128 entries. A secret that is rotated in the secret manager is only picked up
+   *       after its value is evicted, or by new processes.
+   *   <li>A failed fetch is not cached, so it is retried the next time.
+   * </ul>
+   *
+   * @param value The string that may contain secret placeholders.
+   * @param cacheSecrets Whether to fetch each secret once per JVM and keep its value in memory.
+   * @return The string with each placeholder replaced by the value of its secret, or {@code value}
+   *     itself if it has no placeholders.
+   * @throws IllegalArgumentException if a placeholder is not a valid secret option, e.g. it has an
+   *     unsupported secret type or a malformed parameter.
+   */
+  public static String resolvePlaceholders(String value, boolean cacheSecrets) {
     Matcher matcher = SECRET_PLACEHOLDER_PATTERN.matcher(value);
     if (!matcher.find()) {
       return value;
@@ -349,16 +397,47 @@ public abstract class Secret implements Serializable {
     StringBuffer resolved = new StringBuffer();
     do {
       String secretOption = Preconditions.checkStateNotNull(matcher.group(1));
-      String secretValue = parseSecretOption(secretOption).getString();
-      if (secretValue == null) {
-        throw new IllegalStateException(
-            "Resolved secret value cannot be null for secret option: " + secretOption);
-      }
+      String secretValue =
+          cacheSecrets ? getCachedSecretValue(secretOption) : fetchSecretValue(secretOption);
       // Quote regex replacement metacharacters ('$' and '\') so they are not interpreted as
       // group references.
-      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue.trim()));
+      matcher.appendReplacement(resolved, Matcher.quoteReplacement(secretValue));
     } while (matcher.find());
     matcher.appendTail(resolved);
     return resolved.toString();
+  }
+
+  /**
+   * Parses a secret option and fetches the value of the secret, without leading and trailing
+   * whitespace (e.g. a trailing newline stored in a secret manager).
+   */
+  private static String fetchSecretValue(String secretOption) {
+    String secretValue = parseSecretOption(secretOption).getString();
+    if (secretValue == null) {
+      throw new IllegalStateException(
+          "Resolved secret value cannot be null for secret option: " + secretOption);
+    }
+    return secretValue.trim();
+  }
+
+  /**
+   * Returns the value of the secret from {@link #SECRET_CACHE}, fetching it if it isn't cached.
+   * Concurrent calls for the same secret option fetch it once, without blocking other options.
+   * Exceptions from parsing or fetching are rethrown unwrapped.
+   */
+  private static String getCachedSecretValue(String secretOption) {
+    try {
+      return SECRET_CACHE.get(secretOption, () -> fetchSecretValue(secretOption));
+    } catch (ExecutionException | UncheckedExecutionException | ExecutionError e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      throw new RuntimeException(
+          "Failed to fetch secret for secret option: " + secretOption, cause != null ? cause : e);
+    }
   }
 }

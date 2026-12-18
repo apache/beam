@@ -67,6 +67,15 @@ def _delete_literal(paths):
   FileSystems.delete([literal(path) for path in paths])
 
 
+def _format_window_bound(timestamp):
+  """Formats a window bound as %Y-%m-%dT%H-%M-%S for window_utc.
+
+  Uses to_utc_isoformat() to support years outside datetime's range (e.g. end
+  of the global window), dropping any fractional seconds.
+  """
+  return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
+
+
 class FileBasedSink(iobase.Sink):
   """A sink to a GCS or local files.
 
@@ -259,8 +268,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     return ''.join([
         self.file_path_prefix.get(),
         self.shard_name_format % dict(
@@ -278,8 +287,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     prefix = self.file_path_prefix.get()
     suffix = self.file_name_suffix.get()
     if escape:

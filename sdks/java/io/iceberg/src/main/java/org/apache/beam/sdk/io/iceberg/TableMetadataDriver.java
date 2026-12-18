@@ -468,7 +468,7 @@ public abstract class TableMetadataDriver
       }
       SerializableTableSpec spec;
       try {
-        spec = SerializableTableSpec.fromTable(tableIdString, table);
+        spec = SerializableTableSpec.fromTable(tableIdString, table, catalogConfig);
       } catch (IllegalArgumentException e) {
         LOG.warn(
             "Failed to create SerializableTableSpec for table '{}'. Emitting empty metadata signal for side-input view.",

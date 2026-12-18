@@ -60,7 +60,7 @@ public class OneOfType implements LogicalType<OneOfType.Value, Row> {
   private final byte[] schemaProtoRepresentation;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient @Nullable LookupCache lookupCache;
+  private transient volatile @Nullable LookupCache lookupCache;
 
   private static final class LookupCache {
     static final byte KIND_DIRECT = 0;
