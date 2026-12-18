@@ -142,7 +142,7 @@ public class IcebergFilter implements BeamSqlTableFilter {
         boolean isLogical = node.getKind().belongsTo(ImmutableSet.of(AND, OR));
         for (RexNode operand : compositeNode.getOperands()) {
           // All operands must be supported for a parent node to be supported.
-          Pair<Boolean, Integer> childSupported = isSupported(operand, isLogical);
+          Pair<Boolean, Integer> childSupported = isSupported(operand, allowSearch && isLogical);
           if (!isLogical) {
             numberOfInputRefs += childSupported.getRight();
           }

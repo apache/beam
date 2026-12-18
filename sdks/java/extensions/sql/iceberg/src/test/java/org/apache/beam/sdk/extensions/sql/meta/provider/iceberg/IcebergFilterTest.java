@@ -20,6 +20,7 @@ package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 import static org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider.PUSH_DOWN_OPTION;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.Assert.assertFalse;
@@ -213,6 +214,7 @@ public class IcebergFilterTest {
     IcebergTable.putFilter(readConfig, nullableSchema, pointsWithNullFilter);
     Expression pointsWithNullExpr =
         FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(pointsWithNullExpr.op(), equalTo(Expression.Operation.OR));
     assertThat(
         pointsWithNullExpr.toString().toLowerCase(), containsString("is_null(ref(name=\"name\"))"));
     assertThat(
@@ -240,6 +242,7 @@ public class IcebergFilterTest {
     IcebergTable.putFilter(readConfig, nullableSchema, complementedFilter);
     Expression complementedExpr =
         FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(complementedExpr.op(), equalTo(Expression.Operation.AND));
     assertThat(
         complementedExpr.toString().toLowerCase(), containsString("not_null(ref(name=\"name\"))"));
     assertThat(
@@ -278,12 +281,49 @@ public class IcebergFilterTest {
     IcebergTable.putFilter(readConfig, nullableSchema, complementedWithNullFilter);
     Expression complementedWithNullExpr =
         FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(complementedWithNullExpr.op(), equalTo(Expression.Operation.OR));
     assertThat(
         complementedWithNullExpr.toString().toLowerCase(),
         containsString("is_null(ref(name=\"name\"))"));
     assertThat(
         complementedWithNullExpr.toString().toLowerCase(),
         containsString("ref(name=\"name\") not in (\"a\", \"b\")"));
+
+    // 2d. Single-point and single-complemented-point Sargs (= / <>).
+    RexNode singlePointCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(RexUnknownAs.UNKNOWN, ImmutableRangeSet.of(Range.singleton(valA))),
+                nullableChar));
+    IcebergFilter singlePointFilter = new IcebergFilter(Collections.singletonList(singlePointCall));
+    assertTrue(singlePointFilter.getNotSupported().isEmpty());
+    readConfig.clear();
+    IcebergTable.putFilter(readConfig, nullableSchema, singlePointFilter);
+    Expression singlePointExpr =
+        FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(singlePointExpr.op(), equalTo(Expression.Operation.EQ));
+
+    RexNode singleComplementCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(
+                    RexUnknownAs.UNKNOWN, ImmutableRangeSet.of(Range.singleton(valA)).complement()),
+                nullableChar));
+    IcebergFilter singleComplementFilter =
+        new IcebergFilter(Collections.singletonList(singleComplementCall));
+    assertTrue(singleComplementFilter.getNotSupported().isEmpty());
+    readConfig.clear();
+    IcebergTable.putFilter(readConfig, nullableSchema, singleComplementFilter);
+    Expression singleComplementExpr =
+        FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(singleComplementExpr.op(), equalTo(Expression.Operation.AND));
+    assertThat(
+        singleComplementExpr.toString().toLowerCase(),
+        containsString("ref(name=\"name\") != \"a\""));
 
     // 3. Degenerate empty-range and all-range Sargs with nullAs == UNKNOWN -> unsupported.
     RexNode emptyUnknown =
@@ -360,6 +400,16 @@ public class IcebergFilterTest {
             SqlStdOperatorTable.GREATER_THAN, pointsWithNullCall, rexBuilder.makeLiteral(false));
     assertFalse(
         new IcebergFilter(Collections.singletonList(cmpOfSearch)).getNotSupported().isEmpty());
+
+    // 8. SEARCH nested inside AND/OR beneath a non-logical operator -> unsupported.
+    RexNode nestedOrUnderIsNull =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.IS_NULL,
+            rexBuilder.makeCall(SqlStdOperatorTable.OR, pointsWithNullCall, comparison));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(nestedOrUnderIsNull))
+            .getNotSupported()
+            .isEmpty());
   }
 
   private static Table getTable(String name, PushDownOptions options) {
