@@ -107,19 +107,15 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
       Metrics.distribution(PlanRewriteFn.METRICS_NAMESPACE, "commitMillis");
 
   private final IcebergCatalogConfig catalogConfig;
-  private final String table;
   private final boolean useStartingSequenceNumber;
   private final boolean removeDanglingDeletes;
   private final Map<String, String> snapshotProperties;
-  private transient @Nullable Table loaded;
 
   CommitRewriteFn(
       IcebergCatalogConfig catalogConfig,
-      String table,
       Map<String, String> options,
       Map<String, String> snapshotProperties) {
     this.catalogConfig = catalogConfig;
-    this.table = table;
     this.useStartingSequenceNumber =
         PropertyUtil.propertyAsBoolean(
             options,
@@ -136,12 +132,13 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
   @ProcessElement
   public void processElement(
       @Element KV<KV<String, String>, Iterable<RewriteResult>> element, OutputReceiver<Row> out) {
-    Row output = commit(element.getKey().getValue(), ImmutableList.copyOf(element.getValue()));
+    KV<String, String> key = element.getKey();
+    Row output = commit(key.getKey(), key.getValue(), ImmutableList.copyOf(element.getValue()));
     out.output(output);
   }
 
   /** Commits the run from all of its results, and returns the run's row. */
-  Row commit(String runId, List<RewriteResult> results) {
+  Row commit(String table, String runId, List<RewriteResult> results) {
     CachingDeleteLoader.invalidate(runId);
     String prefix = PlanRewriteFn.prefix(table, runId);
     // Planning sends one result, with group index -1, that holds the run's chunk and file counts.
@@ -166,13 +163,13 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     if (count.getChunkCount() == 0) {
       long removed =
           removeDanglingDeletes && startingSnapshotId != null
-              ? removeDanglingDeletes(prefix, loadTable(), null)
+              ? removeDanglingDeletes(prefix, loadTable(table), null)
               : 0;
-      return row(null, 0, 0, 0, removed);
+      return row(table, null, 0, 0, 0, removed);
     }
 
     return commit(
-        prefix, runId, loadTable(), checkStateNotNull(startingSnapshotId), ranges, chunks);
+        table, runId, loadTable(table), checkStateNotNull(startingSnapshotId), ranges, chunks);
   }
 
   /** A range of a planned data file, and the chunk that read it. */
@@ -259,12 +256,13 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
    * {@code remove-dangling-deletes} on, it then removes dangling deletes. Returns the run's row.
    */
   private Row commit(
-      String prefix,
+      String name,
       String runId,
       Table table,
       long startingSnapshotId,
       Map<String, List<Range>> ranges,
       List<RewriteResult> chunks) {
+    String prefix = PlanRewriteFn.prefix(name, runId);
     String schemaJson = SchemaParser.toJson(table.schema());
     String specJson = PartitionSpecParser.toJson(table.spec());
     ResidualEvaluator residual = ResidualEvaluator.unpartitioned(Expressions.alwaysTrue());
@@ -395,7 +393,7 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     if (removeDanglingDeletes) {
       removed += removeDanglingDeletes(prefix, table, stamped.snapshotId());
     }
-    return row(stamped.snapshotId(), dataFiles, addedFiles, bytes, removed);
+    return row(name, stamped.snapshotId(), dataFiles, addedFiles, bytes, removed);
   }
 
   /** Says how to tell whether the run's rewrite landed. */
@@ -450,19 +448,17 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     }
   }
 
-  private Table loadTable() {
-    @Nullable Table current = loaded;
-    if (current == null) {
-      current = catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(table));
-      loaded = current;
-    } else {
-      current.refresh();
-    }
-    return current;
+  private Table loadTable(String table) {
+    return catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(table));
   }
 
-  private Row row(
-      @Nullable Long snapshotId, long dataFiles, long addedFiles, long bytes, long removed) {
+  private static Row row(
+      String table,
+      @Nullable Long snapshotId,
+      long dataFiles,
+      long addedFiles,
+      long bytes,
+      long removed) {
     return Row.withSchema(OUTPUT_SCHEMA)
         .addValue(table)
         .addValue(snapshotId)

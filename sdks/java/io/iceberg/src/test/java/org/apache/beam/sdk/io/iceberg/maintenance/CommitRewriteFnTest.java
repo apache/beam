@@ -133,8 +133,8 @@ public class CommitRewriteFnTest {
   }
 
   private Row commit(String name, Map<String, String> options, List<RewriteResult> results) {
-    return new CommitRewriteFn(catalogConfig(), "default." + name, options, ImmutableMap.of())
-        .commit(results.get(0).getRunId(), results);
+    return new CommitRewriteFn(catalogConfig(), options, ImmutableMap.of())
+        .commit("default." + name, results.get(0).getRunId(), results);
   }
 
   private static List<Snapshot> stamped(Table table, String runId) {
@@ -371,9 +371,8 @@ public class CommitRewriteFnTest {
     assertTrue(stamped(table, count.getRunId()).isEmpty());
 
     Row row =
-        new CommitRewriteFn(
-                catalogConfig(), "default.checks", options, ImmutableMap.of("owner", "maintenance"))
-            .commit(count.getRunId(), results);
+        new CommitRewriteFn(catalogConfig(), options, ImmutableMap.of("owner", "maintenance"))
+            .commit("default.checks", count.getRunId(), results);
     Snapshot landed = assertRewrote(table, row, planned(results), true);
     assertEquals("maintenance", landed.summary().get("owner"));
     model.check();
@@ -604,13 +603,12 @@ public class CommitRewriteFnTest {
     List<Future<Row>> rows = new ArrayList<>();
     for (int i = 0; i < 2; i++) {
       CommitRewriteFn commitFn =
-          new CommitRewriteFn(
-              catalogConfig(), "default.concurrent", REWRITE_ALL, ImmutableMap.of());
+          new CommitRewriteFn(catalogConfig(), REWRITE_ALL, ImmutableMap.of());
       rows.add(
           executor.submit(
               () -> {
                 go.await();
-                return commitFn.commit(runId, concurrentResults);
+                return commitFn.commit("default.concurrent", runId, concurrentResults);
               }));
     }
     go.countDown();
