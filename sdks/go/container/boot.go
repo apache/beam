@@ -204,6 +204,8 @@ func main() {
 		os.Setenv("RUNNER_CAPABILITIES", strings.Join(info.GetRunnerCapabilities(), " "))
 	}
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	// Go SDK models multi-value list flags (like dataflow_service_options) as comma-separated strings.
 	serviceOpts, _ := po.GetString("dataflow_service_options")
 	enableGoogleCloudProfiler := strings.Contains(serviceOpts, "enable_google_cloud_profiler")

@@ -159,6 +159,8 @@ func main() {
 
 	// (3) Invoke the Node entrypoint, passing the Fn API container contract info as flags.
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	args := []string{
 		entrypoint,
 		"--logging_endpoint=" + *loggingEndpoint,

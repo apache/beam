@@ -275,6 +275,8 @@ func launchSDKProcess() error {
 		}
 	}
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	workerIds := append([]string{*id}, info.GetSiblingWorkerIds()...)
 
 	// Forward trapped signals to child process groups in order to terminate them gracefully and avoid zombies

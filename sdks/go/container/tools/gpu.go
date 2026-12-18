@@ -1,0 +1,222 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package tools
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	ldLibraryPathEnv = "LD_LIBRARY_PATH"
+	pathEnv          = "PATH"
+	cudaDriverLib    = "libcuda.so.1"
+)
+
+type gpuEnvConfig struct {
+	driverLibDirs    []string
+	driverBinDirs    []string
+	gpuDevicePaths   []string
+	systemLibDirs    []string
+	ldSoConfDir      string
+	ldSoConfFilename string
+	getenv           func(string) string
+	setenv           func(string, string) error
+	runLdconfig      func(ctx context.Context, args ...string) ([]byte, error)
+}
+
+func defaultGPUEnvConfig() gpuEnvConfig {
+	return gpuEnvConfig{
+		driverLibDirs: []string{
+			"/usr/local/nvidia/lib64",
+			"/usr/local/nvidia/lib",
+		},
+		driverBinDirs: []string{
+			"/usr/local/nvidia/bin",
+		},
+		gpuDevicePaths: []string{
+			"/dev/nvidia0",
+			"/dev/nvidiactl",
+		},
+		systemLibDirs: []string{
+			"/lib",
+			"/lib64",
+			"/usr/lib",
+			"/usr/lib64",
+			"/usr/lib/x86_64-linux-gnu",
+			"/usr/lib/aarch64-linux-gnu",
+		},
+		ldSoConfDir:      "/etc/ld.so.conf.d",
+		ldSoConfFilename: "beam-nvidia.conf",
+		getenv:           os.Getenv,
+		setenv:           os.Setenv,
+		runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, "ldconfig", args...).CombinedOutput()
+		},
+	}
+}
+
+// ConfigureGPUEnvironment configures LD_LIBRARY_PATH, PATH, and (when possible)
+// the dynamic linker cache for runtime-mounted NVIDIA GPU driver libraries
+// (such as /usr/local/nvidia/lib64), preserving any existing container
+// environment variable entries. It also logs a warning if GPU devices are
+// detected in the container but libcuda.so.1 cannot be resolved.
+func ConfigureGPUEnvironment(ctx context.Context, logger *Logger) {
+	configureGPUEnvironment(ctx, logger, defaultGPUEnvConfig())
+}
+
+func configureGPUEnvironment(ctx context.Context, logger *Logger, cfg gpuEnvConfig) {
+	activeLibDirs := nonEmptyDirs(cfg.driverLibDirs)
+	activeBinDirs := nonEmptyDirs(cfg.driverBinDirs)
+
+	if len(activeLibDirs) > 0 {
+		if updated, added := appendUniquePaths(cfg.getenv(ldLibraryPathEnv), activeLibDirs); len(added) > 0 {
+			if err := cfg.setenv(ldLibraryPathEnv, updated); err != nil {
+				logPrintf(ctx, logger, "Failed to update %s for GPU driver libraries: %v", ldLibraryPathEnv, err)
+			} else {
+				logPrintf(ctx, logger, "Appended GPU driver library paths %v to %s", added, ldLibraryPathEnv)
+			}
+		}
+		updateLdconfigCache(ctx, logger, cfg, activeLibDirs)
+	}
+
+	if len(activeBinDirs) > 0 {
+		if updated, added := appendUniquePaths(cfg.getenv(pathEnv), activeBinDirs); len(added) > 0 {
+			if err := cfg.setenv(pathEnv, updated); err != nil {
+				logPrintf(ctx, logger, "Failed to update %s for GPU driver binaries: %v", pathEnv, err)
+			} else {
+				logPrintf(ctx, logger, "Appended GPU driver binary paths %v to %s", added, pathEnv)
+			}
+		}
+	}
+
+	if hasGPUDevice(cfg.gpuDevicePaths) {
+		ldPath := cfg.getenv(ldLibraryPathEnv)
+		if !isCudaDriverResolvable(ctx, cfg, ldPath) {
+			logWarnf(ctx, logger,
+				"GPU device detected in container, but %s was not found in %s (%q), standard system library paths, or ldconfig cache. "+
+					"GPU frameworks (such as ONNX Runtime, PyTorch, or TensorFlow) may fail to use the GPU or silently fall back to CPU. "+
+					"Ensure NVIDIA GPU drivers are mounted (for example at /usr/local/nvidia/lib64) and included in %s or /etc/ld.so.conf.d/.",
+				cudaDriverLib, ldLibraryPathEnv, ldPath, ldLibraryPathEnv)
+		}
+	}
+}
+
+func nonEmptyDirs(dirs []string) []string {
+	var result []string
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err == nil && len(entries) > 0 {
+			result = append(result, dir)
+		}
+	}
+	return result
+}
+
+func appendUniquePaths(existing string, candidates []string) (string, []string) {
+	sep := string(os.PathListSeparator)
+	var parts []string
+	seen := make(map[string]struct{})
+	for _, p := range strings.Split(existing, sep) {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			parts = append(parts, p)
+		}
+	}
+
+	var added []string
+	for _, c := range candidates {
+		clean := filepath.Clean(c)
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			parts = append(parts, c)
+			added = append(added, c)
+		}
+	}
+	return strings.Join(parts, sep), added
+}
+
+func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, libDirs []string) {
+	if cfg.ldSoConfDir == "" || cfg.runLdconfig == nil {
+		return
+	}
+	info, err := os.Stat(cfg.ldSoConfDir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	confPath := filepath.Join(cfg.ldSoConfDir, cfg.ldSoConfFilename)
+	content := strings.Join(libDirs, "\n") + "\n"
+	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
+		logPrintf(ctx, logger, "Skipping ldconfig update (unable to write %s): %v", confPath, err)
+		return
+	}
+	if output, err := cfg.runLdconfig(ctx); err != nil {
+		logPrintf(ctx, logger, "Skipping ldconfig cache refresh (ldconfig failed: %v, output: %s)", err, strings.TrimSpace(string(output)))
+		return
+	}
+	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)
+}
+
+func hasGPUDevice(devicePaths []string) bool {
+	for _, p := range devicePaths {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isCudaDriverResolvable(ctx context.Context, cfg gpuEnvConfig, ldLibraryPath string) bool {
+	sep := string(os.PathListSeparator)
+	for _, dir := range strings.Split(ldLibraryPath, sep) {
+		if dir == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, cudaDriverLib)); err == nil {
+			return true
+		}
+	}
+	for _, dir := range cfg.systemLibDirs {
+		if _, err := os.Stat(filepath.Join(dir, cudaDriverLib)); err == nil {
+			return true
+		}
+	}
+	if cfg.runLdconfig != nil {
+		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && strings.Contains(string(output), cudaDriverLib) {
+			return true
+		}
+	}
+	return false
+}
+
+func logPrintf(ctx context.Context, logger *Logger, format string, args ...any) {
+	if logger != nil {
+		logger.Printf(ctx, format, args...)
+	}
+}
+
+func logWarnf(ctx context.Context, logger *Logger, format string, args ...any) {
+	if logger != nil {
+		logger.Warnf(ctx, format, args...)
+	}
+}
