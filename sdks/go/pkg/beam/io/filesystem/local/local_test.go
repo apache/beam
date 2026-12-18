@@ -133,7 +133,8 @@ func TestOpenSeekable(t *testing.T) {
 		want   string
 		eof    bool
 	}{
-		{15, 6, "footer", false}, {18, 8, "ter", true}, {21, 1, "", true}, {30, 1, "", true}, {0, 0, "", false},
+		{15, 6, "footer", false}, {0, 6, "header", false}, {18, 8, "ter", true},
+		{21, 1, "", true}, {30, 1, "", true}, {0, 0, "", false},
 	} {
 		p := make([]byte, tc.length)
 		n, err := reader.ReadAt(p, tc.off)
@@ -149,23 +150,41 @@ func TestOpenSeekable(t *testing.T) {
 		wg.Go(func() {
 			for j := 0; j < 10; j++ {
 				p := make([]byte, 6)
-				if n, err := reader.ReadAt(p, 15); n != 6 || err != nil || string(p) != "footer" {
-					t.Errorf("concurrent ReadAt=(%q,%d,%v)", p, n, err)
+				off := (i + j) % (len(data) - len(p) + 1)
+				want := data[off : off+len(p)]
+				if n, err := reader.ReadAt(p, int64(off)); n != len(p) || err != nil || string(p) != want {
+					t.Errorf("concurrent ReadAt(%d)=(%q,%d,%v), want %q", off, p, n, err, want)
 				}
 			}
 		})
 	}
 	wg.Wait()
-	if _, err := opener.OpenSeekable(ctx, filename+"-missing"); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("missing file error=%v", err)
+	checkOpenError := func(t *testing.T, path string, want error) {
+		t.Helper()
+		r, err := opener.OpenSeekable(ctx, path)
+		if r != nil {
+			r.Close()
+			t.Errorf("OpenSeekable(%q) returned a non-nil reader of type %T", path, r)
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("OpenSeekable(%q) error=%v, want %v", path, err, want)
+		}
 	}
-	directory, err := opener.OpenSeekable(ctx, filepath.Dir(filename))
-	if directory != nil {
-		directory.Close()
-	}
-	if !errors.Is(err, filesystem.ErrNotSeekable) {
-		t.Errorf("directory open error=%v, want ErrNotSeekable", err)
-	}
+	checkOpenError(t, filename+"-missing", os.ErrNotExist)
+	checkOpenError(t, filepath.Dir(filename), filesystem.ErrNotSeekable)
+	t.Run("permission denied", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "write-only")
+		if err := os.WriteFile(path, nil, 0200); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := os.Open(path); err == nil {
+			f.Close()
+			t.Skip("current user can read write-only files")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatal(err)
+		}
+		checkOpenError(t, path, os.ErrPermission)
+	})
 	if err := filesystem.Write(ctx, fs, filename+"-empty", nil); err != nil {
 		t.Fatal(err)
 	}

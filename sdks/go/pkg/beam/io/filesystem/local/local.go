@@ -59,7 +59,11 @@ func (f *fs) OpenSeekable(_ context.Context, filename string) (filesystem.Reader
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %q is not a regular file", filesystem.ErrNotSeekable, filename)
 	}
-	return os.Open(filename)
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
 }
 
 func (f *fs) OpenWrite(_ context.Context, filename string) (io.WriteCloser, error) {
