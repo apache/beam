@@ -362,6 +362,53 @@ public class IcebergIOReadTest {
   }
 
   @Test
+  public void testScanWithSecretPlaceholders() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default", "secret_table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Table simpleTable = warehouse.createTable(tableId, schemaForMode(TestFixtures.SCHEMA, 1));
+    final Schema schema = icebergSchemaToBeamSchema(simpleTable.schema());
+
+    List<List<Record>> expectedRecords = warehouse.commitData(simpleTable);
+
+    // The warehouse is only found if the placeholder is resolved, at expansion (to read the
+    // schema) and on workers (to scan the table).
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("secret_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    "${type:TestSecret;secret:" + warehouse.location + "}"))
+            .setConfigProperties(
+                ImmutableMap.of("beam.test.secret", "${type:TestSecret;secret:hadoop-secret}"))
+            .build();
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig).from(tableId);
+
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(simpleTable.currentSnapshot().snapshotId());
+    }
+    final List<Row> expectedRows =
+        expectedRecords.stream()
+            .flatMap(List::stream)
+            .map(record -> IcebergUtils.icebergRecordToBeamRow(schema, record))
+            .collect(Collectors.toList());
+
+    PCollection<Row> output = testPipeline.apply(read);
+
+    PAssert.that(output)
+        .satisfies(
+            (Iterable<Row> rows) -> {
+              assertThat(rows, containsInAnyOrder(expectedRows.toArray()));
+              return null;
+            });
+
+    testPipeline.run();
+  }
+
+  @Test
   public void testSimpleScan() throws Exception {
     TableIdentifier tableId =
         TableIdentifier.of(

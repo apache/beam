@@ -27,8 +27,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +63,10 @@ import org.slf4j.LoggerFactory;
  * Placeholders are kept in this config and only resolved when a catalog, {@link
  * org.apache.iceberg.io.FileIO} or Hadoop configuration is created, so secret values are not
  * serialized with the pipeline.
+ *
+ * <p>Secrets are resolved wherever that happens: on workers, and also during pipeline construction
+ * or expansion (e.g. reading a table's schema creates the catalog). The environment that submits or
+ * expands the pipeline, such as an expansion service, needs access to the secrets too.
  */
 @AutoValue
 public abstract class IcebergCatalogConfig implements Serializable {
@@ -74,7 +76,8 @@ public abstract class IcebergCatalogConfig implements Serializable {
   static final String SECRET_PLACEHOLDERS_DESCRIPTION =
       " Values can reference secrets with placeholders such as"
           + " ${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest},"
-          + " which are only resolved when a catalog, FileIO or Hadoop configuration is created.";
+          + " which are only resolved when a catalog, FileIO or Hadoop configuration is created,"
+          + " during pipeline construction or on workers.";
 
   private static final ConcurrentHashMap<IcebergCatalogConfig, CachedCatalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
@@ -178,8 +181,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
     Map<String, String> catalogProps = catalogConfig.getResolvedCatalogProperties();
     Configuration config = catalogConfig.getHadoopConfiguration();
     return new CachedCatalog(
-        CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config),
-        Collections.unmodifiableMap(new HashMap<>(catalogProps)));
+        CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config), catalogProps);
   }
 
   private void checkSupportsNamespaces() {

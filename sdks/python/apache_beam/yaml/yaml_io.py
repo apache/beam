@@ -563,8 +563,13 @@ def read_from_iceberg(
       catalog.
       The required properties depend on the catalog. For more information, see
       CatalogUtil in the Apache Iceberg documentation.
+      Values can reference secrets with placeholders such as
+      ${type:GcpSecret;version_name:projects/p/secrets/s/versions/latest},
+      which are only resolved when a catalog, FileIO or Hadoop configuration
+      is created, during pipeline construction or on workers.
     config_properties: An optional set of Hadoop configuration properties.
       For more information, see CatalogUtil in the Apache Iceberg documentation.
+      Values can reference secrets with placeholders, like catalog_properties.
   """
   return beam.managed.Read(
       "iceberg",
@@ -685,8 +690,13 @@ def write_to_iceberg(
       catalog.
       The required properties depend on the catalog. For more information, see
       CatalogUtil in the Apache Iceberg documentation.
+      Values can reference secrets with placeholders such as
+      ${type:GcpSecret;version_name:projects/p/secrets/s/versions/latest},
+      which are only resolved when a catalog, FileIO or Hadoop configuration
+      is created, during pipeline construction or on workers.
     config_properties: An optional set of Hadoop configuration properties.
       For more information, see CatalogUtil in the Apache Iceberg documentation.
+      Values can reference secrets with placeholders, like catalog_properties.
     partition_fields: Fields used to create a partition spec that is applied
       when tables are created. For a field 'foo', the available partition
       transforms are:

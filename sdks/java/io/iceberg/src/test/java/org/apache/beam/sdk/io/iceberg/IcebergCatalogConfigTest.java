@@ -253,7 +253,7 @@ public class IcebergCatalogConfigTest {
     String fillerPrefix = "restore-filler-" + System.nanoTime() + "-";
     for (int i = 0; i < 2000; i++) {
       CatalogSecrets.resolve(
-          ImmutableMap.of("key", "${type:CountingTestSecret;secret:" + fillerPrefix + i + "}"));
+          ImmutableMap.of("key", "${type:TestSecret;secret:" + fillerPrefix + i + "}"));
     }
 
     // The value the catalog was built with gets its placeholder back.
