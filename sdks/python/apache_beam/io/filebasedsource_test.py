@@ -22,6 +22,7 @@ import io
 import logging
 import math
 import os
+import pathlib
 import random
 import tempfile
 import unittest
@@ -279,6 +280,12 @@ class TestFileBasedSource(unittest.TestCase):
     invalid_file_pattern = 123
     with self.assertRaises(TypeError):
       FileBasedSource(invalid_file_pattern)
+
+  def test_pathlike_file_pattern(self):
+    str_file_pattern = tempfile.NamedTemporaryFile(delete=False).name
+    source = FileBasedSource(pathlib.Path(str_file_pattern))
+    self.assertIsInstance(source._pattern.value, str)
+    self.assertEqual(str_file_pattern, source._pattern.value)
 
   def test_validation_file_exists(self):
     file_name, _ = write_data(10)

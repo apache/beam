@@ -24,6 +24,7 @@ import gzip
 import json
 import logging
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -1624,6 +1625,17 @@ class TextSinkTest(unittest.TestCase):
         read_result.extend(f.read().splitlines())
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
+
+  def test_write_and_read_pipeline_with_pathlike(self):
+    path = pathlib.Path(self.tempdir) / 'pathlike'
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | beam.core.Create(self.lines)
+      pcoll | 'Write' >> WriteToText(path)  # pylint: disable=expression-not-assigned
+
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | 'Read' >> ReadFromText(
+          path.with_name(path.name + '*'), coder=coders.BytesCoder())
+      assert_that(pcoll, equal_to(self.lines))
 
   def test_write_pipeline_non_globalwindow_input(self):
     with TestPipeline() as p:

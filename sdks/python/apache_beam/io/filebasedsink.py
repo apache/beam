@@ -116,7 +116,9 @@ class FileBasedSink(iobase.Sink):
       triggering_frequency=None):
     """
      Raises:
-      TypeError: if file path parameters are not a :class:`str` or
+      TypeError: if file path parameters are not a :class:`str`, an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only), or a
         :class:`~apache_beam.options.value_provider.ValueProvider`, or if
         **num_shards** is a boolean or not an :class:`int` (``None`` is
         treated as 0), or if **compression_type** is not a member of
@@ -124,13 +126,17 @@ class FileBasedSink(iobase.Sink):
       ValueError: if **num_shards** is negative or **shard_name_template**
         is not of the expected format.
     """
+    if isinstance(file_path_prefix, os.PathLike):
+      file_path_prefix = os.fspath(file_path_prefix)
+    if isinstance(file_name_suffix, os.PathLike):
+      file_name_suffix = os.fspath(file_name_suffix)
     if not isinstance(file_path_prefix, (str, ValueProvider)):
       raise TypeError(
-          'file_path_prefix must be a string or ValueProvider;'
+          'file_path_prefix must be a string, os.PathLike or ValueProvider; '
           'got %r instead' % file_path_prefix)
     if not isinstance(file_name_suffix, (str, ValueProvider)):
       raise TypeError(
-          'file_name_suffix must be a string or ValueProvider;'
+          'file_name_suffix must be a string, os.PathLike or ValueProvider; '
           'got %r instead' % file_name_suffix)
     if num_shards is None:
       num_shards = 0
