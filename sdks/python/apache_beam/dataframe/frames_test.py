@@ -2046,6 +2046,32 @@ class GroupByTest(_AbstractFrameTest):
     ambiguous = df.rename(columns={None: 'key'}).rename_axis('key')
     self._run_error_test(lambda df: df.groupby('key').median(), ambiguous)
 
+  def test_groupby_select_none_column(self):
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([None])[None].count(), df)
+    self._run_test(lambda df: df.groupby('val')[None].sum(), df)
+    self._run_test(lambda df: df.groupby([None])[None].transform(np.sum), df)
+
+  def test_groupby_mixed_keys_with_unnamed_level(self):
+    index = pd.MultiIndex.from_arrays([[0, 1, 2, 3], ['x', 'x', 'y', 'y']],
+                                      names=[None, 'grp'])
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'v': [10, 20, 30, 40]}, index=index)
+    self._run_test(lambda df: df.groupby(['grp', None]).median(), df)
+    self._run_test(lambda df: df.groupby(['grp', 'grp', None]).sum(), df)
+
+  def test_groupby_with_repeated_unnamed_levels(self):
+    index = pd.MultiIndex.from_arrays(
+        [[0, 1, 2], [10, 20, 30], ['a', 'a', 'b']], names=[None, None, 'grp'])
+    df = pd.DataFrame({'v': [1, 2, 3]}, index=index)
+    self._run_test(lambda df: df.groupby('grp').sum(), df)
+
+  def test_groupby_transform_excludes_keys(self):
+    for keys in ([1, 1, 2, 2], ['a', 'a', 'b', 'b']):
+      with self.subTest(keys=keys):
+        df = pd.DataFrame({'key': keys, 'val': [10, 20, 30, 40]})
+        self._run_test(
+            lambda df: df.groupby('key').transform(lambda x: x + 1), df)
+
   def test_groupby_integer_column_transform(self):
     df = pd.DataFrame({0: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
     self._run_test(lambda df: df.groupby([0])[0].transform(np.sum), df)

@@ -529,19 +529,29 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
           if label not in grouping_columns:
             grouping_columns.append(label)
         elif label in named_levels:
-          grouping_indexes.append(label)
+          if label not in grouping_indexes:
+            grouping_indexes.append(label)
         else:
           raise KeyError(label)
 
-      if grouping_indexes:
-        if set(by) == set(index_names):
-          to_group = self._expr
-        elif set(by).issubset(index_names):
-          levels_to_drop = [name for name in index_names if name not in by]
-          to_group = self.droplevel(levels_to_drop)._expr
-        else:
-          to_group = self.reset_index(grouping_indexes).set_index(
-              by, drop=False).drop(columns=grouping_indexes)._expr
+      if not grouping_columns and by == list(index_names):
+        to_group = self._expr
+      elif grouping_indexes:
+        # Build exactly the requested shuffle key, including its order and
+        # repeated keys. Other index levels may be unnamed or share a name.
+        def set_grouping_index(df):
+          keys = [
+              df[key]
+              if key in grouping_columns else df.index.get_level_values(key)
+              for key in by
+          ]
+          return df.set_index(keys, drop=False)
+
+        to_group = expressions.ComputedExpression(
+            'set_grouping_index',
+            set_grouping_index, [self._expr],
+            requires_partition_by=partitionings.Arbitrary(),
+            preserves_partition_by=partitionings.Singleton())
       else:
         to_group = self.set_index(by, drop=False)._expr
 
@@ -4325,9 +4335,11 @@ def _groupby_index(df, grouping_columns, group_keys, kwargs):
   if grouping_columns:
     # Group by the actual columns where possible. Pandas then excludes them
     # from default aggregations but keeps them available for explicit selection.
+    positional_index = df.index.set_names([None] * df.index.nlevels)
     by = [
-        df[name] if name in grouping_columns else df.index.get_level_values(name)
-        for name in df.index.names
+        df[name] if name in grouping_columns else
+        positional_index.get_level_values(i).rename(name)
+        for i, name in enumerate(df.index.names)
     ]
     return df.groupby(by, group_keys=group_keys, **kwargs)
   return df.groupby(
@@ -4342,7 +4354,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
                grouping_columns,
                grouping_indexes,
                group_keys,
-               projection=None):
+               projection=lib.no_default):
     """This object represents the result of::
 
         ungrouped.groupby(level=[grouping_indexes + grouping_columns],
@@ -4578,7 +4590,10 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
     project = _maybe_project_func(self._projection)
     parent_frame, levels, group_partition = self._partition_grouping()
-    result = fn(project(parent_frame))
+    fn_input = project(parent_frame)
+    if self._projection is lib.no_default and self._grouping_columns:
+      fn_input = fn_input.drop(columns=self._grouping_columns)
+    result = fn(fn_input)
     if isinstance(result, pd.core.generic.NDFrame):
       proxy = result[:0]
 
@@ -4586,10 +4601,10 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       # The user fn returns some non-pandas type. The expected result is a
       # Series where each element is the result of one user fn call.
       dtype = pd.Series([result]).dtype
-      proxy = pd.Series([], dtype=dtype, name=project(parent_frame).name)
-
-      if not isinstance(self._projection, list):
-        proxy.name = self._projection
+      if isinstance(fn_input, pd.Series):
+        proxy = pd.Series([], dtype=dtype, name=fn_input.name)
+      else:
+        proxy = pd.DataFrame(columns=fn_input.columns, dtype=dtype)
 
     # The final result will have the original indexes
     proxy.index = parent_frame.index
@@ -4732,7 +4747,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
 def _maybe_project_func(projection: Hashable | list[Hashable] | None):
   """Return the column selector, or the identity if no columns were selected."""
-  if projection is not None:
+  if projection is not lib.no_default:
     return lambda df: df[projection]
   else:
     return lambda x: x
