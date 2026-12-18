@@ -196,7 +196,13 @@ class TestVespaIngestion(unittest.TestCase):
     self.assertEqual(self._get(doc_id)["content"], f"content of {doc_id}")
 
   def test_update_creates_missing_and_updates_existing(self):
-    self._write([_item("upd-1", dense=[1.0, 0.0], metadata={"source": "a"})],
+    self._write([
+        _item(
+            "upd-1",
+            dense=[1.0, 0.0],
+            sparse=([3], [0.25]),
+            metadata={"source": "a"})
+    ],
                 metadata_fields={"source": "source"})
     self._write([
         _item(
@@ -213,7 +219,14 @@ class TestVespaIngestion(unittest.TestCase):
     self.assertEqual(fields["source"], "b")
     self.assertEqual(fields["content"], "new content")
     self.assertEqual(fields["embedding"]["values"], [0.0, 1.0])
-    self.assertIsNotNone(self._get("upd-2"))
+    # The update has no sparse embedding, so the stored one is kept.
+    self.assertEqual(fields["sparse"]["cells"], {"3": 0.25})
+
+    fields = self._get("upd-2")
+    self.assertEqual(fields["content"], "content of upd-2")
+    self.assertEqual(fields["source"], "test")
+    self.assertEqual(fields["embedding"]["values"], [1.0, 1.0])
+    self.assertNotIn("sparse", fields)
 
   def test_metadata_fields_drops_keys_missing_from_schema(self):
     self._write([

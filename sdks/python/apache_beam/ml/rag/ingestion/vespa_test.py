@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -24,19 +26,17 @@ except ImportError:
   VESPA_AVAILABLE = False
 
 import apache_beam as beam
+from apache_beam.ml.rag.ingestion import vespa as vespa_module
 from apache_beam.ml.rag.ingestion.base import VectorDatabaseWriteTransform
+from apache_beam.ml.rag.ingestion.vespa import VespaConnectionParameters
+from apache_beam.ml.rag.ingestion.vespa import VespaFeedError
+from apache_beam.ml.rag.ingestion.vespa import VespaWriteConfig
+from apache_beam.ml.rag.ingestion.vespa import _VespaWriteFn
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.utils.secret import RawSecret
-
-if VESPA_AVAILABLE:
-  from apache_beam.ml.rag.ingestion import vespa as vespa_module
-  from apache_beam.ml.rag.ingestion.vespa import VespaConnectionParameters
-  from apache_beam.ml.rag.ingestion.vespa import VespaFeedError
-  from apache_beam.ml.rag.ingestion.vespa import VespaWriteConfig
-  from apache_beam.ml.rag.ingestion.vespa import _VespaWriteFn
 
 
 def _item(
@@ -62,11 +62,21 @@ def _ok(status=200):
       json={}, status_code=status, url="u", operation_type="feed")
 
 
-@unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed")
 class TestVespaConnectionParameters(unittest.TestCase):
   def test_url_required(self):
-    with self.assertRaises(ValueError):
-      VespaConnectionParameters(url="")
+    for url in ("", "  "):
+      with self.subTest(url=url), self.assertRaises(ValueError):
+        VespaConnectionParameters(url=url)
+
+  def test_port_out_of_range_raises(self):
+    for port in (0, -1, 65536):
+      with self.subTest(port=port), self.assertRaises(ValueError):
+        VespaConnectionParameters(url="http://x", port=port)
+
+  def test_blank_token_raises(self):
+    for token in ("", " \n"):
+      with self.subTest(token=token), self.assertRaises(ValueError):
+        VespaConnectionParameters(url="https://x", auth_token=token)
 
   def test_cert_without_key_raises(self):
     with self.assertRaises(ValueError):
@@ -81,7 +91,6 @@ class TestVespaConnectionParameters(unittest.TestCase):
     VespaConnectionParameters(url="https://x", cert="c.pem", key="k.pem")
 
 
-@unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed")
 class TestVespaWriteConfig(unittest.TestCase):
   def test_empty_schema_raises(self):
     with self.assertRaises(ValueError):
@@ -95,6 +104,20 @@ class TestVespaWriteConfig(unittest.TestCase):
   def test_batch_size_zero_raises(self):
     with self.assertRaises(ValueError):
       VespaWriteConfig(connection_params=_params(), schema="doc", batch_size=0)
+
+  def test_empty_namespace_raises(self):
+    with self.assertRaises(ValueError):
+      VespaWriteConfig(connection_params=_params(), schema="doc", namespace="")
+
+  def test_invalid_feed_options_raise(self):
+    for option in ({"max_queue_size": 0}, {"max_workers": 0},
+                   {"max_connections": 0}, {"num_retries_429": -1}):
+      with self.subTest(option=option), self.assertRaises(ValueError):
+        VespaWriteConfig(connection_params=_params(), schema="doc", **option)
+
+  def test_zero_retries_ok(self):
+    VespaWriteConfig(
+        connection_params=_params(), schema="doc", num_retries_429=0)
 
   def test_no_embedding_field_raises(self):
     with self.assertRaises(ValueError):
@@ -112,6 +135,16 @@ class TestVespaWriteConfig(unittest.TestCase):
     with self.assertRaises(ValueError):
       VespaWriteConfig(
           connection_params=_params(), schema="doc", content_field="")
+
+  def test_metadata_fields_invalid_targets_raise(self):
+    for fields in ({"a": ""}, {"a": None}, {"a": None,
+                                            "b": None,
+                                            "c": "x",
+                                            "d": "x"}):
+      with self.subTest(fields=fields), self.assertRaisesRegex(
+          ValueError, "non-empty strings"):
+        VespaWriteConfig(
+            connection_params=_params(), schema="doc", metadata_fields=fields)
 
   def test_metadata_fields_duplicate_targets_raise(self):
     with self.assertRaises(ValueError):
@@ -136,13 +169,21 @@ class TestVespaWriteConfig(unittest.TestCase):
         fields_fn=lambda item: {},
         metadata_fields={"source": "embedding"})
 
+  def test_field_options_not_validated_with_fields_fn(self):
+    for content_field in ("embedding", ""):
+      with self.subTest(content_field=content_field):
+        VespaWriteConfig(
+            connection_params=_params(),
+            schema="doc",
+            content_field=content_field,
+            fields_fn=lambda item: {})
+
   def test_duplicate_reserved_fields_raise(self):
     with self.assertRaises(ValueError):
       VespaWriteConfig(
           connection_params=_params(), schema="doc", content_field="embedding")
 
 
-@unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed")
 class TestVespaConverter(unittest.TestCase):
   def _convert(self, item, **kwargs):
     config = VespaWriteConfig(
@@ -228,6 +269,14 @@ class TestVespaConverter(unittest.TestCase):
       self._convert(_item(dense=[1.0]), fields_fn=lambda item: ["x"])
 
 
+class TestVespaMissingDependency(unittest.TestCase):
+  def test_setup_without_pyvespa_raises(self):
+    config = VespaWriteConfig(connection_params=_params(), schema="doc")
+    with mock.patch.object(vespa_module, "Vespa", None):
+      with self.assertRaisesRegex(ImportError, r"apache-beam\[vespa\]"):
+        _VespaWriteFn(config).setup()
+
+
 @unittest.skipIf(not VESPA_AVAILABLE, "pyvespa not installed")
 class TestVespaWriteFn(unittest.TestCase):
   def setUp(self):
@@ -273,6 +322,44 @@ class TestVespaWriteFn(unittest.TestCase):
     _VespaWriteFn(config).setup()
     _, kwargs = self.vespa_cls.call_args
     self.assertEqual(kwargs["vespa_cloud_secret_token"], "secret-tok")
+
+  def test_setup_strips_secret_token(self):
+    config = VespaWriteConfig(
+        connection_params=VespaConnectionParameters(
+            url="https://x", auth_token=RawSecret("secret-tok\n")),
+        schema="doc")
+    _VespaWriteFn(config).setup()
+    _, kwargs = self.vespa_cls.call_args
+    self.assertEqual(kwargs["vespa_cloud_secret_token"], "secret-tok")
+
+  def test_setup_blank_secret_token_raises(self):
+    config = VespaWriteConfig(
+        connection_params=VespaConnectionParameters(
+            url="https://x", auth_token=RawSecret(" \n")),
+        schema="doc")
+    with self.assertRaises(ValueError):
+      _VespaWriteFn(config).setup()
+    self.vespa_cls.assert_not_called()
+
+  def test_setup_checks_cert_and_key_files(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      cert = os.path.join(tmp, "c.pem")
+      key = os.path.join(tmp, "k.pem")
+      config = VespaWriteConfig(
+          connection_params=VespaConnectionParameters(
+              url="https://x", cert=cert, key=key),
+          schema="doc")
+      with open(cert, "w"):
+        pass
+      with self.assertRaisesRegex(FileNotFoundError, "k.pem"):
+        _VespaWriteFn(config).setup()
+      self.vespa_cls.assert_not_called()
+
+      with open(key, "w"):
+        pass
+      _VespaWriteFn(config).setup()
+    _, kwargs = self.vespa_cls.call_args
+    self.assertEqual((kwargs["cert"], kwargs["key"]), (cert, key))
 
   def test_setup_missing_cert_file_raises(self):
     config = VespaWriteConfig(
@@ -330,6 +417,22 @@ class TestVespaWriteFn(unittest.TestCase):
       fn.finish_bundle()
     self.assertIn("1 of 2", str(ctx.exception))
     self.assertIn("bad", str(ctx.exception))
+
+  def test_failure_message_is_truncated(self):
+    def feed_iterable(docs, callback=None, **kwargs):
+      for d in docs:
+        callback(_ok(400), d["id"])
+
+    self.app.feed_iterable.side_effect = feed_iterable
+    fn = self._fn()
+    for i in range(7):
+      fn.process({"id": f"bad-{i}", "fields": {}})
+    with self.assertRaises(VespaFeedError) as ctx:
+      fn.finish_bundle()
+    message = str(ctx.exception)
+    self.assertIn("7 of 7", message)
+    self.assertIn("bad-4", message)
+    self.assertNotIn("bad-5", message)
 
   def test_flush_without_setup_raises(self):
     config = VespaWriteConfig(connection_params=_params(), schema="doc")

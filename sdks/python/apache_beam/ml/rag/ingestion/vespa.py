@@ -42,6 +42,7 @@ try:
   from vespa.io import VespaResponse
 except ImportError:
   logging.warning("pyvespa is not installed.")
+  Vespa = None  # type: ignore[assignment, misc]
 
 import apache_beam as beam
 from apache_beam.ml.rag.ingestion.base import VectorDatabaseWriteConfig
@@ -67,7 +68,8 @@ class VespaConnectionParameters:
     auth_token: Data-plane token for Vespa Cloud, as a string or a
       :class:`~apache_beam.utils.secret.Secret`. A Secret is resolved in
       ``setup()`` on each worker, so only the reference is serialized with the
-      pipeline; a plain string is serialized as is. Mutually exclusive with
+      pipeline; a plain string is serialized as is. Whitespace around a
+      resolved Secret value is removed. Mutually exclusive with
       ``cert``/``key``.
     additional_headers: Extra HTTP headers sent with every request.
   """
@@ -79,11 +81,15 @@ class VespaConnectionParameters:
   additional_headers: dict[str, str] = field(default_factory=dict)
 
   def __post_init__(self):
-    if not self.url:
+    if not self.url or not self.url.strip():
       raise ValueError("url must be provided for Vespa")
+    if self.port is not None and not 1 <= self.port <= 65535:
+      raise ValueError(f"port must be between 1 and 65535, got {self.port}")
     if bool(self.cert) != bool(self.key):
       raise ValueError("cert and key must be provided together")
-    if self.auth_token and self.cert:
+    if isinstance(self.auth_token, str) and not self.auth_token.strip():
+      raise ValueError("auth_token must be a non-empty string, Secret or None")
+    if self.auth_token is not None and self.cert:
       raise ValueError("Use either mTLS (cert/key) or auth_token, not both")
 
 
@@ -156,14 +162,25 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
           f"got {self.operation_type!r}")
     if self.batch_size <= 0:
       raise ValueError("batch_size must be a positive integer")
+    if self.namespace is not None and not self.namespace:
+      raise ValueError("namespace must be a non-empty string or None")
+    for name in ("max_queue_size", "max_workers", "max_connections"):
+      if getattr(self, name) <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    if self.num_retries_429 < 0:
+      raise ValueError("num_retries_429 must not be negative")
+    # fields_fn overrides the field options, so only check them without it.
+    if self.fields_fn is None:
+      self._validate_field_options()
+
+  def _validate_field_options(self):
     for name in ("content_field",
                  "dense_embedding_field",
                  "sparse_embedding_field"):
       value = getattr(self, name)
       if value is not None and not value:
         raise ValueError(f"{name} must be a non-empty string or None")
-    if self.fields_fn is None and not (self.dense_embedding_field or
-                                       self.sparse_embedding_field):
+    if not (self.dense_embedding_field or self.sparse_embedding_field):
       raise ValueError(
           "At least one of dense_embedding_field or sparse_embedding_field "
           "must be set (or provide fields_fn)")
@@ -175,8 +192,11 @@ class VespaWriteConfig(VectorDatabaseWriteConfig):
     if len(reserved) != len(set(reserved)):
       raise ValueError(
           f"content and embedding fields must be distinct, got {reserved}")
-    if self.metadata_fields and self.fields_fn is None:
+    if self.metadata_fields:
       targets = list(self.metadata_fields.values())
+      if any(not isinstance(t, str) or not t for t in targets):
+        raise ValueError(
+            f"metadata_fields values must be non-empty strings, got {targets}")
       duplicates = sorted({t for t in targets if targets.count(t) > 1})
       if duplicates:
         raise ValueError(
@@ -264,6 +284,10 @@ class _VespaWriteFn(beam.DoFn):
     self._batch: list[dict[str, Any]] = []
 
   def setup(self):
+    if Vespa is None:
+      raise ImportError(
+          "pyvespa is required to write to Vespa. Install it with "
+          "`pip install apache-beam[vespa]`.")
     params = self.config.connection_params
     if params.cert:
       for path in (params.cert, params.key):
@@ -273,7 +297,11 @@ class _VespaWriteFn(beam.DoFn):
               "key are opened on the workers, so the files must exist there.")
     token = params.auth_token
     if isinstance(token, Secret):
-      token = token.get_str()
+      # Secret values often end with a newline, e.g. when created using
+      # `echo $TOKEN | gcloud secrets create ...`.
+      token = token.get_str().strip()
+      if not token:
+        raise ValueError("The auth_token Secret resolved to an empty value")
     self._app = Vespa(
         url=params.url,
         port=params.port,
