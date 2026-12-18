@@ -21,17 +21,18 @@ import java.util.Map;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PInput;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.TupleTag;
 
 /**
- * A {@link PTransformOverrideFactory} which consumes from a {@link PValue} and produces a {@link
- * PValue}. {@link #mapOutputs(Map, PValue)} is implemented.
+ * A {@link PTransformOverrideFactory} which consumes from a single {@link PInput} and produces a
+ * single {@link PValue}. {@link #mapOutputs(Map, PValue)} is implemented.
  */
 public abstract class SingleInputOutputOverrideFactory<
-        InputT extends PValue,
+        InputT extends PInput,
         OutputT extends PValue,
-        TransformT extends PTransform<InputT, OutputT>>
+        TransformT extends PTransform<? super InputT, OutputT>>
     implements PTransformOverrideFactory<InputT, OutputT, TransformT> {
   @Override
   public final Map<PCollection<?>, ReplacementOutput> mapOutputs(

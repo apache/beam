@@ -18,7 +18,6 @@
 package org.apache.beam.sdk.util.construction;
 
 import com.google.common.collect.Iterables;
-import java.util.Map;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
@@ -28,7 +27,6 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
-import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowingStrategy;
 
 /** An implementation of {@link Create} that returns a primitive {@link PCollection}. */
@@ -53,7 +51,7 @@ public class PrimitiveCreate<T> extends PTransform<PBegin, PCollection<T>> {
 
   /** A {@link PTransformOverrideFactory} that creates instances of {@link PrimitiveCreate}. */
   public static class Factory<T>
-      implements PTransformOverrideFactory<PBegin, PCollection<T>, Values<T>> {
+      extends SingleInputOutputOverrideFactory<PBegin, PCollection<T>, Values<T>> {
     @Override
     public PTransformReplacement<PBegin, PCollection<T>> getReplacementTransform(
         AppliedPTransform<PBegin, PCollection<T>, Values<T>> transform) {
@@ -63,12 +61,6 @@ public class PrimitiveCreate<T> extends PTransform<PBegin, PCollection<T>> {
               transform.getTransform(),
               ((PCollection<T>) Iterables.getOnlyElement(transform.getOutputs().values()))
                   .getCoder()));
-    }
-
-    @Override
-    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-        Map<TupleTag<?>, PCollection<?>> outputs, PCollection<T> newOutput) {
-      return ReplacementOutputs.singleton(outputs, newOutput);
     }
   }
 }
