@@ -33,6 +33,7 @@ import uuid
 from typing import Any
 from typing import Iterator
 from typing import no_type_check
+from unittest import mock
 
 import hamcrest  # pylint: disable=ungrouped-imports
 import numpy as np
@@ -107,12 +108,19 @@ class FnApiRunnerTest(unittest.TestCase):
   def create_pipeline(self, is_drain=False):
     return beam.Pipeline(runner=fn_api_runner.FnApiRunner(is_drain=is_drain))
 
-  def test_assert_that(self):
+  # The gRPC SDK worker also prints the traceback directly to stderr.
+  @mock.patch('apache_beam.runners.worker.sdk_worker.print', create=True)
+  def test_assert_that(self, worker_print):
     # TODO: figure out a way for fn_api_runner to parse and raise the
     # underlying exception.
-    with self.assertRaisesRegex(Exception, 'Failed assert'):
-      with self.create_pipeline() as p:
-        assert_that(p | beam.Create(['a', 'b']), equal_to(['a']))
+    with self.assertLogs('apache_beam.runners', level='ERROR') as logs:
+      with self.assertRaisesRegex(Exception, 'Failed assert'):
+        with self.create_pipeline() as p:
+          assert_that(p | beam.Create(['a', 'b']), equal_to(['a']))
+    for message in logs.output:
+      self.assertIn('Failed assert', message)
+    for call in worker_print.call_args_list:
+      self.assertIn('Failed assert', call.args[0])
 
   def test_create(self):
     with self.create_pipeline() as p:
