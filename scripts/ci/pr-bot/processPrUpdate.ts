@@ -214,6 +214,12 @@ async function processPrUpdate() {
         console.log("Comment wasnt just created, skipping");
         return;
       }
+      if (payload.issue?.state && payload.issue.state !== "open") {
+        console.log(
+          `Ignoring comment on ${payload.issue.state} PR ${pullNumber}`
+        );
+        return;
+      }
       const commentAuthor = payload.sender?.login;
       if (
         commentAuthor === BOT_NAME ||
@@ -269,7 +275,10 @@ async function processPrUpdate() {
             );
             const label =
               Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-            if (!prState.reviewersAssignedForLabels[label]) {
+            if (
+              !prState.getLabelForReviewer(requestedReviewer.login) &&
+              !prState.reviewersAssignedForLabels[label]
+            ) {
               prState.reviewersAssignedForLabels[label] =
                 requestedReviewer.login;
               await stateClient.writePrState(pull.number, prState);
