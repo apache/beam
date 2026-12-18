@@ -171,7 +171,7 @@ public class CommitRewriteFnTest {
    * Checks what changed (M6) and the row's counts (M25). Exactly one snapshot carries the run id.
    * It's a replace that removed the planned files and no others. The row's file counts match its
    * summary, and the row's bytes are the planned files' total size. The delete count is compared
-   * only with {@code compareDeletes}, since core can drop other delete files in the same commit.
+   * only with {@code compareDeletes}, since removing dangling deletes adds to it.
    */
   static Snapshot assertRewrote(
       Table table, Row row, List<DataFile> planned, boolean compareDeletes) {
@@ -494,7 +494,7 @@ public class CommitRewriteFnTest {
 
     // M10. The first attempt drops a delete file that applied only to the planned file. Another
     // commit then merges that file's manifest, and core's retry counts it as a required delete
-    // that it can't find, so core refuses. A rerun lands.
+    // that it can't find, so core refuses. A rerun lands, and its row counts that delete file.
     Table sticky =
         createTable(
             "sticky",
@@ -532,7 +532,7 @@ public class CommitRewriteFnTest {
         containsString("Missing required files to delete"));
     TestCatalog.reset();
     assertRewrote(
-        sticky, commit("sticky", REWRITE_ALL, stickyResults), planned(stickyResults), false);
+        sticky, commit("sticky", REWRITE_ALL, stickyResults), planned(stickyResults), true);
     stickyModel.check();
   }
 

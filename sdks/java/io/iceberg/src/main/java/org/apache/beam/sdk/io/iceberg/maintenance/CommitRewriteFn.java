@@ -50,6 +50,7 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.ImmutableRewriteDataFiles;
 import org.apache.iceberg.actions.RemoveDanglingDeleteFilesAction;
@@ -289,7 +290,6 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     long dataFiles = 0;
     long addedFiles = 0;
     long bytes = 0;
-    long dvs = 0;
     for (Map.Entry<Integer, List<FileScanTask>> groupTasks : tasks.entrySet()) {
       // commitFileGroups reads only each task's file and deletes, and the group's output files.
       // The info, the output spec id and the sizes below, and each task's schema, spec and
@@ -312,7 +312,6 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
       dataFiles += rewrittenFiles.size();
       bytes += rewrittenFiles.stream().mapToLong(ContentFile::fileSizeInBytes).sum();
       addedFiles += group.addedFiles().size();
-      dvs += group.danglingDVs().size();
     }
 
     LOG.info(
@@ -380,23 +379,26 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
       }
     }
 
+    // Core also drops delete files older than every live data file, which only the summary counts
+    long removed =
+        PropertyUtil.propertyAsLong(
+            stamped.summary(), SnapshotSummary.REMOVED_DELETE_FILES_PROP, 0);
     commitMillis.update(System.currentTimeMillis() - startMillis);
     snapshotsCreated.inc();
     rewrittenDataFilesCount.inc(dataFiles);
     addedDataFilesCount.inc(addedFiles);
     rewrittenBytesCount.inc(bytes);
-    removedDeleteFilesCount.inc(dvs);
+    removedDeleteFilesCount.inc(removed);
     LOG.info(
-        "{}{} snapshot {}, which replaced {} data files of {} bytes with {} and removed {}"
-            + " deletion vectors",
+        "{}{} snapshot {}, which replaced {} data files of {} bytes with {} and removed {} delete"
+            + " files",
         prefix,
         committed ? "committed" : "another attempt committed",
         stamped.snapshotId(),
         dataFiles,
         bytes,
         addedFiles,
-        dvs);
-    long removed = dvs;
+        removed);
     if (removeDanglingDeletes) {
       removed += removeDanglingDeletes(prefix, table, stamped.snapshotId());
     }
