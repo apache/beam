@@ -31,8 +31,10 @@ lower_bound <= (right_timestamp - left_timestamp) <= upper_bound
 For example, `lower_bound: "0s"` and `upper_bound: "15m"` match a left event
 with a right event occurring from the same time through 15 minutes later.
 Each matching pair is emitted as a record with nested `left` and `right`
-fields. Multiple records with the same key produce every matching pair; output
-ordering is unspecified.
+fields. Reference the transform by name to use its single output in YAML.
+When naming the IntervalJoin provider's output explicitly, use `out`.
+Multiple records with the same key produce every matching pair in each shared
+window. Output ordering is unspecified.
 
 ```yaml
 pipeline:
@@ -50,23 +52,27 @@ pipeline:
         max_buffered_records_per_key: 10000
 ```
 
-Duration strings use the Beam YAML window-duration units: `ms`, `s`, `m`, `h`,
-and `d`. The key and timestamp configuration values are field names present in
-the corresponding input records. The inputs must have schema-bearing records
-with the same key-field type and must use identical, non-merging windowing
-strategies. Each extracted event timestamp must fall within that record's
-already-assigned window; assign timestamps and windows before applying the
-join.
+Durations accept numeric seconds and signed strings with units `ms`, `s`, `m`,
+`h`, or `d`, such as `"-5s"`. The key and timestamp configuration values
+are field names present in the corresponding input records. The inputs must
+have schema-bearing records with the same key-field type and use identical,
+non-merging windowing strategies. Set `windowing` alongside `config` to apply
+the same windowing to both inputs. Each configured event timestamp must fall
+within the record's assigned window and be at or after its incoming Beam
+timestamp. The output timestamp is the later of the two configured event
+timestamps.
 
-The transform stores unmatched records in separate per-key, per-window state
-buffers. Event-time timers expire a left record after its upper match horizon
-and a right record after its lower match horizon. Correct cleanup depends on
-the input watermarks representing the configured event-time fields. As with
-watermark-driven state cleanup generally, a record arriving after its matching
-horizon timer fires cannot match against already-evicted state. State can grow
-while an input watermark stalls. Timer deadlines are rounded up to the next
-millisecond boundary to avoid early eviction at inclusive interval boundaries,
-so state may be retained for up to one additional millisecond.
+The transform stores records in separate per-key, per-window state buffers.
+When allowed lateness is zero, event-time timers expire left records after
+their upper match horizon and right records after their lower match horizon.
+Those deadlines round up to a millisecond boundary and are capped at the
+window's maximum timestamp. With positive allowed lateness on the input
+windowing strategies, records stay buffered until window end plus allowed
+lateness so eligible late arrivals can still match. The terminal timer
+clears the join state for the key and window. Set allowed lateness on the
+input windowing strategies in Python. The YAML `windowing` syntax currently
+has no allowed lateness option. State can grow while an input watermark
+stalls.
 
 `max_buffered_records_per_key`, when set, limits the total buffered records
 for one key in one window. Exceeding the limit fails the pipeline; it does not

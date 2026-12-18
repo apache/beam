@@ -30,7 +30,7 @@ writing any code.
 For a full transform API reference, see https://beam.apache.org/releases/yamldoc/current/
 
 For event-time joins between two streams, see the
-[IntervalJoin documentation](yaml-interval-join/).
+[IntervalJoin documentation](../yaml-interval-join/).
 
 ## Overview
 

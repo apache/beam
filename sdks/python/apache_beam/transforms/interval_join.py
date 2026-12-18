@@ -28,13 +28,13 @@ from apache_beam.coders import coders
 from apache_beam.coders import registry
 from apache_beam.transforms import userstate
 from apache_beam.transforms.timeutil import TimeDomain
-from apache_beam.transforms.window import TimestampedValue
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.schemas import named_fields_from_element_type
 from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.timestamp import Timestamp
+from apache_beam.utils.windowed_value import WindowedValue
 
 _MICROS_PER_SECOND = 1000000
 _TIMER_GRANULARITY_MICROS = 1000
@@ -44,25 +44,23 @@ def _clamp_timestamp_micros(timestamp_micros: int) -> int:
   return max(MIN_TIMESTAMP.micros, min(timestamp_micros, MAX_TIMESTAMP.micros))
 
 
-def _timer_timestamp(expiry_micros: int) -> Timestamp:
+def _timer_timestamp(deadline_micros: int) -> Timestamp:
   # Round up because runner timer timestamps have millisecond resolution.
-  timer_micros = (
-      expiry_micros // _TIMER_GRANULARITY_MICROS +
-      1) * _TIMER_GRANULARITY_MICROS
+  timer_micros = ((deadline_micros + _TIMER_GRANULARITY_MICROS - 1) //
+                  _TIMER_GRANULARITY_MICROS) * _TIMER_GRANULARITY_MICROS
   return Timestamp(micros=_clamp_timestamp_micros(timer_micros))
 
 
 def _duration_micros(value: Any, name: str) -> int:
   if isinstance(value, datetime.timedelta):
-    micros = ((value.days * 86400 + value.seconds) * _MICROS_PER_SECOND +
-              value.microseconds)
-  elif isinstance(value, bool) or not isinstance(value, (int, float)):
+    return ((value.days * 86400 + value.seconds) * _MICROS_PER_SECOND +
+            value.microseconds)
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
     raise TypeError(f'{name} must be a number of seconds or timedelta.')
-  elif isinstance(value, float) and not math.isfinite(value):
-    raise ValueError(f'{name} must be finite.')
-  else:
-    micros = round(value * _MICROS_PER_SECOND)
-  return int(micros)
+  micros = value * _MICROS_PER_SECOND
+  if isinstance(micros, float) and not math.isfinite(micros):
+    raise ValueError(f'IntervalJoin {name} must be finite in microseconds.')
+  return round(micros)
 
 
 def _field_value(element: Any, field: str, side: str) -> Any:
@@ -76,12 +74,61 @@ def _field_value(element: Any, field: str, side: str) -> Any:
 
 
 def _as_timestamp(value: Any, field: str, side: str) -> Timestamp:
+  description = f'{side} timestamp field {field!r}'
   try:
-    return Timestamp.of(value)
+    if isinstance(value, bool):
+      raise TypeError('Boolean values are not timestamps.')
+    timestamp = Timestamp.of(value)
   except (TypeError, ValueError, OverflowError) as exc:
     raise ValueError(
-        f'{side} timestamp field {field!r} must contain a Beam timestamp '
-        f'value; got {value!r}.') from exc
+        f'{description} must contain a Beam timestamp value; '
+        f'got {value!r}.') from exc
+  if timestamp.precision() > Timestamp.MICROS_PRECISION:
+    try:
+      timestamp = timestamp.to_precision(Timestamp.MICROS_PRECISION)
+    except ValueError as exc:
+      raise ValueError(
+          f'{description} must be exactly representable at microsecond '
+          f'precision; got {value!r}.') from exc
+  return timestamp
+
+
+class _PrepareRecordFn(beam.DoFn):
+  def __init__(self, side, key_field, timestamp_field):
+    self.side = side
+    self.key_field = key_field
+    self.timestamp_field = timestamp_field
+
+  def process(
+      self,
+      record,
+      timestamp=beam.DoFn.TimestampParam,
+      assigned_window=beam.DoFn.WindowParam):
+    key = _field_value(record, self.key_field, self.side)
+    if key is None:
+      raise ValueError(
+          f'{self.side} join key field {self.key_field!r} cannot be None.')
+    try:
+      hash(key)
+    except TypeError as exc:
+      raise ValueError(
+          f'{self.side} join key field {self.key_field!r} must be hashable.'
+      ) from exc
+    event_timestamp = _as_timestamp(
+        _field_value(record, self.timestamp_field, self.side),
+        self.timestamp_field,
+        self.side)
+    description = f'{self.side} timestamp field {self.timestamp_field!r}'
+    if not assigned_window.start <= event_timestamp < assigned_window.end:
+      raise ValueError(
+          f'{description} must fall within its assigned window '
+          f'{assigned_window!r}.')
+    if event_timestamp < timestamp:
+      raise ValueError(
+          f'{description} ({event_timestamp!r}) must be at or after the '
+          f'incoming Beam timestamp ({timestamp!r}).')
+    yield WindowedValue((key, (self.side, record, event_timestamp.micros)),
+                        event_timestamp, (assigned_window, ))
 
 
 class IntervalJoin(beam.PTransform):
@@ -104,19 +151,24 @@ class IntervalJoin(beam.PTransform):
       lower_bound <= right_timestamp - left_timestamp <= upper_bound
 
   Bounds and numeric timestamps are expressed in seconds. Timestamp fields
-  must be convertible to ``apache_beam.utils.timestamp.Timestamp``. Output
-  elements are ``beam.Row(left=<left record>, right=<right record>)`` values,
-  timestamped with the later input event timestamp. Every matching pair is
-  emitted; ordering is unspecified.
+  must be convertible to ``apache_beam.utils.timestamp.Timestamp`` at
+  microsecond precision. The result is a PCollection of
+  ``beam.Row(left=<left record>, right=<right record>)`` values timestamped
+  with the later configured event timestamp. Every matching pair is emitted
+  once per shared window; ordering is unspecified.
 
   State is scoped by key and window. The inputs must use identical, non-merging
-  windowing strategies, and each configured timestamp must fall within the
-  record's assigned window. A watermark timer expires a left record after the
-  right-side match horizon, and a right record after the corresponding
-  left-side horizon. Timer deadlines are rounded up to the next millisecond
-  boundary to avoid early eviction at inclusive interval boundaries. As with
-  other watermark-based state cleanup, records that arrive after the relevant
-  timer has fired cannot match against evicted state.
+  windowing strategies. Each configured timestamp must fall within the
+  record's assigned window and be at or after its incoming Beam timestamp.
+  This keeps output timestamps from moving backward. A watermark timer
+  expires a left record after the right-side match horizon, and a right
+  record after the corresponding left-side horizon when allowed lateness is
+  zero. Those timer deadlines are rounded up to a millisecond boundary and
+  capped at the window's maximum timestamp. With positive allowed lateness,
+  records stay buffered until window end plus allowed lateness so eligible
+  late arrivals can still match. The terminal timer clears all join state for
+  the key and window. Records arriving after cleanup cannot match evicted
+  state.
 
   The Python SDK does not currently expose the individual input watermarks to
   a stateful DoFn. Consequently, ``max_watermark_skew`` is rejected rather
@@ -132,8 +184,8 @@ class IntervalJoin(beam.PTransform):
     upper_bound: Inclusive upper bound in seconds (or a timedelta).
     max_watermark_skew: Reserved for actual per-input watermark support. A
       non-None value currently raises ``NotImplementedError``.
-    skew_action: ``'drop'`` or ``'dlq'``. Only validated until per-input
-      watermark access is available.
+    skew_action: Reserved for ``'drop'`` and ``'dlq'``. Providing a value
+      currently raises an error.
     max_buffered_records_per_key: Optional maximum number of buffered records
       per key and window. Exceeding it fails the pipeline; records are not
       silently dropped.
@@ -185,27 +237,6 @@ class IntervalJoin(beam.PTransform):
          max_buffered_records_per_key < 1)):
       raise ValueError('max_buffered_records_per_key must be a positive int.')
     self.max_buffered_records_per_key = max_buffered_records_per_key
-
-  def _prepare(
-      self, record: Any, side: str, assigned_window) -> TimestampedValue:
-    timestamp_field = (
-        self.left_timestamp if side == 'left' else self.right_timestamp)
-    key = _field_value(record, self.key, side)
-    if key is None:
-      raise ValueError(f'{side} join key field {self.key!r} cannot be None.')
-    try:
-      hash(key)
-    except TypeError as exc:
-      raise ValueError(
-          f'{side} join key field {self.key!r} must be hashable.') from exc
-    event_timestamp = _as_timestamp(
-        _field_value(record, timestamp_field, side), timestamp_field, side)
-    if not assigned_window.start <= event_timestamp < assigned_window.end:
-      raise ValueError(
-          f'{side} timestamp field {timestamp_field!r} must fall within its '
-          f'assigned window {assigned_window!r}.')
-    return TimestampedValue((key, (side, record, event_timestamp.micros)),
-                            event_timestamp)
 
   def expand(self, pcolls):
     if not isinstance(pcolls, Mapping) or set(pcolls) != {'left', 'right'}:
@@ -262,38 +293,48 @@ class IntervalJoin(beam.PTransform):
         ('right', right.element_type),
     ])
 
-    prepare = self._prepare
-
-    class _PrepareRecordFn(beam.DoFn):
-      def __init__(self, side):
-        self.side = side
-
-      def process(self, record, assigned_window=beam.DoFn.WindowParam):
-        yield prepare(record, self.side, assigned_window)
-
     prepared = {
         'left': left
         | 'PrepareLeftIntervalJoinRecords' >> beam.ParDo(
-            _PrepareRecordFn('left')).with_output_types(
-                typehints.KV[left_key_type,
-                             typehints.Tuple[str, left.element_type, int]]),
+            _PrepareRecordFn(
+                'left', self.key, self.left_timestamp)).with_output_types(
+                    typehints.KV[left_key_type,
+                                 typehints.Tuple[str, left.element_type, int]]),
         'right': right
-        | 'PrepareRightIntervalJoinRecords' >> beam.ParDo(
-            _PrepareRecordFn('right')).with_output_types(
+        | 'PrepareRightIntervalJoinRecords' >>
+        beam.ParDo(_PrepareRecordFn(
+            'right', self.key, self.right_timestamp)).with_output_types(
                 typehints.KV[right_key_type,
                              typehints.Tuple[str, right.element_type, int]]),
     }
     unified = tuple(
         prepared.values()) | 'FlattenIntervalJoinInputs' >> beam.Flatten()
-    result = unified | 'MatchIntervalJoinRecords' >> beam.ParDo(
-        self._create_dofn(left_state_coder,
-                          right_state_coder)).with_output_types(output_type)
-    return {'output': result}
+    return unified | 'MatchIntervalJoinRecords' >> beam.ParDo(
+        self._create_dofn(
+            left_state_coder,
+            right_state_coder,
+            left.windowing.allowed_lateness.micros)).with_output_types(
+                output_type)
 
-  def _create_dofn(self, left_state_coder, right_state_coder):
+  def _create_dofn(
+      self, left_state_coder, right_state_coder, allowed_lateness_micros=0):
     lower_bound_micros = self.lower_bound_micros
     upper_bound_micros = self.upper_bound_micros
     max_records = self.max_buffered_records_per_key
+
+    def terminal_deadline(assigned_window):
+      if allowed_lateness_micros > 0:
+        return _clamp_timestamp_micros(
+            assigned_window.end.micros + allowed_lateness_micros)
+      return assigned_window.max_timestamp().micros
+
+    def cleanup_deadline(event_micros, expiry_micros, terminal_micros):
+      # An eligible late match can have any timestamp in the window.
+      if allowed_lateness_micros > 0:
+        return terminal_micros
+      # A timer's output watermark hold must not precede its input timestamp.
+      deadline = _timer_timestamp(max(event_micros, expiry_micros + 1))
+      return min(deadline.micros, terminal_micros)
 
     class _IntervalJoinFn(beam.DoFn):
       LEFT_STATE = userstate.BagStateSpec('left_records', left_state_coder)
@@ -311,8 +352,22 @@ class IntervalJoin(beam.PTransform):
           right_state=beam.DoFn.StateParam(RIGHT_STATE),
           next_expiry_state=beam.DoFn.StateParam(NEXT_EXPIRY),
           count_state=beam.DoFn.StateParam(BUFFERED_COUNT),
-          cleanup_timer=beam.DoFn.TimerParam(CLEANUP_TIMER)):
-        _, (side, record, event_timestamp_micros) = element
+          cleanup_timer=beam.DoFn.TimerParam(CLEANUP_TIMER),
+          assigned_window=beam.DoFn.WindowParam):
+        key, (side, record, event_timestamp_micros) = element
+        expiry_micros = (
+            event_timestamp_micros +
+            upper_bound_micros if side == 'left' else event_timestamp_micros -
+            lower_bound_micros)
+        if expiry_micros < assigned_window.start.micros:
+          return
+
+        buffered_count = count_state.read() or 0
+        if max_records is not None and buffered_count >= max_records:
+          raise RuntimeError(
+              'IntervalJoin max_buffered_records_per_key exceeded for '
+              f'key {key!r}: limit is {max_records}.')
+
         opposite_state = right_state if side == 'left' else left_state
 
         for opposite_timestamp_micros, opposite_record in opposite_state.read():
@@ -320,41 +375,30 @@ class IntervalJoin(beam.PTransform):
           if side == 'left':
             matches = lower_bound_micros <= delta <= upper_bound_micros
             left_record, right_record = record, opposite_record
-            left_event_timestamp_micros = event_timestamp_micros
-            right_event_timestamp_micros = opposite_timestamp_micros
           else:
             matches = lower_bound_micros <= -delta <= upper_bound_micros
             left_record, right_record = opposite_record, record
-            left_event_timestamp_micros = opposite_timestamp_micros
-            right_event_timestamp_micros = event_timestamp_micros
           if matches:
-            yield TimestampedValue(
+            yield WindowedValue(
                 beam.Row(left=left_record, right=right_record),
                 Timestamp(
                     micros=max(
-                        left_event_timestamp_micros,
-                        right_event_timestamp_micros)))
-
-        buffered_count = count_state.read() or 0
-        if max_records is not None and buffered_count + 1 > max_records:
-          raise RuntimeError(
-              'IntervalJoin max_buffered_records_per_key exceeded for '
-              f'key {element[0]!r}: limit is {max_records}.')
+                        event_timestamp_micros, opposite_timestamp_micros)),
+                (assigned_window, ))
 
         own_state = left_state if side == 'left' else right_state
         own_state.add((event_timestamp_micros, record))
         count_state.write(buffered_count + 1)
 
-        if side == 'left':
-          expiry_micros = event_timestamp_micros + upper_bound_micros
-        else:
-          expiry_micros = event_timestamp_micros - lower_bound_micros
-        deadline_micros = expiry_micros + 1
+        deadline_micros = cleanup_deadline(
+            event_timestamp_micros,
+            expiry_micros,
+            terminal_deadline(assigned_window))
         current_deadline_micros = next_expiry_state.read()
         if (current_deadline_micros is None or
             deadline_micros < current_deadline_micros):
-          cleanup_timer.set(_timer_timestamp(deadline_micros))
-          next_expiry_state.write(_clamp_timestamp_micros(deadline_micros))
+          cleanup_timer.set(Timestamp(micros=deadline_micros))
+          next_expiry_state.write(deadline_micros)
 
       @userstate.on_timer(CLEANUP_TIMER)
       def cleanup(
@@ -364,45 +408,48 @@ class IntervalJoin(beam.PTransform):
           next_expiry_state=beam.DoFn.StateParam(NEXT_EXPIRY),
           count_state=beam.DoFn.StateParam(BUFFERED_COUNT),
           timestamp=beam.DoFn.TimestampParam,
-          cleanup_timer=beam.DoFn.TimerParam(CLEANUP_TIMER)):
-        if next_expiry_state.read() is None:
+          cleanup_timer=beam.DoFn.TimerParam(CLEANUP_TIMER),
+          assigned_window=beam.DoFn.WindowParam):
+        scheduled_deadline = next_expiry_state.read()
+        if scheduled_deadline is None:
           return
 
         fired_deadline_micros = timestamp.micros
-        if fired_deadline_micros >= MAX_TIMESTAMP.micros:
+        terminal_micros = terminal_deadline(assigned_window)
+        # The timer coder truncates sub-millisecond timestamps. When the
+        # capped timer fires, recognize its encoded timestamp as terminal too.
+        encoded_terminal_micros = (
+            terminal_micros //
+            _TIMER_GRANULARITY_MICROS) * _TIMER_GRANULARITY_MICROS
+        if (fired_deadline_micros >= terminal_micros or
+            (scheduled_deadline == terminal_micros and
+             fired_deadline_micros == encoded_terminal_micros)):
           left_state.clear()
           right_state.clear()
           next_expiry_state.clear()
           count_state.clear()
           return
 
-        left_records = list(left_state.read())
-        right_records = list(right_state.read())
-        remaining_left = [
-            item for item in left_records
-            if item[0] + upper_bound_micros + 1 > fired_deadline_micros
-        ]
-        remaining_right = [
-            item for item in right_records
-            if item[0] - lower_bound_micros + 1 > fired_deadline_micros
-        ]
+        deadlines = []
+        for state, horizon in (
+            (left_state, upper_bound_micros), (right_state, -lower_bound_micros)):
+          remaining = []
+          for item in state.read():
+            event_micros, _ = item
+            deadline = cleanup_deadline(
+                event_micros, event_micros + horizon, terminal_micros)
+            if deadline > fired_deadline_micros:
+              remaining.append(item)
+              deadlines.append(deadline)
+          state.clear()
+          for item in remaining:
+            state.add(item)
 
-        left_state.clear()
-        right_state.clear()
-        for item in remaining_left:
-          left_state.add(item)
-        for item in remaining_right:
-          right_state.add(item)
-        remaining_count = len(remaining_left) + len(remaining_right)
-        count_state.write(remaining_count)
-
-        deadlines = [
-            item[0] + upper_bound_micros + 1 for item in remaining_left
-        ] + [item[0] - lower_bound_micros + 1 for item in remaining_right]
         if deadlines:
           next_deadline_micros = min(deadlines)
-          next_expiry_state.write(_clamp_timestamp_micros(next_deadline_micros))
-          cleanup_timer.set(_timer_timestamp(next_deadline_micros))
+          count_state.write(len(deadlines))
+          next_expiry_state.write(next_deadline_micros)
+          cleanup_timer.set(Timestamp(micros=next_deadline_micros))
         else:
           next_expiry_state.clear()
           count_state.clear()
