@@ -67,15 +67,21 @@ describe("Pr", function () {
       assert.equal(testPr.commentedAboutQueue, false);
       assert.equal(testPr.bypassGatesForQueue, false);
       assert.deepEqual(testPr.optedOutReviewers, []);
+      assert.equal(testPr.firstAwaitingAutomatedReviewAt, 0);
+      assert.equal(testPr.lastAutomatedReviewFallbackCommentAt, 0);
     });
 
     it("should deserialize gating/queue fields and copy arrays without aliasing", function () {
       const ts1 = 1700000000000;
       const ts2 = 1700000100000;
+      const ts3 = 1700000200000;
+      const ts4 = 1700000300000;
       const sourceOptedOut = ["alice"];
       const testPr = new Pr({
         lastMissingAttestationCommentAt: ts1,
         lastAutomatedReviewCommentAt: ts2,
+        firstAwaitingAutomatedReviewAt: ts3,
+        lastAutomatedReviewFallbackCommentAt: ts4,
         needsCommitter: true,
         queuedAt: 1700000000000,
         commentedAboutQueue: true,
@@ -84,6 +90,8 @@ describe("Pr", function () {
       });
       assert.equal(testPr.lastMissingAttestationCommentAt, ts1);
       assert.equal(testPr.lastAutomatedReviewCommentAt, ts2);
+      assert.equal(testPr.firstAwaitingAutomatedReviewAt, ts3);
+      assert.equal(testPr.lastAutomatedReviewFallbackCommentAt, ts4);
       assert.equal(testPr.needsCommitter, true);
       assert.equal(testPr.queuedAt, 1700000000000);
       assert.equal(testPr.commentedAboutQueue, true);
