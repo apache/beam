@@ -48,6 +48,9 @@ try:
   from google.cloud.bigtable.row import Cell
   from google.cloud.bigtable.row import DirectRow
   from google.cloud.bigtable.row import PartialRowData
+  from google.cloud.bigtable.row_filters import CellsColumnLimitFilter
+  from google.cloud.bigtable.row_filters import FamilyNameRegexFilter
+  from google.cloud.bigtable.row_filters import RowFilterChain
   from google.cloud.bigtable.row_filters import TimestampRange
   from google.cloud.bigtable.table import Table
   from google.rpc.code_pb2 import ALREADY_EXISTS
@@ -113,6 +116,26 @@ class TestBeamRowToPartialRowData(unittest.TestCase):
         for c in beam_row.column_families['family_2']['column_qualifier']
     ],
                      bigtable_row.find_cells('family_2', b'column_qualifier'))
+
+
+class TestReadFromBigtableRowFilterConversion(unittest.TestCase):
+  @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')
+  def test_row_filter_object_converted_to_text_proto(self):
+    row_filter = RowFilterChain([
+        FamilyNameRegexFilter('cf1'),
+        CellsColumnLimitFilter(2),
+    ])
+    filter_text = bigtableio.ReadFromBigtable._convert_row_filter(row_filter)
+    self.assertIsInstance(filter_text, str)
+    self.assertIn('family_name_regex_filter: "cf1"', filter_text)
+    self.assertIn('cells_per_column_limit_filter: 2', filter_text)
+
+  def test_row_filter_string_and_none_passthrough(self):
+    self.assertEqual(
+        bigtableio.ReadFromBigtable._convert_row_filter(
+            'cells_per_column_limit_filter: 1'),
+        'cells_per_column_limit_filter: 1')
+    self.assertIsNone(bigtableio.ReadFromBigtable._convert_row_filter(None))
 
 
 @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')

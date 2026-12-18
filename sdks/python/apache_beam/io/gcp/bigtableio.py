@@ -40,6 +40,8 @@ those generated rows in the table.
 import logging
 import struct
 
+from google.protobuf import text_format
+
 import apache_beam as beam
 from apache_beam import version as beam_version
 from apache_beam.internal.metrics.metric import ServiceCallMetric
@@ -63,8 +65,10 @@ try:
   from google.cloud.bigtable.batcher import MutationsBatcher
   from google.cloud.bigtable.row import Cell
   from google.cloud.bigtable.row import PartialRowData
+  from google.cloud.bigtable.row_filters import RowFilter
 
 except ImportError:
+  RowFilter = None
   _LOGGER.warning(
       'ImportError: from google.cloud.bigtable import Client', exc_info=True)
 
@@ -358,28 +362,79 @@ class ReadFromBigtable(PTransform):
   """
   URN = "beam:schematransform:org.apache.beam:bigtable_read:v1"
 
-  def __init__(self, project_id, instance_id, table_id, expansion_service=None):
+  def __init__(
+      self,
+      project_id,
+      instance_id,
+      table_id,
+      expansion_service=None,
+      row_filter=None,
+      app_profile_id=None,
+      key_ranges=None,
+      max_buffer_element_count=None):
     """Initialize a ReadFromBigtable transform.
 
-    :param table_id:
-      The ID of the table to read from.
-    :param instance_id:
-      The ID of the instance where the table resides.
     :param project_id:
       The GCP project ID.
+    :param instance_id:
+      The ID of the instance where the table resides.
+    :param table_id:
+      The ID of the table to read from.
     :param expansion_service:
       The address of the expansion service. If no expansion service is
       provided, will attempt to run the default GCP expansion service.
+    :param row_filter:
+      (Optional) Filter to apply to rows read from Bigtable. May be either a
+      text-format ``com.google.bigtable.v2.RowFilter`` proto string (e.g.
+      ``'cells_per_column_limit_filter: 1'`` or
+      ``'chain { filters { family_name_regex_filter: "cf1" } filters { '
+      'cells_per_column_limit_filter: 1 } }'``) or a
+      ``google.cloud.bigtable.row_filters.RowFilter`` instance. See the
+      RowFilter proto reference
+      (https://cloud.google.com/bigtable/docs/reference/data/rpc/google.bigtable.v2#google.bigtable.v2.RowFilter),
+      the Bigtable filters guide
+      (https://cloud.google.com/bigtable/docs/using-filters), and the Protocol
+      Buffers text format spec
+      (https://protobuf.dev/reference/protobuf/textformat-spec/) for all
+      supported filters and syntax.
+    :param app_profile_id:
+      (Optional) The Bigtable app profile ID to use for the read.
+    :param key_ranges:
+      (Optional) A non-empty sequence of non-overlapping half-open key ranges
+      ``[start_key, end_key)`` to read, where each range is a dict with
+      optional UTF-8 string keys ``'start_key'`` and ``'end_key'``. Omitting
+      or setting either bound to ``None`` or ``''`` makes that bound
+      open-ended.
+    :param max_buffer_element_count:
+      (Optional) Maximum number of elements to buffer per read segment. Must
+      be a positive integer. When set, breaks read requests into smaller
+      segments.
     """
     super().__init__()
     self._table_id = table_id
     self._instance_id = instance_id
     self._project_id = project_id
+    self._row_filter = self._convert_row_filter(row_filter)
+    self._app_profile_id = app_profile_id
+    self._key_ranges = key_ranges
+    self._max_buffer_element_count = max_buffer_element_count
     self._expansion_service = (
         expansion_service or BeamJarExpansionService(
             'sdks:java:io:google-cloud-platform:expansion-service:build'))
     self.schematransform_config = SchemaAwareExternalTransform.discover_config(
         self._expansion_service, self.URN)
+
+  @staticmethod
+  def _convert_row_filter(row_filter):
+    if RowFilter is not None and isinstance(row_filter, RowFilter):
+      # Prefer _to_pb() when available because google-cloud-bigtable >= 2.44.0
+      # deprecates public to_pb().
+      pb = (
+          row_filter._to_pb()
+          if hasattr(row_filter, '_to_pb') else row_filter.to_pb())
+      raw_pb = pb._pb if hasattr(pb, '_pb') else pb
+      return text_format.MessageToString(raw_pb).strip()
+    return row_filter
 
   def expand(self, input):
     external_read = SchemaAwareExternalTransform(
@@ -389,7 +444,11 @@ class ReadFromBigtable(PTransform):
         table_id=self._table_id,
         instance_id=self._instance_id,
         project_id=self._project_id,
-        flatten=False)
+        flatten=False,
+        row_filter=self._row_filter,
+        app_profile_id=self._app_profile_id,
+        key_ranges=self._key_ranges,
+        max_buffer_element_count=self._max_buffer_element_count)
 
     return (
         input.pipeline
