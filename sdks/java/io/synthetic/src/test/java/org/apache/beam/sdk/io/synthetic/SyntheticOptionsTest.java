@@ -18,9 +18,15 @@
 package org.apache.beam.sdk.io.synthetic;
 
 import static org.apache.beam.sdk.io.synthetic.SyntheticTestUtils.optionsFromString;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 
 import com.fasterxml.jackson.databind.JsonMappingException;
+import com.google.common.hash.Hashing;
+import java.util.Arrays;
+import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.values.KV;
 import org.apache.commons.math3.distribution.ExponentialDistribution;
 import org.apache.commons.math3.distribution.NormalDistribution;
 import org.apache.commons.math3.distribution.UniformRealDistribution;
@@ -146,5 +152,52 @@ public class SyntheticOptionsTest {
     options.numHotKeys = 123;
     options.setSeed(12345);
     options.genKvPair(34567);
+  }
+
+  @Test
+  public void testCustomHashFunctionFactory() throws Exception {
+    SyntheticOptions options =
+        optionsFromString(
+            "{\"seed\":123,\"keySizeBytes\":8,\"valueSizeBytes\":0,"
+                + "\"hotKeyFraction\":0.0,\"numHotKeys\":5}",
+            SyntheticOptions.class);
+    assertEquals(Hashing.murmur3_128(123), options.hashFunction());
+    long defaultHash = options.hashFunction().hashLong(42L).asLong();
+    KV<byte[], byte[]> defaultKv = options.genKvPair(defaultHash);
+
+    options.setHashFunctionFactory(seed -> Hashing.sipHash24(seed, 0L));
+    assertEquals(Hashing.sipHash24(123, 0L), options.hashFunction());
+    long customHash = options.hashFunction().hashLong(42L).asLong();
+    KV<byte[], byte[]> kv1 = options.genKvPair(customHash);
+    KV<byte[], byte[]> kv2 = options.genKvPair(customHash);
+    assertEquals(8, kv1.getKey().length);
+    assertEquals(0, kv1.getValue().length);
+    assertArrayEquals(kv1.getKey(), kv2.getKey());
+    assertNotEquals(Arrays.toString(defaultKv.getKey()), Arrays.toString(kv1.getKey()));
+
+    // Updating the seed invalidates the cached hash function and invokes the factory with new seed.
+    options.setSeed(456);
+    assertEquals(Hashing.sipHash24(456, 0L), options.hashFunction());
+
+    // Serialization round-trip preserves the custom hash function factory.
+    SyntheticOptions deserialized = SerializableUtils.clone(options);
+    assertEquals(Hashing.sipHash24(456, 0L), deserialized.hashFunction());
+    long seed456Hash = options.hashFunction().hashLong(42L).asLong();
+    assertArrayEquals(
+        options.genKvPair(seed456Hash).getKey(),
+        deserialized.genKvPair(deserialized.hashFunction().hashLong(42L).asLong()).getKey());
+
+    // Clearing the factory reverts to default murmur3_128.
+    options.setHashFunctionFactory(null);
+    assertEquals(Hashing.murmur3_128(456), options.hashFunction());
+  }
+
+  @Test
+  public void testCustomHashFunctionRejectsLessThan64Bits() throws Exception {
+    SyntheticOptions options = new SyntheticOptions();
+    options.setHashFunctionFactory(Hashing::murmur3_32_fixed);
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("at least 64 bits");
+    options.hashFunction();
   }
 }
