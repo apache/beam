@@ -98,15 +98,6 @@ async function syncReviewLabels({
       `Added labels \`${REVIEWED_BY_GEMINI_LABEL}\` and \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
     );
   } else {
-    await github.rest.issues.addLabels({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: prNumber,
-      labels: [REVIEWED_BY_GEMINI_LABEL],
-    });
-    core.info(
-      `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
-    );
     try {
       await github.rest.issues.removeLabel({
         owner: context.repo.owner,
@@ -126,6 +117,15 @@ async function syncReviewLabels({
         throw err;
       }
     }
+    await github.rest.issues.addLabels({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      labels: [REVIEWED_BY_GEMINI_LABEL],
+    });
+    core.info(
+      `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
+    );
   }
 }
 

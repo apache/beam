@@ -35,9 +35,10 @@ const {
 import { CheckStatus } from "./shared/checks";
 
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
-  /^\s*-\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
+  /^\s*[-*+]\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
 
 const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTOMATED_REVIEW_FALLBACK_GRACE_MS = 2 * 60 * 60 * 1000;
 
 export interface ProcessPullDeps {
   getChecksStatusFn?: (
@@ -58,14 +59,20 @@ export interface ProcessPullDeps {
 }
 
 export function hasAuthorReviewAttestation(body?: string): boolean {
-  return AUTHOR_ATTESTATION_CHECKED_REGEX.test(body || "");
+  const sanitized = (body || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(
+      /(^|\r?\n)[ \t]*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*?\r?\n[ \t]*\2[ \t]*(?=\r?\n|$)/g,
+      "\n"
+    );
+  return AUTHOR_ATTESTATION_CHECKED_REGEX.test(sanitized);
 }
 
 /*
  * Returns true if the pr needs to be processed or false otherwise.
  * We don't need to process PRs that:
  * 1) Have WIP in their name
- * 2) Are less than 20 minutes old
+ * 2) Are less than 20 minutes old without non-gate labels
  * 3) Are draft prs
  * 4) Are closed
  * 5) Have already been processed
@@ -415,9 +422,10 @@ export async function processPull(
     }
     return;
   }
+  let stateDirty = false;
   if (prState.lastMissingAttestationCommentAt) {
     prState.lastMissingAttestationCommentAt = 0;
-    await stateClient.writePrState(pull.number, prState);
+    stateDirty = true;
   }
 
   // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
@@ -426,24 +434,31 @@ export async function processPull(
     console.log(
       `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
     );
+    const hasReviewedByGemini = github.hasLabel(pull, REVIEWED_BY_GEMINI_LABEL);
+    const createdAtMs = Date.parse(pull.created_at || "");
+    const pastFallbackGrace =
+      Number.isFinite(createdAtMs) &&
+      nowMs - createdAtMs >= AUTOMATED_REVIEW_FALLBACK_GRACE_MS;
     if (
-      github.hasLabel(pull, REVIEWED_BY_GEMINI_LABEL) &&
+      (hasReviewedByGemini || pastFallbackGrace) &&
       (!prState.lastAutomatedReviewCommentAt ||
         nowMs - prState.lastAutomatedReviewCommentAt >=
           GATE_REMINDER_INTERVAL_MS)
     ) {
       await addPrComment(
         pull.number,
-        commentStrings.awaitingAutomatedReview()
+        commentStrings.awaitingAutomatedReview(hasReviewedByGemini)
       );
       prState.lastAutomatedReviewCommentAt = nowMs;
+      await stateClient.writePrState(pull.number, prState);
+    } else if (stateDirty) {
       await stateClient.writePrState(pull.number, prState);
     }
     return;
   }
   if (prState.lastAutomatedReviewCommentAt) {
     prState.lastAutomatedReviewCommentAt = 0;
-    await stateClient.writePrState(pull.number, prState);
+    stateDirty = true;
   }
 
   // Gate 3: Require passing CI checks.
@@ -455,6 +470,9 @@ export async function processPull(
 
   if (!checkState.succeeded) {
     if (!checkState.completed) {
+      if (stateDirty) {
+        await stateClient.writePrState(pull.number, prState);
+      }
       return;
     }
     return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
@@ -470,6 +488,9 @@ export async function processPull(
   const fallbackReviewers = reviewerConfig.getFallbackReviewers(exclusionList);
   var labels = Object.keys(reviewersForLabels);
   if (!labels || labels.length === 0) {
+    if (stateDirty) {
+      await stateClient.writePrState(pull.number, prState);
+    }
     return;
   }
   for (const label of labels) {

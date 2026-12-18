@@ -392,7 +392,43 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
         assert.equal(h2.reviews.length, 0);
         assert.deepEqual(h2.addedLabels, []);
         assert.deepEqual(h2.removedLabels, []);
+        assert.match(
+          h2.logs.join('\n'),
+          /Would apply `reviewed-by-gemini`: false/
+        );
+        assert.match(
+          h2.logs.join('\n'),
+          /Would apply `ready-for-human`: false/
+        );
       }
     );
   }
+
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Clean dry run.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': 'ffffffffffffffffffffffffffffffffffffffff',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h = makeHarness();
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '107', DRY_RUN: 'true' },
+      });
+      assert.equal(h.reviews.length, 0);
+      assert.deepEqual(h.addedLabels, []);
+      assert.deepEqual(h.removedLabels, []);
+      assert.match(
+        h.logs.join('\n'),
+        /Would apply `reviewed-by-gemini`: true/
+      );
+      assert.match(h.logs.join('\n'), /Would apply `ready-for-human`: true/);
+    }
+  );
 });
