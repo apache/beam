@@ -43,7 +43,7 @@ import { CheckStatus } from "./shared/checks";
 import { RateLimitConfig } from "./shared/reviewerConfig";
 
 const AUTHOR_ATTESTATION_CHECKED_REGEX =
-  /^ {0,3}[-*+]\s*\[[xX]\]\s+I,\s*the PR author,\s*have personally reviewed every line of this PR\.?\s*$/im;
+  /^ {0,3}[-*+][ \t]+\[[xX]\][ \t]+I,[ \t]*the PR author,[ \t]*have personally reviewed every line of this PR\.?[ \t]*$/im;
 
 const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const AUTOMATED_REVIEW_FALLBACK_GRACE_MS = 2 * 60 * 60 * 1000;
@@ -207,7 +207,7 @@ function stripFencesAndBlockHtmlComments(markdown: string): string {
 
   for (const line of lines) {
     if (inBlockHtmlComment) {
-      if (line.includes("-->")) {
+      if (line.lastIndexOf("-->") > line.lastIndexOf("<!--")) {
         inBlockHtmlComment = false;
         out.push("");
       }
@@ -328,7 +328,7 @@ function stripInlineCodeAndComments(markdown: string): string {
           }
         }
         if (closeStart !== -1) {
-          out += " ";
+          out += "\uFFFD";
           i = j;
         } else {
           out += seg.slice(i, openEnd);

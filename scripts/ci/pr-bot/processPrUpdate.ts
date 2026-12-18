@@ -43,6 +43,8 @@ const {
   NO_MATCHING_LABEL,
   PATH_TO_CONFIG_FILE,
   PENDING_REVIEW_QUEUE_LABEL,
+  READY_FOR_HUMAN_LABEL,
+  REVIEWED_BY_GEMINI_LABEL,
   REPO_OWNER,
   REPO,
   SLOW_REVIEW_LABEL,
@@ -502,6 +504,33 @@ async function processPrUpdate() {
         await setNextActionAuthor(payload, pull, stateClient);
       } else if (action === "ready_for_review") {
         console.log("Processing ready_for_review action");
+        // Clear any stale `reviewed-by-gemini` label left over from a draft
+        // review when `ready-for-human` is absent so Gate 2 holds silently
+        // behind its 2-hour grace timer while automatic Gemini review runs.
+        if (
+          !hasLabel(pull, READY_FOR_HUMAN_LABEL) &&
+          hasLabel(pull, REVIEWED_BY_GEMINI_LABEL)
+        ) {
+          try {
+            await getGitHubClient().rest.issues.removeLabel({
+              owner: REPO_OWNER,
+              repo: REPO,
+              issue_number: pull.number,
+              name: REVIEWED_BY_GEMINI_LABEL,
+            });
+          } catch (err: any) {
+            if (err?.status !== 404) {
+              console.log(
+                `Unable to remove stale '${REVIEWED_BY_GEMINI_LABEL}' label on PR ${pull.number} (best effort): ${err}`
+              );
+            }
+          }
+          pull.labels = (pull.labels || []).filter(
+            (l: any) =>
+              (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+              REVIEWED_BY_GEMINI_LABEL.toLowerCase()
+          );
+        }
         // If reviewers are already assigned, shift attention back to them.
         // Otherwise, try to assign initial reviewers immediately unless PRs are
         // waiting in pending-review-queue (in which case defer to the prioritized sweep).
