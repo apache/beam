@@ -30,6 +30,7 @@ import com.google.common.collect.Maps;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.LocalDate;
@@ -51,12 +52,19 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.description.annotation.AnnotationDescription;
+import net.bytebuddy.description.modifier.Visibility;
+import net.bytebuddy.dynamic.DynamicType;
+import net.bytebuddy.dynamic.loading.ByteArrayClassLoader;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.RowWireCodec;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
+import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterable;
@@ -64,6 +72,7 @@ import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterator;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
+import org.joda.time.DateTimeZone;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1094,5 +1103,309 @@ public class DirectSchemaCoderTest {
     RuntimeException precisionEx =
         assertThrows(RuntimeException.class, () -> encode(coder, invalidNanos));
     assertTrue(precisionEx.getMessage().contains("precision 3"));
+  }
+
+  public static class JodaDateTimePojo {
+    public org.joda.time.DateTime jodaDateTime;
+    public @Nullable org.joda.time.DateTime nullableJodaDateTime;
+
+    public JodaDateTimePojo() {}
+
+    public JodaDateTimePojo(
+        org.joda.time.DateTime jodaDateTime,
+        @Nullable org.joda.time.DateTime nullableJodaDateTime) {
+      this.jodaDateTime = jodaDateTime;
+      this.nullableJodaDateTime = nullableJodaDateTime;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof JodaDateTimePojo)) {
+        return false;
+      }
+      JodaDateTimePojo that = (JodaDateTimePojo) o;
+      return Objects.equals(jodaDateTime, that.jodaDateTime)
+          && Objects.equals(nullableJodaDateTime, that.nullableJodaDateTime);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(jodaDateTime, nullableJodaDateTime);
+    }
+  }
+
+  public static class MicrosInstantPojo {
+    public java.time.Instant ts;
+
+    public MicrosInstantPojo() {}
+
+    public MicrosInstantPojo(java.time.Instant ts) {
+      this.ts = ts;
+    }
+  }
+
+  @Test
+  public void testJodaDateTimeAndMicrosInstantGuard() throws Exception {
+    // 1. org.joda.time.DateTime (JODA_DATETIME) uses the direct coder with exact wire parity.
+    Schema jodaSchema =
+        Schema.builder()
+            .addDateTimeField("jodaDateTime")
+            .addNullableDateTimeField("nullableJodaDateTime")
+            .build();
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<JodaDateTimePojo> jodaTd = TypeDescriptor.of(JodaDateTimePojo.class);
+    SchemaCoder<JodaDateTimePojo> jodaCoder =
+        SchemaCoder.of(
+            jodaSchema,
+            jodaTd,
+            provider.new ToRowWithValueGetters<>(jodaSchema, jodaTd),
+            provider.fromRowFunction(jodaTd));
+    assertTrue("Expected DirectSchemaCoder for JodaDateTimePojo", jodaCoder.hasDirectCoder());
+    RowCoder jodaRowCoder = RowCoder.of(jodaSchema);
+
+    JodaDateTimePojo[] cases =
+        new JodaDateTimePojo[] {
+          new JodaDateTimePojo(
+              new org.joda.time.DateTime(0L), new org.joda.time.DateTime(1_700_000_000_123L)),
+          // Pre-1970 negative timestamp and non-UTC Joda DateTime encoding parity.
+          new JodaDateTimePojo(
+              new org.joda.time.DateTime(-86_400_001L, DateTimeZone.forOffsetHours(-7)), null),
+          new JodaDateTimePojo(
+              new org.joda.time.DateTime(2_000_000_000_999L, DateTimeZone.UTC),
+              new org.joda.time.DateTime(-1L, DateTimeZone.UTC)),
+        };
+
+    for (JodaDateTimePojo p : cases) {
+      byte[] directBytes = encode(jodaCoder, p);
+      Row asRow = jodaCoder.getToRowFunction().apply(p);
+      byte[] rowBytes = encode(jodaRowCoder, asRow);
+      assertArrayEquals(rowBytes, directBytes);
+
+      JodaDateTimePojo expected =
+          jodaCoder
+              .getFromRowFunction()
+              .apply(jodaRowCoder.decode(new ByteArrayInputStream(rowBytes)));
+      JodaDateTimePojo directDecoded = jodaCoder.decode(new ByteArrayInputStream(directBytes));
+      assertEquals(expected, directDecoded);
+      assertEquals(expected, jodaCoder.decode(new ByteArrayInputStream(rowBytes)));
+      assertEquals(directBytes.length, observeSize(jodaCoder, p));
+      assertEquals(rowBytes.length, observeSize(jodaRowCoder, asRow));
+    }
+
+    // 2. MicrosInstant must fall back because JavaFieldSchema/ByteBuddyUtils maps java.time.Instant
+    // to NanosInstant (not MicrosInstant), so a direct MicrosInstant path would diverge from
+    // GetterBasedSchemaProvider's toRow/fromRow functions.
+    Schema microsSchema = Schema.builder().addLogicalTypeField("ts", new MicrosInstant()).build();
+    TypeDescriptor<MicrosInstantPojo> microsTd = TypeDescriptor.of(MicrosInstantPojo.class);
+    SchemaCoder<MicrosInstantPojo> microsCoder =
+        SchemaCoder.of(
+            microsSchema,
+            microsTd,
+            provider.new ToRowWithValueGetters<>(microsSchema, microsTd),
+            provider.fromRowFunction(microsTd));
+    assertFalse(
+        "Expected fallback for MicrosInstant on JavaFieldSchema", microsCoder.hasDirectCoder());
+  }
+
+  private static Class<?> generateNullableStringPojoClass(String className, int fieldCount) {
+    DynamicType.Builder<Object> builder =
+        new ByteBuddy().subclass(Object.class).name(className).modifiers(Visibility.PUBLIC);
+    AnnotationDescription nullable = AnnotationDescription.Builder.ofType(Nullable.class).build();
+    for (int i = 0; i < fieldCount; i++) {
+      builder =
+          builder
+              .defineField(String.format("f%02d", i), String.class, Visibility.PUBLIC)
+              .annotateField(nullable);
+    }
+    return builder
+        .make()
+        .load(DirectSchemaCoderTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+        .getLoaded();
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testWide64FieldsAnd65FieldFallback() throws Exception {
+    // 1. 64-field POJO: exercises the 33..64-field DecodeImpl/EncodeImpl branch (8-byte null mask,
+    // including bit 63 null).
+    Class<?> pojo64Class =
+        generateNullableStringPojoClass(
+            DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo64Test", 64);
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor td64 = TypeDescriptor.of(pojo64Class);
+    Schema schema64 = provider.schemaFor(td64);
+    assertEquals(64, schema64.getFieldCount());
+    SchemaCoder coder64 =
+        SchemaCoder.of(
+            schema64, td64, provider.toRowFunction(td64), provider.fromRowFunction(td64));
+    assertTrue("Expected DirectSchemaCoder for 64-field POJO", coder64.hasDirectCoder());
+    RowCoder rowCoder64 = RowCoder.of(schema64);
+
+    // Map encoding position -> Field so we can deterministically null bits 0, 31, 32, and 63.
+    Field[] fieldsByPos = new Field[64];
+    for (int i = 0; i < 64; i++) {
+      fieldsByPos[i] = pojo64Class.getField(schema64.getField(i).getName());
+    }
+
+    int[][] nullBitSets =
+        new int[][] {
+          new int[] {}, // all non-null (nullByteLen == 0)
+          new int[] {0}, // lowest bit null
+          new int[] {31, 32}, // 32-bit boundary bits null
+          new int[] {63}, // highest bit (bit 63) null
+          new int[] {0, 31, 32, 63}, // mixed high + low null bits
+        };
+
+    for (int[] nullPositions : nullBitSets) {
+      Object instance = pojo64Class.getDeclaredConstructor().newInstance();
+      for (int i = 0; i < 64; i++) {
+        fieldsByPos[i].set(instance, "val-" + i);
+      }
+      for (int nullPos : nullPositions) {
+        fieldsByPos[nullPos].set(instance, null);
+      }
+      byte[] directBytes = encode(coder64, instance);
+      Row asRow = (Row) coder64.getToRowFunction().apply(instance);
+      byte[] rowBytes = encode(rowCoder64, asRow);
+      assertArrayEquals(rowBytes, directBytes);
+
+      Object decoded = coder64.decode(new ByteArrayInputStream(directBytes));
+      for (int i = 0; i < 64; i++) {
+        assertEquals(fieldsByPos[i].get(instance), fieldsByPos[i].get(decoded));
+      }
+      Object fromRowBytes = coder64.decode(new ByteArrayInputStream(rowBytes));
+      for (int i = 0; i < 64; i++) {
+        assertEquals(fieldsByPos[i].get(instance), fieldsByPos[i].get(fromRowBytes));
+      }
+      assertEquals(directBytes.length, observeSize(coder64, instance));
+      assertEquals(rowBytes.length, observeSize(rowCoder64, asRow));
+    }
+
+    // All 64 fields null.
+    Object allNull = pojo64Class.getDeclaredConstructor().newInstance();
+    byte[] allNullDirect = encode(coder64, allNull);
+    byte[] allNullRow = encode(rowCoder64, (Row) coder64.getToRowFunction().apply(allNull));
+    assertArrayEquals(allNullRow, allNullDirect);
+    Object allNullDecoded = coder64.decode(new ByteArrayInputStream(allNullDirect));
+    for (int i = 0; i < 64; i++) {
+      assertNull(fieldsByPos[i].get(allNullDecoded));
+    }
+    assertEquals(allNullDirect.length, observeSize(coder64, allNull));
+
+    // 2. 65-field POJO: exceeds MAX_DIRECT_FIELDS (64), must fall back cleanly to RowCoder.
+    Class<?> pojo65Class =
+        generateNullableStringPojoClass(
+            DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo65Test", 65);
+    TypeDescriptor td65 = TypeDescriptor.of(pojo65Class);
+    Schema schema65 = provider.schemaFor(td65);
+    assertEquals(65, schema65.getFieldCount());
+    SchemaCoder coder65 =
+        SchemaCoder.of(
+            schema65, td65, provider.toRowFunction(td65), provider.fromRowFunction(td65));
+    assertFalse("Expected fallback to RowCoder for 65-field POJO", coder65.hasDirectCoder());
+
+    Object instance65 = pojo65Class.getDeclaredConstructor().newInstance();
+    Field f64 = pojo65Class.getField("f64");
+    f64.set(instance65, "sixty-fifth");
+    byte[] bytes65 = encode(coder65, instance65);
+    Object decoded65 = coder65.decode(new ByteArrayInputStream(bytes65));
+    assertEquals("sixty-fifth", f64.get(decoded65));
+  }
+
+  /** Public base class with a package-private field to test split-ClassLoader fallback. */
+  public static class SplitLoaderBase {
+    int pkgField;
+  }
+
+  /** Package-private enum to test split-ClassLoader isClassAccessibleFrom check. */
+  enum SplitLoaderPkgPrivateEnum {
+    ALPHA,
+    BETA
+  }
+
+  /**
+   * Same-ClassLoader subclass control verifying package-private access succeeds when loaders match.
+   */
+  public static class SameLoaderChildPojo extends SplitLoaderBase {
+    public SameLoaderChildPojo() {}
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testPackagePrivateMemberInDifferentClassLoaderFallsBack() throws Exception {
+    JavaFieldSchema provider = new JavaFieldSchema();
+
+    // Positive control: same package and same ClassLoader succeeds with direct coder.
+    Schema pkgFieldSchema = Schema.builder().addInt32Field("pkgField").build();
+    TypeDescriptor<SameLoaderChildPojo> sameTd = TypeDescriptor.of(SameLoaderChildPojo.class);
+    Coder<?> directSameLoader =
+        DirectSchemaCoderGenerator.tryGenerate(
+            pkgFieldSchema,
+            sameTd,
+            provider.new ToRowWithValueGetters<>(pkgFieldSchema, sameTd),
+            provider.fromRowFunction(sameTd));
+    assertNotNull(
+        "Same-package same-ClassLoader package-private member should use direct coder",
+        directSameLoader);
+
+    // 1. Package-private member declared on base class in parent ClassLoader.
+    String childName = DirectSchemaCoderTest.class.getPackage().getName() + ".SplitLoaderChildPojo";
+    DynamicType.Unloaded<SplitLoaderBase> unloaded =
+        new ByteBuddy()
+            .subclass(SplitLoaderBase.class)
+            .name(childName)
+            .modifiers(Visibility.PUBLIC)
+            .make();
+    ByteArrayClassLoader childLoader =
+        new ByteArrayClassLoader(
+            SplitLoaderBase.class.getClassLoader(),
+            Collections.singletonMap(childName, unloaded.getBytes()));
+    Class<?> childClass = childLoader.loadClass(childName);
+    assertEquals(SplitLoaderBase.class.getPackage().getName(), childClass.getPackage().getName());
+    assertFalse(childClass.getClassLoader() == SplitLoaderBase.class.getClassLoader());
+
+    TypeDescriptor td = TypeDescriptor.of(childClass);
+    Coder<?> direct =
+        DirectSchemaCoderGenerator.tryGenerate(
+            pkgFieldSchema,
+            td,
+            provider.new ToRowWithValueGetters<>(pkgFieldSchema, td),
+            provider.fromRowFunction(td));
+    assertNull(
+        "Package-private member on base class in different ClassLoader must fall back", direct);
+
+    // 2. Public field referencing a package-private enum in parent ClassLoader.
+    String enumChildName =
+        DirectSchemaCoderTest.class.getPackage().getName() + ".SplitLoaderPkgEnumChildPojo";
+    DynamicType.Unloaded<Object> unloadedEnumChild =
+        new ByteBuddy()
+            .subclass(Object.class)
+            .name(enumChildName)
+            .modifiers(Visibility.PUBLIC)
+            .defineField("e", SplitLoaderPkgPrivateEnum.class, Visibility.PUBLIC)
+            .make();
+    ByteArrayClassLoader enumChildLoader =
+        new ByteArrayClassLoader(
+            SplitLoaderPkgPrivateEnum.class.getClassLoader(),
+            Collections.singletonMap(enumChildName, unloadedEnumChild.getBytes()));
+    Class<?> enumChildClass = enumChildLoader.loadClass(enumChildName);
+    assertEquals(
+        SplitLoaderPkgPrivateEnum.class.getPackage().getName(),
+        enumChildClass.getPackage().getName());
+    assertFalse(
+        enumChildClass.getClassLoader() == SplitLoaderPkgPrivateEnum.class.getClassLoader());
+
+    TypeDescriptor enumTd = TypeDescriptor.of(enumChildClass);
+    Schema enumSchema = provider.schemaFor(enumTd);
+    Coder<?> directEnum =
+        DirectSchemaCoderGenerator.tryGenerate(
+            enumSchema,
+            enumTd,
+            provider.new ToRowWithValueGetters<>(enumSchema, enumTd),
+            provider.fromRowFunction(enumTd));
+    assertNull("Package-private enum type in different ClassLoader must fall back", directEnum);
   }
 }

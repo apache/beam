@@ -69,7 +69,6 @@ import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
-import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
@@ -334,7 +333,6 @@ public final class DirectSchemaCoderGenerator {
     LOCAL_DATETIME,
     UUID_TYPE,
     NANOS_INSTANT,
-    MICROS_INSTANT,
     ENUM_ORDINAL,
     LIST_STRING,
     LIST_INT,
@@ -526,6 +524,11 @@ public final class DirectSchemaCoderGenerator {
     if (Modifier.isPrivate(ctorMods) || Modifier.isProtected(ctorMods)) {
       return null;
     }
+    if (!Modifier.isPublic(ctorMods)
+        && targetClass.getClassLoader()
+            != ReflectHelpers.findClassLoader(targetClass.getClassLoader())) {
+      return null;
+    }
     if (!visited.add(targetClass)) {
       return null;
     }
@@ -580,9 +583,10 @@ public final class DirectSchemaCoderGenerator {
 
   /**
    * Verifies that {@code clazz} (and every enclosing class) is accessible from a top-level class
-   * generated in {@code fromPkg} (not a nestmate).
+   * generated in {@code fromPkg} loaded by {@code fromLoader} (not a nestmate).
    */
-  private static boolean isClassAccessibleFrom(Class<?> clazz, @Nullable Package fromPkg) {
+  private static boolean isClassAccessibleFrom(
+      Class<?> clazz, @Nullable Package fromPkg, ClassLoader fromLoader) {
     if (clazz.isAnonymousClass() || clazz.isLocalClass() || clazz.isSynthetic()) {
       return false;
     }
@@ -602,7 +606,10 @@ public final class DirectSchemaCoderGenerator {
       }
       if (!Modifier.isPublic(m)) {
         Package cPkg = c.getPackage();
-        if (fromPkg == null || cPkg == null || !fromPkg.getName().equals(cPkg.getName())) {
+        if (fromPkg == null
+            || cPkg == null
+            || !fromPkg.getName().equals(cPkg.getName())
+            || c.getClassLoader() != fromLoader) {
           return false;
         }
       }
@@ -629,7 +636,8 @@ public final class DirectSchemaCoderGenerator {
         || pkgName.startsWith("jdk.")) {
       return false;
     }
-    return isClassAccessibleFrom(clazz, pkg);
+    return isClassAccessibleFrom(
+        clazz, pkg, ReflectHelpers.findClassLoader(clazz.getClassLoader()));
   }
 
   private static boolean isSamePackageOrPublic(
@@ -638,14 +646,18 @@ public final class DirectSchemaCoderGenerator {
       return false;
     }
     Package targetPkg = targetClass.getPackage();
-    if (!isClassAccessibleFrom(declaringClass, targetPkg)) {
+    ClassLoader targetLoader = ReflectHelpers.findClassLoader(targetClass.getClassLoader());
+    if (!isClassAccessibleFrom(declaringClass, targetPkg, targetLoader)) {
       return false;
     }
     if (Modifier.isPublic(mods)) {
       return true;
     }
     Package declPkg = declaringClass.getPackage();
-    return targetPkg != null && declPkg != null && targetPkg.getName().equals(declPkg.getName());
+    return targetPkg != null
+        && declPkg != null
+        && targetPkg.getName().equals(declPkg.getName())
+        && declaringClass.getClassLoader() == targetLoader;
   }
 
   private static boolean canUseDirectRowEncoding(@Nullable Schema rowSchema) {
@@ -867,14 +879,15 @@ public final class DirectSchemaCoderGenerator {
             && canUseDirectRowEncoding(logical.getBaseType().getRowSchema())) {
           return FieldKind.NANOS_INSTANT;
         }
-        if (lc == MicrosInstant.class
-            && rawClass == java.time.Instant.class
-            && canUseDirectRowEncoding(logical.getBaseType().getRowSchema())) {
-          return FieldKind.MICROS_INSTANT;
-        }
+        // Only built-in logical types matching ByteBuddyUtils.matchesInferredLogicalType (such as
+        // NanosInstant, not MicrosInstant) can be encoded/decoded directly without diverging from
+        // GetterBasedSchemaProvider's toRow/fromRow functions.
         if (lc == EnumerationType.class
             && rawClass.isEnum()
-            && isClassAccessibleFrom(rawClass, targetClass.getPackage())) {
+            && isClassAccessibleFrom(
+                rawClass,
+                targetClass.getPackage(),
+                ReflectHelpers.findClassLoader(targetClass.getClassLoader()))) {
           EnumerationType enumType = (EnumerationType) logical;
           Object[] constants = rawClass.getEnumConstants();
           if (constants == null || enumType.getValuesMap().size() != constants.length) {
@@ -918,7 +931,10 @@ public final class DirectSchemaCoderGenerator {
         }
         if (elemType.getTypeName() == TypeName.ROW
             && isAccessibleTargetClass(elemRaw)
-            && isClassAccessibleFrom(elemRaw, targetClass.getPackage())) {
+            && isClassAccessibleFrom(
+                elemRaw,
+                targetClass.getPackage(),
+                ReflectHelpers.findClassLoader(targetClass.getClassLoader()))) {
           return FieldKind.LIST_ROW;
         }
         return null;
@@ -956,7 +972,10 @@ public final class DirectSchemaCoderGenerator {
       case ROW:
         if (provider == null
             || !isAccessibleTargetClass(rawClass)
-            || !isClassAccessibleFrom(rawClass, targetClass.getPackage())
+            || !isClassAccessibleFrom(
+                rawClass,
+                targetClass.getPackage(),
+                ReflectHelpers.findClassLoader(targetClass.getClassLoader()))
             || visited.contains(rawClass)) {
           return null;
         }
@@ -1203,16 +1222,6 @@ public final class DirectSchemaCoderGenerator {
         emitPackCall(
             mv,
             "packNanosInstant",
-            "(Ljava/time/Instant;" + PACK_SUFFIX,
-            bufLocal,
-            posLocal,
-            outLocal);
-        break;
-      case MICROS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, valLocal);
-        emitPackCall(
-            mv,
-            "packMicrosInstant",
             "(Ljava/time/Instant;" + PACK_SUFFIX,
             bufLocal,
             posLocal,
@@ -1549,15 +1558,6 @@ public final class DirectSchemaCoderGenerator {
             Opcodes.INVOKESTATIC,
             WIRE_CODEC,
             "readNanosInstant",
-            "(" + IN_DESC + ")Ljava/time/Instant;",
-            false);
-        break;
-      case MICROS_INSTANT:
-        mv.visitVarInsn(Opcodes.ALOAD, inLocal);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            WIRE_CODEC,
-            "readMicrosInstant",
             "(" + IN_DESC + ")Ljava/time/Instant;",
             false);
         break;
@@ -2483,10 +2483,7 @@ public final class DirectSchemaCoderGenerator {
 
         mv.visitVarInsn(Opcodes.ALOAD, 2);
         mv.visitVarInsn(Opcodes.LLOAD, 4);
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false);
-        mv.visitMethodInsn(
-            Opcodes.INVOKEVIRTUAL, OBSERVER_TYPE, "update", "(Ljava/lang/Object;)V", false);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, OBSERVER_TYPE, "update", "(J)V", false);
         mv.visitInsn(Opcodes.RETURN);
         return new ByteCodeAppender.Size(6, 8);
       };
@@ -2568,10 +2565,6 @@ public final class DirectSchemaCoderGenerator {
           break;
         case NANOS_INSTANT:
           emitAddStaticSize(mv, totalSlot, valSlot, "sizeOfNanosInstant", "(Ljava/time/Instant;)J");
-          break;
-        case MICROS_INSTANT:
-          emitAddStaticSize(
-              mv, totalSlot, valSlot, "sizeOfMicrosInstant", "(Ljava/time/Instant;)J");
           break;
         case LIST_STRING:
           emitAddObservedCollectionSize(
