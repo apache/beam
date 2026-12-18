@@ -47,6 +47,12 @@ names, a way to find the port, and the RunInference model identifier::
       config=autoscaling_config)  # An AutoscalingMetricConfig, or None.
   publisher.start()  # Once the server is reachable; publisher.stop() at exit.
 
+Handlers that share the model across processes
+(``ModelHandler.share_model_across_processes``) and start this publisher from
+``load_model`` should override ``ModelHandler.should_spawn_model_process`` to
+return ``False``, so the coordinator stays in an SDK worker process whose
+process-wide metrics the runner reads.
+
 If the server exports different metrics,
 ``AutoscalingMetricConfig.load_signal_fn`` can replace the scrape and the
 estimate: it is given the server's port and returns the capacity directly.
