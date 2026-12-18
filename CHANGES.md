@@ -137,13 +137,13 @@
 
 ## Bugfixes
 
-* (Spark) Fixed the classic streaming reader emitting an extra record in its first micro-batch when a record limit was set ([#18354](https://github.com/apache/beam/issues/18354)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).
 * (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).
+* (Spark) Fixed the classic streaming reader emitting an extra record in its first micro-batch when a record limit was set ([#18354](https://github.com/apache/beam/issues/18354)).
 * (Python) `fileio.WriteToFiles` and file-based sinks such as `WriteToText` no longer fail for elements that were output by preceding transforms with a global window. These elements have the timestamp of the end of the global window, which is in the year 294247 ([#41914](https://github.com/apache/beam/issues/41914)).
 * (Java) Fixed `MongoDbIO` reads with `withBucketAuto(true)` or an `AggregationQuery` failing on large collections with `Sort exceeded memory limit of 104857600 bytes` on MongoDB servers older than 6.0. The connector now sets `allowDiskUse` on its aggregations, as the Python and Go connectors do ([#26495](https://github.com/apache/beam/issues/26495)).
 * (Python) Fixed `AfterAny` and `AfterAll` failing to finish after their first firing when composed with non-finishing triggers ([#21262](https://github.com/apache/beam/issues/21262)).
