@@ -113,14 +113,19 @@ class FnApiRunnerTest(unittest.TestCase):
   def test_assert_that(self, worker_print):
     # TODO: figure out a way for fn_api_runner to parse and raise the
     # underlying exception.
-    with self.assertLogs('apache_beam.runners', level='ERROR') as logs:
+    # Portable runners relay remote job errors through the root logger.
+    with self.assertLogs(level='ERROR') as logs:
       with self.assertRaisesRegex(Exception, 'Failed assert'):
         with self.create_pipeline() as p:
           assert_that(p | beam.Create(['a', 'b']), equal_to(['a']))
-    for message in logs.output:
-      self.assertIn('Failed assert', message)
-    for call in worker_print.call_args_list:
-      self.assertIn('Failed assert', call.args[0])
+    # Worker teardown can also emit unrelated errors.
+    self.assertTrue(
+        any('Failed assert' in message for message in logs.output), logs.output)
+    if worker_print.called:
+      self.assertTrue(
+          any(
+              'Failed assert' in call.args[0]
+              for call in worker_print.call_args_list))
 
   def test_create(self):
     with self.create_pipeline() as p:
