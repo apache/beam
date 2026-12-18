@@ -111,6 +111,7 @@ public class BigQueryIOTranslation {
             .addNullableByteArrayField("bad_record_router")
             .addNullableByteArrayField("bad_record_error_handler")
             .addNullableByteArrayField("direct_read_picos_timestamp_precision")
+            .addNullableByteArrayField("export_compression")
             .build();
 
     public static final String BIGQUERY_READ_TRANSFORM_URN =
@@ -235,6 +236,10 @@ public class BigQueryIOTranslation {
             "direct_read_picos_timestamp_precision",
             toByteArray(directReadPicosTimestampPrecision));
       }
+      TypedRead.ExportCompression exportCompression = transform.getExportCompression();
+      if (exportCompression != null) {
+        fieldValues.put("export_compression", toByteArray(exportCompression));
+      }
       fieldValues.put("projection_pushdown_applied", transform.getProjectionPushdownApplied());
       fieldValues.put("bad_record_router", toByteArray(transform.getBadRecordRouter()));
       fieldValues.put(
@@ -339,6 +344,16 @@ public class BigQueryIOTranslation {
           builder =
               builder.setDirectReadPicosTimestampPrecision(
                   (TimestampPrecision) fromByteArray(timestampPrecisionBytes));
+        }
+        if (TransformUpgrader.compareVersions(updateCompatibilityBeamVersion, "2.80.0") >= 0) {
+          // This property was added for Beam 2.80.0 hence not available when
+          // upgrading the transform from previous Beam versions.
+          byte[] exportCompressionBytes = configRow.getBytes("export_compression");
+          if (exportCompressionBytes != null) {
+            builder =
+                builder.setExportCompression(
+                    (TypedRead.ExportCompression) fromByteArray(exportCompressionBytes));
+          }
         }
         Collection<String> selectedFields = configRow.getArray("selected_fields");
         if (selectedFields != null && !selectedFields.isEmpty()) {

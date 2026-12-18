@@ -80,6 +80,7 @@ public class BigQueryIOTranslationTest {
     READ_TRANSFORM_SCHEMA_MAPPING.put("getFormat", "format");
     READ_TRANSFORM_SCHEMA_MAPPING.put(
         "getDirectReadPicosTimestampPrecision", "direct_read_picos_timestamp_precision");
+    READ_TRANSFORM_SCHEMA_MAPPING.put("getExportCompression", "export_compression");
     READ_TRANSFORM_SCHEMA_MAPPING.put("getSelectedFields", "selected_fields");
     READ_TRANSFORM_SCHEMA_MAPPING.put("getRowRestriction", "row_restriction");
     READ_TRANSFORM_SCHEMA_MAPPING.put("getCoder", "coder");
@@ -466,5 +467,24 @@ public class BigQueryIOTranslationTest {
 
     assertEquals(
         TimestampPrecision.PICOS, readTransformFromRow.getDirectReadPicosTimestampPrecision());
+  }
+
+  @Test
+  public void testReCreateReadTransformFromRowWithExportCompression() {
+    BigQueryIO.TypedRead<TableRow> readTransform =
+        BigQueryIO.readTableRows()
+            .from("dummyproject:dummydataset.dummytable")
+            .withExportCompression(TypedRead.ExportCompression.DEFLATE);
+
+    BigQueryIOTranslation.BigQueryIOReadTranslator translator =
+        new BigQueryIOTranslation.BigQueryIOReadTranslator();
+    Row row = translator.toConfigRow(readTransform);
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.80.0");
+    BigQueryIO.TypedRead<TableRow> readTransformFromRow =
+        (BigQueryIO.TypedRead<TableRow>) translator.fromConfigRow(row, options);
+
+    assertEquals(TypedRead.ExportCompression.DEFLATE, readTransformFromRow.getExportCompression());
   }
 }
