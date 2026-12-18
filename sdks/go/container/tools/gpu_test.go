@@ -661,6 +661,66 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("unreadable existing conf file skips ldconfig and preserves file", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("skipping file permission test on Windows or when running as root")
+		}
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
+		priorContent := "/existing/protected/lib64\n"
+		if err := os.WriteFile(confPath, []byte(priorContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(confPath, 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(confPath, 0600) })
+
+		ldconfigCalled := false
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				ldconfigCalled = true
+				return nil, errors.New("should not be called")
+			},
+		}
+
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ldconfigCalled {
+			t.Errorf("expected ldconfig not to be called when existing conf file is unreadable")
+		}
+		info, err := os.Stat(confPath)
+		if err != nil {
+			t.Fatalf("expected existing conf file to remain intact: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0000 {
+			t.Errorf("conf file permissions = %04o, want 0000", got)
+		}
+		if err := os.Chmod(confPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != priorContent {
+			t.Errorf("conf content = %q, want %q", string(got), priorContent)
+		}
+	})
+
 	t.Run("concurrent updates are serialized and refresh once", func(t *testing.T) {
 		if !supportsFileLock {
 			t.Skip("file locking is not supported on this platform")
