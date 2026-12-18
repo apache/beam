@@ -117,7 +117,7 @@ public class SerializableTableSpecTest {
     when(mockTable.name()).thenReturn("mock_table");
     assertThrows(
         IllegalArgumentException.class,
-        () -> SerializableTableSpec.fromTable(TableIdentifier.of("default", "mock"), mockTable));
+        () -> TestFixtures.tableSpec(TableIdentifier.of("default", "mock"), mockTable));
   }
 
   @Test
@@ -125,7 +125,7 @@ public class SerializableTableSpecTest {
     TableIdentifier tableId = TableIdentifier.of("default", "unpartitioned_table");
     Table table = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, table);
 
     assertEquals(IcebergUtils.tableIdentifierToString(tableId), spec.getTableIdentifierString());
     assertEquals(table.name(), spec.getName());
@@ -173,7 +173,7 @@ public class SerializableTableSpecTest {
             .withProperties(properties)
             .create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(table);
 
     assertEquals(table.name(), spec.getTableIdentifierString());
     assertEquals(table.name(), spec.getName());
@@ -199,7 +199,7 @@ public class SerializableTableSpecTest {
     TableIdentifier tableId = TableIdentifier.of("my", "nested", "catalog", "deep_table");
     Table table = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, table);
 
     assertEquals("my.nested.catalog.deep_table", spec.getTableIdentifierString());
     assertEquals(tableId, spec.getTableIdentifier());
@@ -211,7 +211,7 @@ public class SerializableTableSpecTest {
     Table table = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
     SerializableTableSpec spec =
-        SerializableTableSpec.fromTable(tableId, table).toBuilder()
+        TestFixtures.tableSpec(tableId, table).toBuilder()
             .setProperties(Collections.emptyMap())
             .build();
 
@@ -228,7 +228,7 @@ public class SerializableTableSpecTest {
     Table table =
         catalog.buildTable(tableId, COMPLEX_SCHEMA).withPartitionSpec(partitionSpec).create();
 
-    SerializableTableSpec original = SerializableTableSpec.fromTable(tableId, table);
+    SerializableTableSpec original = TestFixtures.tableSpec(tableId, table);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
@@ -292,7 +292,7 @@ public class SerializableTableSpecTest {
                 "gs://bucket/coder_table", ImmutableMap.of("gcs.oauth2.token", "vended-token")));
     ((SupportsStorageCredentials) table.io()).setCredentials(credentials);
 
-    SerializableTableSpec original = SerializableTableSpec.fromTable(tableId, table);
+    SerializableTableSpec original = TestFixtures.tableSpec(tableId, table);
     SchemaCoder<SerializableTableSpec> coder = SerializableTableSpec.getCoder();
 
     SerializableTableSpec decoded = CoderUtils.clone(coder, original);
@@ -326,7 +326,7 @@ public class SerializableTableSpecTest {
                 "gs://bucket/coder_table", ImmutableMap.of("gcs.oauth2.token", "new-token")));
     ((SupportsStorageCredentials) table.io()).setCredentials(newCredentials);
     SerializableTableSpec refreshed =
-        CoderUtils.clone(coder, SerializableTableSpec.fromTable(tableId, table));
+        CoderUtils.clone(coder, TestFixtures.tableSpec(tableId, table));
     assertEquals(
         newCredentials, ((SupportsStorageCredentials) refreshed.getFileIO()).credentials());
     assertNotSame(decoded.getFileIO(), refreshed.getFileIO());
@@ -374,7 +374,7 @@ public class SerializableTableSpecTest {
     assertEquals("SPEC-TOKEN", decoded.getFileIO().properties().get("custom.token"));
 
     // Without the catalog config, the FileIO JSON has the resolved value.
-    assertTrue(SerializableTableSpec.fromTable(table).getFileIoJson().contains("SPEC-TOKEN"));
+    assertTrue(TestFixtures.tableSpec(table).getFileIoJson().contains("SPEC-TOKEN"));
   }
 
   @Test
@@ -386,7 +386,7 @@ public class SerializableTableSpecTest {
     Table table =
         catalog.createTable(TableIdentifier.of("default", "fetch_once"), TestFixtures.SCHEMA);
     SerializableTableSpec spec =
-        SerializableTableSpec.fromTable(table).toBuilder()
+        TestFixtures.tableSpec(table).toBuilder()
             .setFileIoJson(FileIOParser.toJson(fileIO))
             .build();
 
@@ -429,7 +429,7 @@ public class SerializableTableSpecTest {
     Table table =
         catalog.createTable(TableIdentifier.of("default", "closed_io"), TestFixtures.SCHEMA);
     SerializableTableSpec spec =
-        SerializableTableSpec.fromTable(table).toBuilder().setFileIO(fileIO).build();
+        TestFixtures.tableSpec(table).toBuilder().setFileIO(fileIO).build();
 
     // Only a decoded copy uses the shared FileIO, and that copy is unreachable once this returns
     InMemoryFileIO shared =
@@ -453,7 +453,7 @@ public class SerializableTableSpecTest {
     Table table =
         catalog.buildTable(tableId, COMPLEX_SCHEMA).withPartitionSpec(partitionSpec).create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, table);
 
     int numThreads = 16;
     ExecutorService executor = Executors.newFixedThreadPool(numThreads);
@@ -533,7 +533,7 @@ public class SerializableTableSpecTest {
     // Then evolve schema by deleting the column that was part of the original sort order
     table.updateSchema().deleteColumn("dropped_col").commit();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(table);
 
     assertEquals(v2OrderId, spec.getOrderId());
     assertEquals(table.sortOrder(), spec.getSortOrder());
@@ -556,7 +556,7 @@ public class SerializableTableSpecTest {
     TableIdentifier tableId = TableIdentifier.of("default", "hadoop_conf_table");
     Table table = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(table);
+    SerializableTableSpec spec = TestFixtures.tableSpec(table);
 
     // Verify that calling zero-arg getFileIO() first does not pollute cache:
     // subsequent getFileIO(conf) must update configuration on Configurable FileIO

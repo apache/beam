@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -452,41 +453,17 @@ public abstract class SerializableTableSpec implements Serializable {
   }
 
   /**
-   * Constructs a {@link SerializableTableSpec} from a {@link Table}, using {@link Table#name()} as
-   * the table identifier string.
-   *
-   * <p>Note: When possible, prefer {@link #fromTable(TableIdentifier, Table)} to avoid catalog name
-   * prefix ambiguities in {@link Table#name()}.
-   */
-  public static SerializableTableSpec fromTable(Table table) {
-    return fromTable(table.name(), table);
-  }
-
-  /**
-   * Constructs a {@link SerializableTableSpec} from a {@link TableIdentifier} and a {@link Table}.
-   */
-  public static SerializableTableSpec fromTable(TableIdentifier tableIdentifier, Table table) {
-    return fromTable(IcebergUtils.tableIdentifierToString(tableIdentifier), table);
-  }
-
-  /**
    * Constructs a {@link SerializableTableSpec} from an explicit table identifier string and a
-   * {@link Table}.
-   */
-  public static SerializableTableSpec fromTable(String tableIdentifierString, Table table) {
-    return fromTable(tableIdentifierString, table, null);
-  }
-
-  /**
-   * Like {@link #fromTable(String, Table)}, for a table loaded from {@code catalogConfig}.
+   * {@link Table} loaded from {@code catalogConfig}.
    *
    * <p>The table's {@link FileIO} has the catalog properties with their secret placeholders
    * resolved. The secret placeholders are put back into the {@link FileIO} JSON, so the spec can be
    * serialized (e.g. in a side input) without secret values. They are resolved again when the
-   * {@link FileIO} is created from the spec.
+   * {@link FileIO} is created from the spec. This is why {@code catalogConfig} is required.
    */
   public static SerializableTableSpec fromTable(
-      String tableIdentifierString, Table table, @Nullable IcebergCatalogConfig catalogConfig) {
+      String tableIdentifierString, Table table, IcebergCatalogConfig catalogConfig) {
+    checkArgumentNotNull(catalogConfig, "catalogConfig must not be null");
     if (!(table instanceof HasTableOperations)) {
       throw new IllegalArgumentException(
           String.format(
@@ -535,9 +512,6 @@ public abstract class SerializableTableSpec implements Serializable {
             .setEncryptedKeyJsons(encryptedKeyJsons)
             .setLastUpdatedMillis(lastUpdatedMillis)
             .build();
-    if (catalogConfig == null) {
-      return spec;
-    }
     String fileIoJson = spec.getFileIoJson();
     String restoredFileIoJson = catalogConfig.restoreSecretPlaceholdersInFileIoJson(fileIoJson);
     return restoredFileIoJson.equals(fileIoJson)
