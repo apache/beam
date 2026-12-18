@@ -110,7 +110,6 @@ public class IcebergFilterTest {
                 true),
             // IN inside compound predicates is folded into Calcite SEARCH(Sarg) point-set nodes.
             Pair.of("select * from TEST where (b=TRUE and name in ('a', 'b')) or unused1>5", true),
-            Pair.of("select * from TEST where name in ('a', 'b') or name is null", true),
             // NOT(SEARCH) is not supported by FilterUtils.
             Pair.of("select * from TEST where name not in ('a', 'b') or unused1>5", false),
             // Arithmetic, implicit CAST (for INT16), and multi-column predicates are not supported.
@@ -410,6 +409,45 @@ public class IcebergFilterTest {
         new IcebergFilter(Collections.singletonList(nestedOrUnderIsNull))
             .getNotSupported()
             .isEmpty());
+  }
+
+  @Test
+  public void testNullableColumnSearchSargSqlPushDown() {
+    Schema nullableSchema =
+        Schema.builder().addInt32Field("id").addNullableStringField("name").build();
+    TestTableProvider provider = new TestTableProvider();
+    Table table =
+        Table.builder()
+            .name("TEST_NULLABLE")
+            .comment("nullable table")
+            .schema(nullableSchema)
+            .properties(
+                TableUtils.parseProperties(
+                    "{ " + PUSH_DOWN_OPTION + ": \"" + PushDownOptions.NONE + "\" }"))
+            .type("test")
+            .build();
+    provider.createTable(table);
+    BeamSqlEnv nullableEnv =
+        BeamSqlEnv.builder(provider).setPipelineOptions(PipelineOptionsFactory.create()).build();
+
+    BeamRelNode beamRelNode =
+        nullableEnv.parseQuery(
+            "select * from TEST_NULLABLE where name in ('a', 'b') or name is null");
+    assertThat(beamRelNode, instanceOf(BeamCalcRel.class));
+    IcebergFilter filter =
+        new IcebergFilter(((BeamCalcRel) beamRelNode).getProgram().split().right);
+    assertTrue(filter.getNotSupported().isEmpty());
+
+    Map<String, Object> readConfig = new HashMap<>();
+    IcebergTable.putFilter(readConfig, nullableSchema, filter);
+    String expr = (String) readConfig.get("filter");
+    assertThat(expr, notNullValue());
+    Expression converted =
+        FilterUtils.convert(expr, IcebergUtils.beamSchemaToIcebergSchema(nullableSchema));
+    assertThat(converted.op(), equalTo(Expression.Operation.OR));
+    assertThat(converted.toString().toLowerCase(), containsString("is_null(ref(name=\"name\"))"));
+    assertThat(converted.toString(), containsString("\"a\""));
+    assertThat(converted.toString(), containsString("\"b\""));
   }
 
   private static Table getTable(String name, PushDownOptions options) {
