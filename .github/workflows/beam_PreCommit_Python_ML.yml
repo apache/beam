@@ -62,18 +62,11 @@ jobs:
       matrix:
         job_name: ['beam_PreCommit_Python_ML']
         python_version: ['3.11','3.12','3.13']
-        # Run on both self-hosted and GitHub-hosted runners.
-        # Some tests (marked require_docker_in_docker) can't run on Beam's
-        # self-hosted runners due to Docker-in-Docker environment constraint.
-        # These tests will only execute on ubuntu-latest (GitHub-hosted).
-        # Context: https://github.com/apache/beam/pull/35585.
-        os: [[self-hosted, ubuntu-24.04, main], [ubuntu-latest]]
-        exclude:
-          # exercise DinD tests (needed for Milvus) for latest Python version
-          - python_version: '3.11'
-            os: [ubuntu-latest]
-          - python_version: '3.12'
-            os: [ ubuntu-latest ]
+        # Tests marked require_docker_in_docker can't run on Beam's
+        # self-hosted runners (https://github.com/apache/beam/pull/35585).
+        # They run in beam_PreCommit_Python_ML_DinD.yml on ubuntu-latest, only
+        # for pull requests that change the code they test.
+        os: [[self-hosted, ubuntu-24.04, main]]
     if: |
       github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
@@ -83,18 +76,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Free Disk Space (Ubuntu)
-        if: contains(matrix.os, 'ubuntu-latest')
-        uses: jlumbroso/free-disk-space@v2.0.0
-        with:
-          # Remove unnecessary packages to free up space
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
       - name: Setup repository
         uses: ./.github/actions/setup-action
       - name: Setup environment
@@ -113,11 +94,7 @@ jobs:
         with:
           gradle-command: :sdks:python:test-suites:tox:py${{steps.set_py_ver_clean.outputs.py_ver_clean}}:testPy${{steps.set_py_ver_clean.outputs.py_ver_clean}}ML
           arguments: |
-            -Pposargs="${{
-              contains(matrix.os, 'self-hosted') &&
-              'apache_beam/ml/ -m (not require_docker_in_docker)' ||
-                'apache_beam/ml/ -m require_docker_in_docker'
-            }}" \
+            -Pposargs="apache_beam/ml/ -m (not require_docker_in_docker)" \
             -PpythonVersion=${{ matrix.python_version }}
       - name: Archive Python Test Results
         uses: actions/upload-artifact@v7
