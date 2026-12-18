@@ -50,7 +50,9 @@ import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
@@ -697,7 +699,7 @@ public class PAssertTest implements Serializable {
 
     PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1));
     Throwable thrown = runExpectingAssertionFailure(pipeline);
-    assertThat(thrown.getMessage(), containsString("Duplicate values for key a"));
+    assertThat(thrown.getMessage(), containsString("Duplicate values for a"));
   }
 
   @Test
@@ -712,6 +714,37 @@ public class PAssertTest implements Serializable {
               assertThat(multimap.keySet(), containsInAnyOrder("a", "b"));
               assertThat(multimap.get("a"), containsInAnyOrder(1, 3));
               assertThat(multimap.get("b"), containsInAnyOrder(2));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** Keys are matched by their encoded form, like {@link View#asMap()}, not by {@code equals}. */
+  @Test
+  @Category(NeedsRunner.class)
+  public void testThatMapAndMultimapWithByteArrayKeys() {
+    PCollection<KV<byte[], Integer>> pcollection =
+        pipeline.apply(
+            Create.of(KV.of(new byte[] {1}, 1), KV.of(new byte[] {2}, 2))
+                .withCoder(KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())));
+    PCollection<KV<byte[], Integer>> repeatedKeys =
+        pipeline.apply(
+            "CreateRepeatedKeys",
+            Create.of(KV.of(new byte[] {1}, 1), KV.of(new byte[] {1}, 3))
+                .withCoder(KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())));
+
+    PAssert.thatMap(pcollection)
+        .satisfies(
+            map -> {
+              assertEquals(Integer.valueOf(1), map.get(new byte[] {1}));
+              assertEquals(Integer.valueOf(2), map.get(new byte[] {2}));
+              return null;
+            });
+    PAssert.thatMultimap(repeatedKeys)
+        .satisfies(
+            multimap -> {
+              assertEquals(1, multimap.size());
+              assertThat(multimap.get(new byte[] {1}), containsInAnyOrder(1, 3));
               return null;
             });
     pipeline.run();

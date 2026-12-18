@@ -17,7 +17,6 @@
  */
 package org.apache.beam.sdk.testing;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -32,11 +31,9 @@ import com.google.common.collect.Lists;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -63,7 +60,6 @@ import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.transforms.Values;
-import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -79,6 +75,7 @@ import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
+import org.apache.beam.sdk.values.PCollectionViews;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.WindowingStrategy;
@@ -530,9 +527,14 @@ public class PAssert {
       String reason, PCollection<KV<K, V>> actual) {
     @SuppressWarnings("unchecked")
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
+    PCollectionViews.InMemoryMultimapViewFn<K, V> viewFn =
+        new PCollectionViews.InMemoryMultimapViewFn<>(
+            kvCoder.getKeyCoder(), kvCoder.getValueCoder());
+    SerializableFunction<Iterable<KV<K, V>>, Map<K, Iterable<V>>> toMultimap =
+        contents -> viewFn.apply(() -> contents);
     return new PCollectionViewAssert<>(
         actual,
-        new GroupedToMultimap<>(),
+        toMultimap,
         MapCoder.of(kvCoder.getKeyCoder(), IterableCoder.of(kvCoder.getValueCoder())),
         PAssertionSite.capture(reason));
   }
@@ -559,9 +561,13 @@ public class PAssert {
       String reason, PCollection<KV<K, V>> actual) {
     @SuppressWarnings("unchecked")
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
+    PCollectionViews.InMemoryMapViewFn<K, V> viewFn =
+        new PCollectionViews.InMemoryMapViewFn<>(kvCoder.getKeyCoder(), kvCoder.getValueCoder());
+    SerializableFunction<Iterable<KV<K, V>>, Map<K, V>> toMap =
+        contents -> viewFn.apply(() -> contents);
     return new PCollectionViewAssert<>(
         actual,
-        new GroupedToMap<>(),
+        toMap,
         MapCoder.of(kvCoder.getKeyCoder(), kvCoder.getValueCoder()),
         PAssertionSite.capture(reason));
   }
@@ -1089,7 +1095,7 @@ public class PAssert {
 
   /**
    * An assertion about the contents of a {@link PCollection} when it is viewed as a single value of
-   * type {@code ViewT}. This requires side input support from the runner.
+   * type {@code ViewT}. This does not require the runner to support side inputs.
    */
   private static class PCollectionViewAssert<ElemT, ViewT> implements SingletonAssert<ViewT> {
     private final PCollection<ElemT> actual;
@@ -1243,33 +1249,6 @@ public class PAssert {
     @Override
     public Void apply(Iterable<ElemT> contents) {
       return checkerFn.apply(view.apply(contents));
-    }
-  }
-
-  /** Builds the map of the grouped contents, like {@link View#asMap()}. */
-  private static class GroupedToMap<K, V>
-      implements SerializableFunction<Iterable<KV<K, V>>, Map<K, V>> {
-    @Override
-    public Map<K, V> apply(Iterable<KV<K, V>> contents) {
-      Map<K, V> map = new HashMap<>();
-      for (KV<K, V> kv : contents) {
-        checkArgument(!map.containsKey(kv.getKey()), "Duplicate values for key %s", kv.getKey());
-        map.put(kv.getKey(), kv.getValue());
-      }
-      return map;
-    }
-  }
-
-  /** Builds the multimap of the grouped contents, like {@link View#asMultimap()}. */
-  private static class GroupedToMultimap<K, V>
-      implements SerializableFunction<Iterable<KV<K, V>>, Map<K, Iterable<V>>> {
-    @Override
-    public Map<K, Iterable<V>> apply(Iterable<KV<K, V>> contents) {
-      Map<K, List<V>> map = new HashMap<>();
-      for (KV<K, V> kv : contents) {
-        map.computeIfAbsent(kv.getKey(), k -> new ArrayList<>()).add(kv.getValue());
-      }
-      return new HashMap<>(map);
     }
   }
 
