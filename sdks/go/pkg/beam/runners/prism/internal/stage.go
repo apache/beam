@@ -103,6 +103,12 @@ const (
 	maximumProgTick = 30 * time.Second
 )
 
+// testHookBeforeProgressLoop, if set, is called by Execute after the progress
+// ticker is created and right before entering the progress loop, with the
+// stage's environment ID (empty for runner transforms). It is only set by tests,
+// to simulate the bundle goroutine being descheduled for a while.
+var testHookBeforeProgressLoop atomic.Pointer[func(envID string)]
+
 func clampTick(dur time.Duration) time.Duration {
 	switch {
 	case dur < minimumProgTick:
@@ -203,6 +209,9 @@ func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, c
 	// while waiting for bundle completion.
 	if b.OutputCount+len(b.HasTimers) == 0 {
 		dataFinished = true
+	}
+	if hook := testHookBeforeProgressLoop.Load(); hook != nil {
+		(*hook)(s.envID)
 	}
 	var resp *fnpb.ProcessBundleResponse
 progress:
