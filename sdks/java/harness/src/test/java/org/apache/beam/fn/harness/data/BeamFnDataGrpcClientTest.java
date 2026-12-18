@@ -441,6 +441,7 @@ public class BeamFnDataGrpcClientTest {
             .build();
     Server server =
         InProcessServerBuilder.forName(apiServiceDescriptor.getUrl())
+            .directExecutor()
             .addService(
                 new BeamFnDataGrpc.BeamFnDataImplBase() {
                   @Override
@@ -452,7 +453,8 @@ public class BeamFnDataGrpcClientTest {
                 })
             .build();
     server.start();
-    ManagedChannel channel = InProcessChannelBuilder.forName(apiServiceDescriptor.getUrl()).build();
+    ManagedChannel channel =
+        InProcessChannelBuilder.forName(apiServiceDescriptor.getUrl()).directExecutor().build();
     try {
       BeamFnDataGrpcClient clientFactory =
           new BeamFnDataGrpcClient(
@@ -466,8 +468,10 @@ public class BeamFnDataGrpcClientTest {
       channel.shutdown();
       assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS));
 
-      expectedMultiplexerLogs.verifyNotLogged("Failed to handle for");
-      expectedMultiplexerLogs.verifyDebug("Closed stream for");
+      expectedMultiplexerLogs.verifyNotLogged(
+          "Failed to handle for url: \"" + apiServiceDescriptor.getUrl() + "\"");
+      expectedMultiplexerLogs.verifyDebug(
+          "Closed stream for url: \"" + apiServiceDescriptor.getUrl() + "\"");
     } finally {
       channel.shutdownNow();
       server.shutdownNow();
