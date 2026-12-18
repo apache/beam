@@ -34,6 +34,17 @@ class PartitioningsTest(unittest.TestCase):
       'value': range(24)
   }).set_index(['shape', 'color', 'size'])
 
+  def test_hash_index_positions_and_labels(self):
+    for name, level, expected in [(0, 0, [1, 1, 2]), ('key', 'key', [3, 4, 5]),
+                                  (True, True, [3, 4, 5])]:
+      with self.subTest(name=name):
+        index = pd.MultiIndex.from_arrays([[1, 1, 2], [3, 4, 5]],
+                                          names=['grp', name])
+        hashes = Index([level])._hash_index(pd.DataFrame(index=index))
+        self.assertEqual(
+            hashes.tolist(),
+            pd.util.hash_array(pd.Index(expected).values).tolist())
+
   def test_index_is_subpartition(self):
     ordered_list = [
         Singleton(),

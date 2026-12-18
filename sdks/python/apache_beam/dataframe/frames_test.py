@@ -2088,6 +2088,23 @@ class GroupByTest(_AbstractFrameTest):
     df = pd.DataFrame({'v': [10, 20, 30]}, index=index)
     self._run_test(lambda d: d.groupby(['a', 'a']).sum(), df)
 
+  def test_groupby_duplicate_levels_with_integer_name(self):
+    for names, key, position in [(['a', 'a', 0], 'a', 0), (['a', 0, 0], 0, 1)]:
+      index = pd.MultiIndex.from_arrays([[1, 1, 2], [3, 4, 4], [5, 6, 7]],
+                                        names=names)
+      df = pd.DataFrame({'v': [10, 20, 30]}, index=index)
+
+      def grouped(d):
+        if isinstance(d, pd.DataFrame):
+          values = d.index.set_names([None] * 3).get_level_values(position)
+          return d.groupby(values.rename(key))
+        return d.groupby(key)
+
+      with self.subTest(names=names):
+        self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+        self._run_test(lambda d: grouped(d).filter(lambda g: len(g) > 1), df)
+
   def test_filter_unnamed_and_repeated_keys(self):
     df = pd.DataFrame({None: [1, 1, 2], 'val': [10, 10, 40]})
     for keys in ([None], ['val', 'val']):
@@ -2127,6 +2144,22 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(lambda d: grouped(d).transform(np.sum), df)
     self._run_test(lambda d: grouped(d).filter(lambda g: len(g) == 10), df)
 
+  def test_groupby_external_key_preserves_index(self):
+    df = pd.DataFrame({'v': [1, 2, 3, 4]},
+                      index=pd.Index([10, 20, 30, 40], name=0))
+    for grouped in (lambda d: d.groupby(lambda x: x // 20),
+                    lambda d: d.groupby(d.v % 2)):
+      self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+      self._run_test(lambda d: grouped(d).transform(np.sum), df)
+      self._run_test(lambda d: grouped(d).filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_nonleading_level_preserves_index(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    self._run_test(lambda d: d.groupby(level=1).transform(np.sum), df)
+    self._run_test(
+        lambda d: d.groupby(level=1).filter(lambda g: len(g) > 1), df)
+
   def test_groupby_filter_with_missing_values(self):
     df = pd.DataFrame({
         'key': ['a', 'a', 'b'], 'val': [1, 2, 3], 'flag': [True, False, True]
@@ -2138,6 +2171,18 @@ class GroupByTest(_AbstractFrameTest):
         lambda d: d.groupby('key')['val'].filter(
             lambda g: len(g) > 1, dropna=False),
         df)
+
+    for predicate in (lambda g: len(g) < 2, lambda g: g.val.iloc[0] > 2):
+      self._run_test(
+          lambda d: d.groupby('key').filter(predicate, dropna=False), df)
+
+    def all_pass(d):
+      result = d.groupby('key').filter(lambda g: len(g) > 0, dropna=False)
+      if isinstance(d, pd.DataFrame):
+        return result.astype({'val': float, 'flag': object})
+      return result
+
+    self._run_test(all_pass, df)
 
   def test_groupby_snapshots_keys(self):
     df = pd.DataFrame({'key': ['a', 'a', 'b'], 'v': [1, 2, 3]})

@@ -114,7 +114,7 @@ class Index(Partitioning):
     positional = df.index.set_names([None] * df.index.nlevels)
 
     def level_values(level):
-      index = positional if isinstance(level, (int, np.integer)) else df.index
+      index = positional if pd.api.types.is_integer(level) else df.index
       return index.get_level_values(level)
 
     return sum(pd.util.hash_array(np.asarray(level_values(i))) for i in levels)
