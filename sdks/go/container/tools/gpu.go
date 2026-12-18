@@ -16,7 +16,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +31,11 @@ const (
 	cudaDriverLib    = "libcuda.so.1"
 )
 
+var defaultLdconfigFallbackPaths = []string{
+	"/sbin/ldconfig",
+	"/usr/sbin/ldconfig",
+}
+
 type gpuEnvConfig struct {
 	driverLibDirs    []string
 	driverBinDirs    []string
@@ -36,6 +43,7 @@ type gpuEnvConfig struct {
 	systemLibDirs    []string
 	ldSoConfDir      string
 	ldSoConfFilename string
+	ldconfigLockPath string
 	getenv           func(string) string
 	setenv           func(string, string) error
 	runLdconfig      func(ctx context.Context, args ...string) ([]byte, error)
@@ -63,13 +71,32 @@ func defaultGPUEnvConfig() gpuEnvConfig {
 			"/usr/lib/aarch64-linux-gnu",
 		},
 		ldSoConfDir:      "/etc/ld.so.conf.d",
-		ldSoConfFilename: "beam-nvidia.conf",
+		ldSoConfFilename: "zz-beam-nvidia.conf",
+		ldconfigLockPath: filepath.Join(os.TempDir(), "beam-gpu-ldconfig.lock"),
 		getenv:           os.Getenv,
 		setenv:           os.Setenv,
 		runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, "ldconfig", args...).CombinedOutput()
+			bin, err := findLdconfigPath(exec.LookPath, defaultLdconfigFallbackPaths)
+			if err != nil {
+				return nil, err
+			}
+			return exec.CommandContext(ctx, bin, args...).CombinedOutput()
 		},
 	}
+}
+
+func findLdconfigPath(lookPath func(string) (string, error), fallbackPaths []string) (string, error) {
+	if lookPath != nil {
+		if path, err := lookPath("ldconfig"); err == nil {
+			return path, nil
+		}
+	}
+	for _, p := range fallbackPaths {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("ldconfig not found in PATH or fallback locations %v", fallbackPaths)
 }
 
 // ConfigureGPUEnvironment configures LD_LIBRARY_PATH, PATH, and (when possible)
@@ -164,9 +191,23 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	if err != nil || !info.IsDir() {
 		return
 	}
+
+	if cfg.ldconfigLockPath != "" {
+		unlock, err := acquireFileLock(cfg.ldconfigLockPath)
+		if err != nil {
+			logPrintf(ctx, logger, "Skipping ldconfig update (unable to acquire lock %s): %v", cfg.ldconfigLockPath, err)
+			return
+		}
+		defer unlock()
+	}
+
 	confPath := filepath.Join(cfg.ldSoConfDir, cfg.ldSoConfFilename)
-	content := strings.Join(libDirs, "\n") + "\n"
-	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
+	content := []byte(strings.Join(libDirs, "\n") + "\n")
+	if existing, err := os.ReadFile(confPath); err == nil && bytes.Equal(existing, content) {
+		return
+	}
+
+	if err := writeFileAtomically(cfg.ldSoConfDir, confPath, content, 0644); err != nil {
 		logPrintf(ctx, logger, "Skipping ldconfig update (unable to write %s): %v", confPath, err)
 		return
 	}
@@ -175,6 +216,38 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 		return
 	}
 	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)
+}
+
+func writeFileAtomically(dir, destPath string, content []byte, perm os.FileMode) error {
+	// Omit the .conf suffix on the temp file so ldconfig's *.conf glob ignores it.
+	tmpFile, err := os.CreateTemp(dir, ".beam-nvidia.tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func hasGPUDevice(devicePaths []string) bool {
@@ -202,7 +275,29 @@ func isCudaDriverResolvable(ctx context.Context, cfg gpuEnvConfig, ldLibraryPath
 		}
 	}
 	if cfg.runLdconfig != nil {
-		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && strings.Contains(string(output), cudaDriverLib) {
+		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && ldconfigOutputHasLibrary(string(output), cudaDriverLib) {
+			return true
+		}
+	}
+	return false
+}
+
+func ldconfigOutputHasLibrary(output, libName string) bool {
+	prefix := libName + " "
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		_, target, ok := strings.Cut(trimmed, " => ")
+		if !ok {
+			continue
+		}
+		target = strings.TrimSpace(target)
+		if target == "" {
+			continue
+		}
+		if _, err := os.Stat(target); err == nil {
 			return true
 		}
 	}
