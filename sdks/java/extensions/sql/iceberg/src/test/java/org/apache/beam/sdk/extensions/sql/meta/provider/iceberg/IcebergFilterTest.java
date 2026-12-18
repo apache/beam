@@ -20,8 +20,11 @@ package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 import static org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider.PUSH_DOWN_OPTION;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
 
 import com.google.common.collect.ImmutableList;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.beam.sdk.extensions.sql.TableUtils;
 import org.apache.beam.sdk.extensions.sql.impl.BeamSqlEnv;
 import org.apache.beam.sdk.extensions.sql.impl.rel.BeamCalcRel;
@@ -29,6 +32,8 @@ import org.apache.beam.sdk.extensions.sql.impl.rel.BeamRelNode;
 import org.apache.beam.sdk.extensions.sql.meta.Table;
 import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider;
 import org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTableProvider.PushDownOptions;
+import org.apache.beam.sdk.io.iceberg.FilterUtils;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -84,6 +89,11 @@ public class IcebergFilterTest {
             Pair.of(
                 "select * from TEST where unused1>100 and unused1<=200 and id<>1 and (name='two' or id=2)",
                 true),
+            // IN inside compound predicates is folded into Calcite SEARCH(Sarg) point-set nodes.
+            Pair.of("select * from TEST where (b=TRUE and name in ('a', 'b')) or unused1>5", true),
+            Pair.of("select * from TEST where name in ('a', 'b') or name is null", true),
+            // NOT(SEARCH) is not supported by FilterUtils.
+            Pair.of("select * from TEST where name not in ('a', 'b') or unused1>5", false),
             // Arithmetic, implicit CAST (for INT16), and multi-column predicates are not supported.
             Pair.of("select * from TEST where unused2=200", false),
             Pair.of("select * from TEST where unused1+10=110", false),
@@ -104,6 +114,16 @@ public class IcebergFilterTest {
       assertThat(
           "Query: '" + sql + "' is expected to be " + (isSupported ? "supported." : "unsupported."),
           filter.getNotSupported().isEmpty() == isSupported);
+      if (isSupported) {
+        Map<String, Object> readConfig = new HashMap<>();
+        IcebergTable.putFilter(readConfig, BASIC_SCHEMA, filter);
+        String expr = (String) readConfig.get("filter");
+        assertThat("Expected filter expression for query: " + sql, expr, notNullValue());
+        assertThat(
+            "FilterUtils.convert should parse pushed-down filter for query: " + sql,
+            FilterUtils.convert(expr, IcebergUtils.beamSchemaToIcebergSchema(BASIC_SCHEMA)),
+            notNullValue());
+      }
     }
   }
 

@@ -33,8 +33,11 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexCall;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexInputRef;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUnknownAs;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -127,7 +130,9 @@ public class IcebergFilter implements BeamSqlTableFilter {
 
     if (node instanceof RexCall) {
       RexCall compositeNode = (RexCall) node;
-      if (!SUPPORTED_OPS.contains(node.getKind())) {
+      if (node.getKind() == SqlKind.SEARCH) {
+        return isSupportedSearch(compositeNode);
+      } else if (!SUPPORTED_OPS.contains(node.getKind())) {
         isSupported = false;
       } else {
         for (RexNode operand : compositeNode.getOperands()) {
@@ -150,5 +155,30 @@ public class IcebergFilter implements BeamSqlTableFilter {
     }
 
     return Pair.of(isSupported, numberOfInputRefs);
+  }
+
+  /**
+   * Calcite folds {@code IN} / {@code NOT IN} (and equivalent disjunctions) into {@code
+   * SEARCH(expr, Sarg[...])}. {@link BeamSqlUnparseContext} expands point-set and complemented
+   * point-set {@link Sarg}s back into {@code IN} / {@code NOT IN} / {@code =} / {@code <>} (and
+   * {@code IS NULL} when {@code nullAs == TRUE}), which {@link
+   * org.apache.beam.sdk.io.iceberg.FilterUtils} supports.
+   */
+  private Pair<Boolean, Integer> isSupportedSearch(RexCall searchCall) {
+    List<RexNode> operands = searchCall.getOperands();
+    if (operands.size() != 2 || !(operands.get(1) instanceof RexLiteral)) {
+      return Pair.of(false, 0);
+    }
+    Pair<Boolean, Integer> targetSupported = isSupported(operands.get(0));
+    Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);
+    boolean sargSupported =
+        sarg != null
+            && !sarg.isAll()
+            && !sarg.isNone()
+            && sarg.nullAs != RexUnknownAs.FALSE
+            && (sarg.isPoints() || sarg.isComplementedPoints());
+    boolean supported =
+        targetSupported.getLeft() && targetSupported.getRight() < 2 && sargSupported;
+    return Pair.of(supported, targetSupported.getRight());
   }
 }
