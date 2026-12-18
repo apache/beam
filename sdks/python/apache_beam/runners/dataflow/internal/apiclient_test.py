@@ -1089,7 +1089,8 @@ class UtilTest(unittest.TestCase):
                                         pipeline_options,
                                         '1',
                                         FAKE_PIPELINE_URL)
-    self.assertIn('use_multiple_sdk_containers', environment.proto.experiments)
+    experiments = list(environment.proto.experiments)
+    self.assertEqual(experiments.count('use_multiple_sdk_containers'), 1)
 
     pipeline_options = PipelineOptions([
         '--project',
@@ -1107,7 +1108,8 @@ class UtilTest(unittest.TestCase):
                                         pipeline_options,
                                         '1',
                                         FAKE_PIPELINE_URL)
-    self.assertIn('use_multiple_sdk_containers', environment.proto.experiments)
+    experiments = list(environment.proto.experiments)
+    self.assertEqual(experiments.count('use_multiple_sdk_containers'), 1)
 
     pipeline_options = PipelineOptions([
         '--project',
