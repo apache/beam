@@ -100,11 +100,16 @@ func findLdconfigPath(lookPath func(string) (string, error), fallbackPaths []str
 	return "", fmt.Errorf("ldconfig not found in PATH or fallback locations %v", fallbackPaths)
 }
 
-// ConfigureGPUEnvironment configures LD_LIBRARY_PATH, PATH, and (when possible)
-// the dynamic linker cache for runtime-mounted NVIDIA GPU driver libraries
-// (such as /usr/local/nvidia/lib64), preserving any existing container
-// environment variable entries. It also logs a warning if GPU devices are
-// detected in the container but libcuda.so.1 cannot be resolved.
+// ConfigureGPUEnvironment makes runtime-mounted NVIDIA GPU driver libraries
+// (such as /usr/local/nvidia/lib64) and binaries discoverable without
+// overwriting existing container environment variables or shadowing
+// higher-precedence linker entries (such as CUDA Forward Compatibility in
+// /etc/ld.so.conf.d/). It prefers registering driver library directories via
+// /etc/ld.so.conf.d/zz-beam-nvidia.conf and ldconfig, falling back to
+// appending to LD_LIBRARY_PATH only when ldconfig cache updates are not
+// possible and libcuda.so.1 is not already cached. It also logs a warning if
+// GPU devices are detected in the container but libcuda.so.1 cannot be
+// resolved.
 func ConfigureGPUEnvironment(ctx context.Context, logger *Logger) {
 	configureGPUEnvironment(ctx, logger, defaultGPUEnvConfig())
 }
@@ -114,14 +119,17 @@ func configureGPUEnvironment(ctx context.Context, logger *Logger, cfg gpuEnvConf
 	activeBinDirs := nonEmptyDirs(cfg.driverBinDirs)
 
 	if len(activeLibDirs) > 0 {
-		if updated, added := appendUniquePaths(cfg.getenv(ldLibraryPathEnv), activeLibDirs); len(added) > 0 {
-			if err := cfg.setenv(ldLibraryPathEnv, updated); err != nil {
-				logPrintf(ctx, logger, "Failed to update %s for GPU driver libraries: %v", ldLibraryPathEnv, err)
-			} else {
-				logPrintf(ctx, logger, "Appended GPU driver library paths %v to %s", added, ldLibraryPathEnv)
+		if !updateLdconfigCache(ctx, logger, cfg, activeLibDirs) {
+			if isCudaDriverCachedInLdconfig(ctx, cfg) {
+				logPrintf(ctx, logger, "Skipping %s update because %s is already resolved by ldconfig cache", ldLibraryPathEnv, cudaDriverLib)
+			} else if updated, added := appendUniquePaths(cfg.getenv(ldLibraryPathEnv), activeLibDirs); len(added) > 0 {
+				if err := cfg.setenv(ldLibraryPathEnv, updated); err != nil {
+					logPrintf(ctx, logger, "Failed to update %s for GPU driver libraries: %v", ldLibraryPathEnv, err)
+				} else {
+					logPrintf(ctx, logger, "Appended GPU driver library paths %v to %s", added, ldLibraryPathEnv)
+				}
 			}
 		}
-		updateLdconfigCache(ctx, logger, cfg, activeLibDirs)
 	}
 
 	if len(activeBinDirs) > 0 {
@@ -184,20 +192,20 @@ func appendUniquePaths(existing string, candidates []string) (string, []string) 
 	return strings.Join(parts, sep), added
 }
 
-func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, libDirs []string) {
+func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, libDirs []string) bool {
 	if cfg.ldSoConfDir == "" || cfg.runLdconfig == nil {
-		return
+		return false
 	}
 	info, err := os.Stat(cfg.ldSoConfDir)
 	if err != nil || !info.IsDir() {
-		return
+		return false
 	}
 
 	if cfg.ldconfigLockPath != "" {
 		unlock, err := acquireFileLock(cfg.ldconfigLockPath)
 		if err != nil {
 			logPrintf(ctx, logger, "Skipping ldconfig update (unable to acquire lock %s): %v", cfg.ldconfigLockPath, err)
-			return
+			return false
 		}
 		defer unlock()
 	}
@@ -207,7 +215,7 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	existing, readErr := os.ReadFile(confPath)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		logPrintf(ctx, logger, "Skipping ldconfig update (unable to read %s): %v", confPath, readErr)
-		return
+		return false
 	}
 	hadExisting := readErr == nil
 	confMatches := hadExisting && bytes.Equal(existing, content)
@@ -218,10 +226,10 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil {
 			if dirsContainFile(libDirs, cudaDriverLib) {
 				if ldconfigOutputHasLibraryInDirs(string(output), cudaDriverLib, libDirs) {
-					return
+					return true
 				}
 			} else if ldconfigOutputHasDirEntry(string(output), libDirs) {
-				return
+				return true
 			}
 		}
 	}
@@ -229,7 +237,7 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	if !confMatches {
 		if err := writeFileAtomically(cfg.ldSoConfDir, confPath, content, 0644); err != nil {
 			logPrintf(ctx, logger, "Skipping ldconfig update (unable to write %s): %v", confPath, err)
-			return
+			return false
 		}
 	}
 	if output, err := cfg.runLdconfig(ctx); err != nil {
@@ -241,9 +249,10 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 				_ = os.Remove(confPath)
 			}
 		}
-		return
+		return false
 	}
 	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)
+	return true
 }
 
 func dirsContainFile(dirs []string, filename string) bool {
@@ -311,12 +320,15 @@ func isCudaDriverResolvable(ctx context.Context, cfg gpuEnvConfig, ldLibraryPath
 			return true
 		}
 	}
-	if cfg.runLdconfig != nil {
-		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && ldconfigOutputHasLibrary(string(output), cudaDriverLib) {
-			return true
-		}
+	return isCudaDriverCachedInLdconfig(ctx, cfg)
+}
+
+func isCudaDriverCachedInLdconfig(ctx context.Context, cfg gpuEnvConfig) bool {
+	if cfg.runLdconfig == nil {
+		return false
 	}
-	return false
+	output, err := cfg.runLdconfig(ctx, "-p")
+	return err == nil && ldconfigOutputHasLibrary(string(output), cudaDriverLib)
 }
 
 func ldconfigOutputHasLibrary(output, libName string) bool {
