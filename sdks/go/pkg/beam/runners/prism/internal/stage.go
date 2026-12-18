@@ -230,6 +230,7 @@ progress:
 				// worker to request progress from. Their bundle response and data
 				// channels are already closed, but if this goroutine was delayed
 				// by more than a tick, select may pick the ticker first.
+				progTick.Stop()
 				continue progress
 			}
 			ticked = true
