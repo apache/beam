@@ -262,6 +262,7 @@ func TestConfigureGPUEnvironment_CudaCompatPrecedenceAndLdLibraryPathFallback(t 
 		catcher := &logCatcher{}
 		logger := &Logger{client: catcher}
 
+		hostLib := filepath.Join(lib64Dir, cudaDriverLib)
 		cfg := gpuEnvConfig{
 			driverLibDirs:    []string{lib64Dir, libDir},
 			gpuDevicePaths:   []string{devFile},
@@ -273,7 +274,11 @@ func TestConfigureGPUEnvironment_CudaCompatPrecedenceAndLdLibraryPathFallback(t 
 			setenv:           setenv,
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
 				if len(args) == 1 && args[0] == "-p" {
-					return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + compatLib + "\n"), nil
+					out := "\t" + cudaDriverLib + " (libc6,x86-64) => " + compatLib + "\n"
+					if refreshCalls > 0 {
+						out += "\t" + cudaDriverLib + " (libc6,x86-64) => " + hostLib + "\n"
+					}
+					return []byte(out), nil
 				}
 				refreshCalls++
 				return nil, nil
@@ -353,6 +358,51 @@ func TestConfigureGPUEnvironment_CudaCompatPrecedenceAndLdLibraryPathFallback(t 
 		}
 		if warnings := warningsFromCatcher(catcher); len(warnings) > 0 {
 			t.Errorf("expected no warnings when libcuda.so.1 is found via LD_LIBRARY_PATH fallback, got %v", warnings)
+		}
+	})
+
+	t.Run("ldconfig exits 0 without indexing libDirs rolls back and falls back to LD_LIBRARY_PATH", func(t *testing.T) {
+		ldSoConfDir := filepath.Join(t.TempDir(), "ld.so.conf.d")
+		if err := os.MkdirAll(ldSoConfDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		env, getenv, setenv := makeFakeEnv(map[string]string{
+			ldLibraryPathEnv: "/usr/local/cuda/lib64",
+		})
+		catcher := &logCatcher{}
+		logger := &Logger{client: catcher}
+
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir, libDir},
+			gpuDevicePaths:   []string{devFile},
+			systemLibDirs:    []string{filepath.Join(tmp, "empty-syslib")},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			getenv:           getenv,
+			setenv:           setenv,
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					return []byte("libc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"), nil
+				}
+				// Exits 0 without actually indexing zz-beam-nvidia.conf.
+				return nil, nil
+			},
+		}
+
+		configureGPUEnvironment(ctx, logger, cfg)
+
+		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
+		if _, err := os.Stat(confPath); !os.IsNotExist(err) {
+			t.Errorf("expected conf file to be rolled back when ldconfig -p omits libDirs, stat err = %v", err)
+		}
+		sep := string(os.PathListSeparator)
+		wantLD := "/usr/local/cuda/lib64" + sep + lib64Dir + sep + libDir
+		if got := env[ldLibraryPathEnv]; got != wantLD {
+			t.Errorf("LD_LIBRARY_PATH = %q, want %q", got, wantLD)
+		}
+		if warnings := warningsFromCatcher(catcher); len(warnings) > 0 {
+			t.Errorf("expected no warnings after LD_LIBRARY_PATH fallback, got %v", warnings)
 		}
 	})
 }
@@ -584,36 +634,47 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+		cachedLibPath := filepath.Join(lib64Dir, cudaDriverLib)
+		if err := os.WriteFile(cachedLibPath, []byte("stub"), 0644); err != nil {
 			t.Fatal(err)
 		}
 
 		shouldFail := true
 		refreshAttempts := 0
+		refreshed := false
 		cfg := gpuEnvConfig{
 			driverLibDirs:    []string{lib64Dir},
 			ldSoConfDir:      ldSoConfDir,
 			ldSoConfFilename: "zz-beam-nvidia.conf",
 			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
-				if len(args) == 0 {
-					refreshAttempts++
-					if shouldFail {
-						return []byte("transient error"), errors.New("exit status 1")
+				if len(args) == 1 && args[0] == "-p" {
+					if refreshed {
+						return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + cachedLibPath + "\n"), nil
 					}
+					return nil, nil
 				}
+				refreshAttempts++
+				if shouldFail {
+					return []byte("transient error"), errors.New("exit status 1")
+				}
+				refreshed = true
 				return nil, nil
 			},
 		}
 
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); ok {
+			t.Errorf("expected updateLdconfigCache to return false on ldconfig failure")
+		}
 		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
 		if _, err := os.Stat(confPath); !os.IsNotExist(err) {
 			t.Errorf("expected newly created conf file to be removed after ldconfig failure, stat err = %v", err)
 		}
 
 		shouldFail = false
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); !ok {
+			t.Errorf("expected updateLdconfigCache to return true on successful retry")
+		}
 		if refreshAttempts != 2 {
 			t.Errorf("expected retry attempt after earlier ldconfig failure, got %d attempts", refreshAttempts)
 		}
@@ -631,7 +692,8 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+		cachedLibPath := filepath.Join(lib64Dir, cudaDriverLib)
+		if err := os.WriteFile(cachedLibPath, []byte("stub"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		// Pre-bake zz-beam-nvidia.conf with matching content, simulating image build time.
@@ -647,6 +709,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
 				if len(args) == 1 && args[0] == "-p" {
+					if refreshCalls > 0 {
+						return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + cachedLibPath + "\n"), nil
+					}
 					// Simulate stale cache that does not yet contain libcuda.so.1.
 					return []byte("libc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"), nil
 				}
@@ -655,7 +720,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			},
 		}
 
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); !ok {
+			t.Errorf("expected updateLdconfigCache to return true after refreshing stale cache")
+		}
 		if refreshCalls != 1 {
 			t.Errorf("expected ldconfig refresh for pre-baked conf with stale cache, got %d calls", refreshCalls)
 		}
@@ -689,7 +756,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			},
 		}
 
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); ok {
+			t.Errorf("expected updateLdconfigCache to return false on ldconfig failure")
+		}
 		got, err := os.ReadFile(confPath)
 		if err != nil {
 			t.Fatalf("expected prior conf file to be preserved: %v", err)
@@ -709,7 +778,8 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+		hostLib := filepath.Join(lib64Dir, cudaDriverLib)
+		if err := os.WriteFile(hostLib, []byte("stub"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		compatLib := filepath.Join(compatDir, cudaDriverLib)
@@ -728,15 +798,20 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
 				if len(args) == 1 && args[0] == "-p" {
-					// Cache only has libcuda.so.1 from cuda/compat, not from lib64Dir.
-					return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + compatLib + "\n"), nil
+					out := "\t" + cudaDriverLib + " (libc6,x86-64) => " + compatLib + "\n"
+					if refreshCalls > 0 {
+						out += "\t" + cudaDriverLib + " (libc6,x86-64) => " + hostLib + "\n"
+					}
+					return []byte(out), nil
 				}
 				refreshCalls++
 				return nil, nil
 			},
 		}
 
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); !ok {
+			t.Errorf("expected updateLdconfigCache to return true after refreshing")
+		}
 		if refreshCalls != 1 {
 			t.Errorf("expected ldconfig refresh when cached libcuda.so.1 is from an unrelated dir, got %d calls", refreshCalls)
 		}
@@ -779,7 +854,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 				return nil, nil
 			},
 		}
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); !ok {
+			t.Errorf("expected updateLdconfigCache to return true on dir-entry cache hit")
+		}
 		if refreshCalls != 0 {
 			t.Errorf("expected ldconfig refresh to be skipped on dir-entry cache hit, got %d calls", refreshCalls)
 		}
@@ -787,6 +864,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		// Cache miss: ldconfig -p only lists entries from another dir or stale path -> runs refresh.
 		cfg.runLdconfig = func(ctx context.Context, args ...string) ([]byte, error) {
 			if len(args) == 1 && args[0] == "-p" {
+				if refreshCalls > 0 {
+					return []byte("\tlibnvidia-ml.so.1 (libc6,x86-64) => " + nvmlPath + "\n"), nil
+				}
 				return []byte(
 					"\tlibnvidia-ml.so.1 (libc6,x86-64) => " + otherLibPath + "\n" +
 						"\tlibstale.so.1 (libc6,x86-64) => " + filepath.Join(lib64Dir, "missing.so.1") + "\n",
@@ -795,7 +875,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			refreshCalls++
 			return nil, nil
 		}
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); !ok {
+			t.Errorf("expected updateLdconfigCache to return true after dir-entry cache-miss refresh")
+		}
 		if refreshCalls != 1 {
 			t.Errorf("expected ldconfig refresh on dir-entry cache miss, got %d calls", refreshCalls)
 		}
@@ -838,7 +920,9 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 			},
 		}
 
-		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); ok {
+			t.Errorf("expected updateLdconfigCache to return false when existing conf file is unreadable")
+		}
 		if ldconfigCalled {
 			t.Errorf("expected ldconfig not to be called when existing conf file is unreadable")
 		}
@@ -909,15 +993,22 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 
 		const workers = 4
+		var succeeded atomic.Int32
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for i := 0; i < workers; i++ {
 			go func() {
 				defer wg.Done()
-				updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+				if updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}) {
+					succeeded.Add(1)
+				}
 			}()
 		}
 		wg.Wait()
+
+		if got := succeeded.Load(); got != workers {
+			t.Errorf("expected all %d concurrent callers to return true, got %d", workers, got)
+		}
 
 		if got := maxConcurrent.Load(); got != 1 {
 			t.Errorf("expected serialized ldconfig execution (max concurrency 1), got %d", got)

@@ -219,17 +219,16 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	}
 	hadExisting := readErr == nil
 	confMatches := hadExisting && bytes.Equal(existing, content)
-	if confMatches {
-		// Verify that /etc/ld.so.cache already indexes libraries from libDirs
-		// (handling pre-baked conf files, stale caches, or libcuda.so.1 provided
-		// by another directory such as cuda-compat.conf).
-		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil {
-			if dirsContainFile(libDirs, cudaDriverLib) {
-				if ldconfigOutputHasLibraryInDirs(string(output), cudaDriverLib, libDirs) {
-					return true
-				}
-			} else if ldconfigOutputHasDirEntry(string(output), libDirs) {
-				return true
+	if confMatches && isLibDirsIndexedInLdconfig(ctx, cfg, libDirs) {
+		return true
+	}
+
+	rollbackConf := func() {
+		if !confMatches {
+			if hadExisting {
+				_ = writeFileAtomically(cfg.ldSoConfDir, confPath, existing, 0644)
+			} else {
+				_ = os.Remove(confPath)
 			}
 		}
 	}
@@ -242,17 +241,30 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	}
 	if output, err := cfg.runLdconfig(ctx); err != nil {
 		logPrintf(ctx, logger, "Skipping ldconfig cache refresh (ldconfig failed: %v, output: %s)", err, strings.TrimSpace(string(output)))
-		if !confMatches {
-			if hadExisting {
-				_ = writeFileAtomically(cfg.ldSoConfDir, confPath, existing, 0644)
-			} else {
-				_ = os.Remove(confPath)
-			}
-		}
+		rollbackConf()
+		return false
+	}
+	if !isLibDirsIndexedInLdconfig(ctx, cfg, libDirs) {
+		logPrintf(ctx, logger, "Skipping ldconfig cache refresh (ldconfig -p did not index %v)", libDirs)
+		rollbackConf()
 		return false
 	}
 	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)
 	return true
+}
+
+func isLibDirsIndexedInLdconfig(ctx context.Context, cfg gpuEnvConfig, libDirs []string) bool {
+	if cfg.runLdconfig == nil {
+		return false
+	}
+	output, err := cfg.runLdconfig(ctx, "-p")
+	if err != nil {
+		return false
+	}
+	if dirsContainFile(libDirs, cudaDriverLib) {
+		return ldconfigOutputHasLibraryInDirs(string(output), cudaDriverLib, libDirs)
+	}
+	return ldconfigOutputHasDirEntry(string(output), libDirs)
 }
 
 func dirsContainFile(dirs []string, filename string) bool {
