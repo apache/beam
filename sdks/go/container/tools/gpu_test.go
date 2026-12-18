@@ -21,7 +21,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	fnpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/fnexecution_v1"
 )
@@ -134,9 +137,10 @@ func TestConfigureGPUEnvironment_AppendsPreservingExistingAndUpdatesLdconfig(t *
 		ldLibraryPathEnv: "/usr/local/cuda/lib64",
 		pathEnv:          "/usr/local/bin:/usr/bin",
 	})
-	var ldconfigCalls [][]string
+	var refreshCalls int
 	catcher := &logCatcher{}
 	logger := &Logger{client: catcher}
+	cachedLibPath := filepath.Join(lib64Dir, cudaDriverLib)
 
 	cfg := gpuEnvConfig{
 		driverLibDirs:    []string{lib64Dir, libDir},
@@ -145,11 +149,17 @@ func TestConfigureGPUEnvironment_AppendsPreservingExistingAndUpdatesLdconfig(t *
 		systemLibDirs:    []string{filepath.Join(tmp, "syslib")},
 		ldSoConfDir:      ldSoConfDir,
 		ldSoConfFilename: "zz-beam-nvidia.conf",
-		ldconfigLockPath: filepath.Join(tmp, "ldconfig.lock"),
+		ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
 		getenv:           getenv,
 		setenv:           setenv,
 		runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
-			ldconfigCalls = append(ldconfigCalls, args)
+			if len(args) == 1 && args[0] == "-p" {
+				if refreshCalls > 0 {
+					return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + cachedLibPath + "\n"), nil
+				}
+				return nil, nil
+			}
+			refreshCalls++
 			return nil, nil
 		},
 	}
@@ -173,26 +183,42 @@ func TestConfigureGPUEnvironment_AppendsPreservingExistingAndUpdatesLdconfig(t *
 	if got, want := string(confBytes), lib64Dir+"\n"+libDir+"\n"; got != want {
 		t.Errorf("zz-beam-nvidia.conf = %q, want %q", got, want)
 	}
-	if len(ldconfigCalls) != 1 || len(ldconfigCalls[0]) != 0 {
-		t.Errorf("expected one ldconfig refresh call with no args, got %v", ldconfigCalls)
+	if refreshCalls != 1 {
+		t.Errorf("expected 1 ldconfig refresh call, got %d", refreshCalls)
 	}
 	if warnings := warningsFromCatcher(catcher); len(warnings) > 0 {
 		t.Errorf("expected no warnings when libcuda.so.1 is present, got %v", warnings)
 	}
 
-	// Verify no temp files remain in ldSoConfDir.
+	// Verify no temp files remain in ldSoConfDir (only conf + lock file).
 	entries, err := os.ReadDir(ldSoConfDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "zz-beam-nvidia.conf" {
-		t.Errorf("unexpected entries in ldSoConfDir: %v", entries)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".beam-nvidia.tmp.") {
+			t.Errorf("unexpected leftover temp file in ldSoConfDir: %s", entry.Name())
+		}
 	}
 
-	// Second invocation with identical conf should skip rewriting and refreshing ldconfig.
+	// Second invocation with identical conf and cached libcuda should skip refreshing ldconfig.
 	configureGPUEnvironment(ctx, logger, cfg)
-	if len(ldconfigCalls) != 1 {
-		t.Errorf("expected ldconfig to be skipped on idempotent second call, got %d calls", len(ldconfigCalls))
+	if refreshCalls != 1 {
+		t.Errorf("expected ldconfig refresh to be skipped on idempotent second call, got %d calls", refreshCalls)
+	}
+
+	// Updating driverLibDirs should rewrite zz-beam-nvidia.conf and re-run ldconfig.
+	cfg.driverLibDirs = []string{lib64Dir}
+	configureGPUEnvironment(ctx, logger, cfg)
+	if refreshCalls != 2 {
+		t.Errorf("expected ldconfig refresh when driverLibDirs changes, got %d calls", refreshCalls)
+	}
+	confBytes, err = os.ReadFile(filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(confBytes), lib64Dir+"\n"; got != want {
+		t.Errorf("updated zz-beam-nvidia.conf = %q, want %q", got, want)
 	}
 }
 
@@ -363,6 +389,194 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 		if ldconfigCalled {
 			t.Errorf("expected ldconfig not to be called when conf file cannot be written")
+		}
+	})
+
+	t.Run("lock acquisition failure skips ldconfig gracefully", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		lockAsDir := filepath.Join(tmp, "lock-is-a-dir")
+		for _, d := range []string{lib64Dir, ldSoConfDir, lockAsDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		env, getenv, setenv := makeFakeEnv(map[string]string{})
+		ldconfigCalled := false
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			gpuDevicePaths:   []string{filepath.Join(tmp, "no-gpu")},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: lockAsDir,
+			getenv:           getenv,
+			setenv:           setenv,
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				ldconfigCalled = true
+				return nil, nil
+			},
+		}
+
+		configureGPUEnvironment(ctx, nil, cfg)
+		if got := env[ldLibraryPathEnv]; got != lib64Dir {
+			t.Errorf("LD_LIBRARY_PATH = %q, want %q", got, lib64Dir)
+		}
+		if ldconfigCalled {
+			t.Errorf("expected ldconfig not to be called when lock acquisition fails")
+		}
+	})
+
+	t.Run("failed ldconfig cleans up conf and allows retry", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		shouldFail := true
+		refreshAttempts := 0
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 0 {
+					refreshAttempts++
+					if shouldFail {
+						return []byte("transient error"), errors.New("exit status 1")
+					}
+				}
+				return nil, nil
+			},
+		}
+
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
+		if _, err := os.Stat(confPath); !os.IsNotExist(err) {
+			t.Errorf("expected newly created conf file to be removed after ldconfig failure, stat err = %v", err)
+		}
+
+		shouldFail = false
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if refreshAttempts != 2 {
+			t.Errorf("expected retry attempt after earlier ldconfig failure, got %d attempts", refreshAttempts)
+		}
+		if _, err := os.Stat(confPath); err != nil {
+			t.Errorf("expected conf file to exist after successful retry: %v", err)
+		}
+	})
+
+	t.Run("pre-baked conf with stale cache still refreshes ldconfig", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-bake zz-beam-nvidia.conf with matching content, simulating image build time.
+		if err := os.WriteFile(filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf"), []byte(lib64Dir+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		refreshCalls := 0
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					// Simulate stale cache that does not yet contain libcuda.so.1.
+					return []byte("libc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"), nil
+				}
+				refreshCalls++
+				return nil, nil
+			},
+		}
+
+		updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+		if refreshCalls != 1 {
+			t.Errorf("expected ldconfig refresh for pre-baked conf with stale cache, got %d calls", refreshCalls)
+		}
+	})
+
+	t.Run("concurrent updates are serialized and refresh once", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cachedLibPath := filepath.Join(lib64Dir, cudaDriverLib)
+		if err := os.WriteFile(cachedLibPath, []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var inFlight atomic.Int32
+		var maxConcurrent atomic.Int32
+		var refreshCalls atomic.Int32
+
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					if refreshCalls.Load() > 0 {
+						return []byte("\t" + cudaDriverLib + " (libc6,x86-64) => " + cachedLibPath + "\n"), nil
+					}
+					return nil, nil
+				}
+				cur := inFlight.Add(1)
+				for {
+					prev := maxConcurrent.Load()
+					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+				refreshCalls.Add(1)
+				inFlight.Add(-1)
+				return nil, nil
+			},
+		}
+
+		const workers = 4
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir})
+			}()
+		}
+		wg.Wait()
+
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Errorf("expected serialized ldconfig execution (max concurrency 1), got %d", got)
+		}
+		if got := refreshCalls.Load(); got != 1 {
+			t.Errorf("expected exactly 1 ldconfig refresh across %d concurrent callers, got %d", workers, got)
 		}
 	})
 }

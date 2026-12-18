@@ -72,7 +72,7 @@ func defaultGPUEnvConfig() gpuEnvConfig {
 		},
 		ldSoConfDir:      "/etc/ld.so.conf.d",
 		ldSoConfFilename: "zz-beam-nvidia.conf",
-		ldconfigLockPath: filepath.Join(os.TempDir(), "beam-gpu-ldconfig.lock"),
+		ldconfigLockPath: "/etc/ld.so.conf.d/.beam-nvidia.lock",
 		getenv:           os.Getenv,
 		setenv:           os.Setenv,
 		runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
@@ -203,19 +203,47 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 
 	confPath := filepath.Join(cfg.ldSoConfDir, cfg.ldSoConfFilename)
 	content := []byte(strings.Join(libDirs, "\n") + "\n")
-	if existing, err := os.ReadFile(confPath); err == nil && bytes.Equal(existing, content) {
-		return
+	existing, readErr := os.ReadFile(confPath)
+	hadExisting := readErr == nil
+	confMatches := hadExisting && bytes.Equal(existing, content)
+	if confMatches {
+		// If libcuda.so.1 is present in libDirs, verify it is already indexed in
+		// /etc/ld.so.cache (handling pre-baked conf files or stale caches).
+		if !dirsContainFile(libDirs, cudaDriverLib) {
+			return
+		}
+		if output, err := cfg.runLdconfig(ctx, "-p"); err == nil && ldconfigOutputHasLibrary(string(output), cudaDriverLib) {
+			return
+		}
 	}
 
-	if err := writeFileAtomically(cfg.ldSoConfDir, confPath, content, 0644); err != nil {
-		logPrintf(ctx, logger, "Skipping ldconfig update (unable to write %s): %v", confPath, err)
-		return
+	if !confMatches {
+		if err := writeFileAtomically(cfg.ldSoConfDir, confPath, content, 0644); err != nil {
+			logPrintf(ctx, logger, "Skipping ldconfig update (unable to write %s): %v", confPath, err)
+			return
+		}
 	}
 	if output, err := cfg.runLdconfig(ctx); err != nil {
 		logPrintf(ctx, logger, "Skipping ldconfig cache refresh (ldconfig failed: %v, output: %s)", err, strings.TrimSpace(string(output)))
+		if !confMatches {
+			if hadExisting {
+				_ = writeFileAtomically(cfg.ldSoConfDir, confPath, existing, 0644)
+			} else {
+				_ = os.Remove(confPath)
+			}
+		}
 		return
 	}
 	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)
+}
+
+func dirsContainFile(dirs []string, filename string) bool {
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(dir, filename)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func writeFileAtomically(dir, destPath string, content []byte, perm os.FileMode) error {
