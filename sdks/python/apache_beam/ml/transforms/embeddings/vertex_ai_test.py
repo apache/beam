@@ -97,5 +97,46 @@ class VertexAIHandlerClientConfigTest(unittest.TestCase):
     self.assertIs(client, mock_model_cls.from_pretrained.return_value)
 
 
+class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
+  @parameterized.expand([
+      (
+          'text',
+          lambda **kw: vertex_ai.VertexAITextEmbeddings(
+              model_name='text-embedding-004', columns=['text'], **kw),
+      ),
+      (
+          'image',
+          lambda **kw: vertex_ai.VertexAIImageEmbeddings(
+              model_name='multimodalembedding@001', columns=['image'], dimension
+              =128, **kw),
+      ),
+      (
+          'multimodal',
+          lambda **kw: vertex_ai.VertexAIMultiModalEmbeddings(
+              model_name='multimodalembedding@001', text_column='text',
+              dimension=128, **kw),
+      ),
+  ])
+  def test_embeddings_manager_options_do_not_break_model_handler(
+      self, _name, make_config):
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
+      config = make_config(
+          min_batch_size=1,
+          max_batch_size=3,
+          large_model=False,
+          load_model_args={'device': 'cpu'},
+          inference_args={'auto_truncate': True},
+          num_retries=2)
+      handler = config.get_model_handler()
+      ptransform = config.get_ptransform_for_processing()
+
+    self.assertEqual(handler.num_retries, 2)
+    self.assertEqual(
+        ptransform._model_handler.batch_elements_kwargs(), {
+            'min_batch_size': 1, 'max_batch_size': 3
+        })
+    self.assertEqual(ptransform._inference_args, {'auto_truncate': True})
+
+
 if __name__ == '__main__':
   unittest.main()
