@@ -247,6 +247,9 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 	if !isLibDirsIndexedInLdconfig(ctx, cfg, libDirs) {
 		logPrintf(ctx, logger, "Skipping ldconfig cache refresh (ldconfig -p did not index %v)", libDirs)
 		rollbackConf()
+		if !confMatches {
+			_, _ = cfg.runLdconfig(ctx)
+		}
 		return false
 	}
 	logPrintf(ctx, logger, "Updated ldconfig cache with GPU driver library paths %v", libDirs)

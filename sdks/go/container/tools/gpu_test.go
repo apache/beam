@@ -768,6 +768,64 @@ func TestConfigureGPUEnvironment_LdconfigEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("zero-exit ldconfig not indexing libDirs restores prior conf and resyncs cache", func(t *testing.T) {
+		tmp := t.TempDir()
+		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
+		ldSoConfDir := filepath.Join(tmp, "ld.so.conf.d")
+		for _, d := range []string{lib64Dir, ldSoConfDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lib64Dir, cudaDriverLib), []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		confPath := filepath.Join(ldSoConfDir, "zz-beam-nvidia.conf")
+		priorContent := "/previous/nvidia/lib64\n"
+		if err := os.WriteFile(confPath, []byte(priorContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var confAtEachRefresh []string
+		cfg := gpuEnvConfig{
+			driverLibDirs:    []string{lib64Dir},
+			ldSoConfDir:      ldSoConfDir,
+			ldSoConfFilename: "zz-beam-nvidia.conf",
+			ldconfigLockPath: filepath.Join(ldSoConfDir, ".beam-nvidia.lock"),
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "-p" {
+					return []byte("libc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"), nil
+				}
+				data, err := os.ReadFile(confPath)
+				if err != nil {
+					t.Errorf("failed to read confPath during ldconfig: %v", err)
+				}
+				confAtEachRefresh = append(confAtEachRefresh, string(data))
+				return nil, nil
+			},
+		}
+
+		if ok := updateLdconfigCache(ctx, nil, cfg, []string{lib64Dir}); ok {
+			t.Errorf("expected updateLdconfigCache to return false when ldconfig -p omits libDirs")
+		}
+		if len(confAtEachRefresh) != 2 {
+			t.Fatalf("expected 2 ldconfig calls (initial refresh + rollback resync), got %d", len(confAtEachRefresh))
+		}
+		if confAtEachRefresh[0] != lib64Dir+"\n" {
+			t.Errorf("first ldconfig saw conf %q, want %q", confAtEachRefresh[0], lib64Dir+"\n")
+		}
+		if confAtEachRefresh[1] != priorContent {
+			t.Errorf("rollback resync ldconfig saw conf %q, want restored %q", confAtEachRefresh[1], priorContent)
+		}
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatalf("expected prior conf file to be preserved: %v", err)
+		}
+		if string(got) != priorContent {
+			t.Errorf("final conf content = %q, want %q", string(got), priorContent)
+		}
+	})
+
 	t.Run("pre-baked conf still refreshes when ldconfig only has libcuda from another dir", func(t *testing.T) {
 		tmp := t.TempDir()
 		lib64Dir := filepath.Join(tmp, "nvidia", "lib64")
