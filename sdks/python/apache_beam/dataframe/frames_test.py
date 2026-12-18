@@ -2033,6 +2033,29 @@ class GroupByTest(_AbstractFrameTest):
                       index=index)
 
     self._run_test(lambda df: df.groupby(['second', 'A']).sum(), df)
+    self._run_test(lambda df: df.groupby(['second', 'A'])['A'].count(), df)
+    self._run_test(
+        lambda df: df.groupby(['second', 'A'])['A'].transform(np.sum), df)
+    self._run_error_test(
+        lambda df: df.groupby(['second', 'A'])['second'].count(), df)
+
+  def test_groupby_overlapping_index_and_column_labels(self):
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([None]).median(), df)
+    self._run_test(lambda df: df.groupby([None, 'val']).median(), df)
+    ambiguous = df.rename(columns={None: 'key'}).rename_axis('key')
+    self._run_error_test(lambda df: df.groupby('key').median(), ambiguous)
+
+  def test_groupby_integer_column_transform(self):
+    df = pd.DataFrame({0: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([0])[0].transform(np.sum), df)
+
+    def transform_after_index_grouping(df):
+      by_index = df.groupby(level=0).transform(lambda x: x)
+      return by_index.groupby([0])[0].transform(np.sum)
+
+    self._run_test(transform_after_index_grouping, df)
+    self._run_test(lambda df: df.groupby([0])[0].apply(lambda s: s.sum()), df)
 
   @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
   def test_groupby_project_series(self, agg_type):
@@ -2179,6 +2202,8 @@ class GroupByTest(_AbstractFrameTest):
     })
 
     self._run_test(lambda df: df.groupby('group').group.count(), df)
+    self._run_test(
+        lambda df: df.groupby('group')['group'].agg(lambda s: s.min()), df)
     self._run_test(lambda df: df.groupby(['group', 'bar'])['bar'].median(), df)
     self._run_test(
         lambda df: df.groupby([0])[0].count(), df.rename(columns={'group': 0}))
