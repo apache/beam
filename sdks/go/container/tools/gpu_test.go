@@ -873,6 +873,19 @@ func TestConfigureGPUEnvironment_WarnsWhenGPUAttachedButLibcudaMissing(t *testin
 			},
 		},
 		{
+			name: "directory named libcuda.so.1 in LD_LIBRARY_PATH",
+			setup: func(t *testing.T) string {
+				dirWithSubdir := filepath.Join(t.TempDir(), "nvidia-lib64")
+				if err := os.MkdirAll(filepath.Join(dirWithSubdir, cudaDriverLib), 0755); err != nil {
+					t.Fatal(err)
+				}
+				return dirWithSubdir
+			},
+			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {
+				return nil, errors.New("ldconfig not found")
+			},
+		},
+		{
 			name:   "substring SONAME collision in ldconfig -p",
 			ldPath: "",
 			runLdconfig: func(ctx context.Context, args ...string) ([]byte, error) {

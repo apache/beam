@@ -93,7 +93,7 @@ func findLdconfigPath(lookPath func(string) (string, error), fallbackPaths []str
 		}
 	}
 	for _, p := range fallbackPaths {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		if nonDirExists(p) {
 			return p, nil
 		}
 	}
@@ -248,7 +248,7 @@ func updateLdconfigCache(ctx context.Context, logger *Logger, cfg gpuEnvConfig, 
 
 func dirsContainFile(dirs []string, filename string) bool {
 	for _, dir := range dirs {
-		if _, err := os.Stat(filepath.Join(dir, filename)); err == nil {
+		if nonDirExists(filepath.Join(dir, filename)) {
 			return true
 		}
 	}
@@ -302,12 +302,12 @@ func isCudaDriverResolvable(ctx context.Context, cfg gpuEnvConfig, ldLibraryPath
 		if dir == "" {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(dir, cudaDriverLib)); err == nil {
+		if nonDirExists(filepath.Join(dir, cudaDriverLib)) {
 			return true
 		}
 	}
 	for _, dir := range cfg.systemLibDirs {
-		if _, err := os.Stat(filepath.Join(dir, cudaDriverLib)); err == nil {
+		if nonDirExists(filepath.Join(dir, cudaDriverLib)) {
 			return true
 		}
 	}
@@ -340,7 +340,7 @@ func ldconfigOutputHasLibraryInDirs(output, libName string, dirs []string) bool 
 				continue
 			}
 		}
-		if _, err := os.Stat(target); err == nil {
+		if nonDirExists(target) {
 			return true
 		}
 	}
@@ -360,11 +360,16 @@ func ldconfigOutputHasDirEntry(output string, dirs []string) bool {
 		if _, ok := allowedDirs[filepath.Clean(filepath.Dir(target))]; !ok {
 			continue
 		}
-		if _, err := os.Stat(target); err == nil {
+		if nonDirExists(target) {
 			return true
 		}
 	}
 	return false
+}
+
+func nonDirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func parseLdconfigTarget(trimmedLine string) string {
