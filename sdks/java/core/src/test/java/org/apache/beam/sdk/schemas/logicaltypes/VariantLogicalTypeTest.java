@@ -95,10 +95,21 @@ public class VariantLogicalTypeTest {
             .addNullableField("value", FieldType.BYTES)
             .build();
     Row nullMetadata = Row.withSchema(nullableBase).addValues(null, new byte[] {0x00}).build();
-    assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullMetadata));
+    IllegalArgumentException metadataErr =
+        assertThrows(
+            IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullMetadata));
+    assertTrue(metadataErr.getMessage(), metadataErr.getMessage().endsWith("null: metadata"));
+
     Row nullValue =
         Row.withSchema(nullableBase).addValues(new byte[] {0x01, 0x00, 0x00}, null).build();
-    assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullValue));
+    IllegalArgumentException valueErr =
+        assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(nullValue));
+    assertTrue(valueErr.getMessage(), valueErr.getMessage().endsWith("null: value"));
+
+    Row bothNull = Row.withSchema(nullableBase).addValues(null, null).build();
+    IllegalArgumentException bothErr =
+        assertThrows(IllegalArgumentException.class, () -> SqlTypes.VARIANT.toInputType(bothNull));
+    assertTrue(bothErr.getMessage(), bothErr.getMessage().endsWith("null: metadata and value"));
   }
 
   @Test

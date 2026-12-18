@@ -85,25 +85,17 @@ public class VariantLogicalType implements Schema.LogicalType<Variant, Row> {
     return Row.attachValues(BASE_SCHEMA, input.metadata(), input.value());
   }
 
-  /**
-   * Reads the fields by position when the row has the canonical {@code (metadata, value)} layout,
-   * and by name otherwise, so a row whose schema lists the fields in another order is still read
-   * correctly.
-   */
   @Override
-  @SuppressWarnings("ReferenceEquality")
   public Variant toInputType(Row base) {
-    Schema baseSchema = base.getSchema();
-    boolean positional =
-        baseSchema == BASE_SCHEMA
-            || (baseSchema.getFieldCount() == 2
-                && METADATA_FIELD.equals(baseSchema.getField(0).getName())
-                && VALUE_FIELD.equals(baseSchema.getField(1).getName()));
-    byte[] metadata = positional ? base.getBytes(0) : base.getBytes(METADATA_FIELD);
-    byte[] value = positional ? base.getBytes(1) : base.getBytes(VALUE_FIELD);
+    byte[] metadata = base.getBytes(METADATA_FIELD);
+    byte[] value = base.getBytes(VALUE_FIELD);
     if (metadata == null || value == null) {
+      String missing =
+          metadata == null && value == null
+              ? "metadata and value"
+              : (metadata == null ? "metadata" : "value");
       throw new IllegalArgumentException(
-          "Variant representation row must have non-null metadata and value, got " + base);
+          "Variant representation row must have non-null metadata and value; null: " + missing);
     }
     return Variant.of(metadata, value);
   }
