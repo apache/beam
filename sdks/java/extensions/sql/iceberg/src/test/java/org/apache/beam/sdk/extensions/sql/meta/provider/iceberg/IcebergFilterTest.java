@@ -240,7 +240,50 @@ public class IcebergFilterTest {
     IcebergTable.putFilter(readConfig, nullableSchema, complementedFilter);
     Expression complementedExpr =
         FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
-    assertThat(complementedExpr, notNullValue());
+    assertThat(
+        complementedExpr.toString().toLowerCase(), containsString("not_null(ref(name=\"name\"))"));
+    assertThat(
+        complementedExpr.toString().toLowerCase(),
+        containsString("ref(name=\"name\") not in (\"a\", \"b\")"));
+
+    // 2b. Empty-range Sarg with nullAs == TRUE unparses to invalid "IS NULL OR IN ()" ->
+    // unsupported.
+    RexNode nullOnlyCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(RexUnknownAs.TRUE, ImmutableRangeSet.<NlsString>of()), nullableChar));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(nullOnlyCall)).getNotSupported().isEmpty());
+
+    // 2c. Complemented point-set Sarg with nullAs == TRUE (name NOT IN ('a', 'b') OR name IS NULL).
+    Sarg<NlsString> complementedWithNull =
+        Sarg.of(
+            RexUnknownAs.TRUE,
+            ImmutableRangeSet.<NlsString>builder()
+                .add(Range.singleton(valA))
+                .add(Range.singleton(valB))
+                .build()
+                .complement());
+    RexNode complementedWithNullCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            nameRef,
+            rexBuilder.makeSearchArgumentLiteral(complementedWithNull, nullableChar));
+    IcebergFilter complementedWithNullFilter =
+        new IcebergFilter(Collections.singletonList(complementedWithNullCall));
+    assertTrue(complementedWithNullFilter.getNotSupported().isEmpty());
+    readConfig.clear();
+    IcebergTable.putFilter(readConfig, nullableSchema, complementedWithNullFilter);
+    Expression complementedWithNullExpr =
+        FilterUtils.convert((String) readConfig.get("filter"), icebergSchema);
+    assertThat(
+        complementedWithNullExpr.toString().toLowerCase(),
+        containsString("is_null(ref(name=\"name\"))"));
+    assertThat(
+        complementedWithNullExpr.toString().toLowerCase(),
+        containsString("ref(name=\"name\") not in (\"a\", \"b\")"));
 
     // 3. Degenerate empty-range and all-range Sargs with nullAs == UNKNOWN -> unsupported.
     RexNode emptyUnknown =
@@ -306,6 +349,17 @@ public class IcebergFilterTest {
             rexBuilder.makeSearchArgumentLiteral(boolPoints, nullableBool));
     assertFalse(
         new IcebergFilter(Collections.singletonList(nonRefTarget)).getNotSupported().isEmpty());
+
+    // 7. SEARCH nested inside a non-logical operator (e.g. IS_NULL(SEARCH(...)) or comparison) ->
+    // unsupported.
+    RexNode isNullOfSearch = rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, pointsWithNullCall);
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(isNullOfSearch)).getNotSupported().isEmpty());
+    RexNode cmpOfSearch =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.GREATER_THAN, pointsWithNullCall, rexBuilder.makeLiteral(false));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(cmpOfSearch)).getNotSupported().isEmpty());
   }
 
   private static Table getTable(String name, PushDownOptions options) {

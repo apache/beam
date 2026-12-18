@@ -125,20 +125,25 @@ public class IcebergFilter implements BeamSqlTableFilter {
    *     references used by the expression.
    */
   private Pair<Boolean, Integer> isSupported(RexNode node) {
+    return isSupported(node, true);
+  }
+
+  private Pair<Boolean, Integer> isSupported(RexNode node, boolean allowSearch) {
     int numberOfInputRefs = 0;
     boolean isSupported = true;
 
     if (node instanceof RexCall) {
       RexCall compositeNode = (RexCall) node;
       if (node.getKind() == SqlKind.SEARCH) {
-        return isSupportedSearch(compositeNode);
+        return allowSearch ? isSupportedSearch(compositeNode) : Pair.of(false, 0);
       } else if (!SUPPORTED_OPS.contains(node.getKind())) {
         isSupported = false;
       } else {
+        boolean isLogical = node.getKind().belongsTo(ImmutableSet.of(AND, OR));
         for (RexNode operand : compositeNode.getOperands()) {
           // All operands must be supported for a parent node to be supported.
-          Pair<Boolean, Integer> childSupported = isSupported(operand);
-          if (!node.getKind().belongsTo(ImmutableSet.of(AND, OR))) {
+          Pair<Boolean, Integer> childSupported = isSupported(operand, isLogical);
+          if (!isLogical) {
             numberOfInputRefs += childSupported.getRight();
           }
           // Predicate functions with multiple columns are unsupported.
@@ -175,11 +180,10 @@ public class IcebergFilter implements BeamSqlTableFilter {
     Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);
     boolean sargSupported =
         sarg != null
-            && !sarg.isAll()
-            && !sarg.isNone()
             && sarg.nullAs != RexUnknownAs.FALSE
-            && ((sarg.isPoints() && (!sarg.rangeSet.isEmpty() || sarg.nullAs == RexUnknownAs.TRUE))
-                || (sarg.isComplementedPoints() && !sarg.rangeSet.complement().isEmpty()));
+            && !sarg.rangeSet.isEmpty()
+            && (sarg.isPoints()
+                || (!sarg.rangeSet.complement().isEmpty() && sarg.isComplementedPoints()));
     return Pair.of(sargSupported, 1);
   }
 }
