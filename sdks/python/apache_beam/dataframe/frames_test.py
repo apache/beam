@@ -2072,6 +2072,29 @@ class GroupByTest(_AbstractFrameTest):
         self._run_test(
             lambda df: df.groupby('key').transform(lambda x: x + 1), df)
 
+  def test_repeated_index_grouping_apply(self):
+    df = pd.DataFrame({'v': [10, 20, 30]},
+                      index=pd.Index(['ab', 'ab', 'cd'], name='grp'))
+    self._run_test(
+        lambda d: d.groupby(['grp', 'grp']).apply(lambda group: group.v.sum()),
+        df)
+    self._run_test(
+        lambda d: d.groupby(['grp', 'grp']).apply(
+            lambda group: group[group.v > 10]),
+        df)
+
+  def test_groupby_duplicate_index_level_names(self):
+    index = pd.MultiIndex.from_arrays([[1, 1, 2], [3, 4, 5]], names=['a', 'a'])
+    df = pd.DataFrame({'v': [10, 20, 30]}, index=index)
+    self._run_test(lambda d: d.groupby(['a', 'a']).sum(), df)
+
+  def test_filter_unnamed_and_repeated_keys(self):
+    df = pd.DataFrame({None: [1, 1, 2], 'val': [10, 10, 40]})
+    for keys in ([None], ['val', 'val']):
+      with self.subTest(keys=keys):
+        self._run_test(
+            lambda d: d.groupby(keys).filter(lambda g: len(g) > 1), df)
+
   def test_groupby_integer_column_transform(self):
     df = pd.DataFrame({0: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
     self._run_test(lambda df: df.groupby([0])[0].transform(np.sum), df)

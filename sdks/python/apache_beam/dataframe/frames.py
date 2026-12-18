@@ -387,6 +387,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
               preserves_partition_by=partitionings.Arbitrary()),
           group_keys=group_keys)
 
+    grouping_labels = None
     if level is None and by is None:
       raise TypeError("You have to supply one of 'by' and 'level'")
 
@@ -514,6 +515,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         by = [by]
       # Find the columns that we need to move into the index so we can group by
       # them
+      grouping_labels = by
       column_names = self._expr.proxy().columns
       index_names = self._expr.proxy().index.names
       # pandas treats an unnamed level as distinct from a column named None.
@@ -534,15 +536,16 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         else:
           raise KeyError(label)
 
-      if not grouping_columns and by == list(index_names):
+      if by == list(index_names) and len(grouping_indexes) == len(index_names):
         to_group = self._expr
       elif grouping_indexes:
         # Build exactly the requested shuffle key, including its order and
         # repeated keys. Other index levels may be unnamed or share a name.
         def set_grouping_index(df):
+          positional = df.index.set_names([None] * df.index.nlevels)
           keys = [
-              df[key]
-              if key in grouping_columns else df.index.get_level_values(key)
+              df[key] if key in grouping_columns else
+              positional.get_level_values(index_names.index(key)).rename(key)
               for key in by
           ]
           return df.set_index(keys, drop=False)
@@ -586,6 +589,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         to_group,
         to_group_with_index,
         grouping_columns=grouping_columns,
+        grouping_labels=grouping_labels,
         grouping_indexes=grouping_indexes,
         group_keys=group_keys)
 
@@ -4354,11 +4358,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
                grouping_columns,
                grouping_indexes,
                group_keys,
-               projection=lib.no_default):
-    """This object represents the result of::
-
-        ungrouped.groupby(level=[grouping_indexes + grouping_columns],
-                          **kwargs)[projection]
+               projection=lib.no_default, grouping_labels=None):
+    """Deferred grouping by index levels or columns, with optional projection.
 
     :param expr: An expression to compute a pandas GroupBy object. Convenient
         for unliftable aggregations.
@@ -4381,6 +4382,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     self._grouping_columns = grouping_columns
     self._grouping_indexes = grouping_indexes
     self._group_keys = group_keys
+    self._grouping_labels = grouping_labels
     self._kwargs = kwargs
 
     if (self._kwargs.get('dropna', True) is False and
@@ -4403,7 +4405,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         self._grouping_columns,
         self._grouping_indexes,
         self._group_keys,
-        projection=name)
+        projection=name, grouping_labels=self._grouping_labels)
 
   def __getitem__(self, name):
     return DeferredGroupBy(
@@ -4418,7 +4420,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         self._grouping_columns,
         self._grouping_indexes,
         self._group_keys,
-        projection=name)
+        projection=name, grouping_labels=self._grouping_labels)
 
   @frame_base.with_docs_from(DataFrameGroupBy)
   def agg(self, fn=None, *args, **kwargs):
@@ -4436,13 +4438,19 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     group_keys = self._group_keys
     if not self._grouping_columns:
       levels = self._grouping_indexes
-      return (self._ungrouped_with_index.proxy(), levels,
+      original = self._ungrouped_with_index.proxy()
+      by = self._grouping_labels
+      if by is not None:
+        positions = [original.index.names.index(name) for name in levels]
+        return (original, positions,
+                lambda df: df.groupby(by, group_keys=group_keys))
+      return (original, levels,
               lambda df: df.groupby(level=levels, group_keys=group_keys))
 
     # append_grouping_keys places the original index before the column keys.
     original = self._ungrouped_with_index.args()[0].proxy()
     names = list(original.index.names)
-    by = list(self._ungrouped.proxy().index.names)
+    by = self._grouping_labels
     appended = list(range(len(names), len(names) + len(self._grouping_columns)))
     levels = [names.index(name) for name in self._grouping_indexes] + appended
 
@@ -4475,7 +4483,6 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     a duplicate index, whereas pandas would have dropped it."""
 
     project = _maybe_project_func(self._projection)
-    grouping_indexes = self._grouping_indexes
     parent_frame, levels, group_partition = self._partition_grouping()
 
     # Unfortunately pandas does not execute func to determine the right proxy.
@@ -4554,8 +4561,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
                           index=index_to_arrays(self._ungrouped.proxy().index) +
                                 index_to_arrays(result[:0].index))
     else:
-      # The user fn returns some non-pandas type. The expected result is a
-      # Series where each element is the result of one user fn call.
+      # A scalar per group produces a Series indexed by the grouping keys.
       dtype = pd.Series([result]).dtype
       name = fn_input.name if isinstance(fn_input, pd.Series) else None
       proxy = pd.Series(
@@ -4571,7 +4577,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             [self._ungrouped_with_index],
             proxy=proxy,
             requires_partition_by=partitionings.Index(levels),
-            preserves_partition_by=partitionings.Index(grouping_indexes)))
+            preserves_partition_by=partitionings.Singleton()))
 
 
   @frame_base.with_docs_from(DataFrameGroupBy)
@@ -4598,8 +4604,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       proxy = result[:0]
 
     else:
-      # The user fn returns some non-pandas type. The expected result is a
-      # Series where each element is the result of one user fn call.
+      # Broadcast a scalar result with the same frame type as the input.
       dtype = pd.Series([result]).dtype
       if isinstance(fn_input, pd.Series):
         proxy = pd.Series([], dtype=dtype, name=fn_input.name)
@@ -4632,17 +4637,16 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if func is None or not callable(func):
       raise TypeError("func must be specified and it must be callable")
 
-    def apply_fn(df):
-      if func(df):
-        return df
-      elif not dropna:
-        result = df.copy()
-        result.iloc[:, :] = np.nan
-        return result
-      else:
-        return df.iloc[:0]
-
-    return self.apply(apply_fn).droplevel(self._grouping_columns)
+    original, levels, group_partition = self._partition_grouping()
+    project = _maybe_project_func(self._projection)
+    return frame_base.DeferredFrame.wrap(
+        expressions.ComputedExpression(
+            'groupby_filter',
+            lambda df: project(group_partition(df)).filter(func, dropna=dropna),
+            [self._ungrouped_with_index],
+            proxy=project(original),
+            requires_partition_by=partitionings.Index(levels),
+            preserves_partition_by=partitionings.Singleton()))
 
   @property  # type: ignore
   @frame_base.with_docs_from(DataFrameGroupBy)
