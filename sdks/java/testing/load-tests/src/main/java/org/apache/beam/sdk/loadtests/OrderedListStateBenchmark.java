@@ -167,6 +167,14 @@ public class OrderedListStateBenchmark {
 
     void setFarWindowWidthMs(Long farWindowWidthMs);
 
+    @Description(
+        "Optional flanking gap width in milliseconds on each side of the cached island for"
+            + " MULTI_RANGE_CACHE_GAP (<= 0 defaults to farWindowWidthMs / 2).")
+    @Default.Long(0L)
+    Long getGapMarginMs();
+
+    void setGapMarginMs(Long gapMarginMs);
+
     @Description("State retention horizon in milliseconds before GC clearRange pruning.")
     @Default.Long(90_000L)
     Long getRetentionMs();
@@ -286,6 +294,7 @@ public class OrderedListStateBenchmark {
                         options.getJitterMs(),
                         options.getFarLookbackMs(),
                         options.getFarWindowWidthMs(),
+                        options.getGapMarginMs(),
                         options.getRetentionMs(),
                         options.getGcIntervalMs())));
         break;
@@ -1010,6 +1019,7 @@ public class OrderedListStateBenchmark {
     private final long jitterMs;
     private final long islandLookbackMs;
     private final long islandWidthMs;
+    private final long gapMarginMs;
     private final long retentionMs;
     private final long gcIntervalMs;
     private final BenchmarkMetrics metrics = new BenchmarkMetrics();
@@ -1048,20 +1058,34 @@ public class OrderedListStateBenchmark {
         long islandWidthMs,
         long retentionMs,
         long gcIntervalMs) {
+      this(jitterMs, islandLookbackMs, islandWidthMs, 0L, retentionMs, gcIntervalMs);
+    }
+
+    MultiRangeCacheGapDoFn(
+        long jitterMs,
+        long islandLookbackMs,
+        long islandWidthMs,
+        long gapMarginMs,
+        long retentionMs,
+        long gcIntervalMs) {
       checkArgument(islandWidthMs >= 1L, "farWindowWidthMs must be >= 1, got %s", islandWidthMs);
+      checkArgument(gapMarginMs >= 0L, "gapMarginMs must be >= 0, got %s", gapMarginMs);
+      long resolvedMarginMs = gapMarginMs > 0L ? gapMarginMs : Math.max(1L, islandWidthMs / 2L);
       checkArgument(
           islandLookbackMs > islandWidthMs,
           "farLookbackMs (%s) must be > farWindowWidthMs (%s)",
           islandLookbackMs,
           islandWidthMs);
       checkArgument(
-          retentionMs >= islandLookbackMs + islandWidthMs,
-          "retentionMs (%s) must be >= farLookbackMs + farWindowWidthMs",
-          retentionMs);
+          retentionMs >= islandLookbackMs + resolvedMarginMs,
+          "retentionMs (%s) must be >= farLookbackMs + gapMarginMs (%s)",
+          retentionMs,
+          islandLookbackMs + resolvedMarginMs);
       checkArgument(gcIntervalMs >= 10L, "gcIntervalMs must be >= 10, got %s", gcIntervalMs);
       this.jitterMs = jitterMs;
       this.islandLookbackMs = islandLookbackMs;
       this.islandWidthMs = islandWidthMs;
+      this.gapMarginMs = resolvedMarginMs;
       this.retentionMs = retentionMs;
       this.gcIntervalMs = gcIntervalMs;
     }
@@ -1098,9 +1122,8 @@ public class OrderedListStateBenchmark {
 
         Instant islandStart = eventTs.minus(Duration.millis(slotLookbackMs));
         Instant islandLimit = islandStart.plus(Duration.millis(islandWidthMs));
-        long marginMs = Math.max(1L, islandWidthMs / 2L);
-        Instant wideStart = islandStart.minus(Duration.millis(marginMs));
-        Instant wideLimit = islandLimit.plus(Duration.millis(marginMs));
+        Instant wideStart = islandStart.minus(Duration.millis(gapMarginMs));
+        Instant wideLimit = islandLimit.plus(Duration.millis(gapMarginMs));
 
         long t0 = System.nanoTime();
         ScanResult islandScan =
