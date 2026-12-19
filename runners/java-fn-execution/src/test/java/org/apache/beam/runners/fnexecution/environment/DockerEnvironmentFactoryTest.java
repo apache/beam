@@ -22,17 +22,23 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableList;
+import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import org.apache.beam.model.fnexecution.v1.BeamFnDataGrpc;
 import org.apache.beam.model.pipeline.v1.Endpoints.ApiServiceDescriptor;
 import org.apache.beam.model.pipeline.v1.RunnerApi.Environment;
+import org.apache.beam.runners.fnexecution.ServerFactoryTest;
 import org.apache.beam.runners.fnexecution.artifact.ArtifactRetrievalService;
 import org.apache.beam.runners.fnexecution.control.ControlClientPool;
 import org.apache.beam.runners.fnexecution.control.FnApiControlClientPoolService;
@@ -44,6 +50,7 @@ import org.apache.beam.sdk.options.ManualDockerEnvironmentOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.RemoteEnvironmentOptions;
 import org.apache.beam.sdk.util.construction.Environments;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -148,6 +155,23 @@ public class DockerEnvironmentFactoryTest {
   }
 
   public static class NonParameterizedTest extends DockerEnvironmentFactoryTest {
+    /** Regression guard: Docker-for-Mac containers reach the host over a non-loopback address. */
+    @Test
+    public void dockerOnMacServerListensOnAllInterfaces() throws Exception {
+      InetAddress nonLoopbackAddress = ServerFactoryTest.nonLoopbackLocalAddress();
+      assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+      Server server =
+          DockerEnvironmentFactory.DockerOnMac.getServerFactory()
+              .allocateAddressAndCreate(
+                  ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
+                  ApiServiceDescriptor.newBuilder());
+      try {
+        assertTrue(ServerFactoryTest.acceptsConnections(nonLoopbackAddress, server.getPort()));
+      } finally {
+        server.shutdownNow();
+      }
+    }
+
     @Test
     public void createsCorrectEnvironment() throws Exception {
       when(docker.runImage(Mockito.eq(IMAGE_NAME), Mockito.any(), Mockito.any()))

@@ -23,12 +23,12 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.base.Strings;
 import com.google.protobuf.ByteString;
 import java.net.URI;
 import org.apache.beam.testinfra.mockapis.echo.v1.Echo.EchoRequest;
 import org.apache.beam.testinfra.mockapis.echo.v1.Echo.EchoResponse;
 import org.apache.beam.testinfra.mockapis.echo.v1.EchoServiceGrpc;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.junit.AfterClass;

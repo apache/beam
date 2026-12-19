@@ -174,6 +174,8 @@ dataframe_dependency = [
 
 milvus_dependency = ['pymilvus>=2.5.10,<3.0.0']
 qdrant_dependency = ['qdrant-client>=1.15.0']
+# 1.2.8 added num_retries_429 to Vespa.feed_iterable.
+vespa_dependency = ['pyvespa>=1.2.8,<2']
 # NOTE: When updating these bounds, also update the bounds in
 # apache_beam/ml/inference/xgboost_tests_requirements.txt, which is used by the
 # XGBoost RunInference integration tests, and the py311-xgboost-* environments
@@ -196,7 +198,7 @@ ml_base_core = [
     'pyod>=0.7.6',  # 0.7.5 crashes setuptools
     # Keep in line with the tensorflow extra and the py*-tensorflow-*
     # environments in tox.ini.
-    'tensorflow>=2.16.0,<2.22',
+    'tensorflow>=2.16.0,<2.23',
     # tensorflow transitive dep, lower versions not compatible with Python3.10+
     'absl-py>=0.12.0',
     # tensorflow-hub<0.16 imports tf.compat.v1.estimator, which was removed in
@@ -576,7 +578,7 @@ if __name__ == '__main__':
               'google-cloud-videointelligence>=2.0,<3',
               'google-cloud-vision>=2,<4',
               'google-cloud-recommendations-ai>=0.1.0,<0.11.0',
-              'google-cloud-aiplatform>=1.26.0, < 2.0',
+              'google-cloud-aiplatform>=1.26.0, < 3.0',
               'cloud-sql-python-connector>=1.18.2,<2.0.0',
               'python-tds>=1.16.1',
               'pg8000>=1.31.5',
@@ -634,13 +636,16 @@ if __name__ == '__main__':
               # which tensorflow-transform 1.21 requires.
               'tf2onnx>=1.17.0,<1.18',
           ] + ml_base_core,
-          'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency,
+          'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency +
+          vespa_dependency,
           'p312_ml_test': [
               'typesafe-sdk>=0.7.1,<0.8',
-          ] + ml_base + xgboost_dependency + qdrant_dependency,
+          ] + ml_base + xgboost_dependency + qdrant_dependency +
+          vespa_dependency,
           # maintainer: milvus tests only run with this extension. Make sure it
           # is covered by docker-in-docker test when changing py version
-          'p313_ml_test': ml_base_core + milvus_dependency + qdrant_dependency,
+          'p313_ml_test': ml_base_core + milvus_dependency + qdrant_dependency +
+          vespa_dependency,
           'aws': ['boto3>=1.9,<2'],
           'azure': [
               'azure-storage-blob>=12.3.2,<13',
@@ -671,19 +676,19 @@ if __name__ == '__main__':
           # in https://github.com/apache/beam/blob/master/sdks/python/tox.ini
           # For more info, see
           # https://docs.google.com/document/d/1c84Gc-cZRCfrU8f7kWGsNR2o8oSRjCM-dGHO9KvPWPw/edit?usp=sharing
-          'torch': ['torch>=2.3.0,<2.15.0'],
+          'torch': ['torch>=2.3.0,<2.16.0'],
           'tensorflow': [
               # tensorflow 2.16 is the first release with Keras 3 and
               # Python 3.12 wheels. tensorflow<2.20 requires protobuf<6, which
               # cannot be installed alongside the gcp extra (protobuf>=6.33.5
               # via google-cloud-bigtable).
-              'tensorflow>=2.16.0,<2.22',
+              'tensorflow>=2.16.0,<2.23',
               'absl-py>=0.12.0'
           ],
           'transformers': [
               # Keep in line with the py311-transformers-* environments in
               # tox.ini.
-              'transformers>=4.41.0,!=4.56.*,<5.21.0',
+              'transformers>=4.41.0,!=4.56.*,<5.28.0',
               'tensorflow>=2.12.0',
               # torch>=2.12 Linux wheels require triton>=3.7,
               # which segfaults/aborts when imported after tensorflow.
@@ -711,7 +716,7 @@ if __name__ == '__main__':
               # TensorFlow and PyTorch models.
               'skl2onnx>=1.17.0,<2',
               'tf2onnx>=1.17.0,<1.18',
-              'tensorflow>=2.18.0,<2.22',
+              'tensorflow>=2.18.0,<2.23',
               'torch>=2.3.0,<2.12.0',
               'onnxscript>=0.5.0,<1',
               'absl-py>=0.12.0'
@@ -728,6 +733,7 @@ if __name__ == '__main__':
           ],
           'milvus': milvus_dependency,
           'qdrant': qdrant_dependency,
+          'vespa': vespa_dependency,
           'vllm': ['openai>=2.25.0,<3.0.0', 'vllm==0.32.0']
       },
       zip_safe=False,

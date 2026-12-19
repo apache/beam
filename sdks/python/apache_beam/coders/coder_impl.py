@@ -124,6 +124,8 @@ _LOGGER = logging.getLogger(__name__)
 _TIME_SHIFT = 1 << 63
 MIN_TIMESTAMP_micros = MIN_TIMESTAMP.micros
 MAX_TIMESTAMP_micros = MAX_TIMESTAMP.micros
+MIN_TIMESTAMP_millis = -(abs(MIN_TIMESTAMP_micros) // 1000)
+MAX_TIMESTAMP_millis = MAX_TIMESTAMP_micros // 1000
 
 IterableStateReader = Callable[[bytes, 'CoderImpl'], Iterable]
 IterableStateWriter = Callable[[Iterable, 'CoderImpl'], bytes]
@@ -751,6 +753,31 @@ class BytesCoderImpl(CoderImpl):
   def decode(self, encoded):
     return encoded
 
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value), nested)
+
+
+class StrUtf8CoderImpl(CoderImpl):
+  """For internal use only; no backwards-compatibility guarantees.
+
+  A coder for str objects encoded as UTF-8."""
+  def encode_to_stream(self, value, out, nested):
+    # type: (str, create_OutputStream, bool) -> None
+    out.write(value.encode('utf-8'), nested)
+
+  def decode_from_stream(self, in_stream, nested):
+    # type: (create_InputStream, bool) -> str
+    return in_stream.read_all(nested).decode('utf-8')
+
+  def encode(self, value):
+    return value.encode('utf-8')
+
+  def decode(self, encoded):
+    return encoded.decode('utf-8')
+
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value.encode('utf-8')), nested)
+
 
 class BooleanCoderImpl(CoderImpl):
   """For internal use only; no backwards-compatibility guarantees.
@@ -1238,7 +1265,8 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
 
     """Estimates the encoded size of the given value, in bytes."""
     # TODO(ccy): This ignores sizes of observable components.
-    estimated_size, _ = (self.get_estimated_size_and_observables(value))
+    estimated_size, _ = (
+        self.get_estimated_size_and_observables(value, nested=nested))
     return estimated_size
 
   def get_estimated_size_and_observables(self, value, nested=False):
@@ -1248,13 +1276,15 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
     values = self._extract_components(value)
     estimated_size = 0
     observables = []  # type: Observables
-    for i in range(0, len(self._coder_impls)):
+    last = self._num_coders - 1
+    for i in range(0, self._num_coders):
       c = self._coder_impls[i]  # type cast
       child_size, child_observables = (
           c.get_estimated_size_and_observables(
-              values[i], nested=nested or i + 1 < len(self._coder_impls)))
+              values[i], nested=nested or i < last))
       estimated_size += child_size
-      observables += child_observables
+      if child_observables:
+        observables += child_observables
     return estimated_size, observables
 
 
@@ -1363,7 +1393,8 @@ class SequenceCoderImpl(StreamCoderImpl):
   def encode_to_stream(self, value, out, nested):
     # type: (Sequence, create_OutputStream, bool) -> None
     # Compatible with Java's IterableLikeCoder.
-    if hasattr(value, '__len__') and self._write_state is None:
+    if self._write_state is None and (isinstance(value, (list, tuple)) or
+                                      hasattr(value, '__len__')):
       out.write_bigendian_int32(len(value))
       for elem in value:
         self._elem_coder.encode_to_stream(elem, out, True)
@@ -1672,6 +1703,8 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # TODO(lcwik): Remove the timestamp coder field
     self._value_coder = value_coder
     self._timestamp_coder = timestamp_coder
+    self._timestamp_encoded_size = timestamp_coder.estimate_size(
+        Timestamp(0), nested=True)
     self._windows_coder = TupleSequenceCoderImpl(window_coder)
     self._pane_info_coder = PaneInfoCoderImpl()
 
@@ -1705,9 +1738,9 @@ class WindowedValueCoderImpl(StreamCoderImpl):
     # were indeed MIN/MAX timestamps.
     # TODO(https://github.com/apache/beam/issues/18190): Clean this up once we
     # have a BEAM wide consensus on precision of timestamps.
-    if timestamp <= -(abs(MIN_TIMESTAMP_micros) // 1000):
+    if timestamp <= MIN_TIMESTAMP_millis:
       timestamp = MIN_TIMESTAMP_micros
-    elif timestamp >= MAX_TIMESTAMP_micros // 1000:
+    elif timestamp >= MAX_TIMESTAMP_millis:
       timestamp = MAX_TIMESTAMP_micros
     else:
       timestamp *= 1000
@@ -1730,18 +1763,14 @@ class WindowedValueCoderImpl(StreamCoderImpl):
       # Should never be here.
       # TODO(robertwb): Remove when coders are set correctly.
       return 0, [(value, self._value_coder)]
-    estimated_size = 0
-    observables = []  # type: Observables
-    value_estimated_size, value_observables = (
+    value_estimated_size, observables = (
         self._value_coder.get_estimated_size_and_observables(
             value.value, nested=nested))
-    estimated_size += value_estimated_size
-    observables += value_observables
-    estimated_size += (
-        self._timestamp_coder.estimate_size(value.timestamp, nested=True))
-    estimated_size += (
-        self._windows_coder.estimate_size(value.windows, nested=True))
-    estimated_size += (
+    # Timestamp has a fixed encoded size; reuse the size computed in __init__
+    # to avoid accessing value.timestamp (which lazily allocates a Timestamp).
+    estimated_size = (
+        value_estimated_size + self._timestamp_encoded_size +
+        self._windows_coder.estimate_size(value.windows, nested=True) +
         self._pane_info_coder.estimate_size(value.pane_info, nested=True))
     return estimated_size, observables
 

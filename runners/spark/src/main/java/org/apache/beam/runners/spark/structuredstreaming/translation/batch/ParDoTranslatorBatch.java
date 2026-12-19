@@ -17,12 +17,13 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming.translation.batch;
 
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.batch.DoFnRunnerFactory.simple;
 import static org.apache.beam.runners.spark.structuredstreaming.translation.helpers.EncoderHelpers.oneOfEncoder;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 import static org.apache.spark.sql.functions.col;
 
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
@@ -38,7 +39,6 @@ import org.apache.beam.runners.spark.structuredstreaming.metrics.MetricsAccumula
 import org.apache.beam.runners.spark.structuredstreaming.translation.PipelineTranslator.TranslationState;
 import org.apache.beam.runners.spark.structuredstreaming.translation.PipelineTranslator.UnresolvedTranslation;
 import org.apache.beam.runners.spark.structuredstreaming.translation.TransformTranslator;
-import org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions.SideInputValues;
 import org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions.SparkSideInputReader;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.Coder;
@@ -49,12 +49,9 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignature;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
-import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoder;
 import org.apache.spark.sql.TypedColumn;
@@ -115,7 +112,7 @@ public class ParDoTranslatorBatch<InputT, OutputT>
 
     PCollection<InputT> input = (PCollection<InputT>) cxt.getInput();
     SideInputReader sideInputReader =
-        createSideInputReader(transform.getSideInputs().values(), cxt);
+        SparkSideInputReader.create(transform.getSideInputs().values(), cxt);
     MetricsAccumulator metrics = MetricsAccumulator.getInstance(cxt.getSparkSession());
 
     TupleTag<OutputT> mainOut = transform.getMainOutputTag();
@@ -265,23 +262,5 @@ public class ParDoTranslatorBatch<InputT, OutputT>
       encoders[colIdx] = ctx.windowedEncoder((Coder) e.getValue().getCoder());
     }
     return Arrays.asList(encoders);
-  }
-
-  /** Broadcasts {@code views}, if any, and exposes them as a {@link SideInputReader}. */
-  static <T> SideInputReader createSideInputReader(
-      Collection<PCollectionView<?>> views, TranslationState cxt) {
-    if (views.isEmpty()) {
-      return SparkSideInputReader.empty();
-    }
-    Map<String, Broadcast<SideInputValues<?>>> broadcasts =
-        Maps.newHashMapWithExpectedSize(views.size());
-    for (PCollectionView<?> view : views) {
-      PCollection<T> pCol = checkStateNotNull((PCollection<T>) view.getPCollection());
-      // get broadcasted SideInputValues for pCol, if not available use loader function
-      Broadcast<SideInputValues<T>> broadcast =
-          cxt.getSideInputBroadcast(pCol, SideInputValues.loader(pCol));
-      broadcasts.put(view.getTagInternal().getId(), (Broadcast) broadcast);
-    }
-    return SparkSideInputReader.create(broadcasts);
   }
 }

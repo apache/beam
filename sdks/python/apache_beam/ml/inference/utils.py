@@ -20,6 +20,7 @@
 Util/helper functions used in apache_beam.ml.inference.
 """
 import os
+import re
 from collections.abc import Iterable
 from typing import Any
 from typing import Optional
@@ -35,6 +36,8 @@ from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.transforms import trigger
 from apache_beam.transforms import window
 from apache_beam.transforms.userstate import ReadModifyWriteStateSpec
+from apache_beam.utils.secret import GcpSecret
+from apache_beam.utils.secret import Secret
 from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import Timestamp
 
@@ -70,6 +73,61 @@ def _convert_to_result(
         f'Expected one prediction per input, but got {len(results)} for a '
         f'batch of size {len(batch)}.')
   return results
+
+
+# The resource name of a Google Cloud Secret Manager secret, optionally
+# followed by a version.
+_GCP_SECRET_RESOURCE_NAME_RE = re.compile(
+    r'^projects/[^/]+/secrets/[^/]+(?P<version>/versions/[^/]+)?$')
+
+
+def _parse_secret(secret: Union[str, Secret], param_name: str) -> Secret:
+  """Returns the Secret that a secret parameter, e.g. for an API key, refers
+  to.
+
+  The value of the secret is not fetched. Call ``get_str()`` or
+  ``get_bytes()`` on the returned Secret for that, for example on the workers
+  when the pipeline is executed, so that the value is not stored in the
+  pipeline.
+
+  Args:
+    secret: a Secret, or a string that refers to a secret. The string can be
+      the resource name of a Google Cloud Secret Manager secret version, such
+      as 'projects/<project>/secrets/<secret>/versions/<version>', or of a
+      secret, such as 'projects/<project>/secrets/<secret>', in which case the
+      latest version of the secret is used. It can also be a Beam secret
+      string, as parsed by ``Secret.parse_secret_option``, such as
+      'type:GcpSecret;version_name:<secret version resource name>'.
+    param_name: the name of the parameter, used in error messages.
+
+  Returns:
+    The Secret.
+  """
+  if isinstance(secret, Secret):
+    return secret
+  if not isinstance(secret, str):
+    raise TypeError(
+        f'{param_name} must be a str or a Secret, but was '
+        f'{type(secret).__name__}.')
+  spec = secret.strip()
+  match = _GCP_SECRET_RESOURCE_NAME_RE.match(spec)
+  if match:
+    if not match.group('version'):
+      spec += '/versions/latest'
+    return GcpSecret(spec)
+  if any(param.startswith('type:') for param in spec.split(';')):
+    return Secret.parse_secret_option(spec)
+  # The value is not included in the error message, in case it is the secret
+  # value itself.
+  raise ValueError(
+      f'Invalid {param_name}. Expected the resource name of a Google Cloud '
+      'Secret Manager secret version, such as '
+      "'projects/<project>/secrets/<secret>/versions/<version>', or of a "
+      "secret, such as 'projects/<project>/secrets/<secret>', to use its "
+      'latest version. A Beam secret string, such as '
+      "'type:GcpSecret;version_name:<secret version resource name>', is also "
+      f'accepted. Note that {param_name} refers to the secret that contains '
+      'the value, rather than being the value itself.')
 
 
 def _as_seconds(timestamp: Union[Timestamp, float]) -> float:
