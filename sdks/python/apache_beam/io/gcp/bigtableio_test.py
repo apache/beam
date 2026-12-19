@@ -17,6 +17,7 @@
 
 """Unit tests for Bigtable service."""
 
+import contextlib
 import logging
 import string
 import unittest
@@ -290,9 +291,10 @@ class TestWriteBigTable(unittest.TestCase):
     instance = Instance(self._INSTANCE_ID, mock_client)
     self.table = Table(self._TABLE_ID, instance)
 
+  @contextlib.contextmanager
   def _start_bundle_with_mocked_mutate_rows(
       self, write_fn, return_value=None, side_effect=None):
-    """Attach a table, start the bundle, and patch the mutate_rows RPC.
+    """Attach a table, patch mutate_rows, and start/clean up the bundle.
 
     In google-cloud-bigtable < 2.48.0, MutationsBatcher calls
     Table.mutate_rows(), which returns a list of rpc.Status protos.
@@ -308,39 +310,50 @@ class TestWriteBigTable(unittest.TestCase):
           project=self._PROJECT_ID, credentials=AnonymousCredentials())
       self.addCleanup(bt_client.close)
       table = bt_client.instance(self._INSTANCE_ID).table(self._TABLE_ID)
+      # Client.close() does not close the underlying BigtableDataClient.
+      self.addCleanup(table._table_impl.client.close)
       write_fn.table = table
+      patch_target = bt_client.table_data_client
+      if side_effect is None:
+        # Convert the list of per-row rpc.Status objects into the streaming
+        # MutateRowsResponse format expected by the GAPIC mutate_rows RPC.
+        response = MutateRowsResponse(
+            entries=[
+                MutateRowsResponse.Entry(index=i, status=status)
+                for i, status in enumerate(return_value)
+            ])
+
+        def side_effect(*args, **kwargs):
+          return iter([response])
+    else:
+      write_fn.table = self.table
+      patch_target = Table
+
+    with patch.object(
+        patch_target,
+        'mutate_rows',
+        return_value=return_value,
+        side_effect=side_effect) as mock_mutate:
       write_fn.start_bundle()
-      gapic_client = table._table_impl.client._gapic_client
-      if side_effect is not None:
-        return patch.object(
-            gapic_client, 'mutate_rows', side_effect=side_effect)
-      # Convert the list of per-row rpc.Status objects into the streaming
-      # MutateRowsResponse format expected by the GAPIC mutate_rows RPC.
-      response = MutateRowsResponse(
-          entries=[
-              MutateRowsResponse.Entry(index=i, status=status)
-              for i, status in enumerate(return_value)
-          ])
-      return patch.object(
-          gapic_client,
-          'mutate_rows',
-          side_effect=lambda *args, **kwargs: iter([response]))
+      try:
+        yield mock_mutate
+      finally:
+        if write_fn.batcher is not None:
+          try:
+            write_fn.batcher.close()
+          except Exception:  # pylint: disable=broad-except
+            pass
+          write_fn.batcher = None
 
-    write_fn.table = self.table
-    write_fn.start_bundle()
-    if side_effect is not None:
-      return patch.object(Table, 'mutate_rows', side_effect=side_effect)
-    return patch.object(Table, 'mutate_rows', return_value=return_value)
-
+  @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
   @patch.object(bigtableio, 'Client', autospec=True)
-  def test_write(self, _client_factory):
+  def test_write(self, _client_factory, _batcher_factory):
     direct_rows = [self.generate_row(i) for i in range(5)]
     # TODO(https://github.com/apache/beam/issues/34549): This test relies on
     # lineage metrics which Prism doesn't seem to handle correctly. Defaulting
     # to FnApiRunner instead.
     runner = 'FnApiRunner'
-    with patch.object(MutationsBatcher, 'mutate'), \
-      patch.object(MutationsBatcher, 'close'), TestPipeline(runner) as p:
+    with TestPipeline(runner) as p:
       _ = p | beam.Create(direct_rows) | bigtableio.WriteToBigTable(
           self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID)
     self.assertSetEqual(
