@@ -273,19 +273,35 @@ class Entity(object):
     Returns a :class:`google.cloud.datastore.entity.Entity` instance that
     represents this entity.
     """
+    return self._to_client_entity(self.key, copy_keys=False)
+
+  def _to_client_entity(self, entity_key, *, copy_keys):
+    def to_client_value(value, *, copy_key):
+      if not isinstance(value, (Key, Entity)):
+        return value
+
+      prop_key = value.key if isinstance(value, Entity) else value
+      if not prop_key.project:
+        # Scalars inherit in place. List members and their nested properties
+        # may be reused by entities in different projects.
+        if copy_key:
+          prop_key = copy.copy(prop_key)
+        prop_key.project = entity_key.project
+
+      if isinstance(value, Key):
+        return prop_key.to_client_key()
+      if copy_key:
+        return value._to_client_entity(prop_key, copy_keys=True)
+      return value.to_client_entity()
+
     res = entity.Entity(
-        key=self.key.to_client_key(),
+        key=entity_key.to_client_key(),
         exclude_from_indexes=tuple(self.exclude_from_indexes))
     for name, value in self.properties.items():
-      if isinstance(value, Key):
-        if not value.project:
-          value.project = self.key.project
-        value = value.to_client_key()
-      if isinstance(value, Entity):
-        if not value.key.project:
-          value.key.project = self.key.project
-        value = value.to_client_entity()
-      res[name] = value
+      if isinstance(value, list):
+        res[name] = [to_client_value(item, copy_key=True) for item in value]
+      else:
+        res[name] = to_client_value(value, copy_key=copy_keys)
     return res
 
   def __eq__(self, other):
