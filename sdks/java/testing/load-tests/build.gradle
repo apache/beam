@@ -98,6 +98,9 @@ dependencies {
 
   gradleRun project(project.path)
   gradleRun project(path: runnerDependency, configuration: runnerConfiguration)
+
+  testImplementation library.java.junit
+  testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
 }
 
 if (!gtFlink20) {
@@ -138,10 +141,16 @@ def getLoadTestArgs = {
     } else {
       def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
       // Provide job with a customizable worker jar.
-      // With legacy worker jar, containerImage is set to empty (i.e. to use the internal build).
-      // More context and discussions can be found in PR#6694.
+      // For Java 11 legacy worker, set containerImage to empty to use the non-versioned build
+      // unless the caller already supplied an explicit container image. On Java 17/21+, omit it
+      // so DataflowRunner picks the matching beam-java21-streaming container image.
       loadTestArgsList.add("--dataflowWorkerJar=${dataflowWorkerJar}")
-      loadTestArgsList.add("--workerHarnessContainerImage=")
+      boolean hasExplicitImage = loadTestArgsList.any {
+        it.startsWith("--sdkContainerImage") || it.startsWith("--workerHarnessContainerImage")
+      }
+      if (!hasExplicitImage && JavaVersion.current() == JavaVersion.VERSION_11) {
+        loadTestArgsList.add("--workerHarnessContainerImage=")
+      }
     }
   }
   return loadTestArgsList
@@ -153,7 +162,7 @@ task run(type: JavaExec) {
     if (isDataflowRunnerV2){
       dependsOn ":runners:google-cloud-dataflow-java:buildAndPushDockerJavaContainer"
       finalizedBy ":runners:google-cloud-dataflow-java:cleanUpDockerJavaImages"
-    } else {
+    } else if (!project.hasProperty('dataflowWorkerJar')) {
       dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
     }
   }
