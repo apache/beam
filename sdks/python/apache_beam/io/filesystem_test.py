@@ -28,13 +28,16 @@ import os
 import posixpath
 import tempfile
 import unittest
+import warnings
 import zlib
 from io import BytesIO
+from unittest import mock
 
 import zstandard
 from parameterized import param
 from parameterized import parameterized
 
+from apache_beam.io.filesystem import DEFAULT_READ_BUFFER_SIZE
 from apache_beam.io.filesystem import CompressedFile
 from apache_beam.io.filesystem import CompressionTypes
 from apache_beam.io.filesystem import FileMetadata
@@ -249,11 +252,36 @@ class TestFileSystem(unittest.TestCase):
         (join('b', '*') + sep, sep_re.join(['b', star]) + sep_re),
         (r'*[abc\]', star + r'[abc\\]'),
         (join('d', '**', '*'), sep_re.join(['d', double_star, star])),
+        ('e[[]1]', r'e[\[]1\]'),
     ]
     for pattern, expected in pattern__expected:
       expected = r'(?ms)' + expected + r'\Z'
       result = self.fs.translate_pattern(pattern)
       self.assertEqual(expected, result)
+
+  def test_match_escaped_path_without_listing(self):
+    # [[], [*] and [?] match the characters themselves, so a pattern made of
+    # escaped characters only is looked up directly instead of listed.
+    path = 'gs://bucket/run[1]/out*?'
+    with mock.patch.object(self.fs, 'exists', return_value=True) as exists, \
+        mock.patch.object(self.fs, 'metadata',
+                          return_value=FileMetadata(path, 1)), \
+        mock.patch.object(self.fs, '_list') as list_files, \
+        warnings.catch_warnings():
+      warnings.simplefilter('error')
+      result = self.fs.match(['gs://bucket/run[[]1]/out[*][?]'])
+    exists.assert_called_once_with(path)
+    list_files.assert_not_called()
+    self.assertEqual(self._flatten_match(result), [FileMetadata(path, 1)])
+
+  def test_match_lists_from_escaped_prefix(self):
+    self.fs._insert_random_file('gs://bucket/run[1]/out', 1)
+    self.fs._insert_random_file('gs://bucket/run1/out', 2)
+    with mock.patch.object(self.fs, '_list', wraps=self.fs._list) as list_files:
+      result = self.fs.match(['gs://bucket/run[[]1]/*'])
+    self.assertTrue(list_files.call_args[0][0].startswith('gs://bucket/run[1]'))
+    self.assertEqual([m.path for m in self._flatten_match(result)],
+                     ['gs://bucket/run[1]/out'])
 
 
 class TestFileSystemWithDirs(TestFileSystem):
@@ -484,6 +512,66 @@ atomized in instants hammered around the
 
         self.assertEqual(data, self.content)
 
+  @parameterized.expand([
+      CompressionTypes.BZIP2,
+      CompressionTypes.DEFLATE,
+      CompressionTypes.GZIP,
+      CompressionTypes.ZSTD,
+      CompressionTypes.LZMA,
+  ])
+  def test_read_all(self, compression_type):
+    file_name = self._create_compressed_file(compression_type, self.content)
+    for size in (None, -1, -99):
+      for offset in (0, 5):
+        with self.subTest(size=size, offset=offset):
+          with open(file_name, 'rb') as f:
+            readable = CompressedFile(
+                f, compression_type, read_size=self.read_block_size)
+            self.assertEqual(readable.read(0), b'')
+            self.assertEqual(readable.read(offset), self.content[:offset])
+            self.assertEqual(readable.read(size), self.content[offset:])
+            self.assertEqual(readable.tell(), len(self.content))
+            self.assertEqual(readable.read(size), b'')
+            readable.seek(0)
+            self.assertEqual(readable.read(size), self.content)
+
+  @parameterized.expand([
+      CompressionTypes.BZIP2,
+      CompressionTypes.DEFLATE,
+      CompressionTypes.GZIP,
+      CompressionTypes.ZSTD,
+      CompressionTypes.LZMA,
+  ])
+  def test_read_all_empty(self, compression_type):
+    file_name = self._create_compressed_file(compression_type, b'')
+    for size in (None, -1, -99):
+      with self.subTest(size=size):
+        with open(file_name, 'rb') as f:
+          readable = CompressedFile(f, compression_type)
+          self.assertEqual(readable.read(size), b'')
+          self.assertEqual(readable.tell(), 0)
+
+  @parameterized.expand([
+      CompressionTypes.BZIP2,
+      CompressionTypes.DEFLATE,
+      CompressionTypes.GZIP,
+      CompressionTypes.ZSTD,
+      CompressionTypes.LZMA,
+  ])
+  def test_read_all_concatenated_members(self, compression_type):
+    content = b'a' * DEFAULT_READ_BUFFER_SIZE
+    file_name = self._create_compressed_file(compression_type, content)
+    tail = self._create_compressed_file(compression_type, b'last row\n')
+    with open(file_name, 'ab') as destination, open(tail, 'rb') as source:
+      destination.write(source.read())
+
+    with open(file_name, 'rb') as f:
+      readable = CompressedFile(f, compression_type)
+      data = readable.read()
+      self.assertEqual(len(data), len(content) + len(b'last row\n'))
+      self.assertEqual(data, content + b'last row\n')
+      self.assertEqual(readable.read(), b'')
+
   def test_tell(self):
     lines = [b'line%d\n' % i for i in range(10)]
     tmpfile = self._create_temp_file()
@@ -504,6 +592,81 @@ atomized in instants hammered around the
         self.assertEqual(current_offset, readable.tell())
         if not line:
           break
+
+  def test_close_after_flush(self):
+    # fileio.WriteToFiles flushes the sink and then closes the file.
+    for compression_type in [CompressionTypes.BZIP2,
+                             CompressionTypes.DEFLATE,
+                             CompressionTypes.GZIP,
+                             CompressionTypes.ZSTD,
+                             CompressionTypes.LZMA]:
+      with self.subTest(compression_type=compression_type):
+        file_name = self._create_temp_file()
+        with open(file_name, 'wb') as f:
+          writeable = CompressedFile(f, compression_type)
+          writeable.write(self.content)
+          writeable.flush()
+          writeable.close()
+
+        with open(file_name, 'rb') as f:
+          readable = CompressedFile(
+              f, compression_type, read_size=self.read_block_size)
+          self.assertEqual(readable.read(), self.content)
+
+  def test_write_after_flush(self):
+    for compression_type in [CompressionTypes.BZIP2,
+                             CompressionTypes.DEFLATE,
+                             CompressionTypes.GZIP,
+                             CompressionTypes.ZSTD,
+                             CompressionTypes.LZMA]:
+      with self.subTest(compression_type=compression_type):
+        file_name = self._create_temp_file()
+        with open(file_name, 'wb') as f:
+          writeable = CompressedFile(f, compression_type)
+          writeable.write(self.content[:10])
+          writeable.flush()
+          writeable.write(self.content[10:])
+          writeable.close()
+
+        with open(file_name, 'rb') as f:
+          readable = CompressedFile(
+              f, compression_type, read_size=self.read_block_size)
+          self.assertEqual(readable.read(), self.content)
+
+  @parameterized.expand([
+      CompressionTypes.BZIP2,
+      CompressionTypes.DEFLATE,
+      CompressionTypes.GZIP,
+      CompressionTypes.ZSTD,
+      CompressionTypes.LZMA,
+  ])
+  def test_concatenated_compressed_file_at_read_boundary(
+      self, compression_type):
+    for members in ((self.content, b'last row\n'), (b'', self.content),
+                    (self.content, b'', b'last row\n', b''), (b'', b'')):
+      file_name = self._create_compressed_file(compression_type, members[0])
+      read_size = os.path.getsize(file_name)
+      for member in members[1:]:
+        next_file = self._create_compressed_file(compression_type, member)
+        with open(file_name, 'ab') as destination, open(next_file, 'rb') as source:
+          destination.write(source.read())
+      expected = b''.join(members)
+
+      for read_lines in (False, True):
+        with self.subTest(members=tuple(map(len, members)),
+                          read_lines=read_lines):
+          with open(file_name, 'rb') as raw:
+            readable = CompressedFile(
+                raw, compression_type, read_size=read_size)
+            if read_lines:
+              actual = b''.join(iter(readable.readline, b''))
+            else:
+              actual = readable.read(len(expected) + 1)
+            self.assertEqual(actual, expected)
+            self.assertEqual(readable.tell(), len(expected))
+            self.assertEqual(readable.read(1), b'')
+            readable.seek(0)
+            self.assertEqual(readable.read(len(expected) + 1), expected)
 
   def test_concatenated_compressed_file(self):
     # The test apache_beam.io.textio_test.test_read_gzip_concat

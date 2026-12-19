@@ -19,6 +19,7 @@
 
 # pytype: skip-file
 
+import glob
 import logging
 import os
 import re
@@ -45,6 +46,36 @@ __all__ = ['FileBasedSink']
 _LOGGER = logging.getLogger(__name__)
 
 
+def _escape_glob(path):
+  """Returns a pattern that matches only `path`, even if it contains
+  the glob characters `*`, `?` or `[`."""
+  return glob.escape(path)
+
+
+def _delete_literal(paths):
+  """Deletes the exact `paths`.
+
+  The local and GCS file systems treat the paths they delete as patterns, so
+  glob characters in a path are escaped for them. The others delete paths
+  as they are.
+  """
+  def literal(path):
+    if FileSystems.get_scheme(path) in (None, 'gs'):
+      return _escape_glob(path)
+    return path
+
+  FileSystems.delete([literal(path) for path in paths])
+
+
+def _format_window_bound(timestamp):
+  """Formats a window bound as %Y-%m-%dT%H-%M-%S for window_utc.
+
+  Uses to_utc_isoformat() to support years outside datetime's range (e.g. end
+  of the global window), dropping any fractional seconds.
+  """
+  return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
+
+
 class FileBasedSink(iobase.Sink):
   """A sink to a GCS or local files.
 
@@ -54,8 +85,14 @@ class FileBasedSink(iobase.Sink):
   If needed, also overwrite :meth:`.open()` and/or :meth:`.close()` to customize
   the file handling or write headers and footers.
 
-  The output of this write is a :class:`~apache_beam.pvalue.PCollection` of
-  all written shards.
+  The output of a write to this sink, and so of the transforms built on it,
+  such as :class:`~apache_beam.io.textio.WriteToText`, is a
+  :class:`~apache_beam.pvalue.PCollection` of ``str`` holding the final path of
+  each file written, one per shard, emitted once that file is in place. For
+  windowed writes, such as streaming writes with **triggering_frequency**, the
+  paths of each window's files are emitted after that window is finalized. If a
+  runner retries the finalization step after some files were already renamed,
+  those files are not emitted again, so the output may not list every file.
   """
 
   # Max number of threads to be used for renaming.
@@ -81,10 +118,11 @@ class FileBasedSink(iobase.Sink):
      Raises:
       TypeError: if file path parameters are not a :class:`str` or
         :class:`~apache_beam.options.value_provider.ValueProvider`, or if
-        **compression_type** is not member of
+        **num_shards** is a boolean or not an :class:`int`, or if
+        **compression_type** is not a member of
         :class:`~apache_beam.io.filesystem.CompressionTypes`.
-      ValueError: if **shard_name_template** is not of expected
-        format.
+      ValueError: if **num_shards** is negative or **shard_name_template**
+        is not of the expected format.
     """
     if not isinstance(file_path_prefix, (str, ValueProvider)):
       raise TypeError(
@@ -94,6 +132,11 @@ class FileBasedSink(iobase.Sink):
       raise TypeError(
           'file_name_suffix must be a string or ValueProvider;'
           'got %r instead' % file_name_suffix)
+    if isinstance(num_shards, bool) or not isinstance(num_shards, int):
+      raise TypeError(f'num_shards must be an int; got {num_shards!r} instead')
+    if num_shards < 0:
+      raise ValueError(
+          'num_shards must be non-negative; got %r instead' % num_shards)
 
     if not CompressionTypes.is_valid_compression_type(compression_type):
       raise TypeError(
@@ -231,8 +274,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     return ''.join([
         self.file_path_prefix.get(),
         self.shard_name_format % dict(
@@ -245,21 +288,28 @@ class FileBasedSink(iobase.Sink):
     ])
 
   @check_accessible(['file_path_prefix', 'file_name_suffix'])
-  def _get_final_name_glob(self, num_shards, w=None):
+  def _get_final_name_glob(self, num_shards, w=None, escape=True):
     if w is None or isinstance(w, window.GlobalWindow):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
+    prefix = self.file_path_prefix.get()
+    suffix = self.file_name_suffix.get()
+    if escape:
+      # Only the shard name part is a glob. The prefix and suffix must match
+      # literally, or pre_finalize could delete unrelated files.
+      prefix = _escape_glob(prefix)
+      suffix = _escape_glob(suffix)
     return ''.join([
-        self.file_path_prefix.get(),
+        prefix,
         self.shard_name_glob_format % dict(
             num_shards=num_shards,
             uuid=(uuid.uuid4()),
             window=w,
             window_utc=window_utc),
-        self.file_name_suffix.get()
+        suffix
     ])
 
   def pre_finalize(self, init_result, writer_results):
@@ -275,7 +325,7 @@ class FileBasedSink(iobase.Sink):
           'Deleting %d existing files in target path matching: %s',
           len(dst_glob_files),
           self.shard_name_glob_format)
-      FileSystems.delete(dst_glob_files)
+      _delete_literal(dst_glob_files)
 
   def pre_finalize_windowed(self, init_result, writer_results, window=None):
     num_shards = len(list(writer_results))
@@ -290,7 +340,7 @@ class FileBasedSink(iobase.Sink):
           'Deleting %d existing files in target path matching: %s',
           len(dst_glob_files),
           self.shard_name_glob_format)
-      FileSystems.delete(dst_glob_files)
+      _delete_literal(dst_glob_files)
 
   def _check_state_for_finalize_write(
       self, writer_results, num_shards, window=None):
@@ -307,7 +357,8 @@ class FileBasedSink(iobase.Sink):
     if not writer_results:
       return [], [], [], 0
 
-    src_glob = FileSystems.join(FileSystems.split(writer_results[0])[0], '*')
+    src_glob = FileSystems.join(
+        _escape_glob(FileSystems.split(writer_results[0])[0]), '*')
     dst_glob = self._get_final_name_glob(num_shards, window)
     src_glob_files = set(
         file_metadata.path for mr in FileSystems.match([src_glob])
@@ -341,7 +392,9 @@ class FileBasedSink(iobase.Sink):
       src_files.append(src)
       dst_files.append(dst)
 
-    self._report_sink_lineage(dst_glob, dst_files)
+    # Lineage records the output path as written, without the escapes.
+    self._report_sink_lineage(
+        self._get_final_name_glob(num_shards, window, escape=False), dst_files)
     return src_files, dst_files, delete_files, num_skipped
 
   def _report_sink_lineage(self, dst_glob, dst_files):
@@ -374,7 +427,7 @@ class FileBasedSink(iobase.Sink):
     src_files, dst_files, delete_files, num_skipped = (
         self._check_state_for_finalize_write(writer_results, num_shards, w))
     num_skipped += len(delete_files)
-    FileSystems.delete(delete_files)
+    _delete_literal(delete_files)
     num_shards_to_finalize = len(src_files)
     min_threads = min(num_shards_to_finalize, FileBasedSink._MAX_RENAME_THREADS)
     num_threads = max(1, min_threads)
@@ -457,7 +510,7 @@ class FileBasedSink(iobase.Sink):
           num_skipped)
 
     try:
-      FileSystems.delete([init_result])
+      _delete_literal([init_result])
     except IOError:
       # This error is not serious, we simply log it.
       _LOGGER.info('Unable to delete file: %s', init_result)

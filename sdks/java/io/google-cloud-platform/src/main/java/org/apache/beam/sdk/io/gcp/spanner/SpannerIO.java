@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.stream.Collectors.toList;
 import static org.apache.beam.sdk.io.gcp.spanner.MutationUtils.isPointDelete;
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.DEFAULT_CHANGE_STREAM_NAME;
@@ -31,8 +33,6 @@ import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsCons
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.MAX_INCLUSIVE_END_AT;
 import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.THROUGHPUT_WINDOW_SECONDS;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.StatusCode.Code;
@@ -61,6 +61,17 @@ import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.TimestampBound;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Stopwatch;
+import com.google.common.base.Strings;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.primitives.UnsignedBytes;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.spanner.v1.DirectedReadOptions;
@@ -149,17 +160,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheLoader;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.LoadingCache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedBytes;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -362,7 +362,7 @@ import org.slf4j.LoggerFactory;
  *
  * <h3>Monitoring</h3>
  *
- * <p>Several counters are provided for monitoring purpooses:
+ * <p>Several counters are provided for monitoring purposes:
  *
  * <ul>
  *   <li><tt>batchable_mutation_groups</tt><br>
@@ -371,7 +371,7 @@ import org.slf4j.LoggerFactory;
  *       Counts the mutations that can not be batched and are applied individually - either because
  *       they are too large to fit into a batch, or they are ranged deletes.
  *   <li><tt>mutation_group_batches_received, mutation_group_batches_write_success,
- *       mutation_group_batches_write_failed</tt><br>
+ *       mutation_group_batches_write_fail</tt><br>
  *       Count the number of batches that are processed. If Failure Mode is set to {@link
  *       FailureMode#REPORT_FAILURES REPORT_FAILURES}, then failed batches will be split up and the
  *       individual mutation groups retried separately.
@@ -380,6 +380,10 @@ import org.slf4j.LoggerFactory;
  *       Count the number of individual MutationGroups that are processed.
  *   <li><tt>spanner_write_success, spanner_write_fail</tt><br>
  *       The number of writes to Spanner that have occurred.
+ *   <li><tt>spanner_write_bytes</tt><br>
+ *       The estimated size in bytes of the mutation groups that were written successfully. This is
+ *       the same estimate that {@link Write#withBatchSizeBytes(long)} uses for batching, not the
+ *       number of bytes sent to Spanner. Mutation groups that fail to be written are not counted.
  *   <li><tt>spanner_write_retries</tt><br>
  *       The number of times a write is retried after a failure - either due to a timeout, or when
  *       batches fail and {@link FailureMode#REPORT_FAILURES REPORT_FAILURES} is set so that
@@ -387,8 +391,8 @@ import org.slf4j.LoggerFactory;
  *   <li><tt>spanner_write_timeouts</tt><br>
  *       The number of timeouts that occur when writing to Spanner. Writes that timed out are
  *       retried after a backoff. Large numbers of timeouts suggest an overloaded Spanner instance.
- *   <li><tt>spanner_write_total_latency_ms</tt><br>
- *       The total amount of time spent writing to Spanner, in milliseconds.
+ *   <li><tt>spanner_write_latency_ms</tt><br>
+ *       A distribution of the time taken by each attempt to write to Spanner, in milliseconds.
  * </ul>
  *
  * <h3>Database Schema Preparation</h3>
@@ -1741,6 +1745,7 @@ public class SpannerIO {
      * emits a {@link WriteResults} for each batch of mutations written to Cloud Spanner.
      */
     public WriteWithResults withWriteResults() {
+      checkWriteResultsFailureMode(this);
       return new WriteWithResults(toBuilder().setCommitStats(true).build());
     }
 
@@ -1783,6 +1788,20 @@ public class SpannerIO {
   }
 
   /**
+   * Rejects a combination that cannot report failures: {@link WriteWithResults} exposes only a
+   * {@link PCollection} of {@link WriteResults}, so mutations routed to the failed-mutations tag by
+   * {@link FailureMode#REPORT_FAILURES} would be silently dropped.
+   */
+  private static void checkWriteResultsFailureMode(Write spec) {
+    checkArgument(
+        spec.getFailureMode() != FailureMode.REPORT_FAILURES,
+        "FailureMode.REPORT_FAILURES is not supported with withWriteResults(), because failed "
+            + "mutations cannot be exposed through PCollection<WriteResults>. Use "
+            + "FailureMode.FAIL_FAST, or use SpannerIO.write() without withWriteResults() and "
+            + "read failed mutations from SpannerWriteResult.getFailedMutations().");
+  }
+
+  /**
    * A {@link PTransform} that writes {@link Mutation} objects to Google Cloud Spanner with {@link
    * Options#commitStats()} enabled and emits a {@link WriteResults} for each committed batch.
    */
@@ -1802,6 +1821,7 @@ public class SpannerIO {
 
     @Override
     public PCollection<WriteResults> expand(PCollection<Mutation> input) {
+      checkWriteResultsFailureMode(spec);
       spec.getSpannerConfig().validate();
 
       return input
@@ -1828,6 +1848,7 @@ public class SpannerIO {
 
     @Override
     public PCollection<WriteResults> expand(PCollection<MutationGroup> input) {
+      checkWriteResultsFailureMode(spec);
       SpannerWriteResult result = input.apply(new WriteGrouped(spec));
       return checkStateNotNull(
           result.getWriteResults(),
@@ -1896,6 +1917,7 @@ public class SpannerIO {
      * to Cloud Spanner.
      */
     public WriteGroupedWithResults withWriteResults() {
+      checkWriteResultsFailureMode(spec);
       return new WriteGroupedWithResults(spec.toBuilder().setCommitStats(true).build());
     }
 
@@ -2046,6 +2068,8 @@ public class SpannerIO {
 
     abstract @Nullable List<String> getTvfNameList();
 
+    abstract @Nullable String getMetadataProjectId();
+
     abstract @Nullable String getMetadataInstance();
 
     abstract @Nullable String getMetadataDatabase();
@@ -2092,6 +2116,8 @@ public class SpannerIO {
       abstract Builder setChangeStreamName(String changeStreamName);
 
       abstract Builder setTvfNameList(List<String> tvfNameList);
+
+      abstract Builder setMetadataProjectId(@Nullable String metadataProjectId);
 
       abstract Builder setMetadataInstance(String metadataInstance);
 
@@ -2189,6 +2215,30 @@ public class SpannerIO {
     /** Specifies the list of TVF names to query and union. */
     public ReadChangeStream withTvfNameList(List<String> tvfNameList) {
       return toBuilder().setTvfNameList(tvfNameList).build();
+    }
+
+    /**
+     * Specifies the project containing the metadata database. If unset, uses the source project.
+     *
+     * <p>Specifying a metadata project requires both the metadata instance and database to be set,
+     * even if this project is the source project. When omitted or cleared, the existing instance
+     * and database defaults apply. Access requires permissions to read and write metadata and
+     * update its schema in the metadata database. This does not change the source configuration.
+     *
+     * <pre>{@code
+     * SpannerIO.readChangeStream()
+     *     .withProjectId("source-project")
+     *     .withInstanceId("source-instance")
+     *     .withDatabaseId("source-database")
+     *     .withMetadataProjectId("metadata-project")
+     *     .withMetadataInstance("metadata-instance")
+     *     .withMetadataDatabase("metadata-database");
+     * }</pre>
+     *
+     * @param metadataProjectId metadata project, or null to use the source project
+     */
+    public ReadChangeStream withMetadataProjectId(@Nullable String metadataProjectId) {
+      return toBuilder().setMetadataProjectId(metadataProjectId).build();
     }
 
     /** Specifies the metadata database. */
@@ -2374,6 +2424,11 @@ public class SpannerIO {
       checkArgument(
           getInclusiveEndAt() != null,
           "SpannerIO.readChangeStream() requires the end time to be set. If you'd like to process the stream without an end time, you can omit this parameter.");
+      if (getMetadataProjectId() != null) {
+        checkArgument(
+            getMetadataInstance() != null && getMetadataDatabase() != null,
+            "SpannerIO.readChangeStream() requires the metadata instance and database to be set if metadata project ID is set.");
+      }
       if (getMetadataInstance() != null) {
         checkArgument(
             getMetadataDatabase() != null,
@@ -2398,9 +2453,14 @@ public class SpannerIO {
           MoreObjects.firstNonNull(getMetadataDatabase(), changeStreamDatabaseId.getDatabase());
 
       final SpannerConfig changeStreamSpannerConfig = buildChangeStreamSpannerConfig();
-      final SpannerConfig partitionMetadataSpannerConfig =
+      SpannerConfig partitionMetadataSpannerConfig =
           MetadataSpannerConfigFactory.create(
               changeStreamSpannerConfig, partitionMetadataInstanceId, partitionMetadataDatabaseId);
+      final String metadataProjectId = getMetadataProjectId();
+      if (metadataProjectId != null) {
+        partitionMetadataSpannerConfig =
+            partitionMetadataSpannerConfig.withProjectId(metadataProjectId);
+      }
       final Dialect changeStreamDatabaseDialect =
           getDialect(changeStreamSpannerConfig, input.getPipeline().getOptions());
       final Dialect metadataDatabaseDialect =
@@ -2936,6 +2996,10 @@ public class SpannerIO {
         Metrics.counter(WriteGrouped.class, "spanner_write_timeouts");
     private final Counter spannerWriteRetries =
         Metrics.counter(WriteGrouped.class, "spanner_write_retries");
+    // Estimated size of the mutation groups that were committed, as computed by
+    // MutationSizeEstimator for withBatchSizeBytes. It is not the number of bytes sent to Spanner.
+    private final Counter spannerWriteBytes =
+        Metrics.counter(WriteGrouped.class, "spanner_write_bytes");
 
     private final TupleTag<MutationGroup> failedTag;
     private final boolean commitStats;
@@ -3006,6 +3070,7 @@ public class SpannerIO {
         CommitResponse response = writeMutations(batch);
         mutationGroupBatchesWriteSuccess.inc();
         mutationGroupsWriteSuccess.inc(mutations.size());
+        spannerWriteBytes.inc(mutations.stream().mapToLong(MutationSizeEstimator::sizeOf).sum());
         if (commitStats && writeResultsTag != null) {
           c.output(writeResultsTag, WriteResults.fromCommitResponse(response));
         }
@@ -3029,6 +3094,7 @@ public class SpannerIO {
           spannerWriteRetries.inc();
           CommitResponse response = writeMutations(mg);
           mutationGroupsWriteSuccess.inc();
+          spannerWriteBytes.inc(MutationSizeEstimator.sizeOf(mg));
           if (commitStats && writeResultsTag != null) {
             c.output(writeResultsTag, WriteResults.fromCommitResponse(response));
           }

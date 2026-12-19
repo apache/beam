@@ -154,6 +154,15 @@ Here’s a list of things you can do to get started contributing:
     </td>
   </tr>
   <tr>
+    <td>Apply for Google Summer of Code (GSoC)</td>
+    <td class="list-text-size-md">
+      <ul>
+        <li><strong>Prior Beam PRs are not a selection factor for GSoC.</strong> Instead, showcase how you use Apache Beam (for example, a custom component, pipeline, or benchmark) in your own public repository.</li>
+        <li>See our <a href="/contribute/gsoc/">GSoC applicant guidelines</a> for full details.</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
     <td>Other ideas?</td>
     <td>
       If you want to contribute in another way and you’re not sure how to get started, send a proposal to <a href="mailto:dev@beam.apache.org">dev@beam.apache.org</a>.

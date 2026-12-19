@@ -25,6 +25,9 @@ import static org.mockito.Mockito.when;
 
 import com.google.api.client.testing.http.FixedClock;
 import com.google.api.client.util.Clock;
+import com.google.common.base.Joiner;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -48,9 +51,6 @@ import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementExecuti
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.testing.RestoreSystemProperties;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.hamcrest.Matchers;
 import org.joda.time.DateTimeUtils.MillisProvider;
 import org.joda.time.Duration;

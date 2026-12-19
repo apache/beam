@@ -23,14 +23,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
+import com.google.common.io.Resources;
+import com.google.common.reflect.ClassPath;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Resources;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.reflect.ClassPath;
 
 /**
  * TableSchemaJSONLoader can get all table's names from resource/schemas directory and parse a

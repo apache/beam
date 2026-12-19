@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.pulsar;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
 import org.apache.beam.sdk.transforms.Create;

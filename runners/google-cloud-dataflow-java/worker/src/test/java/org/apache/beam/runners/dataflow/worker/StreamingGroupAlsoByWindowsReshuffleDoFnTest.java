@@ -117,7 +117,7 @@ public class StreamingGroupAlsoByWindowsReshuffleDoFnTest {
     messageBundle
         .addMessagesBuilder()
         .setMetadata(
-            WindmillSink.encodeMetadata(
+            WindmillMetadataCodec.encodeMetadata(
                 windowsCoder,
                 windows,
                 PaneInfo.NO_FIRING,

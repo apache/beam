@@ -17,11 +17,11 @@
  */
 package org.apache.beam.sdk.nexmark.queries.sql;
 
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.beam.sdk.nexmark.NexmarkConfiguration;
 import org.apache.beam.sdk.nexmark.NexmarkQueryName;
 import org.apache.beam.sdk.nexmark.queries.NexmarkQuery;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)

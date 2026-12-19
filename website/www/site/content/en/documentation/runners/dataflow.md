@@ -224,6 +224,9 @@ While your pipeline executes, you can monitor the job's progress, view details o
 
 To block until your job completes, call <span class="language-java"><code>waitToFinish</code></span><span class="language-py"><code>wait_until_finish</code></span> on the `PipelineResult` returned from `pipeline.run()`. The Cloud Dataflow Runner prints job status updates and console messages while it waits. While the result is connected to the active job, note that pressing **Ctrl+C** from the command line does not cancel your job. To cancel the job, you can use the [Dataflow Monitoring Interface](https://cloud.google.com/dataflow/pipelines/dataflow-monitoring-intf) or the [Dataflow Command-line Interface](https://cloud.google.com/dataflow/pipelines/dataflow-command-line-intf).
 
+### AI coding agents {#ai-coding-agents}
+
+When you submit a job from a session of an AI coding agent, such as Claude Code, Gemini CLI or Cursor, the Dataflow runner adds the agent's name to the header that identifies the client in its requests to the Dataflow API, in the same form as the Google Cloud CLI: `agent-name/claude_code`. Java and Go add it to the `User-Agent` header, and Python to the `x-goog-api-client` header. The runner recognizes the agent from environment variables that the agent sets, such as `CLAUDECODE`, `GEMINI_CLI` or `AI_AGENT`. Only a name from a fixed list, or `other`, is sent; the values of the variables are not. Nothing is added to the job itself.
 ### Streaming Execution {#streaming-execution}
 
 If your pipeline uses an unbounded data source or sink, you must set the `streaming` option to `true`.

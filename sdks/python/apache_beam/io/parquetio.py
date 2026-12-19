@@ -501,6 +501,9 @@ _create_parquet_source = _ParquetSource
 
 class WriteToParquet(PTransform):
   """A ``PTransform`` for writing parquet files.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
   """
   def __init__(
       self,
@@ -664,6 +667,9 @@ class WriteToParquetBatched(PTransform):
 
     This ``PTransform`` is currently experimental. No backward-compatibility
     guarantees.
+
+    The output is a ``PCollection`` of the final paths of the files written, as
+    described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
   """
   def __init__(
       self,

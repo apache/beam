@@ -388,6 +388,16 @@ An explanation of how Beam pipelines are represented can be found
 [here](https://docs.google.com/presentation/d/1atu-QC_mnK2SaeLhc0D78wZYgVOX1fN0H544QmBi3VA)
 which compliment the [official proto declarations](https://github.com/apache/beam/blob/master/model/pipeline/src/main/proto/org/apache/beam/model/pipeline/v1/beam_runner_api.proto).
 
+When you walk the transforms of a pipeline proto, do not expect every transform
+to have a URN. A composite transform, such as the `PAssert` composites that
+`PAssert.thatSingleton` adds to a test pipeline, can have an empty URN in its
+spec and only lists its children in `subtransforms`, and an unfused pipeline
+can have such composites among its root transforms. A runner that only wants
+the primitives can read them from the leaves, or fuse the pipeline first: in
+the Java SDK, `GreedyPipelineFuser.fuse` returns a `FusedPipeline` whose root
+transforms are executable stages and the remaining primitives such as `Impulse`,
+`Flatten` and `GroupByKey`.
+
 ## Testing your runner
 
 The Beam Java SDK and Python SDK have suites of runner validation tests. The

@@ -29,8 +29,6 @@ import logging
 from datetime import timedelta
 from typing import Optional
 
-from dateutil import tz
-
 import apache_beam as beam
 from apache_beam.runners.interactive import interactive_environment as ie
 from apache_beam.runners.interactive.utils import elements_to_df
@@ -477,8 +475,9 @@ def event_time_formatter(event_time_us):
   to_tz = options.display_timezone
   try:
     return (
-        datetime.datetime.utcfromtimestamp(event_time_us / 1000000).replace(
-            tzinfo=tz.tzutc()).astimezone(to_tz).strftime(
+        datetime.datetime.fromtimestamp(
+            event_time_us / 1000000,
+            tz=datetime.timezone.utc).astimezone(to_tz).strftime(
                 options.display_timestamp_format))
   except ValueError:
     if event_time_us < 0:
