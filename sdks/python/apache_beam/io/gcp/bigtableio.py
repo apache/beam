@@ -38,7 +38,9 @@ those generated rows in the table.
 # pytype: skip-file
 
 import logging
+import os
 import struct
+import threading
 
 import apache_beam as beam
 from apache_beam import version as beam_version
@@ -70,6 +72,75 @@ except ImportError:
 
 __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 
+# Process-wide Bigtable clients keyed by (project_id, emulator host).
+# google-cloud-bigtable >=2.42.0 starts a PeriodicExportingMetricReader per
+# classic Client that is not released when the Client is garbage collected
+# (googleapis/google-cloud-python#19597), and Client.close() does not close
+# the internal data client. Keep one Client per project for the process
+# lifetime; do not close entries from DoFn teardown.
+# apache_beam.utils.shared.Shared is a weakref keepalive that can be displaced
+# by another Shared acquire, which would recreate Clients and leak exporter
+# threads. A non-evicting module-level dict holds a strong reference for the
+# worker process lifetime (unlike a TTL cache such as Datastore IO's
+# ttl_cache, which would periodically recreate Clients and leak exporter
+# threads).
+#
+# Client.__init__ reads BIGTABLE_EMULATOR_HOST to decide whether to connect to
+# the emulator or to production Bigtable, so the emulator host is part of the
+# key. Otherwise a process that changes BIGTABLE_EMULATOR_HOST would reuse a
+# client bound to the previous endpoint. On production workers the variable is
+# unset, so there is still one client per project.
+_CLIENT_CACHE_LOCK = threading.Lock()
+_CLIENT_CACHE = {}
+
+
+def _client_cache_key(project_id):
+  return (project_id, os.environ.get('BIGTABLE_EMULATOR_HOST'))
+
+
+def _get_shared_client(project_id):
+  """Return a process-wide Bigtable Client for ``project_id``."""
+  cache_key = _client_cache_key(project_id)
+  # Fast path: dict lookups are atomic, so cache hits skip the lock and are
+  # not blocked by Client construction for another key.
+  client = _CLIENT_CACHE.get(cache_key)
+  if client is not None:
+    return client
+  with _CLIENT_CACHE_LOCK:
+    client = _CLIENT_CACHE.get(cache_key)
+    if client is None:
+      client = Client(
+          project=project_id,
+          client_info=client_info_lib.ClientInfo(
+              user_agent="apache-beam/%s (GPN:Beam)" %
+              beam_version.__version__))
+      # google-cloud-bigtable 2.44-2.47 creates the underlying data client
+      # lazily on first access, via an unlocked
+      # ``if self._table_data_client is None`` check. Create it now, while
+      # holding the cache lock and before publishing the client, so that
+      # concurrent worker threads sharing the client cannot each create a
+      # data client and leak the superseded channel.
+      try:
+        _ = client.table_data_client
+      except Exception:
+        # Best-effort cleanup of the abandoned client; never published to
+        # the cache, so a later call retries initialization.
+        try:
+          client.close()
+        except Exception:  # pylint: disable=broad-except
+          _LOGGER.warning(
+              'Failed to close Bigtable client after initialization error.',
+              exc_info=True)
+        raise
+      _CLIENT_CACHE[cache_key] = client
+    return client
+
+
+def _clear_client_cache():
+  """Drop cached clients. For tests only."""
+  with _CLIENT_CACHE_LOCK:
+    _CLIENT_CACHE.clear()
+
 
 class _BigTableWriteFn(beam.DoFn):
   """ Creates the connector can call and add_row to the batcher using each
@@ -100,7 +171,6 @@ class _BigTableWriteFn(beam.DoFn):
         'flush_count': flush_count,
         'max_row_bytes': max_row_bytes,
     }
-    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
@@ -111,7 +181,6 @@ class _BigTableWriteFn(beam.DoFn):
 
   def __setstate__(self, options):
     self.beam_options = options
-    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
@@ -143,13 +212,8 @@ class _BigTableWriteFn(beam.DoFn):
 
   def start_bundle(self):
     if self.table is None:
-      if self._client is None:
-        self._client = Client(
-            project=self.beam_options['project_id'],
-            client_info=client_info_lib.ClientInfo(
-                user_agent="apache-beam/%s (GPN:Beam)" %
-                beam_version.__version__))
-      instance = self._client.instance(self.beam_options['instance_id'])
+      client = _get_shared_client(self.beam_options['project_id'])
+      instance = client.instance(self.beam_options['instance_id'])
       self.table = instance.table(self.beam_options['table_id'])
     self.service_call_metric = self.start_service_call_metrics(
         self.beam_options['project_id'],
@@ -174,9 +238,10 @@ class _BigTableWriteFn(beam.DoFn):
     self.batcher.mutate(row)
 
   def finish_bundle(self):
-    if self.batcher:
-      self.batcher.close()
-      self.batcher = None
+    batcher = self.batcher
+    self.batcher = None
+    if batcher:
+      batcher.close()
       # Report Lineage metrics on write
       Lineage.sinks().add(
           'bigtable',
@@ -186,15 +251,19 @@ class _BigTableWriteFn(beam.DoFn):
 
   def teardown(self):
     try:
-      if self._client is not None:
-        self._client.close()
+      if self.batcher:
+        self.batcher.close()
     except Exception:  # pylint: disable=broad-except
+      # Best-effort: a close failure here must not abort BundleProcessor
+      # shutdown or mask the original bundle exception.
       _LOGGER.warning(
-          'Failed to close Bigtable client during teardown.', exc_info=True)
+          'Failed to close Bigtable MutationsBatcher during teardown.',
+          exc_info=True)
     finally:
-      self._client = None
-      self.table = None
+      # Drop DoFn-local refs. Do not close the process-wide shared Client.
       self.batcher = None
+      self.table = None
+      self.service_call_metric = None
 
   def display_data(self):
     return {

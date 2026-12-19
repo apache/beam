@@ -18,7 +18,11 @@
 """Unit tests for Bigtable service."""
 
 import logging
+import os
+import pickle
 import string
+import threading
+import time
 import unittest
 import uuid
 # pytype: skip-file
@@ -30,6 +34,7 @@ from mock import MagicMock
 from mock import patch
 
 import apache_beam as beam
+from apache_beam import version as beam_version
 from apache_beam.internal.metrics.metric import ServiceCallMetric
 from apache_beam.io.gcp import bigtableio
 from apache_beam.io.gcp import resource_identifiers
@@ -284,9 +289,13 @@ class TestWriteBigTable(unittest.TestCase):
   _TABLE_ID = TABLE_PREFIX + "-" + str(uuid.uuid4())[:8]
 
   def setUp(self):
+    bigtableio._clear_client_cache()
     client = MagicMock()
     instance = Instance(self._INSTANCE_ID, client)
     self.table = Table(self._TABLE_ID, instance)
+
+  def tearDown(self):
+    bigtableio._clear_client_cache()
 
   def test_write(self):
     direct_rows = [self.generate_row(i) for i in range(5)]
@@ -294,7 +303,10 @@ class TestWriteBigTable(unittest.TestCase):
     # lineage metrics which Prism doesn't seem to handle correctly. Defaulting
     # to FnApiRunner instead.
     runner = 'FnApiRunner'
-    with patch.object(MutationsBatcher, 'mutate'), \
+    mock_client = MagicMock()
+    mock_client.instance.return_value.table.return_value = self.table
+    with patch.object(bigtableio, 'Client', return_value=mock_client), \
+      patch.object(MutationsBatcher, 'mutate'), \
       patch.object(MutationsBatcher, 'close'), TestPipeline(runner) as p:
       _ = p | beam.Create(direct_rows) | bigtableio.WriteToBigTable(
           self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID)
@@ -306,43 +318,55 @@ class TestWriteBigTable(unittest.TestCase):
 
   @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
   @patch.object(bigtableio, 'Client', autospec=True)
-  def test_closes_client_after_last_bundle(
+  def test_teardown_keeps_shared_client_open_after_last_bundle(
       self, client_factory, batcher_factory):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
     for _ in range(2):
       write_fn.start_bundle()
       write_fn.finish_bundle()
+    self.assertIsNone(write_fn.batcher)
 
     client_factory.assert_called_once()
-    client_factory.return_value.close.assert_not_called()
     self.assertEqual(batcher_factory.return_value.close.call_count, 2)
+    # The shared client is reused by other writers in the process, so
+    # teardown must not close it.
     write_fn.teardown()
     write_fn.teardown()
-    client_factory.return_value.close.assert_called_once_with()
+    client_factory.return_value.close.assert_not_called()
     self.assertIsNone(write_fn.table)
-    self.assertIsNone(write_fn._client)
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.service_call_metric)
+
+    # A later writer for the same project reuses the cached client.
+    other_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
+    other_fn.start_bundle()
+    other_fn.finish_bundle()
+    other_fn.teardown()
+    client_factory.assert_called_once()
+    client_factory.return_value.close.assert_not_called()
 
   @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
   @patch.object(bigtableio, 'Client', autospec=True)
-  def test_teardown_releases_references_when_close_fails(
+  def test_teardown_releases_references_when_batcher_close_fails(
       self, client_factory, batcher_factory):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
     write_fn.start_bundle()
     close_error = RuntimeError('close failed')
-    client_factory.return_value.close.side_effect = close_error
+    batcher_factory.return_value.close.side_effect = close_error
     with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
       write_fn.teardown()
-    self.assertIn('Failed to close Bigtable client', logs.output[0])
+    self.assertIn('Failed to close Bigtable MutationsBatcher', logs.output[0])
     self.assertIs(logs.records[0].exc_info[1], close_error)
 
-    self.assertIsNone(write_fn._client)
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.service_call_metric)
     write_fn.teardown()
-    client_factory.return_value.close.assert_called_once_with()
-    batcher_factory.return_value.close.assert_not_called()
+    batcher_factory.return_value.close.assert_called_once_with()
+    client_factory.return_value.close.assert_not_called()
 
   @patch.object(bigtableio, 'Client', autospec=True)
   def test_teardown_after_partial_start(self, client_factory):
@@ -356,8 +380,10 @@ class TestWriteBigTable(unittest.TestCase):
         write_fn.start_bundle()
     write_fn.teardown()
 
+    # The client created before the failure stays cached for reuse and is
+    # not closed by teardown.
     client_factory.assert_called_once()
-    client.close.assert_called_once_with()
+    client.close.assert_not_called()
 
   def test_write_metrics(self):
     MetricsEnvironment.process_wide_container().reset()
@@ -500,10 +526,135 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertTrue(
         found, "Did not find write call metric with status: %s" % status)
 
+  def test_reuses_client_per_project_across_instances_and_bundles(self):
+    mock_client_a = MagicMock(name='client_a')
+    mock_client_b = MagicMock(name='client_b')
+    mock_client_a.instance.return_value.table.return_value = MagicMock()
+    mock_client_b.instance.return_value.table.return_value = MagicMock()
+
+    def client_factory(**kwargs):
+      project = kwargs['project']
+      if project == 'proj-a':
+        return mock_client_a
+      if project == 'proj-b':
+        return mock_client_b
+      raise AssertionError('unexpected project %s' % project)
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor:
+      with patch.object(MutationsBatcher, '__init__', return_value=None), \
+           patch.object(MutationsBatcher, 'mutate'), \
+           patch.object(MutationsBatcher, 'close'):
+        fn1 = bigtableio._BigTableWriteFn(
+            'proj-a',
+            'inst-1',
+            'table-1',
+            flush_count=1000,
+            max_row_bytes=5242880)
+        fn2 = bigtableio._BigTableWriteFn(
+            'proj-a',
+            'inst-1',
+            'table-2',
+            flush_count=1000,
+            max_row_bytes=5242880)
+        fn3 = bigtableio._BigTableWriteFn(
+            'proj-b',
+            'inst-2',
+            'table-3',
+            flush_count=1000,
+            max_row_bytes=5242880)
+
+        fn1.start_bundle()
+        fn1.finish_bundle()
+        fn1.start_bundle()
+        fn1.finish_bundle()
+        fn1.teardown()
+
+        fn2.start_bundle()
+        fn2.finish_bundle()
+        fn2.teardown()
+
+        fn3.start_bundle()
+        fn3.finish_bundle()
+        fn3.teardown()
+
+    self.assertEqual(mock_ctor.call_count, 2)
+    constructed_projects = [
+        call.kwargs['project'] for call in mock_ctor.call_args_list
+    ]
+    self.assertEqual(constructed_projects, ['proj-a', 'proj-b'])
+    expected_user_agent = (
+        "apache-beam/%s (GPN:Beam)" % beam_version.__version__)
+    for call in mock_ctor.call_args_list:
+      self.assertEqual(
+          call.kwargs['client_info'].user_agent, expected_user_agent)
+    mock_client_a.close.assert_not_called()
+    mock_client_b.close.assert_not_called()
+
+  def test_teardown_closes_batcher_and_clears_references(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    self.assertIsNotNone(write_fn.batcher)
+    self.assertIsNotNone(write_fn.table)
+    batcher = write_fn.batcher
+    with patch.object(batcher, 'close') as mock_close:
+      write_fn.teardown()
+      mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.service_call_metric)
+
+  def test_teardown_does_not_retry_failed_finish_bundle_close(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    with patch.object(MutationsBatcher,
+                      'close',
+                      side_effect=Exception('error on close')) as mock_close:
+      with self.assertRaises(Exception):
+        write_fn.finish_bundle()
+      mock_close.assert_called_once()
+      write_fn.teardown()
+      mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.service_call_metric)
+
+  def test_pickle_roundtrip_resets_runtime_state(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.batcher = MagicMock()
+    write_fn.service_call_metric = MagicMock()
+    restored = pickle.loads(pickle.dumps(write_fn))
+    self.assertEqual(restored.beam_options, write_fn.beam_options)
+    self.assertIsNone(restored.table)
+    self.assertIsNone(restored.batcher)
+    self.assertIsNone(restored.service_call_metric)
+    self.assertEqual(restored.__class__.__name__, '_BigTableWriteFn')
+
   def test_custom_flush_config(self):
     direct_rows = [self.generate_row(0)]
-    with patch.object(
-        MutationsBatcher, '__init__', return_value=None) as mock_init, \
+    mock_client = MagicMock()
+    mock_client.instance.return_value.table.return_value = self.table
+    with patch.object(bigtableio, 'Client', return_value=mock_client), \
+      patch.object(
+          MutationsBatcher, '__init__', return_value=None) as mock_init, \
       patch.object(MutationsBatcher, 'mutate'), \
       patch.object(MutationsBatcher, 'close'), TestPipeline() as p:
       _ = p | beam.Create(direct_rows) | bigtableio.WriteToBigTable(
@@ -517,6 +668,190 @@ class TestWriteBigTable(unittest.TestCase):
     call_args = mock_init.call_args.kwargs
     assert call_args['flush_count'] == 1001
     assert call_args['max_row_bytes'] == 5000001
+
+  def test_get_shared_client_is_thread_safe(self):
+    n_threads = 8
+    start = threading.Barrier(n_threads)
+    construction_started = threading.Event()
+    release_construction = threading.Event()
+    expected_client = MagicMock(name='shared_client')
+    results = [None] * n_threads
+    errors = []
+
+    def client_factory(**kwargs):
+      construction_started.set()
+      # Hold construction so concurrent callers overlap if the cache lock
+      # is missing.
+      release_construction.wait(timeout=5.0)
+      return expected_client
+
+    def worker(i):
+      try:
+        start.wait(timeout=5.0)
+        results[i] = bigtableio._get_shared_client('proj-concurrent')
+      except Exception as exc:  # pylint: disable=broad-except
+        errors.append(exc)
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor:
+      threads = [
+          threading.Thread(target=worker, args=(i, )) for i in range(n_threads)
+      ]
+      for t in threads:
+        t.start()
+      try:
+        self.assertTrue(construction_started.wait(timeout=5.0))
+        # Give the remaining threads time to contend on the cache lock.
+        time.sleep(0.05)
+      finally:
+        release_construction.set()
+        for t in threads:
+          t.join(timeout=5.0)
+
+    self.assertEqual(errors, [])
+    self.assertTrue(all(not t.is_alive() for t in threads))
+    self.assertEqual(mock_ctor.call_count, 1)
+    self.assertTrue(all(client is expected_client for client in results))
+
+  def test_get_shared_client_warms_table_data_client_under_lock(self):
+    observations = []
+
+    class FakeClient:
+      def __init__(self, **kwargs):
+        pass
+
+      @property
+      def table_data_client(self):
+        observations.append({
+            'lock_held': bigtableio._CLIENT_CACHE_LOCK.locked(),
+            'published': self in bigtableio._CLIENT_CACHE.values(),
+        })
+        return object()
+
+    mock_client = FakeClient()
+
+    with patch.object(bigtableio, 'Client', return_value=mock_client):
+      client = bigtableio._get_shared_client('proj-warm')
+      # A cache hit reuses the already warmed client without warming again.
+      self.assertIs(bigtableio._get_shared_client('proj-warm'), client)
+
+    self.assertIs(client, mock_client)
+    # The data client is created exactly once, while the cache lock is held
+    # and before the client is published to the cache.
+    self.assertEqual(observations, [{'lock_held': True, 'published': False}])
+
+  def test_get_shared_client_does_not_cache_failed_initialization(self):
+    attempts = []
+    mock_client = MagicMock(name='client')
+
+    def client_factory(**kwargs):
+      attempts.append(1)
+      if len(attempts) == 1:
+        raise RuntimeError('transient init failure')
+      return mock_client
+
+    with patch.object(bigtableio, 'Client', side_effect=client_factory):
+      with self.assertRaises(RuntimeError):
+        bigtableio._get_shared_client('proj-fail')
+      self.assertEqual(bigtableio._CLIENT_CACHE, {})
+      client = bigtableio._get_shared_client('proj-fail')
+
+    self.assertIs(client, mock_client)
+    self.assertEqual(len(attempts), 2)
+
+  def test_get_shared_client_closes_client_when_warming_fails(self):
+    attempts = []
+    failed_client = MagicMock(name='failed_client')
+    type(failed_client).table_data_client = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError('warming failed')))
+    # Closing the abandoned client is best-effort: a close failure must not
+    # mask the initialization error.
+    failed_client.close.side_effect = RuntimeError('close failed')
+    mock_client = MagicMock(name='client')
+
+    def client_factory(**kwargs):
+      attempts.append(1)
+      return failed_client if len(attempts) == 1 else mock_client
+
+    with patch.object(bigtableio, 'Client', side_effect=client_factory):
+      with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
+        with self.assertRaisesRegex(RuntimeError, 'warming failed'):
+          bigtableio._get_shared_client('proj-warm-fail')
+      self.assertIn(
+          'Failed to close Bigtable client after initialization error.',
+          logs.output[0])
+      failed_client.close.assert_called_once_with()
+      self.assertEqual(bigtableio._CLIENT_CACHE, {})
+      client = bigtableio._get_shared_client('proj-warm-fail')
+
+    self.assertIs(client, mock_client)
+    self.assertEqual(len(attempts), 2)
+
+  def test_get_shared_client_keys_cache_by_emulator_host(self):
+    clients = {
+        '127.0.0.1:10001': MagicMock(name='emulator_10001'),
+        '127.0.0.1:10002': MagicMock(name='emulator_10002'),
+        None: MagicMock(name='production'),
+    }
+
+    def client_factory(**kwargs):
+      return clients[os.environ.get('BIGTABLE_EMULATOR_HOST')]
+
+    with patch.object(bigtableio, 'Client',
+                      side_effect=client_factory) as mock_ctor, \
+         patch.dict(os.environ, {}, clear=False):
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10001'
+      first = bigtableio._get_shared_client('test-project')
+      self.assertIs(bigtableio._get_shared_client('test-project'), first)
+
+      # A different emulator endpoint must not reuse the client bound to
+      # the previous one.
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10002'
+      second = bigtableio._get_shared_client('test-project')
+      self.assertIsNot(second, first)
+      self.assertIs(second, clients['127.0.0.1:10002'])
+
+      # Unsetting the emulator must not reuse an emulator client.
+      del os.environ['BIGTABLE_EMULATOR_HOST']
+      production = bigtableio._get_shared_client('test-project')
+      self.assertIs(production, clients[None])
+      self.assertIsNot(production, first)
+      self.assertIsNot(production, second)
+
+      # Switching back reuses the client created for that endpoint.
+      os.environ['BIGTABLE_EMULATOR_HOST'] = '127.0.0.1:10001'
+      self.assertIs(bigtableio._get_shared_client('test-project'), first)
+
+    self.assertEqual(mock_ctor.call_count, 3)
+    self.assertIs(first, clients['127.0.0.1:10001'])
+
+  def test_get_shared_client_cache_hit_does_not_wait_for_lock(self):
+    cached = MagicMock(name='cached_client')
+    with patch.object(bigtableio, 'Client', return_value=cached):
+      self.assertIs(bigtableio._get_shared_client('proj-hit'), cached)
+
+    lookup_done = threading.Event()
+    result = []
+
+    def lookup():
+      result.append(bigtableio._get_shared_client('proj-hit'))
+      lookup_done.set()
+
+    # Simulate another thread holding the lock while constructing a Client
+    # for a different key.
+    bigtableio._CLIENT_CACHE_LOCK.acquire()
+    try:
+      t = threading.Thread(target=lookup)
+      t.start()
+      finished_without_lock = lookup_done.wait(timeout=5.0)
+    finally:
+      bigtableio._CLIENT_CACHE_LOCK.release()
+    t.join(timeout=5.0)
+
+    self.assertTrue(finished_without_lock)
+    self.assertFalse(t.is_alive())
+    self.assertEqual(len(result), 1)
+    self.assertIs(result[0], cached)
 
 
 if __name__ == '__main__':
