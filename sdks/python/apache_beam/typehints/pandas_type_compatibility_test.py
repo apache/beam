@@ -356,6 +356,7 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     self.assertNotEqual(drop_converter, base_converter)
     series_converter = BatchConverter.from_typehints(
         element_type=keep_typehint, batch_type=pd.Series)
+    self.assertEqual(series_converter.batch_type, pd.Series)
     self.assertNotEqual(keep_converter, series_converter)
     self.assertNotEqual(series_converter, keep_converter)
     self.assertNotEqual(drop_converter, series_converter)
