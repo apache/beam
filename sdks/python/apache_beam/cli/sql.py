@@ -17,13 +17,12 @@
 
 """Launches the Apache Beam SQL shell (`BeamSqlLine`) for `beam sql`.
 
-`scripts/beam-sql.sh` builds a self-contained shaded uber-JAR with Maven
-Wrapper, caches it in `~/.beam/cache/`, and starts `BeamSqlLine`. This module
-does the same in Python with identical cache paths and filenames, so cached
-JARs and `~/.beam/maven-wrapper/` are shared between `beam-sql.sh` and
-`beam sql`, while checking for a real Java 11+ runtime (catching macOS's
-`/usr/bin/java` stub and older JDKs) without needing `curl`, `sed`, or GNU
-`sort -V`.
+Like `scripts/beam-sql.sh`, this module resolves a Maven classpath and caches
+it in `~/.beam/cache/` instead of shading all dependencies on first start.
+`--uber-jar` keeps the self-contained JAR mode. Cached JARs and Maven Wrapper
+files are shared between both launchers. It checks for a real Java 11+
+runtime (catching macOS's `/usr/bin/java` stub and older JDKs) without needing
+`curl`, `sed`, or GNU `sort -V`.
 """
 
 import contextlib
@@ -184,7 +183,8 @@ def run(
     list_runners=False,
     debug=False,
     sqlline_args=(),
-    beam_home=None):
+    beam_home=None,
+    uber_jar=False):
   """Runs `beam sql` and returns the process exit code."""
   if list_versions:
     return _list_versions()
@@ -206,23 +206,34 @@ def run(
   cache_dir = os.path.join(home, 'cache')
   os.makedirs(cache_dir, mode=0o700, exist_ok=True)
   jar_path = os.path.join(
-      cache_dir,
-      f"beam-{resolved_version}_runner-{runner_key}_ios-{'-'.join(clean_ios)}.jar"
-  )
+      cache_dir, _cache_filename(resolved_version, runner_key, clean_ios))
   if os.path.islink(cache_dir) or os.path.islink(jar_path):
     raise SqlError(
         f'refusing symlinked Beam SQL cache path {jar_path!r}', _EXIT_USAGE)
 
+  classpath_path = jar_path[:-4] + '.classpath'
+  dns_jar = jar_path[:-4] + '_dnsjava.jar'
+  if not uber_jar:
+    for path in (classpath_path, dns_jar):
+      if os.path.islink(path):
+        raise SqlError(
+            f'refusing symlinked Beam SQL cache path {path!r}', _EXIT_USAGE)
+
   with _file_lock(f'{jar_path}.lock'):
     cached_ready = _is_valid_jar(jar_path)
+    classpath = None if uber_jar or cached_ready else _cached_classpath(
+        classpath_path, dns_jar)
 
   if cached_ready:
     print(
         f'Using cached Beam SQL JAR: {_sanitize_log_token(jar_path)}',
         file=sys.stderr)
+  elif classpath is not None:
+    print('Using cached Beam SQL classpath.', file=sys.stderr)
   else:
     wrapper_jar = _ensure_maven_wrapper(home)
-    _build_shaded_jar(
+    prepare = _build_shaded_jar if uber_jar else _resolve_classpath
+    classpath = prepare(
         wrapper_jar,
         java_home=java_home,
         version=resolved_version,
@@ -232,7 +243,26 @@ def run(
         debug=debug,
         java_bin=java_bin)
 
-  cmd = [java_bin, '-cp', jar_path, _MAIN_CLASS, *sqlline_args]
+  if cached_ready or uber_jar:
+    return _launch_shell(
+        [java_bin, '-cp', jar_path, _MAIN_CLASS, *sqlline_args],
+        sqlline_args,
+        debug)
+  # Java argument files avoid command-line length limits and preserve spaces
+  # and backslashes in Maven repository paths, including on Windows.
+  with tempfile.TemporaryDirectory(prefix='beam-sql-') as work_dir:
+    args_path = os.path.join(work_dir, 'java-args')
+    escaped = classpath.replace('\\', '\\\\').replace('"', '\\"')
+    for char, replacement in [('\n', r'\n'), ('\r', r'\r'), ('\t', r'\t'), ('\f', r'\f')]:
+      escaped = escaped.replace(char, replacement)
+    Path(args_path).write_text(f'-cp "{escaped}"\n', encoding='utf-8')
+    return _launch_shell(
+        [java_bin, '@' + args_path, _MAIN_CLASS, *sqlline_args],
+        sqlline_args,
+        debug)
+
+
+def _launch_shell(cmd, sqlline_args, debug):
   if debug:
     print('+ ' + ' '.join(_sanitize_log_token(c) for c in cmd), file=sys.stderr)
   # `sqlline` 1.4.0 runs `-e` statements during `initArgs` and then enters its
@@ -388,6 +418,8 @@ def _find_java():
 _MAVEN_WRAPPER_VERSION = '3.2.0'
 _MAVEN_VERSION = '3.9.6'
 _MAVEN_SHADE_PLUGIN_VERSION = '3.5.1'
+_MAVEN_DEPENDENCY_PLUGIN_VERSION = '3.8.1'
+_MAVEN_JAR_PLUGIN_VERSION = '3.3.0'
 _DEFAULT_ICEBERG_VERSION = '1.12.0'
 _DEFAULT_BIGDATAOSS_GCS_CONNECTOR_VERSION = '4.0.4'
 _APACHE_SNAPSHOT_REPOSITORY_URL = (
@@ -517,16 +549,34 @@ def _validated_dep_version(env_var: str, default: str) -> str:
   return val
 
 
+def _cache_filename(version, runner_key, ios):
+  # Include defaults too: older cache entries do not record which dependency
+  # versions built them. Keep this key in sync with scripts/beam-sql.sh.
+  dependencies = []
+  if 'iceberg' in ios:
+    dependencies.append(
+        'iceberg-' +
+        _validated_dep_version('ICEBERG_VERSION', _DEFAULT_ICEBERG_VERSION))
+  if 'delta' in ios:
+    dependencies.append(
+        'gcs-' + _validated_dep_version(
+            'BIGDATAOSS_GCS_CONNECTOR_VERSION',
+            _DEFAULT_BIGDATAOSS_GCS_CONNECTOR_VERSION))
+  suffix = '_deps-' + '+'.join(dependencies) if dependencies else ''
+  return f"beam-{version}_runner-{runner_key}_ios-{'-'.join(ios)}{suffix}.jar"
+
+
 def _dep_xml(group_id: str, artifact_id: str, version_expr: str) -> str:
-  # `beam-sdks-java-extensions-sql-jdbc` already bundles Conscrypt (native
-  # libraries included). Exclude transitive `org.conscrypt:*` artifacts so the
-  # shaded uber-JAR never mixes two Conscrypt versions on ARM (#41486).
+  # JDBC already bundles these. A second Conscrypt can break ARM (#41486),
+  # and signed Bouncy Castle JARs conflict with JDBC's unsigned copy (#41872).
   return (
       '    <dependency>'
       f'<groupId>{xml_escape(group_id)}</groupId>'
       f'<artifactId>{xml_escape(artifact_id)}</artifactId>'
       f'<version>{version_expr}</version>'
       '<exclusions><exclusion><groupId>org.conscrypt</groupId>'
+      '<artifactId>*</artifactId></exclusion>'
+      '<exclusion><groupId>org.bouncycastle</groupId>'
       '<artifactId>*</artifactId></exclusion></exclusions>'
       '</dependency>')
 
@@ -599,6 +649,13 @@ def _render_pom(version, runner_key, ios):
       f'  <properties><beam.version>{xml_escape(version)}</beam.version></properties>\n'
       '  <build><plugins><plugin>\n'
       '    <groupId>org.apache.maven.plugins</groupId>\n'
+      '    <artifactId>maven-jar-plugin</artifactId>\n'
+      f'    <version>{_MAVEN_JAR_PLUGIN_VERSION}</version>\n'
+      '    <configuration><archive><manifestEntries>'
+      '<Multi-Release>true</Multi-Release>'
+      '</manifestEntries></archive></configuration>\n'
+      '  </plugin><plugin>\n'
+      '    <groupId>org.apache.maven.plugins</groupId>\n'
       '    <artifactId>maven-shade-plugin</artifactId>\n'
       f'    <version>{_MAVEN_SHADE_PLUGIN_VERSION}</version>\n'
       '    <executions><execution><phase>package</phase><goals><goal>shade</goal></goals>\n'
@@ -612,6 +669,138 @@ def _render_pom(version, runner_key, ios):
       '      </configuration></execution></executions>\n'
       '  </plugin></plugins></build>\n'
       '</project>\n')
+
+
+def _run_maven(wrapper_jar, java_home, java_bin, pom_path, goals, debug):
+  env = os.environ.copy()
+  env['JAVA_HOME'] = java_home
+  resolved_java = java_bin or os.path.join(
+      java_home, 'bin', 'java.exe' if os.name == 'nt' else 'java')
+  wrapper_dir = os.path.dirname(
+      os.path.dirname(os.path.dirname(os.path.abspath(wrapper_jar))))
+  cmd = [
+      resolved_java,
+      f'-Dmaven.multiModuleProjectDirectory={wrapper_dir}',
+      '-cp',
+      wrapper_jar,
+      _WRAPPER_MAIN_CLASS,
+      '-f',
+      pom_path
+  ]
+  if not debug:
+    cmd.append('-q')
+  cmd.extend(['--batch-mode', *goals])
+  if debug:
+    print('+ ' + ' '.join(_sanitize_log_token(c) for c in cmd), file=sys.stderr)
+    return subprocess.run(cmd, env=env, check=False), ''
+  proc = subprocess.run(
+      cmd, env=env, capture_output=True, text=True, check=False)
+  return proc, (proc.stderr or proc.stdout or '').strip()
+
+
+def _maven_failure(details, version, task):
+  if 'Could not find artifact org.apache.beam:' in details:
+    match_ln = next((
+        ln for ln in reversed(details.splitlines())
+        if 'Could not find artifact org.apache.beam:' in ln),
+                    details.splitlines()[-1])
+    raise SqlError(
+        f'Maven could not resolve a Beam {_sanitize_log_token(version)} '
+        f'artifact:\n  {_sanitize_log_token(match_ln)}\n'
+        '  check --version (`beam sql --list-versions`) and --io '
+        '(`beam sql --list-ios`)',
+        _EXIT_USAGE)
+  clean_details = '\n'.join(
+      _sanitize_log_token(ln) for ln in details.splitlines())
+  suffix = f':\n{clean_details}' if clean_details else ''
+  raise SqlError(f'{task} failed{suffix}', _EXIT_FAILED)
+
+
+def _cache_file(source, destination, *, jar=False):
+  directory = os.path.dirname(os.path.abspath(destination))
+  os.makedirs(directory, mode=0o700, exist_ok=True)
+  fd, temporary = tempfile.mkstemp(prefix='.tmp_sql_', dir=directory)
+  os.close(fd)
+  try:
+    shutil.copyfile(source, temporary)
+    _replace_with_nt_retry(
+        temporary, destination, accept_existing_valid_jar=jar)
+  finally:
+    with contextlib.suppress(OSError):
+      os.remove(temporary)
+
+
+def _classpath_exists(classpath):
+  return bool(classpath) and all(
+      entry and os.path.isfile(entry) for entry in classpath.split(os.pathsep))
+
+
+def _cached_classpath(classpath_path, dns_jar):
+  try:
+    classpath = Path(classpath_path).read_text(encoding='utf-8').strip()
+  except (OSError, UnicodeError):
+    return None
+  return classpath if _classpath_exists(classpath) and _is_valid_jar(
+      dns_jar) else None
+
+
+def _resolve_classpath(
+    wrapper_jar,
+    java_home,
+    version,
+    runner_key,
+    ios,
+    jar_path,
+    debug,
+    *,
+    java_bin=None):
+  """Resolves a classpath without shading, matching scripts/beam-sql.sh."""
+  classpath_path = jar_path[:-4] + '.classpath'
+  dns_jar = jar_path[:-4] + '_dnsjava.jar'
+  with _file_lock(f'{jar_path}.lock'):
+    cached = _cached_classpath(classpath_path, dns_jar)
+    if cached is not None:
+      return cached
+    print('Resolving Beam SQL dependencies...', file=sys.stderr)
+    with tempfile.TemporaryDirectory() as work_dir:
+      pom_path = os.path.join(work_dir, 'pom.xml')
+      Path(pom_path).write_text(
+          _render_pom(version, runner_key, ios), encoding='utf-8')
+      dependencies = f'org.apache.maven.plugins:maven-dependency-plugin:{_MAVEN_DEPENDENCY_PLUGIN_VERSION}'
+      classpath_output = os.path.join(work_dir, 'classpath')
+      # Older JDBC releases contain a dnsjava service provider under
+      # META-INF/versions but aren't Multi-Release. Put those classes in a small
+      # Multi-Release JAR last, so Java 18+ can resolve hosts without replacing
+      # any classes already supplied by the dependency JARs (#41872).
+      goals = [
+          '-Daether.artifactResolver.snapshotNormalization=false',
+          dependencies + ':build-classpath',
+          '-DincludeScope=runtime',
+          '-Dmdep.outputFile=' + classpath_output,
+          dependencies + ':unpack',
+          '-Dartifact=org.apache.beam:beam-sdks-java-extensions-sql-jdbc:' +
+          version,
+          '-Dmdep.unpack.includes=META-INF/versions/*/org/xbill/**',
+          '-DoutputDirectory=' + os.path.join(work_dir, 'target', 'classes'),
+          f'org.apache.maven.plugins:maven-jar-plugin:{_MAVEN_JAR_PLUGIN_VERSION}:jar',
+      ]
+      proc, details = _run_maven(
+          wrapper_jar, java_home, java_bin, pom_path, goals, debug)
+      helper_jar = os.path.join(
+          work_dir, 'target', 'beam-sql-shell-runner-1.0.jar')
+      try:
+        classpath = Path(classpath_output).read_text(encoding='utf-8').strip()
+      except (OSError, UnicodeError):
+        classpath = ''
+      if proc.returncode != 0 or not _classpath_exists(
+          classpath) or not _is_valid_jar(helper_jar):
+        _maven_failure(
+            details, version, 'Maven dependency resolution for Beam SQL')
+      _cache_file(helper_jar, dns_jar, jar=True)
+      classpath += os.pathsep + dns_jar
+      Path(classpath_output).write_text(classpath, encoding='utf-8')
+      _cache_file(classpath_output, classpath_path)
+      return classpath
 
 
 def _build_shaded_jar(
@@ -639,74 +828,18 @@ def _build_shaded_jar(
         f'(runner: {_sanitize_log_token(runner_key)}{io_desc}); '
         'this takes a moment on first run...',
         file=sys.stderr)
-    env = os.environ.copy()
-    env['JAVA_HOME'] = java_home
-    resolved_java = java_bin or os.path.join(
-        java_home, 'bin', 'java.exe' if os.name == 'nt' else 'java')
-    wrapper_dir = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.abspath(wrapper_jar))))
-
     with tempfile.TemporaryDirectory() as work_dir:
       pom_path = os.path.join(work_dir, 'pom.xml')
       Path(pom_path).write_text(
           _render_pom(version, runner_key, ios), encoding='utf-8')
-      cmd = [
-          resolved_java,
-          f'-Dmaven.multiModuleProjectDirectory={wrapper_dir}',
-          '-cp',
-          wrapper_jar,
-          _WRAPPER_MAIN_CLASS,
-          '-f',
-          pom_path,
-      ]
-      if not debug:
-        cmd.append('-q')
-      cmd.extend(['--batch-mode', 'package'])
-      if debug:
-        print(
-            '+ ' + ' '.join(_sanitize_log_token(c) for c in cmd),
-            file=sys.stderr)
-        proc = subprocess.run(cmd, env=env, check=False)
-        details = ''
-      else:
-        proc = subprocess.run(
-            cmd, env=env, capture_output=True, text=True, check=False)
-        details = (proc.stderr or proc.stdout or '').strip()
+      proc, details = _run_maven(
+          wrapper_jar, java_home, java_bin, pom_path, ['package'], debug)
 
       built_jar = os.path.join(
           work_dir, 'target', 'beam-sql-shell-runner-1.0.jar')
       if proc.returncode != 0 or not _is_valid_jar(built_jar):
-        if 'Could not find artifact org.apache.beam:' in details:
-          match_ln = next((
-              ln for ln in reversed(details.splitlines())
-              if 'Could not find artifact org.apache.beam:' in ln),
-                          details.splitlines()[-1])
-          last_ln = _sanitize_log_token(match_ln)
-          raise SqlError(
-              f'Maven could not resolve a Beam {_sanitize_log_token(version)} '
-              f'artifact:\n  {last_ln}\n'
-              '  check --version (`beam sql --list-versions`) and --io '
-              '(`beam sql --list-ios`)',
-              _EXIT_USAGE)
-        clean_details = '\n'.join(
-            _sanitize_log_token(ln) for ln in details.splitlines())
-        suffix = f':\n{clean_details}' if clean_details else ''
-        raise SqlError(
-            f'Maven build for Beam SQL JAR failed{suffix}', _EXIT_FAILED)
-
-      jar_dir = os.path.dirname(os.path.abspath(jar_path)) or '.'
-      os.makedirs(jar_dir, mode=0o700, exist_ok=True)
-      fd, tmp_jar = tempfile.mkstemp(
-          prefix='.tmp_jar_', suffix='.part', dir=jar_dir)
-      os.close(fd)
-      try:
-        shutil.copyfile(built_jar, tmp_jar)
-        _replace_with_nt_retry(
-            tmp_jar, jar_path, accept_existing_valid_jar=True)
-      finally:
-        with contextlib.suppress(OSError):
-          if os.path.exists(tmp_jar):
-            os.remove(tmp_jar)
+        _maven_failure(details, version, 'Maven build for Beam SQL JAR')
+      _cache_file(built_jar, jar_path, jar=True)
     print(
         f'Cached Beam SQL JAR at {_sanitize_log_token(jar_path)}',
         file=sys.stderr)
