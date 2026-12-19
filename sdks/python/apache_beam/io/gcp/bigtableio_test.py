@@ -18,6 +18,7 @@
 """Unit tests for Bigtable service."""
 
 import contextlib
+import importlib.metadata
 import logging
 import string
 import unittest
@@ -29,6 +30,7 @@ from random import choice
 
 from mock import MagicMock
 from mock import patch
+from packaging.version import Version
 
 import apache_beam as beam
 from apache_beam.internal.metrics.metric import ServiceCallMetric
@@ -45,6 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 try:
   from google.auth.credentials import AnonymousCredentials
   from google.cloud.bigtable import client
+  from google.cloud.bigtable.batcher import MutationsBatchError
   from google.cloud.bigtable.batcher import MutationsBatcher
   from google.cloud.bigtable.instance import Instance
   from google.cloud.bigtable.row import Cell
@@ -305,7 +308,11 @@ class TestWriteBigTable(unittest.TestCase):
     so on >= 2.48.0 we construct a real Client with AnonymousCredentials (no
     GCP ADC required) and patch only the GAPIC mutate_rows stream.
     """
-    if hasattr(MutationsBatcher, '_init_batcher'):
+    if return_value is None and side_effect is None:
+      raise ValueError(
+          'At least one of return_value or side_effect must be provided.')
+    bt_version = Version(importlib.metadata.version('google-cloud-bigtable'))
+    if bt_version >= Version('2.48.0'):
       bt_client = client.Client(
           project=self._PROJECT_ID, credentials=AnonymousCredentials())
       self.addCleanup(bt_client.close)
@@ -329,11 +336,10 @@ class TestWriteBigTable(unittest.TestCase):
       write_fn.table = self.table
       patch_target = Table
 
-    with patch.object(
-        patch_target,
-        'mutate_rows',
-        return_value=return_value,
-        side_effect=side_effect) as mock_mutate:
+    with patch.object(patch_target,
+                      'mutate_rows',
+                      return_value=return_value,
+                      side_effect=side_effect) as mock_mutate:
       write_fn.start_bundle()
       try:
         yield mock_mutate
@@ -468,11 +474,15 @@ class TestWriteBigTable(unittest.TestCase):
         max_row_bytes=5242880)
     direct_rows = [self.generate_row(i) for i in range(5)]
     with self._start_bundle_with_mocked_mutate_rows(
-        write_fn, side_effect=Exception('batch RPC failed')):
+        write_fn, side_effect=RuntimeError('batch RPC failed')) as mock_mutate:
       for direct_row in direct_rows:
         write_fn.process(direct_row)
-      with self.assertRaises(Exception):
+      with self.assertRaises((MutationsBatchError, RuntimeError)) as cm:
         write_fn.finish_bundle()
+      self.assertGreater(
+          mock_mutate.call_count, 0, 'async batch was never flushed')
+      causes = getattr(cm.exception, 'exc', [cm.exception])
+      self.assertTrue(any('batch RPC failed' in str(e) for e in causes))
 
   def test_write_batch_error_surfaces_from_buffered_rows(self):
     write_fn = bigtableio._BigTableWriteFn(
@@ -482,12 +492,14 @@ class TestWriteBigTable(unittest.TestCase):
         flush_count=1000,
         max_row_bytes=5242880)
     with self._start_bundle_with_mocked_mutate_rows(
-        write_fn, side_effect=Exception('batch RPC failed')) as mock_mutate:
+        write_fn, side_effect=RuntimeError('batch RPC failed')) as mock_mutate:
       write_fn.process(self.generate_row(0))
-      with self.assertRaises(Exception):
+      with self.assertRaises((MutationsBatchError, RuntimeError)) as cm:
         write_fn.finish_bundle()
       self.assertGreater(
           mock_mutate.call_count, 0, 'buffered row was never flushed')
+      causes = getattr(cm.exception, 'exc', [cm.exception])
+      self.assertTrue(any('batch RPC failed' in str(e) for e in causes))
 
   def test_write_close_error_is_surfaced(self):
     write_fn = bigtableio._BigTableWriteFn(
