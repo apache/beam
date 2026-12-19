@@ -216,14 +216,14 @@ public final class DirectSchemaCoderGenerator {
 
   /** Bounds-checked enum lookup by ordinal backed by cached {@link ClassValue}. */
   @Internal
-  public static Object enumConstantForOrdinal(Class<?> enumClass, int ordinal) {
+  public static Object enumConstantForOrdinal(Class<?> enumClass, int ordinal)
+      throws CoderException {
     Object @Nullable [] constants = ENUM_CONSTANTS_CACHE.get(enumClass);
     if (constants == null) {
-      throw new IllegalStateException("Not an enum class: " + enumClass.getName());
+      throw new CoderException("Not an enum class: " + enumClass.getName());
     }
     if (ordinal < 0 || ordinal >= constants.length) {
-      throw new IllegalArgumentException(
-          "Unknown enum ordinal " + ordinal + " for " + enumClass.getName());
+      throw new CoderException("Unknown enum ordinal " + ordinal + " for " + enumClass.getName());
     }
     return constants[ordinal];
   }
@@ -533,46 +533,55 @@ public final class DirectSchemaCoderGenerator {
       return null;
     }
     try {
-      int[] encodingPosToRowIndex = RowCoderGenerator.resolveEncodingPosToRowIndex(schema);
-      if (encodingPosToRowIndex.length != fieldCount) {
-        return null;
-      }
       boolean isPojo = provider.getClass() == JavaFieldSchema.class;
-      FieldSpec[] specsByEncPos =
-          buildFieldSpecs(schema, typeDescriptor, provider, isPojo, encodingPosToRowIndex, visited);
-      if (specsByEncPos == null) {
-        return null;
-      }
-      Coder<?>[] subCoders = new Coder<?>[fieldCount];
-      for (int pos = 0; pos < fieldCount; pos++) {
-        subCoders[pos] = specsByEncPos[pos].subCoder;
-      }
       SerializableFunction<Row, ?> actualFromRow =
           fromRowFn != null ? fromRowFn : new FromRowUsingCreator(typeDescriptor, provider);
-
-      CoderClassKey key =
-          new CoderClassKey(
-              targetClass,
-              provider.getClass(),
-              schema,
-              encodingPosToRowIndex.clone(),
-              staticEncoding);
-      ConcurrentHashMap<CoderClassKey, Class<? extends DirectSchemaCoderBase>> perTypeCache =
-          CLASS_CACHE.get(targetClass);
-      Class<? extends DirectSchemaCoderBase> coderClass = perTypeCache.get(key);
-      if (coderClass == null) {
-        if (perTypeCache.size() >= MAX_CLASSES_PER_TYPE) {
+      while (true) {
+        RowCoderGenerator.EncodingPositionSnapshot snapshot =
+            RowCoderGenerator.snapshotEncodingPositions(schema);
+        int[] encodingPosToRowIndex = snapshot.getEncodingPosToRowIndex();
+        if (encodingPosToRowIndex.length != fieldCount) {
           return null;
         }
-        boolean hasNullable = schema.hasNullableFields();
-        coderClass =
-            perTypeCache.computeIfAbsent(
-                key,
-                k -> generateCoderClass(targetClass, specsByEncPos, staticEncoding, hasNullable));
+        FieldSpec[] specsByEncPos =
+            buildFieldSpecs(
+                schema, typeDescriptor, provider, isPojo, encodingPosToRowIndex, visited);
+        if (specsByEncPos == null) {
+          return null;
+        }
+        Coder<?>[] subCoders = new Coder<?>[fieldCount];
+        for (int pos = 0; pos < fieldCount; pos++) {
+          subCoders[pos] = specsByEncPos[pos].subCoder;
+        }
+
+        CoderClassKey key =
+            new CoderClassKey(
+                targetClass,
+                provider.getClass(),
+                schema,
+                encodingPosToRowIndex.clone(),
+                staticEncoding);
+        ConcurrentHashMap<CoderClassKey, Class<? extends DirectSchemaCoderBase>> perTypeCache =
+            CLASS_CACHE.get(targetClass);
+        Class<? extends DirectSchemaCoderBase> coderClass = perTypeCache.get(key);
+        if (coderClass == null) {
+          if (perTypeCache.size() >= MAX_CLASSES_PER_TYPE) {
+            return null;
+          }
+          boolean hasNullable = schema.hasNullableFields();
+          coderClass =
+              perTypeCache.computeIfAbsent(
+                  key,
+                  k -> generateCoderClass(targetClass, specsByEncPos, staticEncoding, hasNullable));
+        }
+        DirectSchemaCoderBase<?> instance =
+            coderClass
+                .getConstructor(Schema.class, SerializableFunction.class, Coder[].class)
+                .newInstance(schema, actualFromRow, subCoders);
+        if (RowCoderGenerator.commitDirectEncodingPositions(snapshot)) {
+          return instance;
+        }
       }
-      return coderClass
-          .getConstructor(Schema.class, SerializableFunction.class, Coder[].class)
-          .newInstance(schema, actualFromRow, subCoders);
     } catch (Exception | LinkageError e) {
       LOG.warn("Skipping direct SchemaCoder generation for {}", targetClass.getName(), e);
       return null;
@@ -1729,18 +1738,7 @@ public final class DirectSchemaCoderGenerator {
         int count = specs.length;
         String targetInternal = Type.getInternalName(targetClass);
         // Slots: 0=this, 1=rawValue, 2=out, 3=typedObj
-        Label nonNullArg = new Label();
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitJumpInsn(Opcodes.IFNONNULL, nonNullArg);
-        mv.visitLdcInsn(targetClass.getSimpleName());
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            BASE_TYPE,
-            "cannotEncodeNull",
-            "(Ljava/lang/String;)Ljava/io/IOException;",
-            false);
-        mv.visitInsn(Opcodes.ATHROW);
-        mv.visitLabel(nonNullArg);
+        emitNonNullArgCheck(mv, targetClass);
 
         mv.visitVarInsn(Opcodes.ALOAD, 1);
         mv.visitTypeInsn(Opcodes.CHECKCAST, targetInternal);
@@ -2400,18 +2398,7 @@ public final class DirectSchemaCoderGenerator {
       return (mv, context, method) -> {
         int count = specs.length;
         // Slots: 0=this, 1=rawValue, 2=observer, 3=obj, 4..5=total, 6=highestNull, 7=tempRef
-        Label nonNullArg = new Label();
-        mv.visitVarInsn(Opcodes.ALOAD, 1);
-        mv.visitJumpInsn(Opcodes.IFNONNULL, nonNullArg);
-        mv.visitLdcInsn(targetClass.getSimpleName());
-        mv.visitMethodInsn(
-            Opcodes.INVOKESTATIC,
-            BASE_TYPE,
-            "cannotEncodeNull",
-            "(Ljava/lang/String;)Ljava/io/IOException;",
-            false);
-        mv.visitInsn(Opcodes.ATHROW);
-        mv.visitLabel(nonNullArg);
+        emitNonNullArgCheck(mv, targetClass);
 
         mv.visitVarInsn(Opcodes.ALOAD, 1);
         mv.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(targetClass));

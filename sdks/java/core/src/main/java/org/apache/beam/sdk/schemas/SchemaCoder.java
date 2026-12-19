@@ -47,6 +47,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class SchemaCoder<T> extends CustomCoder<T> {
+  // Explicitly preserve the historical pre-2.80.0 computed default serialVersionUID so internal
+  // static fields and helper methods do not break Java deserialization of SchemaCoder or RowCoder
+  // across pipeline updates and savepoints.
+  private static final long serialVersionUID = 1411400112479973484L;
+
   private static final Coder<Object> NO_DIRECT_CODER =
       new CustomCoder<Object>() {
         @Override

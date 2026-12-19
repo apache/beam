@@ -30,6 +30,7 @@ import com.google.common.collect.Maps;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectStreamClass;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -51,6 +52,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.description.annotation.AnnotationDescription;
@@ -60,8 +62,13 @@ import net.bytebuddy.dynamic.loading.ByteArrayClassLoader;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.DoubleCoder;
+import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.ListCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.RowWireCodec;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
@@ -70,6 +77,7 @@ import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterable;
 import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterator;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.joda.time.DateTimeZone;
@@ -694,10 +702,10 @@ public class DirectSchemaCoderTest {
 
     // Invalid enum ordinal check.
     assertThrows(
-        IllegalArgumentException.class,
+        CoderException.class,
         () -> DirectSchemaCoderGenerator.enumConstantForOrdinal(Status.class, -1));
     assertThrows(
-        IllegalArgumentException.class,
+        CoderException.class,
         () -> DirectSchemaCoderGenerator.enumConstantForOrdinal(Status.class, 99));
 
     // Null elements inside non-nullable list/map throw CoderException identically.
@@ -964,6 +972,8 @@ public class DirectSchemaCoderTest {
     SchemaRegistry registry = SchemaRegistry.createDefault();
     SchemaCoder<PublicSubOfHiddenBase> subCoder =
         registry.getSchemaCoder(PublicSubOfHiddenBase.class);
+    assertFalse(
+        "Non-public superclass should fall back from direct coder", subCoder.hasDirectCoder());
     PublicSubOfHiddenBase sub = new PublicSubOfHiddenBase("inherited", 42);
     byte[] subBytes = encode(subCoder, sub);
     assertEquals(sub, subCoder.decode(new ByteArrayInputStream(subBytes)));
@@ -972,6 +982,8 @@ public class DirectSchemaCoderTest {
         subBytes);
 
     SchemaCoder<PojoWithPrivateEnum> enumCoder = registry.getSchemaCoder(PojoWithPrivateEnum.class);
+    assertFalse(
+        "Private enum field should fall back from direct coder", enumCoder.hasDirectCoder());
     PojoWithPrivateEnum pe = new PojoWithPrivateEnum(HiddenEnum.BETA, 7);
     byte[] enumBytes = encode(enumCoder, pe);
     assertEquals(pe, enumCoder.decode(new ByteArrayInputStream(enumBytes)));
@@ -996,15 +1008,36 @@ public class DirectSchemaCoderTest {
     pojo.items = items;
 
     assertFalse(coder.isRegisterByteSizeObserverCheap(pojo));
+    AtomicLong observedTotal = new AtomicLong();
     ElementByteSizeObserver obs =
         new ElementByteSizeObserver() {
           @Override
-          protected void reportElementSize(long elementByteSize) {}
+          protected void reportElementSize(long elementByteSize) {
+            observedTotal.addAndGet(elementByteSize);
+          }
         };
     coder.registerByteSizeObserver(pojo, obs);
     assertTrue("Expected lazy byte-size observation", obs.getIsLazy());
     assertEquals("Should not iterate tags eagerly", 0, tags.createIteratorCalls.get());
     assertEquals("Should not iterate items eagerly", 0, items.createIteratorCalls.get());
+
+    // Drain both observable collections and advance the observer to confirm total lazy size:
+    // row header (fieldCount=2 -> 1 byte, nullByteLen=0 -> 1 byte)
+    // + tags (4-byte collection count + 3 * 16L notified per element)
+    // + items (4-byte collection count + 2 * 16L notified per element).
+    for (String ignored : tags) {}
+    for (NestedItem ignored : items) {}
+    obs.advance();
+    assertEquals(1, tags.createIteratorCalls.get());
+    assertEquals(1, items.createIteratorCalls.get());
+    assertEquals(2L + 4L + (3 * 16L) + 4L + (2 * 16L), observedTotal.get());
+
+    byte[] encoded = encode(coder, pojo);
+    ObservableIterablePojo decoded = coder.decode(new ByteArrayInputStream(encoded));
+    assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(decoded.tags));
+    assertEquals(
+        Arrays.asList(new NestedItem("x", 1, 1.0), new NestedItem("y", 2, 2.0)),
+        new ArrayList<>(decoded.items));
   }
 
   @Test
@@ -1074,7 +1107,7 @@ public class DirectSchemaCoderTest {
   @Test
   public void testDateTimePrecisionAndEnumHelperGuards() throws Exception {
     assertThrows(
-        IllegalStateException.class,
+        CoderException.class,
         () -> DirectSchemaCoderGenerator.enumConstantForOrdinal(String.class, 0));
 
     // Precision < 9 DateTime logical type must preserve precision validation instead of taking the
@@ -1407,5 +1440,460 @@ public class DirectSchemaCoderTest {
             provider.new ToRowWithValueGetters<>(enumSchema, enumTd),
             provider.fromRowFunction(enumTd));
     assertNull("Package-private enum type in different ClassLoader must fall back", directEnum);
+  }
+
+  @Test
+  public void testSchemaCoderPinnedSerialVersionUID() throws Exception {
+    assertEquals(
+        1411400112479973484L, ObjectStreamClass.lookup(SchemaCoder.class).getSerialVersionUID());
+    assertEquals(
+        4458694468802755848L, ObjectStreamClass.lookup(RowCoder.class).getSerialVersionUID());
+
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<NestedItem> coder = registry.getSchemaCoder(NestedItem.class);
+    SchemaCoder<NestedItem> cloned = SerializableUtils.clone(coder);
+    assertTrue(cloned.hasDirectCoder());
+    NestedItem item = new NestedItem("suid", 7, 3.5);
+    byte[] bytes = encode(cloned, item);
+    assertEquals(item, coder.decode(new ByteArrayInputStream(bytes)));
+  }
+
+  @Test
+  public void testLateOverrideEncodingPositionsDoesNotDivergeFromDirectCoder() throws Exception {
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<SmallPojoV2> td = TypeDescriptor.of(SmallPojoV2.class);
+    Schema freshSchema = SerializableUtils.clone(provider.schemaFor(td));
+    freshSchema.setUUID(UUID.randomUUID());
+
+    SchemaCoder<SmallPojoV2> directCoder =
+        SchemaCoder.of(
+            freshSchema,
+            td,
+            provider.new ToRowWithValueGetters<>(freshSchema, td),
+            provider.fromRowFunction(td));
+    assertTrue(directCoder.hasDirectCoder());
+
+    // Materialize directCoder first with default positions (a=0, b=1, c=2).
+    SmallPojoV2 item = new SmallPojoV2();
+    item.a = 42;
+    item.b = "sync";
+    item.c = 999L;
+    byte[] initialDirectBytes = encode(directCoder, item);
+
+    // Register a late conflicting override after directCoder was already realized.
+    SchemaCoder.overrideEncodingPositions(
+        freshSchema.getUUID(), ImmutableMap.of("c", 0, "b", 1, "a", 2));
+
+    // RowCoder.of(freshSchema), a freshly deserialized SchemaCoder, and directCoder's evolved
+    // fallback path must all stay aligned with the originally committed encoding positions.
+    RowCoder rowCoder = RowCoder.of(freshSchema);
+    byte[] rowBytes = encode(rowCoder, directCoder.getToRowFunction().apply(item));
+    assertArrayEquals(initialDirectBytes, rowBytes);
+
+    SchemaCoder<SmallPojoV2> deserialized = SerializableUtils.clone(directCoder);
+    assertTrue(deserialized.hasDirectCoder());
+    assertArrayEquals(initialDirectBytes, encode(deserialized, item));
+    SmallPojoV2 decoded = deserialized.decode(new ByteArrayInputStream(initialDirectBytes));
+    assertEquals(item.a, decoded.a);
+    assertEquals(item.b, decoded.b);
+    assertEquals(item.c, decoded.c);
+
+    // Trigger directCoder's evolved-stream fallback (stream has 2 fields instead of 3); fallback
+    // RowCoder must decode using committed positions (a=0, b=1), not the late override.
+    Schema twoFieldSchema =
+        Schema.builder().addNullableInt32Field("a").addNullableStringField("b").build();
+    byte[] twoFieldBytes =
+        encode(
+            RowCoder.of(twoFieldSchema),
+            Row.withSchema(twoFieldSchema).addValues(77, "evolved").build());
+    SmallPojoV2 evolvedDecoded = directCoder.decode(new ByteArrayInputStream(twoFieldBytes));
+    assertEquals(Integer.valueOf(77), evolvedDecoded.a);
+    assertEquals("evolved", evolvedDecoded.b);
+    assertNull(evolvedDecoded.c);
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class AllNullableNoScratchPojo {
+    public @Nullable Byte b;
+    public @Nullable Short s;
+    public @Nullable Integer i;
+    public @Nullable Long l;
+    public @Nullable Float f;
+    public @Nullable Double d;
+    public @Nullable Boolean z;
+
+    public AllNullableNoScratchPojo() {}
+
+    public AllNullableNoScratchPojo(
+        @Nullable Byte b,
+        @Nullable Short s,
+        @Nullable Integer i,
+        @Nullable Long l,
+        @Nullable Float f,
+        @Nullable Double d,
+        @Nullable Boolean z) {
+      this.b = b;
+      this.s = s;
+      this.i = i;
+      this.l = l;
+      this.f = f;
+      this.d = d;
+      this.z = z;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof AllNullableNoScratchPojo)) {
+        return false;
+      }
+      AllNullableNoScratchPojo that = (AllNullableNoScratchPojo) o;
+      return Objects.equals(b, that.b)
+          && Objects.equals(s, that.s)
+          && Objects.equals(i, that.i)
+          && Objects.equals(l, that.l)
+          && Objects.equals(f, that.f)
+          && Objects.equals(d, that.d)
+          && Objects.equals(z, that.z);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(b, s, i, l, f, d, z);
+    }
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class ConcreteArrayListPojo {
+    public ArrayList<String> strings;
+    public ArrayList<Integer> ints;
+    public ArrayList<Long> longs;
+    public ArrayList<Double> doubles;
+    public ArrayList<NestedItem> items;
+
+    public ConcreteArrayListPojo() {}
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof ConcreteArrayListPojo)) {
+        return false;
+      }
+      ConcreteArrayListPojo that = (ConcreteArrayListPojo) o;
+      return Objects.equals(strings, that.strings)
+          && Objects.equals(ints, that.ints)
+          && Objects.equals(longs, that.longs)
+          && Objects.equals(doubles, that.doubles)
+          && Objects.equals(items, that.items);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(strings, ints, longs, doubles, items);
+    }
+  }
+
+  @Test
+  public void testNullableNoScratchBoxedPrimitivesAndArrayListFields() throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<AllNullableNoScratchPojo> noScratchCoder =
+        registry.getSchemaCoder(AllNullableNoScratchPojo.class);
+    assertTrue(noScratchCoder.hasDirectCoder());
+    RowCoder noScratchRowCoder = RowCoder.of(noScratchCoder.getSchema());
+
+    AllNullableNoScratchPojo[] cases =
+        new AllNullableNoScratchPojo[] {
+          new AllNullableNoScratchPojo((byte) -5, (short) 320, 12345, -99L, 1.5f, -2.25, true),
+          new AllNullableNoScratchPojo(null, null, null, null, null, null, null),
+          new AllNullableNoScratchPojo((byte) 0, null, 7, null, -0.5f, null, false),
+        };
+    for (AllNullableNoScratchPojo p : cases) {
+      byte[] direct = encode(noScratchCoder, p);
+      byte[] rowBytes = encode(noScratchRowCoder, noScratchCoder.getToRowFunction().apply(p));
+      assertArrayEquals(rowBytes, direct);
+      assertEquals(p, noScratchCoder.decode(new ByteArrayInputStream(direct)));
+      assertEquals(direct.length, observeSize(noScratchCoder, p));
+    }
+
+    SchemaCoder<ConcreteArrayListPojo> listCoder =
+        registry.getSchemaCoder(ConcreteArrayListPojo.class);
+    assertTrue(listCoder.hasDirectCoder());
+    RowCoder listRowCoder = RowCoder.of(listCoder.getSchema());
+    ConcreteArrayListPojo lp = new ConcreteArrayListPojo();
+    lp.strings = new ArrayList<>(Arrays.asList("a", "bb"));
+    lp.ints = new ArrayList<>(Arrays.asList(1, -2, 3));
+    lp.longs = new ArrayList<>(Arrays.asList(10L, -20L));
+    lp.doubles = new ArrayList<>(Arrays.asList(0.5, 1.25));
+    lp.items = new ArrayList<>(Collections.singletonList(new NestedItem("n", 4, 8.0)));
+    byte[] listDirect = encode(listCoder, lp);
+    byte[] listRow = encode(listRowCoder, listCoder.getToRowFunction().apply(lp));
+    assertArrayEquals(listRow, listDirect);
+    ConcreteArrayListPojo decoded = listCoder.decode(new ByteArrayInputStream(listDirect));
+    assertEquals(lp, decoded);
+    assertEquals(ArrayList.class, decoded.strings.getClass());
+    assertEquals(ArrayList.class, decoded.ints.getClass());
+    assertEquals(ArrayList.class, decoded.longs.getClass());
+    assertEquals(ArrayList.class, decoded.doubles.getClass());
+    assertEquals(ArrayList.class, decoded.items.getClass());
+    assertEquals(listDirect.length, observeSize(listCoder, lp));
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class EnumOnlyPojo {
+    public Status status;
+
+    public EnumOnlyPojo() {}
+
+    public EnumOnlyPojo(Status status) {
+      this.status = status;
+    }
+  }
+
+  @Test
+  public void testWrapperCodersVerifyDeterministicNullBitmapAndCorruptEnumDecode()
+      throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<NestedItem> itemCoder = registry.getSchemaCoder(NestedItem.class);
+    assertTrue(itemCoder.hasDirectCoder());
+    JavaFieldSchema provider = new JavaFieldSchema();
+    // verifyDeterministic succeeds for deterministic schemas and throws NonDeterministicException
+    // for schemas containing DOUBLE, on both SchemaCoder and underlying DirectSchemaCoderBase.
+    SchemaCoder<SmallPojoV2> detCoder = registry.getSchemaCoder(SmallPojoV2.class);
+    assertTrue(detCoder.hasDirectCoder());
+    detCoder.verifyDeterministic();
+    TypeDescriptor<SmallPojoV2> detTd = TypeDescriptor.of(SmallPojoV2.class);
+    Coder<SmallPojoV2> detDirectBase =
+        DirectSchemaCoderGenerator.tryGenerate(
+            detCoder.getSchema(),
+            detTd,
+            provider.new ToRowWithValueGetters<>(detCoder.getSchema(), detTd),
+            provider.fromRowFunction(detTd));
+    assertNotNull(detDirectBase);
+    detDirectBase.verifyDeterministic();
+
+    assertThrows(Coder.NonDeterministicException.class, itemCoder::verifyDeterministic);
+    TypeDescriptor<NestedItem> itemTd = TypeDescriptor.of(NestedItem.class);
+    Coder<NestedItem> nonDetDirectBase =
+        DirectSchemaCoderGenerator.tryGenerate(
+            itemCoder.getSchema(),
+            itemTd,
+            provider.new ToRowWithValueGetters<>(itemCoder.getSchema(), itemTd),
+            provider.fromRowFunction(itemTd));
+    assertNotNull(nonDetDirectBase);
+    assertThrows(Coder.NonDeterministicException.class, nonDetDirectBase::verifyDeterministic);
+
+    // Wrapper coders: KvCoder, NullableCoder, ListCoder.
+    KvCoder<String, NestedItem> kvCoder = KvCoder.of(StringUtf8Coder.of(), itemCoder);
+    KV<String, NestedItem> kv = KV.of("k1", new NestedItem("v", 3, 1.5));
+    assertEquals(kv, kvCoder.decode(new ByteArrayInputStream(encode(kvCoder, kv))));
+
+    NullableCoder<NestedItem> nullableCoder = NullableCoder.of(itemCoder);
+    assertNull(nullableCoder.decode(new ByteArrayInputStream(encode(nullableCoder, null))));
+    NestedItem item = new NestedItem("nonnull", 1, 2.0);
+    assertEquals(item, nullableCoder.decode(new ByteArrayInputStream(encode(nullableCoder, item))));
+
+    ListCoder<NestedItem> listCoder = ListCoder.of(itemCoder);
+    List<NestedItem> items = Arrays.asList(item, new NestedItem("two", 2, 4.0));
+    assertEquals(items, listCoder.decode(new ByteArrayInputStream(encode(listCoder, items))));
+
+    // Non-nullable schema receiving a wire stream with nullByteLen > 0 (evolved nullable writer
+    // with all non-null values) must fall back via decodeEvolvedAfterNullLen cleanly.
+    Schema nullableItemSchema =
+        Schema.builder()
+            .addNullableStringField("label")
+            .addNullableInt32Field("qty")
+            .addNullableDoubleField("price")
+            .build();
+    byte[] nullableWriterBytes =
+        encode(
+            RowCoder.of(nullableItemSchema),
+            Row.withSchema(nullableItemSchema).addValues("fromNullable", 11, 6.25).build());
+    // Verify nullByteLen in stream is 0? Wait: all non-null values encode nullByteLen=0; include a
+    // trailing 0x00 bitmap byte explicitly (fieldCount=3, nullByteLen=1, bitmap=0x00, payload).
+    ByteArrayOutputStream explicitNullByteOut = new ByteArrayOutputStream();
+    VarInt.encode(3, explicitNullByteOut);
+    VarInt.encode(1, explicitNullByteOut);
+    explicitNullByteOut.write(0x00);
+    StringUtf8Coder.of().encode("fromNullBitmap", explicitNullByteOut);
+    VarInt.encode(11, explicitNullByteOut);
+    DoubleCoder.of().encode(6.25, explicitNullByteOut);
+    NestedItem decodedFromNullBitmap =
+        itemCoder.decode(new ByteArrayInputStream(explicitNullByteOut.toByteArray()));
+    assertEquals(new NestedItem("fromNullBitmap", 11, 6.25), decodedFromNullBitmap);
+    assertEquals(
+        new NestedItem("fromNullable", 11, 6.25),
+        itemCoder.decode(new ByteArrayInputStream(nullableWriterBytes)));
+
+    // Corrupt out-of-range enum ordinal in wire stream throws CoderException from decode().
+    SchemaCoder<EnumOnlyPojo> enumCoder = registry.getSchemaCoder(EnumOnlyPojo.class);
+    assertTrue(enumCoder.hasDirectCoder());
+    ByteArrayOutputStream corruptEnum = new ByteArrayOutputStream();
+    VarInt.encode(1, corruptEnum); // fieldCount = 1
+    VarInt.encode(0, corruptEnum); // nullByteLen = 0
+    VarInt.encode(99, corruptEnum); // out-of-range enum ordinal
+    assertThrows(
+        CoderException.class,
+        () -> enumCoder.decode(new ByteArrayInputStream(corruptEnum.toByteArray())));
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class CyclicNodePojo {
+    public String name;
+    public @Nullable CyclicNodePojo next;
+
+    public CyclicNodePojo() {}
+
+    public CyclicNodePojo(String name, @Nullable CyclicNodePojo next) {
+      this.name = name;
+      this.next = next;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof CyclicNodePojo)) {
+        return false;
+      }
+      CyclicNodePojo that = (CyclicNodePojo) o;
+      return Objects.equals(name, that.name) && Objects.equals(next, that.next);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(name, next);
+    }
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class NestedEvolutionHolder {
+    public SmallPojoV2 child;
+    public List<SmallPojoV2> children;
+
+    public NestedEvolutionHolder() {}
+  }
+
+  @DefaultSchema(JavaBeanSchema.class)
+  public static class WideReturnSetterBean {
+    private long l;
+    private double d;
+    private String s;
+
+    public WideReturnSetterBean() {}
+
+    public long getL() {
+      return l;
+    }
+
+    public long setL(long l) {
+      this.l = l;
+      return l;
+    }
+
+    public double getD() {
+      return d;
+    }
+
+    public double setD(double d) {
+      this.d = d;
+      return d;
+    }
+
+    public String getS() {
+      return s;
+    }
+
+    public WideReturnSetterBean setS(String s) {
+      this.s = s;
+      return this;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof WideReturnSetterBean)) {
+        return false;
+      }
+      WideReturnSetterBean that = (WideReturnSetterBean) o;
+      return l == that.l && Double.compare(d, that.d) == 0 && Objects.equals(s, that.s);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(l, d, s);
+    }
+  }
+
+  @Test
+  public void testNestedEvolutionCyclicFallbackAndWideReturnSetters() throws Exception {
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+
+    // 1. Self-referencing POJO with an explicit finite-depth Schema hits DirectSchemaCoderGenerator
+    //    visited-set guard and falls back gracefully.
+    Schema leafSchema = Schema.builder().addStringField("name").build();
+    Schema parentSchema =
+        Schema.builder().addStringField("name").addNullableRowField("next", leafSchema).build();
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<CyclicNodePojo> cyclicTd = TypeDescriptor.of(CyclicNodePojo.class);
+    SchemaCoder<CyclicNodePojo> cyclicCoder =
+        SchemaCoder.of(
+            parentSchema,
+            cyclicTd,
+            provider.new ToRowWithValueGetters<>(parentSchema, cyclicTd),
+            provider.fromRowFunction(cyclicTd));
+    assertFalse("Cyclic POJO must fall back from direct coder", cyclicCoder.hasDirectCoder());
+    CyclicNodePojo head = new CyclicNodePojo("head", null);
+    byte[] cyclicBytes = encode(cyclicCoder, head);
+    assertEquals(head, cyclicCoder.decode(new ByteArrayInputStream(cyclicBytes)));
+
+    // 2. Nested SUB_ROW and LIST_ROW schema evolution exercises nested actualFromRow fallback.
+    SchemaCoder<NestedEvolutionHolder> holderCoder =
+        registry.getSchemaCoder(NestedEvolutionHolder.class);
+    assertTrue(holderCoder.hasDirectCoder());
+    Schema oldChildSchema =
+        Schema.builder().addNullableInt32Field("a").addNullableStringField("b").build();
+    Schema oldHolderSchema =
+        Schema.builder()
+            .addRowField("child", oldChildSchema)
+            .addArrayField("children", FieldType.row(oldChildSchema))
+            .build();
+    Row oldChild1 = Row.withSchema(oldChildSchema).addValues(10, "c1").build();
+    Row oldChild2 = Row.withSchema(oldChildSchema).addValues(20, "c2").build();
+    Row oldHolderRow =
+        Row.withSchema(oldHolderSchema)
+            .addValues(oldChild1, Collections.singletonList(oldChild2))
+            .build();
+    byte[] evolvedNestedBytes = encode(RowCoder.of(oldHolderSchema), oldHolderRow);
+    NestedEvolutionHolder decodedHolder =
+        holderCoder.decode(new ByteArrayInputStream(evolvedNestedBytes));
+    assertEquals(Integer.valueOf(10), decodedHolder.child.a);
+    assertEquals("c1", decodedHolder.child.b);
+    assertNull(decodedHolder.child.c);
+    assertEquals(1, decodedHolder.children.size());
+    assertEquals(Integer.valueOf(20), decodedHolder.children.get(0).a);
+    assertEquals("c2", decodedHolder.children.get(0).b);
+    assertNull(decodedHolder.children.get(0).c);
+
+    // 3. JavaBean setters returning long (POP2), double (POP2), and this (POP).
+    SchemaCoder<WideReturnSetterBean> beanCoder =
+        registry.getSchemaCoder(WideReturnSetterBean.class);
+    assertTrue(beanCoder.hasDirectCoder());
+    WideReturnSetterBean bean = new WideReturnSetterBean();
+    bean.setL(1234567890123L);
+    bean.setD(-42.75);
+    bean.setS("fluent");
+    byte[] beanBytes = encode(beanCoder, bean);
+    byte[] beanRowBytes =
+        encode(RowCoder.of(beanCoder.getSchema()), beanCoder.getToRowFunction().apply(bean));
+    assertArrayEquals(beanRowBytes, beanBytes);
+    assertEquals(bean, beanCoder.decode(new ByteArrayInputStream(beanBytes)));
+    assertEquals(beanBytes.length, observeSize(beanCoder, bean));
   }
 }
