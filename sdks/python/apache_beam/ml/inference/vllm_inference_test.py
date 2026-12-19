@@ -15,14 +15,20 @@
 # limitations under the License.
 #
 import gc
+import multiprocessing
 import os
 import sys
+import time
 import types
 import unittest
+import uuid
 from unittest import mock
 
 import apache_beam as beam
+from apache_beam.metrics.execution import MetricsEnvironment
+from apache_beam.metrics.metricbase import MetricName
 from apache_beam.ml.inference import autoscaling_metrics
+from apache_beam.ml.inference import base
 from apache_beam.ml.inference import prefix_batching
 from apache_beam.ml.inference.autoscaling_metrics import AutoscalingMetricConfig
 from apache_beam.ml.inference.autoscaling_metrics import PrometheusNumLoadedModelsPublisher
@@ -32,6 +38,7 @@ from apache_beam.ml.inference.prefix_batching import PrefixBatchingConfig
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.utils import multi_process_shared
 
 # Protect against environments where the OpenAI python library is not
 # available. The command-construction tests below do not actually need a
@@ -86,15 +93,31 @@ class _FakeClient:
     return False
 
 
-def _record_start_process(commands, procs=None):
-  def start_process(cmd):
+def _record_start_process(commands, procs=None, envs=None):
+  def start_process(cmd, env=None):
     commands.append(list(cmd))
+    if envs is not None:
+      # None means the subprocess inherits os.environ.
+      envs.append(dict(os.environ if env is None else env))
     proc = _FakeProcess()
     if procs is not None:
       procs.append(proc)
     return proc, 10000 + len(commands)
 
   return start_process
+
+
+class _StubbedVLLMHandler(vllm_inference.VLLMCompletionsModelHandler):
+  """Starts the real _VLLMModelServer against a stubbed vLLM subprocess."""
+  def load_model(self):
+    vllm_inference.start_process = _record_start_process([])
+    vllm_inference.getVLLMClient = lambda port: _FakeClient()
+    return super().load_model()
+
+
+def _port_as_capacity(port):
+  """A load_signal_fn that reports the server's port as its capacity."""
+  return port
 
 
 class _RecordingVLLMHandler(vllm_inference.VLLMCompletionsModelHandler):
@@ -126,7 +149,84 @@ class _RecordingChatHandler(vllm_inference.VLLMChatModelHandler):
     ]
 
 
+def _flag_values(cmd, flag):
+  return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
+
+
 class VLLMInferenceTest(unittest.TestCase):
+  def tearDown(self):
+    for p in multiprocessing.active_children():
+      if p.is_alive():
+        p.terminate()
+        p.join(timeout=5)
+
+  def _start_server(self, env=None, **handler_kwargs):
+    """Loads a handler with stubbed processes; returns (commands, envs)."""
+    commands, envs = [], []
+    with (
+        mock.patch.dict(os.environ,
+                        {'ETCD_ENDPOINTS': 'http://127.0.0.1:2379'}),
+        mock.patch.object(vllm_inference,
+                          'start_process',
+                          _record_start_process(commands, envs=envs)),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          return_value=_FakeClient()),
+        mock.patch.object(PrometheusNumLoadedModelsPublisher, 'start'),
+    ):
+      for var in ('DYN_TCP_RPC_HOST',
+                  'DYN_TCP_RESPONSE_STREAM_HOST',
+                  'GLOO_SOCKET_IFNAME'):
+        os.environ.pop(var, None)
+      os.environ.update(env or {})
+      vllm_inference.VLLMCompletionsModelHandler(
+          model_name='test-model', **handler_kwargs).load_model()
+    return commands, envs
+
+  def test_native_vllm_server_host(self):
+    for name, kwargs, expected in [
+        ('default', {}, '127.0.0.1'),
+        # Regression guard: user value wins.
+        ('override', {'host': '0.0.0.0'}, '0.0.0.0'),
+    ]:
+      with self.subTest(name):
+        commands, _ = self._start_server(vllm_server_kwargs=kwargs)
+        self.assertEqual([expected], _flag_values(commands[0], '--host'))
+
+  def test_dynamo_frontend_http_host(self):
+    for name, kwargs, expected in [
+        ('default', {}, '127.0.0.1'),
+        # Regression guard: user value wins.
+        ('override', {'http-host': '0.0.0.0'}, '0.0.0.0'),
+    ]:
+      with self.subTest(name):
+        commands, _ = self._start_server(
+            use_dynamo=True, dynamo_frontend_kwargs=kwargs)
+        self.assertIn('dynamo.frontend', commands[0])
+        self.assertEqual([expected], _flag_values(commands[0], '--http-host'))
+
+  def test_server_env_defaults(self):
+    lo_default = 'lo' if sys.platform.startswith('linux') else None
+    for process, use_dynamo, index, module, var, env, expected in [
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
+        ('dynamo frontend', True, 0, 'dynamo.frontend',
+         'DYN_TCP_RESPONSE_STREAM_HOST', {}, lo_default),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {}, '127.0.0.1'),
+        # Regression guard: existing value wins.
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'DYN_TCP_RPC_HOST', {'DYN_TCP_RPC_HOST': 'custom'}, 'custom'),
+        ('dynamo worker', True, 1, 'dynamo.vllm',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
+        ('native server', False, 0, 'vllm.entrypoints.openai.api_server',
+         'GLOO_SOCKET_IFNAME', {}, lo_default),
+    ]:
+      with self.subTest(process=process, var=var, env=env):
+        commands, envs = self._start_server(env=env, use_dynamo=use_dynamo)
+        self.assertIn(module, commands[index])
+        self.assertEqual(expected, envs[index].get(var))
+
   def test_native_vllm_starts_single_server_process(self):
     commands = []
     with (
@@ -321,6 +421,48 @@ class VLLMInferenceTest(unittest.TestCase):
       thread.join(timeout=5)
       self.assertFalse(thread.is_alive())
       self.assertTrue(publisher._stop_event.is_set())
+
+  def test_autoscaling_signal_is_published_in_the_worker_process(self):
+    """RunInference hosts _VLLMModelServer in the worker so metrics arrive."""
+    self.assertFalse(
+        vllm_inference.VLLMCompletionsModelHandler(
+            'test-model').should_spawn_model_process())
+    self.assertFalse(
+        vllm_inference.VLLMChatModelHandler(
+            'test-model').should_spawn_model_process())
+
+    tag = 'worker_process_' + uuid.uuid4().hex
+    cell = MetricsEnvironment.process_wide_container().get_distribution(
+        MetricName(
+            autoscaling_metrics.MODEL_MANAGER_METRICS_NAMESPACE,
+            autoscaling_metrics.NUM_LOADED_MODELS_METRIC_PREFIX + tag))
+    # addCleanup runs LIFO: stop the server/publisher before resetting cell.
+    self.addCleanup(cell.reset)
+    self.addCleanup(
+        lambda: multi_process_shared.MultiProcessShared(
+            lambda: None, tag + '0', spawn_process=False).unsafe_hard_delete())
+    handler = _StubbedVLLMHandler(
+        model_name='test-model',
+        autoscaling_config=AutoscalingMetricConfig(
+            poll_interval_secs=0.05, load_signal_fn=_port_as_capacity))
+    dofn = base._RunInferenceDoFn(
+        handler, time, metrics_namespace=None, model_tag=tag)
+    with (
+        mock.patch.object(vllm_inference,
+                          'start_process',
+                          vllm_inference.start_process),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          vllm_inference.getVLLMClient),
+    ):
+      dofn.setup()
+
+    deadline = time.monotonic() + 10
+    while cell.get_cumulative().count == 0 and time.monotonic() < deadline:
+      time.sleep(0.05)
+    published = cell.get_cumulative()
+    self.assertGreaterEqual(published.count, 1)
+    self.assertEqual((published.min, published.max), (10001, 10001))
 
   def test_autoscaling_tag_prefers_run_inference_identifier(self):
     """The metric tag is the identifier RunInference reports (uuid or given).

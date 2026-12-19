@@ -47,6 +47,24 @@ Granularity of changes:
  - Avoid keeping in history formatting messages such as checkstyle or spotless
    fixes.  Squash such commits with previous one.
 
+## Triaging and handling low-quality or unengaged PRs
+
+Maintainer review bandwidth is a limited shared resource. Committers are explicitly empowered to pause, convert to draft, or close low-quality or unengaged PRs ("AI dumps") without guilt so review attention stays focused on valuable, well-owned changes. Focus enforcement on **output quality and human ownership**, not on proving whether AI was used (see [AI_POLICY.md](../AI_POLICY.md)).
+
+Recommended actions:
+
+ - **Convert to draft** when a PR is not ready for human review—for example, when CI/lint or automated review findings are unresolved, the PR is missing required explanation/tests, or replies to review comments appear to be unedited LLM output lacking human engagement.
+ - **Close the PR** when it is clearly an unengaged "AI dump", appears to come from a fully autonomous external bot, does not address a real problem, or the author cannot explain and defend the change after follow-up.
+
+Feel free to use or adapt these short response templates:
+
+ - *Converting to draft due to unedited AI replies / lack of engagement:*
+   > Converting this PR to draft for now. Per our [AI Policy](https://github.com/apache/beam/blob/master/AI_POLICY.md), review replies need to be written in your own words and directly address the questions raised. Please review the feedback carefully, reply directly to the open questions, and mark the PR ready for review when it's ready for another look.
+ - *Converting to draft when author cannot explain or PR is not ready:*
+   > Converting this PR to draft—we expect the author to act as the first reviewer and be able to explain and verify the changes (see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). Please update the PR with the requested details/tests and mark it ready for review once you've verified everything.
+ - *Closing an unengaged PR or low-value AI dump:*
+   > Closing this PR because it does not appear to have active human ownership / clear motivation matching our [AI Policy](https://github.com/apache/beam/blob/master/AI_POLICY.md). If you are actively using Beam and want to work through this change directly, feel free to reopen with a clear explanation of the problem and how you tested the fix.
+
 ## Always get to LGTM ("Looks good to me!")
 
 After a pull request goes through rounds of reviews and revisions, it will

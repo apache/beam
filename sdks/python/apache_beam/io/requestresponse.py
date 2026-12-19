@@ -391,19 +391,26 @@ def _reattach_window_metadata(
   2. If identity fails, fall back to equality (``==``) so reconstructed
      values such as new ``beam.Row`` instances still match.
   3. Otherwise (plain response items, or no match), use positional
-     alignment with the original batch order.
+     alignment only when ``len(resp_list) == len(windowed_elements)``.
+     If the response count differs from the batch size, unmatched items
+     fall back to ``window.max_timestamp()`` (matching ``BatchElements``)
+     instead of borrowing another element's event-time timestamp.
 
   A non-iterable / scalar response (including ``bytes``, ``str``, and
-  ``beam.Row``) is wrapped with the first element's metadata.
+  ``beam.Row``) is wrapped with the single element's metadata when the
+  batch has size 1, or ``window.max_timestamp()`` for larger batches.
   """
+  w0 = windowed_elements[0]
+  fallback_ts = w0.windows[0].max_timestamp()
   if not isinstance(raw_responses, collections.abc.Iterable) or isinstance(
       raw_responses, (bytes, str, beam.Row)):
-    w0 = windowed_elements[0]
+    scalar_ts = w0.timestamp if len(windowed_elements) == 1 else fallback_ts
     return [
-        _WindowedElement(raw_responses, w0.timestamp, w0.windows, w0.pane_info)
+        _WindowedElement(raw_responses, scalar_ts, w0.windows, w0.pane_info)
     ]
 
   resp_list = list(raw_responses)
+  allow_positional = len(resp_list) == len(windowed_elements)
   by_id: dict[int, collections.deque[_WindowedElement]] = (
       collections.defaultdict(collections.deque))
   for w in windowed_elements:
@@ -430,16 +437,21 @@ def _reattach_window_metadata(
             if rem_id in by_id and matched_w in by_id[rem_id]:
               by_id[rem_id].remove(matched_w)
             break
-    if matched_w is None:
-      matched_w = (
-          windowed_elements[idx]
-          if idx < len(windowed_elements) else windowed_elements[-1])
-    wrapped.append(
-        _WindowedElement(
-            resp_item,
-            matched_w.timestamp,
-            matched_w.windows,
-            matched_w.pane_info))
+    if matched_w is not None:
+      wrapped.append(
+          _WindowedElement(
+              resp_item,
+              matched_w.timestamp,
+              matched_w.windows,
+              matched_w.pane_info))
+    elif allow_positional:
+      pos_w = windowed_elements[idx]
+      wrapped.append(
+          _WindowedElement(
+              resp_item, pos_w.timestamp, pos_w.windows, pos_w.pane_info))
+    else:
+      wrapped.append(
+          _WindowedElement(resp_item, fallback_ts, w0.windows, w0.pane_info))
   return wrapped
 
 

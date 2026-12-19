@@ -34,7 +34,7 @@ dependencies {
     implementation library.java.proto_google_cloud_secret_manager_v1
     implementation library.java.protobuf_java
     implementation library.java.slf4j_api
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation project(path: ":sdks:java:extensions:google-cloud-platform-core")
     permitUnusedDeclared project(path: ":sdks:java:extensions:google-cloud-platform-core")
     // ------------------------- TEST DEPENDENCIES -------------------------

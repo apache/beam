@@ -38,7 +38,12 @@ import org.apache.beam.sdk.values.PCollectionView;
  * element and VideoContext as input.
  *
  * <p>Service account with proper permissions is required to use these transforms.
+ *
+ * @deprecated The Google Cloud Video Intelligence API is deprecated and no longer generally
+ *     available to projects without prior access. Consider migrating to Gemini / Vertex AI
+ *     multimodal models. See https://github.com/apache/beam/issues/40084 for details.
  */
+@Deprecated
 public class VideoIntelligence {
 
   /**
@@ -47,7 +52,9 @@ public class VideoIntelligence {
    * @param featureList List of features to be annotated
    * @param contextSideInput Optional side input with map of contexts to URIs
    * @return PTransform performing the necessary operations
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static AnnotateVideoFromUri annotateFromURI(
       List<Feature> featureList, PCollectionView<Map<String, VideoContext>> contextSideInput) {
     return new AnnotateVideoFromUri(contextSideInput, featureList);
@@ -59,7 +66,9 @@ public class VideoIntelligence {
    * @param featureList List of features to be annotated
    * @param contextSideInput Optional side input with map of contexts to ByteStrings
    * @return PTransform performing the necessary operations
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static AnnotateVideoFromBytes annotateFromBytes(
       PCollectionView<Map<ByteString, VideoContext>> contextSideInput, List<Feature> featureList) {
     return new AnnotateVideoFromBytes(contextSideInput, featureList);
@@ -70,7 +79,9 @@ public class VideoIntelligence {
    *
    * @param featureList List of features to be annotated
    * @return PTransform performing the necessary operations
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static AnnotateVideoFromURIWithContext annotateFromUriWithContext(
       List<Feature> featureList) {
     return new AnnotateVideoFromURIWithContext(featureList);
@@ -81,7 +92,9 @@ public class VideoIntelligence {
    *
    * @param featureList List of features to be annotated
    * @return PTransform performing the necessary operations
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static AnnotateVideoFromBytesWithContext annotateFromBytesWithContext(
       List<Feature> featureList) {
     return new AnnotateVideoFromBytesWithContext(featureList);
@@ -91,7 +104,10 @@ public class VideoIntelligence {
    * A PTransform taking a PCollection of {@link String} and an optional side input with a context
    * map and emitting lists of {@link VideoAnnotationResults} for each element. Calls Cloud AI
    * VideoIntelligence.
+   *
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static class AnnotateVideoFromUri
       extends PTransform<PCollection<String>, PCollection<List<VideoAnnotationResults>>> {
 
@@ -114,7 +130,10 @@ public class VideoIntelligence {
    * A PTransform taking a PCollection of {@link ByteString} and an optional side input with a
    * context map and emitting lists of {@link VideoAnnotationResults} for each element. Calls Cloud
    * AI VideoIntelligence.
+   *
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static class AnnotateVideoFromBytes
       extends PTransform<PCollection<ByteString>, PCollection<List<VideoAnnotationResults>>> {
 
@@ -138,7 +157,10 @@ public class VideoIntelligence {
    * A PTransform taking a PCollection of {@link KV} of {@link String} and {@link VideoContext} and
    * emitting lists of {@link VideoAnnotationResults} for each element. Calls Cloud AI
    * VideoIntelligence.
+   *
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static class AnnotateVideoFromURIWithContext
       extends PTransform<
           PCollection<KV<String, VideoContext>>, PCollection<List<VideoAnnotationResults>>> {
@@ -160,7 +182,10 @@ public class VideoIntelligence {
    * A PTransform taking a PCollection of {@link KV} of {@link ByteString} and {@link VideoContext}
    * and emitting lists of {@link VideoAnnotationResults} for each element. Calls Cloud AI
    * VideoIntelligence.
+   *
+   * @deprecated See {@link VideoIntelligence} deprecation notice.
    */
+  @Deprecated
   public static class AnnotateVideoFromBytesWithContext
       extends PTransform<
           PCollection<KV<ByteString, VideoContext>>, PCollection<List<VideoAnnotationResults>>> {

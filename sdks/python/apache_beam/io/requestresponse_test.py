@@ -270,13 +270,36 @@ class TestCaller(unittest.TestCase):
     matched = _reattach_window_metadata([w1, w2], reconstructed_responses)
     self.assertEqual([float(m.timestamp) for m in matched], [200.0, 100.0])
 
-    # Positional non-tuple responses.
+    # Positional non-tuple responses when counts match.
     pos_matched = _reattach_window_metadata([w1, w2], ['resp1', 'resp2'])
     self.assertEqual([float(m.timestamp) for m in pos_matched], [100.0, 200.0])
 
-    # Scalar response fallback.
+    # Fewer non-tuple responses than inputs must NOT shift timestamps to
+    # another element's event time; they fall back to window.max_timestamp().
+    w3 = _WindowedElement(beam.Row(id=3), Timestamp(300), (GlobalWindow(), ))
+    fewer_plain = _reattach_window_metadata([w1, w2, w3],
+                                            ['found-b', 'found-c'])
+    self.assertEqual(
+        [m.timestamp for m in fewer_plain],
+        [GlobalWindow().max_timestamp(), GlobalWindow().max_timestamp()],
+    )
+
+    # Fewer (request, response) tuple responses still match exact timestamps.
+    fewer_tuples = _reattach_window_metadata(
+        [w1, w2, w3],
+        [
+            (beam.Row(id=2), beam.Row(val='b')),
+            (beam.Row(id=3), beam.Row(val='c')),
+        ],
+    )
+    self.assertEqual([float(m.timestamp) for m in fewer_tuples], [200.0, 300.0])
+
+    # Scalar response fallback: size 1 keeps element timestamp; size > 1 uses
+    # window.max_timestamp().
     scalar_matched = _reattach_window_metadata([w1], 'single_resp')
     self.assertEqual(float(scalar_matched[0].timestamp), 100.0)
+    multi_scalar = _reattach_window_metadata([w1, w2], 'batch_resp')
+    self.assertEqual(multi_scalar[0].timestamp, GlobalWindow().max_timestamp())
 
     from apache_beam.io.requestresponse import FlattenBatch
     self.assertEqual(

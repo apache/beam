@@ -27,6 +27,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Ints;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -56,8 +58,6 @@ import org.apache.beam.sdk.fn.stream.PrefetchableIterable;
 import org.apache.beam.sdk.fn.stream.PrefetchableIterator;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.junit.Test;
 import org.junit.experimental.runners.Enclosed;
 import org.junit.runner.RunWith;
@@ -271,6 +271,88 @@ public class StateFetchingIteratorsTest {
       stateRequestCount = fakeStateClient.getCallCount();
       assertEquals(3, (int) iterator.next());
       assertEquals(stateRequestCount, fakeStateClient.getCallCount());
+    }
+
+    @Test
+    public void testIsReadyBecomesTrueAfterPrefetch() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      // Chunk size 4 means 1 integer per chunk
+      CachingStateIterable<Integer> iterable = create(4, expected);
+      PrefetchableIterator<Integer> iterator = iterable.iterator();
+      assertFalse(iterator.isReady());
+      iterator.prefetch();
+      // After prefetch completes, isReady() must return true according to PrefetchableIterator
+      // contract
+      assertTrue(iterator.isReady());
+      assertEquals(0, (int) iterator.next());
+    }
+
+    @Test
+    public void testIsReadyRepositionsAfterAdvancingThroughCachedBlocks() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      CachingStateIterable<Integer> iterable = create(4, expected);
+      PrefetchableIterator<Integer> iterator1 = iterable.iterator();
+      // Loads block 0 (value 0) and eagerly prefetches chunk 1 on iterator1's underlying iterator
+      assertEquals(0, (int) iterator1.next());
+
+      // Another iterator reads block 0 from cache and loads block 1 (value 1) into cache
+      PrefetchableIterator<Integer> iterator2 = iterable.iterator();
+      assertEquals(0, (int) iterator2.next());
+      assertEquals(1, (int) iterator2.next());
+
+      // iterator1 advances through cached block 1; next is uncached block 2, so isReady() must
+      // seek past the stale prefetch for chunk 1 and report false until block 2 is prefetched
+      assertEquals(1, (int) iterator1.next());
+      assertFalse(iterator1.isReady());
+      iterator1.prefetch();
+      assertTrue(iterator1.isReady());
+      assertEquals(2, (int) iterator1.next());
+    }
+
+    @Test
+    public void testIsReadyRepositionsAfterCacheEviction() throws Exception {
+      int[] expected = new int[] {0, 1, 2, 3};
+      StateRequest requestForFirstChunk =
+          StateRequest.newBuilder()
+              .setStateKey(
+                  StateKey.newBuilder()
+                      .setBagUserState(
+                          StateKey.BagUserState.newBuilder()
+                              .setTransformId("transformId")
+                              .setUserStateId("stateId")
+                              .setKey(ByteString.copyFromUtf8("key"))
+                              .setWindow(ByteString.copyFromUtf8("window"))))
+              .setGet(StateGetRequest.getDefaultInstance())
+              .build();
+      FakeBeamFnStateClient fakeStateClient =
+          new FakeBeamFnStateClient(
+              BigEndianIntegerCoder.of(),
+              ImmutableMap.of(requestForFirstChunk.getStateKey(), Ints.asList(expected)),
+              4);
+      Cache<StateFetchingIterators.IterableCacheKey, Blocks<Integer>> cache = Caches.eternal();
+      CachingStateIterable<Integer> iterable =
+          new CachingStateIterable<>(
+              cache, fakeStateClient, requestForFirstChunk, BigEndianIntegerCoder.of());
+
+      PrefetchableIterator<Integer> iterator1 = iterable.iterator();
+      // Loads block 0 (value 0) and eagerly prefetches chunk 1 on iterator1's underlying iterator
+      assertEquals(0, (int) iterator1.next());
+
+      // Another iterator populates blocks 1 and 2 into the cache
+      PrefetchableIterator<Integer> iterator2 = iterable.iterator();
+      assertEquals(0, (int) iterator2.next());
+      assertEquals(1, (int) iterator2.next());
+      assertEquals(2, (int) iterator2.next());
+
+      // iterator1 reads block 1 from cache, then the cache is evicted
+      assertEquals(1, (int) iterator1.next());
+      cache.remove(StateFetchingIterators.IterableCacheKey.INSTANCE);
+
+      // Next element is uncached block 2, not stale prefetched chunk 1
+      assertFalse(iterator1.isReady());
+      iterator1.prefetch();
+      assertTrue(iterator1.isReady());
+      assertEquals(2, (int) iterator1.next());
     }
 
     @Test
@@ -543,6 +625,18 @@ public class StateFetchingIteratorsTest {
       assertEquals(ByteString.copyFromUtf8("value" + 42), byteStrings.next());
       assertEquals(ByteString.copyFromUtf8("value" + 43), byteStrings.next());
       assertEquals(ByteString.copyFromUtf8("value" + 44), byteStrings.next());
+    }
+
+    @Test
+    public void testSeekCancelsInFlightPrefetch() throws Exception {
+      CompletableFuture<StateResponse> future = new CompletableFuture<>();
+      BeamFnStateClient fakeStateClient = requestBuilder -> future;
+      LazyBlockingStateFetchingIterator byteStrings =
+          new LazyBlockingStateFetchingIterator(fakeStateClient, StateRequest.getDefaultInstance());
+      byteStrings.prefetch();
+      assertFalse(future.isCancelled());
+      byteStrings.seekToContinuationToken(ByteString.copyFromUtf8("other"));
+      assertTrue(future.isCancelled());
     }
 
     private void testFetch(ByteString... expected) {

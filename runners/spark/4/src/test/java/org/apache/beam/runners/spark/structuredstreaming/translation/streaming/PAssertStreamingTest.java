@@ -20,6 +20,7 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Throwables;
 import java.io.IOException;
 import java.io.Serializable;
 import org.apache.beam.runners.spark.StreamingTest;
@@ -43,7 +44,6 @@ import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.joda.time.Duration;
 import org.junit.After;
 import org.junit.ClassRule;
