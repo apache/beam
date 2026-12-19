@@ -17,6 +17,7 @@
 
 """Tests for arrow_type_compatibility."""
 
+import datetime
 import logging
 import unittest
 from typing import Any
@@ -34,6 +35,7 @@ from apache_beam.typehints.arrow_type_compatibility import beam_schema_from_arro
 from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.batch_test import temp_seed
 from apache_beam.typehints.schemas_test import get_test_beam_schemas_protos
+from apache_beam.utils.timestamp import Timestamp
 
 
 @pytest.mark.uses_pyarrow
@@ -79,6 +81,23 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
                     'bar': i / 100, 'baz': str(i)
                 } for i in range(100)
             ]),
+        }),
+    },
+    {
+        'batch_typehint': pa.Table,
+        'element_typehint': row_type.RowTypeConstraint.from_fields([
+            ('ts', Optional[Timestamp]),
+            ('day', Optional[datetime.date]),
+        ]),
+        'batch': pa.Table.from_pydict({
+            'ts': pa.array(
+                [None if i % 9 == 0 else i * 1_000_001 for i in range(100)],
+                type=pa.timestamp('us', tz='UTC')),
+            'day': pa.array([
+                None if i % 7 == 0 else datetime.date(2024, 1, 1)
+                for i in range(100)
+            ],
+                            type=pa.date32()),
         }),
     },
     {
