@@ -31,8 +31,10 @@ from apache_beam.testing.test_utils import PullResponseMessage
 from apache_beam.testing.test_utils import create_pull_response
 
 try:
+  from google.api_core import exceptions as gexc
   from google.cloud import pubsub
 except ImportError:
+  gexc = None
   pubsub = None
 
 
@@ -66,6 +68,19 @@ class PubSubMatcherTest(unittest.TestCase):
     hc_assert_that(self.mock_presult, self.pubsub_matcher)
     self.assertEqual(mock_sub.pull.call_count, 2)
     self.assertEqual(mock_sub.acknowledge.call_count, 2)
+
+  def test_message_matcher_pulls_again_after_deadline(
+      self, mock_get_sub, unused_mock):
+    self.init_matcher(expected_msg=[b'a'])
+    mock_sub = mock_get_sub.return_value
+    # No message arrives while the first pull waits.
+    mock_sub.pull.side_effect = [
+        gexc.DeadlineExceeded('no message yet'),
+        create_pull_response([PullResponseMessage(b'a', {})]),
+    ]
+    hc_assert_that(self.mock_presult, self.pubsub_matcher)
+    self.assertEqual(mock_sub.pull.call_count, 2)
+    self.assertEqual(mock_sub.acknowledge.call_count, 1)
 
   def test_message_matcher_attributes_success(self, mock_get_sub, unsued_mock):
     self.init_matcher(
