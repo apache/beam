@@ -3635,6 +3635,135 @@ class ModelManagerTest(unittest.TestCase):
     finally:
       dofn._model.force_reset()
 
+  def test_generator_run_inference_releases_after_consumption(self):
+    events = []
+
+    class _SpyModelManager:
+      def acquire_model(self, tag, loader_func, metric_tag=None):
+        events.append(('acquire', tag))
+        return 'fake_unique_tag'
+
+      def release_model(self, tag, instance):
+        events.append(('release', tag, instance))
+
+    class _GeneratorHandler(base.ModelHandler[int, int, Any]):
+      def load_model(self):
+        return object()
+
+      def run_inference(self, batch, model, inference_args=None):
+        for item in batch:
+          events.append(('predict', item))
+          yield item * 2
+
+    dofn = base._RunInferenceDoFn(
+        model_handler=_GeneratorHandler(),
+        clock=FakeClock(),
+        metrics_namespace='test',
+        load_model_at_runtime=False,
+        model_tag='tag1',
+        use_model_manager=True)
+    dofn._metrics_collector = None
+    dofn._model_metadata = base._ModelStatus('tag1')
+    dofn._model = base._SharedModelWrapper(_SpyModelManager(), 'tag1')
+
+    with unittest.mock.patch.object(base.multi_process_shared,
+                                    'MultiProcessShared') as mock_shared:
+      mock_shared.return_value.acquire.return_value = object()
+      result = dofn.process([10, 20], None, None)
+
+    self.assertEqual(result, [20, 40])
+    self.assertEqual(
+        events,
+        [
+            ('acquire', 'tag1'),
+            ('predict', 10),
+            ('predict', 20),
+            ('release', 'tag1', 'fake_unique_tag'),
+        ])
+
+  def test_generator_run_inference_oom_and_failed_counter(self):
+    class _FailingGeneratorHandler(base.ModelHandler[int, int, Any]):
+      def __init__(self, exc):
+        self._exc = exc
+
+      def load_model(self):
+        return object()
+
+      def run_inference(self, batch, model, inference_args=None):
+        for _ in batch:
+          raise self._exc
+          yield 0
+
+      def share_model_across_processes(self):
+        return isinstance(self._exc, pickle.PicklingError)
+
+    oom_dofn = base._RunInferenceDoFn(
+        model_handler=_FailingGeneratorHandler(
+            RuntimeError('CUDA out of memory')),
+        clock=FakeClock(),
+        metrics_namespace='test',
+        load_model_at_runtime=False,
+        model_tag='tag1',
+        use_model_manager=False)
+    oom_dofn._metrics_collector = unittest.mock.MagicMock()
+    oom_dofn._model_metadata = base._ModelStatus('tag1')
+    oom_dofn._model = base._SharedModelWrapper([object()], 'tag1')
+
+    fake_torch = unittest.mock.MagicMock()
+    with unittest.mock.patch.dict(sys.modules, {'torch': fake_torch}):
+      with self.assertRaisesRegex(RuntimeError, 'CUDA out of memory'):
+        oom_dofn.process([1], None, None)
+    fake_torch.cuda.empty_cache.assert_called_once()
+    oom_dofn._metrics_collector.failed_batches_counter.inc.assert_called_once_with(
+    )
+
+    # Pickling errors raised inside a generator should be wrapped when
+    # share_model_across_processes() is True and increment failed_batches_counter.
+    pickling_dofn = base._RunInferenceDoFn(
+        model_handler=_FailingGeneratorHandler(
+            pickle.PicklingError('cannot pickle')),
+        clock=FakeClock(),
+        metrics_namespace='test',
+        load_model_at_runtime=False,
+        model_tag='tag1',
+        use_model_manager=False)
+    pickling_dofn._metrics_collector = unittest.mock.MagicMock()
+    pickling_dofn._model_metadata = base._ModelStatus('tag1')
+    pickling_dofn._model = base._SharedModelWrapper([object()], 'tag1')
+    with self.assertRaisesRegex(TypeError, 'Pickling error encountered'):
+      pickling_dofn.process([1], None, None)
+    pickling_dofn._metrics_collector.failed_batches_counter.inc.assert_called_once_with(
+    )
+
+  def test_acquire_proxy_failure_still_releases_model_manager(self):
+    released = []
+
+    class _SpyModelManager:
+      def acquire_model(self, tag, loader_func, metric_tag=None):
+        return 'fake_unique_tag'
+
+      def release_model(self, tag, instance):
+        released.append((tag, instance))
+
+    dofn = base._RunInferenceDoFn(
+        model_handler=SimpleFakeModelHandler(),
+        clock=FakeClock(),
+        metrics_namespace='test',
+        load_model_at_runtime=False,
+        model_tag='tag1',
+        use_model_manager=True)
+    dofn._metrics_collector = base._MetricsCollector('test')
+    dofn._model_metadata = base._ModelStatus('tag1')
+    dofn._model = base._SharedModelWrapper(_SpyModelManager(), 'tag1')
+
+    with unittest.mock.patch.object(base.multi_process_shared,
+                                    'MultiProcessShared') as mock_shared:
+      mock_shared.return_value.acquire.side_effect = RuntimeError('acquire err')
+      with self.assertRaisesRegex(RuntimeError, 'acquire err'):
+        dofn.process([1], None, None)
+
+    self.assertEqual(released, [('tag1', 'fake_unique_tag')])
+
 
 class _PidModel:
   def __init__(self):
