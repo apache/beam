@@ -33,6 +33,7 @@ getting started. In particular, consider the following:
 - Have you shared your intent by creating an issue and commenting that you plan to take it on?
 - If the change is large, have you discussed it on the dev@ mailing list?
 - Is the change being proposed clearly explained and motivated?
+- If you used AI coding tools, have you reviewed our [AI-Assisted Contributions Policy](AI_POLICY.md) and personally reviewed every line of your diff?
 
 These steps and instructions on getting started are outlined below as well.
 
@@ -218,6 +219,9 @@ Execute:
 3. Use descriptive commit messages that make it easy to identify changes and provide a clear history.
 
 4. When your change is ready to be reviewed and merged, create a pull request.
+   - Contributors without write access may have at most **3 open non-draft pull requests** at a time (draft PRs do not count toward this cap; trusted repeat contributors may be added to the allowlist in `.asf.yaml`).
+   - All human authors must personally review every line of their PR and check the author review attestation checkbox in the PR template.
+   - See [AI_POLICY.md](AI_POLICY.md) for full expectations on AI-assisted code, concise human-edited PR descriptions, and human-written replies to review comments.
 
 5. Link to the issue you are addressing in your pull request.
 

@@ -279,7 +279,7 @@ class IntervalWindow(windowed_value._IntervalWindowBase, BoundedWindow):
 
   def intersects(self, other: 'IntervalWindow') -> bool:
     return (
-        other._start_micros < self._end_micros or
+        other._start_micros < self._end_micros and
         self._start_micros < other._end_micros)
 
   def union(self, other: 'IntervalWindow') -> 'IntervalWindow':

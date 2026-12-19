@@ -62,18 +62,18 @@ Keep pull request descriptions concise and scannable—**do not** generate multi
 Before opening or updating a PR, run the relevant local checks and fix all failures:
 
 - **License headers & formatting (all PRs):**
-  - Every new source, doc, workflow, and config file MUST include the Apache 2.0 license header (see `.agent/skills/license-compliance/SKILL.md`).
+  - Every new source, doc, workflow, and config file MUST include the Apache 2.0 license header (see `.agents/skills/license-compliance/SKILL.md`).
   - Run `./gradlew :rat :whitespacePreCommit` (and `./gradlew :validateChanges` if `CHANGES.md` was modified).
 - **Java:** `./gradlew spotlessApply` and targeted module `:test` / `:checkstyleMain` / `:checkstyleTest`.
-- **Python:** Run `yapf` / `ruff` / `pyrefly` / `pytest` on modified modules (see `.agent/skills/python-development/SKILL.md`).
+- **Python:** Run `yapf` / `ruff` / `pyrefly` / `pytest` on modified modules (see `.agents/skills/python-development/SKILL.md`).
 - **Go:** Run `gofmt`, `go vet`, and `go test ./...` on modified packages in `sdks/go/`.
 - **GitHub Actions / `pr-bot`:** Run `./gradlew :beam-test-gha:preCommit` for `.github/workflows/**` changes and `npm run build && npm test` in `scripts/ci/pr-bot/` for `pr-bot` changes.
 
 ## Repository Skills & Documentation
 
-Detailed domain guides live under `.agent/skills/` (index in [.agent/skills/README.md](.agent/skills/README.md)):
+Detailed domain guides live under `.agents/skills/` (index in [.agents/skills/README.md](.agents/skills/README.md)):
 
-- [contributing](.agent/skills/contributing/SKILL.md) — PR workflow, review process, and `core` component guidance
-- [license-compliance](.agent/skills/license-compliance/SKILL.md) — Required Apache 2.0 headers by file type
-- [java-development](.agent/skills/java-development/SKILL.md), [python-development](.agent/skills/python-development/SKILL.md), [yaml-development](.agent/skills/yaml-development/SKILL.md) — SDK build and test commands
-- [gradle-build](.agent/skills/gradle-build/SKILL.md), [ci-cd](.agent/skills/ci-cd/SKILL.md), [runners](.agent/skills/runners/SKILL.md), [io-connectors](.agent/skills/io-connectors/SKILL.md)
+- [contributing](.agents/skills/contributing/SKILL.md) — PR workflow, review process, and `core` component guidance
+- [license-compliance](.agents/skills/license-compliance/SKILL.md) — Required Apache 2.0 headers by file type
+- [java-development](.agents/skills/java-development/SKILL.md), [python-development](.agents/skills/python-development/SKILL.md), [yaml-development](.agents/skills/yaml-development/SKILL.md) — SDK build and test commands
+- [gradle-build](.agents/skills/gradle-build/SKILL.md), [ci-cd](.agents/skills/ci-cd/SKILL.md), [runners](.agents/skills/runners/SKILL.md), [io-connectors](.agents/skills/io-connectors/SKILL.md)
