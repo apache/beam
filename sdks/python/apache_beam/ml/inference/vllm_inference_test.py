@@ -813,6 +813,9 @@ class VLLMInferenceTest(unittest.TestCase):
         server.check_connectivity(retries=-1)
       self.assertEqual(2, len(commands))
 
+      self.assertEqual(10003, server.get_server_port())
+      self.assertEqual(3, len(commands))
+
 
 if __name__ == '__main__':
   unittest.main()
