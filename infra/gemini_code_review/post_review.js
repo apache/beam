@@ -176,35 +176,64 @@ async function postReview({ github, context, core, env = process.env }) {
     ? fs.readFileSync(TURN_LIMITED_PATH, 'utf8').trim()
     : '';
   if (turnLimitedNotice) {
+    const threadsPath = resolveThreadsPath(env);
+    const threadsData = threadsPath
+      ? JSON.parse(fs.readFileSync(threadsPath, 'utf8'))
+      : null;
+    const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
+    const shouldApply = priorBlockingCount === 0;
+    const statusSentence = shouldApply
+      ? `The \`${READY_FOR_HUMAN_LABEL}\` label has been added so this PR can proceed to human review; you can also comment \`/gemini review\` to retry.`
+      : `Because ${priorBlockingCount} prior unresolved Critical/High/Medium review thread(s) remain, \`${READY_FOR_HUMAN_LABEL}\` was not applied. Please resolve those threads and comment \`/gemini review\` to retry.`;
+    const fullNotice = `${turnLimitedNotice}\n\n${statusSentence}`;
+
     if (dryRun) {
       core.info(
-        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and add \`${READY_FOR_HUMAN_LABEL}\`.\n${turnLimitedNotice}`
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
       );
       if (env.GITHUB_STEP_SUMMARY) {
         fs.appendFileSync(
           env.GITHUB_STEP_SUMMARY,
-          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** true\n\n${turnLimitedNotice}\n`,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n\n${fullNotice}\n`,
           'utf8'
         );
       }
       return;
     }
-    await syncReadyForHumanLabel({
-      github,
-      context,
-      core,
-      prNumber,
-      shouldApply: true,
-      dryRun,
-    });
-    await github.rest.issues.createComment({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: prNumber,
-      body: turnLimitedNotice,
-    });
+
+    if (shouldApply) {
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+      await syncReadyForHumanLabel({
+        github,
+        context,
+        core,
+        prNumber,
+        shouldApply: true,
+        dryRun,
+      });
+    } else {
+      await syncReadyForHumanLabel({
+        github,
+        context,
+        core,
+        prNumber,
+        shouldApply: false,
+        dryRun,
+      });
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+    }
     core.warning(
-      `Posted turn-limited incomplete-review issue comment and added \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber} (not a PR review on headSha).`
+      `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (${shouldApply ? 'added' : 'removed'} \`${READY_FOR_HUMAN_LABEL}\`, priorBlocking=${priorBlockingCount}; not a PR review on headSha).`
     );
     return;
   }

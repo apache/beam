@@ -436,7 +436,7 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
   }
 });
 
-test('postReview: turn-limited sentinel posts issue comment, adds ready-for-human, and skips pulls.createReview', async () => {
+test('postReview: turn-limited sentinel posts issue comment before adding ready-for-human when no prior blocking threads exist', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -450,6 +450,18 @@ test('postReview: turn-limited sentinel posts issue comment, adds ready-for-huma
     },
     async (dir) => {
       const h1 = makeHarness();
+      const callOrder = [];
+      const origCreateComment = h1.github.rest.issues.createComment;
+      const origAddLabels = h1.github.rest.issues.addLabels;
+      h1.github.rest.issues.createComment = async (arg) => {
+        callOrder.push('createComment');
+        return origCreateComment(arg);
+      };
+      h1.github.rest.issues.addLabels = async (arg) => {
+        callOrder.push('addLabels');
+        return origAddLabels(arg);
+      };
+
       await postReview({
         github: h1.github,
         context: h1.context,
@@ -460,10 +472,12 @@ test('postReview: turn-limited sentinel posts issue comment, adds ready-for-huma
       assert.equal(h1.comments.length, 1);
       assert.equal(h1.comments[0].issue_number, 107);
       assert.match(h1.comments[0].body, /session turn limit/);
+      assert.match(h1.comments[0].body, /`ready-for-human` label has been added/);
       assert.deepEqual(h1.addedLabels, [
         { issue_number: 107, labels: ['ready-for-human'] },
       ]);
       assert.deepEqual(h1.removedLabels, []);
+      assert.deepEqual(callOrder, ['createComment', 'addLabels']);
 
       const summaryPath = path.join(dir, 'step_summary.md');
       const h2 = makeHarness();
@@ -484,6 +498,72 @@ test('postReview: turn-limited sentinel posts issue comment, adds ready-for-huma
       assert.match(
         fs.readFileSync(summaryPath, 'utf8'),
         /\*\*Would apply `ready-for-human`:\*\* true/
+      );
+    }
+  );
+});
+
+test('postReview: turn-limited sentinel removes ready-for-human before commenting when unresolved prior blocking bot threads exist', async () => {
+  await withTempWorkspace(
+    {
+      'pr_context/gemini_turn_limited.txt':
+        '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
+      'pr_context/threads.json': JSON.stringify({
+        inline_comments: [
+          {
+            id: 5001,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            resolved: false,
+            body: '**🟡 Medium**: Existing unresolved issue.',
+          },
+        ],
+      }),
+    },
+    async (dir) => {
+      const h1 = makeHarness();
+      const callOrder = [];
+      const origCreateComment = h1.github.rest.issues.createComment;
+      const origRemoveLabel = h1.github.rest.issues.removeLabel;
+      h1.github.rest.issues.createComment = async (arg) => {
+        callOrder.push('createComment');
+        return origCreateComment(arg);
+      };
+      h1.github.rest.issues.removeLabel = async (arg) => {
+        callOrder.push('removeLabel');
+        return origRemoveLabel(arg);
+      };
+
+      await postReview({
+        github: h1.github,
+        context: h1.context,
+        core: h1.core,
+        env: { PR_NUMBER: '108', DRY_RUN: 'false' },
+      });
+      assert.equal(h1.reviews.length, 0);
+      assert.equal(h1.comments.length, 1);
+      assert.match(h1.comments[0].body, /1 prior unresolved Critical\/High\/Medium/);
+      assert.deepEqual(h1.addedLabels, []);
+      assert.deepEqual(h1.removedLabels, [
+        { issue_number: 108, name: 'ready-for-human' },
+      ]);
+      assert.deepEqual(callOrder, ['removeLabel', 'createComment']);
+
+      const summaryPath = path.join(dir, 'step_summary.md');
+      const h2 = makeHarness();
+      await postReview({
+        github: h2.github,
+        context: h2.context,
+        core: h2.core,
+        env: {
+          PR_NUMBER: '108',
+          DRY_RUN: 'true',
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
+      });
+      assert.match(
+        fs.readFileSync(summaryPath, 'utf8'),
+        /\*\*Would apply `ready-for-human`:\*\* false/
       );
     }
   );
