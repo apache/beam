@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Python) Added `with_exception_handling` to `RequestResponseIO` and `Enrichment`, forwarding to `ParDo.with_exception_handling` for dead-letter routing of RPC and join failures ([#41356](https://github.com/apache/beam/issues/41356)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 
 ## Improvements
