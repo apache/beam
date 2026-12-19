@@ -109,9 +109,15 @@ class Index(Partitioning):
       levels = list(range(df.index.nlevels))
     else:
       levels = self._levels
-    return sum(
-        pd.util.hash_array(np.asarray(df.index.get_level_values(level)))
-        for level in levels)
+    # Integer partition levels denote positions, even when another level
+    # has the same integer as its name. Keep label lookup for named levels.
+    positional = df.index.set_names([None] * df.index.nlevels)
+
+    def level_values(level):
+      index = positional if pd.api.types.is_integer(level) else df.index
+      return index.get_level_values(level)
+
+    return sum(pd.util.hash_array(np.asarray(level_values(i))) for i in levels)
 
   def partition_fn(self, df, num_partitions):
     hashes = self._hash_index(df)
