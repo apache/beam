@@ -60,7 +60,7 @@ EOF
 # trusted guide is pinned in system memory via context.fileName above.
 
 # --- Pass 1: Adversarial Hunter (high recall, free-form Markdown, no threads.json) ---
-PASS1_MAX_TURNS=70
+PASS1_MAX_TURNS=130
 write_gemini_settings "${PASS1_MAX_TURNS}"
 cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g; s|__PASS1_MAX_TURNS__|${PASS1_MAX_TURNS}|g" > hunter_prompt.txt
 You are Pass 1 (Adversarial Hunter) of an autonomous two-pass Apache Beam code
@@ -150,9 +150,9 @@ fi
 
 # --- Pass 2: Skeptical Verifier & JSON Formatter (high precision, strict JSON) ---
 if [ "${p1_needs_direct_review}" = "true" ]; then
-  PASS2_MAX_TURNS=50
+  PASS2_MAX_TURNS=90
 else
-  PASS2_MAX_TURNS=45
+  PASS2_MAX_TURNS=70
 fi
 write_gemini_settings "${PASS2_MAX_TURNS}"
 cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g; s|__PASS2_MAX_TURNS__|${PASS2_MAX_TURNS}|g" > verifier_prompt.txt

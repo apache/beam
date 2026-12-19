@@ -91,7 +91,7 @@ function runAgentWithStubNpx(stubScript) {
   }
 }
 
-test('run_review_agent.sh: Pass 1 success gives Pass 2 45 turns', () => {
+test('run_review_agent.sh: Pass 1 success gives Pass 2 70 turns', () => {
   const { result, calls, response, turnLimited, hunterPrompt, verifierPrompt } =
     runAgentWithStubNpx(`#!/usr/bin/env bash
 turns=$(jq -r .model.maxSessionTurns .gemini/settings.json)
@@ -104,14 +104,14 @@ else
 fi
 `);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(calls, ['70', '45']);
-  assert.match(hunterPrompt, /70-turn/);
-  assert.match(verifierPrompt, /45-turn/);
+  assert.deepEqual(calls, ['130', '70']);
+  assert.match(hunterPrompt, /130-turn/);
+  assert.match(verifierPrompt, /70-turn/);
   assert.equal(turnLimited, null);
   assert.match(response, /All good/);
 });
 
-test('run_review_agent.sh: Pass 1 exit 53 escalates Pass 2 to 50 turns and handles Pass 2 FatalTurnLimitedError without Pass 2b', () => {
+test('run_review_agent.sh: Pass 1 exit 53 escalates Pass 2 to 90 turns and handles Pass 2 FatalTurnLimitedError without Pass 2b', () => {
   const { result, calls, response, turnLimited, verifierPrompt } =
     runAgentWithStubNpx(`#!/usr/bin/env bash
 turns=$(jq -r .model.maxSessionTurns .gemini/settings.json)
@@ -125,13 +125,13 @@ else
 fi
 `);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(calls, ['70', '50']);
-  assert.match(verifierPrompt, /50-turn/);
+  assert.deepEqual(calls, ['130', '90']);
+  assert.match(verifierPrompt, /90-turn/);
   assert.equal(response, null);
   assert.match(turnLimited, /session turn limit/);
 });
 
-test('run_review_agent.sh: Pass 1 empty output escalates Pass 2 to 50 turns', () => {
+test('run_review_agent.sh: Pass 1 empty output escalates Pass 2 to 90 turns', () => {
   const { result, calls, turnLimited } = runAgentWithStubNpx(`#!/usr/bin/env bash
 turns=$(jq -r .model.maxSessionTurns .gemini/settings.json)
 echo "$turns" >> "$STUB_LOG"
@@ -143,7 +143,7 @@ else
 fi
 `);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(calls, ['70', '50']);
+  assert.deepEqual(calls, ['130', '90']);
   assert.equal(turnLimited, null);
 });
 
@@ -160,5 +160,5 @@ else
 fi
 `);
   assert.equal(result.status, 1);
-  assert.deepEqual(calls, ['70', '45']);
+  assert.deepEqual(calls, ['130', '70']);
 });
