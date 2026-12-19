@@ -53,7 +53,7 @@ public class WindmillStateInternals<K> implements StateInternals {
 
   private final WindmillStateCache.ForKeyAndFamily cache;
   private final CachingStateTable workItemState;
-  private final CachingStateTable workItemDerivedState;
+  @VisibleForTesting final CachingStateTable workItemDerivedState;
   private final Supplier<Closeable> scopedReadStateSupplier;
 
   private boolean poisoned = false;
@@ -62,10 +62,30 @@ public class WindmillStateInternals<K> implements StateInternals {
     this.poisoned = true;
   }
 
+  /**
+   * Releases per-work-item references (such as {@link WindmillStateReader}, {@code
+   * scopedReadStateSupplier}, and any work-item scratch state cleared by {@link
+   * WindmillState#cleanupAfterWorkItem()}) from all states bound in this work item when the work
+   * item is aborted without calling {@link #persist}, and poisons this {@link
+   * WindmillStateInternals}.
+   */
+  public void cleanupAfterAbort() {
+    for (WindmillState location : workItemState.values()) {
+      location.cleanupAfterWorkItem();
+    }
+    workItemState.clear();
+    for (WindmillState location : workItemDerivedState.values()) {
+      location.cleanupAfterWorkItem();
+    }
+    workItemDerivedState.clear();
+    this.poisoned = true;
+  }
+
   private void checkNotPoisoned() {
     if (poisoned) {
       throw new IllegalStateException(
-          "WindmillStateInternals is poisoned and cannot be used after flushState().");
+          "WindmillStateInternals is poisoned and cannot be used after flushState() or"
+              + " cleanupAfterAbort().");
     }
   }
 

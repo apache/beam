@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
 import com.google.common.base.Supplier;
@@ -31,6 +32,7 @@ import org.apache.beam.runners.core.StateTag;
 import org.apache.beam.runners.core.StateTags;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.WindmillComputationKey;
+import org.apache.beam.runners.dataflow.worker.util.common.worker.InternedByteString;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.State;
@@ -692,5 +694,206 @@ public class WindmillStateCacheTest {
     assertEquals(
         Optional.of(new TestState("g1")),
         getFromCache(keyCache1, StateNamespaces.global(), new TestStateTagWithBadEquality("tag1")));
+  }
+
+  @Test
+  public void testGetMaxOrderedListCacheBytesRespectsSegmentCapAndSiblingWeight() {
+    // 16 MB cache with default concurrency level -> positive segmentCap = maxSegmentWeight / 4.
+    WindmillStateCache sizedCache = WindmillStateCache.builder().setSizeMb(16).build();
+    WindmillStateCache.ForKeyAndFamily keyCache =
+        sizedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 1L)
+            .forFamily(STATE_FAMILY);
+    StateNamespace ns = StateNamespaces.global();
+    InternedByteString listKey = windmillTagEncoding.stateTag(ns, new TestStateTag("list"));
+    InternedByteString siblingKey = windmillTagEncoding.stateTag(ns, new TestStateTag("sibling"));
+
+    // With default Long.MAX_VALUE entry cap, bounded by segmentCap (> 0 and <= 4 MB), and a large
+    // sibling still reduces remaining headroom against maxSegmentWeight.
+    long unboundedCap = keyCache.getMaxOrderedListCacheBytes(ns, listKey);
+    assertTrue(unboundedCap > 0);
+    assertTrue(unboundedCap <= 4 * MEGABYTES);
+    TestState largeSibling = new TestState("large");
+    keyCache.put(ns, siblingKey, largeSibling, unboundedCap * 3L);
+    long unboundedCapWithLargeSibling = keyCache.getMaxOrderedListCacheBytes(ns, listKey);
+    assertTrue(unboundedCapWithLargeSibling > 0 && unboundedCapWithLargeSibling < unboundedCap);
+    keyCache.remove(ns, siblingKey);
+
+    // Finite entry cap subtracts sibling weight via getWeightWithout() and leaves half headroom.
+    sizedCache.setMaxCachedEntryBytesOverride(10_000L);
+    long capEmpty = keyCache.getMaxOrderedListCacheBytes(ns, listKey);
+    assertTrue(capEmpty > 4_000L && capEmpty < 5_000L);
+
+    TestState siblingState = new TestState("s");
+    keyCache.put(ns, siblingKey, siblingState, 4_000L);
+    long capWithSibling = keyCache.getMaxOrderedListCacheBytes(ns, listKey);
+    assertTrue(capWithSibling > 2_000L && capWithSibling < capEmpty - 1_500L);
+
+    // Own existing weight is excluded by getWeightWithout(), so updating self does not shrink cap.
+    keyCache.put(ns, listKey, new TestState("l"), 2_000L);
+    assertEquals(capWithSibling, keyCache.getMaxOrderedListCacheBytes(ns, listKey));
+
+    // Exhausted budget or <= 0 cap returns 0.
+    keyCache.put(ns, siblingKey, siblingState, 9_900L);
+    assertEquals(0L, keyCache.getMaxOrderedListCacheBytes(ns, listKey));
+
+    sizedCache.setMaxCachedEntryBytesOverride(0L);
+    assertEquals(0L, keyCache.getMaxOrderedListCacheBytes(ns, listKey));
+  }
+
+  @Test
+  public void testRemoveReclaimsWeightAndInvalidatesEmptyEntry() {
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag1 = new TestStateTag("tag1");
+    TestStateTag tag2 = new TestStateTag("tag2");
+    InternedByteString key1 = windmillTagEncoding.stateTag(ns, tag1);
+    InternedByteString key2 = windmillTagEncoding.stateTag(ns, tag2);
+
+    WindmillStateCache.ForKeyAndFamily wi1 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 1L).forFamily(STATE_FAMILY);
+    putInCache(wi1, ns, tag1, new TestState("v1"), 1_000L);
+    putInCache(wi1, ns, tag2, new TestState("v2"), 2_000L);
+    wi1.persist();
+    long twoEntryWeight = cache.getWeight();
+    assertTrue(twoEntryWeight > 3_000L);
+
+    // Removing tag2 reclaims its weight while keeping tag1 cached.
+    WindmillStateCache.ForKeyAndFamily wi2 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 2L).forFamily(STATE_FAMILY);
+    wi2.remove(ns, key2);
+    wi2.persist();
+    long oneEntryWeight = cache.getWeight();
+    assertTrue(oneEntryWeight > 1_000L && oneEntryWeight < twoEntryWeight - 2_000L);
+
+    WindmillStateCache.ForKeyAndFamily wi3 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 3L).forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(new TestState("v1")), getFromCache(wi3, ns, tag1));
+    assertEquals(Optional.empty(), getFromCache(wi3, ns, tag2));
+
+    // Removing the last cell empties StateCacheEntry and invalidates it (reclaiming all weight).
+    wi3.remove(ns, key1);
+    wi3.persist();
+    assertEquals(0L, cache.getWeight());
+
+    // Removing an absent key is a no-op and does not allocate an entry.
+    WindmillStateCache.ForKeyAndFamily wi4 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 4L).forFamily(STATE_FAMILY);
+    wi4.remove(ns, key1);
+    wi4.persist();
+    assertEquals(0L, cache.getWeight());
+  }
+
+  @Test
+  public void testDirtyTrackingSkipsUnchangedPutButHonorsUpdatesAndLoweredCap() {
+    int segments =
+        Integer.highestOneBit(Math.max(4, Runtime.getRuntime().availableProcessors()) - 1) << 1;
+    // Ensure maxSegmentWeight >= 64 KB regardless of host vCPU count so 16 KB filler entries
+    // trigger LRU eviction instead of self-evicting.
+    int cacheSizeMb = Math.max(1, (segments + 15) / 16);
+    int fillerCount = cacheSizeMb * 400;
+    WindmillStateCache smallCache = WindmillStateCache.builder().setSizeMb(cacheSizeMb).build();
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag1 = new TestStateTag("tag1");
+    TestState state1 = new TestState("v1");
+
+    WindmillStateCache.ForKeyAndFamily wi1 =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 1L)
+            .forFamily(STATE_FAMILY);
+    putInCache(wi1, ns, tag1, state1, 500L);
+    wi1.persist();
+    long initialWeight = smallCache.getWeight();
+    assertTrue(initialWeight > 500L);
+
+    // Unchanged read-only hit skips stateCache.put() in persist(): load into wi2's localCache,
+    // evict the backing entry from Guava via normal LRU pressure (16 KB entries < segment weight),
+    // then persist unchanged wi2 and verify the evicted entry is NOT re-inserted.
+    WindmillStateCache.ForKeyAndFamily wi2 =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 2L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(state1), getFromCache(wi2, ns, tag1));
+    for (int i = 0; i < fillerCount; i++) {
+      WindmillStateCache.ForKeyAndFamily filler =
+          smallCache
+              .forComputation(COMPUTATION)
+              .forKey(computationKey(COMPUTATION, "filler_" + i, SHARDING_KEY), 0L, 1L)
+              .forFamily(STATE_FAMILY);
+      putInCache(filler, ns, tag1, new TestState("f"), 16_384L);
+      filler.persist();
+    }
+    WindmillStateCache.ForKeyAndFamily wiCheckBefore =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 3L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.empty(), getFromCache(wiCheckBefore, ns, tag1));
+
+    putInCache(wi2, ns, tag1, state1, 500L);
+    wi2.persist();
+    WindmillStateCache.ForKeyAndFamily wiCheckAfter =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 4L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.empty(), getFromCache(wiCheckAfter, ns, tag1));
+
+    // Weight change marks the entry dirty and actually invokes stateCache.put() in persist():
+    // re-populate in smallCache, load into wi4, evict via LRU fillers, update weight in wi4,
+    // persist, and confirm a fresh ForKeyAndFamily observes state1 back in smallCache.
+    WindmillStateCache.ForKeyAndFamily wi3 =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 5L)
+            .forFamily(STATE_FAMILY);
+    putInCache(wi3, ns, tag1, state1, 500L);
+    wi3.persist();
+
+    WindmillStateCache.ForKeyAndFamily wi4 =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 6L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(state1), getFromCache(wi4, ns, tag1));
+    for (int i = 0; i < fillerCount; i++) {
+      WindmillStateCache.ForKeyAndFamily filler =
+          smallCache
+              .forComputation(COMPUTATION)
+              .forKey(computationKey(COMPUTATION, "filler_b_" + i, SHARDING_KEY), 0L, 1L)
+              .forFamily(STATE_FAMILY);
+      putInCache(filler, ns, tag1, new TestState("f"), 16_384L);
+      filler.persist();
+    }
+    WindmillStateCache.ForKeyAndFamily wiEvictedBeforeUpdate =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 7L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.empty(), getFromCache(wiEvictedBeforeUpdate, ns, tag1));
+
+    putInCache(wi4, ns, tag1, state1, 1_500L);
+    wi4.persist();
+    WindmillStateCache.ForKeyAndFamily wiAfterUpdate =
+        smallCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 0L, 8L)
+            .forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(state1), getFromCache(wiAfterUpdate, ns, tag1));
+
+    // Lowering maxCachedEntryBytesOverride still invalidates an unchanged hit in persist().
+    WindmillStateCache.ForKeyAndFamily wi5Init =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 1L, 3L).forFamily(STATE_FAMILY);
+    putInCache(wi5Init, ns, tag1, state1, 1_500L);
+    wi5Init.persist();
+    cache.setMaxCachedEntryBytesOverride(1_000L);
+    WindmillStateCache.ForKeyAndFamily wi5 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 1L, 5L).forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(state1), getFromCache(wi5, ns, tag1));
+    putInCache(wi5, ns, tag1, state1, 1_500L);
+    wi5.persist();
+    assertEquals(0L, cache.getWeight());
   }
 }

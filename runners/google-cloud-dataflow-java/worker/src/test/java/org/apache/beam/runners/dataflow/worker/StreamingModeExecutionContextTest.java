@@ -1091,4 +1091,37 @@ public class StreamingModeExecutionContextTest {
     executionContext.reset();
     assertEquals(0L, executionContext.getSourceBytesProcessed());
   }
+
+  @Test
+  public void testInvalidateCacheCleansUpActiveStateInternalsBeforeFlush() {
+    NameContext nameContext = NameContextsForTests.nameContextForTest();
+    DataflowOperationContext operationContext =
+        executionContext.createOperationContext(nameContext);
+    StreamingModeExecutionContext.StepContext stepContext =
+        executionContext.getStepContext(operationContext);
+
+    start(
+        createMockWork(
+            Windmill.WorkItem.newBuilder().setKey(ByteString.EMPTY).setWorkToken(19L).build(),
+            Watermarks.builder().setInputDataWatermark(new Instant(1000)).build()));
+
+    org.apache.beam.runners.core.StateInternals stateInternals = stepContext.stateInternals();
+    // Touch a state cell to bind it in workItemState, then abort via invalidateCache() before
+    // flushState().
+    stateInternals.state(
+        new StateNamespaceForTest("ns"),
+        org.apache.beam.runners.core.StateTags.value(
+            "val", org.apache.beam.sdk.coders.StringUtf8Coder.of()));
+
+    executionContext.invalidateCache();
+
+    // cleanupAfterAbort() must have poisoned stateInternals so further access fails fast.
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            stateInternals.state(
+                new StateNamespaceForTest("ns"),
+                org.apache.beam.runners.core.StateTags.value(
+                    "val", org.apache.beam.sdk.coders.StringUtf8Coder.of())));
+  }
 }
