@@ -28,7 +28,7 @@ limitations under the License.
 A class of transforms that contains combine functions that have access to `PipelineOptions` and side inputs through `CombineWithContext.Context`.
 
 ## Examples
-See [BEAM-7703](https://issues.apache.org/jira/browse/BEAM-7703) for updates.
+See [Issue 42109](https://github.com/apache/beam/issues/42109) for updates.
 
 ## Related transforms
 * [Combine](/documentation/transforms/java/aggregation/combine)
