@@ -42,6 +42,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Protect against environments where bigtable library is not available.
 try:
+  from google.auth.credentials import AnonymousCredentials
   from google.cloud.bigtable import client
   from google.cloud.bigtable.batcher import MutationsBatcher
   from google.cloud.bigtable.instance import Instance
@@ -50,6 +51,7 @@ try:
   from google.cloud.bigtable.row import PartialRowData
   from google.cloud.bigtable.row_filters import TimestampRange
   from google.cloud.bigtable.table import Table
+  from google.cloud.bigtable_v2.types import MutateRowsResponse
   from google.rpc.code_pb2 import ALREADY_EXISTS
   from google.rpc.code_pb2 import OK
   from google.rpc.status_pb2 import Status
@@ -284,11 +286,54 @@ class TestWriteBigTable(unittest.TestCase):
   _TABLE_ID = TABLE_PREFIX + "-" + str(uuid.uuid4())[:8]
 
   def setUp(self):
-    client = MagicMock()
-    instance = Instance(self._INSTANCE_ID, client)
+    mock_client = MagicMock()
+    instance = Instance(self._INSTANCE_ID, mock_client)
     self.table = Table(self._TABLE_ID, instance)
 
-  def test_write(self):
+  def _start_bundle_with_mocked_mutate_rows(
+      self, write_fn, return_value=None, side_effect=None):
+    """Attach a table, start the bundle, and patch the mutate_rows RPC.
+
+    In google-cloud-bigtable < 2.48.0, MutationsBatcher calls
+    Table.mutate_rows(), which returns a list of rpc.Status protos.
+    In >= 2.48.0, MutationsBatcher delegates to the data-client batcher
+    (table._table_impl.mutations_batcher()), which calls the underlying GAPIC
+    mutate_rows streaming RPC instead. Backing table with a MagicMock client
+    (as in setUp) would make _table_impl.mutations_batcher() a no-op MagicMock,
+    so on >= 2.48.0 we construct a real Client with AnonymousCredentials (no
+    GCP ADC required) and patch only the GAPIC mutate_rows stream.
+    """
+    if hasattr(MutationsBatcher, '_init_batcher'):
+      bt_client = client.Client(
+          project=self._PROJECT_ID, credentials=AnonymousCredentials())
+      self.addCleanup(bt_client.close)
+      table = bt_client.instance(self._INSTANCE_ID).table(self._TABLE_ID)
+      write_fn.table = table
+      write_fn.start_bundle()
+      gapic_client = table._table_impl.client._gapic_client
+      if side_effect is not None:
+        return patch.object(
+            gapic_client, 'mutate_rows', side_effect=side_effect)
+      # Convert the list of per-row rpc.Status objects into the streaming
+      # MutateRowsResponse format expected by the GAPIC mutate_rows RPC.
+      response = MutateRowsResponse(
+          entries=[
+              MutateRowsResponse.Entry(index=i, status=status)
+              for i, status in enumerate(return_value)
+          ])
+      return patch.object(
+          gapic_client,
+          'mutate_rows',
+          side_effect=lambda *args, **kwargs: iter([response]))
+
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    if side_effect is not None:
+      return patch.object(Table, 'mutate_rows', side_effect=side_effect)
+    return patch.object(Table, 'mutate_rows', return_value=return_value)
+
+  @patch.object(bigtableio, 'Client', autospec=True)
+  def test_write(self, _client_factory):
     direct_rows = [self.generate_row(i) for i in range(5)]
     # TODO(https://github.com/apache/beam/issues/34549): This test relies on
     # lineage metrics which Prism doesn't seem to handle correctly. Defaulting
@@ -367,8 +412,6 @@ class TestWriteBigTable(unittest.TestCase):
         self._TABLE_ID,
         flush_count=1000,
         max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
     number_of_rows = 2
     error = Status()
     error.message = 'Entity already exists.'
@@ -377,7 +420,8 @@ class TestWriteBigTable(unittest.TestCase):
     success.message = 'Success'
     success.code = OK
     rows_response = [error, success] * number_of_rows
-    with patch.object(Table, 'mutate_rows', return_value=rows_response):
+    with self._start_bundle_with_mocked_mutate_rows(write_fn,
+                                                    return_value=rows_response):
       direct_rows = [self.generate_row(i) for i in range(number_of_rows * 2)]
       for direct_row in direct_rows:
         write_fn.process(direct_row)
@@ -409,13 +453,9 @@ class TestWriteBigTable(unittest.TestCase):
         self._TABLE_ID,
         flush_count=1,
         max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
-
     direct_rows = [self.generate_row(i) for i in range(5)]
-    with patch.object(Table,
-                      'mutate_rows',
-                      side_effect=Exception('batch RPC failed')):
+    with self._start_bundle_with_mocked_mutate_rows(
+        write_fn, side_effect=Exception('batch RPC failed')):
       for direct_row in direct_rows:
         write_fn.process(direct_row)
       with self.assertRaises(Exception):
@@ -428,11 +468,8 @@ class TestWriteBigTable(unittest.TestCase):
         self._TABLE_ID,
         flush_count=1000,
         max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
-
-    mock_mutate = MagicMock(side_effect=Exception('batch RPC failed'))
-    with patch.object(Table, 'mutate_rows', mock_mutate):
+    with self._start_bundle_with_mocked_mutate_rows(
+        write_fn, side_effect=Exception('batch RPC failed')) as mock_mutate:
       write_fn.process(self.generate_row(0))
       with self.assertRaises(Exception):
         write_fn.finish_bundle()
@@ -500,7 +537,8 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertTrue(
         found, "Did not find write call metric with status: %s" % status)
 
-  def test_custom_flush_config(self):
+  @patch.object(bigtableio, 'Client', autospec=True)
+  def test_custom_flush_config(self, _client_factory):
     direct_rows = [self.generate_row(0)]
     with patch.object(
         MutationsBatcher, '__init__', return_value=None) as mock_init, \
