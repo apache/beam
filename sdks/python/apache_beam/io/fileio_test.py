@@ -137,6 +137,21 @@ class MatchTest(_TestCaseWithTempDirCleanUp):
 
       assert_that(files_pc, equal_to(files))
 
+  def test_match_files_non_wildcard_empty_allow_if_wildcard(self):
+    missing = FileSystems.join(self._new_tempdir(), 'missing.txt')
+    self.assertFalse(
+        fileio.EmptyMatchTreatment.allow_empty_match(
+            missing, fileio.EmptyMatchTreatment.ALLOW_IF_WILDCARD))
+
+    with self.assertRaisesRegex(BeamIOError, 'Empty match for pattern'):
+      with TestPipeline() as p:
+        _ = (
+            p
+            | fileio.MatchFiles(
+                missing,
+                empty_match_treatment=fileio.EmptyMatchTreatment.
+                ALLOW_IF_WILDCARD))
+
 
 class ReadTest(_TestCaseWithTempDirCleanUp):
   def test_read_large_compressed_file(self):
