@@ -120,7 +120,18 @@ def _get_shared_client(project_id):
       # holding the cache lock and before publishing the client, so that
       # concurrent worker threads sharing the client cannot each create a
       # data client and leak the superseded channel.
-      _ = client.table_data_client
+      try:
+        _ = client.table_data_client
+      except Exception:
+        # Best-effort cleanup of the abandoned client; never published to
+        # the cache, so a later call retries initialization.
+        try:
+          client.close()
+        except Exception:  # pylint: disable=broad-except
+          _LOGGER.warning(
+              'Failed to close Bigtable client after initialization error.',
+              exc_info=True)
+        raise
       _CLIENT_CACHE[cache_key] = client
     return client
 

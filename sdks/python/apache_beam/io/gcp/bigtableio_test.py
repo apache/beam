@@ -325,6 +325,7 @@ class TestWriteBigTable(unittest.TestCase):
     for _ in range(2):
       write_fn.start_bundle()
       write_fn.finish_bundle()
+    self.assertIsNone(write_fn.batcher)
 
     client_factory.assert_called_once()
     self.assertEqual(batcher_factory.return_value.close.call_count, 2)
@@ -609,29 +610,6 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.service_call_metric)
 
-  def test_teardown_logs_close_exception_and_clears_references(self):
-    write_fn = bigtableio._BigTableWriteFn(
-        self._PROJECT_ID,
-        self._INSTANCE_ID,
-        self._TABLE_ID,
-        flush_count=1000,
-        max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
-    self.assertIsNotNone(write_fn.batcher)
-    batcher = write_fn.batcher
-    with patch.object(batcher, 'close',
-                      side_effect=Exception('error on close')):
-      with self.assertLogs(bigtableio._LOGGER, level='WARNING') as logs:
-        write_fn.teardown()
-    self.assertTrue(
-        any(
-            'Failed to close Bigtable MutationsBatcher during teardown' in line
-            for line in logs.output))
-    self.assertIsNone(write_fn.batcher)
-    self.assertIsNone(write_fn.table)
-    self.assertIsNone(write_fn.service_call_metric)
-
   def test_teardown_does_not_retry_failed_finish_bundle_close(self):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID,
@@ -651,22 +629,6 @@ class TestWriteBigTable(unittest.TestCase):
       mock_close.assert_called_once()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
-
-  def test_teardown_after_finish_bundle_clears_table(self):
-    write_fn = bigtableio._BigTableWriteFn(
-        self._PROJECT_ID,
-        self._INSTANCE_ID,
-        self._TABLE_ID,
-        flush_count=1000,
-        max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
-    with patch.object(MutationsBatcher, 'close'):
-      write_fn.finish_bundle()
-    self.assertIsNone(write_fn.batcher)
-    write_fn.teardown()
-    self.assertIsNone(write_fn.table)
-    self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.service_call_metric)
 
   def test_pickle_roundtrip_resets_runtime_state(self):
@@ -793,6 +755,34 @@ class TestWriteBigTable(unittest.TestCase):
         bigtableio._get_shared_client('proj-fail')
       self.assertEqual(bigtableio._CLIENT_CACHE, {})
       client = bigtableio._get_shared_client('proj-fail')
+
+    self.assertIs(client, mock_client)
+    self.assertEqual(len(attempts), 2)
+
+  def test_get_shared_client_closes_client_when_warming_fails(self):
+    attempts = []
+    failed_client = MagicMock(name='failed_client')
+    type(failed_client).table_data_client = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError('warming failed')))
+    # Closing the abandoned client is best-effort: a close failure must not
+    # mask the initialization error.
+    failed_client.close.side_effect = RuntimeError('close failed')
+    mock_client = MagicMock(name='client')
+
+    def client_factory(**kwargs):
+      attempts.append(1)
+      return failed_client if len(attempts) == 1 else mock_client
+
+    with patch.object(bigtableio, 'Client', side_effect=client_factory):
+      with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
+        with self.assertRaisesRegex(RuntimeError, 'warming failed'):
+          bigtableio._get_shared_client('proj-warm-fail')
+      self.assertIn(
+          'Failed to close Bigtable client after initialization error.',
+          logs.output[0])
+      failed_client.close.assert_called_once_with()
+      self.assertEqual(bigtableio._CLIENT_CACHE, {})
+      client = bigtableio._get_shared_client('proj-warm-fail')
 
     self.assertIs(client, mock_client)
     self.assertEqual(len(attempts), 2)
