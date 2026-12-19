@@ -1700,7 +1700,7 @@ public class SpannerIO {
 
     /**
      * Specifies the row mutation limit (maximum number of mutated rows per batch). Default value is
-     * 1000
+     * 500
      */
     public Write withMaxNumRows(long maxNumRows) {
       return toBuilder().setMaxNumRows(maxNumRows).build();
