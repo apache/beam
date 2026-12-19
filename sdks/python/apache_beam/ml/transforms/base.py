@@ -425,34 +425,42 @@ class MLTransform(
         if hasattr(ptransform_list[i], 'artifact_mode'):
           ptransform_list[i].artifact_mode = self._artifact_mode
 
-    transform_name = None
-    for ptransform in ptransform_list:
+    seen_labels: dict[str, int] = {}
+    for idx, ptransform in enumerate(ptransform_list):
+      label = ptransform.label
+      count = seen_labels.get(label, 0)
+      seen_labels[label] = count + 1
+      labeled_ptransform = ptransform if count == 0 else f'{label}_{count}' >> ptransform
       if self._with_exception_handling:
         if hasattr(ptransform, 'with_exception_handling'):
           ptransform = ptransform.with_exception_handling(
               **self._exception_handling_args)
+          if count > 0:
+            ptransform = f'{label}_{count}' >> ptransform
           pcoll, bad_results = pcoll | ptransform
           # RunInference outputs a RunInferenceDLQ instead of a PCollection.
           # since TFTProcessHandler and RunInferene are supported, try to infer
           # the type of bad_results and append it to the list of errors.
+          transform_name = None
           if isinstance(bad_results, RunInferenceDLQ):
             bad_results = bad_results.failed_inferences
             transform_name = ptransform.annotations()['model_handler']
           elif not isinstance(bad_results, beam.PCollection):
             raise NotImplementedError(
                 f'Unexpected type for bad_results: {type(bad_results)}')
-          bad_results = bad_results | beam.Map(
-              lambda x: _map_errors_to_beam_row(x, transform_name))
+          bad_results = bad_results | f'MapErrors_{idx}' >> beam.Map(
+              lambda x, name=transform_name: _map_errors_to_beam_row(x, name))
           upstream_errors.append(bad_results)
-
+        else:
+          pcoll = pcoll | labeled_ptransform
       else:
-        pcoll = pcoll | ptransform
+        pcoll = pcoll | labeled_ptransform
     _ = (
         pcoll.pipeline
         | "MLTransformMetricsUsage" >> MLTransformMetricsUsage(self))
 
     if self._with_exception_handling:
-      bad_pcoll = (upstream_errors | beam.Flatten())
+      bad_pcoll = (upstream_errors | beam.Flatten(pipeline=pcoll.pipeline))
       return pcoll, bad_pcoll  # type: ignore[return-value]
     return pcoll  # type: ignore[return-value]
 

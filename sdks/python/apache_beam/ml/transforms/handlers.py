@@ -475,7 +475,7 @@ class TFTProcessHandler(ProcessHandler[tft_process_handler_input_type,
           beam.Map(lambda x: beam.Row(**x)).with_output_types(row_type))
       return transformed_dataset
 
-  def with_exception_handling(self):
+  def with_exception_handling(self, *unused_args, **unused_kwargs):
     raise NotImplementedError(
         "with_exception_handling with TensorFlow Transform-based MLTransform "
         "operations is not supported. To enable exception handling for those "

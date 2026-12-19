@@ -985,6 +985,106 @@ class MLTransformDLQTest(unittest.TestCase):
           equal_to(bad_expected_transform_name),
       )
 
+  def test_dlq_with_non_exception_handling_transform_and_embeddings(self):
+    class _UppercaseTransform(beam.PTransform):
+      def expand(self, pcoll):
+        return pcoll | 'Upper' >> beam.Map(
+            lambda d: {'x': d['x'].upper()} if isinstance(d['x'], str) else d)
+
+    class _UppercaseProvider(base.MLTransformProvider):
+      def get_ptransform_for_processing(self, **kwargs):
+        return _UppercaseTransform()
+
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([{'x': 1}, {'x': 'Hello'}])
+          | base.MLTransform(
+              write_artifact_location=self.artifact_location,
+              transforms=[
+                  FakeEmbeddingsManager(columns=['x']),
+                  _UppercaseProvider(),
+              ]).with_exception_handling())
+      assert_that(good, equal_to([{'x': 'OLLEH'}]), label='good')
+      assert_that(
+          bad | beam.Map(lambda x: x.element),
+          equal_to([[{
+              'x': 1
+          }]]),
+          label='bad')
+
+  def test_dlq_with_only_non_exception_handling_transform(self):
+    class _PassThroughTransform(beam.PTransform):
+      def expand(self, pcoll):
+        return pcoll | 'Double' >> beam.Map(lambda d: {'x': d['x'] * 2})
+
+    class _PassThroughProvider(base.MLTransformProvider):
+      def get_ptransform_for_processing(self, **kwargs):
+        return _PassThroughTransform()
+
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([{'x': 3}])
+          | base.MLTransform(
+              write_artifact_location=self.artifact_location,
+              transforms=[_PassThroughProvider()]).with_exception_handling())
+      assert_that(good, equal_to([{'x': 6}]), label='good')
+      assert_that(bad, equal_to([]), label='bad')
+
+  def test_dlq_with_multiple_embeddings_preserves_transform_names(self):
+    class _NamedFakeModelHandler(FakeModelHandler):
+      def __init__(self, name):
+        self._name = name
+
+      def __repr__(self):
+        return self._name
+
+    class _NamedFakeEmbeddingsManager(base.EmbeddingsManager):
+      def __init__(self, columns, name, **kwargs):
+        self._name = name
+        super().__init__(columns=columns, **kwargs)
+
+      def get_model_handler(self) -> ModelHandler:
+        return _NamedFakeModelHandler(self._name)
+
+      def get_ptransform_for_processing(self, **kwargs) -> beam.PTransform:
+        return RunInference(model_handler=base._TextEmbeddingHandler(self))
+
+      def __repr__(self):
+        return self._name
+
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([{'x': 1}, {'x': 'beam'}])
+          | base.MLTransform(
+              write_artifact_location=self.artifact_location,
+              transforms=[
+                  _NamedFakeEmbeddingsManager(columns=['x'], name='FirstModel'),
+                  _NamedFakeEmbeddingsManager(
+                      columns=['x'], name='SecondModel'),
+              ]).with_exception_handling())
+      assert_that(good, equal_to([{'x': 'beam'}]), label='good')
+      assert_that(
+          bad | beam.Map(lambda x: x.transform_name),
+          equal_to(['FirstModel']),
+          label='bad')
+
+  @unittest.skipIf(tft is None, 'tft module is not installed.')
+  def test_tft_with_exception_handling_raises_not_implemented(self):
+    with self.assertRaises(NotImplementedError):
+      with beam.Pipeline() as p:
+        _ = (
+            p
+            | beam.Create([{
+                'x': 1
+            }])
+            | base.MLTransform(
+                write_artifact_location=self.artifact_location,
+                transforms=[tft.ScaleTo01(columns=['x'])
+                            ]).with_exception_handling())
+
 
 if __name__ == '__main__':
   unittest.main()
