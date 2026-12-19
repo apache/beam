@@ -189,6 +189,14 @@ async function postReview({ github, context, core, env = process.env }) {
       }
       return;
     }
+    await syncReadyForHumanLabel({
+      github,
+      context,
+      core,
+      prNumber,
+      shouldApply: false,
+      dryRun,
+    });
     await github.rest.issues.createComment({
       owner: context.repo.owner,
       repo: context.repo.repo,
@@ -198,14 +206,6 @@ async function postReview({ github, context, core, env = process.env }) {
     core.warning(
       `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (not a PR review on headSha).`
     );
-    await syncReadyForHumanLabel({
-      github,
-      context,
-      core,
-      prNumber,
-      shouldApply: false,
-      dryRun,
-    });
     return;
   }
 

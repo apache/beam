@@ -43,18 +43,21 @@ function runAgentWithStubNpx(stubScript) {
     fs.writeFileSync(npxPath, stubScript, { mode: 0o755 });
     const logPath = path.join(dir, 'calls.log');
 
+    const childEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      STUB_LOG: logPath,
+      REPOSITORY: 'apache/beam',
+      PR_NUMBER: '42034',
+      GEMINI_MODEL: 'gemini-4-neon',
+      DRY_RUN: 'false',
+    };
+    delete childEnv.RUNNER_TEMP;
+
     const result = spawnSync('bash', [SCRIPT_PATH], {
       cwd: dir,
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        PATH: `${binDir}:${process.env.PATH}`,
-        STUB_LOG: logPath,
-        REPOSITORY: 'apache/beam',
-        PR_NUMBER: '42034',
-        GEMINI_MODEL: 'gemini-4-neon',
-        DRY_RUN: 'false',
-      },
+      env: childEnv,
     });
 
     const calls = fs.existsSync(logPath)
@@ -75,15 +78,22 @@ function runAgentWithStubNpx(stubScript) {
           'utf8'
         )
       : null;
+    const hunterPrompt = fs.existsSync(path.join(dir, 'hunter_prompt.txt'))
+      ? fs.readFileSync(path.join(dir, 'hunter_prompt.txt'), 'utf8')
+      : '';
+    const verifierPrompt = fs.existsSync(path.join(dir, 'verifier_prompt.txt'))
+      ? fs.readFileSync(path.join(dir, 'verifier_prompt.txt'), 'utf8')
+      : '';
 
-    return { result, calls, response, turnLimited };
+    return { result, calls, response, turnLimited, hunterPrompt, verifierPrompt };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
 test('run_review_agent.sh: Pass 1 success gives Pass 2 45 turns', () => {
-  const { result, calls, response, turnLimited } = runAgentWithStubNpx(`#!/usr/bin/env bash
+  const { result, calls, response, turnLimited, hunterPrompt, verifierPrompt } =
+    runAgentWithStubNpx(`#!/usr/bin/env bash
 turns=$(jq -r .model.maxSessionTurns .gemini/settings.json)
 echo "$turns" >> "$STUB_LOG"
 n=$(wc -l < "$STUB_LOG")
@@ -95,19 +105,28 @@ fi
 `);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(calls, ['70', '45']);
+  assert.match(hunterPrompt, /70-turn/);
+  assert.match(verifierPrompt, /45-turn/);
   assert.equal(turnLimited, null);
   assert.match(response, /All good/);
 });
 
-test('run_review_agent.sh: Pass 1 exit 53 escalates Pass 2 to 50 turns and handles Pass 2 exit 53 without Pass 2b', () => {
-  const { result, calls, response, turnLimited } = runAgentWithStubNpx(`#!/usr/bin/env bash
+test('run_review_agent.sh: Pass 1 exit 53 escalates Pass 2 to 50 turns and handles Pass 2 FatalTurnLimitedError without Pass 2b', () => {
+  const { result, calls, response, turnLimited, verifierPrompt } =
+    runAgentWithStubNpx(`#!/usr/bin/env bash
 turns=$(jq -r .model.maxSessionTurns .gemini/settings.json)
 echo "$turns" >> "$STUB_LOG"
+n=$(wc -l < "$STUB_LOG")
 echo '{"error":{"type":"FatalTurnLimitedError","message":"Reached max session turns"}}'
-exit 53
+if [ "$n" -eq 1 ]; then
+  exit 53
+else
+  exit 1
+fi
 `);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(calls, ['70', '50']);
+  assert.match(verifierPrompt, /50-turn/);
   assert.equal(response, null);
   assert.match(turnLimited, /session turn limit/);
 });

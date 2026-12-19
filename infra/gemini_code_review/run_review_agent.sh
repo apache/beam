@@ -234,10 +234,12 @@ EOF
     exit "${p2_rc}"
   fi
 elif jq -e . gemini_raw_output.json >/dev/null 2>&1; then
+  rm -f pr_context/gemini_turn_limited.txt
   jq -r '.response // ""' gemini_raw_output.json > gemini_response.txt
   echo "Pass 2 (Verifier) tool stats: $(jq -c '.stats.tools // {}' gemini_raw_output.json)"
   echo "Pass 2 (Verifier) model stats: $(jq -c '.stats.models // {}' gemini_raw_output.json)"
 else
+  rm -f pr_context/gemini_turn_limited.txt
   cp gemini_raw_output.json gemini_response.txt
 fi
 

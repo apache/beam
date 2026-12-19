@@ -439,12 +439,16 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
 test('postReview: turn-limited sentinel posts issue comment, removes stale ready-for-human, and skips pulls.createReview', async () => {
   await withTempWorkspace(
     {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Should be ignored when sentinel is present',
+        comments: [],
+      }),
       'pr_context/gemini_turn_limited.txt':
         '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
       'pr_context/head_sha.txt': '1234567890abcdef1234567890abcdef12345678',
       'pr_context/valid_lines.json': '{}',
     },
-    async () => {
+    async (dir) => {
       const h1 = makeHarness();
       await postReview({
         github: h1.github,
@@ -461,17 +465,26 @@ test('postReview: turn-limited sentinel posts issue comment, removes stale ready
         { issue_number: 107, name: 'ready-for-human' },
       ]);
 
+      const summaryPath = path.join(dir, 'step_summary.md');
       const h2 = makeHarness();
       await postReview({
         github: h2.github,
         context: h2.context,
         core: h2.core,
-        env: { PR_NUMBER: '107', DRY_RUN: 'true' },
+        env: {
+          PR_NUMBER: '107',
+          DRY_RUN: 'true',
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
       });
       assert.equal(h2.reviews.length, 0);
       assert.equal(h2.comments.length, 0);
       assert.deepEqual(h2.addedLabels, []);
       assert.deepEqual(h2.removedLabels, []);
+      assert.match(
+        fs.readFileSync(summaryPath, 'utf8'),
+        /Turn-limited \(incomplete\)/
+      );
     }
   );
 });
