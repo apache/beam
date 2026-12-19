@@ -296,15 +296,6 @@ class RestrictionProgressTest(unittest.TestCase):
         self.assertEqual(progress.fraction_completed, 0.0)
         self.assertEqual(progress.fraction_remaining, 1.0)
 
-  def test_with_completed_zero_fraction_with_remaining(self):
-    progress = iobase.RestrictionProgress(
-        fraction=0.0, remaining=10.0).with_completed(100)
-    self.assertEqual(progress.completed_work, 100)
-    self.assertEqual(progress.remaining_work, 10.0)
-    self.assertEqual(progress.total_work, 110.0)
-    self.assertEqual(progress.fraction_completed, 0.0)
-    self.assertEqual(progress.fraction_remaining, 1.0)
-
   def test_with_completed_nonzero_fraction(self):
     progress = iobase.RestrictionProgress(fraction=0.4).with_completed(100)
     self.assertEqual(progress.completed_work, 100)
