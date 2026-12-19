@@ -124,8 +124,9 @@ class FnApiRunnerTest(unittest.TestCase):
     if worker_print.called:
       self.assertTrue(
           any(
-              'Failed assert' in call.args[0]
-              for call in worker_print.call_args_list))
+              'Failed assert' in ' '.join(map(str, call.args))
+              for call in worker_print.call_args_list),
+          worker_print.call_args_list)
 
   def test_create(self):
     with self.create_pipeline() as p:
