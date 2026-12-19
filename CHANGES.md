@@ -132,6 +132,7 @@
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 
 * (Java/Python) [IcebergIO] `TableMetadataDriver` now versions streaming table metadata cache snapshots and uses accumulating `Combine.globally` panes to prevent out-of-order metadata regressions. This changes internal DoFn state, windowing accumulation mode, and coders, making it an update-incompatible change for existing streaming pipelines using IcebergIO streaming writes with the side-input table cache enabled (`withSideInputTableCache()` in Java or `use_side_input_table_cache: true` on Managed `ICEBERG` writes); drain and redeploy rather than performing an in-place streaming update ([#42287](https://github.com/apache/beam/pull/42287)).
+* (Java) `Group.CombineFieldsByFields.withHotKeyFanout(...)` now honors `withPrecombining(...)` (which defaults to `true`), enabling `fewKeys` / combiner lifting on the fanout `PreCombineHot` and `PostCombine` steps instead of always disabling it. Existing streaming Dataflow pipelines using `Group` aggregations with `.withHotKeyFanout(...)` and without `.withPrecombining(false)` may fail an in-place `--update` due to state coder changes; set `.withPrecombining(false)` to preserve prior update compatibility ([#42090](https://github.com/apache/beam/pull/42090)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Deprecations
