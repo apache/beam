@@ -19,9 +19,12 @@ package org.apache.beam.sdk.schemas.transforms;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
@@ -307,5 +310,54 @@ public class CastTest {
             Schema.FieldType.map(Schema.FieldType.INT32, Schema.FieldType.INT64));
 
     assertEquals(ImmutableMap.of(1, 1L, 2, 2L, 3, 3L), output);
+  }
+
+  @Test
+  public void testCastRowPreservesOutputSchemaUuid() {
+    Schema inputSchemaA = Schema.of(Schema.Field.of("f0", Schema.FieldType.INT32));
+    Schema inputSchemaB = Schema.of(Schema.Field.of("f0", Schema.FieldType.INT32));
+    Schema outputSchema = Schema.of(Schema.Field.of("f0", Schema.FieldType.INT32));
+    UUID uuidA = UUID.randomUUID();
+    UUID uuidB = UUID.randomUUID();
+    inputSchemaA.setUUID(uuidA);
+    inputSchemaB.setUUID(uuidB);
+    outputSchema.setUUID(uuidB);
+
+    Row rowB = Row.withSchema(inputSchemaB).addValue(1).build();
+    Row rowA = Row.withSchema(inputSchemaA).addValue(2).build();
+
+    // Populate the cast plan cache with an exact-identity UUID match first, then verify a
+    // distinct input UUID still rewraps to outputSchema's UUID.
+    Row castB = Cast.castRow(rowB, inputSchemaB, outputSchema);
+    assertEquals(uuidB, castB.getSchema().getUUID());
+
+    Row castA = Cast.castRow(rowA, inputSchemaA, outputSchema);
+    assertEquals(uuidB, castA.getSchema().getUUID());
+    assertEquals(Integer.valueOf(2), castA.getInt32("f0"));
+  }
+
+  @Test
+  public void testCastRowNarrowingNullThrows() {
+    Schema nullableSchema =
+        Schema.of(
+            Schema.Field.nullable("f0", Schema.FieldType.INT32),
+            Schema.Field.of(
+                "arr", Schema.FieldType.array(Schema.FieldType.INT32.withNullable(true))));
+    Schema nonNullSchema =
+        Schema.of(
+            Schema.Field.of("f0", Schema.FieldType.INT32),
+            Schema.Field.of("arr", Schema.FieldType.array(Schema.FieldType.INT32)));
+
+    Row nullFieldRow =
+        Row.withSchema(nullableSchema).addValues(null, Collections.singletonList(1)).build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Cast.castRow(nullFieldRow, nullableSchema, nonNullSchema));
+
+    Row nullElemRow =
+        Row.withSchema(nullableSchema).addValues(1, Collections.singletonList(null)).build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Cast.castRow(nullElemRow, nullableSchema, nonNullSchema));
   }
 }
