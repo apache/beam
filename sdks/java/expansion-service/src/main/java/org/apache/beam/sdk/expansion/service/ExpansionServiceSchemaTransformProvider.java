@@ -33,6 +33,7 @@ import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
@@ -141,7 +142,14 @@ public class ExpansionServiceSchemaTransformProvider
       throw new RuntimeException("Error decoding payload", e);
     }
 
-    return provider.from(configRow);
+    SchemaTransform transform = provider.from(configRow);
+    if (transform != null
+        && !identifier.isEmpty()
+        && transform.getSchemaTransformIdentifier() == null
+        && transform.getSchemaTransformConfigurationRow() == null) {
+      transform.withSchemaTransformMetadata(identifier, configRow);
+    }
+    return transform;
   }
 
   Iterable<org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider> getAllProviders() {
