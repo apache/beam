@@ -299,77 +299,120 @@ test('approvePrSignal: rejects pre-pr_signal.yml 404 when .github or .github/wor
 
     const scenarios = [
       // .github replaced with symlink at head_sha
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          return { data: { type: 'symlink', sha: TREE_SHA_WORKFLOWS, target: 'evil' } };
-        }
-        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
-          return githubDirResp();
-        }
-        throw notFoundError();
+      {
+        expectedWarning: /\.github at .* is not a directory \(type=symlink\)/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return { data: { type: 'symlink', sha: TREE_SHA_WORKFLOWS, target: 'evil' } };
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
       // .github/workflows replaced with symlink at head_sha
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          return githubDirResp({ name: 'workflows', type: 'symlink', sha: TREE_SHA_WORKFLOWS });
-        }
-        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
-          return githubDirResp();
-        }
-        throw notFoundError();
+      {
+        expectedWarning: /\.github\/workflows at .* is not a real directory \(type=symlink/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return githubDirResp({ name: 'workflows', type: 'symlink', sha: TREE_SHA_WORKFLOWS });
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
       // .github/workflows replaced with submodule at head_sha
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          return githubDirResp({ name: 'workflows', type: 'submodule', sha: TREE_SHA_WORKFLOWS });
-        }
-        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
-          return githubDirResp();
-        }
-        throw notFoundError();
+      {
+        expectedWarning: /\.github\/workflows at .* is not a real directory \(type=submodule/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return githubDirResp({ name: 'workflows', type: 'submodule', sha: TREE_SHA_WORKFLOWS });
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
+      },
+      // .github/workflows directory with invalid/missing sha at head_sha
+      {
+        expectedWarning: /\.github\/workflows at .* is not a real directory \(type=dir, sha=not-a-sha\)/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return githubDirResp({ name: 'workflows', type: 'dir', sha: 'not-a-sha' });
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
       // .github/workflows missing at head_sha
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          return githubDirResp(null);
-        }
-        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
-          return githubDirResp();
-        }
-        throw notFoundError();
+      {
+        expectedWarning: /\.github\/workflows at .* is not a real directory \(type=missing, sha=missing\)/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return githubDirResp(null);
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
       // .github itself missing (404) at head_sha (e.g., deleted or invalid ref)
-      async () => {
-        throw notFoundError();
+      {
+        expectedWarning: /failed to inspect \.github at /,
+        getContentImpl: async () => {
+          throw notFoundError();
+        },
       },
       // .github missing at merge_base
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          return githubDirResp();
-        }
-        throw notFoundError();
+      {
+        expectedWarning: new RegExp(`failed to inspect \\.github at ${MERGE_BASE_SHA}`),
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
       // Non-404 API error when checking merge_base for pr_signal.yml
-      async ({ ref }) => {
-        if (ref === SHA_1) {
-          throw notFoundError();
-        }
-        const err = new Error('Server Error');
-        err.status = 500;
-        throw err;
+      {
+        expectedWarning: /Server Error/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && (ref === SHA_1 || ref === MERGE_BASE_SHA)) {
+            return githubDirResp();
+          }
+          if (ref === SHA_1) {
+            throw notFoundError();
+          }
+          const err = new Error('Server Error');
+          err.status = 500;
+          throw err;
+        },
       },
       // Non-404 API error when inspecting .github at head_sha
-      async ({ path: contentPath, ref }) => {
-        if (contentPath === '.github' && ref === SHA_1) {
-          const err = new Error('Gateway Timeout');
-          err.status = 504;
-          throw err;
-        }
-        throw notFoundError();
+      {
+        expectedWarning: /Gateway Timeout/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && ref === SHA_1) {
+            const err = new Error('Gateway Timeout');
+            err.status = 504;
+            throw err;
+          }
+          if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+            return githubDirResp();
+          }
+          throw notFoundError();
+        },
       },
     ];
 
-    for (const getContentImpl of scenarios) {
+    for (const { expectedWarning, getContentImpl } of scenarios) {
       const approvedIds = [];
       const core = makeCore();
       const res = await approvePrSignal({
@@ -387,6 +430,7 @@ test('approvePrSignal: rejects pre-pr_signal.yml 404 when .github or .github/wor
       assert.deepEqual(approvedIds, []);
       assert.deepEqual(res, { approved: [], skipped: [9015] });
       assert.equal(core.warnings.length, 1);
+      assert.match(core.warnings[0], expectedWarning);
     }
   });
 });
@@ -405,32 +449,47 @@ test('approvePrSignal: rejects modified, added, deleted, or symlinked pr_signal.
 
     const scenarios = [
       // Modified relative to merge base
-      async ({ ref }) =>
-        ref === SHA_1
-          ? fileResp(TAMPERED_CONTENT, BLOB_SHA_TAMPERED)
-          : fileResp(OLD_MASTER_CONTENT, BLOB_SHA_OLD_MASTER),
-      // Added in fork where merge base did not have pr_signal.yml
-      async ({ ref }) => {
-        if (ref === SHA_1) return fileResp(TAMPERED_CONTENT, BLOB_SHA_TAMPERED);
-        throw notFoundError();
+      {
+        expectedWarning: /modifies \.github\/workflows\/pr_signal\.yml/,
+        getContentImpl: async ({ ref }) =>
+          ref === SHA_1
+            ? fileResp(TAMPERED_CONTENT, BLOB_SHA_TAMPERED)
+            : fileResp(OLD_MASTER_CONTENT, BLOB_SHA_OLD_MASTER),
       },
-      // Deleted in fork where merge base had pr_signal.yml
-      async ({ ref }) => {
-        if (ref === SHA_1) throw notFoundError();
-        return fileResp(OLD_MASTER_CONTENT, BLOB_SHA_OLD_MASTER);
+      // Added in fork where merge base did not have pr_signal.yml
+      {
+        expectedWarning: /unable to verify \.github\/workflows\/pr_signal\.yml at merge base/,
+        getContentImpl: async ({ ref }) => {
+          if (ref === SHA_1) return fileResp(TAMPERED_CONTENT, BLOB_SHA_TAMPERED);
+          throw notFoundError();
+        },
+      },
+      // Deleted in fork where merge base had pr_signal.yml (parent dirs intact)
+      {
+        expectedWarning: /deletes \.github\/workflows\/pr_signal\.yml/,
+        getContentImpl: async ({ path: contentPath, ref }) => {
+          if (contentPath === '.github' && (ref === SHA_1 || ref === MERGE_BASE_SHA)) {
+            return githubDirResp();
+          }
+          if (ref === SHA_1) throw notFoundError();
+          return fileResp(OLD_MASTER_CONTENT, BLOB_SHA_OLD_MASTER);
+        },
       },
       // Replaced with a symlink
-      async () => ({
-        data: {
-          type: 'symlink',
-          sha: BLOB_SHA_MASTER,
-          content: Buffer.from(TRUSTED_CONTENT, 'utf8').toString('base64'),
-          encoding: 'base64',
-        },
-      }),
+      {
+        expectedWarning: /unexpected getContent response \(type=symlink\)/,
+        getContentImpl: async () => ({
+          data: {
+            type: 'symlink',
+            sha: BLOB_SHA_MASTER,
+            content: Buffer.from(TRUSTED_CONTENT, 'utf8').toString('base64'),
+            encoding: 'base64',
+          },
+        }),
+      },
     ];
 
-    for (const getContentImpl of scenarios) {
+    for (const { expectedWarning, getContentImpl } of scenarios) {
       const approvedIds = [];
       const core = makeCore();
       const res = await approvePrSignal({
@@ -448,6 +507,7 @@ test('approvePrSignal: rejects modified, added, deleted, or symlinked pr_signal.
       assert.deepEqual(approvedIds, []);
       assert.deepEqual(res, { approved: [], skipped: [9020] });
       assert.equal(core.warnings.length, 1);
+      assert.match(core.warnings[0], expectedWarning);
     }
   });
 });

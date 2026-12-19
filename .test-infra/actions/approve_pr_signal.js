@@ -120,7 +120,7 @@ async function verifyWorkflowsParentDirs({ github, owner, repo, ref }) {
   ) {
     return {
       ok: false,
-      reason: `${GITHUB_DIR_PATH}/${WORKFLOWS_DIR_NAME} at ${ref} is not a real directory (type=${workflowsEntry ? workflowsEntry.type : 'missing'})`,
+      reason: `${GITHUB_DIR_PATH}/${WORKFLOWS_DIR_NAME} at ${ref} is not a real directory (type=${workflowsEntry ? workflowsEntry.type : 'missing'}, sha=${workflowsEntry ? workflowsEntry.sha : 'missing'})`,
     };
   }
 
@@ -262,7 +262,8 @@ async function isSignalWorkflowUnmodified({
  * Lists recent pending (`action_required`) runs of `.github/workflows/pr_signal.yml`,
  * loads open PRs once into an in-memory map keyed by `head.sha`, and approves each
  * run whose associated open PR targets `master` and whose immutable `head_sha`
- * contains an unmodified `.github/workflows/pr_signal.yml`.
+ * leaves `.github/workflows/pr_signal.yml` unmodified relative to its merge base
+ * with `master` (including pre-`pr_signal.yml` forks with real parent directories).
  */
 async function approvePrSignal({
   github,
