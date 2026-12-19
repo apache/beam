@@ -77,6 +77,8 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.TimeDomain
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.TimerParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.TimestampParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowParameter;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowedOutputReceiverParameter;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowedTaggedOutputReceiverParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.TimerDeclaration;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignatures.FnAnalysisContext;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignaturesTestUtils.FakeDoFn;
@@ -465,9 +467,11 @@ public class DoFnSignaturesTest {
               public void finishBundle(
                   FinishBundleContext context,
                   BundleFinalizer bundleFinalizer,
-                  PipelineOptions pipelineOptions) {}
+                  PipelineOptions pipelineOptions,
+                  WindowedOutputReceiver<String> outputReceiver,
+                  WindowedMultiOutputReceiver multiOutputReceiver) {}
             }.getClass());
-    assertThat(sig.finishBundle().extraParameters().size(), equalTo(3));
+    assertThat(sig.finishBundle().extraParameters().size(), equalTo(5));
     assertThat(
         sig.finishBundle().extraParameters().get(0),
         instanceOf(FinishBundleContextParameter.class));
@@ -475,6 +479,79 @@ public class DoFnSignaturesTest {
         sig.finishBundle().extraParameters().get(1), instanceOf(BundleFinalizerParameter.class));
     assertThat(
         sig.finishBundle().extraParameters().get(2), instanceOf(PipelineOptionsParameter.class));
+    assertThat(
+        sig.finishBundle().extraParameters().get(3),
+        instanceOf(WindowedOutputReceiverParameter.class));
+    assertThat(
+        ((WindowedOutputReceiverParameter) sig.finishBundle().extraParameters().get(3))
+            .isRowReceiver(),
+        is(false));
+    assertThat(
+        sig.finishBundle().extraParameters().get(4),
+        instanceOf(WindowedTaggedOutputReceiverParameter.class));
+  }
+
+  @Test
+  public void testFinishBundleWithRowOutputReceiver() {
+    DoFnSignature sig =
+        DoFnSignatures.getSignature(
+            new DoFn<String, String>() {
+              @ProcessElement
+              public void processElement() {}
+
+              @FinishBundle
+              public void finishBundle(WindowedOutputReceiver<Row> rowReceiver) {}
+            }.getClass());
+    assertThat(sig.finishBundle().extraParameters().size(), equalTo(1));
+    assertThat(
+        sig.finishBundle().extraParameters().get(0),
+        instanceOf(WindowedOutputReceiverParameter.class));
+    assertThat(
+        ((WindowedOutputReceiverParameter) sig.finishBundle().extraParameters().get(0))
+            .isRowReceiver(),
+        is(true));
+  }
+
+  @Test
+  public void testFinishBundleWithBadOutputReceiverType() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("WindowedOutputReceiver should be parameterized by");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(WindowedOutputReceiver<Integer> outputReceiver) {}
+        }.getClass());
+  }
+
+  @Test
+  public void testFinishBundleRejectsOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Illegal parameter type: OutputReceiverParameter");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(OutputReceiver<String> outputReceiver) {}
+        }.getClass());
+  }
+
+  @Test
+  public void testFinishBundleRejectsMultiOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Illegal parameter type: TaggedOutputReceiverParameter");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(MultiOutputReceiver multiOutputReceiver) {}
+        }.getClass());
   }
 
   @Test

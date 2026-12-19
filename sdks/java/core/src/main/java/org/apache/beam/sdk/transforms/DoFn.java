@@ -427,9 +427,29 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
     return new TypeDescriptor<OutputT>(getClass()) {};
   }
 
+  /**
+   * Receives values of the given type with explicit timestamp, window(s), and {@link PaneInfo}.
+   *
+   * <p>Used in contexts without an implicit input element (such as {@link
+   * FinishBundle @FinishBundle}).
+   */
+  public interface WindowedOutputReceiver<T> {
+    OutputBuilder<T> builder(
+        T value, Instant timestamp, Collection<? extends BoundedWindow> windows, PaneInfo paneInfo);
+  }
+
   /** Receives values of the given type. */
-  public interface OutputReceiver<T> {
+  public interface OutputReceiver<T> extends WindowedOutputReceiver<T> {
     OutputBuilder<T> builder(T value);
+
+    @Override
+    default OutputBuilder<T> builder(
+        T value,
+        Instant timestamp,
+        Collection<? extends BoundedWindow> windows,
+        PaneInfo paneInfo) {
+      return builder(value).setTimestamp(timestamp).setWindows(windows).setPaneInfo(paneInfo);
+    }
 
     default void output(T value) {
       builder(value).output();
@@ -462,9 +482,27 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
     }
   }
 
+  /**
+   * Receives tagged output with explicit timestamp, window(s), and {@link PaneInfo} for a
+   * multi-output function.
+   */
+  public interface WindowedMultiOutputReceiver {
+    /** Returns a {@link WindowedOutputReceiver} for the given tag. */
+    <T> WindowedOutputReceiver<T> get(TupleTag<T> tag);
+
+    /**
+     * Returns a {@link WindowedOutputReceiver} for publishing {@link Row} objects to the given tag.
+     *
+     * <p>The {@link PCollection} representing this tag must have a schema registered in order to
+     * call this function.
+     */
+    <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag);
+  }
+
   /** Receives tagged output for a multi-output function. */
-  public interface MultiOutputReceiver {
+  public interface MultiOutputReceiver extends WindowedMultiOutputReceiver {
     /** Returns an {@link OutputReceiver} for the given tag. * */
+    @Override
     <T> OutputReceiver<T> get(TupleTag<T> tag);
 
     /**
@@ -473,6 +511,7 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
      * <p>The {@link PCollection} representing this tag must have a schema registered in order to
      * call this function.
      */
+    @Override
     <T> OutputReceiver<Row> getRowReceiver(TupleTag<T> tag);
   }
 
@@ -993,8 +1032,11 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
    *       commits the output of this bundle. See <a
    *       href="https://s.apache.org/beam-finalizing-bundles">Apache Beam Portability API: How to
    *       Finalize Bundles</a> for further details.
-   *   <li>TODO(https://github.com/apache/beam/issues/18203): Add support for an {@link
-   *       OutputReceiver} and {@link MultiOutputReceiver} that can output to a window.
+   *   <li>If one of the parameters is of type {@link WindowedOutputReceiver} (parameterized with
+   *       {@code OutputT} or {@link Row} when the output has a schema) or {@link
+   *       WindowedMultiOutputReceiver}, then it can be used to emit elements from {@link
+   *       FinishBundle @FinishBundle} with explicit timestamp, window(s), and {@link PaneInfo}
+   *       (passing {@code null} for any of these throws a {@link NullPointerException}).
    * </ul>
    *
    * <p>Note that {@link FinishBundle @FinishBundle} is invoked before the runner commits the output
