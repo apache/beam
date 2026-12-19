@@ -404,11 +404,13 @@ class _VLLMModelServer():
   def check_connectivity(self, retries=3, timeout_secs=600):
     with self._server_process_lock:
       if self._server_process is None:
-        if retries == 0:
+        process_status = self._process_status()
+        self._stop_processes()
+        if retries <= 0:
           raise Exception(
               "Failed to start vLLM server. Process status: "
-              f"{self._process_status()}. Next time a request is tried, the "
-              "server will be restarted")
+              f"{process_status}. Next time a request is tried, the server "
+              "will be restarted")
         self.start_server(retries - 1)
         return
       start_time = time.time()
@@ -432,7 +434,7 @@ class _VLLMModelServer():
 
         process_status = self._process_status()
         self._stop_processes()
-        if retries == 0:
+        if retries <= 0:
           raise Exception(
               "Failed to start vLLM server. Process status: "
               f"{process_status}. Next time a request is tried, the server "

@@ -617,16 +617,15 @@ class VLLMInferenceTest(unittest.TestCase):
   def test_concurrent_check_connectivity_restarts_server_once(self):
     commands = []
     procs = []
-    restart_started = threading.Event()
-    allow_restart_finish = threading.Event()
+    stop_entered = threading.Event()
+    allow_stop = threading.Event()
+    t2_entered = threading.Event()
+    t2_finished = threading.Event()
 
     def start_process(cmd, **kwargs):
       commands.append(list(cmd))
       proc = _FakeProcess()
       procs.append(proc)
-      if len(commands) == 2:
-        restart_started.set()
-        allow_restart_finish.wait(timeout=5)
       return proc, 10000 + len(commands)
 
     with (
@@ -641,25 +640,51 @@ class VLLMInferenceTest(unittest.TestCase):
       # Simulate server crash.
       procs[0].returncode = 1
 
+      orig_stop_processes = server._stop_processes
+
+      def paused_stop_processes():
+        # Pause before clearing _server_process so an unlocked concurrent
+        # check_connectivity() would still observe the crashed procs[0].
+        if not stop_entered.is_set():
+          stop_entered.set()
+          allow_stop.wait(timeout=5)
+        orig_stop_processes()
+
+      server._stop_processes = paused_stop_processes
+
       errors = []
 
-      def worker():
+      def run_t1():
         try:
           server.check_connectivity()
         except Exception as exc:  # pylint: disable=broad-except
           errors.append(exc)
 
-      t1 = threading.Thread(target=worker)
-      t1.start()
-      self.assertTrue(restart_started.wait(timeout=5))
+      def run_t2():
+        t2_entered.set()
+        try:
+          server.check_connectivity()
+        except Exception as exc:  # pylint: disable=broad-except
+          errors.append(exc)
+        finally:
+          t2_finished.set()
 
-      # Enter check_connectivity while t1 is mid-restart.
-      t2 = threading.Thread(target=worker)
+      t1 = threading.Thread(target=run_t1)
+      t1.start()
+      self.assertTrue(stop_entered.wait(timeout=5))
+
+      # Enter check_connectivity while t1 holds the lock before _stop_processes
+      # clears _server_process.
+      t2 = threading.Thread(target=run_t2)
       t2.start()
-      allow_restart_finish.set()
+      self.assertTrue(t2_entered.wait(timeout=5))
+      self.assertFalse(t2_finished.wait(timeout=0.05))
+      allow_stop.set()
       t1.join(timeout=5)
       t2.join(timeout=5)
 
+      self.assertFalse(t1.is_alive())
+      self.assertFalse(t2.is_alive())
       self.assertEqual([], errors)
       self.assertEqual(2, len(commands))
       self.assertIsNone(procs[1].poll())
@@ -668,16 +693,15 @@ class VLLMInferenceTest(unittest.TestCase):
   def test_get_server_port_waits_for_concurrent_restart(self):
     commands = []
     procs = []
-    restart_started = threading.Event()
-    allow_restart_finish = threading.Event()
+    stop_entered = threading.Event()
+    allow_stop = threading.Event()
+    port_entered = threading.Event()
+    port_finished = threading.Event()
 
     def start_process(cmd, **kwargs):
       commands.append(list(cmd))
       proc = _FakeProcess()
       procs.append(proc)
-      if len(commands) == 2:
-        restart_started.set()
-        allow_restart_finish.wait(timeout=5)
       return proc, 10000 + len(commands)
 
     client_calls = []
@@ -697,20 +721,51 @@ class VLLMInferenceTest(unittest.TestCase):
           model_name='test-model').load_model()
       procs[0].returncode = 1
 
-      restart_thread = threading.Thread(target=server.check_connectivity)
-      restart_thread.start()
-      self.assertTrue(restart_started.wait(timeout=5))
+      orig_stop_processes = server._stop_processes
 
+      def paused_stop_processes():
+        # Pause while _server_started is still True and _server_port is still
+        # 10001 so an unlocked get_server_port() would return the stale port.
+        if not stop_entered.is_set():
+          stop_entered.set()
+          allow_stop.wait(timeout=5)
+        orig_stop_processes()
+
+      server._stop_processes = paused_stop_processes
+
+      errors = []
       observed_ports = []
-      port_thread = threading.Thread(
-          target=lambda: observed_ports.append(server.get_server_port()))
+
+      def run_restart():
+        try:
+          server.check_connectivity()
+        except Exception as exc:  # pylint: disable=broad-except
+          errors.append(exc)
+
+      def run_port_lookup():
+        port_entered.set()
+        try:
+          observed_ports.append(server.get_server_port())
+        except Exception as exc:  # pylint: disable=broad-except
+          errors.append(exc)
+        finally:
+          port_finished.set()
+
+      restart_thread = threading.Thread(target=run_restart)
+      restart_thread.start()
+      self.assertTrue(stop_entered.wait(timeout=5))
+
+      port_thread = threading.Thread(target=run_port_lookup)
       port_thread.start()
-      # Give port_thread a moment to reach get_server_port() before unblocking.
-      allow_restart_finish.wait(timeout=0.1)
-      allow_restart_finish.set()
+      self.assertTrue(port_entered.wait(timeout=5))
+      self.assertFalse(port_finished.wait(timeout=0.05))
+      allow_stop.set()
       restart_thread.join(timeout=5)
       port_thread.join(timeout=5)
 
+      self.assertFalse(restart_thread.is_alive())
+      self.assertFalse(port_thread.is_alive())
+      self.assertEqual([], errors)
       self.assertEqual([10002], observed_ports)
       self.assertEqual(2, len(commands))
       # Initial load (10001), failed check (10001), restart check (10002) only.
