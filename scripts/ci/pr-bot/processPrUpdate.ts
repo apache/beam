@@ -266,6 +266,8 @@ async function processPrUpdate() {
   }
 }
 
-processPrUpdate();
+if (require.main === module) {
+  processPrUpdate();
+}
 
 export {};
