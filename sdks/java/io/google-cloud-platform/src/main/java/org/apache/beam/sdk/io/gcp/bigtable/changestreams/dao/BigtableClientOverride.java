@@ -20,8 +20,8 @@ package org.apache.beam.sdk.io.gcp.bigtable.changestreams.dao;
 import com.google.cloud.bigtable.admin.v2.BigtableInstanceAdminSettings;
 import com.google.cloud.bigtable.admin.v2.BigtableTableAdminSettings;
 import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /** Override the configuration of Cloud Bigtable data and admin client. */
 @VisibleForTesting

@@ -17,11 +17,11 @@
  */
 package org.apache.beam.it.truthmatchers;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.truth.Truth;
 import java.util.List;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.it.common.artifacts.Artifact;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 public class ArtifactAsserts {
 

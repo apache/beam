@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import decimal
+import gzip
 import json
 import os
 import tempfile
@@ -24,9 +26,14 @@ from typing import Optional
 import apache_beam as beam
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
-from apache_beam.transforms.enrichment import Enrichment
-from apache_beam.transforms.enrichment_handlers.file import FileEnrichmentHandler
-from apache_beam.transforms.enrichment_handlers.utils import ExceptionLevel
+
+# pylint: disable=ungrouped-imports
+try:
+  from apache_beam.transforms.enrichment import Enrichment
+  from apache_beam.transforms.enrichment_handlers.file import FileEnrichmentHandler
+  from apache_beam.transforms.enrichment_handlers.utils import ExceptionLevel
+except ImportError:
+  raise unittest.SkipTest('RequestResponseIO dependencies are not installed.')
 
 try:
   import pyarrow as pa
@@ -348,6 +355,140 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       self.assertEqual(miss_resp, beam.Row())
       with self.assertRaises(KeyError):
         warn_handler(beam.Row(wrong_field=1))
+
+    with self.assertRaises(ValueError):
+      FileEnrichmentHandler(
+          path=csv_path,
+          join_key='id',
+          exception_level='warn',  # type: ignore[arg-type]
+      )
+
+  def test_csv_type_inference_edge_cases(self):
+    csv_path = self._write_csv(
+        'edge_types.csv',
+        'id,zip_code,underscore_id,unicode_digit,real_float\n'
+        '1,00123,1_001,\u00b2,1.5\n'
+        '2,00456,2026_01,\u00b3,2.5\n',
+    )
+    handler = FileEnrichmentHandler(path=csv_path, join_key='id')
+    schema = dict(handler.get_output_schema())
+    self.assertEqual(schema['zip_code'], str)
+    self.assertEqual(schema['underscore_id'], str)
+    self.assertEqual(schema['unicode_digit'], str)
+    self.assertEqual(schema['real_float'], float)
+    with handler:
+      _, resp = handler(beam.Row(id=1))
+      self.assertEqual(resp.zip_code, '00123')
+      self.assertEqual(resp.underscore_id, '1_001')
+      self.assertEqual(resp.unicode_digit, '\u00b2')
+      self.assertEqual(resp.real_float, 1.5)
+
+  def test_compressed_csv_and_jsonl_files(self):
+    for ext in ('gz', 'bz2', 'zst', 'zstd', 'xz', 'lzma', 'deflate'):
+      self.assertEqual(
+          FileEnrichmentHandler._infer_format(f'data.csv.{ext}'), 'csv')
+
+    gz_csv = os.path.join(self.temp_dir.name, 'ref.csv.gz')
+    with gzip.open(gz_csv, 'wt', encoding='utf-8') as f:
+      f.write('id,name\n1,alpha\n2,beta\n')
+    csv_h = FileEnrichmentHandler(path=gz_csv, join_key='id')
+    self.assertEqual(csv_h.get_output_schema(), [('name', str)])
+    with csv_h:
+      _, resp = csv_h(beam.Row(id=2))
+      self.assertEqual(resp, beam.Row(name='beta'))
+
+    gz_jsonl = os.path.join(self.temp_dir.name, 'ref.jsonl.gz')
+    with gzip.open(gz_jsonl, 'wt', encoding='utf-8') as f:
+      f.write(json.dumps({'id': 'a', 'v': 10}) + '\n')
+    jsonl_h = FileEnrichmentHandler(path=gz_jsonl, join_key='id')
+    self.assertEqual(jsonl_h.get_output_schema(), [('v', int)])
+    with jsonl_h:
+      _, resp = jsonl_h(beam.Row(id='a'))
+      self.assertEqual(resp, beam.Row(v=10))
+
+  def test_jsonl_with_unicode_line_separators_and_mutable_copy(self):
+    jsonl_path = os.path.join(self.temp_dir.name, 'unicode_sep.jsonl')
+    with open(jsonl_path, 'w', encoding='utf-8') as f:
+      f.write(
+          json.dumps({
+              'id': 'k1', 'text': 'hello\u2028world\u2029!', 'tags': ['a']
+          },
+                     ensure_ascii=False) + '\n')
+      f.write(
+          json.dumps({
+              'id': 'k2', 'text': 'second', 'tags': ['b']
+          },
+                     ensure_ascii=False) + '\n')
+    handler = FileEnrichmentHandler(path=jsonl_path, join_key='id')
+    with handler:
+      _, r1 = handler(beam.Row(id='k1'))
+      self.assertEqual(r1.text, 'hello\u2028world\u2029!')
+      # Mutating returned mutable container must not corrupt cached lookup.
+      r1.tags.append('mutated')
+      _, r1_again = handler(beam.Row(id='k1'))
+      self.assertEqual(r1_again.tags, ['a'])
+
+  def test_nan_key_and_unhashable_key_and_empty_select_fields(self):
+    nan_path = self._write_jsonl(
+        'nan_keys.jsonl',
+        [
+            {
+                'id': 'nan', 'label': 'literal_nan'
+            },
+            {
+                'id': 1, 'label': 'one'
+            },
+        ],
+    )
+    handler = FileEnrichmentHandler(
+        path=nan_path, join_key='id', exception_level=ExceptionLevel.QUIET)
+    with handler:
+      _, nan_resp = handler(beam.Row(id=float('nan')))
+      self.assertEqual(nan_resp, beam.Row())
+      _, literal_nan_resp = handler(beam.Row(id='nan'))
+      self.assertEqual(literal_nan_resp, beam.Row(label='literal_nan'))
+
+    empty_select = FileEnrichmentHandler(
+        path=nan_path, join_key='id', select_fields=[])
+    self.assertEqual(empty_select.get_output_schema(), [])
+    self.assertEqual(empty_select._cached_schema, [])
+
+    unhashable_path = self._write_jsonl(
+        'unhashable.jsonl',
+        [{
+            'id': [1, 2], 'label': 'bad'
+        }],
+    )
+    bad_h = FileEnrichmentHandler(path=unhashable_path, join_key='id')
+    with self.assertRaisesRegex(TypeError, "Unhashable join_key 'id'"):
+      bad_h.__enter__()
+
+  def test_parquet_decimal_type_and_multifile_json_schema(self):
+    if pa is not None and pq is not None:
+      dec_type = pa.decimal128(10, 2)
+      table = pa.table({
+          'id': pa.array([1, 2]),
+          'price': pa.array(
+              [decimal.Decimal('12.34'), decimal.Decimal('56.78')],
+              type=dec_type),
+      })
+      pq_path = os.path.join(self.temp_dir.name, 'decimal.parquet')
+      pq.write_table(table, pq_path)
+      h = FileEnrichmentHandler(path=pq_path, join_key='id')
+      self.assertEqual(h.get_output_schema(), [('price', decimal.Decimal)])
+      with h:
+        _, resp = h(beam.Row(id=1))
+        self.assertEqual(resp.price, decimal.Decimal('12.34'))
+
+    # File 1 has > 100 rows; file 2 has an extra column that must still be
+    # discovered by multi-file _peek_schema().
+    self._write_jsonl('jpart1.jsonl', [{'id': i, 'a': i} for i in range(120)])
+    self._write_jsonl('jpart2.jsonl', [{'id': 999, 'a': 1, 'extra': 'ok'}])
+    multi_j = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'jpart*.jsonl'), join_key='id')
+    schema = dict(multi_j.get_output_schema())
+    self.assertIn('extra', schema)
+    self.assertEqual(schema['extra'], Optional[str])
 
 
 if __name__ == '__main__':

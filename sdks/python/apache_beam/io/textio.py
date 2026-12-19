@@ -833,7 +833,11 @@ class ReadFromTextWithFilename(ReadFromText):
 
 class WriteToText(PTransform):
   """A :class:`~apache_beam.transforms.ptransform.PTransform` for writing to
-  text files."""
+  text files.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
+  """
   def __init__(
       self,
       file_path_prefix: str,

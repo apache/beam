@@ -29,6 +29,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.schemas.Schema;
@@ -37,6 +39,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.types.Types;
@@ -63,6 +66,7 @@ public class BeamRowWrapperTest {
           .addLogicalTypeField("fixed_numeric_field", FixedPrecisionNumeric.of(10, 2))
           .addRowField("row_field", NESTED_BEAM_SCHEMA)
           .addInt32Field("pass_through_field")
+          .addLogicalTypeField("timestamp_field", Timestamp.MICROS)
           .build();
   private static final Types.StructType ICEBERG_STRUCT =
       Types.StructType.of(
@@ -83,7 +87,8 @@ public class BeamRowWrapperTest {
               "row_field",
               Types.StructType.of(
                   Types.NestedField.required(1, "nested_int", Types.IntegerType.get()))),
-          Types.NestedField.required(14, "pass_through_field", Types.IntegerType.get()));
+          Types.NestedField.required(14, "pass_through_field", Types.IntegerType.get()),
+          Types.NestedField.required(15, "timestamp_field", Types.TimestampType.withZone()));
   private static final UUID TEST_UUID = UUID.randomUUID();
   private static final Instant TEST_MICROS_INSTANT =
       Instant.ofEpochSecond(1_609_459_200L, 123_456_000);
@@ -107,14 +112,15 @@ public class BeamRowWrapperTest {
               LocalTime.now(ZoneId.systemDefault()),
               new BigDecimal("567.89"),
               NESTED_ROW,
-              888)
+              888,
+              TEST_MICROS_INSTANT)
           .build();
   private static final BeamRowWrapper WRAPPER =
       new BeamRowWrapper(BEAM_SCHEMA, ICEBERG_STRUCT).wrap(ROW);
 
   @Test
   public void testSize() {
-    assertEquals("Size should match the schema field count", 14, WRAPPER.size());
+    assertEquals("Size should match the schema field count", 15, WRAPPER.size());
   }
 
   @Test
@@ -183,6 +189,62 @@ public class BeamRowWrapperTest {
   @Test
   public void testMicrosInstantLogicalTypeConversion() {
     assertEquals(1_609_459_200_123_456L, (long) WRAPPER.get(7, Long.class));
+  }
+
+  @Test
+  public void testTimestampLogicalTypeConversion() {
+    assertEquals(1_609_459_200_123_456L, (long) WRAPPER.get(14, Long.class));
+  }
+
+  /** A nanos column partitions on nanos, whichever Beam type feeds it. */
+  @Test
+  public void testNanosColumnConversion() {
+    Instant nanos = Instant.parse("2024-01-01T00:00:00.123456789Z");
+    Instant micros = nanos.truncatedTo(ChronoUnit.MICROS);
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("timestamp", Timestamp.NANOS)
+            .addLogicalTypeField("date_time", DateTime.NANOS)
+            .addLogicalTypeField("micros_instant", new MicrosInstant())
+            .addLogicalTypeField("micros_date_time", new DateTime())
+            .addDateTimeField("joda")
+            .build();
+    Types.StructType struct =
+        Types.StructType.of(
+            Types.NestedField.required(1, "timestamp", Types.TimestampNanoType.withZone()),
+            Types.NestedField.required(2, "date_time", Types.TimestampNanoType.withoutZone()),
+            Types.NestedField.required(3, "micros_instant", Types.TimestampNanoType.withZone()),
+            Types.NestedField.required(
+                4, "micros_date_time", Types.TimestampNanoType.withoutZone()),
+            Types.NestedField.required(5, "joda", Types.TimestampNanoType.withZone()));
+    Row row =
+        Row.withSchema(schema)
+            .addValues(
+                nanos,
+                LocalDateTime.ofInstant(nanos, ZoneOffset.UTC),
+                micros,
+                LocalDateTime.ofInstant(micros, ZoneOffset.UTC),
+                new org.joda.time.Instant(nanos.toEpochMilli()))
+            .build();
+    BeamRowWrapper wrapper = new BeamRowWrapper(schema, struct).wrap(row);
+
+    assertEquals(1_704_067_200_123_456_789L, (long) wrapper.get(0, Long.class));
+    assertEquals(1_704_067_200_123_456_789L, (long) wrapper.get(1, Long.class));
+    assertEquals(1_704_067_200_123_456_000L, (long) wrapper.get(2, Long.class));
+    assertEquals(1_704_067_200_123_456_000L, (long) wrapper.get(3, Long.class));
+    assertEquals(1_704_067_200_123_000_000L, (long) wrapper.get(4, Long.class));
+
+    // out of the nanos range fails instead of wrapping
+    Row late =
+        Row.withSchema(schema)
+            .addValues(
+                Instant.parse("3000-01-01T00:00:00Z"),
+                LocalDateTime.ofInstant(nanos, ZoneOffset.UTC),
+                micros,
+                LocalDateTime.ofInstant(micros, ZoneOffset.UTC),
+                new org.joda.time.Instant(nanos.toEpochMilli()))
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> wrapper.wrap(late).get(0, Long.class));
   }
 
   @Test

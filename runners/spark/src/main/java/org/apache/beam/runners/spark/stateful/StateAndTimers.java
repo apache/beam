@@ -18,9 +18,9 @@
 package org.apache.beam.runners.spark.stateful;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.Table;
 import java.io.Serializable;
 import java.util.Collection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Table;
 
 /** State and Timers wrapper. */
 @AutoValue

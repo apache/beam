@@ -26,13 +26,29 @@ import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
  */
 public class CounterBackedElementByteSizeObserver extends ElementByteSizeObserver {
   private final Counter<Long, ?> counter;
+  private long nextCount = 1L;
 
   public CounterBackedElementByteSizeObserver(Counter<Long, ?> counter) {
     this.counter = counter;
   }
 
+  /**
+   * Sets the sample count/weight to associate with the next element reported to {@link
+   * #reportElementSize(long)} (used for mean counters when one observation represents multiple
+   * elements). Resets to 1 after reporting.
+   */
+  public void setNextCount(long nextCount) {
+    this.nextCount = nextCount;
+  }
+
   @Override
   protected void reportElementSize(long elementByteSize) {
-    counter.addValue(elementByteSize);
+    long count = this.nextCount;
+    this.nextCount = 1L;
+    if (count > 1L) {
+      counter.addValue(elementByteSize, count);
+    } else {
+      counter.addValue(elementByteSize);
+    }
   }
 }

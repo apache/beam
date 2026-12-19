@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.Predicates;
+import com.google.common.collect.FluentIterable;
+import com.google.common.collect.Lists;
 import io.opentelemetry.context.Context;
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,10 +49,6 @@ import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicate;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.FluentIterable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -63,8 +62,9 @@ import org.slf4j.LoggerFactory;
  */
 @Internal
 public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> {
-  private static final Predicate<Timer> IS_WATERMARK =
-      input -> input.getType() == Timer.Type.WATERMARK;
+  private static boolean isWatermark(Timer input) {
+    return input.getType() == Timer.Type.WATERMARK;
+  }
 
   private static final Logger LOG = LoggerFactory.getLogger(WindmillKeyedWorkItem.class);
 
@@ -125,8 +125,9 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
   @Override
   public Iterable<TimerData> timersIterable() {
     FluentIterable<Timer> allTimers = FluentIterable.from(workItem.getTimers().getTimersList());
-    FluentIterable<Timer> eventTimers = allTimers.filter(IS_WATERMARK);
-    FluentIterable<Timer> nonEventTimers = allTimers.filter(Predicates.not(IS_WATERMARK));
+    FluentIterable<Timer> eventTimers = allTimers.filter(WindmillKeyedWorkItem::isWatermark);
+    FluentIterable<Timer> nonEventTimers =
+        allTimers.filter(Predicates.not(WindmillKeyedWorkItem::isWatermark));
     return eventTimers
         .append(nonEventTimers)
         .transform(
@@ -152,31 +153,18 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
       Windmill.Message message, boolean parseValue) {
     try {
       Instant timestamp = WindmillTimeUtils.windmillToHarnessTimestamp(message.getTimestamp());
-      Collection<? extends BoundedWindow> windows =
-          WindmillSink.decodeMetadataWindows(windowsCoder, message.getMetadata());
-      PaneInfo paneInfo = WindmillSink.decodeMetadataPane(message.getMetadata());
-      /**
-       * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
-       * drain happened upstream
-       */
-      CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
-      ValueKind valueKind = ValueKind.INSERT;
-      Context openTelemetryContext = null;
-      if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
-        BeamFnApi.Elements.ElementMetadata elementMetadata =
-            WindmillSink.decodeAdditionalMetadata(windowsCoder, message.getMetadata());
-        drainingValueFromUpstream =
-            elementMetadata.getDrain() == BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                ? CausedByDrain.CAUSED_BY_DRAIN
-                : CausedByDrain.NORMAL;
-        valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
-        openTelemetryContext = WindmillOpenTelemetryContextPropagator.read(elementMetadata);
-      }
+      InputStream metadataStream = message.getMetadata().newInput();
+      PaneInfo paneInfo = PaneInfo.PaneInfoCoder.INSTANCE.decode(metadataStream);
       ElemT value = null;
       if (parseValue) {
         InputStream inputStream = message.getData().newInput();
         value = valueCoder.decode(inputStream, Coder.Context.OUTER);
       }
+      if (paneInfo.isElementMetadata()) {
+        return parseElemWithElementMetadata(message, value, timestamp, metadataStream, paneInfo);
+      }
+      Collection<? extends BoundedWindow> windows =
+          windowsCoder.decode(metadataStream, Coder.Context.OUTER);
       return WindowedValues.of(
           value,
           timestamp,
@@ -184,9 +172,9 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
           paneInfo,
           null,
           null,
-          drainingValueFromUpstream,
-          openTelemetryContext,
-          valueKind);
+          CausedByDrain.NORMAL,
+          null,
+          ValueKind.INSERT);
     } catch (RuntimeException | IOException e) {
       if (!skipUndecodableElements) {
         throw new RuntimeException(e);
@@ -198,6 +186,47 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
           e);
       return null;
     }
+  }
+
+  private WindowedValue<ElemT> parseElemWithElementMetadata(
+      Windmill.Message message,
+      ElemT value,
+      Instant timestamp,
+      InputStream metadataStream,
+      PaneInfo paneInfo)
+      throws IOException {
+    Collection<? extends BoundedWindow> windows =
+        windowsCoder.decode(metadataStream, Coder.Context.NESTED);
+    /**
+     * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
+     * drain happened upstream
+     */
+    CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
+    ValueKind valueKind = ValueKind.INSERT;
+    @Nullable Context openTelemetryContext = null;
+    PaneInfo effectivePaneInfo = paneInfo;
+    if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
+      BeamFnApi.Elements.ElementMetadata elementMetadata =
+          WindmillMetadataCodec.parseTrailingElementMetadata(message.getMetadata(), metadataStream);
+      drainingValueFromUpstream =
+          elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
+              ? CausedByDrain.CAUSED_BY_DRAIN
+              : CausedByDrain.NORMAL;
+      valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
+      openTelemetryContext = WindmillMetadataCodec.extractOpenTelemetryContext(elementMetadata);
+    } else {
+      effectivePaneInfo = paneInfo.withElementMetadata(false);
+    }
+    return WindowedValues.of(
+        value,
+        timestamp,
+        windows,
+        effectivePaneInfo,
+        null,
+        null,
+        drainingValueFromUpstream,
+        openTelemetryContext,
+        valueKind);
   }
 
   @Override
