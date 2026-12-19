@@ -84,7 +84,8 @@ public class PlanRewriteFnTest {
   private static final Map<String, String> REWRITE_ALL =
       ImmutableMap.of(SizeBasedFileRewritePlanner.REWRITE_ALL, "true");
   private static final Schema ID_SCHEMA = SCHEMA.select("id");
-  private static final String UNSUPPORTED = "this version of RewriteDataFiles doesn't support ";
+  private static final String UNSUPPORTED =
+      "this version of RewriteDataFilesAction doesn't support ";
   private static final String FILTER_HINT =
       "Leave this file's partition out with a filter to rewrite the rest.";
 
@@ -455,6 +456,13 @@ public class PlanRewriteFnTest {
         PlanRewriteFn.commitHeapEstimate(table, 10, 20, 64 * gib));
     table.updateProperties().set(TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
     assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
+
+    // The JVM gets 70% of min_ram, or all but 32 GiB from about 107 GiB
+    assertEquals("1 GiB", PlanRewriteFn.minRam(MIB));
+    assertEquals("15 GiB", PlanRewriteFn.minRam(10 * gib));
+    assertEquals("106 GiB", PlanRewriteFn.minRam(74 * gib));
+    assertEquals("107 GiB", PlanRewriteFn.minRam(75 * gib));
+    assertEquals("132 GiB", PlanRewriteFn.minRam(100 * gib));
   }
 
   @Test
