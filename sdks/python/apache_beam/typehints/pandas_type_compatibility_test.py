@@ -26,6 +26,7 @@ import pandas as pd
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.typehints import pandas_type_compatibility
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.batch import BatchConverter
@@ -56,7 +57,7 @@ from apache_beam.typehints.batch import BatchConverter
                 ('bar', float),
                 ('baz', str),
             ],
-            field_options={'an_index': [('beam:dataframe:index', None)]},
+            field_options={'an_index': [('beam:dataframe:index', True)]},
         ),
         'match_index': True,
         'batch': pd.DataFrame({
@@ -77,8 +78,8 @@ from apache_beam.typehints.batch import BatchConverter
                 ('baz', str),
             ],
             field_options={
-                'an_index': [('beam:dataframe:index', None)],
-                'another_index': [('beam:dataframe:index', None)],
+                'an_index': [('beam:dataframe:index', True)],
+                'another_index': [('beam:dataframe:index', True)],
             }),
         'match_index': True,
         'batch': pd.DataFrame({
@@ -230,6 +231,23 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, error_regex):
       BatchConverter.from_typehints(
           element_type=element_typehint, batch_type=batch_typehint)
+
+  @parameterized.expand([
+      (True, pandas_type_compatibility.DataFrameBatchConverterKeepIndex),
+      (None, pandas_type_compatibility.DataFrameBatchConverterKeepIndex),
+      (False, pandas_type_compatibility.DataFrameBatchConverterDropIndex),
+  ])
+  def test_index_option_values(self, option_value, expected_converter_cls):
+    element_typehint = row_type.RowTypeConstraint.from_fields(
+        [
+            ('an_index', int),
+            ('foo', int),
+        ],
+        field_options={'an_index': [('beam:dataframe:index', option_value)]},
+    )
+    converter = BatchConverter.from_typehints(
+        element_type=element_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(converter, expected_converter_cls)
 
 
 if __name__ == '__main__':

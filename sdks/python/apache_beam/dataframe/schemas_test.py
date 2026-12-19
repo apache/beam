@@ -199,9 +199,9 @@ class SchemasTest(unittest.TestCase):
         'a': pd.Series(dtype=np.int64),
         'b': pd.Series(dtype=np.int64),
     }).set_index('a')
-    element_type = schemas.element_type_from_dataframe(
+    element_typehint = schemas.element_typehint_from_dataframe_proxy(
         proxy, include_indexes=True)
-    schema_proto = typehints_schemas.schema_from_element_type(element_type)
+    schema_proto = typehints_schemas.schema_from_element_type(element_typehint)
     index_field = schema_proto.fields[0]
     self.assertEqual(index_field.name, 'a')
     self.assertEqual(len(index_field.options), 1)
@@ -210,6 +210,29 @@ class SchemasTest(unittest.TestCase):
     self.assertEqual(opt.type.WhichOneof('type_info'), 'atomic_type')
     self.assertEqual(opt.type.atomic_type, schema_pb2.BOOLEAN)
     self.assertTrue(opt.value.atomic_value.boolean)
+    non_index_field = schema_proto.fields[1]
+    self.assertEqual(non_index_field.name, 'b')
+    self.assertEqual(len(non_index_field.options), 0)
+
+    multi_proxy = pd.DataFrame({
+        'a': pd.Series(dtype=np.int64),
+        'b': pd.Series(dtype=np.int64),
+        'c': pd.Series(dtype=np.int64),
+    }).set_index(['a', 'b'])
+    multi_typehint = schemas.element_typehint_from_dataframe_proxy(
+        multi_proxy, include_indexes=True)
+    multi_schema = typehints_schemas.schema_from_element_type(multi_typehint)
+    for idx, expected_name in enumerate(('a', 'b')):
+      field = multi_schema.fields[idx]
+      self.assertEqual(field.name, expected_name)
+      self.assertEqual(len(field.options), 1)
+      opt = field.options[0]
+      self.assertEqual(opt.name, 'beam:dataframe:index')
+      self.assertEqual(opt.type.WhichOneof('type_info'), 'atomic_type')
+      self.assertEqual(opt.type.atomic_type, schema_pb2.BOOLEAN)
+      self.assertTrue(opt.value.atomic_value.boolean)
+    self.assertEqual(multi_schema.fields[2].name, 'c')
+    self.assertEqual(len(multi_schema.fields[2].options), 0)
 
   @unittest.skipIf(
       PD_VERSION == (1, 2, 1),

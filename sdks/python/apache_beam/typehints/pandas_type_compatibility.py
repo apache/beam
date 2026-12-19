@@ -68,8 +68,8 @@ from apache_beam.typehints.typehints import normalize
 # implementations.
 __all__ = []
 
-# Name for a valueless field-level option which, when present, indicates that
-# a field should map to an index in the Beam DataFrame API.
+# Name for a boolean field-level option which, when truthy (or legacy None),
+# indicates that a field should map to an index in the Beam DataFrame API.
 INDEX_OPTION_NAME = 'beam:dataframe:index'
 
 # Generate type map (presented visually in the docstring)
@@ -173,7 +173,9 @@ class DataFrameBatchConverter(BatchConverter):
     index_columns = [
         field_name
         for (field_name, field_options) in element_type._field_options.items()
-        if any(key == INDEX_OPTION_NAME for key, value in field_options)
+        if any(
+            key == INDEX_OPTION_NAME and (value is None or bool(value))
+            for key, value in field_options)
     ]
 
     if index_columns:
