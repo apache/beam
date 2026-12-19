@@ -18,11 +18,11 @@
 package org.apache.beam.runners.kafka.streams;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableList;
 import org.apache.beam.sdk.PipelineRunner;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsRegistrar;
 import org.apache.beam.sdk.runners.PipelineRunnerRegistrar;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** {@link com.google.auto.service.AutoService} registrations for the Kafka Streams runner. */
 public class KafkaStreamsRunnerRegistrar {

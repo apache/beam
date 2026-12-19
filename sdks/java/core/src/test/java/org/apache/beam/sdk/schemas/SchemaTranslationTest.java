@@ -23,6 +23,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -45,9 +46,12 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosDuration;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PythonCallable;
 import org.apache.beam.sdk.schemas.logicaltypes.SchemaLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
@@ -55,10 +59,10 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UnknownLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.experimental.runners.Enclosed;
@@ -393,6 +397,10 @@ public class SchemaTranslationTest {
           .add(simpleRow(FieldType.logicalType(new PortableNullArgLogicalType()), "str"))
           .add(simpleRow(FieldType.logicalType(new DateTime()), LocalDateTime.of(2000, 1, 3, 3, 1)))
           .add(simpleRow(FieldType.logicalType(SqlTypes.DATE), LocalDate.of(2000, 1, 3)))
+          .add(
+              simpleRow(
+                  FieldType.logicalType(SqlTypes.VARIANT),
+                  Variant.of(new byte[] {0x01, 0x00, 0x00}, new byte[] {0x0c, 42})))
           .add(simpleNullRow(FieldType.STRING))
           .add(simpleNullRow(FieldType.INT32))
           .add(simpleNullRow(FieldType.map(FieldType.STRING, FieldType.INT32)))
@@ -400,6 +408,7 @@ public class SchemaTranslationTest {
           .add(simpleNullRow(FieldType.row(row.getSchema())))
           .add(simpleNullRow(FieldType.logicalType(new PortableNullArgLogicalType())))
           .add(simpleNullRow(FieldType.logicalType(new DateTime())))
+          .add(simpleNullRow(FieldType.logicalType(SqlTypes.VARIANT)))
           .add(simpleNullRow(FieldType.DECIMAL))
           .add(simpleNullRow(FieldType.DATETIME))
           .build();
@@ -509,6 +518,11 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(DateTime.MILLIS))
           .add(FieldType.logicalType(DateTime.MICROS))
           .add(FieldType.logicalType(DateTime.NANOS))
+          .add(FieldType.logicalType(Geometry.of("EPSG:3857")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326")))
+          .add(FieldType.logicalType(Geography.of("EPSG:4326", Geography.EdgeAlgorithm.VINCENTY)))
+          .add(FieldType.logicalType(new NullType()))
+          .add(FieldType.logicalType(SqlTypes.VARIANT))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();

@@ -753,6 +753,31 @@ class BytesCoderImpl(CoderImpl):
   def decode(self, encoded):
     return encoded
 
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value), nested)
+
+
+class StrUtf8CoderImpl(CoderImpl):
+  """For internal use only; no backwards-compatibility guarantees.
+
+  A coder for str objects encoded as UTF-8."""
+  def encode_to_stream(self, value, out, nested):
+    # type: (str, create_OutputStream, bool) -> None
+    out.write(value.encode('utf-8'), nested)
+
+  def decode_from_stream(self, in_stream, nested):
+    # type: (create_InputStream, bool) -> str
+    return in_stream.read_all(nested).decode('utf-8')
+
+  def encode(self, value):
+    return value.encode('utf-8')
+
+  def decode(self, encoded):
+    return encoded.decode('utf-8')
+
+  def estimate_size(self, value, nested=False):
+    return self._get_nested_size(len(value.encode('utf-8')), nested)
+
 
 class BooleanCoderImpl(CoderImpl):
   """For internal use only; no backwards-compatibility guarantees.
@@ -1240,7 +1265,8 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
 
     """Estimates the encoded size of the given value, in bytes."""
     # TODO(ccy): This ignores sizes of observable components.
-    estimated_size, _ = (self.get_estimated_size_and_observables(value))
+    estimated_size, _ = (
+        self.get_estimated_size_and_observables(value, nested=nested))
     return estimated_size
 
   def get_estimated_size_and_observables(self, value, nested=False):
@@ -1250,13 +1276,15 @@ class AbstractComponentCoderImpl(StreamCoderImpl):
     values = self._extract_components(value)
     estimated_size = 0
     observables = []  # type: Observables
-    for i in range(0, len(self._coder_impls)):
+    last = self._num_coders - 1
+    for i in range(0, self._num_coders):
       c = self._coder_impls[i]  # type cast
       child_size, child_observables = (
           c.get_estimated_size_and_observables(
-              values[i], nested=nested or i + 1 < len(self._coder_impls)))
+              values[i], nested=nested or i < last))
       estimated_size += child_size
-      observables += child_observables
+      if child_observables:
+        observables += child_observables
     return estimated_size, observables
 
 
@@ -1365,7 +1393,8 @@ class SequenceCoderImpl(StreamCoderImpl):
   def encode_to_stream(self, value, out, nested):
     # type: (Sequence, create_OutputStream, bool) -> None
     # Compatible with Java's IterableLikeCoder.
-    if hasattr(value, '__len__') and self._write_state is None:
+    if self._write_state is None and (isinstance(value, (list, tuple)) or
+                                      hasattr(value, '__len__')):
       out.write_bigendian_int32(len(value))
       for elem in value:
         self._elem_coder.encode_to_stream(elem, out, True)
