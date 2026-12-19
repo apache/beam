@@ -572,7 +572,7 @@ fn length_prefix_frames_a_context_free_value() {
     assert_eq!(decoded.into_inner(), 300);
 
     // Payloads of 128+ bytes need a multi-byte varint length prefix in place without corrupting
-    // earlier bytes in writer, and a failing inner coder truncates back to the initial length.
+    // earlier bytes in output, and a failing inner coder truncates back to the initial length.
     let long = "x".repeat(200);
     let mut prefixed = vec![0xAA];
     LengthPrefixed::new(long.clone())
@@ -598,13 +598,13 @@ fn length_prefix_frames_a_context_free_value() {
         fn encode(
             &self,
             _value: &(),
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             _context: Context,
         ) -> Result<(), CoderError> {
-            writer.extend_from_slice(b"partial");
+            output.extend_from_slice(b"partial");
             Err(CoderError::Format("inner failed".to_string()))
         }
-        fn decode(&self, _reader: &mut &[u8], _context: Context) -> Result<(), CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<(), CoderError> {
             unreachable!()
         }
     }
@@ -817,14 +817,14 @@ fn composite_coders_implement_clone_and_debug_without_value_bounds() {
         fn encode(
             &self,
             _value: &NoCloneDebug,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(&self, reader: &mut &[u8], context: Context) -> Result<NoCloneDebug, CoderError> {
-            UnitCoder.decode(reader, context)?;
+        fn decode(&self, input: &mut &[u8], context: Context) -> Result<NoCloneDebug, CoderError> {
+            UnitCoder.decode(input, context)?;
             Ok(NoCloneDebug)
         }
     }
@@ -1075,13 +1075,13 @@ fn tuple_resolve_field_map_reconciles_all_components() {
         fn encode(
             &self,
             _value: &T,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(&self, _reader: &mut &[u8], _context: Context) -> Result<T, CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<T, CoderError> {
             unreachable!("test only checks resolve_field_map")
         }
     }
@@ -1095,12 +1095,12 @@ fn tuple_resolve_field_map_reconciles_all_components() {
                     StubCoder(std::marker::PhantomData)
                 }
 
-                fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-                    ().encode_element(writer)
+                fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+                    ().encode_element(output)
                 }
 
-                fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-                    let () = <()>::decode_element(reader)?;
+                fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+                    let () = <()>::decode_element(input)?;
                     Ok(Self)
                 }
 
@@ -1285,17 +1285,13 @@ fn composite_coders_register_expected_urns_and_value_coders() {
         fn encode(
             &self,
             _value: &ValueTagged,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(
-            &self,
-            _reader: &mut &[u8],
-            _context: Context,
-        ) -> Result<ValueTagged, CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<ValueTagged, CoderError> {
             unreachable!("test only checks register_value_coder")
         }
     }
@@ -1307,11 +1303,11 @@ fn composite_coders_register_expected_urns_and_value_coders() {
             ValueTaggedCoder
         }
 
-        fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-            ().encode_element(writer)
+        fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+            ().encode_element(output)
         }
 
-        fn decode_element(_reader: &mut &[u8]) -> Result<Self, CoderError> {
+        fn decode_element(_input: &mut &[u8]) -> Result<Self, CoderError> {
             unreachable!("test only checks register_value_coder")
         }
 
@@ -1433,15 +1429,15 @@ fn composites_forward_decode_context_to_components() {
         fn encode(
             &self,
             _value: &ContextProbe,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
         fn decode(
             &self,
-            _reader: &mut &[u8],
+            _input: &mut &[u8],
             _context: Context,
         ) -> Result<ContextProbe, CoderError> {
             unreachable!("test decodes through decode_in_context")
@@ -1455,20 +1451,20 @@ fn composites_forward_decode_context_to_components() {
             ContextProbeCoder
         }
 
-        fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-            ().encode_element(writer)
+        fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+            ().encode_element(output)
         }
 
-        fn decode_element(_reader: &mut &[u8]) -> Result<Self, CoderError> {
+        fn decode_element(_input: &mut &[u8]) -> Result<Self, CoderError> {
             unreachable!("test decodes through decode_in_context")
         }
 
         fn decode_in_context(
-            reader: &mut &[u8],
+            input: &mut &[u8],
             context: Context,
             decode_cx: &DecodeContext<'_>,
         ) -> Result<Self, CoderError> {
-            UnitCoder.decode(reader, context)?;
+            UnitCoder.decode(input, context)?;
             Ok(Self {
                 saw_schema: decode_cx.schema.is_some(),
                 saw_field_map: decode_cx.field_map.is_some(),
@@ -1562,4 +1558,17 @@ fn composites_forward_decode_context_to_components() {
         .unwrap(),
         vec![expected(false), expected(false)]
     );
+}
+
+#[test]
+fn varint_ten_byte_continued_at_eof_returns_invalid_data() {
+    for bytes in [
+        [0x80; 10],
+        [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81],
+    ] {
+        let mut cursor = bytes.as_slice();
+        let err = VarIntCoder::decode_varint(&mut cursor)
+            .expect_err("10-byte continued varint must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
 }
