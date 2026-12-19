@@ -276,17 +276,22 @@ class Entity(object):
     return self._to_client_entity(self.key, copy_keys=False)
 
   def _to_client_entity(self, entity_key, *, copy_keys):
+    client_key = entity_key.to_client_key()
+
     def to_client_value(value, *, copy_key):
       if not isinstance(value, (Key, Entity)):
         return value
 
       prop_key = value.key if isinstance(value, Entity) else value
       if not prop_key.project:
-        # Scalars inherit in place. List members and their nested properties
-        # may be reused by entities in different projects.
-        if copy_key:
+        if not copy_key:
+          # Preserve the in-place default for scalar properties.
+          prop_key.project = entity_key.project
+        elif prop_key.parent is None:
+          # A list member can inherit from its own parent. Otherwise use the
+          # enclosing key's resolved project without changing the input.
           prop_key = copy.copy(prop_key)
-        prop_key.project = entity_key.project
+          prop_key.project = client_key.project
 
       if isinstance(value, Key):
         return prop_key.to_client_key()
@@ -295,8 +300,7 @@ class Entity(object):
       return value.to_client_entity()
 
     res = entity.Entity(
-        key=entity_key.to_client_key(),
-        exclude_from_indexes=tuple(self.exclude_from_indexes))
+        key=client_key, exclude_from_indexes=tuple(self.exclude_from_indexes))
     for name, value in self.properties.items():
       if isinstance(value, list):
         res[name] = [to_client_value(item, copy_key=True) for item in value]

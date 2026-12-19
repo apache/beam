@@ -140,6 +140,35 @@ class TypesTest(unittest.TestCase):
     self.assertIsNone(child.properties['ref'].project)
     helpers.entity_to_protobuf(converted)
 
+  def testRepeatedValuesWithParentKeys(self):
+    ancestor = Key(['ancestor', 1], project='other', namespace=self._NAMESPACE)
+    ref = Key(['ref', 2], parent=ancestor)
+    child = Entity(Key(['child', 3], parent=ancestor))
+    child.set_properties({'link': Key(['target', 4])})
+    row = Entity(Key(['row', 1], project=self._PROJECT))
+    row.set_properties({'refs': [ref], 'children': [child]})
+
+    converted = row.to_client_entity()
+    self.assertEqual(ref.to_client_key(), converted['refs'][0])
+    embedded = converted['children'][0]
+    self.assertEqual(child.key.to_client_key(), embedded.key)
+    self.assertEqual(key.Key('target', 4, project='other'), embedded['link'])
+    self.assertIsNone(ref.project)
+    self.assertIsNone(child.key.project)
+    self.assertIsNone(child.properties['link'].project)
+
+  def testRepeatedKeysWithInheritedEntityProject(self):
+    ref = Key(['ref', 1])
+    for project in (self._PROJECT, 'another'):
+      ancestor = Key(['ancestor', 1], project=project)
+      row = Entity(Key(['row', 2], parent=ancestor))
+      row.set_properties({'refs': [ref]})
+
+      converted = row.to_client_entity()
+      expected = key.Key('ref', 1, project=project)
+      self.assertEqual([expected], converted['refs'])
+      self.assertIsNone(ref.project)
+
   def testEmbeddedClientEntityWithoutKey(self):
     client_entity = entity.Entity(key.Key('foo', project='bar'))
     entity_without_key = entity.Entity()
