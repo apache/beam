@@ -94,6 +94,7 @@ public class StatefulParDoStreamingTest implements Serializable {
   private static final String TAG_MULTI_LEAF = "stateful-multi-leaf";
   private static final String TAG_TAGGED_OUTPUT = "stateful-tagged-output";
   private static final String TAG_ADDITIONAL_ONLY = "stateful-additional-only";
+  private static final String TAG_LATE_FIRST_VISIT = "stateful-late-first-visit";
   private static final String TAG_SIDE_INPUT = "stateful-side-input";
 
   @After
@@ -106,6 +107,7 @@ public class StatefulParDoStreamingTest implements Serializable {
     TestUnboundedSource.forget(TAG_MULTI_LEAF);
     TestUnboundedSource.forget(TAG_TAGGED_OUTPUT);
     TestUnboundedSource.forget(TAG_ADDITIONAL_ONLY);
+    TestUnboundedSource.forget(TAG_LATE_FIRST_VISIT);
     TestUnboundedSource.forget(TAG_SIDE_INPUT);
   }
 
@@ -241,6 +243,34 @@ public class StatefulParDoStreamingTest implements Serializable {
     for (String stateVarName : Arrays.asList("beamState", "beamTimers", "beamWatermark")) {
       assertEquals(stateVarName, 0L, StreamingTestUtils.stateRows(checkpoint, stateVarName));
     }
+  }
+
+  /**
+   * A key's first visit filters late data against the previous batch's watermark, not the minimum
+   * watermark, so an element for a new key whose window expired batches ago is dropped (#40446).
+   */
+  @Test
+  public void testFirstVisitKeyDropsDataLateForPreviousBatch() throws Exception {
+    String collectorId = StreamingTestUtils.newCollectorId(TAG_LATE_FIRST_VISIT);
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(tempFolder);
+    options.setMaxRecordsPerBatch(1L);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("Read", Read.from(new TestUnboundedSource(TAG_LATE_FIRST_VISIT, 1, 8)))
+        .apply("KeySelector", ParDo.of(new LateFirstVisitKeySelectorFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+        .apply("Window", Window.into(FixedWindows.of(Duration.millis(1000))))
+        .apply("StatefulParDo", ParDo.of(new DownstreamFn()))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(pipeline).getState());
+    Set<String> collected = StreamingTestUtils.collected(collectorId);
+    assertTrue(collected.contains(TestUnboundedSource.element(TAG_LATE_FIRST_VISIT, 0, 5)));
+    assertFalse(
+        collected.contains(
+            TestUnboundedSource.element(
+                TAG_LATE_FIRST_VISIT, 0, LateFirstVisitKeySelectorFn.LATE)));
   }
 
   @Test
@@ -501,6 +531,27 @@ public class StatefulParDoStreamingTest implements Serializable {
       if (i == 0) {
         out.output(KV.of("k1", element));
       }
+    }
+  }
+
+  /** Keys every element by "k1", except element LATE, which gets a new key and a past timestamp. */
+  private static final class LateFirstVisitKeySelectorFn extends DoFn<String, KV<String, String>> {
+    static final int LATE = 6;
+
+    @ProcessElement
+    public void process(@Element String element, OutputReceiver<KV<String, String>> out) {
+      if (TestUnboundedSource.indexOf(element) == LATE) {
+        out.outputWithTimestamp(
+            KV.of("late", element), new Instant(TestUnboundedSource.BASE_MILLIS));
+      } else {
+        out.output(KV.of("k1", element));
+      }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public Duration getAllowedTimestampSkew() {
+      return Duration.standardHours(1);
     }
   }
 

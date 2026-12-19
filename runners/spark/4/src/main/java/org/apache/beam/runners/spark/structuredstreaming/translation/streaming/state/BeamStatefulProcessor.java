@@ -25,6 +25,9 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.runners.core.TimerInternals.TimerDataCoderV2;
@@ -42,10 +45,14 @@ import org.apache.beam.sdk.util.WindowedValueMultiReceiver;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowingStrategy;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.streaming.ExpiredTimerInfo;
 import org.apache.spark.sql.streaming.MapState;
 import org.apache.spark.sql.streaming.OutputMode;
+import org.apache.spark.sql.streaming.QueryInfo;
 import org.apache.spark.sql.streaming.StatefulProcessor;
 import org.apache.spark.sql.streaming.StatefulProcessorHandle;
 import org.apache.spark.sql.streaming.TTLConfig;
@@ -64,6 +71,20 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
   private static final String BEAM_STATE = "beamState";
   private static final String BEAM_TIMERS = "beamTimers";
   private static final String BEAM_WATERMARK = "beamWatermark";
+
+  /**
+   * The batch watermarks each operator of a query run has seen on this executor, keyed by run and
+   * operator. Spark filters late events against the previous batch's eviction watermark but keeps
+   * it inside {@code TransformWithStateExec}, so it is tracked here from {@link
+   * TimerValues#getCurrentWatermarkInMs()}. An executor that ran no task of the operator in the
+   * previous batch only knows an older, lower watermark, which still never filters more than
+   * Spark's own bound. An entry idle for an hour is dropped, so a run's entries do not outlive it.
+   */
+  private static final Cache<String, BatchWatermarks> BATCH_WATERMARKS =
+      CacheBuilder.newBuilder().expireAfterAccess(1, TimeUnit.HOURS).build();
+
+  /** Identifies this operator in {@link #BATCH_WATERMARKS}; every task gets the same copy. */
+  private final String operatorId = UUID.randomUUID().toString();
 
   protected final KvCoder<K, V> inputCoder;
   protected final WindowingStrategy<?, ?> windowingStrategy;
@@ -123,14 +144,20 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
 
   private SparkTimerInternals timerInternals(TimerValues timerValues) {
     ValueState<Long> watermarkState = checkStateNotNull(beamWatermark);
-    // Late data is filtered against the watermark of the key's previous visit.
-    // A key seen for the first time, cleared after its last window expired or idle for several
-    // batches filters against an older watermark.
+    long currentWatermark = timerValues.getCurrentWatermarkInMs();
+    // Late data is filtered against the previous batch's watermark, or the watermark of the key's
+    // previous visit if that is later. The previous batch's watermark is what a key seen for the
+    // first time, cleared after its last window expired or idle for several batches would
+    // otherwise miss, since it has no previous visit or an old one.
+    long lowMillis = previousBatchWatermark(currentWatermark);
+    if (watermarkState.exists()) {
+      lowMillis = Math.max(lowMillis, watermarkState.get());
+    }
     Instant low =
-        watermarkState.exists()
-            ? new Instant(watermarkState.get())
-            : BoundedWindow.TIMESTAMP_MIN_VALUE;
-    Instant high = new Instant(timerValues.getCurrentWatermarkInMs());
+        lowMillis == Long.MIN_VALUE
+            ? BoundedWindow.TIMESTAMP_MIN_VALUE
+            : new Instant(Math.min(lowMillis, currentWatermark));
+    Instant high = new Instant(currentWatermark);
     SparkTimerInternals timerInternals = SparkTimerInternals.forWatermarks(low, high);
     restoreTimers(timerInternals);
     return timerInternals;
@@ -171,6 +198,39 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
     reconcileWakeupTimer(timerInternals, expiredTimerInfo.getExpiryTimeInMs());
     storeWatermark(timerInternals);
     return ScalaInterop.scalaIterator(outputs);
+  }
+
+  private long previousBatchWatermark(long currentWatermark) {
+    QueryInfo query = getHandle().getQueryInfo();
+    String operatorKey = query.getRunId() + "/" + operatorId;
+    try {
+      return BATCH_WATERMARKS
+          .get(operatorKey, BatchWatermarks::new)
+          .observe(query.getBatchId(), currentWatermark);
+    } catch (ExecutionException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** The latest batch watermark an operator has seen on this executor, and the one before it. */
+  @VisibleForTesting
+  static final class BatchWatermarks {
+    private long batchId = Long.MIN_VALUE;
+    private long watermark = Long.MIN_VALUE;
+    private long previousWatermark = Long.MIN_VALUE;
+
+    /**
+     * Records the watermark of a batch and returns the latest watermark seen for an earlier batch,
+     * or {@link Long#MIN_VALUE} if none was seen.
+     */
+    synchronized long observe(long batch, long batchWatermark) {
+      if (batch > batchId) {
+        previousWatermark = watermark;
+        batchId = batch;
+        watermark = batchWatermark;
+      }
+      return batch == batchId ? previousWatermark : Long.MIN_VALUE;
+    }
   }
 
   private SparkStateInternals<K> stateInternals(K key) {
