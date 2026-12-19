@@ -268,6 +268,7 @@
 
 * (Java/Python) Deprecated the Google Cloud Video Intelligence transforms (`org.apache.beam.sdk.extensions.ml.VideoIntelligence` in Java and `apache_beam.ml.gcp.videointelligenceml.AnnotateVideo` / `AnnotateVideoWithContext` in Python), as the Google Cloud Video Intelligence API is deprecated and no longer generally available to projects without prior access ([#40084](https://github.com/apache/beam/issues/40084)).
 * X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
+* (Java) `PAssert.thatMap` and `PAssert.thatMultimap` now check the grouped contents instead of a side input, so they work on runners without side input support. `PAssert.OneSideInputAssert` is no longer used and is deprecated ([#19351](https://github.com/apache/beam/issues/19351)).
 
 ## Bugfixes
 
