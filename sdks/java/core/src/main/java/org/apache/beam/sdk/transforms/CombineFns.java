@@ -175,10 +175,10 @@ public class CombineFns {
     /**
      * The constructor of {@link CoCombineResult}.
      *
-     * <p>Null values should have been filtered out from the {@code valuesMap}. {@link TupleTag
-     * TupleTags} that associate with null values doesn't exist in the key set of {@code valuesMap}.
+     * <p>Null values in {@code valuesMap} are stored internally using a sentinel so {@link
+     * #get(TupleTag)} distinguishes present {@code null} results from missing tags.
      *
-     * @throws NullPointerException if any key or value in {@code valuesMap} is null
+     * @throws NullPointerException if {@code valuesMap} or any key in {@code valuesMap} is null
      */
     CoCombineResult(Map<TupleTag<?>, Object> valuesMap) {
       ImmutableMap.Builder<TupleTag<?>, Object> builder =

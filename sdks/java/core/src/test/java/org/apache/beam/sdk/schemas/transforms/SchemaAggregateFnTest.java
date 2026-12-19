@@ -20,6 +20,7 @@ package org.apache.beam.sdk.schemas.transforms;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -310,6 +311,82 @@ public class SchemaAggregateFnTest {
     // Empty merge returns fresh accumulator.
     Object[] emptyMerged = fn.mergeAccumulators(Collections.emptyList());
     assertEquals(Long.valueOf(0L), fn.extractOutput(emptyMerged).getInt64("sumX"));
+  }
+
+  @Test
+  public void testCompactDelegatesAndWritesBackReplacedAccumulator() {
+    Schema inputSchema = Schema.builder().addInt64Field("x").addInt64Field("y").build();
+    AtomicInteger compactCalls = new AtomicInteger();
+
+    CombineFn<Long, List<Long>, Long> compactingSum =
+        new CombineFn<Long, List<Long>, Long>() {
+          @Override
+          public List<Long> createAccumulator() {
+            return new ArrayList<>();
+          }
+
+          @Override
+          public List<Long> addInput(List<Long> acc, Long input) {
+            acc.add(input);
+            return acc;
+          }
+
+          @Override
+          public List<Long> mergeAccumulators(Iterable<List<Long>> accs) {
+            List<Long> merged = new ArrayList<>();
+            for (List<Long> a : accs) {
+              merged.addAll(a);
+            }
+            return merged;
+          }
+
+          @Override
+          public List<Long> compact(List<Long> acc) {
+            compactCalls.incrementAndGet();
+            long sum = 0L;
+            for (Long v : acc) {
+              sum += v;
+            }
+            return new ArrayList<>(Collections.singletonList(sum));
+          }
+
+          @Override
+          public Long extractOutput(List<Long> acc) {
+            long sum = 0L;
+            for (Long v : acc) {
+              sum += v;
+            }
+            return sum;
+          }
+        };
+
+    SchemaAggregateFn.Inner fn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("x"),
+                false,
+                compactingSum,
+                Field.of("sumX", FieldType.INT64))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("y"), false, Sum.ofLongs(), "sumY")
+            .withSchema(inputSchema);
+
+    Object[] acc = fn.createAccumulator();
+    fn.addInput(acc, Row.withSchema(inputSchema).addValues(4L, 10L).build());
+    fn.addInput(acc, Row.withSchema(inputSchema).addValues(6L, 20L).build());
+    Object beforeSlot0 = acc[0];
+    Object beforeSlot1 = acc[1];
+
+    Object[] compacted = fn.compact(acc);
+    assertSame(acc, compacted);
+    assertEquals(1, compactCalls.get());
+    assertNotSame(beforeSlot0, compacted[0]);
+    assertEquals(Collections.singletonList(10L), compacted[0]);
+    assertSame(beforeSlot1, compacted[1]);
+
+    Row out = fn.extractOutput(compacted);
+    assertEquals(Long.valueOf(10L), out.getInt64("sumX"));
+    assertEquals(Long.valueOf(30L), out.getInt64("sumY"));
   }
 
   @Test
@@ -859,6 +936,15 @@ public class SchemaAggregateFnTest {
     assertThrows(
         ClassCastException.class,
         () -> wrongArrayElem.extractOutput(wrongArrayElem.createAccumulator()));
+
+    // Non-Collection Iterable for ARRAY output matches Row.Builder by throwing ClassCastException.
+    Iterable<String> bareIterable = () -> Collections.singletonList("x").iterator();
+    SchemaAggregateFn.Inner nonCollectionArr =
+        singleOutputFn(
+            inSchema, bareIterable, Field.of("badIter", FieldType.array(FieldType.STRING)));
+    assertThrows(
+        ClassCastException.class,
+        () -> nonCollectionArr.extractOutput(nonCollectionArr.createAccumulator()));
   }
 
   @Test
@@ -942,6 +1028,33 @@ public class SchemaAggregateFnTest {
                     "fArrMap", FieldType.array(FieldType.map(FieldType.STRING, FieldType.INT32))))
             .extractOutput(new Object[] {0});
     assertEquals(Collections.singletonList(mapVal), new ArrayList<>(arrMapOut.getArray("fArrMap")));
+
+    // Sibling BYTES fields with offset/read-only ByteBuffers behave identically under fallback.
+    ByteBuffer offsetBuf = ByteBuffer.wrap("__xyz__".getBytes(StandardCharsets.UTF_8), 2, 3);
+    ByteBuffer readOnlyBuf =
+        ByteBuffer.wrap("ro!".getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer();
+    SchemaAggregateFn.Inner mixedBytesFallback =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(mapVal),
+                Field.of("fMap", FieldType.map(FieldType.STRING, FieldType.INT32)))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(offsetBuf),
+                Field.of("fBufOffset", FieldType.BYTES))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("k"),
+                false,
+                new ConstantOutputFn<>(readOnlyBuf),
+                Field.of("fBufReadOnly", FieldType.BYTES))
+            .withSchema(inSchema);
+    Row mixedOut = mixedBytesFallback.extractOutput(mixedBytesFallback.createAccumulator());
+    assertEquals(mapVal, mixedOut.getMap("fMap"));
+    assertArrayEquals("xyz".getBytes(StandardCharsets.UTF_8), mixedOut.getBytes("fBufOffset"));
+    assertArrayEquals("ro!".getBytes(StandardCharsets.UTF_8), mixedOut.getBytes("fBufReadOnly"));
   }
 
   @Test

@@ -59,7 +59,7 @@ import org.apache.beam.sdk.values.RowWithStorage;
 import org.apache.beam.sdk.values.TupleTag;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
-import org.joda.time.ReadableInstant;
+import org.joda.time.base.AbstractInstant;
 
 /** This is the builder used by {@link Group} to build up a composed {@link CombineFn}. */
 @SuppressWarnings({
@@ -993,9 +993,14 @@ class SchemaAggregateFn {
       CombineFn<Object, Object, Object>[] fns = p.combineFns;
       int n = fns.length;
       if (p.useFullRowBuilder) {
+        OutputCoercion[] coercions = p.outputCoercions;
         Row.Builder output = Row.withSchema(p.outputSchema);
         for (int i = 0; i < n; i++) {
-          output.addValue(fns[i].extractOutput(accumulator[i]));
+          Object val = fns[i].extractOutput(accumulator[i]);
+          if (coercions[i] == OutputCoercion.BYTES && val instanceof ByteBuffer) {
+            val = coerceBytes(val);
+          }
+          output.addValue(val);
         }
         return output.build();
       }
@@ -1031,7 +1036,7 @@ class SchemaAggregateFn {
         case ARRAY:
           return copyAndValidateArray(p, index, val);
         case DATETIME:
-          return val instanceof Instant ? val : ((ReadableInstant) val).toInstant();
+          return val instanceof Instant ? val : ((AbstractInstant) val).toInstant();
         case BYTES:
           return coerceBytes(val);
         case LOGICAL_TYPE:
@@ -1058,12 +1063,9 @@ class SchemaAggregateFn {
         }
         return copy;
       }
-      Iterable<?> iterable = (Iterable<?>) val;
-      List<Object> copy =
-          val instanceof Collection
-              ? new ArrayList<>(((Collection<?>) val).size())
-              : new ArrayList<>();
-      for (Object elem : iterable) {
+      Collection<?> collection = (Collection<?>) val;
+      List<Object> copy = new ArrayList<>(collection.size());
+      for (Object elem : collection) {
         copy.add(validateArrayElement(elem, elemNullable, elemClass, p.outputSchema, index));
       }
       return copy;
