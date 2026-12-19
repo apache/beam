@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -933,6 +934,69 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(lambda s: s.skew(), s, distributed=False)
     self._run_test(lambda s: s.kurtosis(), s, distributed=False)
 
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]),
+                             ('all_na', [np.nan] * 3), ]
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_nonfinite_and_controls(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(name, values, method, ddof, distributed)
+                         for name, values in [
+                             ('positive_infinity', [np.inf] * 3),
+                             ('negative_infinity', [-np.inf] * 3),
+                             ('finite_constant', [0.1] * 3),
+                             ('finite_nonconstant', [1.0, 2.0, 3.0]),
+                             ('mixed_infinity', [1.0, np.inf, 3.0]), ]
+                         for method in ('var', 'std', 'cov')
+                         for ddof in (-2, -1) for distributed in (False, True)])
+  def test_variance_negative_ddof(
+      self, name, values, method, ddof, distributed):
+    data = pd.Series(values, dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([(method, ddof, distributed)
+                         for method in ('var', 'std', 'cov') for ddof in (0, 1)
+                         for distributed in (False, True)])
+  def test_variance_empty(self, method, ddof, distributed):
+    data = pd.Series([], dtype=float)
+    if method == 'cov':
+      data = data.to_frame('x')
+    self._run_test(
+        lambda data: getattr(data, method)(ddof=ddof),
+        data,
+        distributed=distributed)
+
+  @parameterized.expand([
+      ('fractions', [Fraction(1, 3), Fraction(2, 3), Fraction(4, 3)]),
+      ('large_ints', [10**30, 2 * 10**30, 3 * 10**30]),
+  ])
+  def test_variance_numeric_object(self, name, values):
+    s = pd.Series(values, dtype=object)
+    for distributed in (False, True):
+      self._run_test(lambda s: s.var(), s, distributed=distributed)
+      self._run_test(lambda s: s.std(), s, distributed=distributed)
+      self._run_test(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+
   def test_dataframe_cov_corr(self):
     df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
     df.loc[df.index[:5], 'a'] = np.nan
@@ -1161,6 +1225,29 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby(level=0, observed=False).A.describe(),
         df,
         nonparallel=True)
+
+  def test_categorical_groupby_column(self):
+    df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
+    df['B'] = df['B'].astype(pd.CategoricalDtype(list('cabd')))
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).sum(), df, nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).mean(), df, nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).A.median(),
+        df,
+        nonparallel=True)
+
+  def test_categorical_groupby_observed(self):
+    # With observed=True a partition emits only the categories it holds, so
+    # these are parallelizable, for a column and for an index level.
+    df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
+    df['B'] = df['B'].astype(pd.CategoricalDtype(list('cabd')))
+    self._run_test(lambda df: df.groupby('B', observed=True).sum(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).mean(), df)
+    self._run_test(lambda df: df.groupby('B', observed=True).A.median(), df)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=True).sum(), df.set_index('B'))
 
   def test_astype_categorical(self):
     df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
@@ -2561,6 +2648,21 @@ class AggregationTest(_AbstractFrameTest):
     self._run_test(lambda df: df.std(ddof=3), df)
     self._run_test(lambda df: df.std(ddof=4), df)
 
+  def test_moments_with_na_and_skipna_false(self):
+    # Each test partition holds 4 of these rows, so every NaN shares a
+    # partition with other values.
+    s = pd.Series([np.nan if i % 7 == 0 else float(i**2) for i in range(40)])
+    self._run_test(lambda s: s.var(skipna=False), s)
+    self._run_test(lambda s: s.std(skipna=False), s)
+    self._run_test(lambda s: s.skew(skipna=False), s)
+    self._run_test(lambda s: s.kurt(skipna=False), s)
+    self._run_test(lambda s: s.agg(['var', 'std'], skipna=False), s)
+    self._run_test(lambda s: s.dropna().var(skipna=False), s)
+
+    df = pd.DataFrame({'a': s, 'b': np.arange(40.0)})
+    self._run_test(lambda df: df.var(skipna=False), df)
+    self._run_test(lambda df: df.std(skipna=False), df)
+
   def test_dataframe_std(self):
     self._run_test(lambda df: df.std(numeric_only=True), GROUPBY_DF)
     self._run_test(lambda df: df.var(numeric_only=True), GROUPBY_DF)
@@ -2672,6 +2774,37 @@ class BeamSpecificTest(unittest.TestCase):
     self.assertTrue(result.isna().all().all())
     result = self._evaluate(lambda df: df.a.cov(df.b, ddof=2), df)
     self.assertTrue(np.isnan(result))
+
+  @parameterized.expand([(dtype, distributed)
+                         for dtype in (np.float64, np.longdouble)
+                         for distributed in (False, True)])
+  def test_variance_large_finite_constant(self, dtype, distributed):
+    # Intermediate sums or moments can overflow for a finite constant. The
+    # exact-zero correction must still apply, including for extended precision.
+    s = pd.Series([np.finfo(dtype).max / 4] * 3, dtype=dtype)
+    self.assertEqual(
+        self._evaluate(lambda s: s.var(), s, distributed=distributed), 0.0)
+    self.assertEqual(
+        self._evaluate(lambda s: s.std(), s, distributed=distributed), 0.0)
+    result = self._evaluate(
+        lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+    self.assertEqual(result.loc['x', 'x'], 0.0)
+
+  @parameterized.expand([(dtype, value) for dtype in ('Float32', 'Float64')
+                         for value in (np.inf, -np.inf)])
+  def test_variance_nullable_infinity(self, dtype, value):
+    s = pd.Series([value] * 3, dtype=dtype)
+    for distributed in (False, True):
+      for method in ('var', 'std'):
+        for skipna in (False, True):
+          result = self._evaluate(
+              lambda s: getattr(s, method)(skipna=skipna),
+              s,
+              distributed=distributed)
+          self.assertTrue(pd.isna(result))
+      result = self._evaluate(
+          lambda df: df.cov(), s.to_frame('x'), distributed=distributed)
+      self.assertTrue(pd.isna(result.loc['x', 'x']))
 
   def test_drop_duplicates_keep_any(self):
     df = pd.DataFrame({

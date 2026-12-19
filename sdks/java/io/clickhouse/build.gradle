@@ -33,7 +33,7 @@ provideIntegrationTestingDependencies()
 enableJavaPerformanceTesting()
 
 description = "Apache Beam :: SDKs :: Java :: IO :: ClickHouse"
-ext.summary = "IO to write to ClickHouse (https://clickhouse.com)."
+ext.summary = "IO to read from and write to ClickHouse (https://clickhouse.com)."
 
 // Match the output directory for generated code with the package, to be more tool-friendly
 def generatedJavaccSourceDir = "${project.buildDir}/generated/javacc"
@@ -60,7 +60,6 @@ dependencies {
   implementation library.java.guava
   implementation library.java.joda_time
   implementation library.java.slf4j_api
-  implementation library.java.vendored_guava_32_1_2_jre
   implementation "com.clickhouse:client-v2:$clickhouse_java_client_version:all"
   testImplementation library.java.slf4j_api
   testImplementation library.java.junit

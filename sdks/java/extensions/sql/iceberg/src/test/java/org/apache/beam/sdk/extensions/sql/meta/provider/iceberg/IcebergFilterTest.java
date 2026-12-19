@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.extensions.sql.meta.provider.test.TestTablePro
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 
+import com.google.common.collect.ImmutableList;
 import org.apache.beam.sdk.extensions.sql.TableUtils;
 import org.apache.beam.sdk.extensions.sql.impl.BeamSqlEnv;
 import org.apache.beam.sdk.extensions.sql.impl.rel.BeamCalcRel;
@@ -34,7 +35,6 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -80,14 +80,17 @@ public class IcebergFilterTest {
         ImmutableList.of(
             Pair.of("select * from TEST where unused1=100", true),
             Pair.of("select * from TEST where unused1 in (100, 200)", true),
-            Pair.of("select * from TEST where unused1+10=110", true),
             Pair.of("select * from TEST where b", true),
             Pair.of(
                 "select * from TEST where unused1>100 and unused1<=200 and id<>1 and (name='two' or id=2)",
                 true),
-            Pair.of("select * from TEST where unused2=200", true),
-            // Functions involving more than one column are not supported yet.
-            Pair.of("select * from TEST where unused1=unused2 and id=2", false));
+            // Arithmetic, implicit CAST (for INT16), and multi-column predicates are not supported.
+            Pair.of("select * from TEST where unused2=200", false),
+            Pair.of("select * from TEST where unused1+10=110", false),
+            Pair.of("select * from TEST where unused1=unused2 and id=2", false),
+            Pair.of("select * from TEST where unused1=unused2 or id=2", false),
+            Pair.of("select * from TEST where UPPER(name)='one'", false),
+            Pair.of("select * from TEST where unused1+unused2=10", false));
 
     for (Pair<String, Boolean> query : sqlQueries) {
       String sql = query.getLeft();

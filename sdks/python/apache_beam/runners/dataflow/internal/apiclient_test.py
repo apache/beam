@@ -20,12 +20,14 @@
 # pytype: skip-file
 
 import hashlib
+import http.server
 import io
 import itertools
 import json
 import logging
 import os
 import sys
+import threading
 import time
 import unittest
 
@@ -50,11 +52,13 @@ from apache_beam.utils import retry
 # pylint: disable=wrong-import-order, wrong-import-position, ungrouped-imports
 try:
   import google.auth
+  from google.api_core import exceptions as api_core_exceptions
   from google.cloud import dataflow
 
   from apache_beam.runners.dataflow.internal import apiclient
 except ImportError:
   apiclient = None  # type: ignore
+  api_core_exceptions = None  # type: ignore
   dataflow = None  # type: ignore
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -1395,6 +1399,50 @@ class UtilTest(unittest.TestCase):
           self.assertFalse(template_obj.get('steps'))
           self.assertTrue(template_obj['stepsLocation'])
 
+  def _client_header_of_a_request(self):
+    """Sends one Dataflow request to a local server and returns the header
+    that names the client (x-goog-api-client)."""
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        received.append(self.headers.get('x-goog-api-client'))
+        body = b'{}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def log_message(self, *args):
+        pass
+
+    server = http.server.HTTPServer(('localhost', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+      pipeline_options = PipelineOptions([
+          '--dataflow_endpoint=http://localhost:%d' % server.server_port,
+          '--no_auth',
+          '--project=project',
+          '--region=region',
+          '--temp_location=gs://any-location/temp'
+      ])
+      apiclient.DataflowApplicationClient(pipeline_options).get_job('job')
+    finally:
+      server.shutdown()
+      server.server_close()
+    return received[0]
+
+  @mock.patch.dict(os.environ, {'CLAUDECODE': '1'}, clear=True)
+  def test_client_header_names_ai_agent(self):
+    self.assertTrue(
+        self._client_header_of_a_request().startswith(
+            'agent-name/claude_code gl-python/'))
+
+  @mock.patch.dict(os.environ, {}, clear=True)
+  def test_client_header_without_ai_agent(self):
+    self.assertNotIn('agent-name/', self._client_header_of_a_request())
+
   @mock.patch.dict(
       os.environ, {'GOOGLE_CLOUD_UNIVERSE_DOMAIN': 'custom-universe.com'})
   def test_dataflow_endpoint_clean(self):
@@ -2131,6 +2179,98 @@ class UtilTest(unittest.TestCase):
           mock_stage_file.assert_not_called()
           mock_sleep.assert_not_called()
           mock_file_open.assert_not_called()
+
+  def test_modify_job_state_retries_failed_precondition_by_job_state(self):
+    pipeline_options = PipelineOptions([
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        '--temp_location',
+        'gs://test-location/temp',
+    ])
+    pipeline_options.view_as(GoogleCloudOptions).no_auth = True
+    client = apiclient.DataflowApplicationClient(pipeline_options)
+
+    # Cancel retries FailedPrecondition while job is still non-terminal,
+    # regardless of error wording.
+    for retryable_state in (
+        dataflow.JobState.JOB_STATE_PENDING,
+        dataflow.JobState.JOB_STATE_RUNNING,
+        dataflow.JobState.JOB_STATE_UNKNOWN,
+    ):
+      with mock.patch.object(
+          client._jobs_client,
+          'update_job',
+          side_effect=[
+              api_core_exceptions.FailedPrecondition('transient error'),
+              mock.MagicMock(),
+          ]) as mock_update, mock.patch.object(
+              client,
+              'get_job',
+              return_value=dataflow.Job(current_state=retryable_state)
+          ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+        self.assertTrue(
+            client.modify_job_state('job-123', 'JOB_STATE_CANCELLED'))
+        self.assertEqual(mock_update.call_count, 2)
+        self.assertEqual(mock_get_job.call_count, 1)
+        self.assertEqual(mock_sleep.call_count, 1)
+
+    # Cancel does not retry FailedPrecondition once the job is already
+    # terminal, cancelling, or cleaning up resources.
+    for non_retryable_state in (
+        dataflow.JobState.JOB_STATE_DONE,
+        dataflow.JobState.JOB_STATE_FAILED,
+        dataflow.JobState.JOB_STATE_CANCELLED,
+        dataflow.JobState.JOB_STATE_CANCELLING,
+        dataflow.JobState.JOB_STATE_RESOURCE_CLEANING_UP,
+    ):
+      with mock.patch.object(
+          client._jobs_client,
+          'update_job',
+          side_effect=api_core_exceptions.FailedPrecondition(
+              'already terminal')) as mock_update, mock.patch.object(
+                  client,
+                  'get_job',
+                  return_value=dataflow.Job(current_state=non_retryable_state)
+              ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+        with self.assertRaises(api_core_exceptions.FailedPrecondition):
+          client.modify_job_state('job-123', 'JOB_STATE_CANCELLED')
+        self.assertEqual(mock_update.call_count, 1)
+        self.assertEqual(mock_get_job.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    # Non-cancel transitions (e.g. draining a batch job) fail immediately
+    # without polling get_job or retrying FailedPrecondition.
+    with mock.patch.object(
+        client._jobs_client,
+        'update_job',
+        side_effect=api_core_exceptions.FailedPrecondition(
+            'drain not supported')) as mock_update, mock.patch.object(
+                client, 'get_job') as mock_get_job, mock.patch.object(
+                    time, 'sleep') as mock_sleep:
+      with self.assertRaises(api_core_exceptions.FailedPrecondition):
+        client.modify_job_state('job-123', 'JOB_STATE_DRAINING')
+      self.assertEqual(mock_update.call_count, 1)
+      mock_get_job.assert_not_called()
+      mock_sleep.assert_not_called()
+
+    # If get_job fails while inspecting state, propagate the original
+    # FailedPrecondition without retrying.
+    with mock.patch.object(
+        client._jobs_client,
+        'update_job',
+        side_effect=api_core_exceptions.FailedPrecondition(
+            'cancel rejected')) as mock_update, mock.patch.object(
+                client,
+                'get_job',
+                side_effect=RuntimeError('get_job failed')
+            ) as mock_get_job, mock.patch.object(time, 'sleep') as mock_sleep:
+      with self.assertRaises(api_core_exceptions.FailedPrecondition):
+        client.modify_job_state('job-123', 'JOB_STATE_CANCELLED')
+      self.assertEqual(mock_update.call_count, 1)
+      self.assertEqual(mock_get_job.call_count, 1)
+      mock_sleep.assert_not_called()
 
 
 if __name__ == '__main__':

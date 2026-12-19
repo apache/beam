@@ -82,7 +82,7 @@ jobs:
         run: |
           echo "datetime=$(date '+%m%d%H%M%S' --utc)" >> $GITHUB_OUTPUT
       # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
-      - name: run ParDo Dataflow Batch Python Load Test 1 (10 iterations)
+      - name: run ParDo Dataflow Batch Python Load Test 1 (15GB, 10 iterations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -91,7 +91,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Dataflow_Batch_test_arguments_1 }} --job_name=load-tests-python-dataflow-batch-pardo-1-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Dataflow Batch Python Load Test 2 (200 iterations)
+      - name: run ParDo Dataflow Batch Python Load Test 2 (2GB, 200 iterations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -100,7 +100,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Dataflow_Batch_test_arguments_2 }} --job_name=load-tests-python-dataflow-batch-pardo-2-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Dataflow Batch Python Load Test 3 (10 counters)
+      - name: run ParDo Dataflow Batch Python Load Test 3 (16GB, 10 counter operations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -109,7 +109,7 @@ jobs:
             -Prunner=DataflowRunner \
             -PpythonVersion=3.11 \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_ParDo_Dataflow_Batch_test_arguments_3 }} --job_name=load-tests-python-dataflow-batch-pardo-3-${{ steps.datetime.outputs.datetime }}' \
-      - name: run ParDo Dataflow Batch Python Load Test 4 (100 counters)
+      - name: run ParDo Dataflow Batch Python Load Test 4 (3GB, 100 counter operations)
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run

@@ -19,6 +19,7 @@ package org.apache.beam.it.elasticsearch;
 
 import static org.apache.beam.it.elasticsearch.ElasticsearchUtils.checkValidIndexName;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,7 +29,6 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.beam.it.common.ResourceManager;
 import org.apache.beam.it.testcontainers.TestContainerResourceManager;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.http.HttpHost;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.elasticsearch.action.admin.indices.delete.DeleteIndexRequest;

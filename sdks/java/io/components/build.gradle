@@ -34,7 +34,7 @@ dependencies {
     implementation library.java.protobuf_java
     permitUnusedDeclared library.java.protobuf_java // BEAM-11761
     implementation library.java.slf4j_api
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation library.java.vendored_grpc_1_69_0
 
     implementation platform(library.java.google_cloud_platform_libraries_bom)

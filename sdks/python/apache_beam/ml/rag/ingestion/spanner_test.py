@@ -105,6 +105,25 @@ class SpannerColumnSpecsBuilderTest(unittest.TestCase):
     decoded = coder.decode(coder.encode(record))
     self.assertEqual(decoded, record)
 
+  def test_schema_builder_sanitizes_table_name_for_named_tuple(self):
+    specs = SpannerColumnSpecsBuilder().with_id_spec().with_embedding_spec(
+    ).build()
+    builder = _SpannerSchemaBuilder("my_schema.my-embeddings", specs)
+    self.assertEqual(
+        builder.record_type.__name__,
+        "SpannerVectorRecord_my_schema_my_embeddings")
+    self.assertEqual(builder.table_name, "my_schema.my-embeddings")
+
+    item = EmbeddableItem(
+        content=Content(text="hello"),
+        id="1",
+        embedding=Embedding(dense_embedding=[0.1, 0.2]),
+        metadata={})
+    record = builder.create_converter()(item)
+    coder = registry.get_coder(builder.record_type)
+    self.assertIsInstance(coder, RowCoder)
+    self.assertEqual(coder.decode(coder.encode(record)), record)
+
 
 if __name__ == '__main__':
   unittest.main()

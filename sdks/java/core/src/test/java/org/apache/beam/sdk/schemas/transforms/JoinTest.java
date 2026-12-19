@@ -20,6 +20,7 @@ package org.apache.beam.sdk.schemas.transforms;
 import static junit.framework.TestCase.assertEquals;
 import static org.apache.beam.sdk.schemas.transforms.JoinTestUtils.innerJoin;
 
+import com.google.common.collect.ImmutableList;
 import java.util.List;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.transforms.Join.FieldsEqual;
@@ -30,7 +31,6 @@ import org.apache.beam.sdk.testing.UsesSchema;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;

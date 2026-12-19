@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.transforms.windowing;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import org.apache.beam.sdk.transforms.windowing.Trigger.OnceTrigger;
@@ -27,15 +28,12 @@ import org.joda.time.Instant;
  * A {@link Trigger} that fires at some point after a specified number of input elements have
  * arrived.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class AfterPane extends OnceTrigger {
 
   private final int countElems;
 
   private AfterPane(int countElems) {
-    super(null);
+    super(Collections.emptyList());
     this.countElems = countElems;
   }
 
