@@ -77,4 +77,25 @@ public interface PubsubOptions
   String getPubsubRootUrl();
 
   void setPubsubRootUrl(String value);
+
+  /** Number of readers {@link PubsubUnboundedSource} creates for each split the runner asks for. */
+  @Description(
+      "Number of readers the unbounded Pub/Sub source creates for each split the runner asks for. "
+          + "Not used on Dataflow, which reads Pub/Sub natively.")
+  @Default.Integer(4)
+  Integer getPubsubReadScaleOut();
+
+  void setPubsubReadScaleOut(Integer value);
+
+  /**
+   * Maximum number of messages a {@link PubsubUnboundedSource} reader holds received but not yet
+   * acked.
+   */
+  @Description(
+      "Maximum number of messages each unbounded Pub/Sub source reader holds received but not yet "
+          + "acked. Not used on Dataflow, which reads Pub/Sub natively.")
+  @Default.Integer(20000)
+  Integer getPubsubReadMaxInFlight();
+
+  void setPubsubReadMaxInFlight(Integer value);
 }

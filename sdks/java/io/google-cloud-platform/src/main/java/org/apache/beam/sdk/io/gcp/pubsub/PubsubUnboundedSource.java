@@ -130,9 +130,6 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
   /** Maximum number of ACK ids per ACK or ACK extension call. */
   private static final int ACK_BATCH_SIZE = 2000;
 
-  /** Maximum number of messages in flight. */
-  private static final int MAX_IN_FLIGHT = 20000;
-
   /** Timeout for round trip from receiving a message to finally ACKing it back to Pubsub. */
   private static final Duration PROCESSING_TIMEOUT = Duration.standardMinutes(2);
 
@@ -168,9 +165,6 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
    * considering updating watermark.
    */
   private static final int MIN_WATERMARK_SPREAD = 2;
-
-  /** Additional sharding so that we can hide read message latency. */
-  private static final int SCALE_OUT = 4;
 
   // TODO: Would prefer to use MinLongFn but it is a BinaryCombineFn<Long> rather
   // than a BinaryCombineLongFn. [BEAM-285]
@@ -373,6 +367,12 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
 
     @VisibleForTesting final SubscriptionPath subscription;
 
+    /**
+     * Maximum number of messages received but not yet acked, from {@link
+     * PubsubOptions#getPubsubReadMaxInFlight()}.
+     */
+    private final int maxInFlight;
+
     /** Client on which to talk to Pubsub. Contains a null value if the client has been closed. */
     private final AtomicReference<@Nullable PubsubClient> pubsubClient;
 
@@ -530,6 +530,8 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
         throws IOException, GeneralSecurityException {
       this.outer = outer;
       this.subscription = subscription;
+      this.maxInFlight = options.getPubsubReadMaxInFlight();
+      checkArgument(maxInFlight > 0, "pubsubReadMaxInFlight must be positive, got %s", maxInFlight);
       pubsubClient =
           new AtomicReference<>(
               outer.outer.pubsubFactory.newClient(
@@ -719,7 +721,7 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
 
     /** BLOCKING Fetch another batch of messages from Pubsub. */
     private void pull() throws IOException {
-      if (inFlight.size() >= MAX_IN_FLIGHT) {
+      if (inFlight.size() >= maxInFlight) {
         // Wait for checkpoint to be finalized before pulling anymore.
         // There may be lag while checkpoints are persisted and the finalizeCheckpoint
         // method
@@ -1069,14 +1071,17 @@ public class PubsubUnboundedSource extends PTransform<PBegin, PCollection<Pubsub
     @Override
     public List<PubsubSource> split(int desiredNumSplits, PipelineOptions options)
         throws Exception {
-      List<PubsubSource> result = new ArrayList<>(desiredNumSplits);
+      int scaleOut = options.as(PubsubOptions.class).getPubsubReadScaleOut();
+      checkArgument(scaleOut > 0, "pubsubReadScaleOut must be positive, got %s", scaleOut);
+      int numSplits = desiredNumSplits * scaleOut;
+      List<PubsubSource> result = new ArrayList<>(numSplits);
       PubsubSource splitSource = this;
       if (subscriptionPath == null) {
         splitSource =
             new PubsubSource(
                 outer, StaticValueProvider.of(outer.createRandomSubscription(options)));
       }
-      for (int i = 0; i < desiredNumSplits * SCALE_OUT; i++) {
+      for (int i = 0; i < numSplits; i++) {
         // Since the source is immutable and Pubsub automatically shards we simply
         // replicate ourselves the requested number of times
         result.add(splitSource);
