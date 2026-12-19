@@ -29,7 +29,7 @@ on:
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['sdks/python/**', 'model/**']
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
   workflow_dispatch:
 
 permissions:
@@ -40,73 +40,48 @@ concurrency:
   group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
   cancel-in-progress: true
 
+env:
+  # Supported Python versions in ascending order (highest is used for PRs on macOS/Windows).
+  PY_VERSIONS: "3.11 3.12 3.13 3.14"
+
 jobs:
 
-  check_gcp_variables:
+  prepare_matrix:
+    name: 'Prepare Python version matrix'
+    runs-on: [self-hosted, ubuntu-24.04, small]
     timeout-minutes: 5
-    name: "Check GCP variables"
-    runs-on: [self-hosted, ubuntu-24.04, main]
     outputs:
-      gcp-variables-set: ${{ steps.check_gcp_variables.outputs.gcp-variables-set }}
+      py-versions-full: ${{ steps.set-matrix.outputs.py-versions-full }}
+      py-versions-hosted: ${{ steps.set-matrix.outputs.py-versions-hosted }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: "Check are GCP variables set"
-        run: "./scripts/ci/ci_check_are_gcp_variables_set.sh"
-        id: check_gcp_variables
+      - name: Compute Python version matrices
+        id: set-matrix
         env:
-          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-          GCP_REGION: ${{ secrets.GCP_REGION }}
-          GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}
-          GCP_TESTING_BUCKET: ${{ secrets.GCP_TESTING_BUCKET }}
-          GCP_PYTHON_WHEELS_BUCKET: "not-needed-here"
-
-  build_python_sdk_source:
-    name: 'Build python source distribution'
-    if: |
-      needs.check_gcp_variables.outputs.gcp-variables-set == 'true' && (
-        ((github.event_name == 'push' || github.event_name == 'schedule') ||
-        github.event_name == 'workflow_dispatch')
-      )
-    needs:
-      - check_gcp_variables
-    runs-on: [self-hosted, ubuntu-24.04, main]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup environment
-        uses: $/.github/actions/setup-environment-action
-        with:
-          python-version: default
-      - name: Build source
-        working-directory: ./sdks/python
-        run: pip install -U build && python -m build --sdist
-      - name: Rename source file
-        working-directory: ./sdks/python/dist
-        run: mv $(ls | grep "apache-beam.*tar\.gz\|apache_beam.*tar\.gz") apache-beam-source.tar.gz
-      - name: Upload compressed sources as artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: python_sdk_source
-          path: sdks/python/dist/apache-beam-source.tar.gz
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          full=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Run only the highest supported version on pull requests for macOS/Windows.
+            hosted=$(jq -c '[last]' <<< "$full")
+          else
+            # Run the full version set for push, schedule, and manual runs.
+            hosted="$full"
+          fi
+          echo "py-versions-full=${full}" >> "$GITHUB_OUTPUT"
+          echo "py-versions-hosted=${hosted}" >> "$GITHUB_OUTPUT"
 
   python_unit_tests:
     name: 'Python Unit Tests'
+    needs:
+      - prepare_matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        params: [
-          { "py_ver": "3.11", "tox_env": "py311" },
-          { "py_ver": "3.12", "tox_env": "py312" },
-          { "py_ver": "3.13", "tox_env": "py313" },
-          { "py_ver": "3.14", "tox_env": "py314" },
-        ]
+        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -115,37 +90,55 @@ jobs:
       - name: Setup environment
         uses: $/.github/actions/setup-environment-action
         with:
-          python-version: ${{ matrix.params.py_ver }}
+          python-version: ${{ matrix.python }}
+          disable-cache: true
       - name: Install tox
         run: pip install tox
-      - name: Run tests basic linux
-        if: startsWith(matrix.os, 'ubuntu')
+      - name: Set tox environment
+        id: tox_env
+        shell: bash
+        env:
+          PY_VER: ${{ matrix.python }}
+        run: |
+          suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
+          echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
+      - name: Setup tox environment
         working-directory: ./sdks/python
-        run: tox -c tox.ini run -e ${{ matrix.params.tox_env }}
-      - name: Run tests basic macos
-        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Run WordCount Direct Runner
         working-directory: ./sdks/python
-        run: tox -c tox.ini run -e ${{ matrix.params.tox_env }}-macos
-      - name: Run tests basic windows
-        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        run: |
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
+          rm -f counts*
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Run unit tests
         working-directory: ./sdks/python
-        run: tox -c tox.ini run -e ${{ matrix.params.tox_env }}-win
+        shell: bash
+        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
       - name: Upload test logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pytest-${{matrix.os}}-${{matrix.params.py_ver}}
+          name: pytest-${{ matrix.os }}-${{ matrix.python }}
           path: sdks/python/pytest**.xml
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
-    runs-on: ${{ matrix.os }}
+    needs:
+      - prepare_matrix
+    runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [[self-hosted, ubuntu-24.04, main], macos-latest, windows-latest]
-        python: ["3.11", "3.12", "3.13", "3.14"]
+        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-full) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -155,6 +148,8 @@ jobs:
         uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python }}
+          disable-cache: true
+          tox-cache: false
       - name: Install requirements
         working-directory: ./sdks/python
         run: pip install setuptools --upgrade && pip install -e .

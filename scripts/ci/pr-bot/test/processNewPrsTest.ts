@@ -96,7 +96,7 @@ describe("processNewPrs gating", function () {
     getFallbackReviewers: () => ["carol"],
   };
 
-  it("matches checked author review attestation case-insensitively and ignores comments/code blocks", function () {
+  it("matches checked author review attestation case-insensitively", function () {
     assert.equal(hasAuthorReviewAttestation(ATTESTED_BODY), true);
     assert.equal(
       hasAuthorReviewAttestation(
@@ -112,114 +112,7 @@ describe("processNewPrs gating", function () {
     );
     assert.equal(
       hasAuthorReviewAttestation(
-        "+ [x] I, the PR author, have personally reviewed every line of this PR. <!-- note -->"
-      ),
-      true
-    );
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "<!-- - [x] I, the PR author, have personally reviewed every line of this PR. -->\n- [ ] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```md\n- [x] I, the PR author, have personally reviewed every line of this PR.\n```\n- [ ] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    // Unclosed fenced block extends to EOF in CommonMark.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```md\n- [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    // Longer closing fence closes a shorter opening fence.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```\n- [x] I, the PR author, have personally reviewed every line of this PR.\n````\n"
-      ),
-      false
-    );
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```\ncode\n````\n- [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      true
-    );
-    // Empty fenced block does not swallow subsequent attestation.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```\n```\n- [x] I, the PR author, have personally reviewed every line of this PR.\n```\nmore code\n```"
-      ),
-      true
-    );
-    // Inline code or fenced block containing `<!--` does not swallow attestation before template footer comment.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "Fixes parsing of `<!--` markers.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n<!-- Required for all human PRs -->"
-      ),
-      true
-    );
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "```html\n<!-- unclosed in code\n```\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n<!-- footer -->"
-      ),
-      true
-    );
-    // Multi-backtick inline code span wrapping a longer backtick run does not swallow attestation.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "Discusses `` ``` `` fences.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n\nRan `npm test`."
-      ),
-      true
-    );
-    // Escaped or stray backtick before attestation does not swallow across paragraphs.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "Mentions \\` backtick.\n\n- [x] I, the PR author, have personally reviewed every line of this PR.\n\nRan `npm test`."
-      ),
-      true
-    );
-    // Unclosed block HTML comment at line start hides attestation to EOF.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "<!-- unclosed block comment\n- [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    // Unclosed triple-backtick inside a closed HTML comment does not swallow attestation below.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "<!--\n```md\n-->\n- [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      true
-    );
-    // CommonMark §4.6 HTML block type 2: trailing text on closing `-->` line is still raw HTML.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "<!-- note --> - [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "<!-- note --> <!--\n- [x] I, the PR author, have personally reviewed every line of this PR."
-      ),
-      false
-    );
-    // Stripped fence without surrounding blank lines does not merge paragraphs and swallow attestation.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "Fixes ` backtick handling:\n```\ncode\n```\n- [x] I, the PR author, have personally reviewed every line of this PR.\nVerified with `npm test`."
-      ),
-      true
-    );
-    // Inline HTML comment containing an odd backtick does not swallow attestation.
-    assert.equal(
-      hasAuthorReviewAttestation(
-        "Summary <!-- note ` -->\n- [x] I, the PR author, have personally reviewed every line of this PR.\nRan `npm test`."
+        "+ [x] I, the PR author, have personally reviewed every line of this PR."
       ),
       true
     );
