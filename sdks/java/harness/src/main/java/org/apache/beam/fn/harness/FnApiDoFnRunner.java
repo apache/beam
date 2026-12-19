@@ -544,6 +544,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
 
     this.stateAccessor = stateAccessor;
+    addResetFunction.accept(stateAccessor::reset);
 
     // Register as a consumer for each timer.
     this.outboundTimerReceivers = new HashMap<>();
