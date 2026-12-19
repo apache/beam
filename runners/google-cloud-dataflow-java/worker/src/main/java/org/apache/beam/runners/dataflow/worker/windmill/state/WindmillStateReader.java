@@ -21,6 +21,7 @@ import com.google.api.client.util.Lists;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.BoundType;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
@@ -101,6 +102,9 @@ public class WindmillStateReader {
    * one value if possible irrespective of this limit.
    */
   @VisibleForTesting static final long MAX_ORDERED_LIST_BYTES = 8L << 20; // 8MB
+
+  /** Encoded byte-weight overhead of each Windmill SortedListEntry int64 sort key. */
+  static final long SORT_KEY_WEIGHT_BYTES = Long.BYTES;
 
   /**
    * Ideal maximum bytes in a tag-value prefix response. However, Windmill will always return at
@@ -217,31 +221,39 @@ public class WindmillStateReader {
     return valuesToPagingIterableFuture(stateTag, elemCoder, this.stateFuture(stateTag, elemCoder));
   }
 
+  /**
+   * Fetches ordered-list entries in the bounded half-open {@code [start, limit)} Windmill
+   * microsecond {@code range}.
+   */
   public <T> Future<Iterable<TimestampedValue<T>>> orderedListFuture(
       Range<Long> range, ByteString encodedTag, String stateFamily, Coder<T> elemCoder) {
     return orderedListFuture(
         ImmutableList.of(Preconditions.checkNotNull(range)), encodedTag, stateFamily, elemCoder);
   }
 
+  /**
+   * Fetches ordered-list entries across one or more bounded half-open {@code [start, limit)}
+   * Windmill microsecond ranges packed into a single {@link TagSortedListFetchRequest}. Unsorted,
+   * overlapping, or adjacent ranges are canonicalized into sorted disjoint half-open intervals.
+   */
   public <T> Future<Iterable<TimestampedValue<T>>> orderedListFuture(
       List<Range<Long>> ranges, ByteString encodedTag, String stateFamily, Coder<T> elemCoder) {
     Preconditions.checkArgument(!ranges.isEmpty(), "ranges must be non-empty");
     ImmutableList<Range<Long>> canonicalRanges;
     if (ranges.size() == 1) {
-      Range<Long> only = Preconditions.checkNotNull(ranges.get(0));
+      Range<Long> only = validateClosedOpenRange(ranges.get(0));
       Preconditions.checkArgument(!only.isEmpty(), "range must be non-empty: %s", only);
       canonicalRanges = ImmutableList.of(only);
+    } else if (isCanonicalDisjointClosedOpen(ranges)) {
+      canonicalRanges = ImmutableList.copyOf(ranges);
     } else {
       RangeSet<Long> rangeSet = TreeRangeSet.create();
       for (Range<Long> r : ranges) {
-        Preconditions.checkNotNull(r);
-        if (!r.isEmpty()) {
-          rangeSet.add(r);
-        }
+        validateClosedOpenRange(r);
+        Preconditions.checkArgument(!r.isEmpty(), "range must be non-empty: %s", r);
+        rangeSet.add(r);
       }
       canonicalRanges = ImmutableList.copyOf(rangeSet.asRanges());
-      Preconditions.checkArgument(
-          !canonicalRanges.isEmpty(), "ranges must contain a non-empty range");
     }
     // First request has no continuation position.
     StateTag<ByteString> stateTag =
@@ -249,6 +261,36 @@ public class WindmillStateReader {
             .setSortedListRanges(canonicalRanges)
             .build();
     return valuesToPagingIterableFuture(stateTag, elemCoder, this.stateFuture(stateTag, elemCoder));
+  }
+
+  private static Range<Long> validateClosedOpenRange(Range<Long> range) {
+    Preconditions.checkNotNull(range, "range must not be null");
+    Preconditions.checkArgument(
+        range.hasLowerBound()
+            && range.hasUpperBound()
+            && range.lowerBoundType() == BoundType.CLOSED
+            && range.upperBoundType() == BoundType.OPEN,
+        "OrderedList fetch range must be bounded closed-open [start, limit): %s",
+        range);
+    return range;
+  }
+
+  private static boolean isCanonicalDisjointClosedOpen(List<Range<Long>> ranges) {
+    long prevUpper = Long.MIN_VALUE;
+    for (int i = 0; i < ranges.size(); i++) {
+      Range<Long> r = validateClosedOpenRange(ranges.get(i));
+      if (r.isEmpty()) {
+        return false;
+      }
+      long lower = r.lowerEndpoint();
+      long upper = r.upperEndpoint();
+      // Strictly greater than prevUpper ensures sorted, disjoint, and non-adjacent (coalesced).
+      if (i > 0 && lower <= prevUpper) {
+        return false;
+      }
+      prevUpper = upper;
+    }
+    return true;
   }
 
   public <T> Future<Iterable<Map.Entry<ByteString, Iterable<T>>>> multimapFetchAllFuture(
@@ -358,6 +400,13 @@ public class WindmillStateReader {
 
   private void delayUnbatchableOrderedListFetches(
       List<StateTag<?>> orderedListTags, HashSet<StateTag<?>> toFetch) {
+    if (orderedListTags.isEmpty()) {
+      return;
+    }
+    if (orderedListTags.size() == 1) {
+      toFetch.add(orderedListTags.get(0));
+      return;
+    }
     // Each KeyedGetDataRequest can have at most 1 TagOrderedListRequest per <tag, state_family>
     // pair, thus we need to delay unbatchable ordered list requests of the same stateFamily and tag
     // into later batches.
@@ -754,20 +803,25 @@ public class WindmillStateReader {
   }
 
   private <T> List<TimestampedValue<T>> sortedListPageValues(
-      Windmill.TagSortedListFetchResponse sortedListFetchResponse, Coder<T> elemCoder) {
-    if (sortedListFetchResponse.getEntriesCount() == 0) {
+      Windmill.TagSortedListFetchResponse sortedListFetchResponse,
+      Coder<T> elemCoder,
+      boolean trackElementWeights) {
+    int count = sortedListFetchResponse.getEntriesCount();
+    if (count == 0) {
       return new WeightedList<>(Collections.emptyList());
     }
 
     WeightedList<TimestampedValue<T>> entryList =
-        WeightedList.withElementWeights(sortedListFetchResponse.getEntriesCount());
+        trackElementWeights
+            ? WeightedList.withElementWeights(count)
+            : new WeightedList<>(new ArrayList<>(count));
     for (SortedListEntry entry : sortedListFetchResponse.getEntriesList()) {
       try {
         T value = elemCoder.decode(entry.getValue().newInput(), Coder.Context.OUTER);
         entryList.addWeighted(
             TimestampedValue.of(
                 value, WindmillTimeUtils.windmillToHarnessTimestamp(entry.getSortKey())),
-            entry.getValue().size() + 8);
+            entry.getValue().size() + SORT_KEY_WEIGHT_BYTES);
       } catch (IOException e) {
         throw new IllegalStateException("Unable to decode tag sorted list using " + elemCoder, e);
       }
@@ -942,7 +996,12 @@ public class WindmillStateReader {
         coderAndFuture.getNonDoneFuture(stateTag);
     Coder<T> coder = coderAndFuture.getAndClearCoder();
     try {
-      List<TimestampedValue<T>> values = this.sortedListPageValues(sortedListFetchResponse, coder);
+      // Only cacheable single-page responses need per-element byte weights; paginated responses
+      // produce a PagingIterable that is never inserted into OrderedListCache.
+      boolean trackElementWeights =
+          !shouldRemove && !sortedListFetchResponse.hasContinuationPosition();
+      List<TimestampedValue<T>> values =
+          this.sortedListPageValues(sortedListFetchResponse, coder, trackElementWeights);
       future.set(
           new ValuesAndContPosition<>(
               values,

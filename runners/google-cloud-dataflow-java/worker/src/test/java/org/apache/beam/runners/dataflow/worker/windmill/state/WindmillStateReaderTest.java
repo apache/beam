@@ -1312,10 +1312,34 @@ public class WindmillStateReaderTest {
     WeightedList<TimestampedValue<Integer>> weighted =
         (WeightedList<TimestampedValue<Integer>>) results;
     assertTrue(weighted.hasElementWeights());
-    assertEquals(val1.size() + 8L, weighted.getElementWeight(0));
-    assertEquals(val12.size() + 8L, weighted.getElementWeight(1));
-    assertEquals(val1.size() + val12.size() + 16L, weighted.getWeight());
+    assertEquals(
+        val1.size() + WindmillStateReader.SORT_KEY_WEIGHT_BYTES, weighted.getElementWeight(0));
+    assertEquals(
+        val12.size() + WindmillStateReader.SORT_KEY_WEIGHT_BYTES, weighted.getElementWeight(1));
+    assertEquals(
+        val1.size() + val12.size() + 2 * WindmillStateReader.SORT_KEY_WEIGHT_BYTES,
+        weighted.getWeight());
     assertNoReader(future);
+  }
+
+  @Test
+  public void testReadSortedListRejectsNonClosedOpenAndEmptyRanges() {
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            underTest.orderedListFuture(
+                Range.closed(0L, 1000L), STATE_KEY_1, STATE_FAMILY, INT_CODER));
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> underTest.orderedListFuture(Range.atLeast(0L), STATE_KEY_1, STATE_FAMILY, INT_CODER));
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            underTest.orderedListFuture(
+                ImmutableList.of(Range.closedOpen(0L, 1000L), Range.closedOpen(5000L, 5000L)),
+                STATE_KEY_1,
+                STATE_FAMILY,
+                INT_CODER));
   }
 
   @Test

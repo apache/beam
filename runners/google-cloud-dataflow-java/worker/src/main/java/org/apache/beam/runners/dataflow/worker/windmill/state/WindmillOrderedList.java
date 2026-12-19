@@ -17,20 +17,21 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
-import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
 import com.google.common.collect.AbstractIterator;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 import com.google.common.collect.TreeRangeSet;
 import java.io.Closeable;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
@@ -42,15 +43,15 @@ import org.apache.beam.runners.dataflow.worker.util.ThreadLocalByteStringOutputS
 import org.apache.beam.runners.dataflow.worker.util.ThreadLocalByteStringOutputStream.StreamHandle;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.InternedByteString;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
-import org.apache.beam.runners.dataflow.worker.windmill.state.OrderedListCache.BucketSnapshot;
 import org.apache.beam.runners.dataflow.worker.windmill.state.OrderedListCache.BucketSnapshotIterable;
 import org.apache.beam.runners.dataflow.worker.windmill.state.OrderedListCache.FetchPlan;
 import org.apache.beam.runners.dataflow.worker.windmill.state.OrderedListCache.TimestampBucket;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.state.OrderedListState;
 import org.apache.beam.sdk.state.ReadableState;
+import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
-import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -70,22 +71,27 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
 
   private final StateNamespace namespace;
   private final InternedByteString stateKey;
-  private final StateTag<OrderedListState<T>> spec;
   private final String stateFamily;
   private final Coder<T> elemCoder;
   private final OrderedListCache<T> orderedListCache;
 
+  // Precomputed once per cached WindmillOrderedList to avoid repeated tag string concatenation and
+  // StateTag allocation on every work item.
+  private final StateTag<ValueState<Map<Range<Instant>, RangeSet<Long>>>> idsAvailableTag;
+  private final StateTag<ValueState<Map<Range<Instant>, RangeSet<Instant>>>> subRangeDeletionsTag;
+
   // Per-work-item references, cleared in cleanupAfterWorkItem() so no CachingStateTable or
   // WindmillStateReader leaks into WindmillStateCache.
+  private @Nullable CachingStateTable derivedStateTable;
   private @Nullable IdTracker idTracker;
   private long effectiveMaxCachedBytes;
 
-  // Uncommitted local mutations for the current work item.
+  // Uncommitted local mutations for the current work item, lazily allocated on first mutation and
+  // nulled on persist/cleanup so idle cached WindmillOrderedLists retain zero scratch collections.
   // Pending buckets are append-only; clear/clearRange replace or remove buckets whole so active
-  // BucketSnapshot iterables stay isolated.
-  private NavigableMap<Long, TimestampBucket<T>> pendingAdds = new TreeMap<>();
-  private RangeSet<Long> pendingDeletesMicros = TreeRangeSet.create();
-  private RangeSet<Instant> pendingDeletesInstants = TreeRangeSet.create();
+  // BucketSnapshotIterable instances stay isolated.
+  private @Nullable NavigableMap<Long, TimestampBucket<T>> pendingAdds;
+  private @Nullable RangeSet<Long> pendingDeletesMicros;
   private boolean cleared = false;
 
   WindmillOrderedList(
@@ -94,71 +100,76 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       StateTag<OrderedListState<T>> spec,
       String stateFamily,
       Coder<T> elemCoder,
-      boolean isNewKey,
-      long maxCachedEntryBytesLimit) {
-    this(
-        namespace,
-        encodeKey,
-        spec,
-        stateFamily,
-        elemCoder,
-        new OrderedListCache<>(isNewKey),
-        maxCachedEntryBytesLimit);
-  }
-
-  @VisibleForTesting
-  WindmillOrderedList(
-      StateNamespace namespace,
-      InternedByteString encodeKey,
-      StateTag<OrderedListState<T>> spec,
-      String stateFamily,
-      Coder<T> elemCoder,
-      OrderedListCache<T> orderedListCache,
-      long maxCachedEntryBytesLimit) {
+      boolean isNewKey) {
     this.namespace = namespace;
     this.stateKey = encodeKey;
-    this.spec = spec;
     this.stateFamily = stateFamily;
     this.elemCoder = elemCoder;
-    this.orderedListCache = orderedListCache;
-    this.effectiveMaxCachedBytes = computeEffectiveMaxCachedBytes(maxCachedEntryBytesLimit);
+    this.orderedListCache = new OrderedListCache<>(isNewKey);
+    this.idsAvailableTag = IdTracker.idsAvailableTag(spec);
+    this.subRangeDeletionsTag = IdTracker.subRangeDeletionsTag(spec);
+  }
+
+  @Override
+  void initializeForWorkItem(
+      WindmillStateReader reader, Supplier<Closeable> scopedReadStateSupplier) {
+    throw new UnsupportedOperationException(
+        "WindmillOrderedList requires initializeForWorkItem with derivedStateTable and cache cap");
   }
 
   void initializeForWorkItem(
       CachingStateTable derivedStateTable,
       WindmillStateReader reader,
       Supplier<Closeable> scopedReadStateSupplier,
-      long maxCachedEntryBytesLimit) {
+      long maxOrderedListCacheBytes) {
     super.initializeForWorkItem(reader, scopedReadStateSupplier);
-    this.idTracker = new IdTracker(derivedStateTable, namespace, spec);
-    this.effectiveMaxCachedBytes = computeEffectiveMaxCachedBytes(maxCachedEntryBytesLimit);
+    this.derivedStateTable = Preconditions.checkNotNull(derivedStateTable);
+    this.idTracker = null;
+    this.effectiveMaxCachedBytes = computeEffectiveMaxCachedBytes(maxOrderedListCacheBytes);
   }
 
   @Override
   void cleanupAfterWorkItem() {
     super.cleanupAfterWorkItem();
+    this.derivedStateTable = null;
     this.idTracker = null;
+    this.pendingAdds = null;
+    this.pendingDeletesMicros = null;
+    this.cleared = false;
   }
 
-  @VisibleForTesting
-  OrderedListCache<T> getCacheForTesting() {
-    return orderedListCache;
+  /**
+   * Lazily binds {@link IdTracker} to the current work item's derived state table only when a
+   * mutation occurs. Pure read-only work items avoid two {@code InternedByteString} interner
+   * lookups and two derived-state persist calls per work item.
+   */
+  private IdTracker getOrCreateIdTracker() {
+    if (idTracker == null) {
+      Preconditions.checkState(
+          derivedStateTable != null, "WindmillOrderedList used outside an initialized work item");
+      idTracker =
+          new IdTracker(derivedStateTable, namespace, idsAvailableTag, subRangeDeletionsTag);
+    }
+    return idTracker;
   }
 
-  private long computeEffectiveMaxCachedBytes(long maxCachedEntryBytesLimit) {
-    if (maxCachedEntryBytesLimit <= 0) {
+  private long computeEffectiveMaxCachedBytes(long maxOrderedListCacheBytes) {
+    if (maxOrderedListCacheBytes <= 0L) {
       return 0L;
     }
-    if (maxCachedEntryBytesLimit == Long.MAX_VALUE) {
-      return orderedListCache.getMaxCachedBytes();
-    }
-    // Keep the ordered list within half the StateCacheEntry ceiling so sibling state cells
-    // (including IdTracker ValueStates) in the same namespace do not trigger whole-entry eviction.
-    return Math.min(orderedListCache.getMaxCachedBytes(), maxCachedEntryBytesLimit / 2L);
+    return Math.min(orderedListCache.getMaxCachedBytes(), maxOrderedListCacheBytes);
   }
 
   private long cacheWeight() {
     return stateKey.byteString().size() + orderedListCache.getWeight();
+  }
+
+  private boolean hasPendingAdds() {
+    return pendingAdds != null && !pendingAdds.isEmpty();
+  }
+
+  private boolean hasPendingDeletes() {
+    return pendingDeletesMicros != null && !pendingDeletesMicros.isEmpty();
   }
 
   @Override
@@ -167,33 +178,31 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
   }
 
   private static long toStartMicros(@Nullable Instant minTimestamp) {
-    return minTimestamp != null
-        ? WindmillTimeUtils.harnessToWindmillTimestamp(minTimestamp)
-        : MIN_TS_MICROS;
+    // Map null and <= TIMESTAMP_MIN_VALUE to Windmill's MIN_TS_MICROS so prefix scans like
+    // readRange(BoundedWindow.TIMESTAMP_MIN_VALUE, watermark) cover the full lower domain without
+    // leaving an uncacheable 808 us sliver below TIMESTAMP_MIN_VALUE.
+    if (minTimestamp == null || !minTimestamp.isAfter(BoundedWindow.TIMESTAMP_MIN_VALUE)) {
+      return MIN_TS_MICROS;
+    }
+    return WindmillTimeUtils.harnessToWindmillTimestamp(minTimestamp);
   }
 
   private static long toLimitMicros(@Nullable Instant limitTimestamp) {
-    return limitTimestamp != null
-        ? WindmillTimeUtils.harnessToWindmillTimestamp(limitTimestamp)
-        : MAX_TS_MICROS;
+    if (limitTimestamp == null) {
+      return MAX_TS_MICROS;
+    }
+    if (!limitTimestamp.isAfter(BoundedWindow.TIMESTAMP_MIN_VALUE)) {
+      return MIN_TS_MICROS;
+    }
+    return WindmillTimeUtils.harnessToWindmillTimestamp(limitTimestamp);
   }
 
   private Iterable<TimestampedValue<T>> snapshotPendingAdds(long startMicros, long limitMicros) {
-    if (pendingAdds.isEmpty() || startMicros >= limitMicros) {
+    if (!hasPendingAdds() || startMicros >= limitMicros) {
       return Collections.emptyList();
     }
-    NavigableMap<Long, TimestampBucket<T>> sub =
-        pendingAdds.subMap(startMicros, true, limitMicros, false);
-    if (sub.isEmpty()) {
-      return Collections.emptyList();
-    }
-    List<BucketSnapshot<T>> snapshots = new ArrayList<>(sub.size());
-    for (TimestampBucket<T> bucket : sub.values()) {
-      if (!bucket.values.isEmpty()) {
-        snapshots.add(new BucketSnapshot<>(bucket.timestamp, bucket.values, bucket.values.size()));
-      }
-    }
-    return snapshots.isEmpty() ? Collections.emptyList() : new BucketSnapshotIterable<>(snapshots);
+    return BucketSnapshotIterable.fromMap(
+        pendingAdds.subMap(startMicros, true, limitMicros, false));
   }
 
   @Override
@@ -206,7 +215,8 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     }
 
     FetchPlan plan =
-        orderedListCache.planFetch(startMicros, limitMicros, cleared, pendingDeletesMicros);
+        orderedListCache.planFetch(
+            startMicros, limitMicros, cleared, pendingDeletesMicros, effectiveMaxCachedBytes);
     Iterable<TimestampedValue<T>> pendingSnapshot = snapshotPendingAdds(startMicros, limitMicros);
 
     if (plan.isEmpty()) {
@@ -220,8 +230,10 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       return mergeNonEmpty(cachedSnapshot, Collections.emptyList(), pendingSnapshot);
     }
 
-    if (!cleared && (!pendingAdds.isEmpty() || !pendingDeletesMicros.isEmpty())) {
-      idTracker.readLater();
+    // Piggy-back IdTracker ValueState reads onto the already-required GetData RPC when this work
+    // item has pending mutations that will need IdTracker during persistDirectly().
+    if (!cleared && (hasPendingAdds() || hasPendingDeletes())) {
+      getOrCreateIdTracker().readLater();
     }
 
     // Snapshot any already-cached subranges OUTSIDE the ranges we are about to fetch BEFORE
@@ -229,81 +241,97 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     Iterable<TimestampedValue<T>> preCachedSnapshot =
         orderedListCache.snapshotRange(
             startMicros, limitMicros, pendingDeletesMicros, plan.fetchRanges);
-    RangeSet<Long> pendingDeletesSnapshot =
-        pendingDeletesMicros.isEmpty() ? null : TreeRangeSet.create(pendingDeletesMicros);
+    @Nullable RangeSet<Long> pendingDeletesSnapshot =
+        snapshotIntersectingPendingDeletes(plan.fetchRanges);
 
     Future<Iterable<TimestampedValue<T>>> future = fetchFromReader(plan.fetchRanges);
+    Iterable<TimestampedValue<T>> rawFetched;
     try (Closeable ignored = scopedReadState()) {
-      Iterable<TimestampedValue<T>> rawFetched = future.get();
-      orderedListCache.recordReadAccess(startMicros, limitMicros);
-
-      if (rawFetched instanceof Weighted) {
-        boolean fullyRetained =
-            orderedListCache.putCompleteRanges(
-                plan.fetchRanges, rawFetched, effectiveMaxCachedBytes);
-        if (plan.frontierExtended) {
-          orderedListCache.recordFrontierProbeResult(fullyRetained);
-        } else {
-          orderedListCache.recordNormalMiss();
-        }
-      } else {
-        if (plan.frontierExtended) {
-          orderedListCache.recordFrontierProbeResult(false);
-        } else {
-          orderedListCache.recordNormalMiss();
-        }
-      }
-
-      Iterable<TimestampedValue<T>> filteredFetched = rawFetched;
-      if (plan.frontierExtended) {
-        filteredFetched = stopAtLimit(filteredFetched, limitMicros);
-      }
-      if (pendingDeletesSnapshot != null) {
-        RangeSet<Long> deletes = pendingDeletesSnapshot;
-        filteredFetched =
-            Iterables.filter(
-                filteredFetched,
-                tv ->
-                    !deletes.contains(
-                        WindmillTimeUtils.harnessToWindmillTimestamp(tv.getTimestamp())));
-      }
-
-      return mergeNonEmpty(preCachedSnapshot, filteredFetched, pendingSnapshot);
+      rawFetched = future.get();
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
       throw new RuntimeException("Unable to read state", e);
     }
+
+    // Perform cache insertion and budget trimming outside scopedReadState() so cache CPU is not
+    // misattributed to windmill-read metrics.
+    orderedListCache.recordFetchResult(
+        plan, startMicros, limitMicros, rawFetched, effectiveMaxCachedBytes);
+
+    Iterable<TimestampedValue<T>> filteredFetched = rawFetched;
+    if (plan.frontierExtended) {
+      filteredFetched = stopAtLimit(filteredFetched, limitMicros);
+    }
+    if (pendingDeletesSnapshot != null) {
+      RangeSet<Long> deletes = pendingDeletesSnapshot;
+      filteredFetched =
+          Iterables.filter(
+              filteredFetched,
+              tv ->
+                  !deletes.contains(
+                      WindmillTimeUtils.harnessToWindmillTimestamp(tv.getTimestamp())));
+    }
+
+    return mergeNonEmpty(preCachedSnapshot, filteredFetched, pendingSnapshot);
+  }
+
+  private @Nullable RangeSet<Long> snapshotIntersectingPendingDeletes(
+      List<Range<Long>> fetchRanges) {
+    if (!hasPendingDeletes()) {
+      return null;
+    }
+    boolean intersects = false;
+    for (int i = 0; i < fetchRanges.size(); i++) {
+      if (!pendingDeletesMicros.subRangeSet(fetchRanges.get(i)).isEmpty()) {
+        intersects = true;
+        break;
+      }
+    }
+    return intersects ? TreeRangeSet.create(pendingDeletesMicros) : null;
+  }
+
+  private static boolean isEmptyList(Iterable<?> iterable) {
+    return iterable instanceof List && ((List<?>) iterable).isEmpty();
   }
 
   private Iterable<TimestampedValue<T>> mergeNonEmpty(
       Iterable<TimestampedValue<T>> first,
       Iterable<TimestampedValue<T>> second,
       Iterable<TimestampedValue<T>> third) {
-    List<Iterable<TimestampedValue<T>>> nonEmpty = new ArrayList<>(3);
-    if (!(first instanceof List && ((List<?>) first).isEmpty())) {
-      nonEmpty.add(first);
-    }
-    if (!(second instanceof List && ((List<?>) second).isEmpty())) {
-      nonEmpty.add(second);
-    }
-    if (!(third instanceof List && ((List<?>) third).isEmpty())) {
-      nonEmpty.add(third);
-    }
-    if (nonEmpty.isEmpty()) {
+    boolean e1 = isEmptyList(first);
+    boolean e2 = isEmptyList(second);
+    boolean e3 = isEmptyList(third);
+    if (e1 && e2 && e3) {
       return Collections.emptyList();
     }
-    if (nonEmpty.size() == 1) {
-      return nonEmpty.get(0);
+    if (!e1 && e2 && e3) {
+      return first;
     }
-    return Iterables.mergeSorted(nonEmpty, TIMESTAMP_COMPARATOR);
+    if (e1 && !e2 && e3) {
+      return second;
+    }
+    if (e1 && e2 && !e3) {
+      return third;
+    }
+    if (e1) {
+      return Iterables.mergeSorted(ImmutableList.of(second, third), TIMESTAMP_COMPARATOR);
+    }
+    if (e2) {
+      return Iterables.mergeSorted(ImmutableList.of(first, third), TIMESTAMP_COMPARATOR);
+    }
+    if (e3) {
+      return Iterables.mergeSorted(ImmutableList.of(first, second), TIMESTAMP_COMPARATOR);
+    }
+    return Iterables.mergeSorted(ImmutableList.of(first, second, third), TIMESTAMP_COMPARATOR);
   }
 
   /**
    * Stops iterating a timestamp-sorted iterable once {@code tsMicros >= limitMicros}. Used when
-   * frontier read-ahead extends a fetch past the caller's upper bound so uncached {@link
-   * PagingIterable}s do not return out-of-range entries or fetch unnecessary continuation pages.
+   * frontier read-ahead extends a fetch past the caller's upper bound so out-of-range entries are
+   * never returned and {@link PagingIterable} avoids scheduling pages 3+ (page 2 may still be
+   * prefetched eagerly by {@link PagingIterable#iterator()}).
    */
   private static <T> Iterable<TimestampedValue<T>> stopAtLimit(
       Iterable<TimestampedValue<T>> source, long limitMicros) {
@@ -328,39 +356,41 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
   @Override
   public void clear() {
     cleared = true;
-    pendingAdds = new TreeMap<>();
-    pendingDeletesMicros = TreeRangeSet.create();
-    pendingDeletesInstants = TreeRangeSet.create();
-    try {
-      idTracker.clear();
-    } catch (ExecutionException | InterruptedException e) {
-      if (e instanceof InterruptedException) {
-        Thread.currentThread().interrupt();
-      }
-      throw new RuntimeException(e);
-    }
+    pendingAdds = null;
+    pendingDeletesMicros = null;
+    getOrCreateIdTracker().clear();
   }
 
   @Override
   public void clearRange(Instant minTimestamp, Instant limitTimestamp) {
-    long startMicros = WindmillTimeUtils.harnessToWindmillTimestamp(minTimestamp);
-    long limitMicros = WindmillTimeUtils.harnessToWindmillTimestamp(limitTimestamp);
+    long startMicros = toStartMicros(minTimestamp);
+    long limitMicros = toLimitMicros(limitTimestamp);
     if (startMicros >= limitMicros) {
       return;
     }
-    pendingAdds.subMap(startMicros, true, limitMicros, false).clear();
+    if (pendingAdds != null) {
+      pendingAdds.subMap(startMicros, true, limitMicros, false).clear();
+    }
     if (!cleared) {
+      if (pendingDeletesMicros == null) {
+        pendingDeletesMicros = TreeRangeSet.create();
+      }
       pendingDeletesMicros.add(Range.closedOpen(startMicros, limitMicros));
-      pendingDeletesInstants.add(Range.closedOpen(minTimestamp, limitTimestamp));
     }
   }
 
   @Override
   public void add(TimestampedValue<T> value) {
     long tsMicros = WindmillTimeUtils.harnessToWindmillTimestamp(value.getTimestamp());
-    pendingAdds
-        .computeIfAbsent(tsMicros, k -> new TimestampBucket<>(value.getTimestamp()))
-        .add(value.getValue(), 0L);
+    if (pendingAdds == null) {
+      pendingAdds = new TreeMap<>();
+    }
+    TimestampBucket<T> bucket = pendingAdds.get(tsMicros);
+    if (bucket == null) {
+      pendingAdds.put(tsMicros, new TimestampBucket<>(value, 0L));
+    } else {
+      bucket.add(value, 0L);
+    }
   }
 
   @Override
@@ -368,7 +398,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     return new ReadableState<Boolean>() {
       @Override
       public ReadableState<Boolean> readLater() {
-        if (pendingAdds.isEmpty()
+        if (!hasPendingAdds()
             && orderedListCache.checkIsEmpty(cleared, pendingDeletesMicros) == null) {
           WindmillOrderedList.this.readLater();
         }
@@ -377,7 +407,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
 
       @Override
       public Boolean read() {
-        if (!pendingAdds.isEmpty()) {
+        if (hasPendingAdds()) {
           return false;
         }
         @Nullable Boolean cachedEmpty =
@@ -405,36 +435,35 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       return this;
     }
     FetchPlan plan =
-        orderedListCache.planFetch(startMicros, limitMicros, cleared, pendingDeletesMicros);
+        orderedListCache.planFetch(
+            startMicros, limitMicros, cleared, pendingDeletesMicros, effectiveMaxCachedBytes);
     if (!plan.isEmpty()) {
-      if (!cleared && (!pendingAdds.isEmpty() || !pendingDeletesMicros.isEmpty())) {
-        idTracker.readLater();
+      // Piggy-back IdTracker reads onto this prefetched GetData RPC when pending mutations exist.
+      if (!cleared && (hasPendingAdds() || hasPendingDeletes())) {
+        getOrCreateIdTracker().readLater();
       }
       fetchFromReader(plan.fetchRanges);
     }
     return this;
   }
 
-  private Iterable<TimestampedValue<T>> pendingAddsIterable() {
-    List<BucketSnapshot<T>> snapshots = new ArrayList<>(pendingAdds.size());
-    for (TimestampBucket<T> bucket : pendingAdds.values()) {
-      if (!bucket.values.isEmpty()) {
-        snapshots.add(new BucketSnapshot<>(bucket.timestamp, bucket.values, bucket.values.size()));
-      }
+  private void updateStateCacheEntry(WindmillStateCache.ForKeyAndFamily cache) {
+    orderedListCache.trimToBudget(effectiveMaxCachedBytes);
+    if (orderedListCache.shouldRetainInCache()) {
+      cache.put(namespace, stateKey, this, cacheWeight());
+    } else {
+      cache.remove(namespace, stateKey);
     }
-    return new BucketSnapshotIterable<>(snapshots);
   }
 
   @Override
   public Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
-    effectiveMaxCachedBytes = computeEffectiveMaxCachedBytes(cache.getMaxCachedEntryBytesLimit());
+    effectiveMaxCachedBytes =
+        computeEffectiveMaxCachedBytes(cache.getMaxOrderedListCacheBytes(namespace, stateKey));
 
-    if (!cleared && pendingDeletesInstants.isEmpty() && pendingAdds.isEmpty()) {
-      orderedListCache.trimToBudget(effectiveMaxCachedBytes);
-      if (orderedListCache.hasCachedState()) {
-        cache.put(namespace, stateKey, this, cacheWeight());
-      }
+    if (!cleared && !hasPendingDeletes() && !hasPendingAdds()) {
+      updateStateCacheEntry(cache);
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
 
@@ -443,73 +472,93 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     Windmill.TagSortedListUpdateRequest.Builder updatesBuilder =
         commitBuilder
             .addSortedListUpdatesBuilder()
-            .setStateFamily(cache.getStateFamily())
+            .setStateFamily(this.stateFamily)
             .setTag(stateKey.byteString());
-    try {
-      if (cleared) {
-        // Default range clears [MIN_TS_MICROS, MAX_TS_MICROS).
-        updatesBuilder.addDeletesBuilder().build();
-        orderedListCache.applyClear();
-        cleared = false;
-      }
 
-      if (!pendingDeletesInstants.isEmpty() || !pendingAdds.isEmpty()) {
-        idTracker.readLater();
-      }
+    if (cleared) {
+      // Default range clears [MIN_TS_MICROS, MAX_TS_MICROS).
+      updatesBuilder.addDeletesBuilder();
+      orderedListCache.applyClear();
+      cleared = false;
+    }
 
-      if (!pendingDeletesInstants.isEmpty()) {
-        for (Range<Instant> range : pendingDeletesInstants.asRanges()) {
-          long startMicros = WindmillTimeUtils.harnessToWindmillTimestamp(range.lowerEndpoint());
-          long limitMicros = WindmillTimeUtils.harnessToWindmillTimestamp(range.upperEndpoint());
-          Windmill.TagSortedListDeleteRequest.Builder deletesBuilder =
-              updatesBuilder.addDeletesBuilder();
-          deletesBuilder.setRange(
-              Windmill.SortedListRange.newBuilder().setStart(startMicros).setLimit(limitMicros));
-          deletesBuilder.build();
+    boolean hasDeletes = hasPendingDeletes();
+    boolean hasAdds = hasPendingAdds();
+    if (hasDeletes || hasAdds) {
+      IdTracker tracker = getOrCreateIdTracker();
+      tracker.readLater();
+
+      if (hasDeletes) {
+        for (Range<Long> range : pendingDeletesMicros.asRanges()) {
+          long startMicros = range.lowerEndpoint();
+          long limitMicros = range.upperEndpoint();
+          updatesBuilder
+              .addDeletesBuilder()
+              .setRange(
+                  Windmill.SortedListRange.newBuilder()
+                      .setStart(startMicros)
+                      .setLimit(limitMicros));
           orderedListCache.applyClearRange(startMicros, limitMicros);
-          idTracker.remove(range);
+          // WindmillTimeUtils.windmillToHarnessTimestamp rejects Long.MIN_VALUE (MIN_TS_MICROS);
+          // map it back to BoundedWindow.TIMESTAMP_MIN_VALUE for IdTracker bucket cleanup.
+          Instant startInstant =
+              startMicros == MIN_TS_MICROS
+                  ? BoundedWindow.TIMESTAMP_MIN_VALUE
+                  : WindmillTimeUtils.windmillToHarnessTimestamp(startMicros);
+          tracker.remove(
+              Range.closedOpen(
+                  startInstant, WindmillTimeUtils.windmillToHarnessTimestamp(limitMicros)));
         }
-        pendingDeletesInstants = TreeRangeSet.create();
-        pendingDeletesMicros = TreeRangeSet.create();
+        pendingDeletesMicros = null;
       }
 
-      if (!pendingAdds.isEmpty()) {
+      if (hasAdds) {
         Windmill.TagSortedListInsertRequest.Builder insertBuilder =
             updatesBuilder.addInsertsBuilder();
-        try (StreamHandle streamHandle = ThreadLocalByteStringOutputStream.acquire()) {
-          ByteStringOutputStream elementStream = streamHandle.stream();
-          idTracker.add(
-              pendingAddsIterable(),
+        boolean canCacheAdds = effectiveMaxCachedBytes >= OrderedListCache.MIN_USABLE_CACHE_BYTES;
+        long incrementalTrimLimit =
+            canCacheAdds && effectiveMaxCachedBytes <= Long.MAX_VALUE / 2L
+                ? effectiveMaxCachedBytes * 2L
+                : Long.MAX_VALUE;
+        // Acquire StreamHandle lazily inside the callback (after tracker.add() finishes any
+        // blocking IdTracker GetData RPCs) so the thread-local buffer is never held across I/O.
+        StreamHandle[] streamHandleHolder = new StreamHandle[1];
+        try {
+          tracker.add(
+              BucketSnapshotIterable.fromMap(pendingAdds),
               (elem, id) -> {
                 try {
+                  if (streamHandleHolder[0] == null) {
+                    streamHandleHolder[0] = ThreadLocalByteStringOutputStream.acquire();
+                  }
+                  ByteStringOutputStream elementStream = streamHandleHolder[0].stream();
                   elemCoder.encode(elem.getValue(), elementStream, Coder.Context.OUTER);
                   ByteString encoded = elementStream.toByteStringAndReset();
                   long sortKey = WindmillTimeUtils.harnessToWindmillTimestamp(elem.getTimestamp());
-                  insertBuilder.addEntries(
-                      Windmill.SortedListEntry.newBuilder()
-                          .setValue(encoded)
-                          .setSortKey(sortKey)
-                          .setId(id));
-                  orderedListCache.applyPersistedAdd(sortKey, elem, (long) encoded.size() + 8L);
+                  insertBuilder.addEntriesBuilder().setValue(encoded).setSortKey(sortKey).setId(id);
+                  if (canCacheAdds) {
+                    orderedListCache.applyPersistedAdd(
+                        sortKey,
+                        elem,
+                        (long) encoded.size() + WindmillStateReader.SORT_KEY_WEIGHT_BYTES);
+                    if (orderedListCache.getWeight() > incrementalTrimLimit) {
+                      orderedListCache.trimToBudget(effectiveMaxCachedBytes);
+                    }
+                  }
                 } catch (IOException e) {
                   throw new RuntimeException(e);
                 }
               });
+        } finally {
+          if (streamHandleHolder[0] != null) {
+            streamHandleHolder[0].close();
+          }
         }
-        pendingAdds = new TreeMap<>();
-        insertBuilder.build();
+        pendingAdds = null;
       }
-    } catch (ExecutionException | InterruptedException e) {
-      if (e instanceof InterruptedException) {
-        Thread.currentThread().interrupt();
-      }
-      throw new RuntimeException(e);
     }
 
-    orderedListCache.trimToBudget(effectiveMaxCachedBytes);
-    if (orderedListCache.hasCachedState()) {
-      cache.put(namespace, stateKey, this, cacheWeight());
-    }
+    updateStateCacheEntry(cache);
     return commitBuilder.buildPartial();
   }
 

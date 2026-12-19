@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.loadtests;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import java.io.Serializable;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -61,7 +63,7 @@ import org.slf4j.LoggerFactory;
  * Production streaming benchmark for {@link OrderedListState} designed for Dataflow Runner v1 A/B
  * testing.
  *
- * <p>Supports four realistic stateful streaming workloads:
+ * <p>Supports five realistic stateful streaming workloads:
  *
  * <ul>
  *   <li>{@code FIFO_EVENT_SORTING}: Buffers out-of-order events into {@code OrderedListState} and
@@ -72,15 +74,16 @@ import org.slf4j.LoggerFactory;
  *       streaming interval joins and velocity checks).
  *   <li>{@code TEMPORAL_AS_OF_LOOKUP}: Prefetches and reads two disjoint historical windows via
  *       {@code readRangeLater} + {@code readRange} on every event, appends the event, and prunes
- *       expired history (exercises caching and multi-range batching).
+ *       expired history (exercises cross-work-item multi-window caching).
  *   <li>{@code LARGE_STATE_EDGE_TRIM}: Accumulates multi-MB per-key state exceeding cache entry
- *       caps while serving 95% hot-tail sliding reads and 5% cold historical probes (validates
- *       bounded memory and direction-aware edge trimming).
+ *       caps while serving hot-tail sliding reads and cold historical probes (validates bounded
+ *       memory and direction-aware edge trimming).
+ *   <li>{@code MULTI_RANGE_CACHE_GAP}: Accumulates >4 MB per-key state so left-edge trimming drops
+ *       older history, warms a >64 KB disjoint historical island, then issues a wider enclosing
+ *       {@code readRange} spanning both uncached gaps around the cached island (exercises real
+ *       Windmill multi-range {@code TagSortedListFetchRequest.fetch_ranges}).
  * </ul>
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class OrderedListStateBenchmark {
   private static final Logger LOG = LoggerFactory.getLogger(OrderedListStateBenchmark.class);
   public static final String METRICS_NAMESPACE = "ordered_list_benchmark";
@@ -90,7 +93,8 @@ public class OrderedListStateBenchmark {
     FIFO_EVENT_SORTING,
     SLIDING_WINDOW_JOIN,
     TEMPORAL_AS_OF_LOOKUP,
-    LARGE_STATE_EDGE_TRIM
+    LARGE_STATE_EDGE_TRIM,
+    MULTI_RANGE_CACHE_GAP
   }
 
   /** Key space distribution. */
@@ -102,8 +106,8 @@ public class OrderedListStateBenchmark {
   /** Pipeline options for {@link OrderedListStateBenchmark}. */
   public interface Options extends PipelineOptions, StreamingOptions {
     @Description(
-        "Workload mode: FIFO_EVENT_SORTING, SLIDING_WINDOW_JOIN, TEMPORAL_AS_OF_LOOKUP, or"
-            + " LARGE_STATE_EDGE_TRIM")
+        "Workload mode: FIFO_EVENT_SORTING, SLIDING_WINDOW_JOIN, TEMPORAL_AS_OF_LOOKUP,"
+            + " LARGE_STATE_EDGE_TRIM, or MULTI_RANGE_CACHE_GAP")
     @Default.String("SLIDING_WINDOW_JOIN")
     String getWorkload();
 
@@ -151,7 +155,7 @@ public class OrderedListStateBenchmark {
 
     void setLookbackMs(Long lookbackMs);
 
-    @Description("Secondary historical lookback offset in milliseconds for TEMPORAL_AS_OF_LOOKUP.")
+    @Description("Secondary historical lookback offset in milliseconds for historical workloads.")
     @Default.Long(60_000L)
     Long getFarLookbackMs();
 
@@ -201,9 +205,14 @@ public class OrderedListStateBenchmark {
     Workload workload = Workload.valueOf(options.getWorkload().trim().toUpperCase(Locale.ROOT));
     KeyDistribution keyDistribution =
         KeyDistribution.valueOf(options.getKeyDistribution().trim().toUpperCase(Locale.ROOT));
-    int numKeys = Math.max(1, options.getNumKeys());
-    int payloadBytes = Math.max(16, options.getPayloadBytes());
-    long eventsPerSecond = Math.max(1L, options.getEventsPerSecond());
+    int numKeys = options.getNumKeys();
+    int payloadBytes = options.getPayloadBytes();
+    long eventsPerSecond = options.getEventsPerSecond();
+    checkArgument(numKeys >= 1, "numKeys must be >= 1, got %s", numKeys);
+    checkArgument(payloadBytes >= 16, "payloadBytes must be >= 16, got %s", payloadBytes);
+    checkArgument(eventsPerSecond >= 1L, "eventsPerSecond must be >= 1, got %s", eventsPerSecond);
+    checkArgument(
+        options.getJitterMs() >= 1L, "jitterMs must be >= 1, got %s", options.getJitterMs());
 
     Pipeline pipeline = Pipeline.create(options);
 
@@ -268,6 +277,18 @@ public class OrderedListStateBenchmark {
                         options.getGcIntervalMs(),
                         options.getColdReadPercent())));
         break;
+      case MULTI_RANGE_CACHE_GAP:
+        results =
+            keyedEvents.apply(
+                "MultiRangeCacheGap",
+                ParDo.of(
+                    new MultiRangeCacheGapDoFn(
+                        options.getJitterMs(),
+                        options.getFarLookbackMs(),
+                        options.getFarWindowWidthMs(),
+                        options.getRetentionMs(),
+                        options.getGcIntervalMs())));
+        break;
       default:
         throw new IllegalArgumentException("Unsupported workload: " + workload);
     }
@@ -294,6 +315,8 @@ public class OrderedListStateBenchmark {
     }
   }
 
+  // Uses reflection to extract DataflowPipelineJob#getJobId() without adding a compile-time
+  // dependency from load-tests onto DataflowRunner.
   private static @Nullable String tryExtractJobId(PipelineResult result) {
     try {
       Method getJobId = result.getClass().getMethod("getJobId");
@@ -325,7 +348,7 @@ public class OrderedListStateBenchmark {
     return buf;
   }
 
-  static boolean verifyPayload(byte[] payload) {
+  static boolean verifyPayload(byte @Nullable [] payload) {
     if (payload == null || payload.length < 16) {
       return false;
     }
@@ -339,9 +362,107 @@ public class OrderedListStateBenchmark {
     return ByteBuffer.wrap(payload).getLong(0);
   }
 
+  /** Summary returned by {@link #scanAndVerify}. */
+  private static final class ScanResult {
+    final long count;
+    final long checksumXor;
+
+    ScanResult(long count, long checksumXor) {
+      this.count = count;
+      this.checksumXor = checksumXor;
+    }
+  }
+
+  /** Iterates an {@code OrderedListState} range verifying order, bounds, and payload checksums. */
+  private static ScanResult scanAndVerify(
+      Iterable<TimestampedValue<byte[]>> entries,
+      @Nullable Instant expectedStart,
+      Instant expectedLimit,
+      Counter correctnessViolations) {
+    long count = 0L;
+    long checksumXor = 0L;
+    @Nullable Instant prevTs = null;
+    for (TimestampedValue<byte[]> tv : entries) {
+      Instant ts = tv.getTimestamp();
+      byte[] value = tv.getValue();
+      if ((prevTs != null && ts.isBefore(prevTs))
+          || (expectedStart != null && ts.isBefore(expectedStart))
+          || !ts.isBefore(expectedLimit)
+          || !verifyPayload(value)) {
+        correctnessViolations.inc();
+      }
+      prevTs = ts;
+      if (value != null && value.length >= 8) {
+        checksumXor ^= extractSeq(value);
+      }
+      count++;
+    }
+    return new ScanResult(count, checksumXor);
+  }
+
+  private static void recordTimestampBoundsAndScheduleGc(
+      Instant eventTs,
+      long gcIntervalMs,
+      ValueState<Instant> minTrackedTsState,
+      ValueState<Instant> maxSeenEventTsState,
+      ValueState<Boolean> gcScheduledState,
+      Timer gcTimer) {
+    @Nullable Instant minTs = minTrackedTsState.read();
+    if (minTs == null || eventTs.isBefore(minTs)) {
+      minTrackedTsState.write(eventTs);
+    }
+    @Nullable Instant maxTs = maxSeenEventTsState.read();
+    if (maxTs == null || eventTs.isAfter(maxTs)) {
+      maxSeenEventTsState.write(eventTs);
+    }
+    if (!Boolean.TRUE.equals(gcScheduledState.read())) {
+      gcScheduledState.write(Boolean.TRUE);
+      gcTimer.offset(Duration.millis(gcIntervalMs)).setRelative();
+    }
+  }
+
+  private static void pruneExpiredHistory(
+      long retentionMs,
+      OrderedListState<byte[]> history,
+      ValueState<Instant> minTrackedTsState,
+      ValueState<Instant> maxSeenEventTsState,
+      ValueState<Boolean> gcScheduledState,
+      BenchmarkMetrics metrics) {
+    metrics.timerFirings.inc();
+    @Nullable Instant maxTs = maxSeenEventTsState.read();
+    @Nullable Instant minTs = minTrackedTsState.read();
+    if (maxTs != null && minTs != null) {
+      Instant cutoff = maxTs.minus(Duration.millis(retentionMs));
+      if (minTs.isBefore(cutoff)) {
+        history.clearRange(minTs, cutoff);
+        metrics.clearRangeCalls.inc();
+        minTrackedTsState.write(cutoff);
+      }
+    }
+    gcScheduledState.clear();
+  }
+
+  /** Shared Beam counters and bucketed latency metrics for all benchmark DoFns. */
+  private static final class BenchmarkMetrics implements Serializable {
+    private static final long serialVersionUID = 1L;
+
+    final Counter elementsProcessed = Metrics.counter(METRICS_NAMESPACE, "elements_processed");
+    final Counter addCalls = Metrics.counter(METRICS_NAMESPACE, "ordered_list_add_calls");
+    final Counter readRangeCalls =
+        Metrics.counter(METRICS_NAMESPACE, "ordered_list_read_range_calls");
+    final Counter clearRangeCalls =
+        Metrics.counter(METRICS_NAMESPACE, "ordered_list_clear_range_calls");
+    final Counter entriesRead = Metrics.counter(METRICS_NAMESPACE, "ordered_list_entries_read");
+    final Counter timerFirings = Metrics.counter(METRICS_NAMESPACE, "timer_firings");
+    final Counter correctnessViolations =
+        Metrics.counter(METRICS_NAMESPACE, "correctness_violations");
+    final LatencyRecorder readLatency = new LatencyRecorder("ordered_list_read");
+  }
+
   /** Bucketed latency counters allowing exact steady-state percentile estimation via deltas. */
   static final class LatencyRecorder implements Serializable {
     private static final long serialVersionUID = 1L;
+
     private final Distribution latencyUs;
     private final Counter lt100Us;
     private final Counter us100To500;
@@ -418,6 +539,7 @@ public class OrderedListStateBenchmark {
       extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
     private final long jitterMs;
     private final long drainIntervalMs;
+    private final BenchmarkMetrics metrics = new BenchmarkMetrics();
 
     @StateId("orderedBuffer")
     private final StateSpec<OrderedListState<byte[]>> orderedBufferSpec =
@@ -438,23 +560,11 @@ public class OrderedListStateBenchmark {
     @TimerId("drainTimer")
     private final TimerSpec drainTimerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
 
-    private final Counter elementsProcessed =
-        Metrics.counter(METRICS_NAMESPACE, "elements_processed");
-    private final Counter addCalls = Metrics.counter(METRICS_NAMESPACE, "ordered_list_add_calls");
-    private final Counter readRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_read_range_calls");
-    private final Counter clearRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_clear_range_calls");
-    private final Counter entriesRead =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_entries_read");
-    private final Counter timerFirings = Metrics.counter(METRICS_NAMESPACE, "timer_firings");
-    private final Counter correctnessViolations =
-        Metrics.counter(METRICS_NAMESPACE, "correctness_violations");
-    private final LatencyRecorder readLatency = new LatencyRecorder("ordered_list_read");
-
     FifoEventSortingDoFn(long jitterMs, long drainIntervalMs) {
-      this.jitterMs = Math.max(1L, jitterMs);
-      this.drainIntervalMs = Math.max(100L, drainIntervalMs);
+      checkArgument(
+          drainIntervalMs >= 10L, "drainIntervalMs must be >= 10, got %s", drainIntervalMs);
+      this.jitterMs = jitterMs;
+      this.drainIntervalMs = drainIntervalMs;
     }
 
     @ProcessElement
@@ -466,25 +576,24 @@ public class OrderedListStateBenchmark {
         @StateId("maxBufferedTs") ValueState<Instant> maxBufferedTsState,
         @StateId("nextDrainTs") ValueState<Instant> nextDrainTsState,
         @TimerId("drainTimer") Timer drainTimer) {
-      elementsProcessed.inc();
+      metrics.elementsProcessed.inc();
       long seq = extractSeq(kv.getValue());
       long offsetMs = Long.remainderUnsigned(mix64(seq ^ 0x12345678L), jitterMs);
       Instant eventTs = elementTs.plus(Duration.millis(offsetMs));
 
       orderedBuffer.add(TimestampedValue.of(kv.getValue(), eventTs));
-      addCalls.inc();
+      metrics.addCalls.inc();
 
-      Instant minTs = minTrackedTsState.read();
+      @Nullable Instant minTs = minTrackedTsState.read();
       if (minTs == null || eventTs.isBefore(minTs)) {
         minTrackedTsState.write(eventTs);
       }
-      Instant maxTs = maxBufferedTsState.read();
+      @Nullable Instant maxTs = maxBufferedTsState.read();
       if (maxTs == null || eventTs.isAfter(maxTs)) {
         maxBufferedTsState.write(eventTs);
       }
 
-      Instant nextDrain = nextDrainTsState.read();
-      if (nextDrain == null) {
+      if (nextDrainTsState.read() == null) {
         long alignedMs = ((elementTs.getMillis() / drainIntervalMs) + 1L) * drainIntervalMs;
         Instant fireAt = new Instant(alignedMs);
         nextDrainTsState.write(fireAt);
@@ -502,45 +611,38 @@ public class OrderedListStateBenchmark {
         @StateId("nextDrainTs") ValueState<Instant> nextDrainTsState,
         @TimerId("drainTimer") Timer drainTimer,
         OutputReceiver<KV<Integer, Long>> out) {
-      timerFirings.inc();
+      metrics.timerFirings.inc();
       long t0 = System.nanoTime();
-      Iterable<TimestampedValue<byte[]>> drained =
-          orderedBuffer.readRange(BoundedWindow.TIMESTAMP_MIN_VALUE, fireTs);
-      long count = 0L;
-      long checksumXor = 0L;
-      Instant prevTs = null;
-      for (TimestampedValue<byte[]> tv : drained) {
-        Instant ts = tv.getTimestamp();
-        if ((prevTs != null && ts.isBefore(prevTs))
-            || !ts.isBefore(fireTs)
-            || !verifyPayload(tv.getValue())) {
-          correctnessViolations.inc();
-        }
-        prevTs = ts;
-        checksumXor ^= extractSeq(tv.getValue());
-        count++;
-      }
-      readLatency.recordNanos(System.nanoTime() - t0);
-      readRangeCalls.inc();
-      entriesRead.inc(count);
+      ScanResult scanned =
+          scanAndVerify(
+              orderedBuffer.readRange(BoundedWindow.TIMESTAMP_MIN_VALUE, fireTs),
+              null,
+              fireTs,
+              metrics.correctnessViolations);
+      metrics.readLatency.recordNanos(System.nanoTime() - t0);
+      metrics.readRangeCalls.inc();
+      metrics.entriesRead.inc(scanned.count);
 
-      Instant minTs = minTrackedTsState.read();
+      @Nullable Instant minTs = minTrackedTsState.read();
       if (minTs != null && minTs.isBefore(fireTs)) {
         orderedBuffer.clearRange(minTs, fireTs);
-        clearRangeCalls.inc();
-        minTrackedTsState.write(fireTs);
+        metrics.clearRangeCalls.inc();
       }
 
-      if (count > 0L) {
-        out.output(KV.of(key, count ^ checksumXor));
+      if (scanned.count > 0L) {
+        out.output(KV.of(key, scanned.count ^ scanned.checksumXor));
       }
 
-      Instant maxTs = maxBufferedTsState.read();
+      @Nullable Instant maxTs = maxBufferedTsState.read();
       if (maxTs != null && !maxTs.isBefore(fireTs)) {
+        minTrackedTsState.write(fireTs);
         Instant nextFire = fireTs.plus(Duration.millis(drainIntervalMs));
         nextDrainTsState.write(nextFire);
         drainTimer.set(nextFire);
       } else {
+        // Buffer is now empty; clear minTrackedTs so idle gaps do not widen future clearRange
+        // calls.
+        minTrackedTsState.clear();
         nextDrainTsState.clear();
       }
     }
@@ -550,12 +652,12 @@ public class OrderedListStateBenchmark {
    * Workload 2: Overlapping sliding-window lookback {@code readRange} + {@code add} on every
    * incoming event, with periodic processing-time GC pruning.
    */
-  private static final class SlidingWindowJoinDoFn
-      extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
+  static final class SlidingWindowJoinDoFn extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
     private final long jitterMs;
     private final long lookbackMs;
     private final long retentionMs;
     private final long gcIntervalMs;
+    private final BenchmarkMetrics metrics = new BenchmarkMetrics();
 
     @StateId("history")
     private final StateSpec<OrderedListState<byte[]>> historySpec =
@@ -576,25 +678,18 @@ public class OrderedListStateBenchmark {
     @TimerId("gcTimer")
     private final TimerSpec gcTimerSpec = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
 
-    private final Counter elementsProcessed =
-        Metrics.counter(METRICS_NAMESPACE, "elements_processed");
-    private final Counter addCalls = Metrics.counter(METRICS_NAMESPACE, "ordered_list_add_calls");
-    private final Counter readRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_read_range_calls");
-    private final Counter clearRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_clear_range_calls");
-    private final Counter entriesRead =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_entries_read");
-    private final Counter timerFirings = Metrics.counter(METRICS_NAMESPACE, "timer_firings");
-    private final Counter correctnessViolations =
-        Metrics.counter(METRICS_NAMESPACE, "correctness_violations");
-    private final LatencyRecorder readLatency = new LatencyRecorder("ordered_list_read");
-
     SlidingWindowJoinDoFn(long jitterMs, long lookbackMs, long retentionMs, long gcIntervalMs) {
-      this.jitterMs = Math.max(1L, jitterMs);
-      this.lookbackMs = Math.max(100L, lookbackMs);
-      this.retentionMs = Math.max(this.lookbackMs + this.jitterMs, retentionMs);
-      this.gcIntervalMs = Math.max(500L, gcIntervalMs);
+      checkArgument(lookbackMs >= 1L, "lookbackMs must be >= 1, got %s", lookbackMs);
+      checkArgument(
+          retentionMs >= lookbackMs,
+          "retentionMs (%s) must be >= lookbackMs (%s)",
+          retentionMs,
+          lookbackMs);
+      checkArgument(gcIntervalMs >= 10L, "gcIntervalMs must be >= 10, got %s", gcIntervalMs);
+      this.jitterMs = jitterMs;
+      this.lookbackMs = lookbackMs;
+      this.retentionMs = retentionMs;
+      this.gcIntervalMs = gcIntervalMs;
     }
 
     @ProcessElement
@@ -607,7 +702,7 @@ public class OrderedListStateBenchmark {
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState,
         @TimerId("gcTimer") Timer gcTimer,
         OutputReceiver<KV<Integer, Long>> out) {
-      elementsProcessed.inc();
+      metrics.elementsProcessed.inc();
       long seq = extractSeq(kv.getValue());
       long backJitter = Long.remainderUnsigned(mix64(seq ^ 0xabcdef01L), jitterMs);
       Instant eventTs = elementTs.minus(Duration.millis(backJitter));
@@ -616,44 +711,22 @@ public class OrderedListStateBenchmark {
       Instant rangeLimit = eventTs.plus(Duration.millis(1L));
 
       long t0 = System.nanoTime();
-      Iterable<TimestampedValue<byte[]>> matches = history.readRange(rangeStart, rangeLimit);
-      long matchedCount = 0L;
-      long checksumXor = seq;
-      Instant prevTs = null;
-      for (TimestampedValue<byte[]> tv : matches) {
-        Instant ts = tv.getTimestamp();
-        if ((prevTs != null && ts.isBefore(prevTs))
-            || ts.isBefore(rangeStart)
-            || !ts.isBefore(rangeLimit)
-            || !verifyPayload(tv.getValue())) {
-          correctnessViolations.inc();
-        }
-        prevTs = ts;
-        checksumXor ^= extractSeq(tv.getValue());
-        matchedCount++;
-      }
-      readLatency.recordNanos(System.nanoTime() - t0);
-      readRangeCalls.inc();
-      entriesRead.inc(matchedCount);
+      ScanResult scanned =
+          scanAndVerify(
+              history.readRange(rangeStart, rangeLimit),
+              rangeStart,
+              rangeLimit,
+              metrics.correctnessViolations);
+      metrics.readLatency.recordNanos(System.nanoTime() - t0);
+      metrics.readRangeCalls.inc();
+      metrics.entriesRead.inc(scanned.count);
 
       history.add(TimestampedValue.of(kv.getValue(), eventTs));
-      addCalls.inc();
+      metrics.addCalls.inc();
+      recordTimestampBoundsAndScheduleGc(
+          eventTs, gcIntervalMs, minTrackedTsState, maxSeenEventTsState, gcScheduledState, gcTimer);
 
-      Instant minTs = minTrackedTsState.read();
-      if (minTs == null || eventTs.isBefore(minTs)) {
-        minTrackedTsState.write(eventTs);
-      }
-      Instant maxTs = maxSeenEventTsState.read();
-      if (maxTs == null || eventTs.isAfter(maxTs)) {
-        maxSeenEventTsState.write(eventTs);
-      }
-
-      if (!Boolean.TRUE.equals(gcScheduledState.read())) {
-        gcScheduledState.write(Boolean.TRUE);
-        gcTimer.offset(Duration.millis(gcIntervalMs)).setRelative();
-      }
-
-      out.output(KV.of(kv.getKey(), matchedCount ^ checksumXor));
+      out.output(KV.of(kv.getKey(), scanned.count ^ seq ^ scanned.checksumXor));
     }
 
     @OnTimer("gcTimer")
@@ -662,33 +735,23 @@ public class OrderedListStateBenchmark {
         @StateId("minTrackedTs") ValueState<Instant> minTrackedTsState,
         @StateId("maxSeenEventTs") ValueState<Instant> maxSeenEventTsState,
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState) {
-      timerFirings.inc();
-      Instant maxTs = maxSeenEventTsState.read();
-      Instant minTs = minTrackedTsState.read();
-      if (maxTs != null && minTs != null) {
-        Instant cutoff = maxTs.minus(Duration.millis(retentionMs));
-        if (minTs.isBefore(cutoff)) {
-          history.clearRange(minTs, cutoff);
-          clearRangeCalls.inc();
-          minTrackedTsState.write(cutoff);
-        }
-      }
-      gcScheduledState.clear();
+      pruneExpiredHistory(
+          retentionMs, history, minTrackedTsState, maxSeenEventTsState, gcScheduledState, metrics);
     }
   }
 
   /**
    * Workload 3: Prefetches and reads two disjoint historical windows per event ({@code
-   * readRangeLater} + {@code readRange}) to exercise caching and multi-range batching.
+   * readRangeLater} + {@code readRange}) to exercise cross-work-item multi-window caching.
    */
-  private static final class TemporalAsOfLookupDoFn
-      extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
+  static final class TemporalAsOfLookupDoFn extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
     private final long jitterMs;
     private final long nearLookbackMs;
     private final long farLookbackMs;
     private final long farWindowWidthMs;
     private final long retentionMs;
     private final long gcIntervalMs;
+    private final BenchmarkMetrics metrics = new BenchmarkMetrics();
 
     @StateId("history")
     private final StateSpec<OrderedListState<byte[]>> historySpec =
@@ -709,20 +772,6 @@ public class OrderedListStateBenchmark {
     @TimerId("gcTimer")
     private final TimerSpec gcTimerSpec = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
 
-    private final Counter elementsProcessed =
-        Metrics.counter(METRICS_NAMESPACE, "elements_processed");
-    private final Counter addCalls = Metrics.counter(METRICS_NAMESPACE, "ordered_list_add_calls");
-    private final Counter readRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_read_range_calls");
-    private final Counter clearRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_clear_range_calls");
-    private final Counter entriesRead =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_entries_read");
-    private final Counter timerFirings = Metrics.counter(METRICS_NAMESPACE, "timer_firings");
-    private final Counter correctnessViolations =
-        Metrics.counter(METRICS_NAMESPACE, "correctness_violations");
-    private final LatencyRecorder readLatency = new LatencyRecorder("ordered_list_read");
-
     TemporalAsOfLookupDoFn(
         long jitterMs,
         long nearLookbackMs,
@@ -730,12 +779,26 @@ public class OrderedListStateBenchmark {
         long farWindowWidthMs,
         long retentionMs,
         long gcIntervalMs) {
-      this.jitterMs = Math.max(1L, jitterMs);
-      this.nearLookbackMs = Math.max(100L, nearLookbackMs);
-      this.farLookbackMs = Math.max(this.nearLookbackMs + 1_000L, farLookbackMs);
-      this.farWindowWidthMs = Math.max(100L, farWindowWidthMs);
-      this.retentionMs = Math.max(this.farLookbackMs + this.jitterMs, retentionMs);
-      this.gcIntervalMs = Math.max(500L, gcIntervalMs);
+      checkArgument(nearLookbackMs >= 1L, "lookbackMs must be >= 1, got %s", nearLookbackMs);
+      checkArgument(
+          farLookbackMs > nearLookbackMs,
+          "farLookbackMs (%s) must be > lookbackMs (%s)",
+          farLookbackMs,
+          nearLookbackMs);
+      checkArgument(
+          farWindowWidthMs >= 1L, "farWindowWidthMs must be >= 1, got %s", farWindowWidthMs);
+      checkArgument(
+          retentionMs >= farLookbackMs,
+          "retentionMs (%s) must be >= farLookbackMs (%s)",
+          retentionMs,
+          farLookbackMs);
+      checkArgument(gcIntervalMs >= 10L, "gcIntervalMs must be >= 10, got %s", gcIntervalMs);
+      this.jitterMs = jitterMs;
+      this.nearLookbackMs = nearLookbackMs;
+      this.farLookbackMs = farLookbackMs;
+      this.farWindowWidthMs = farWindowWidthMs;
+      this.retentionMs = retentionMs;
+      this.gcIntervalMs = gcIntervalMs;
     }
 
     @ProcessElement
@@ -748,7 +811,7 @@ public class OrderedListStateBenchmark {
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState,
         @TimerId("gcTimer") Timer gcTimer,
         OutputReceiver<KV<Integer, Long>> out) {
-      elementsProcessed.inc();
+      metrics.elementsProcessed.inc();
       long seq = extractSeq(kv.getValue());
       long backJitter = Long.remainderUnsigned(mix64(seq ^ 0x77771111L), jitterMs);
       Instant eventTs = elementTs.minus(Duration.millis(backJitter));
@@ -758,52 +821,39 @@ public class OrderedListStateBenchmark {
       Instant nearStart = eventTs.minus(Duration.millis(nearLookbackMs));
       Instant nearLimit = eventTs.plus(Duration.millis(1L));
 
-      long t0 = System.nanoTime();
       history.readRangeLater(farStart, farLimit);
       history.readRangeLater(nearStart, nearLimit);
-      long matchedCount = 0L;
-      long checksumXor = seq;
-      matchedCount += scanAndVerify(history.readRange(farStart, farLimit), farStart, farLimit);
-      matchedCount += scanAndVerify(history.readRange(nearStart, nearLimit), nearStart, nearLimit);
-      readLatency.recordNanos(System.nanoTime() - t0);
-      readRangeCalls.inc(2L);
-      entriesRead.inc(matchedCount);
+
+      long t0 = System.nanoTime();
+      ScanResult farScan =
+          scanAndVerify(
+              history.readRange(farStart, farLimit),
+              farStart,
+              farLimit,
+              metrics.correctnessViolations);
+      long t1 = System.nanoTime();
+      ScanResult nearScan =
+          scanAndVerify(
+              history.readRange(nearStart, nearLimit),
+              nearStart,
+              nearLimit,
+              metrics.correctnessViolations);
+      long t2 = System.nanoTime();
+
+      metrics.readLatency.recordNanos(t1 - t0);
+      metrics.readLatency.recordNanos(t2 - t1);
+      metrics.readRangeCalls.inc(2L);
+      metrics.entriesRead.inc(farScan.count + nearScan.count);
 
       history.add(TimestampedValue.of(kv.getValue(), eventTs));
-      addCalls.inc();
+      metrics.addCalls.inc();
+      recordTimestampBoundsAndScheduleGc(
+          eventTs, gcIntervalMs, minTrackedTsState, maxSeenEventTsState, gcScheduledState, gcTimer);
 
-      Instant minTs = minTrackedTsState.read();
-      if (minTs == null || eventTs.isBefore(minTs)) {
-        minTrackedTsState.write(eventTs);
-      }
-      Instant maxTs = maxSeenEventTsState.read();
-      if (maxTs == null || eventTs.isAfter(maxTs)) {
-        maxSeenEventTsState.write(eventTs);
-      }
-      if (!Boolean.TRUE.equals(gcScheduledState.read())) {
-        gcScheduledState.write(Boolean.TRUE);
-        gcTimer.offset(Duration.millis(gcIntervalMs)).setRelative();
-      }
-
-      out.output(KV.of(kv.getKey(), matchedCount ^ checksumXor));
-    }
-
-    private long scanAndVerify(
-        Iterable<TimestampedValue<byte[]>> entries, Instant start, Instant limit) {
-      long count = 0L;
-      Instant prevTs = null;
-      for (TimestampedValue<byte[]> tv : entries) {
-        Instant ts = tv.getTimestamp();
-        if ((prevTs != null && ts.isBefore(prevTs))
-            || ts.isBefore(start)
-            || !ts.isBefore(limit)
-            || !verifyPayload(tv.getValue())) {
-          correctnessViolations.inc();
-        }
-        prevTs = ts;
-        count++;
-      }
-      return count;
+      out.output(
+          KV.of(
+              kv.getKey(),
+              (farScan.count + nearScan.count) ^ seq ^ farScan.checksumXor ^ nearScan.checksumXor));
     }
 
     @OnTimer("gcTimer")
@@ -812,18 +862,8 @@ public class OrderedListStateBenchmark {
         @StateId("minTrackedTs") ValueState<Instant> minTrackedTsState,
         @StateId("maxSeenEventTs") ValueState<Instant> maxSeenEventTsState,
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState) {
-      timerFirings.inc();
-      Instant maxTs = maxSeenEventTsState.read();
-      Instant minTs = minTrackedTsState.read();
-      if (maxTs != null && minTs != null) {
-        Instant cutoff = maxTs.minus(Duration.millis(retentionMs));
-        if (minTs.isBefore(cutoff)) {
-          history.clearRange(minTs, cutoff);
-          clearRangeCalls.inc();
-          minTrackedTsState.write(cutoff);
-        }
-      }
-      gcScheduledState.clear();
+      pruneExpiredHistory(
+          retentionMs, history, minTrackedTsState, maxSeenEventTsState, gcScheduledState, metrics);
     }
   }
 
@@ -832,8 +872,7 @@ public class OrderedListStateBenchmark {
    * hot-tail reads and occasional cold historical probes, stressing direction-aware edge trimming
    * and bounded memory behavior.
    */
-  private static final class LargeStateEdgeTrimDoFn
-      extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
+  static final class LargeStateEdgeTrimDoFn extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
     private final long jitterMs;
     private final long hotLookbackMs;
     private final long coldLookbackMs;
@@ -841,6 +880,10 @@ public class OrderedListStateBenchmark {
     private final long retentionMs;
     private final long gcIntervalMs;
     private final int coldReadPercent;
+    private final BenchmarkMetrics metrics = new BenchmarkMetrics();
+    private final Counter hotReadCalls = Metrics.counter(METRICS_NAMESPACE, "hot_tail_read_calls");
+    private final Counter coldReadCalls =
+        Metrics.counter(METRICS_NAMESPACE, "cold_history_read_calls");
 
     @StateId("largeHistory")
     private final StateSpec<OrderedListState<byte[]>> largeHistorySpec =
@@ -861,23 +904,6 @@ public class OrderedListStateBenchmark {
     @TimerId("gcTimer")
     private final TimerSpec gcTimerSpec = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
 
-    private final Counter elementsProcessed =
-        Metrics.counter(METRICS_NAMESPACE, "elements_processed");
-    private final Counter addCalls = Metrics.counter(METRICS_NAMESPACE, "ordered_list_add_calls");
-    private final Counter readRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_read_range_calls");
-    private final Counter hotReadCalls = Metrics.counter(METRICS_NAMESPACE, "hot_tail_read_calls");
-    private final Counter coldReadCalls =
-        Metrics.counter(METRICS_NAMESPACE, "cold_history_read_calls");
-    private final Counter clearRangeCalls =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_clear_range_calls");
-    private final Counter entriesRead =
-        Metrics.counter(METRICS_NAMESPACE, "ordered_list_entries_read");
-    private final Counter timerFirings = Metrics.counter(METRICS_NAMESPACE, "timer_firings");
-    private final Counter correctnessViolations =
-        Metrics.counter(METRICS_NAMESPACE, "correctness_violations");
-    private final LatencyRecorder readLatency = new LatencyRecorder("ordered_list_read");
-
     LargeStateEdgeTrimDoFn(
         long jitterMs,
         long hotLookbackMs,
@@ -886,13 +912,31 @@ public class OrderedListStateBenchmark {
         long retentionMs,
         long gcIntervalMs,
         int coldReadPercent) {
-      this.jitterMs = Math.max(1L, jitterMs);
-      this.hotLookbackMs = Math.max(100L, hotLookbackMs);
-      this.coldLookbackMs = Math.max(this.hotLookbackMs + 1_000L, coldLookbackMs);
-      this.coldWindowWidthMs = Math.max(100L, coldWindowWidthMs);
-      this.retentionMs = Math.max(this.coldLookbackMs + this.jitterMs, retentionMs);
-      this.gcIntervalMs = Math.max(500L, gcIntervalMs);
-      this.coldReadPercent = Math.max(0, Math.min(100, coldReadPercent));
+      checkArgument(hotLookbackMs >= 1L, "lookbackMs must be >= 1, got %s", hotLookbackMs);
+      checkArgument(
+          coldLookbackMs > hotLookbackMs,
+          "farLookbackMs (%s) must be > lookbackMs (%s)",
+          coldLookbackMs,
+          hotLookbackMs);
+      checkArgument(
+          coldWindowWidthMs >= 1L, "farWindowWidthMs must be >= 1, got %s", coldWindowWidthMs);
+      checkArgument(
+          retentionMs >= coldLookbackMs,
+          "retentionMs (%s) must be >= farLookbackMs (%s)",
+          retentionMs,
+          coldLookbackMs);
+      checkArgument(gcIntervalMs >= 10L, "gcIntervalMs must be >= 10, got %s", gcIntervalMs);
+      checkArgument(
+          coldReadPercent >= 0 && coldReadPercent <= 100,
+          "coldReadPercent must be in [0, 100], got %s",
+          coldReadPercent);
+      this.jitterMs = jitterMs;
+      this.hotLookbackMs = hotLookbackMs;
+      this.coldLookbackMs = coldLookbackMs;
+      this.coldWindowWidthMs = coldWindowWidthMs;
+      this.retentionMs = retentionMs;
+      this.gcIntervalMs = gcIntervalMs;
+      this.coldReadPercent = coldReadPercent;
     }
 
     @ProcessElement
@@ -905,7 +949,7 @@ public class OrderedListStateBenchmark {
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState,
         @TimerId("gcTimer") Timer gcTimer,
         OutputReceiver<KV<Integer, Long>> out) {
-      elementsProcessed.inc();
+      metrics.elementsProcessed.inc();
       long seq = extractSeq(kv.getValue());
       long backJitter = Long.remainderUnsigned(mix64(seq ^ 0x33339999L), jitterMs);
       Instant eventTs = elementTs.minus(Duration.millis(backJitter));
@@ -925,43 +969,19 @@ public class OrderedListStateBenchmark {
       }
 
       long t0 = System.nanoTime();
-      Iterable<TimestampedValue<byte[]>> matches = largeHistory.readRange(start, limit);
-      long matchedCount = 0L;
-      long checksumXor = seq;
-      Instant prevTs = null;
-      for (TimestampedValue<byte[]> tv : matches) {
-        Instant ts = tv.getTimestamp();
-        if ((prevTs != null && ts.isBefore(prevTs))
-            || ts.isBefore(start)
-            || !ts.isBefore(limit)
-            || !verifyPayload(tv.getValue())) {
-          correctnessViolations.inc();
-        }
-        prevTs = ts;
-        checksumXor ^= extractSeq(tv.getValue());
-        matchedCount++;
-      }
-      readLatency.recordNanos(System.nanoTime() - t0);
-      readRangeCalls.inc();
-      entriesRead.inc(matchedCount);
+      ScanResult scanned =
+          scanAndVerify(
+              largeHistory.readRange(start, limit), start, limit, metrics.correctnessViolations);
+      metrics.readLatency.recordNanos(System.nanoTime() - t0);
+      metrics.readRangeCalls.inc();
+      metrics.entriesRead.inc(scanned.count);
 
       largeHistory.add(TimestampedValue.of(kv.getValue(), eventTs));
-      addCalls.inc();
+      metrics.addCalls.inc();
+      recordTimestampBoundsAndScheduleGc(
+          eventTs, gcIntervalMs, minTrackedTsState, maxSeenEventTsState, gcScheduledState, gcTimer);
 
-      Instant minTs = minTrackedTsState.read();
-      if (minTs == null || eventTs.isBefore(minTs)) {
-        minTrackedTsState.write(eventTs);
-      }
-      Instant maxTs = maxSeenEventTsState.read();
-      if (maxTs == null || eventTs.isAfter(maxTs)) {
-        maxSeenEventTsState.write(eventTs);
-      }
-      if (!Boolean.TRUE.equals(gcScheduledState.read())) {
-        gcScheduledState.write(Boolean.TRUE);
-        gcTimer.offset(Duration.millis(gcIntervalMs)).setRelative();
-      }
-
-      out.output(KV.of(kv.getKey(), matchedCount ^ checksumXor));
+      out.output(KV.of(kv.getKey(), scanned.count ^ seq ^ scanned.checksumXor));
     }
 
     @OnTimer("gcTimer")
@@ -970,18 +990,188 @@ public class OrderedListStateBenchmark {
         @StateId("minTrackedTs") ValueState<Instant> minTrackedTsState,
         @StateId("maxSeenEventTs") ValueState<Instant> maxSeenEventTsState,
         @StateId("gcScheduled") ValueState<Boolean> gcScheduledState) {
-      timerFirings.inc();
-      Instant maxTs = maxSeenEventTsState.read();
-      Instant minTs = minTrackedTsState.read();
-      if (maxTs != null && minTs != null) {
-        Instant cutoff = maxTs.minus(Duration.millis(retentionMs));
-        if (minTs.isBefore(cutoff)) {
-          largeHistory.clearRange(minTs, cutoff);
-          clearRangeCalls.inc();
-          minTrackedTsState.write(cutoff);
+      pruneExpiredHistory(
+          retentionMs,
+          largeHistory,
+          minTrackedTsState,
+          maxSeenEventTsState,
+          gcScheduledState,
+          metrics);
+    }
+  }
+
+  /**
+   * Workload 5: Exercises live multi-range {@code TagSortedListFetchRequest.fetch_ranges} (>1
+   * range) on Dataflow Streaming Engine by accumulating >4 MB per key (so left-edge trimming drops
+   * older history), populating a >64 KB cached middle island via a cold subrange read, and then
+   * issuing a wider enclosing {@code readRange} spanning both uncached gaps around that island.
+   */
+  static final class MultiRangeCacheGapDoFn extends DoFn<KV<Integer, byte[]>, KV<Integer, Long>> {
+    private final long jitterMs;
+    private final long islandLookbackMs;
+    private final long islandWidthMs;
+    private final long retentionMs;
+    private final long gcIntervalMs;
+    private final BenchmarkMetrics metrics = new BenchmarkMetrics();
+    private final Counter wideMultiRangeReads =
+        Metrics.counter(METRICS_NAMESPACE, "wide_multi_range_reads");
+    private final Counter leftGapEntries =
+        Metrics.counter(METRICS_NAMESPACE, "multi_range_left_gap_entries");
+    private final Counter rightGapEntries =
+        Metrics.counter(METRICS_NAMESPACE, "multi_range_right_gap_entries");
+
+    @StateId("history")
+    private final StateSpec<OrderedListState<byte[]>> historySpec =
+        StateSpecs.orderedList(ByteArrayCoder.of());
+
+    @StateId("minTrackedTs")
+    private final StateSpec<ValueState<Instant>> minTrackedTsSpec =
+        StateSpecs.value(InstantCoder.of());
+
+    @StateId("maxSeenEventTs")
+    private final StateSpec<ValueState<Instant>> maxSeenEventTsSpec =
+        StateSpecs.value(InstantCoder.of());
+
+    @StateId("gcScheduled")
+    private final StateSpec<ValueState<Boolean>> gcScheduledSpec =
+        StateSpecs.value(BooleanCoder.of());
+
+    @StateId("probeSlot")
+    private final StateSpec<ValueState<Integer>> probeSlotSpec = StateSpecs.value(VarIntCoder.of());
+
+    @TimerId("gcTimer")
+    private final TimerSpec gcTimerSpec = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
+
+    MultiRangeCacheGapDoFn(
+        long jitterMs,
+        long islandLookbackMs,
+        long islandWidthMs,
+        long retentionMs,
+        long gcIntervalMs) {
+      checkArgument(islandWidthMs >= 1L, "farWindowWidthMs must be >= 1, got %s", islandWidthMs);
+      checkArgument(
+          islandLookbackMs > islandWidthMs,
+          "farLookbackMs (%s) must be > farWindowWidthMs (%s)",
+          islandLookbackMs,
+          islandWidthMs);
+      checkArgument(
+          retentionMs >= islandLookbackMs + islandWidthMs,
+          "retentionMs (%s) must be >= farLookbackMs + farWindowWidthMs",
+          retentionMs);
+      checkArgument(gcIntervalMs >= 10L, "gcIntervalMs must be >= 10, got %s", gcIntervalMs);
+      this.jitterMs = jitterMs;
+      this.islandLookbackMs = islandLookbackMs;
+      this.islandWidthMs = islandWidthMs;
+      this.retentionMs = retentionMs;
+      this.gcIntervalMs = gcIntervalMs;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<Integer, byte[]> kv,
+        @Timestamp Instant elementTs,
+        @StateId("history") OrderedListState<byte[]> history,
+        @StateId("minTrackedTs") ValueState<Instant> minTrackedTsState,
+        @StateId("maxSeenEventTs") ValueState<Instant> maxSeenEventTsState,
+        @StateId("gcScheduled") ValueState<Boolean> gcScheduledState,
+        @StateId("probeSlot") ValueState<Integer> probeSlotState,
+        @TimerId("gcTimer") Timer gcTimer,
+        OutputReceiver<KV<Integer, Long>> out) {
+      metrics.elementsProcessed.inc();
+      long seq = extractSeq(kv.getValue());
+      long backJitter = Long.remainderUnsigned(mix64(seq ^ 0x5555AAAAAL), jitterMs);
+      Instant eventTs = elementTs.minus(Duration.millis(backJitter));
+
+      // Periodically rotate across 3 disjoint historical lookback slots (L, 2L/3, L/3) whose
+      // combined footprint exceeds the 4 MB per-key cache cap, so each probe starts cold:
+      // (1) warm a >64 KB cached historical middle island [t - slotLookback, t - slotLookback + W),
+      // (2) immediately issue an enclosing read [islandStart - W/2, islandLimit + W/2) creating
+      // two flanking uncached gaps around the cached island — guaranteeing a 2-range Windmill RPC.
+      long phase = Long.remainderUnsigned(mix64(seq ^ 0x99991111L), 20L);
+      long matchedCount = 0L;
+      long checksumXor = seq;
+      if (phase == 0L) {
+        Integer prevSlot = probeSlotState.read();
+        int slot = prevSlot != null ? prevSlot : 0;
+        probeSlotState.write((slot + 1) % 3);
+        long slotLookbackMs = Math.max(islandWidthMs + 1L, (islandLookbackMs * (3L - slot)) / 3L);
+
+        Instant islandStart = eventTs.minus(Duration.millis(slotLookbackMs));
+        Instant islandLimit = islandStart.plus(Duration.millis(islandWidthMs));
+        long marginMs = Math.max(1L, islandWidthMs / 2L);
+        Instant wideStart = islandStart.minus(Duration.millis(marginMs));
+        Instant wideLimit = islandLimit.plus(Duration.millis(marginMs));
+
+        long t0 = System.nanoTime();
+        ScanResult islandScan =
+            scanAndVerify(
+                history.readRange(islandStart, islandLimit),
+                islandStart,
+                islandLimit,
+                metrics.correctnessViolations);
+        long t1 = System.nanoTime();
+        Iterable<TimestampedValue<byte[]>> wideEntries = history.readRange(wideStart, wideLimit);
+        long leftGapCount = 0L;
+        long rightGapCount = 0L;
+        long middleCount = 0L;
+        long middleChecksumXor = 0L;
+        long wideCount = 0L;
+        long wideChecksumXor = 0L;
+        @Nullable Instant prevTs = null;
+        for (TimestampedValue<byte[]> tv : wideEntries) {
+          Instant ts = tv.getTimestamp();
+          byte[] value = tv.getValue();
+          if ((prevTs != null && ts.isBefore(prevTs))
+              || ts.isBefore(wideStart)
+              || !ts.isBefore(wideLimit)
+              || !verifyPayload(value)) {
+            metrics.correctnessViolations.inc();
+          }
+          prevTs = ts;
+          long entrySeq = (value != null && value.length >= 8) ? extractSeq(value) : 0L;
+          wideChecksumXor ^= entrySeq;
+          if (ts.isBefore(islandStart)) {
+            leftGapCount++;
+          } else if (!ts.isBefore(islandLimit)) {
+            rightGapCount++;
+          } else {
+            middleCount++;
+            middleChecksumXor ^= entrySeq;
+          }
+          wideCount++;
         }
+        long t2 = System.nanoTime();
+        if (middleCount != islandScan.count || middleChecksumXor != islandScan.checksumXor) {
+          metrics.correctnessViolations.inc();
+        }
+
+        metrics.readLatency.recordNanos(t1 - t0);
+        metrics.readLatency.recordNanos(t2 - t1);
+        metrics.readRangeCalls.inc(2L);
+        wideMultiRangeReads.inc();
+        leftGapEntries.inc(leftGapCount);
+        rightGapEntries.inc(rightGapCount);
+        metrics.entriesRead.inc(islandScan.count + wideCount);
+        matchedCount = islandScan.count + wideCount;
+        checksumXor ^= islandScan.checksumXor ^ wideChecksumXor;
       }
-      gcScheduledState.clear();
+
+      history.add(TimestampedValue.of(kv.getValue(), eventTs));
+      metrics.addCalls.inc();
+      recordTimestampBoundsAndScheduleGc(
+          eventTs, gcIntervalMs, minTrackedTsState, maxSeenEventTsState, gcScheduledState, gcTimer);
+
+      out.output(KV.of(kv.getKey(), matchedCount ^ checksumXor));
+    }
+
+    @OnTimer("gcTimer")
+    public void onGcTimer(
+        @StateId("history") OrderedListState<byte[]> history,
+        @StateId("minTrackedTs") ValueState<Instant> minTrackedTsState,
+        @StateId("maxSeenEventTs") ValueState<Instant> maxSeenEventTsState,
+        @StateId("gcScheduled") ValueState<Boolean> gcScheduledState) {
+      pruneExpiredHistory(
+          retentionMs, history, minTrackedTsState, maxSeenEventTsState, gcScheduledState, metrics);
     }
   }
 

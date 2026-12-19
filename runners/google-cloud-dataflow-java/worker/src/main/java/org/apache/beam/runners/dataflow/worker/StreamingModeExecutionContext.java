@@ -605,6 +605,9 @@ public class StreamingModeExecutionContext
 
   /** Invalidate the state and reader caches for this computation and key. */
   public void invalidateCache() {
+    for (StepContext stepContext : getAllStepContexts()) {
+      stepContext.cleanupStateAfterAbort();
+    }
     if (budgetHandle != null) {
       for (Work w : budgetHandle.getWorkBatch()) {
         WindmillComputationKey compKey =
@@ -1291,6 +1294,12 @@ public class StreamingModeExecutionContext
      * the key's execution context has finished, it will fail fast with a clear error rather than
      * silently corrupting state.
      */
+    private void cleanupStateAfterAbort() {
+      if (stateInternals != null) {
+        stateInternals.cleanupAfterAbort();
+      }
+    }
+
     private void poisonStateAndTimerInternals() {
       if (stateInternals != null) {
         stateInternals.poison();

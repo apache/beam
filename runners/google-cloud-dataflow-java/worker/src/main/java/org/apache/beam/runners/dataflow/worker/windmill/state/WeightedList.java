@@ -21,15 +21,20 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ForwardingList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import org.apache.beam.sdk.util.Weighted;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
+/**
+ * Append-only {@link List} implementing {@link Weighted}, with optional per-element encoded byte
+ * weights for bounded partial caching in {@link OrderedListCache}.
+ */
 @VisibleForTesting
 public class WeightedList<T> extends ForwardingList<T> implements Weighted {
   private final List<T> delegate;
   long weight;
-  private long @Nullable [] elementWeights;
+  private int @Nullable [] elementWeights;
   private int elementWeightCount;
 
   WeightedList(List<T> delegate) {
@@ -40,9 +45,13 @@ public class WeightedList<T> extends ForwardingList<T> implements Weighted {
   private WeightedList(List<T> delegate, int initialCapacity) {
     this.delegate = delegate;
     this.weight = 0;
-    this.elementWeights = new long[Math.max(initialCapacity, 4)];
+    this.elementWeights = new int[Math.max(initialCapacity, 4)];
   }
 
+  /**
+   * Creates a {@link WeightedList} that records per-element weights alongside aggregate weight.
+   * Only used for cacheable single-page ordered-list responses.
+   */
   static <T> WeightedList<T> withElementWeights(int initialCapacity) {
     return new WeightedList<>(new ArrayList<>(initialCapacity), initialCapacity);
   }
@@ -54,7 +63,52 @@ public class WeightedList<T> extends ForwardingList<T> implements Weighted {
 
   @Override
   public boolean add(T elem) {
-    throw new UnsupportedOperationException("Must use AddWeighted()");
+    throw new UnsupportedOperationException("Must use addWeighted()");
+  }
+
+  @Override
+  public void add(int index, T element) {
+    throw new UnsupportedOperationException("Must use addWeighted()");
+  }
+
+  @Override
+  public boolean addAll(Collection<? extends T> collection) {
+    throw new UnsupportedOperationException("Must use addWeighted()");
+  }
+
+  @Override
+  public boolean addAll(int index, Collection<? extends T> elements) {
+    throw new UnsupportedOperationException("Must use addWeighted()");
+  }
+
+  @Override
+  public T set(int index, T element) {
+    throw new UnsupportedOperationException("WeightedList is append-only");
+  }
+
+  @Override
+  public T remove(int index) {
+    throw new UnsupportedOperationException("WeightedList is append-only");
+  }
+
+  @Override
+  public boolean remove(Object object) {
+    throw new UnsupportedOperationException("WeightedList is append-only");
+  }
+
+  @Override
+  public boolean removeAll(Collection<?> collection) {
+    throw new UnsupportedOperationException("WeightedList is append-only");
+  }
+
+  @Override
+  public boolean retainAll(Collection<?> collection) {
+    throw new UnsupportedOperationException("WeightedList is append-only");
+  }
+
+  @Override
+  public void clear() {
+    throw new UnsupportedOperationException("WeightedList is append-only");
   }
 
   @Override
@@ -62,15 +116,23 @@ public class WeightedList<T> extends ForwardingList<T> implements Weighted {
     return weight;
   }
 
-  public boolean hasElementWeights() {
+  /** Returns {@code true} if per-element weights were tracked for every element in this list. */
+  boolean hasElementWeights() {
     return elementWeights != null && elementWeightCount == delegate.size();
   }
 
-  public long getElementWeight(int index) {
+  /** Returns the recorded byte weight for the element at {@code index}. */
+  long getElementWeight(int index) {
     if (elementWeights == null || index < 0 || index >= elementWeightCount) {
       throw new IndexOutOfBoundsException("No per-element weight at index " + index);
     }
     return elementWeights[index];
+  }
+
+  /** Releases the per-element weight array after caching consumes it. */
+  void clearElementWeights() {
+    this.elementWeights = null;
+    this.elementWeightCount = 0;
   }
 
   public void addWeighted(T elem, long weight) {
@@ -80,7 +142,8 @@ public class WeightedList<T> extends ForwardingList<T> implements Weighted {
       if (elementWeightCount == elementWeights.length) {
         elementWeights = Arrays.copyOf(elementWeights, Math.max(4, elementWeights.length * 2));
       }
-      elementWeights[elementWeightCount++] = weight;
+      elementWeights[elementWeightCount++] =
+          weight > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0L, weight);
     }
   }
 }

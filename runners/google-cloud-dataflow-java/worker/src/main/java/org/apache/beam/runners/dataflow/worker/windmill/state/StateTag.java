@@ -61,7 +61,10 @@ public abstract class StateTag<RequestPositionT> {
   @Nullable
   public abstract RequestPositionT getRequestPosition();
 
-  /** For {@link Kind#ORDERED_LIST} kinds: the sorted disjoint ranges to fetch. */
+  /**
+   * For {@link Kind#ORDERED_LIST} kinds: canonical sorted, non-empty, disjoint half-open {@code
+   * [start, limit)} Windmill microsecond ranges to fetch.
+   */
   @Nullable
   abstract ImmutableList<Range<Long>> getSortedListRanges();
 
@@ -77,6 +80,11 @@ public abstract class StateTag<RequestPositionT> {
   abstract Boolean getOmitValues();
 
   public abstract Builder<RequestPositionT> toBuilder();
+
+  /** Returns a copy of this tag preserving all optional fields with an updated request position. */
+  StateTag<RequestPositionT> withRequestPosition(@Nullable RequestPositionT requestPosition) {
+    return toBuilder().setRequestPosition(requestPosition).build();
+  }
 
   public enum Kind {
     VALUE,
