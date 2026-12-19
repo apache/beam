@@ -23,6 +23,7 @@
 import glob
 import logging
 import os
+import pathlib
 import shutil
 import tempfile
 import unittest
@@ -141,6 +142,40 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
 
     # Check that any temp files are deleted.
     self.assertCountEqual([shard1, shard2], glob.glob(temp_path + '*'))
+
+  def test_file_sink_writing_with_pathlike(self):
+    temp_path = os.path.join(self._new_tempdir(), 'FileBasedSink')
+    sink = MyFileBasedSink(
+        pathlib.Path(temp_path),
+        file_name_suffix=pathlib.Path('.output'),
+        coder=coders.ToBytesCoder())
+    self.assertEqual(sink.file_path_prefix.get(), temp_path)
+    self.assertEqual(sink.file_name_suffix.get(), '.output')
+
+    init_token, writer_results = self._common_init(sink)
+    pre_finalize_results = sink.pre_finalize(init_token, writer_results)
+    finalize_res = list(
+        sink.finalize_write(init_token, writer_results, pre_finalize_results))
+
+    shard1 = temp_path + '-00000-of-00002.output'
+    shard2 = temp_path + '-00001-of-00002.output'
+    self.assertEqual(finalize_res, [shard1, shard2])
+    self.assertEqual(pathlib.Path(shard1).read_text(), '[start][a][b][end]')
+    self.assertEqual(pathlib.Path(shard2).read_text(), '[start][x][y][z][end]')
+
+  def test_file_sink_invalid_path_type(self):
+    with self.assertRaises(TypeError):
+      MyFileBasedSink(123, coder=coders.ToBytesCoder())
+    with self.assertRaises(TypeError):
+      MyFileBasedSink(
+          'prefix', file_name_suffix=123, coder=coders.ToBytesCoder())
+
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'prefix'
+
+    with self.assertRaises(TypeError):
+      MyFileBasedSink(BytesPath(), coder=coders.ToBytesCoder())
 
   def test_final_name_of_window_outside_datetime_range(self):
     # FixedWindows(60) assigns this window to elements that have the timestamp

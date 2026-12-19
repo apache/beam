@@ -338,7 +338,8 @@ class ReadFromParquet(PTransform):
         top_level_columns = set(c.split('.')[0] for c in columns)
         filter_schema = lambda schema: schema_pb2.Schema(
             fields=[f for f in schema.fields if f.name in top_level_columns])
-      path = FileSystems.match([file_pattern], [1])[0].metadata_list[0].path
+      path = FileSystems.match([self._source._pattern.get()],
+                               [1])[0].metadata_list[0].path
       with FileSystems.open(path) as fin:
         self._schema = filter_schema(
             arrow_type_compatibility.beam_schema_from_arrow_schema(
