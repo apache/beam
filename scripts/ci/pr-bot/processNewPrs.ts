@@ -29,14 +29,46 @@ const {
   REVIEWERS_ACTION,
   AWAITING_TRIAGE_LABEL,
   NO_MATCHING_LABEL,
+  READY_FOR_HUMAN_LABEL,
+  REVIEWED_BY_GEMINI_LABEL,
 } = require("./shared/constants");
 import { CheckStatus } from "./shared/checks";
+
+const AUTHOR_ATTESTATION_CHECKED_REGEX =
+  /^ {0,3}[-*+][ \t]+\[[xX]\][ \t]+I,[ \t]*the PR author,[ \t]*have personally reviewed every line of this PR\.?[ \t]*$/im;
+
+const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTOMATED_REVIEW_FALLBACK_GRACE_MS = 2 * 60 * 60 * 1000;
+
+export interface ProcessPullDeps {
+  getChecksStatusFn?: (
+    owner: string,
+    repo: string,
+    checkSha: string
+  ) => Promise<CheckStatus>;
+  addPrCommentFn?: (pullNumber: number, body: string) => Promise<void>;
+  requestPrReviewersFn?: (
+    pullNumber: number,
+    reviewers: string[]
+  ) => Promise<void>;
+  nextActionReviewersFn?: (
+    pullNumber: number,
+    existingLabels: any[]
+  ) => Promise<void>;
+  nowMs?: number;
+}
+
+// Intentionally a simple regex check without stripping Markdown fences, inline
+// code spans, or HTML comments to keep the implementation simple.
+export function hasAuthorReviewAttestation(body?: string): boolean {
+  return AUTHOR_ATTESTATION_CHECKED_REGEX.test(body || "");
+}
 
 /*
  * Returns true if the pr needs to be processed or false otherwise.
  * We don't need to process PRs that:
  * 1) Have WIP in their name
- * 2) Are less than 20 minutes old
+ * 2) Are less than 20 minutes old without non-gate labels
  * 3) Are draft prs
  * 4) Are closed
  * 5) Have already been processed
@@ -45,7 +77,11 @@ import { CheckStatus } from "./shared/checks";
  * unless we're supposed to remind the user after tests pass
  * (in which case that's all we need to do).
  */
-export function needsProcessed(pull: any, prState: typeof Pr): boolean {
+export function needsProcessed(
+  pull: any,
+  prState: typeof Pr,
+  nowMs: number = Date.now()
+): boolean {
   if (github.hasLabel(pull, AWAITING_TRIAGE_LABEL)) {
     console.log(
       `Skipping PR ${pull.number} because it has awaiting triage label`
@@ -78,11 +114,19 @@ export function needsProcessed(pull: any, prState: typeof Pr): boolean {
   }
   // Wait 20 minutes before processing unlabeled PRs so the LabelPrs workflow
   // has time to apply path-based labels before falling back to no-matching-label.
-  let timeCutoff = new Date(new Date().getTime() - 20 * 60000);
-  if (
-    (!pull.labels || pull.labels.length === 0) &&
-    new Date(pull.created_at) > timeCutoff
-  ) {
+  let timeCutoff = new Date(nowMs - 20 * 60000);
+  const hasNonGateLabel = (pull.labels || []).some((l: any) => {
+    const name = (typeof l === "string" ? l : l?.name || "")
+      .trim()
+      .toLowerCase();
+    return (
+      name.length > 0 &&
+      name !== READY_FOR_HUMAN_LABEL.toLowerCase() &&
+      name !== REVIEWED_BY_GEMINI_LABEL.toLowerCase() &&
+      !name.startsWith("next action:")
+    );
+  });
+  if (!hasNonGateLabel && new Date(pull.created_at) > timeCutoff) {
     console.log(
       `Skipping PR ${pull.number} because it was created less than 20 minutes ago`
     );
@@ -113,7 +157,8 @@ async function remindIfChecksCompleted(
   pull: any,
   stateClient: typeof PersistentState,
   checkState: CheckStatus,
-  prState: typeof Pr
+  prState: typeof Pr,
+  addPrComment: (pullNumber: number, body: string) => Promise<void> = github.addPrComment
 ) {
   console.log(
     `Notifying reviewers if checks for PR ${pull.number} have completed, then returning`
@@ -122,12 +167,12 @@ async function remindIfChecksCompleted(
     return;
   }
   if (checkState.succeeded) {
-    await github.addPrComment(
+    await addPrComment(
       pull.number,
       commentStrings.allChecksPassed(prState.remindAfterTestsPass)
     );
   } else {
-    await github.addPrComment(
+    await addPrComment(
       pull.number,
       commentStrings.someChecksFailing(prState.remindAfterTestsPass)
     );
@@ -142,16 +187,14 @@ async function remindIfChecksCompleted(
 async function notifyChecksFailed(
   pull: any,
   stateClient: typeof PersistentState,
-  prState: typeof Pr
+  prState: typeof Pr,
+  addPrComment: (pullNumber: number, body: string) => Promise<void> = github.addPrComment
 ) {
   console.log(
     `Checks are failing for PR ${pull.number}. Commenting if we haven't already and skipping.`
   );
   if (!prState.commentedAboutFailingChecks) {
-    await github.addPrComment(
-      pull.number,
-      commentStrings.failingChecksCantAssign()
-    );
+    await addPrComment(pull.number, commentStrings.failingChecksCantAssign());
   }
   prState.commentedAboutFailingChecks = true;
   await stateClient.writePrState(pull.number, prState);
@@ -197,8 +240,17 @@ async function isAnyGithubReviewerCommitter(pull: any): Promise<boolean> {
 export async function processPull(
   pull: any,
   reviewerConfig: typeof ReviewerConfig,
-  stateClient: typeof PersistentState
+  stateClient: typeof PersistentState,
+  deps: ProcessPullDeps = {}
 ) {
+  const nowMs = deps.nowMs ?? Date.now();
+  const getChecksStatusFn = deps.getChecksStatusFn ?? getChecksStatus;
+  const addPrComment = deps.addPrCommentFn ?? github.addPrComment;
+  const requestPrReviewers =
+    deps.requestPrReviewersFn ?? github.requestPrReviewers;
+  const nextActionReviewers =
+    deps.nextActionReviewersFn ?? github.nextActionReviewers;
+
   if (pull.user.login === "dependabot[bot]") {
     const files = await github.getPrFiles(pull.number);
     const touchesContainer = files.some((file: string) =>
@@ -208,7 +260,7 @@ export async function processPull(
       console.log(
         `Closing PR ${pull.number} because it is a dependabot PR touching container/`
       );
-      await github.addPrComment(
+      await addPrComment(
         pull.number,
         "Closing this PR because dependabot updates for container/** are not allowed due to generated files " +
           "and excluded_paths is disabled due to dependabot/dependabot-core#14408. " +
@@ -220,7 +272,7 @@ export async function processPull(
   }
 
   let prState = await stateClient.getPrState(pull.number);
-  if (!needsProcessed(pull, prState)) {
+  if (!needsProcessed(pull, prState, nowMs)) {
     return;
   }
 
@@ -307,12 +359,12 @@ export async function processPull(
         prState.committerAssigned = true;
 
         // Set next action to committer
-        await github.addPrComment(
+        await addPrComment(
           pull.number,
           commentStrings.assignCommitter(chosenCommitter)
         );
-        await github.requestPrReviewers(pull.number, [chosenCommitter]);
-        await github.nextActionReviewers(pull.number, pull.labels);
+        await requestPrReviewers(pull.number, [chosenCommitter]);
+        await nextActionReviewers(pull.number, pull.labels);
         prState.nextAction = REVIEWERS_ACTION;
 
         // Persist state
@@ -329,22 +381,130 @@ export async function processPull(
     return;
   }
 
-  let checkState = await getChecksStatus(REPO_OWNER, REPO, pull.head.sha);
-
   if (prState.remindAfterTestsPass && prState.remindAfterTestsPass.length > 0) {
+    let remindCheckState = await getChecksStatusFn(
+      REPO_OWNER,
+      REPO,
+      pull.head.sha
+    );
     return await remindIfChecksCompleted(
       pull,
       stateClient,
-      checkState,
-      prState
+      remindCheckState,
+      prState,
+      addPrComment
     );
   }
 
+  const isBotPr = github.isBotUser(pull.user);
+
+  // Gate 1: Require explicit human-review attestation for all human PRs
+  // (both committers and non-committers; automated bots are exempt).
+  if (!isBotPr && !hasAuthorReviewAttestation(pull.body)) {
+    console.log(
+      `PR ${pull.number}: holding reviewer assignment until author attestation checkbox is checked`
+    );
+    let gate1StateChanged = false;
+    if (
+      prState.firstAwaitingAutomatedReviewAt ||
+      prState.lastAutomatedReviewFallbackCommentAt
+    ) {
+      prState.firstAwaitingAutomatedReviewAt = 0;
+      prState.lastAutomatedReviewFallbackCommentAt = 0;
+      gate1StateChanged = true;
+    }
+    if (
+      !prState.lastMissingAttestationCommentAt ||
+      nowMs - prState.lastMissingAttestationCommentAt >=
+        GATE_REMINDER_INTERVAL_MS
+    ) {
+      await addPrComment(
+        pull.number,
+        commentStrings.missingAuthorAttestation()
+      );
+      prState.lastMissingAttestationCommentAt = nowMs;
+      gate1StateChanged = true;
+    }
+    if (gate1StateChanged) {
+      await stateClient.writePrState(pull.number, prState);
+    }
+    return;
+  }
+  let stateDirty = false;
+  if (prState.lastMissingAttestationCommentAt) {
+    prState.lastMissingAttestationCommentAt = 0;
+    stateDirty = true;
+  }
+
+  // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
+  // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
+  if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
+    console.log(
+      `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
+    );
+    if (!prState.firstAwaitingAutomatedReviewAt) {
+      prState.firstAwaitingAutomatedReviewAt = nowMs;
+      stateDirty = true;
+    }
+    const hasReviewedByGemini = github.hasLabel(pull, REVIEWED_BY_GEMINI_LABEL);
+    if (hasReviewedByGemini) {
+      if (
+        !prState.lastAutomatedReviewCommentAt ||
+        nowMs - prState.lastAutomatedReviewCommentAt >=
+          GATE_REMINDER_INTERVAL_MS
+      ) {
+        await addPrComment(
+          pull.number,
+          commentStrings.awaitingAutomatedReview(true)
+        );
+        prState.lastAutomatedReviewCommentAt = nowMs;
+        stateDirty = true;
+      }
+    } else if (
+      nowMs - prState.firstAwaitingAutomatedReviewAt >=
+        AUTOMATED_REVIEW_FALLBACK_GRACE_MS &&
+      (!prState.lastAutomatedReviewFallbackCommentAt ||
+        nowMs - prState.lastAutomatedReviewFallbackCommentAt >=
+          GATE_REMINDER_INTERVAL_MS)
+    ) {
+      await addPrComment(
+        pull.number,
+        commentStrings.awaitingAutomatedReview(false)
+      );
+      prState.lastAutomatedReviewFallbackCommentAt = nowMs;
+      stateDirty = true;
+    }
+    if (stateDirty) {
+      await stateClient.writePrState(pull.number, prState);
+    }
+    return;
+  }
+  if (
+    prState.lastAutomatedReviewCommentAt ||
+    prState.firstAwaitingAutomatedReviewAt ||
+    prState.lastAutomatedReviewFallbackCommentAt
+  ) {
+    prState.lastAutomatedReviewCommentAt = 0;
+    prState.firstAwaitingAutomatedReviewAt = 0;
+    prState.lastAutomatedReviewFallbackCommentAt = 0;
+    stateDirty = true;
+  }
+
+  // Gate 3: Require passing CI checks.
+  let checkState = await getChecksStatusFn(
+    REPO_OWNER,
+    REPO,
+    pull.head.sha
+  );
+
   if (!checkState.succeeded) {
     if (!checkState.completed) {
+      if (stateDirty) {
+        await stateClient.writePrState(pull.number, prState);
+      }
       return;
     }
-    return await notifyChecksFailed(pull, stateClient, prState);
+    return await notifyChecksFailed(pull, stateClient, prState, addPrComment);
   }
   prState.commentedAboutFailingChecks = false;
 
@@ -357,6 +517,9 @@ export async function processPull(
   const fallbackReviewers = reviewerConfig.getFallbackReviewers(exclusionList);
   var labels = Object.keys(reviewersForLabels);
   if (!labels || labels.length === 0) {
+    if (stateDirty) {
+      await stateClient.writePrState(pull.number, prState);
+    }
     return;
   }
   for (const label of labels) {
@@ -376,21 +539,21 @@ export async function processPull(
   }
 
   console.log(`Assigning reviewers for PR ${pull.number}`);
-  await github.addPrComment(
+  await addPrComment(
     pull.number,
     commentStrings.assignReviewer(prState.reviewersAssignedForLabels, {
       labels: pull.labels,
       backupReviewers: backupReviewersForLabels,
     })
   );
-  await github.requestPrReviewers(
+  await requestPrReviewers(
     pull.number,
     Object.values(prState.reviewersAssignedForLabels)
   );
 
-  await github.nextActionReviewers(pull.number, pull.labels);
+  await nextActionReviewers(pull.number, pull.labels);
   prState.nextAction = "Reviewers";
-  prState.reviewersAssignedAt = Date.now();
+  prState.reviewersAssignedAt = nowMs;
 
   await stateClient.writePrState(pull.number, prState);
   let labelsToUpdate = Object.keys(reviewerStateToUpdate);
