@@ -189,12 +189,12 @@ async function postReview({ github, context, core, env = process.env }) {
 
     if (dryRun) {
       core.info(
-        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment, ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\`, and ${shouldApply ? 'not ' : ''}set \`${NEXT_ACTION_AUTHOR_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
       );
       if (env.GITHUB_STEP_SUMMARY) {
         fs.appendFileSync(
           env.GITHUB_STEP_SUMMARY,
-          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n\n${fullNotice}\n`,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!shouldApply}\n\n${fullNotice}\n`,
           'utf8'
         );
       }
@@ -230,6 +230,13 @@ async function postReview({ github, context, core, env = process.env }) {
         repo: context.repo.repo,
         issue_number: prNumber,
         body: fullNotice,
+      });
+      await setWaitingOnAuthor({
+        github,
+        context,
+        core,
+        prNumber,
+        dryRun,
       });
     }
     core.warning(

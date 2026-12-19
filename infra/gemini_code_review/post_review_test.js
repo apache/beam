@@ -447,6 +447,26 @@ test('postReview: turn-limited sentinel posts issue comment before adding ready-
         '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
       'pr_context/head_sha.txt': '1234567890abcdef1234567890abcdef12345678',
       'pr_context/valid_lines.json': '{}',
+      'pr_context/threads.json': JSON.stringify({
+        inline_comments: [
+          {
+            id: 4001,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            isResolved: true,
+            isOutdated: false,
+            body: '**🟡 Medium**: Previously resolved issue.',
+          },
+          {
+            id: 4002,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            isResolved: false,
+            isOutdated: true,
+            body: '**🟠 High**: Previously outdated issue.',
+          },
+        ],
+      }),
     },
     async (dir) => {
       const h1 = makeHarness();
@@ -495,15 +515,17 @@ test('postReview: turn-limited sentinel posts issue comment before adding ready-
       assert.equal(h2.comments.length, 0);
       assert.deepEqual(h2.addedLabels, []);
       assert.deepEqual(h2.removedLabels, []);
+      const drySummary1 = fs.readFileSync(summaryPath, 'utf8');
+      assert.match(drySummary1, /\*\*Would apply `ready-for-human`:\*\* true/);
       assert.match(
-        fs.readFileSync(summaryPath, 'utf8'),
-        /\*\*Would apply `ready-for-human`:\*\* true/
+        drySummary1,
+        /\*\*Would set `Next Action: Author` and comment waiting on author:\*\* false/
       );
     }
   );
 });
 
-test('postReview: turn-limited sentinel removes ready-for-human before commenting when unresolved prior blocking bot threads exist', async () => {
+test('postReview: turn-limited sentinel removes ready-for-human before commenting and sets waiting on author when unresolved prior blocking bot threads exist', async () => {
   await withTempWorkspace(
     {
       'pr_context/gemini_turn_limited.txt':
@@ -514,7 +536,8 @@ test('postReview: turn-limited sentinel removes ready-for-human before commentin
             id: 5001,
             user: 'github-actions[bot]',
             in_reply_to_id: null,
-            resolved: false,
+            isResolved: false,
+            isOutdated: false,
             body: '**🟡 Medium**: Existing unresolved issue.',
           },
         ],
@@ -525,13 +548,18 @@ test('postReview: turn-limited sentinel removes ready-for-human before commentin
       const callOrder = [];
       const origCreateComment = h1.github.rest.issues.createComment;
       const origRemoveLabel = h1.github.rest.issues.removeLabel;
+      const origAddLabels = h1.github.rest.issues.addLabels;
       h1.github.rest.issues.createComment = async (arg) => {
-        callOrder.push('createComment');
+        callOrder.push(`createComment:${arg.body === postReview.WAITING_ON_AUTHOR_COMMENT ? 'waiting' : 'notice'}`);
         return origCreateComment(arg);
       };
       h1.github.rest.issues.removeLabel = async (arg) => {
-        callOrder.push('removeLabel');
+        callOrder.push(`removeLabel:${arg.name}`);
         return origRemoveLabel(arg);
+      };
+      h1.github.rest.issues.addLabels = async (arg) => {
+        callOrder.push(`addLabels:${arg.labels.join(',')}`);
+        return origAddLabels(arg);
       };
 
       await postReview({
@@ -541,13 +569,23 @@ test('postReview: turn-limited sentinel removes ready-for-human before commentin
         env: { PR_NUMBER: '108', DRY_RUN: 'false' },
       });
       assert.equal(h1.reviews.length, 0);
-      assert.equal(h1.comments.length, 1);
+      assert.equal(h1.comments.length, 2);
       assert.match(h1.comments[0].body, /1 prior unresolved Critical\/High\/Medium/);
-      assert.deepEqual(h1.addedLabels, []);
+      assert.equal(h1.comments[1].body, postReview.WAITING_ON_AUTHOR_COMMENT);
+      assert.deepEqual(h1.addedLabels, [
+        { issue_number: 108, labels: ['Next Action: Author'] },
+      ]);
       assert.deepEqual(h1.removedLabels, [
         { issue_number: 108, name: 'ready-for-human' },
+        { issue_number: 108, name: 'Next Action: Reviewers' },
       ]);
-      assert.deepEqual(callOrder, ['removeLabel', 'createComment']);
+      assert.deepEqual(callOrder, [
+        'removeLabel:ready-for-human',
+        'createComment:notice',
+        'removeLabel:Next Action: Reviewers',
+        'addLabels:Next Action: Author',
+        'createComment:waiting',
+      ]);
 
       const summaryPath = path.join(dir, 'step_summary.md');
       const h2 = makeHarness();
@@ -561,9 +599,15 @@ test('postReview: turn-limited sentinel removes ready-for-human before commentin
           GITHUB_STEP_SUMMARY: summaryPath,
         },
       });
+      assert.equal(h2.reviews.length, 0);
+      assert.equal(h2.comments.length, 0);
+      assert.deepEqual(h2.addedLabels, []);
+      assert.deepEqual(h2.removedLabels, []);
+      const drySummary2 = fs.readFileSync(summaryPath, 'utf8');
+      assert.match(drySummary2, /\*\*Would apply `ready-for-human`:\*\* false/);
       assert.match(
-        fs.readFileSync(summaryPath, 'utf8'),
-        /\*\*Would apply `ready-for-human`:\*\* false/
+        drySummary2,
+        /\*\*Would set `Next Action: Author` and comment waiting on author:\*\* true/
       );
     }
   );
