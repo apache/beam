@@ -1572,3 +1572,13 @@ fn varint_ten_byte_continued_at_eof_returns_invalid_data() {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
+
+#[test]
+fn varint_nine_byte_continued_at_eof_returns_unexpected_eof() {
+    for bytes in [[0x80; 9], [0xFF; 9]] {
+        let mut cursor = bytes.as_slice();
+        let err = VarIntCoder::decode_varint(&mut cursor)
+            .expect_err("9-byte continued varint at EOF must fail");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+}

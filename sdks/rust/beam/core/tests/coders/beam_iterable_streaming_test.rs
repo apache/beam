@@ -457,6 +457,22 @@ fn varint_ten_byte_continued_fails_fast_without_pulling_next_page() {
 }
 
 #[test]
+fn varint_nine_plus_one_byte_split_across_pages_decodes() {
+    let empty = state_backed_iterable(&[], b"state-token");
+    for (first_page, second_byte, expected) in
+        [([0xFF; 9], 0x01, -1i64), ([0x80; 9], 0x01, i64::MIN)]
+    {
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let reader = counting_reader(
+            vec![first_page.to_vec(), vec![second_byte]],
+            Arc::clone(&pulls),
+        );
+        assert_eq!(decode_beam_vec::<i64>(&empty, &reader), vec![expected]);
+        assert_eq!(pulls.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
 fn nested_state_iterable_errors_do_not_pull_outer_page() {
     // Inner truncation, open EOF, or page EOF converts to StateStream without pulling
     // outer page 2.
