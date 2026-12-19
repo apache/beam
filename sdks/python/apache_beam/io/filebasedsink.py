@@ -96,7 +96,7 @@ class FileBasedSink(iobase.Sink):
           'file_name_suffix must be a string or ValueProvider;'
           'got %r instead' % file_name_suffix)
     if isinstance(num_shards, bool) or not isinstance(num_shards, int):
-      raise TypeError('num_shards must be an int; got %r instead' % num_shards)
+      raise TypeError(f'num_shards must be an int; got {num_shards!r} instead')
     if num_shards < 0:
       raise ValueError(
           'num_shards must be non-negative; got %r instead' % num_shards)
