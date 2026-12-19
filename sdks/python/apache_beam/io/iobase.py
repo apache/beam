@@ -1748,7 +1748,9 @@ class RestrictionProgress(object):
   def with_completed(self, completed: int) -> 'RestrictionProgress':
     if self._remaining is None and self._fraction == 0:
       # A zero fraction gives no scale for the completed work.
-      return self
+      if self._completed is None:
+        return self
+      return RestrictionProgress(fraction=self._fraction)
     return RestrictionProgress(
         fraction=self._fraction, remaining=self._remaining, completed=completed)
 

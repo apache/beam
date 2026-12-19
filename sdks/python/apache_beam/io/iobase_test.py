@@ -283,10 +283,25 @@ class RestrictionProgressTest(unittest.TestCase):
 
   def test_with_completed_zero_fraction(self):
     # Regression test for https://github.com/apache/beam/issues/42267.
-    progress = iobase.RestrictionProgress(fraction=0.0).with_completed(100)
-    self.assertEqual(progress.completed_work, 0.0)
-    self.assertEqual(progress.remaining_work, 1.0)
-    self.assertEqual(progress.total_work, 1.0)
+    for initial in (
+        iobase.RestrictionProgress(fraction=0.0),
+        iobase.RestrictionProgress(fraction=0),
+        iobase.RestrictionProgress(fraction=0.0, completed=50),
+    ):
+      with self.subTest(initial=initial):
+        progress = initial.with_completed(100)
+        self.assertEqual(progress.completed_work, 0.0)
+        self.assertEqual(progress.remaining_work, 1.0)
+        self.assertEqual(progress.total_work, 1.0)
+        self.assertEqual(progress.fraction_completed, 0.0)
+        self.assertEqual(progress.fraction_remaining, 1.0)
+
+  def test_with_completed_zero_fraction_with_remaining(self):
+    progress = iobase.RestrictionProgress(
+        fraction=0.0, remaining=10.0).with_completed(100)
+    self.assertEqual(progress.completed_work, 100)
+    self.assertEqual(progress.remaining_work, 10.0)
+    self.assertEqual(progress.total_work, 110.0)
     self.assertEqual(progress.fraction_completed, 0.0)
     self.assertEqual(progress.fraction_remaining, 1.0)
 
@@ -296,6 +311,12 @@ class RestrictionProgressTest(unittest.TestCase):
     self.assertAlmostEqual(progress.remaining_work, 150.0)
     self.assertAlmostEqual(progress.total_work, 250.0)
     self.assertAlmostEqual(progress.completed_work / progress.total_work, 0.4)
+
+    complete = iobase.RestrictionProgress(fraction=1.0).with_completed(100)
+    self.assertEqual(complete.completed_work, 100)
+    self.assertEqual(complete.remaining_work, 0.0)
+    self.assertEqual(complete.total_work, 100.0)
+    self.assertEqual(complete.completed_work / complete.total_work, 1.0)
 
 
 if __name__ == '__main__':
