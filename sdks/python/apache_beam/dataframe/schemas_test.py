@@ -31,10 +31,12 @@ from apache_beam.coders import RowCoder
 from apache_beam.coders.typecoders import registry as coders_registry
 from apache_beam.dataframe import schemas
 from apache_beam.dataframe import transforms
+from apache_beam.portability.api import schema_pb2
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.typehints import row_type
+from apache_beam.typehints import schemas as typehints_schemas
 from apache_beam.typehints import typehints
 from apache_beam.typehints.native_type_compatibility import match_is_named_tuple
 
@@ -191,6 +193,23 @@ class SchemasTest(unittest.TestCase):
     roundtripped = schemas.generate_proxy(
         schemas.element_type_from_dataframe(NICE_TYPES_PROXY))
     self.assertTrue(roundtripped.equals(NICE_TYPES_PROXY))
+
+  def test_index_option_encoded_as_boolean_for_portable_schema(self):
+    proxy = pd.DataFrame({
+        'a': pd.Series(dtype=np.int64),
+        'b': pd.Series(dtype=np.int64),
+    }).set_index('a')
+    element_type = schemas.element_type_from_dataframe(
+        proxy, include_indexes=True)
+    schema_proto = typehints_schemas.schema_from_element_type(element_type)
+    index_field = schema_proto.fields[0]
+    self.assertEqual(index_field.name, 'a')
+    self.assertEqual(len(index_field.options), 1)
+    opt = index_field.options[0]
+    self.assertEqual(opt.name, 'beam:dataframe:index')
+    self.assertEqual(opt.type.WhichOneof('type_info'), 'atomic_type')
+    self.assertEqual(opt.type.atomic_type, schema_pb2.BOOLEAN)
+    self.assertTrue(opt.value.atomic_value.boolean)
 
   @unittest.skipIf(
       PD_VERSION == (1, 2, 1),
