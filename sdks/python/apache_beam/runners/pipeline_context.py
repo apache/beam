@@ -78,6 +78,8 @@ class _PipelineContextMap(Generic[PortableObjectT]):
     self._obj_to_id: dict[Any, str] = {}
     self._id_to_obj: dict[str, Any] = {}
     self._id_to_proto = dict(proto_map) if proto_map else {}
+    if proto_map:
+      context.component_id_map.reserve_ids(self._id_to_proto)
 
   def populate_map(self, proto_map: Mapping[str, message.Message]) -> None:
     for id, proto in self._id_to_proto.items():
@@ -85,11 +87,34 @@ class _PipelineContextMap(Generic[PortableObjectT]):
 
   def get_id(self, obj: PortableObjectT, label: Optional[str] = None) -> str:
     if obj not in self._obj_to_id:
+      # Serialize at most once, after obtaining a candidate ID. Serializing a
+      # composite coder can itself allocate IDs for its children.
+      proto = None
+
+      def matches_proto(ref: str) -> bool:
+        nonlocal proto
+        if ref not in self._id_to_proto:
+          return False
+        if proto is None:
+          proto = obj.to_runner_api(self._pipeline_context)
+        return self._id_to_proto[ref] == proto
+
+      # Equal protos can represent distinct transforms or PCollections.
+      deduplicate = self._obj_type in (
+          coders.Coder, core.Windowing, environments.Environment)
       id = self._pipeline_context.component_id_map.get_or_assign(
-          obj, self._obj_type, label)
-      self._id_to_obj[id] = obj
+          obj,
+          self._obj_type,
+          label,
+          can_reuse=matches_proto if deduplicate else None)
+      # A shared map may already have assigned this ID before the import.
+      if id in self._id_to_proto and not matches_proto(id):
+        raise ValueError("Id '%s' is already taken." % id)
+      self._id_to_obj.setdefault(id, obj)
       self._obj_to_id[obj] = id
-      self._id_to_proto[id] = obj.to_runner_api(self._pipeline_context)
+      if proto is None:
+        proto = obj.to_runner_api(self._pipeline_context)
+      self._id_to_proto.setdefault(id, proto)
     return self._obj_to_id[obj]
 
   def get_proto(
@@ -184,8 +209,6 @@ class PipelineContext(object):
     self.component_id_map = component_id_map or ComponentIdMap(namespace)
     assert self.component_id_map.namespace == namespace
 
-    # TODO(https://github.com/apache/beam/issues/20827) Initialize
-    # component_id_map with objects from proto.
     self.transforms = _PipelineContextMap(
         self,
         pipeline.AppliedPTransform,

@@ -73,6 +73,63 @@ class PipelineContextTest(unittest.TestCase):
     self.assertEqual(
         coders.BytesCoder(), context2.coders.get_by_id(bytes_coder_ref))
 
+  def test_add_coder_after_deserialization(self):
+    context = pipeline_context.PipelineContext()
+    original = coders.TupleCoder((coders.BytesCoder(), ))
+    original_id = context.coders.get_id(original)
+    components = context.to_runner_api()
+    original_proto = components.coders[original_id].SerializeToString()
+
+    restored = pipeline_context.PipelineContext.from_runner_api(components)
+    added = coders.TupleCoder((coders.VarIntCoder(), ))
+    added_id = restored.coders.get_id(added)
+    self.assertNotEqual(original_id, added_id)
+    self.assertEqual(added_id, restored.coders.get_id(added))
+
+    updated = restored.to_runner_api()
+    self.assertEqual(
+        original_proto, updated.coders[original_id].SerializeToString())
+    round_trip = pipeline_context.PipelineContext.from_runner_api(updated)
+    self.assertEqual(original, round_trip.coders.get_by_id(original_id))
+    self.assertEqual(added, round_trip.coders.get_by_id(added_id))
+
+  def test_preserve_imported_environment(self):
+    env = environments.SubprocessSDKEnvironment(command_string="foo")
+    context = pipeline_context.PipelineContext(default_environment=env)
+    env_id = context.default_environment_id()
+
+    restored = pipeline_context.PipelineContext.from_runner_api(
+        context.to_runner_api())
+    self.assertEqual(env, restored.environments.get_by_id(env_id))
+    self.assertNotEqual(env_id, restored.default_environment_id())
+
+  def test_reuse_imported_default_environment(self):
+    context = pipeline_context.PipelineContext()
+    components = context.to_runner_api()
+    restored = pipeline_context.PipelineContext.from_runner_api(components)
+    self.assertEqual(
+        context.default_environment_id(), restored.default_environment_id())
+    self.assertEqual(components, restored.to_runner_api())
+
+  def test_import_with_shared_id_map(self):
+    context = pipeline_context.PipelineContext()
+    coder = coders.BytesCoder()
+    coder_id = context.coders.get_id(coder, label='shared')
+    components = context.to_runner_api()
+    restored = pipeline_context.PipelineContext(
+        components, component_id_map=context.component_id_map)
+    self.assertEqual(coder_id, restored.coders.get_id(coder))
+
+    other = pipeline_context.PipelineContext()
+    other_coder = coders.VarIntCoder()
+    self.assertEqual(coder_id, other.coders.get_id(other_coder, label='shared'))
+    conflicting = pipeline_context.PipelineContext(
+        components, component_id_map=other.component_id_map)
+    with self.assertRaisesRegex(ValueError, 'already taken'):
+      conflicting.coders.get_id(other_coder)
+    self.assertEqual(coder, conflicting.coders.get_by_id(coder_id))
+    self.assertEqual(components, conflicting.to_runner_api())
+
   def test_common_id_assignment(self):
     context = pipeline_context.PipelineContext()
     float_coder_ref = context.coders.get_id(coders.FloatCoder())

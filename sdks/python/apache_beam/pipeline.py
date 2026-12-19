@@ -1761,10 +1761,17 @@ class ComponentIdMap(object):
     self.namespace = namespace
     self._counters: dict[type, int] = defaultdict(lambda: 0)
     self._obj_to_id: dict[Any, str] = {}
+    self._reserved_ids: set[str] = set()
 
-  def get_or_assign(self, obj=None, obj_type=None, label=None):
+  def reserve_ids(self, ids: Iterable[str]) -> None:
+    """Reserve imported component IDs without deserializing their objects."""
+    self._reserved_ids.update(ids)
+
+  def get_or_assign(
+      self, obj=None, obj_type=None, label=None, *, can_reuse=None):
+    """Reuse an assignment or generate an ID, skipping incompatible imports."""
     if obj not in self._obj_to_id:
-      self._obj_to_id[obj] = self._unique_ref(obj, obj_type, label)
+      self._obj_to_id[obj] = self._unique_ref(obj, obj_type, label, can_reuse)
 
     return self._obj_to_id[obj]
 
@@ -1772,12 +1779,15 @@ class ComponentIdMap(object):
     str_value = unicodedata.normalize('NFC', str_value)
     return re.sub(r'[^a-zA-Z0-9-_]+', '-', str_value)
 
-  def _unique_ref(self, obj=None, obj_type=None, label=None):
+  def _unique_ref(self, obj=None, obj_type=None, label=None, can_reuse=None):
     # Normalize, trim, and uniqify.
     prefix = self._normalize(
         '%s_%s_%s' %
         (self.namespace, obj_type.__name__, label or type(obj).__name__))[0:100]
     if isinstance(obj, typecoders.coders.Coder) and obj.version_tag():
       prefix = "%s_%s" % (prefix, obj.version_tag())
-    self._counters[obj_type] += 1
-    return '%s_%d' % (prefix, self._counters[obj_type])
+    while True:
+      self._counters[obj_type] += 1
+      ref = '%s_%d' % (prefix, self._counters[obj_type])
+      if ref not in self._reserved_ids or (can_reuse and can_reuse(ref)):
+        return ref
