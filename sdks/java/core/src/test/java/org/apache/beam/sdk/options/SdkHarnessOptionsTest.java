@@ -23,11 +23,11 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.collect.ImmutableMap;
 import org.apache.beam.sdk.options.SdkHarnessOptions.DefaultMaxCacheMemoryUsageMb;
 import org.apache.beam.sdk.options.SdkHarnessOptions.SdkHarnessLogLevelOverrides;
 import org.apache.beam.sdk.testing.RestoreSystemProperties;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
@@ -120,46 +120,28 @@ public class SdkHarnessOptionsTest {
   }
 
   @Test
-  public void testResolveOpenTelemetryPropertyValuePlain() {
-    assertEquals(
-        "https://otlp.example.com/v1/metrics",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue("https://otlp.example.com/v1/metrics"));
+  public void testConfigureOpenTelemetryLeavesNonSecretPlaceholdersUnchanged() {
+    System.clearProperty("otel.resource.attributes");
+
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    options.setOpenTelemetryProperties(
+        ImmutableMap.of(
+            "otel.resource.attributes", "home=${env.HOME},key=${type:TestSecret;secret:foo}"));
+
+    SdkHarnessOptions.configureOpenTelemetry(options);
+
+    assertEquals("home=${env.HOME},key=foo", System.getProperty("otel.resource.attributes"));
   }
 
   @Test
-  public void testResolveOpenTelemetryPropertyValueWithSecretPlaceholder() {
-    assertEquals(
-        "api-key=my-secret-api-key,env=prod",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${type:TestSecret;secret:my-secret-api-key},env=prod"));
-    assertEquals(
-        "api-key=my-secret-api-key,env=prod",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${secret:my-secret-api-key;type:TestSecret},env=prod"));
-    assertEquals(
-        "endpoint=https://otlp.example.com:4318",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "endpoint=${type:TestSecret;secret:https://otlp.example.com:4318}"));
-  }
+  public void testConfigureOpenTelemetryWithInvalidSecretThrows() {
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    options.setOpenTelemetryProperties(
+        ImmutableMap.of(
+            "otel.exporter.otlp.metrics.headers", "api-key=${type:UnknownSecretType;secret:foo}"));
 
-  @Test
-  public void testResolveOpenTelemetryPropertyValueTrimsAndQuotesSpecialChars() {
-    assertEquals(
-        "api-key=sec$1\\path,token=tok2",
-        SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-            "api-key=${type:TestSecret;secret:  sec$1\\path\n},token=${type:testsecret;secret:tok2\r\n}"));
-  }
-
-  @Test
-  public void testResolveOpenTelemetryPropertyValueWithInvalidSecretThrows() {
     assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            SdkHarnessOptions.resolveOpenTelemetryPropertyValue(
-                "api-key=${type:UnknownSecretType;secret:foo}"));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> SdkHarnessOptions.resolveOpenTelemetryPropertyValue("api-key=${secret:foo}"));
+        IllegalArgumentException.class, () -> SdkHarnessOptions.configureOpenTelemetry(options));
   }
 
   @Test
@@ -190,5 +172,36 @@ public class SdkHarnessOptionsTest {
     SdkHarnessOptions.configureOpenTelemetry(options);
 
     assertEquals("none", System.getProperty("google.otel.auth.target.signals"));
+  }
+
+  @Test
+  public void testOutboundBufferSizeDefaults() {
+    SdkHarnessOptions options = PipelineOptionsFactory.as(SdkHarnessOptions.class);
+    assertEquals(100L * 1024 * 1024, options.getDataOutboundBufferSizeBytes());
+    assertEquals(100L * 1024 * 1024, options.getStateOutboundBufferSizeBytes());
+    assertEquals(20L * 1024 * 1024, options.getControlOutboundBufferSizeBytes());
+  }
+
+  @Test
+  public void testOutboundBufferSizeOverrides() {
+    SdkHarnessOptions custom =
+        PipelineOptionsFactory.fromArgs(
+                "--dataOutboundBufferSizeBytes=3221225472",
+                "--stateOutboundBufferSizeBytes=8192",
+                "--controlOutboundBufferSizeBytes=1024")
+            .as(SdkHarnessOptions.class);
+    assertEquals(3L * 1024 * 1024 * 1024, custom.getDataOutboundBufferSizeBytes());
+    assertEquals(8192L, custom.getStateOutboundBufferSizeBytes());
+    assertEquals(1024L, custom.getControlOutboundBufferSizeBytes());
+
+    SdkHarnessOptions disabled =
+        PipelineOptionsFactory.fromArgs(
+                "--dataOutboundBufferSizeBytes=0",
+                "--stateOutboundBufferSizeBytes=0",
+                "--controlOutboundBufferSizeBytes=0")
+            .as(SdkHarnessOptions.class);
+    assertEquals(0L, disabled.getDataOutboundBufferSizeBytes());
+    assertEquals(0L, disabled.getStateOutboundBufferSizeBytes());
+    assertEquals(0L, disabled.getControlOutboundBufferSizeBytes());
   }
 }

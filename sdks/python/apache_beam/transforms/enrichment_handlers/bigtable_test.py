@@ -66,9 +66,17 @@ class TestBigTableEnrichmentHandler(unittest.TestCase):
 
   def test_none_row_key_skips_read_quiet(self):
     handler = self._handler(ExceptionLevel.QUIET)
-    request, response = handler(beam.Row(user_id=None))
+    with self.assertNoLogs(level='WARNING'):
+      request, response = handler(beam.Row(user_id=None))
     handler._table.read_row.assert_not_called()
     self.assertEqual(request, beam.Row(user_id=None))
+    self.assertEqual(response, beam.Row())
+
+  def test_literal_none_string_row_key_queries_bigtable(self):
+    handler = self._handler(ExceptionLevel.QUIET)
+    request, response = handler(beam.Row(user_id='None'))
+    handler._table.read_row.assert_called_once_with(b'None', filter_=mock.ANY)
+    self.assertEqual(request, beam.Row(user_id='None'))
     self.assertEqual(response, beam.Row())
 
   def test_none_row_key_raises(self):
@@ -132,6 +140,56 @@ class TestBigTableEnrichmentHandler(unittest.TestCase):
     self.assertNotEqual(
         handler.get_cache_key(beam.Row(user_id=None)),
         handler.get_cache_key(beam.Row(user_id='None')))
+
+  def test_get_cache_key_missing_row_key_field_message(self):
+    handler = self._handler()
+    with self.assertRaisesRegex(KeyError, r"row_key user_id not found"):
+      handler.get_cache_key(beam.Row(other_col='x'))
+
+  def test_get_cache_key_with_row_key_fn_distinguishes_types(self):
+    handler = BigTableEnrichmentHandler(
+        project_id='p',
+        instance_id='i',
+        table_id='t',
+        row_key_fn=lambda request: request.val)
+    k_none = handler.get_cache_key(beam.Row(val=None))
+    k_str = handler.get_cache_key(beam.Row(val='None'))
+    k_bytes = handler.get_cache_key(beam.Row(val=b'None'))
+    self.assertEqual(k_none, 'row_key: None')
+    self.assertEqual(k_str, "row_key: 'None'")
+    self.assertEqual(k_bytes, "row_key: b'None'")
+    self.assertEqual(len({k_none, k_str, k_bytes}), 3)
+
+  def test_row_key_fn_str_encodes_and_queries(self):
+    handler = BigTableEnrichmentHandler(
+        project_id='p',
+        instance_id='i',
+        table_id='t',
+        row_key_fn=lambda request: f'user-{request.user_id}',
+        exception_level=ExceptionLevel.WARN)
+    handler._table = mock.MagicMock()
+    handler._table.read_row.return_value = None
+    with self.assertLogs(level='WARNING') as logs:
+      _, response = handler(beam.Row(user_id=7))
+    handler._table.read_row.assert_called_once_with(b'user-7', filter_=mock.ANY)
+    self.assertEqual(response, beam.Row())
+    self.assertTrue(any('row_key: user-7' in msg for msg in logs.output))
+
+  def test_row_key_fn_non_utf8_bytes_replaces_in_warning(self):
+    handler = BigTableEnrichmentHandler(
+        project_id='p',
+        instance_id='i',
+        table_id='t',
+        row_key_fn=lambda request: b'\xff\xfe',
+        exception_level=ExceptionLevel.WARN)
+    handler._table = mock.MagicMock()
+    handler._table.read_row.return_value = None
+    with self.assertLogs(level='WARNING') as logs:
+      _, response = handler(beam.Row(user_id=1))
+    handler._table.read_row.assert_called_once_with(
+        b'\xff\xfe', filter_=mock.ANY)
+    self.assertEqual(response, beam.Row())
+    self.assertTrue(any('row_key: \ufffd\ufffd' in msg for msg in logs.output))
 
 
 if __name__ == '__main__':

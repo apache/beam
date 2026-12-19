@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         job_name: [beam_PostCommit_Java_ValidatesRunner_Dataflow_JavaVersions]
-        java_version: ['25']
+        java_version: ['11', '25']
     if: |
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'pull_request' ||
@@ -73,7 +73,7 @@ jobs:
         with:
           java-version: |
             ${{ matrix.java_version }}
-            11
+            21
       - name: run validatesRunner Java${{ matrix.java_version }} script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:

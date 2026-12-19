@@ -31,29 +31,34 @@ import static org.apache.iceberg.expressions.Expressions.notEqual;
 import static org.apache.iceberg.expressions.Expressions.notIn;
 import static org.apache.iceberg.expressions.Expressions.notNull;
 import static org.apache.iceberg.expressions.Expressions.or;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.apache.iceberg.util.DateTimeUtil.daysFromDate;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTimestamp;
+import static org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamp;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
@@ -63,10 +68,11 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.expressions.And;
+import org.apache.iceberg.expressions.Binder;
+import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
-import org.apache.iceberg.expressions.Expression.Operation;
-import org.apache.iceberg.expressions.Or;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -593,6 +599,98 @@ public class FilterUtilsTest {
         .validate();
   }
 
+  /** A Long literal would read as micros on a nanos column, so these carry their unit. */
+  @Test
+  public void testNanosLiterals() {
+    Literal<Long> nanos =
+        Expressions.nanos(nanosFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456789")));
+    // a timestamptz_ns literal is read at UTC, as a timestamptz one is
+    for (Type type :
+        Arrays.asList(Types.TimestampNanoType.withoutZone(), Types.TimestampNanoType.withZone())) {
+      TestCase.expecting(lessThan("field_1", nanos))
+          .fromFilter("\"field_1\" < '2025-05-03T10:30:05.123456789'")
+          .withFieldType(type)
+          .validate();
+      TestCase.expecting(greaterThan("field_1", nanos))
+          .fromFilter("TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"")
+          .withFieldType(type)
+          .validate();
+      // IN stays IN, though Iceberg 1.12 can plan it wrong on identity-partitioned nanos columns
+      TestCase.expecting(in("field_1", nanos, Expressions.nanos(0L)))
+          .fromFilter("\"field_1\" IN ('2025-05-03T10:30:05.123456789', DATE '1970-01-01')")
+          .withFieldType(type)
+          .validate();
+      Schema schema = new Schema(required(1, "field_1", type));
+      assertThrows(RuntimeException.class, () -> convert("\"field_1\" < 5", schema));
+    }
+  }
+
+  /**
+   * A micros column holds nothing between the two microseconds around a finer literal, so the
+   * literal rounds to the one that keeps the same rows. No row equals it, and every row, null ones
+   * included as with {@code notEqual}, differs from it.
+   */
+  @Test
+  public void testLiteralFinerThanMicrosColumn() {
+    String finer = "'2025-05-03T10:30:05.123456789'";
+    long below = microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123456"));
+    ImmutableMap<String, Expression> cases =
+        ImmutableMap.<String, Expression>builder()
+            .put("\"field_1\" < " + finer, lessThan("field_1", below + 1))
+            .put("\"field_1\" <= " + finer, lessThanOrEqual("field_1", below))
+            .put("\"field_1\" > " + finer, greaterThan("field_1", below))
+            .put("\"field_1\" >= " + finer, greaterThanOrEqual("field_1", below + 1))
+            .put(
+                "TIMESTAMP '2025-05-03 10:30:05.123456789' < \"field_1\"",
+                greaterThan("field_1", below))
+            .put("\"field_1\" = " + finer, Expressions.alwaysFalse())
+            .put("\"field_1\" <> " + finer, Expressions.alwaysTrue())
+            .put(
+                "\"field_1\" IN ('2025-05-03', " + finer + ")",
+                in("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00"))))
+            .put("\"field_1\" IN (" + finer + ")", Expressions.alwaysFalse())
+            .put("\"field_1\" NOT IN (" + finer + ")", Expressions.alwaysTrue())
+            // floors toward the past, also before 1970
+            .put("\"field_1\" < '1969-12-31T23:59:59.999999500'", lessThan("field_1", 0L))
+            .build();
+    for (Type type :
+        Arrays.asList(Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
+      Schema schema = new Schema(required(1, "field_1", type));
+      cases.forEach(
+          (filter, expected) ->
+              TestCase.expecting(expected).fromFilter(filter).withSchema(schema).validate());
+    }
+  }
+
+  /**
+   * Under SQL, NOT IN, <>, < and <= are unknown on a null value and leave the row out, also with
+   * the column on the right and when the comparison converts to a constant.
+   */
+  @Test
+  public void testComparisonsLeaveOutNullRows() {
+    Schema schema =
+        new Schema(
+            optional(1, "n", Types.IntegerType.get()),
+            optional(2, "ts", Types.TimestampType.withoutZone()));
+    Record nulls = GenericRecord.create(schema);
+    List<String> filters =
+        Arrays.asList(
+            "\"n\" NOT IN (1, 2)",
+            "\"n\" <> 1",
+            "\"n\" < 1",
+            "\"n\" <= 1",
+            "1 > \"n\"",
+            "\"ts\" <> '2025-05-03T10:30:05.123456789'");
+    List<String> keepingNulls = new ArrayList<>();
+    for (String filter : filters) {
+      Evaluator evaluator = new Evaluator(schema.asStruct(), convert(filter, schema));
+      if (evaluator.eval(nulls)) {
+        keepingNulls.add(filter);
+      }
+    }
+    assertEquals(ImmutableList.of(), keepingNulls);
+  }
+
   @Test
   public void testAnd() {
     TestCase.expecting(
@@ -787,8 +885,10 @@ public class FilterUtilsTest {
     void validate() {
       Preconditions.checkState(
           schema != null && filter != null, "TestCase has not been fully initialized yet");
-      Expression actual = convert(filter, schema);
-      checkEquals(expected, actual);
+      // The fields here are required, so binding drops the not-null check that FilterUtils adds to
+      // NOT IN, <>, < and <=.
+      Expression actual = Binder.bind(schema.asStruct(), convert(filter, schema), true);
+      assertTrue(filter, Binder.bind(schema.asStruct(), expected, true).isEquivalentTo(actual));
     }
   }
 
@@ -818,42 +918,4 @@ public class FilterUtilsTest {
           required(8, "field_8", Types.TimestampType.withoutZone()),
           required(9, "field_9", Types.StringType.get()),
           required(10, "field_10", Types.IntegerType.get()));
-
-  private static void checkEquals(Expression expectedExpr, Expression actualExpr) {
-    if (expectedExpr instanceof UnboundPredicate) {
-      assertTrue(actualExpr instanceof UnboundPredicate);
-    } else if (expectedExpr instanceof And) {
-      assertTrue(actualExpr instanceof And);
-      checkEqualsAnd((And) expectedExpr, (And) actualExpr);
-      return;
-    } else if (expectedExpr instanceof Or) {
-      assertTrue(actualExpr instanceof Or);
-      checkEqualsOr((Or) expectedExpr, (Or) actualExpr);
-      return;
-    }
-
-    UnboundPredicate<?> expected = (UnboundPredicate<?>) expectedExpr;
-    UnboundPredicate<?> actual = (UnboundPredicate<?>) actualExpr;
-    assertEquals(expected.op(), actual.op());
-    assertEquals(expected.ref().name(), actual.ref().name());
-
-    ImmutableSet<Operation> inOperations = ImmutableSet.of(Operation.IN, Operation.NOT_IN);
-    if (inOperations.contains(expected.op())) {
-      assertEquals(expected.literals(), actual.literals());
-    } else {
-      assertEquals(expected.literal(), actual.literal());
-    }
-  }
-
-  private static void checkEqualsAnd(And expected, And actual) {
-    assertEquals(expected.op(), actual.op());
-    checkEquals(expected.left(), actual.left());
-    checkEquals(expected.right(), actual.right());
-  }
-
-  private static void checkEqualsOr(Or expected, Or actual) {
-    assertEquals(expected.op(), actual.op());
-    checkEquals(expected.left(), actual.left());
-    checkEquals(expected.right(), actual.right());
-  }
 }

@@ -18,6 +18,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 from typing import Optional
+from typing import Union
 
 from google.api_core.exceptions import NotFound
 from google.cloud import bigtable
@@ -33,7 +34,7 @@ __all__ = [
     'BigTableEnrichmentHandler',
 ]
 
-RowKeyFn = Callable[[beam.Row], bytes]
+RowKeyFn = Callable[[beam.Row], Optional[Union[bytes, str]]]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,8 +56,9 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       See https://cloud.google.com/bigtable/docs/app-profiles for more details.
     encoding (str): encoding type to convert the string to bytes and vice-versa
       from Bigtable. Default is `utf-8`.
-    row_key_fn: a lambda function that returns a string row key from the
-      input row. It is used to build/extract the row key for Bigtable.
+    row_key_fn: a callable that returns a row key (``bytes``, ``str``, or
+      ``None``) from the input row. Returning ``None`` skips the Bigtable
+      lookup and treats the row as an empty enrichment result.
     exception_level: a `enum.Enum` value from
       ``apache_beam.transforms.enrichment_handlers.utils.ExceptionLevel``
       to set the level when an empty row is returned from the Bigtable query.
@@ -182,5 +184,10 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     """Returns a string formatted with row key since it is unique to
     a request made to `Bigtable`."""
     if self._row_key_fn:
-      return "row_key: %s" % str(self._row_key_fn(request))
-    return "%s: %r" % (self._row_key, request._asdict()[self._row_key])
+      return "row_key: %r" % (self._row_key_fn(request), )
+    try:
+      row_key_value = request._asdict()[self._row_key]
+    except KeyError:
+      raise KeyError(
+          'row_key %s not found in input PCollection.' % self._row_key)
+    return "%s: %r" % (self._row_key, row_key_value)
