@@ -92,6 +92,7 @@ __all__ = [
     'Generator',
     'WindowedValue',
     'TypeVariable',
+    'ProtocolTypeHintError',
 ]
 
 # A set of the built-in Python types we don't support, guiding the users
@@ -107,6 +108,57 @@ class SimpleTypeHintError(TypeError):
 
 class CompositeTypeHintError(TypeError):
   pass
+
+
+class ProtocolTypeHintError(TypeError):
+  """A typing.Protocol type hint that Beam cannot check."""
+  pass
+
+
+def _is_protocol_class(hint):
+  if not (isinstance(hint, type) and getattr(hint, '_is_protocol', False)):
+    return False
+  # Exclude the Protocol base classes themselves (typing.Protocol and, on
+  # Python 3.11+ where it is a distinct object, typing_extensions.Protocol).
+  return not (
+      hint.__name__ == 'Protocol' and
+      hint.__module__ in ('typing', 'typing_extensions'))
+
+
+def _protocol_non_method_members(protocol):
+  members = getattr(protocol, '__non_callable_proto_members__', None)
+  if members is None:
+    attrs = getattr(protocol, '__protocol_attrs__', None)
+    if attrs is None:
+      attrs = typing._get_protocol_attrs(protocol)  # pylint: disable=protected-access
+    members = {a for a in attrs if not callable(getattr(protocol, a, None))}
+  return sorted(members)
+
+
+def _check_protocol_hint(protocol, needs_issubclass):
+  """Raises ProtocolTypeHintError if Beam cannot check against 'protocol'.
+
+  isinstance() needs a @typing.runtime_checkable Protocol. issubclass(), which
+  is used when comparing type hints, additionally does not support Protocols
+  with non-method members.
+  """
+  if needs_issubclass:
+    # Checked first so that users are not told to decorate a Protocol that
+    # would still be rejected afterwards.
+    members = _protocol_non_method_members(protocol)
+    if members:
+      raise ProtocolTypeHintError(
+          'Protocol type hint %s has non-method members (%s), so Beam cannot '
+          'check other type hints against it. Use a @typing.runtime_checkable '
+          'Protocol that only declares methods, or use a concrete class or '
+          'typing.Any as the type hint instead.' %
+          (protocol.__qualname__, ', '.join(members)))
+  if not getattr(protocol, '_is_runtime_protocol', False):
+    raise ProtocolTypeHintError(
+        'Protocol type hint %s cannot be used for type checking because it is '
+        'not decorated with @typing.runtime_checkable. Decorate it with '
+        '@typing.runtime_checkable, or use a concrete class or typing.Any as '
+        'the type hint instead.' % protocol.__qualname__)
 
 
 class GetitemConstructor(type):
@@ -429,8 +481,15 @@ def check_constraint(type_constraint, object_instance):
     pass
   elif not isinstance(type_constraint, type):
     raise RuntimeError("bad type: %s" % (type_constraint, ))
-  elif not isinstance(object_instance, type_constraint):
-    raise SimpleTypeHintError
+  else:
+    try:
+      is_instance = isinstance(object_instance, type_constraint)
+    except TypeError:
+      if _is_protocol_class(type_constraint):
+        _check_protocol_hint(type_constraint, needs_issubclass=False)
+      raise
+    if not is_instance:
+      raise SimpleTypeHintError
 
 
 class AnyTypeConstraint(TypeConstraint):
@@ -548,6 +607,8 @@ class UnionHint(CompositeTypeHint):
         try:
           check_constraint(t, instance)
           return
+        except ProtocolTypeHintError:
+          raise
         except TypeError as e:
           error_msg = str(e)
           continue
@@ -1525,7 +1586,9 @@ def is_consistent_with(
     return all(is_consistent_with(c, base) for c in sub.union_types)
   elif isinstance(base, TypeConstraint):
     return base._consistent_with_check_(sub)
-  elif isinstance(sub, RowTypeConstraint):
+  if _is_protocol_class(base):
+    _check_protocol_hint(base, needs_issubclass=True)
+  if isinstance(sub, RowTypeConstraint):
     return base == Row
   elif isinstance(sub, TypeConstraint):
     # Nothing but object lives above any type constraints.

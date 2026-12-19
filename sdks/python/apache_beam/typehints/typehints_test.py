@@ -26,6 +26,8 @@ import re
 import typing
 import unittest
 
+import typing_extensions
+
 from apache_beam import Map
 from apache_beam import PTransform
 from apache_beam.pvalue import PBegin
@@ -39,6 +41,7 @@ from apache_beam.typehints import Tuple
 from apache_beam.typehints import TypeCheckError
 from apache_beam.typehints import Union
 from apache_beam.typehints import native_type_compatibility
+from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints import with_input_types
 from apache_beam.typehints import with_output_types
@@ -2004,6 +2007,100 @@ class TestPTransformAnnotations(unittest.TestCase):
     pipe_union_2 = int | float  # pylint: disable=unsupported-binary-operation
     normalized_2 = typehints.normalize(pipe_union_2)
     self.assertIsInstance(normalized_2, typehints.UnionConstraint)
+
+
+class DummyMethodProtocol(typing.Protocol):
+  def method(self) -> int:
+    ...
+
+
+class DummyDataProtocol(typing.Protocol):
+  value: int
+
+
+@typing.runtime_checkable
+class DummyRuntimeMethodProtocol(typing.Protocol):
+  def method(self) -> int:
+    ...
+
+
+@typing.runtime_checkable
+class DummyRuntimeDataProtocol(typing.Protocol):
+  value: int
+
+
+class DummyProtocolImpl(object):
+  value = 1
+
+  def method(self):
+    return 1
+
+
+class ProtocolTypeHintTestCase(TypeHintTestCase):
+  def test_not_runtime_checkable_is_consistent_with(self):
+    msg = (
+        r'Protocol type hint DummyMethodProtocol cannot be used for type '
+        r'checking because it is not decorated with '
+        r'@typing.runtime_checkable.*concrete class or typing.Any')
+    for use_beartype in (True, False):
+      with self.assertRaisesRegex(typehints.ProtocolTypeHintError, msg):
+        is_consistent_with(
+            DummyProtocolImpl, DummyMethodProtocol, use_beartype=use_beartype)
+
+  def test_not_runtime_checkable_with_beam_type_constraint(self):
+    # Beam container and schema types as the sub hint also get the clear error.
+    for sub in (typehints.List[int],
+                typehints.Dict[str, int],
+                row_type.RowTypeConstraint.from_fields([('a', int)])):
+      with self.assertRaises(typehints.ProtocolTypeHintError):
+        is_consistent_with(sub, DummyMethodProtocol)
+
+  def test_not_runtime_checkable_check_constraint(self):
+    with self.assertRaisesRegex(
+        typehints.ProtocolTypeHintError,
+        r'not decorated with @typing.runtime_checkable'):
+      typehints.check_constraint(DummyMethodProtocol, DummyProtocolImpl())
+
+  def test_not_runtime_checkable_in_union_type_check(self):
+    with self.assertRaisesRegex(
+        typehints.ProtocolTypeHintError,
+        r'not decorated with @typing.runtime_checkable'):
+      typehints.Union[DummyMethodProtocol, int].type_check(DummyProtocolImpl())
+
+  def test_non_method_members_is_consistent_with(self):
+    for use_beartype in (True, False):
+      with self.assertRaisesRegex(
+          typehints.ProtocolTypeHintError,
+          r'DummyRuntimeDataProtocol has non-method members \(value\).*'
+          r'concrete class or typing.Any'):
+        is_consistent_with(
+            DummyProtocolImpl,
+            DummyRuntimeDataProtocol,
+            use_beartype=use_beartype)
+
+  def test_non_method_members_reported_before_missing_decorator(self):
+    with self.assertRaisesRegex(typehints.ProtocolTypeHintError,
+                                r'DummyDataProtocol has non-method'):
+      is_consistent_with(DummyProtocolImpl, DummyDataProtocol)
+
+  def test_non_method_members_check_constraint_uses_isinstance(self):
+    typehints.check_constraint(DummyRuntimeDataProtocol, DummyProtocolImpl())
+    with self.assertRaises(typehints.SimpleTypeHintError):
+      typehints.check_constraint(DummyRuntimeDataProtocol, object())
+
+  def test_runtime_checkable_method_protocol(self):
+    for use_beartype in (True, False):
+      self.assertTrue(
+          is_consistent_with(
+              DummyProtocolImpl,
+              DummyRuntimeMethodProtocol,
+              use_beartype=use_beartype))
+    typehints.check_constraint(DummyRuntimeMethodProtocol, DummyProtocolImpl())
+
+  def test_protocol_base_classes_are_not_protocol_hints(self):
+    self.assertFalse(typehints._is_protocol_class(typing.Protocol))
+    self.assertFalse(typehints._is_protocol_class(typing_extensions.Protocol))
+    self.assertTrue(typehints._is_protocol_class(DummyMethodProtocol))
 
 
 class TestNonBuiltInGenerics(unittest.TestCase):
