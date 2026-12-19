@@ -23,7 +23,9 @@ const fs = require('fs');
 const path = require('path');
 
 const SIGNAL_WORKFLOW_FILE = 'pr_signal.yml';
-const SIGNAL_WORKFLOW_PATH = '.github/workflows/pr_signal.yml';
+const GITHUB_DIR_PATH = '.github';
+const WORKFLOWS_DIR_NAME = 'workflows';
+const SIGNAL_WORKFLOW_PATH = `${GITHUB_DIR_PATH}/${WORKFLOWS_DIR_NAME}/${SIGNAL_WORKFLOW_FILE}`;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const DEFAULT_LOOKBACK_DAYS = 7;
 
@@ -33,8 +35,8 @@ function sha256(buf) {
 
 /**
  * Fetches `.github/workflows/pr_signal.yml` at an immutable commit SHA on
- * `owner/repo`, rejecting symlinks/directories/submodules and failing closed
- * on all errors (including HTTP 404).
+ * `owner/repo`, rejecting symlinks/directories/submodules and distinguishing
+ * HTTP 404 (`not_found`) from other API errors (`error`).
  */
 async function fetchSignalFile({ github, owner, repo, ref }) {
   try {
@@ -64,6 +66,12 @@ async function fetchSignalFile({ github, owner, repo, ref }) {
       bytes: Buffer.from(data.content, data.encoding || 'base64'),
     };
   } catch (err) {
+    if (err && err.status === 404) {
+      return {
+        status: 'not_found',
+        reason: err.message || 'Not Found',
+      };
+    }
     return {
       status: 'error',
       reason: err ? err.message : String(err),
@@ -72,14 +80,65 @@ async function fetchSignalFile({ github, owner, repo, ref }) {
 }
 
 /**
- * Verifies that the immutable commit `run.head_sha` contains an unmodified
- * `.github/workflows/pr_signal.yml` relative to its merge base with `master`
- * (or matches `master`'s current `trustedSignalHash` byte-for-byte).
+ * Verifies that `.github` and `.github/workflows` are real git directories
+ * (not symlinks, regular files, submodules, or missing) at an immutable commit
+ * SHA. This ensures a 404 on `.github/workflows/pr_signal.yml` is genuine file
+ * absence rather than a parent-path symlink/file replacement or missing ref.
+ */
+async function verifyWorkflowsParentDirs({ github, owner, repo, ref }) {
+  let resp;
+  try {
+    resp = await github.rest.repos.getContent({
+      owner,
+      repo,
+      path: GITHUB_DIR_PATH,
+      ref,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `failed to inspect ${GITHUB_DIR_PATH} at ${ref}: ${err ? err.message : String(err)}`,
+    };
+  }
+
+  const entries = resp && resp.data;
+  if (!Array.isArray(entries)) {
+    return {
+      ok: false,
+      reason: `${GITHUB_DIR_PATH} at ${ref} is not a directory (type=${entries && entries.type})`,
+    };
+  }
+
+  const workflowsEntry = entries.find(
+    (entry) => entry && entry.name === WORKFLOWS_DIR_NAME
+  );
+  if (
+    !workflowsEntry ||
+    workflowsEntry.type !== 'dir' ||
+    typeof workflowsEntry.sha !== 'string' ||
+    !SHA_RE.test(workflowsEntry.sha)
+  ) {
+    return {
+      ok: false,
+      reason: `${GITHUB_DIR_PATH}/${WORKFLOWS_DIR_NAME} at ${ref} is not a real directory (type=${workflowsEntry ? workflowsEntry.type : 'missing'})`,
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Verifies that the immutable commit `run.head_sha` leaves
+ * `.github/workflows/pr_signal.yml` unmodified relative to its merge base with
+ * `master` (matching `master`'s current `trustedSignalHash`, matching the
+ * merge-base blob SHA, or absent at both `run.head_sha` and `merge_base` with
+ * real `.github` and `.github/workflows` directories at both commits so a
+ * 3-way merge keeps `master`'s untouched workflow).
  *
  * Inspecting the immutable commit SHA directly on `owner/repo` eliminates
  * TOCTOU races from force-pushing between PR lookup and file inspection,
  * avoids GitHub's `pulls.listFiles` 3,000-file truncation limit, and fails
- * closed on any 404 or API error (including forks predating `pr_signal.yml`).
+ * closed on deletions, symlinks/submodules, or API errors.
  */
 async function isSignalWorkflowUnmodified({
   github,
@@ -121,6 +180,48 @@ async function isSignalWorkflowUnmodified({
     repo,
     ref: run.head_sha,
   });
+
+  if (headFile.status === 'not_found') {
+    const baseFile = await fetchSignalFile({
+      github,
+      owner,
+      repo,
+      ref: mergeBaseSha,
+    });
+    if (baseFile.status !== 'not_found') {
+      const detail =
+        baseFile.status === 'file'
+          ? `commit ${run.head_sha} deletes ${SIGNAL_WORKFLOW_PATH} relative to merge base ${mergeBaseSha}`
+          : `unable to verify ${SIGNAL_WORKFLOW_PATH} at merge base ${mergeBaseSha}: ${baseFile.reason}`;
+      core.warning(`Skipping run ${run.id}: ${detail}`);
+      return false;
+    }
+
+    const headParentCheck = await verifyWorkflowsParentDirs({
+      github,
+      owner,
+      repo,
+      ref: run.head_sha,
+    });
+    if (!headParentCheck.ok) {
+      core.warning(`Skipping run ${run.id}: ${headParentCheck.reason}`);
+      return false;
+    }
+
+    const baseParentCheck = await verifyWorkflowsParentDirs({
+      github,
+      owner,
+      repo,
+      ref: mergeBaseSha,
+    });
+    if (!baseParentCheck.ok) {
+      core.warning(`Skipping run ${run.id}: ${baseParentCheck.reason}`);
+      return false;
+    }
+
+    return true;
+  }
+
   if (headFile.status !== 'file') {
     core.warning(
       `Skipping run ${run.id}: unable to verify ${SIGNAL_WORKFLOW_PATH} at ${run.head_sha}: ${headFile.reason}`
@@ -302,6 +403,7 @@ async function approvePrSignal({
 approvePrSignal.SIGNAL_WORKFLOW_PATH = SIGNAL_WORKFLOW_PATH;
 approvePrSignal.DEFAULT_LOOKBACK_DAYS = DEFAULT_LOOKBACK_DAYS;
 approvePrSignal.fetchSignalFile = fetchSignalFile;
+approvePrSignal.verifyWorkflowsParentDirs = verifyWorkflowsParentDirs;
 approvePrSignal.isSignalWorkflowUnmodified = isSignalWorkflowUnmodified;
 
 module.exports = approvePrSignal;

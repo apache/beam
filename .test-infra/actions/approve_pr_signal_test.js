@@ -44,6 +44,7 @@ const MERGE_BASE_SHA = '3333333333333333333333333333333333333333';
 const BLOB_SHA_MASTER = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const BLOB_SHA_OLD_MASTER = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const BLOB_SHA_TAMPERED = 'cccccccccccccccccccccccccccccccccccccccc';
+const TREE_SHA_WORKFLOWS = 'dddddddddddddddddddddddddddddddddddddddd';
 const TRUSTED_CONTENT = 'name: PR Signal\non:\n  pull_request:\npermissions: {}\n';
 const OLD_MASTER_CONTENT =
   'name: PR Signal\non:\n  pull_request:\n# older master revision\npermissions: {}\n';
@@ -58,6 +59,14 @@ function fileResp(content, blobSha) {
       encoding: 'base64',
     },
   };
+}
+
+function githubDirResp(workflowsEntry = { name: 'workflows', type: 'dir', sha: TREE_SHA_WORKFLOWS }) {
+  const entries = [{ name: 'ACTIONS.md', type: 'file', sha: BLOB_SHA_MASTER }];
+  if (workflowsEntry) {
+    entries.push(workflowsEntry);
+  }
+  return { data: entries };
 }
 
 function notFoundError() {
@@ -215,7 +224,7 @@ test('approvePrSignal: skips pulls.list when there are no pending PR Signal runs
   });
 });
 
-test('approvePrSignal: approves older unmodified fork (head blob matches merge base) and fails closed on 404', async () => {
+test('approvePrSignal: approves older unmodified fork (matching merge base or predating pr_signal.yml with real parent dirs)', async () => {
   await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
     const approvedIds = [];
     const baseRun = {
@@ -249,13 +258,17 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
     });
     assert.deepEqual(res1, { approved: [9010], skipped: [] });
 
-    // Case 2: 404 at head_sha (including forks predating pr_signal.yml) -> fails closed
+    // Case 2: fork predating pr_signal.yml (404 at both head_sha and merge_base,
+    // with real .github and .github/workflows directories at both) -> approved
     const core2 = makeCore();
     const gh2 = makeApproveGithub({
       approvedIds,
       pulls,
       runs: [{ ...baseRun, id: 9011 }],
-      getContentImpl: async () => {
+      getContentImpl: async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && (ref === SHA_1 || ref === MERGE_BASE_SHA)) {
+          return githubDirResp();
+        }
         throw notFoundError();
       },
     });
@@ -266,9 +279,115 @@ test('approvePrSignal: approves older unmodified fork (head blob matches merge b
       trustedWorkflowPath,
       nowMs: NOW_MS,
     });
-    assert.deepEqual(res2, { approved: [], skipped: [9011] });
-    assert.equal(core2.warnings.length, 1);
-    assert.deepEqual(approvedIds, [9010]);
+    assert.deepEqual(res2, { approved: [9011], skipped: [] });
+    assert.equal(core2.warnings.length, 0);
+    assert.deepEqual(approvedIds, [9010, 9011]);
+  });
+});
+
+test('approvePrSignal: rejects pre-pr_signal.yml 404 when .github or .github/workflows is symlinked, non-dir, missing, or errors', async () => {
+  await withTempTrustedWorkflow(async (trustedWorkflowPath) => {
+    const baseRun = {
+      id: 9015,
+      path: '.github/workflows/pr_signal.yml',
+      event: 'pull_request',
+      conclusion: 'action_required',
+      head_sha: SHA_1,
+      head_repository: { full_name: 'attacker/beam' },
+    };
+    const pulls = [{ number: 501, base: { ref: 'master' }, head: { sha: SHA_1 } }];
+
+    const scenarios = [
+      // .github replaced with symlink at head_sha
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          return { data: { type: 'symlink', sha: TREE_SHA_WORKFLOWS, target: 'evil' } };
+        }
+        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+          return githubDirResp();
+        }
+        throw notFoundError();
+      },
+      // .github/workflows replaced with symlink at head_sha
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          return githubDirResp({ name: 'workflows', type: 'symlink', sha: TREE_SHA_WORKFLOWS });
+        }
+        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+          return githubDirResp();
+        }
+        throw notFoundError();
+      },
+      // .github/workflows replaced with submodule at head_sha
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          return githubDirResp({ name: 'workflows', type: 'submodule', sha: TREE_SHA_WORKFLOWS });
+        }
+        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+          return githubDirResp();
+        }
+        throw notFoundError();
+      },
+      // .github/workflows missing at head_sha
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          return githubDirResp(null);
+        }
+        if (contentPath === '.github' && ref === MERGE_BASE_SHA) {
+          return githubDirResp();
+        }
+        throw notFoundError();
+      },
+      // .github itself missing (404) at head_sha (e.g., deleted or invalid ref)
+      async () => {
+        throw notFoundError();
+      },
+      // .github missing at merge_base
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          return githubDirResp();
+        }
+        throw notFoundError();
+      },
+      // Non-404 API error when checking merge_base for pr_signal.yml
+      async ({ ref }) => {
+        if (ref === SHA_1) {
+          throw notFoundError();
+        }
+        const err = new Error('Server Error');
+        err.status = 500;
+        throw err;
+      },
+      // Non-404 API error when inspecting .github at head_sha
+      async ({ path: contentPath, ref }) => {
+        if (contentPath === '.github' && ref === SHA_1) {
+          const err = new Error('Gateway Timeout');
+          err.status = 504;
+          throw err;
+        }
+        throw notFoundError();
+      },
+    ];
+
+    for (const getContentImpl of scenarios) {
+      const approvedIds = [];
+      const core = makeCore();
+      const res = await approvePrSignal({
+        github: makeApproveGithub({
+          approvedIds,
+          pulls,
+          runs: [baseRun],
+          getContentImpl,
+        }),
+        context: CONTEXT,
+        core,
+        trustedWorkflowPath,
+        nowMs: NOW_MS,
+      });
+      assert.deepEqual(approvedIds, []);
+      assert.deepEqual(res, { approved: [], skipped: [9015] });
+      assert.equal(core.warnings.length, 1);
+    }
   });
 });
 
