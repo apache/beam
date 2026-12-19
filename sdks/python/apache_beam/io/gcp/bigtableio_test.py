@@ -46,6 +46,7 @@ _LOGGER = logging.getLogger(__name__)
 # Protect against environments where bigtable library is not available.
 try:
   from google.auth.credentials import AnonymousCredentials
+  from google.cloud import bigtable
   from google.cloud.bigtable import client
   from google.cloud.bigtable.batcher import MutationsBatchError
   from google.cloud.bigtable.batcher import MutationsBatcher
@@ -61,6 +62,13 @@ try:
   from google.rpc.status_pb2 import Status
 except ImportError as e:
   client = None
+
+
+def _installed_bigtable_version():
+  try:
+    return Version(importlib.metadata.version('google-cloud-bigtable'))
+  except importlib.metadata.PackageNotFoundError:
+    return Version(bigtable.__version__)
 
 
 @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')
@@ -311,8 +319,7 @@ class TestWriteBigTable(unittest.TestCase):
     if return_value is None and side_effect is None:
       raise ValueError(
           'At least one of return_value or side_effect must be provided.')
-    bt_version = Version(importlib.metadata.version('google-cloud-bigtable'))
-    if bt_version >= Version('2.48.0'):
+    if _installed_bigtable_version() >= Version('2.48.0'):
       bt_client = client.Client(
           project=self._PROJECT_ID, credentials=AnonymousCredentials())
       self.addCleanup(bt_client.close)
