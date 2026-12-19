@@ -105,9 +105,14 @@ fn equal_indices_take_the_one_index_encoding() {
 fn an_early_pane_takes_the_one_index_encoding() {
     // An early pane has no on-time position, so the reader derives `None` (wire `-1`) and the
     // writer does not write it. This matters, because `-1` takes ten VarInt bytes.
-    let pane = PaneInfo::new(false, false, Timing::Early, Some(5), None);
-    assert_eq!(encoded(pane, false), [0x10, 5]);
-    assert_eq!(decoded(&[0x10, 5]), (pane, false));
+    let later = PaneInfo::new(false, false, Timing::Early, Some(5), None);
+    assert_eq!(encoded(later, false), [0x10, 5]);
+    assert_eq!(decoded(&[0x10, 5]), (later, false));
+
+    // A first early pane also uses TAG_ONE_INDEX to match Java, Python, and Go wire bytes.
+    let first = PaneInfo::new(true, false, Timing::Early, Some(0), None);
+    assert_eq!(encoded(first, false), [0x11, 0]);
+    assert_eq!(decoded(&[0x11, 0]), (first, false));
 }
 
 #[test]
@@ -136,15 +141,15 @@ fn metadata_bit_masks_cleanly_on_each_tag() {
 
 #[test]
 fn only_both_indices_zero_select_the_index_free_encoding() {
-    // A single zero index requires encoding both indices to prevent data loss.
+    // Even on a first pane, a single zero index requires encoding both indices to avoid data loss.
     let cases = [
         (
-            PaneInfo::new(false, false, Timing::Late, Some(0), Some(3)),
-            [0x28, 0, 3],
+            PaneInfo::new(true, false, Timing::Late, Some(0), Some(3)),
+            [0x29, 0, 3],
         ),
         (
-            PaneInfo::new(false, false, Timing::OnTime, Some(2), Some(0)),
-            [0x24, 2, 0],
+            PaneInfo::new(true, false, Timing::OnTime, Some(2), Some(0)),
+            [0x25, 2, 0],
         ),
     ];
     for (pane, bytes) in cases {
@@ -154,13 +159,54 @@ fn only_both_indices_zero_select_the_index_free_encoding() {
 }
 
 #[test]
+fn non_first_zero_indices_use_one_index_encoding() {
+    // TAG_FIRST with is_first = false decodes index as None (-1), so a non-first pane with
+    // index 0 must use TAG_ONE_INDEX to preserve Some(0).
+    let cases = [
+        (
+            PaneInfo::new(false, false, Timing::OnTime, Some(0), Some(0)),
+            [0x14, 0x00],
+        ),
+        (
+            PaneInfo::new(false, true, Timing::OnTime, Some(0), Some(0)),
+            [0x16, 0x00],
+        ),
+        (
+            PaneInfo::new(false, false, Timing::Late, Some(0), Some(0)),
+            [0x18, 0x00],
+        ),
+        (
+            PaneInfo::new(false, true, Timing::Late, Some(0), Some(0)),
+            [0x1A, 0x00],
+        ),
+    ];
+    for (pane, bytes) in cases {
+        assert_eq!(encoded(pane, false), bytes, "{pane:?}");
+        let (round_tripped, has_metadata) = decoded(&bytes);
+        assert!(!has_metadata);
+        assert_eq!(round_tripped, pane);
+        assert_eq!(round_tripped.index(), Some(0));
+        assert_eq!(round_tripped.on_time_index(), Some(0));
+    }
+}
+
+#[test]
 fn an_unknown_pane_always_takes_the_first_encoding() {
-    // An UNKNOWN pane always takes the first encoding, and the encoder drops its indices.
-    // The Java, Python and Go SDKs encode it the same way. Encoded indices would give bytes
-    // that no other SDK reads back the same way, so the lossy encoding is the interoperable one.
-    let pane = PaneInfo::new(true, true, Timing::Unknown, Some(7), Some(7));
-    assert_eq!(encoded(pane, false), [0x0F]);
+    // An UNKNOWN pane always takes TAG_FIRST and drops its indices, matching the canonical
+    // wire encoding of Java, Python, and Go.
+    let first = PaneInfo::new(true, true, Timing::Unknown, Some(7), Some(7));
+    assert_eq!(encoded(first, false), [0x0F]);
     assert_eq!(decoded(&[0x0F]), (PaneInfo::NO_FIRING, false));
+
+    let non_first = PaneInfo::new(false, false, Timing::Unknown, Some(0), Some(0));
+    assert_eq!(encoded(non_first, false), [0x0C]);
+    assert_eq!(
+        decoded(&[0x0C]),
+        (
+            PaneInfo::new(false, false, Timing::Unknown, None, Some(0)),
+            false
+        )
+    );
 }
 
 #[test]
@@ -204,9 +250,25 @@ fn negative_indices_below_minus_one_are_rejected() {
     let mut neg_two = Vec::new();
     VarIntCoder::encode_varint(-2, &mut neg_two).unwrap();
 
-    let mut one_index = vec![0x18];
-    one_index.extend_from_slice(&neg_two);
-    let err = PaneInfo::decode(&mut one_index.as_slice()).expect_err("index -2 must be rejected");
+    // Early + TAG_ONE_INDEX derives on_time_index = -1, isolating the `index < -1` check.
+    let mut early_one_index = vec![0x10];
+    early_one_index.extend_from_slice(&neg_two);
+    let err = PaneInfo::decode(&mut early_one_index.as_slice())
+        .expect_err("early index -2 must be rejected");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+    // TAG_TWO_INDICES with valid on_time_index = 5 also isolates the `index < -1` check.
+    let mut two_indices_bad_index = vec![0x28];
+    two_indices_bad_index.extend_from_slice(&neg_two);
+    two_indices_bad_index.push(5);
+    let err = PaneInfo::decode(&mut two_indices_bad_index.as_slice())
+        .expect_err("two-index index -2 must be rejected");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+    let mut late_one_index = vec![0x18];
+    late_one_index.extend_from_slice(&neg_two);
+    let err =
+        PaneInfo::decode(&mut late_one_index.as_slice()).expect_err("index -2 must be rejected");
     assert_eq!(err.kind(), ErrorKind::InvalidData);
 
     let mut two_indices = vec![0x28, 5];
@@ -218,10 +280,12 @@ fn negative_indices_below_minus_one_are_rejected() {
 
 #[test]
 fn early_pane_with_non_minus_one_on_time_index_is_rejected() {
-    // TAG_TWO_INDICES + Timing::Early with index=5, on_time_index=3 violates early pane contract.
-    let err = PaneInfo::decode(&mut &[0x20u8, 5, 3][..])
-        .expect_err("early pane with non-negative on_time_index must be rejected");
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    // TAG_TWO_INDICES + Timing::Early with on_time_index >= 0 violates the early pane contract.
+    for bytes in [[0x20u8, 5, 0], [0x20u8, 5, 3]] {
+        let err = PaneInfo::decode(&mut bytes.as_slice())
+            .expect_err("early pane with non-negative on_time_index must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{bytes:?}");
+    }
 }
 
 #[test]

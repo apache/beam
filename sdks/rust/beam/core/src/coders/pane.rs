@@ -158,10 +158,12 @@ impl PaneInfo {
         first | last | ((self.timing as u8) << 2)
     }
 
-    /// Picks the shortest encoding. A [`Timing::Unknown`] pane always uses [`Self::TAG_FIRST`],
-    /// which drops its indices. Keep this rule: other SDKs decode other bytes differently.
+    /// Picks the wire encoding tag. A [`Timing::Unknown`] pane always uses [`Self::TAG_FIRST`],
+    /// which drops its indices and matches the wire encoding of Java, Python, and Go.
     fn encoding_tag(&self) -> u8 {
-        if (self.index == 0 && self.on_time_index == 0) || self.timing == Timing::Unknown {
+        if (self.is_first && self.index == 0 && self.on_time_index == 0)
+            || self.timing == Timing::Unknown
+        {
             Self::TAG_FIRST
         } else if self.index == self.on_time_index || self.timing == Timing::Early {
             Self::TAG_ONE_INDEX
@@ -171,6 +173,9 @@ impl PaneInfo {
     }
 
     /// Writes the pane. Set `element_metadata` if a metadata blob follows the pane.
+    ///
+    /// Panes with [`Timing::Unknown`] always write one byte and drop their indices to match the
+    /// Beam wire encoding.
     pub fn encode(&self, element_metadata: bool, writer: &mut impl Write) -> Result<(), Error> {
         let tag = self.encoding_tag();
         let metadata_bit = if element_metadata {

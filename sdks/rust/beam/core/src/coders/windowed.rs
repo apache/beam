@@ -29,9 +29,7 @@ use crate::Instant;
 use super::composite::encode_iterable_elements;
 use super::metadata::ElementMetadata;
 use super::pane::PaneInfo;
-use super::standard::{
-    VarIntCoder, decode_iterable, encode_timestamp, read_timestamp, read_varint_len, take_bytes,
-};
+use super::standard::{VarIntCoder, decode_iterable, encode_timestamp, read_timestamp};
 use super::traits::{Coder, CoderError, Context};
 use super::{URN_GLOBAL_WINDOW, URN_INTERVAL_WINDOW, URN_PARAM_WINDOWED_VALUE, URN_WINDOWED_VALUE};
 
@@ -410,8 +408,10 @@ impl<T, C: Coder<T>, W> ParamWindowedValueCoder<T, C, W> {
         }
     }
 
-    /// Builds the coder from a `beam:coder:param_windowed_value:v1` payload. Accepts trailing
-    /// bytes after the placeholder element, because other SDKs do not check for them.
+    /// Builds the coder from a `beam:coder:param_windowed_value:v1` payload.
+    ///
+    /// Reads the placeholder `bytes` element in [`Context::WholeStream`], so both Python
+    /// (empty or raw remainder) and Java (nested length-prefixed) payloads parse.
     pub fn from_payload<WC: Coder<W>>(
         element_coder: C,
         window_coder: &WC,
@@ -419,10 +419,7 @@ impl<T, C: Coder<T>, W> ParamWindowedValueCoder<T, C, W> {
     ) -> Result<Self, CoderError> {
         let mut cursor = payload;
         let constants = WindowedValue::decode_header(&mut cursor, window_coder)?;
-
-        // Skip the placeholder bytes element. The read checks that the payload has this shape.
-        let placeholder_len = read_varint_len(&mut cursor)?;
-        take_bytes(&mut cursor, placeholder_len)?;
+        // Ignore the remaining bytes, which hold the WholeStream placeholder bytes element.
 
         Ok(Self {
             element_coder,
@@ -437,8 +434,8 @@ impl<T, C: Coder<T>, W> ParamWindowedValueCoder<T, C, W> {
         &self.constants
     }
 
-    /// Returns the parsed payload, so the proto can be written again byte for byte, or `None`
-    /// if the coder was built from constants.
+    /// Returns the parsed payload to re-emit the proto byte for byte, or `None` when built from
+    /// constants.
     pub fn payload(&self) -> Option<&[u8]> {
         self.payload.as_deref()
     }
