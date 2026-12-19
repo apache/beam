@@ -28,6 +28,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -414,7 +415,7 @@ class SchemaAggregateFn {
 
       @Override
       public @Nullable Object extract(Row row) {
-        return row.getValue(fieldIdx);
+        return row == null ? null : row.getValue(fieldIdx);
       }
     }
 
@@ -795,6 +796,16 @@ class SchemaAggregateFn {
           return;
         }
       }
+      if (input == null) {
+        for (int i = 0; i < n; i++) {
+          Object cur = accumulator[i];
+          Object next = fns[i].addInput(cur, null);
+          if (next != cur) {
+            accumulator[i] = next;
+          }
+        }
+        return;
+      }
       for (int i = 0; i < n; i++) {
         Object cur = accumulator[i];
         Object next = fns[i].addInput(cur, input.getValue(directIndices[i]));
@@ -840,17 +851,37 @@ class SchemaAggregateFn {
       }
       // Single-pass bounded-chunk merge avoids re-iterating uncached state-backed iterables
       // (e.g. StateBackedIterable) once per aggregation slot while keeping memory O(1).
+      // Fast-path 1- and 2-element iterables (common in streaming state compaction and lifted
+      // combines) to avoid allocating a full MERGE_CHUNK_SIZE array per key.
       Object[] merged = iter.next();
+      if (!iter.hasNext()) {
+        for (int i = 0; i < fns.length; i++) {
+          merged[i] = fns[i].mergeAccumulators(Collections.singletonList(merged[i]));
+        }
+        return merged;
+      }
+      Object[] second = iter.next();
+      if (!iter.hasNext()) {
+        Object[][] pair = new Object[][] {merged, second};
+        mergeChunkInto(fns, pair, 2, merged);
+        return merged;
+      }
       Object[][] chunk = new Object[MERGE_CHUNK_SIZE][];
-      do {
-        chunk[0] = merged;
-        int count = 1;
+      chunk[0] = merged;
+      chunk[1] = second;
+      int count = 2;
+      while (true) {
         while (count < MERGE_CHUNK_SIZE && iter.hasNext()) {
           chunk[count++] = iter.next();
         }
         mergeChunkInto(fns, chunk, count, merged);
-      } while (iter.hasNext());
-      return merged;
+        if (!iter.hasNext()) {
+          return merged;
+        }
+        Arrays.fill(chunk, 1, count, null);
+        chunk[0] = merged;
+        count = 1;
+      }
     }
 
     private static void mergeChunkInto(

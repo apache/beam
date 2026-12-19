@@ -985,6 +985,122 @@ public class SchemaAggregateFnTest {
     Iterable<Object[]> emptyNonList = Collections::emptyIterator;
     Row emptyOut = fn.extractOutput(fn.mergeAccumulators(emptyNonList));
     assertEquals(Long.valueOf(0L), emptyOut.getInt64("sumX"));
+
+    // Verify 1-, 2-, 3-, 64-, and 65-element non-RandomAccess iterables (covering singleton,
+    // pair, and chunk-boundary paths) each take a single iterator pass and produce exact results.
+    for (int size : new int[] {1, 2, 3, 64, 65}) {
+      List<Object[]> items = new ArrayList<>(size);
+      long expectedSum = 0;
+      for (int i = 1; i <= size; i++) {
+        Object[] acc = fn.createAccumulator();
+        fn.addInput(acc, Row.withSchema(inputSchema).addValues((long) i, (long) (i * 3)).build());
+        items.add(acc);
+        expectedSum += i;
+      }
+      AtomicInteger calls = new AtomicInteger();
+      Iterable<Object[]> nonRa =
+          () -> {
+            calls.incrementAndGet();
+            return items.iterator();
+          };
+      Object[] result = fn.mergeAccumulators(nonRa);
+      assertEquals("size=" + size, 1, calls.get());
+      assertSame("size=" + size, items.get(0), result);
+      Row mergedRow = fn.extractOutput(result);
+      assertEquals("size=" + size, Long.valueOf(expectedSum), mergedRow.getInt64("sumX"));
+      assertEquals("size=" + size, Long.valueOf(size * 3L), mergedRow.getInt64("maxY"));
+    }
+
+    // Singleton non-RandomAccess merge still invokes the underlying CombineFn.mergeAccumulators.
+    AtomicInteger singletonMergeCalls = new AtomicInteger();
+    SchemaAggregateFn.Inner countingFn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("x"),
+                false,
+                new CombineFn<Long, Long, Long>() {
+                  @Override
+                  public Long createAccumulator() {
+                    return 0L;
+                  }
+
+                  @Override
+                  public Long addInput(Long acc, Long input) {
+                    return acc + input;
+                  }
+
+                  @Override
+                  public Long mergeAccumulators(Iterable<Long> accs) {
+                    singletonMergeCalls.incrementAndGet();
+                    long s = 0L;
+                    for (Long a : accs) {
+                      s += a;
+                    }
+                    return s;
+                  }
+
+                  @Override
+                  public Long extractOutput(Long acc) {
+                    return acc;
+                  }
+                },
+                Field.of("sumX", FieldType.INT64))
+            .withSchema(inputSchema);
+    Object[] singleAcc = countingFn.createAccumulator();
+    countingFn.addInput(singleAcc, Row.withSchema(inputSchema).addValues(11L, 0L).build());
+    Iterable<Object[]> singleNonRa = () -> Collections.singletonList(singleAcc).iterator();
+    Row singleOut = countingFn.extractOutput(countingFn.mergeAccumulators(singleNonRa));
+    assertEquals(1, singletonMergeCalls.get());
+    assertEquals(Long.valueOf(11L), singleOut.getInt64("sumX"));
+  }
+
+  @Test
+  public void testNullInputRowHandledByDirectAndMixedExtractors() {
+    Schema nestedSchema = Schema.builder().addNullableField("n", FieldType.INT64).build();
+    Schema inputSchema =
+        Schema.builder()
+            .addNullableField("a", FieldType.INT64)
+            .addNullableField("nested", FieldType.row(nestedSchema))
+            .build();
+
+    // All top-level fields -> addInputDirect path.
+    SchemaAggregateFn.Inner directFn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("a"),
+                false,
+                new LastValueFn<Long>(),
+                Field.nullable("lastA", FieldType.INT64))
+            .withSchema(inputSchema);
+    Object[] directAcc = directFn.createAccumulator();
+    directFn.addInput(directAcc, Row.withSchema(inputSchema).addValues(5L, null).build());
+    directFn.addInput(directAcc, null);
+    assertNull(directFn.extractOutput(directAcc).getInt64("lastA"));
+
+    // Mixed top-level + nested path -> DirectTopLevelExtractor + DirectPathExtractor.
+    SchemaAggregateFn.Inner mixedFn =
+        SchemaAggregateFn.create()
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("a"),
+                false,
+                new LastValueFn<Long>(),
+                Field.nullable("lastA", FieldType.INT64))
+            .aggregateFields(
+                FieldAccessDescriptor.withFieldNames("nested.n"),
+                false,
+                new LastValueFn<Long>(),
+                Field.nullable("lastN", FieldType.INT64))
+            .withSchema(inputSchema);
+    Object[] mixedAcc = mixedFn.createAccumulator();
+    mixedFn.addInput(
+        mixedAcc,
+        Row.withSchema(inputSchema)
+            .addValues(7L, Row.withSchema(nestedSchema).addValues(9L).build())
+            .build());
+    mixedFn.addInput(mixedAcc, null);
+    Row mixedOut = mixedFn.extractOutput(mixedAcc);
+    assertNull(mixedOut.getInt64("lastA"));
+    assertNull(mixedOut.getInt64("lastN"));
   }
 
   private static List<Boolean> collectExpandedGbkFewKeys(
