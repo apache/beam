@@ -249,6 +249,53 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
         element_type=element_typehint, batch_type=pd.DataFrame)
     self.assertIsInstance(converter, expected_converter_cls)
 
+  def test_index_option_multi_field_precedence_and_equality(self):
+    fields = [('an_index', int), ('foo', int)]
+    keep_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'an_index': [('beam:dataframe:index', True)],
+                'foo': [('beam:dataframe:index', False)],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        keep_converter,
+        pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(keep_converter._index_columns, ['an_index'])
+
+    drop_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'an_index': [
+                    ('beam:dataframe:index', True),
+                    ('beam:dataframe:index', False),
+                ],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        drop_converter,
+        pandas_type_compatibility.DataFrameBatchConverterDropIndex)
+
+    other_keep_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'foo': [
+                    ('beam:dataframe:index', False),
+                    ('beam:dataframe:index', True),
+                ],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        other_keep_converter,
+        pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(other_keep_converter._index_columns, ['foo'])
+
+    self.assertNotEqual(keep_converter, drop_converter)
+    self.assertNotEqual(keep_converter, other_keep_converter)
+
 
 if __name__ == '__main__':
   unittest.main()

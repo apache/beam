@@ -35,9 +35,11 @@ from apache_beam.portability.api import schema_pb2
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.typehints import pandas_type_compatibility
 from apache_beam.typehints import row_type
 from apache_beam.typehints import schemas as typehints_schemas
 from apache_beam.typehints import typehints
+from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.native_type_compatibility import match_is_named_tuple
 
 Simple = typing.NamedTuple(
@@ -233,6 +235,14 @@ class SchemasTest(unittest.TestCase):
       self.assertTrue(opt.value.atomic_value.boolean)
     self.assertEqual(multi_schema.fields[2].name, 'c')
     self.assertEqual(len(multi_schema.fields[2].options), 0)
+
+    decoded_typehint = typehints_schemas.typing_from_runner_api(
+        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=multi_schema)))
+    converter = BatchConverter.from_typehints(
+        element_type=decoded_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        converter, pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(converter._index_columns, ['a', 'b'])
 
   @unittest.skipIf(
       PD_VERSION == (1, 2, 1),
